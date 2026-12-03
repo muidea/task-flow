@@ -1,0 +1,47 @@
+[application]
+name = "taskflow-agent"
+
+[initiators.git-workspace]
+enabled = true
+
+[initiators.git-workspace.config]
+workspace_root = "./data/workspaces/node-01"
+git_user_name = "TaskFlow Agent"
+git_user_email = "taskflow-agent@localhost"
+
+[modules.session-supervisor]
+enabled = true
+
+[modules.session-supervisor.config]
+node_id = "node-01"
+control_url = "http://127.0.0.1:8080"
+safepoint_interval_secs = 10
+
+[modules.heartbeat-reporter]
+enabled = true
+
+[modules.heartbeat-reporter.config]
+node_id = "node-01"
+node_name = "Compute Node 01"
+advertise_endpoint = "http://127.0.0.1:8081"
+zone = "AZ-Compute-A"
+capability_tags = ["Process", "Git-Sync", "CPU-8"]
+max_slots = 8
+control_url = "http://127.0.0.1:8080"
+interval_secs = 5
+auto_register = true
+workspace_root = "./data/workspaces/node-01"
+
+[modules.agent-rpc]
+enabled = true
+
+[modules.agent-rpc.config]
+listen_addr = "0.0.0.0:8081"
+
+[messaging]
+default_queue_capacity = 128
+per_shard_capacity = 64
+publish_when_full = "reject"
+
+[shutdown]
+grace_period_secs = 30

@@ -1,0 +1,263 @@
+param(
+    [Parameter(Mandatory = $true)][string]$BinaryDir
+)
+
+$ErrorActionPreference = 'Stop'
+
+foreach ($name in @('http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'all_proxy')) {
+    Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+}
+
+$BinaryDir = (Resolve-Path $BinaryDir).Path
+$ControlExe = Join-Path $BinaryDir 'taskflow-control.exe'
+$AgentExe = Join-Path $BinaryDir 'taskflow-agent.exe'
+if (-not (Test-Path $ControlExe)) { throw "Missing control binary: $ControlExe" }
+if (-not (Test-Path $AgentExe)) { throw "Missing agent binary: $AgentExe" }
+
+$work = Join-Path ([IO.Path]::GetTempPath()) ('taskflow-win-smoke-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $work -Force | Out-Null
+
+$procs = @()
+function Get-FreePort {
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+    $listener.Start()
+    $port = $listener.LocalEndpoint.Port
+    $listener.Stop()
+    return $port
+}
+
+try {
+    $ctrlPort = Get-FreePort
+    $nodeAPort = Get-FreePort
+    $nodeBPort = Get-FreePort
+    $ctrlUrl = "http://127.0.0.1:$ctrlPort"
+
+    $repoDir = Join-Path $work 'remote.git'
+    $seedDir = Join-Path $work 'seed'
+    New-Item -ItemType Directory -Path $repoDir -Force | Out-Null
+    New-Item -ItemType Directory -Path $seedDir -Force | Out-Null
+
+    & git init --bare -b main $repoDir | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'git init --bare failed' }
+    & git -C $seedDir init -b main | Out-Null
+    & git -C $seedDir config user.name 'SmokeSeed'
+    & git -C $seedDir config user.email 'seed@localhost'
+    Set-Content -Path (Join-Path $seedDir 'README.md') -Value '# TaskFlow Windows Smoke' -Encoding UTF8
+    & git -C $seedDir add .
+    & git -C $seedDir commit -m 'init' | Out-Null
+    & git -C $seedDir remote add origin $repoDir
+    & git -C $seedDir push -u origin main | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'git push seed failed' }
+
+    $workFwd = $work.Replace('\', '/')
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+    $ctrlCfg = @"
+[application]
+name = "taskflow-control"
+
+[initiators.storage]
+enabled = true
+[initiators.storage.config]
+database_url = "sqlite://$workFwd/control.db"
+
+[modules.node-registry]
+enabled = true
+[modules.node-registry.config]
+health_sweep_interval_secs = 2
+suspect_after_secs = 15
+unreachable_after_secs = 45
+
+[modules.state-ledger]
+enabled = true
+
+[modules.migration-orchestrator]
+enabled = true
+[modules.migration-orchestrator.config]
+quiesce_timeout_secs = 15
+activation_timeout_secs = 30
+gc_retain_secs = 0
+wait_for_heartbeat = true
+
+[modules.auto-scheduler]
+enabled = false
+
+[modules.control-http]
+enabled = true
+[modules.control-http.config]
+listen_addr = "127.0.0.1:$ctrlPort"
+enable_ui = true
+
+[messaging]
+default_queue_capacity = 256
+per_shard_capacity = 64
+publish_when_full = "reject"
+
+[shutdown]
+grace_period_secs = 15
+"@
+    $ctrlCfgPath = Join-Path $work 'control.toml'
+    [System.IO.File]::WriteAllText($ctrlCfgPath, $ctrlCfg, $utf8NoBom)
+
+    function Write-AgentCfg([string]$NodeId, [int]$Port) {
+        $cfg = @"
+[application]
+name = "taskflow-agent"
+
+[initiators.git-workspace]
+enabled = true
+[initiators.git-workspace.config]
+workspace_root = "$workFwd/ws-$NodeId"
+git_user_name = "TaskFlow $NodeId"
+git_user_email = "$NodeId@localhost"
+
+[modules.session-supervisor]
+enabled = true
+[modules.session-supervisor.config]
+node_id = "$NodeId"
+control_url = "$ctrlUrl"
+safepoint_interval_secs = 2
+
+[modules.heartbeat-reporter]
+enabled = true
+[modules.heartbeat-reporter.config]
+node_id = "$NodeId"
+node_name = "Smoke $NodeId"
+advertise_endpoint = "http://127.0.0.1:$Port"
+zone = "AZ-Win"
+capability_tags = ["Process", "Git-Sync"]
+max_slots = 8
+control_url = "$ctrlUrl"
+interval_secs = 2
+auto_register = true
+workspace_root = "$workFwd/ws-$NodeId"
+
+[modules.agent-rpc]
+enabled = true
+[modules.agent-rpc.config]
+listen_addr = "127.0.0.1:$Port"
+
+[messaging]
+default_queue_capacity = 128
+per_shard_capacity = 64
+publish_when_full = "reject"
+
+[shutdown]
+grace_period_secs = 15
+"@
+        $path = Join-Path $work "agent-$NodeId.toml"
+        [System.IO.File]::WriteAllText($path, $cfg, $utf8NoBom)
+        return $path
+    }
+
+    $agentACfgPath = Write-AgentCfg -NodeId 'node-a' -Port $nodeAPort
+    $agentBCfgPath = Write-AgentCfg -NodeId 'node-b' -Port $nodeBPort
+
+    $ctrlOut = Join-Path $work 'control.out.log'
+    $ctrlErr = Join-Path $work 'control.err.log'
+    $ctrlProc = Start-Process -FilePath $ControlExe -ArgumentList @('--config', $ctrlCfgPath) `
+        -WorkingDirectory $work -RedirectStandardOutput $ctrlOut -RedirectStandardError $ctrlErr `
+        -WindowStyle Hidden -PassThru
+    $procs += $ctrlProc
+
+    $healthy = $false
+    for ($i = 0; $i -lt 60; $i++) {
+        if ($ctrlProc.HasExited) { break }
+        try {
+            $h = Invoke-RestMethod -Uri "$ctrlUrl/healthz" -TimeoutSec 2
+            if ($h.status -eq 'ok') { $healthy = $true; break }
+        } catch {}
+        Start-Sleep -Milliseconds 250
+    }
+    if (-not $healthy) {
+        Get-Content $ctrlErr -ErrorAction SilentlyContinue
+        throw 'taskflow-control failed to become healthy'
+    }
+
+    $agentA = Start-Process -FilePath $AgentExe -ArgumentList @('--config', $agentACfgPath) `
+        -WorkingDirectory $work -RedirectStandardOutput (Join-Path $work 'a.out.log') `
+        -RedirectStandardError (Join-Path $work 'a.err.log') -WindowStyle Hidden -PassThru
+    $agentB = Start-Process -FilePath $AgentExe -ArgumentList @('--config', $agentBCfgPath) `
+        -WorkingDirectory $work -RedirectStandardOutput (Join-Path $work 'b.out.log') `
+        -RedirectStandardError (Join-Path $work 'b.err.log') -WindowStyle Hidden -PassThru
+    $procs += $agentA, $agentB
+
+    # 1. Verify embedded Web UI assets + clean non-project content
+    $html = (Invoke-WebRequest -Uri "$ctrlUrl/" -UseBasicParsing -TimeoutSec 5).Content
+    if ($html -notmatch 'TaskFlow') { throw 'Embedded HTML missing TaskFlow title' }
+    if ($html -notmatch './vendor/tailwindcss.js') { throw 'Embedded HTML missing vendored tailwind' }
+    if ($html -match 'cdn\.tailwindcss\.com|modorch|AuthoritativeTaskState|api-url-input') {
+        throw 'Embedded HTML contains unexpected CDN or non-project strings'
+    }
+    foreach ($asset in @('/src/api.js', '/src/app.js', '/src/styles.css', '/vendor/tailwindcss.js', '/vendor/chart.umd.min.js')) {
+        $resp = Invoke-WebRequest -Uri "$ctrlUrl$asset" -UseBasicParsing -TimeoutSec 5
+        if ($resp.StatusCode -ne 200) { throw "Asset $asset returned $($resp.StatusCode)" }
+    }
+    Write-Host '[PASS] Windows Control /healthz & 6/6 embedded offline Web UI assets'
+
+    # 2. Wait for both nodes ONLINE + HEALTHY
+    $nodesOk = $false
+    for ($i = 0; $i -lt 60; $i++) {
+        $nodes = Invoke-RestMethod -Uri "$ctrlUrl/api/v1/nodes" -TimeoutSec 2
+        $byId = @{}
+        foreach ($n in $nodes) { $byId[$n.node_id] = $n }
+        if ($byId.ContainsKey('node-a') -and $byId.ContainsKey('node-b') -and
+            $byId['node-a'].admin_status -eq 'ONLINE' -and $byId['node-a'].health_status -eq 'HEALTHY' -and
+            $byId['node-b'].admin_status -eq 'ONLINE' -and $byId['node-b'].health_status -eq 'HEALTHY') {
+            $nodesOk = $true
+            break
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    if (-not $nodesOk) { throw 'Nodes did not register ONLINE/HEALTHY on Windows' }
+    Write-Host '[PASS] Windows node-a & node-b registered ONLINE/HEALTHY'
+
+    # 3. Dispatch a Windows-native cmd task that finishes cleanly and commits to Git epoch-1
+    $taskBody = @{
+        task_id          = 'TSK-WIN-SMOKE-001'
+        name             = 'Windows Batch Smoke'
+        owner_group      = 'win-smoke'
+        session_mode     = 'SHORT_BATCH'
+        priority         = 'P1'
+        exec_type        = 'PROCESS'
+        exec_command     = 'mkdir artifacts 2>nul & echo win_smoke_ok > artifacts\win.txt & exit /b 0'
+        env_config       = @{}
+        git_repo_url     = $repoDir
+        git_base_ref     = 'main'
+        required_slots   = 1
+        disk_quota_mb    = 256
+        affinity_tags    = @('Process')
+        assigned_node_id = 'node-a'
+    } | ConvertTo-Json -Depth 5
+
+    $created = Invoke-RestMethod -Method Post -Uri "$ctrlUrl/api/v1/tasks" `
+        -ContentType 'application/json; charset=utf-8' -Headers @{ 'X-Request-Id' = 'win-smoke-001' } `
+        -Body ([System.Text.Encoding]::UTF8.GetBytes($taskBody)) -TimeoutSec 10
+    if ($created.task_id -ne 'TSK-WIN-SMOKE-001') { throw 'Unexpected task_id' }
+
+    $doneOk = $false
+    for ($i = 0; $i -lt 80; $i++) {
+        $t = Invoke-RestMethod -Uri "$ctrlUrl/api/v1/tasks/TSK-WIN-SMOKE-001" -TimeoutSec 2
+        if ($t.status -eq 'COMPLETED' -and $t.progress_pct -eq 100) {
+            $doneOk = $true
+            break
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    if (-not $doneOk) { throw 'Windows smoke task did not reach COMPLETED 100%' }
+    $refs = (& git --git-dir=$repoDir show-ref) | Out-String
+    if ($refs -notmatch 'refs/heads/task/TSK-WIN-SMOKE-001/epoch-1') {
+        throw 'Missing Git epoch-1 branch after Windows task completion'
+    }
+    Write-Host '[PASS] Windows task dispatch, Git epoch-1 push & COMPLETED 100%'
+    Write-Host 'ALL WINDOWS SMOKE CHECKS PASSED!'
+} finally {
+    foreach ($p in $procs) {
+        if ($p -and (-not $p.HasExited)) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+        }
+    }
+    if (Test-Path $work) {
+        Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
+    }
+}

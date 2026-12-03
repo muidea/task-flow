@@ -1,0 +1,327 @@
+use crate::messages::{
+    MigrationGcMsg, NodeHealthChangedEvent, NodeHeartbeatMsg, NodePatchMsg, NodeRegisterMsg,
+    extract_payload, reply_result,
+};
+use modorch::{prelude::*, *};
+use serde::Deserialize;
+use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+use taskflow_proto::{
+    NodeAdminStatus, NodeHealthStatus, QuiesceTaskRequest, TaskLifecycleStatus,
+    topics::{
+        CONTROL_NODES_HEARTBEAT, CONTROL_NODES_PATCH, CONTROL_NODES_REGISTER, MIGRATION_GC,
+        NODE_HEALTH_CHANGED,
+    },
+};
+use taskflow_storage::TaskFlowRepo;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NodeRegistryConfig {
+    #[serde(default = "default_sweep_secs")]
+    pub health_sweep_interval_secs: u64,
+    #[serde(default = "default_suspect_secs")]
+    pub suspect_after_secs: i64,
+    #[serde(default = "default_unreachable_secs")]
+    pub unreachable_after_secs: i64,
+}
+
+fn default_sweep_secs() -> u64 {
+    5
+}
+fn default_suspect_secs() -> i64 {
+    15
+}
+fn default_unreachable_secs() -> i64 {
+    45
+}
+
+impl Default for NodeRegistryConfig {
+    fn default() -> Self {
+        Self {
+            health_sweep_interval_secs: default_sweep_secs(),
+            suspect_after_secs: default_suspect_secs(),
+            unreachable_after_secs: default_unreachable_secs(),
+        }
+    }
+}
+
+pub fn node_registry_descriptor() -> ComponentDescriptor {
+    let mut desc = ComponentDescriptor::new(ComponentRef::module("node-registry"));
+    desc.requires = vec![ComponentRef::initiator("storage")];
+    desc.execution = ExecutionPolicy::Partitioned {
+        shards: NonZeroUsize::new(16).expect("non-zero"),
+    };
+    desc.failure = FailurePolicy::Restart {
+        max_attempts: 3,
+        backoff: Duration::from_secs(1),
+    };
+    desc
+}
+
+pub struct NodeRegistryFactory;
+
+impl ModuleFactory for NodeRegistryFactory {
+    fn descriptor(&self) -> ComponentDescriptor {
+        node_registry_descriptor()
+    }
+
+    fn validate_config(&self, config: &ComponentConfig) -> FrameworkResult<()> {
+        if config.is_null() {
+            return Ok(());
+        }
+        let cfg: NodeRegistryConfig = serde_json::from_value(config.clone()).map_err(|e| {
+            FrameworkError::InvalidConfig(format!("invalid node-registry config: {e}"))
+        })?;
+        if cfg.health_sweep_interval_secs == 0 || cfg.suspect_after_secs <= 0 {
+            return Err(FrameworkError::InvalidConfig(
+                "invalid health sweep intervals".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn create(&self, config: &ComponentConfig) -> FrameworkResult<Box<dyn Module>> {
+        let cfg = if config.is_null() {
+            NodeRegistryConfig::default()
+        } else {
+            serde_json::from_value(config.clone()).map_err(|e| {
+                FrameworkError::InvalidConfig(format!("invalid node-registry config: {e}"))
+            })?
+        };
+        Ok(Box::new(NodeRegistryModule {
+            config: cfg,
+            repo_handle: None,
+            tasks: None,
+            sweep_timer: None,
+            http: reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .map_err(|e| FrameworkError::InvalidConfig(e.to_string()))?,
+        }))
+    }
+}
+
+pub struct NodeRegistryModule {
+    config: NodeRegistryConfig,
+    repo_handle: Option<ServiceHandle<TaskFlowRepo>>,
+    tasks: Option<TaskScheduler>,
+    sweep_timer: Option<TimerHandle>,
+    http: reqwest::Client,
+}
+
+#[async_trait]
+impl Lifecycle for NodeRegistryModule {
+    async fn setup(&mut self, ctx: &SetupContext) -> FrameworkResult<()> {
+        let repo = ctx
+            .services
+            .get::<TaskFlowRepo>(&ComponentRef::initiator("storage"), "repo")?;
+        self.repo_handle = Some(repo);
+        self.tasks = Some(ctx.tasks.clone());
+        Ok(())
+    }
+
+    async fn start(&mut self, ctx: &RuntimeContext) -> FrameworkResult<()> {
+        let repo_handle = self.repo_handle.clone().ok_or_else(|| {
+            FrameworkError::ServiceUnavailable("storage repo handle missing".into())
+        })?;
+        let hub = ctx.event_hub.clone();
+        let suspect = self.config.suspect_after_secs;
+        let unreachable = self.config.unreachable_after_secs;
+        let period = Duration::from_secs(self.config.health_sweep_interval_secs);
+
+        let timer = ctx.tasks.interval(
+            IntervalSpec {
+                period,
+                policy: TickPolicy::SkipIfRunning,
+            },
+            Arc::new(move |_| {
+                let repo_handle = repo_handle.clone();
+                let hub = hub.clone();
+                Box::pin(async move {
+                    let Ok(lease) = repo_handle.acquire() else {
+                        return Ok(());
+                    };
+                    match lease.sweep_node_health(suspect, unreachable).await {
+                        Ok(transitions) => {
+                            for tr in transitions {
+                                tracing::warn!(
+                                    node_id = %tr.node_id,
+                                    old = ?tr.old_health,
+                                    new = ?tr.new_health,
+                                    "node health transitioned"
+                                );
+                                let _ = hub.publish(
+                                    NODE_HEALTH_CHANGED,
+                                    Destination::Broadcast,
+                                    NodeHealthChangedEvent {
+                                        node_id: tr.node_id,
+                                        old_health: tr.old_health,
+                                        new_health: tr.new_health,
+                                    },
+                                    MessageOptions::default(),
+                                    PublishPolicy::DropNewest,
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            tracing::error!(error = %e, "node health sweep failed");
+                        }
+                    }
+                    Ok(())
+                })
+            }),
+        )?;
+        self.sweep_timer = Some(timer);
+        Ok(())
+    }
+
+    async fn quiesce(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
+        if let Some(timer) = self.sweep_timer.take() {
+            timer.cancel();
+            timer.wait().await;
+        }
+        Ok(())
+    }
+
+    async fn teardown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
+        self.repo_handle.take();
+        self.tasks.take();
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Module for NodeRegistryModule {
+    fn descriptor(&self) -> ComponentDescriptor {
+        node_registry_descriptor()
+    }
+
+    fn handlers(&mut self) -> FrameworkResult<Option<HandlerRegistration>> {
+        let repo_handle = self.repo_handle.clone().ok_or_else(|| {
+            FrameworkError::ServiceUnavailable("storage repo handle missing".into())
+        })?;
+        let tasks = self
+            .tasks
+            .clone()
+            .ok_or_else(|| FrameworkError::ServiceUnavailable("scheduler missing".into()))?;
+        let http = self.http.clone();
+        let target = ComponentRef::module("node-registry");
+        Ok(Some(HandlerRegistration::Partitioned {
+            shards: NonZeroUsize::new(16).expect("non-zero"),
+            factory: Box::new(move |_shard| {
+                Ok(Box::new(NodeRegistryHandler {
+                    repo_handle: repo_handle.clone(),
+                    tasks: tasks.clone(),
+                    http: http.clone(),
+                }) as Box<dyn SerialHandler>)
+            }),
+            subscriptions: vec![
+                SubscriptionSpec::new(100, target.clone(), CONTROL_NODES_REGISTER),
+                SubscriptionSpec::new(101, target.clone(), CONTROL_NODES_PATCH),
+                SubscriptionSpec::new(102, target, CONTROL_NODES_HEARTBEAT),
+            ],
+        }))
+    }
+}
+
+struct NodeRegistryHandler {
+    repo_handle: ServiceHandle<TaskFlowRepo>,
+    tasks: TaskScheduler,
+    http: reqwest::Client,
+}
+
+#[async_trait]
+impl SerialHandler for NodeRegistryHandler {
+    async fn handle(
+        &mut self,
+        ctx: &HandlerContext,
+        message: MessageEnvelope,
+    ) -> FrameworkResult<HandlerReply> {
+        let lease = self.repo_handle.acquire()?;
+        match message.topic.as_str() {
+            CONTROL_NODES_REGISTER => {
+                let msg = extract_payload::<NodeRegisterMsg>(&message)?;
+                let res = lease.upsert_node(msg.0.clone()).await;
+                reply_result(res)
+            }
+            CONTROL_NODES_PATCH => {
+                let msg = extract_payload::<NodePatchMsg>(&message)?;
+                let res = lease
+                    .patch_node_returning_active_tasks(&msg.node_id, msg.req.clone())
+                    .await;
+                match res {
+                    Ok((view, active_tasks)) => {
+                        if view.node.admin_status == NodeAdminStatus::Offline
+                            && !active_tasks.is_empty()
+                        {
+                            let ep = view.node.endpoint.trim_end_matches('/').to_string();
+                            let reachable = !ep.starts_with("sim://")
+                                && view.node.health_status != NodeHealthStatus::Unreachable;
+                            let repo_handle = self.repo_handle.clone();
+                            let http = self.http.clone();
+                            let _ = self.tasks.spawn(move |_cancel| async move {
+                                let Ok(lease) = repo_handle.acquire() else {
+                                    return Ok(());
+                                };
+                                for task in active_tasks {
+                                    if reachable {
+                                        let q_req = QuiesceTaskRequest {
+                                            task_id: task.task_id.clone(),
+                                            epoch: task.current_epoch,
+                                            instance_token: task
+                                                .instance_token
+                                                .clone()
+                                                .unwrap_or_default(),
+                                            timeout_sec: 15,
+                                            reason: Some("node set to OFFLINE".into()),
+                                        };
+                                        let url = format!("{ep}/agent/v1/tasks/quiesce");
+                                        if let Err(err) = http.post(&url).json(&q_req).send().await
+                                        {
+                                            tracing::warn!(
+                                                task_id = %task.task_id,
+                                                error = %err,
+                                                "graceful quiesce on node OFFLINE failed"
+                                            );
+                                        }
+                                    }
+                                    let _ = lease
+                                        .set_task_status(
+                                            &task.task_id,
+                                            TaskLifecycleStatus::Paused,
+                                            Some("hosted node set to OFFLINE"),
+                                        )
+                                        .await;
+                                }
+                                Ok(())
+                            });
+                        }
+                        reply_result(Ok(view))
+                    }
+                    Err(e) => reply_result::<serde_json::Value>(Err(e)),
+                }
+            }
+            CONTROL_NODES_HEARTBEAT => {
+                let msg = extract_payload::<NodeHeartbeatMsg>(&message)?;
+                let res = lease.record_heartbeat(&msg.node_id, msg.req.clone()).await;
+                match res {
+                    Ok(outcome) => {
+                        for gc in outcome.gc_targets {
+                            let _ = ctx.event_hub.command(
+                                MIGRATION_GC,
+                                Destination::Component(ComponentRef::module(
+                                    "migration-orchestrator",
+                                )),
+                                MigrationGcMsg(gc),
+                                MessageOptions::default(),
+                            );
+                        }
+                        reply_result(Ok(outcome.response))
+                    }
+                    Err(e) => reply_result::<serde_json::Value>(Err(e)),
+                }
+            }
+            other => Err(FrameworkError::Unroutable(other.to_string())),
+        }
+    }
+}

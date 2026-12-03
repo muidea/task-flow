@@ -1,0 +1,10 @@
+/target
+/data
+*.db
+*.db-shm
+*.db-wal
+node_modules/
+/dist
+/docs/taskflow-fullstack/
+__pycache__/
+*.pyc

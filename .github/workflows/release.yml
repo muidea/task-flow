@@ -1,0 +1,201 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag matching Cargo.toml workspace version (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve and validate release metadata
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.tag }}".Trim()
+          } else {
+            "${{ github.ref_name }}".Trim()
+          }
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            throw "Release tag must not be empty."
+          }
+
+          $version = (python -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('Cargo.toml').read_text(encoding='utf-8'))['workspace']['package']['version'])").Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($version)) {
+            throw "Unable to read [workspace.package].version from Cargo.toml."
+          }
+          $expectedTag = "v$version"
+          if ($tag -ne $expectedTag) {
+            throw "Release tag '$tag' does not match Cargo.toml workspace version '$expectedTag'."
+          }
+
+          $notesPath = "docs/releases/$tag.md"
+          if (-not (Test-Path $notesPath)) {
+            throw "Missing release notes file '$notesPath'."
+          }
+
+          $isPrerelease = if ($tag.Contains("-")) { "true" } else { "false" }
+          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding UTF8
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding UTF8
+          "IS_PRERELEASE=$isPrerelease" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding UTF8
+          "NOTES_PATH=$notesPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding UTF8
+          Write-Host "Validated release tag=$tag version=$version prerelease=$isPrerelease"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test workspace
+        run: cargo test --workspace --locked -- --test-threads=4
+
+      - name: Build release binaries
+        run: cargo build --workspace --release --bins --locked
+
+      - name: Windows deployment smoke test
+        shell: pwsh
+        run: ./scripts/windows-smoke.ps1 -BinaryDir ./target/release
+
+      - name: Package Windows release bundle
+        shell: pwsh
+        run: |
+          python scripts/package-windows.py --binary-dir target/release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: taskflow-windows-x64
+          path: |
+            dist/taskflow-*.zip
+            dist/SHA256SUMS
+
+  build-linux:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test workspace
+        run: cargo test --workspace --locked -- --test-threads=4
+
+      - name: Build and verify Linux release bundle
+        run: |
+          bash -n scripts/build-verify-bundle.sh
+          ./scripts/build-verify-bundle.sh
+
+      - name: Upload Linux release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: taskflow-linux-x64
+          path: |
+            dist/taskflow-*-linux-x86_64.tar.gz
+            dist/taskflow-*-linux-x86_64.tar.gz.sha256
+
+  publish-release:
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+
+      - name: Prepare combined SHA256SUMS and metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          VERSION="$(python3 -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('Cargo.toml').read_text(encoding='utf-8'))['workspace']['package']['version'])")"
+          NOTES_PATH="docs/releases/${TAG}.md"
+          IS_PRERELEASE="false"
+          if [[ "${TAG}" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          mkdir -p upload
+          cp release-assets/taskflow-windows-x64/*.zip upload/
+          cp release-assets/taskflow-linux-x64/*.tar.gz upload/
+          (cd upload && sha256sum *.zip *.tar.gz > SHA256SUMS)
+
+          echo "TAG=${TAG}" >> "${GITHUB_ENV}"
+          echo "VERSION=${VERSION}" >> "${GITHUB_ENV}"
+          echo "NOTES_PATH=${NOTES_PATH}" >> "${GITHUB_ENV}"
+          echo "IS_PRERELEASE=${IS_PRERELEASE}" >> "${GITHUB_ENV}"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "GitHub Release '${TAG}' already exists; bump version before releasing again." >&2
+            exit 1
+          fi
+
+          gh_args=(
+            release create "${TAG}"
+            upload/*.zip
+            upload/*.tar.gz
+            upload/SHA256SUMS
+            --title "TaskFlow ${TAG}"
+            --notes-file "${NOTES_PATH}"
+          )
+          if [[ "${IS_PRERELEASE}" == "true" ]]; then
+            gh_args+=(--prerelease)
+          fi
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            gh_args+=(--verify-tag)
+          else
+            gh_args+=(--target "${{ github.sha }}")
+          fi
+          gh "${gh_args[@]}"

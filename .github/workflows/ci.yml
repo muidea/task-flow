@@ -1,0 +1,57 @@
+name: Rust checks
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Regression tests
+        run: cargo test --workspace --locked -- --test-threads=4
+      - name: Frontend JS syntax check
+        run: |
+          node --check frontend/src/api.js
+          node --check frontend/src/app.js
+      - name: Release binaries
+        run: cargo build --workspace --release --bins --locked
+      - name: Windows deployment smoke test
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/windows-smoke.ps1 -BinaryDir ./target/release
+      - name: Package Windows binaries and user documentation
+        if: runner.os == 'Windows'
+        run: python scripts/package-windows.py --binary-dir target/release --validation
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: taskflow-windows-x64
+          path: |
+            dist/taskflow-*-windows-x64.zip
+            dist/SHA256SUMS
+      - name: Build and verify Linux bundle
+        if: runner.os == 'Linux'
+        run: |
+          bash -n scripts/build-verify-bundle.sh
+          ./scripts/build-verify-bundle.sh
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: taskflow-linux-x64
+          path: |
+            dist/taskflow-*-linux-x86_64.tar.gz
+            dist/taskflow-*-linux-x86_64.tar.gz.sha256

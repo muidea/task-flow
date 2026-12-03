@@ -1,0 +1,397 @@
+use crate::{
+    git_workspace::GitWorkspaceService,
+    messages::{HeartbeatTriggerMsg, TaskFencedEvent},
+    metrics::{CpuSample, collect_host_metrics},
+};
+use modorch::{prelude::*, *};
+use serde::Deserialize;
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
+    time::Duration,
+};
+use taskflow_proto::{
+    CreateNodeRequest, NodeHeartbeatRequest, NodeHeartbeatResponse, RunningTaskReport,
+    topics::{AGENT_HEARTBEAT_TRIGGER, AGENT_TASK_FENCED, AGENT_TASKS_SNAPSHOT},
+};
+use tokio::sync::Mutex;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HeartbeatReporterConfig {
+    #[serde(default = "default_node_id")]
+    pub node_id: String,
+    #[serde(default = "default_node_name")]
+    pub node_name: String,
+    #[serde(default = "default_advertise_endpoint")]
+    pub advertise_endpoint: String,
+    #[serde(default = "default_zone")]
+    pub zone: String,
+    #[serde(default)]
+    pub capability_tags: Vec<String>,
+    #[serde(default = "default_max_slots")]
+    pub max_slots: i32,
+    #[serde(default = "default_control_url")]
+    pub control_url: String,
+    #[serde(default = "default_interval_secs")]
+    pub interval_secs: u64,
+    #[serde(default = "default_auto_register")]
+    pub auto_register: bool,
+    #[serde(default = "default_workspace_root")]
+    pub workspace_root: String,
+}
+
+fn default_node_id() -> String {
+    "node-01".to_string()
+}
+fn default_node_name() -> String {
+    "Compute Node 01".to_string()
+}
+fn default_advertise_endpoint() -> String {
+    "http://127.0.0.1:8081".to_string()
+}
+fn default_zone() -> String {
+    "AZ-Compute-A".to_string()
+}
+fn default_max_slots() -> i32 {
+    8
+}
+fn default_control_url() -> String {
+    "http://127.0.0.1:8080".to_string()
+}
+fn default_interval_secs() -> u64 {
+    5
+}
+fn default_auto_register() -> bool {
+    true
+}
+fn default_workspace_root() -> String {
+    "/var/lib/taskflow/workspaces".to_string()
+}
+
+impl Default for HeartbeatReporterConfig {
+    fn default() -> Self {
+        Self {
+            node_id: default_node_id(),
+            node_name: default_node_name(),
+            advertise_endpoint: default_advertise_endpoint(),
+            zone: default_zone(),
+            capability_tags: vec!["Process".into()],
+            max_slots: default_max_slots(),
+            control_url: default_control_url(),
+            interval_secs: default_interval_secs(),
+            auto_register: default_auto_register(),
+            workspace_root: default_workspace_root(),
+        }
+    }
+}
+
+pub fn heartbeat_reporter_descriptor() -> ComponentDescriptor {
+    let mut desc = ComponentDescriptor::new(ComponentRef::module("heartbeat-reporter"));
+    desc.requires = vec![
+        ComponentRef::initiator("git-workspace"),
+        ComponentRef::module("session-supervisor"),
+    ];
+    desc.execution = ExecutionPolicy::Serial;
+    desc.failure = FailurePolicy::Restart {
+        max_attempts: 5,
+        backoff: Duration::from_secs(2),
+    };
+    desc
+}
+
+pub struct HeartbeatReporterFactory;
+
+impl ModuleFactory for HeartbeatReporterFactory {
+    fn descriptor(&self) -> ComponentDescriptor {
+        heartbeat_reporter_descriptor()
+    }
+
+    fn validate_config(&self, config: &ComponentConfig) -> FrameworkResult<()> {
+        if config.is_null() {
+            return Ok(());
+        }
+        let cfg: HeartbeatReporterConfig = serde_json::from_value(config.clone()).map_err(|e| {
+            FrameworkError::InvalidConfig(format!("invalid heartbeat-reporter config: {e}"))
+        })?;
+        if cfg.interval_secs == 0 || cfg.max_slots < 1 {
+            return Err(FrameworkError::InvalidConfig(
+                "invalid heartbeat interval or max_slots".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn create(&self, config: &ComponentConfig) -> FrameworkResult<Box<dyn Module>> {
+        let cfg = if config.is_null() {
+            HeartbeatReporterConfig::default()
+        } else {
+            serde_json::from_value(config.clone()).map_err(|e| {
+                FrameworkError::InvalidConfig(format!("invalid heartbeat-reporter config: {e}"))
+            })?
+        };
+        Ok(Box::new(HeartbeatReporterModule {
+            config: cfg,
+            git_handle: None,
+            timer: None,
+            http: reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .map_err(|e| FrameworkError::InvalidConfig(e.to_string()))?,
+            seq: Arc::new(AtomicI64::new(0)),
+            prev_cpu: Arc::new(Mutex::new(None)),
+        }))
+    }
+}
+
+pub struct HeartbeatReporterModule {
+    config: HeartbeatReporterConfig,
+    git_handle: Option<ServiceHandle<GitWorkspaceService>>,
+    timer: Option<TimerHandle>,
+    http: reqwest::Client,
+    seq: Arc<AtomicI64>,
+    prev_cpu: Arc<Mutex<Option<CpuSample>>>,
+}
+
+#[async_trait]
+impl Lifecycle for HeartbeatReporterModule {
+    async fn setup(&mut self, ctx: &SetupContext) -> FrameworkResult<()> {
+        let git = ctx.services.get::<GitWorkspaceService>(
+            &ComponentRef::initiator("git-workspace"),
+            "git-workspace",
+        )?;
+        self.git_handle = Some(git);
+        Ok(())
+    }
+
+    async fn quiesce(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
+        if let Some(timer) = self.timer.take() {
+            timer.cancel();
+            timer.wait().await;
+        }
+        Ok(())
+    }
+
+    async fn teardown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
+        self.git_handle.take();
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Module for HeartbeatReporterModule {
+    fn descriptor(&self) -> ComponentDescriptor {
+        heartbeat_reporter_descriptor()
+    }
+
+    fn handlers(&mut self) -> FrameworkResult<Option<HandlerRegistration>> {
+        let cfg = self.config.clone();
+        let http = self.http.clone();
+        let seq = self.seq.clone();
+        let prev_cpu = self.prev_cpu.clone();
+        let git_handle = self.git_handle.clone();
+        let target = ComponentRef::module("heartbeat-reporter");
+        Ok(Some(HandlerRegistration::Serial {
+            handler: Box::new(HeartbeatTriggerHandler {
+                cfg,
+                http,
+                seq,
+                prev_cpu,
+                git_handle,
+            }),
+            subscriptions: vec![SubscriptionSpec::new(1300, target, AGENT_HEARTBEAT_TRIGGER)],
+        }))
+    }
+
+    async fn activate_ingress(&mut self, ctx: &RuntimeContext) -> FrameworkResult<()> {
+        let cfg = self.config.clone();
+        let http = self.http.clone();
+        let seq = self.seq.clone();
+        let prev_cpu = self.prev_cpu.clone();
+        let git_handle = self.git_handle.clone();
+        let hub = ctx.event_hub.clone();
+
+        if cfg.auto_register {
+            let _ = register_self(&http, &cfg, git_handle.as_ref()).await;
+        }
+
+        // Send an initial heartbeat immediately on startup.
+        let _ = send_heartbeat_once(&http, &hub, &cfg, &seq, &prev_cpu, git_handle.as_ref()).await;
+
+        let period = Duration::from_secs(cfg.interval_secs);
+        self.timer = Some(ctx.tasks.interval(
+            IntervalSpec {
+                period,
+                policy: TickPolicy::SkipIfRunning,
+            },
+            Arc::new(move |_| {
+                let cfg = cfg.clone();
+                let http = http.clone();
+                let seq = seq.clone();
+                let prev_cpu = prev_cpu.clone();
+                let git_handle = git_handle.clone();
+                let hub = hub.clone();
+                Box::pin(async move {
+                    let _ = send_heartbeat_once(
+                        &http,
+                        &hub,
+                        &cfg,
+                        &seq,
+                        &prev_cpu,
+                        git_handle.as_ref(),
+                    )
+                    .await;
+                    Ok(())
+                })
+            }),
+        )?);
+        Ok(())
+    }
+}
+
+struct HeartbeatTriggerHandler {
+    cfg: HeartbeatReporterConfig,
+    http: reqwest::Client,
+    seq: Arc<AtomicI64>,
+    prev_cpu: Arc<Mutex<Option<CpuSample>>>,
+    git_handle: Option<ServiceHandle<GitWorkspaceService>>,
+}
+
+#[async_trait]
+impl SerialHandler for HeartbeatTriggerHandler {
+    async fn handle(
+        &mut self,
+        ctx: &HandlerContext,
+        message: MessageEnvelope,
+    ) -> FrameworkResult<HandlerReply> {
+        let _ = message.payload::<HeartbeatTriggerMsg>()?;
+        let _ = send_heartbeat_once(
+            &self.http,
+            &ctx.event_hub,
+            &self.cfg,
+            &self.seq,
+            &self.prev_cpu,
+            self.git_handle.as_ref(),
+        )
+        .await;
+        Ok(Arc::new(()))
+    }
+}
+
+async fn register_self(
+    http: &reqwest::Client,
+    cfg: &HeartbeatReporterConfig,
+    git_handle: Option<&ServiceHandle<GitWorkspaceService>>,
+) -> Result<(), String> {
+    let root = git_handle
+        .and_then(|h| h.acquire().ok())
+        .map(|l| l.workspace_root().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from(&cfg.workspace_root));
+    let mut cpu = None;
+    let metrics = collect_host_metrics(&root, &mut cpu).await;
+
+    let url = format!("{}/api/v1/nodes", cfg.control_url.trim_end_matches('/'));
+    let req = CreateNodeRequest {
+        node_id: Some(cfg.node_id.clone()),
+        name: cfg.node_name.clone(),
+        endpoint: cfg.advertise_endpoint.clone(),
+        zone: cfg.zone.clone(),
+        capability_tags: cfg.capability_tags.clone(),
+        max_slots: cfg.max_slots,
+        disk_total_mb: metrics.disk_total_mb,
+        disk_used_mb: metrics.disk_used_mb,
+    };
+    http.post(&url)
+        .json(&req)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+async fn send_heartbeat_once(
+    http: &reqwest::Client,
+    hub: &EventHub,
+    cfg: &HeartbeatReporterConfig,
+    seq: &Arc<AtomicI64>,
+    prev_cpu: &Arc<Mutex<Option<CpuSample>>>,
+    git_handle: Option<&ServiceHandle<GitWorkspaceService>>,
+) -> Result<(), String> {
+    let root = git_handle
+        .and_then(|h| h.acquire().ok())
+        .map(|l| l.workspace_root().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from(&cfg.workspace_root));
+
+    let metrics = {
+        let mut guard = prev_cpu.lock().await;
+        collect_host_metrics(&root, &mut guard).await
+    };
+
+    let running_tasks: Vec<RunningTaskReport> = match hub.request::<_, Vec<RunningTaskReport>>(
+        AGENT_TASKS_SNAPSHOT,
+        Destination::Component(ComponentRef::module("session-supervisor")),
+        crate::messages::TasksSnapshotMsg,
+        MessageOptions {
+            lane_key: Some("__snapshot__".into()),
+            ..Default::default()
+        },
+    ) {
+        Ok(h) => h
+            .wait(Duration::from_secs(3))
+            .await
+            .map(|r| (*r).clone())
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+
+    let report_seq = seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let payload = NodeHeartbeatRequest {
+        report_seq,
+        cpu_usage_pct: metrics.cpu_usage_pct,
+        mem_usage_pct: metrics.mem_usage_pct,
+        disk_total_mb: metrics.disk_total_mb,
+        disk_used_mb: metrics.disk_used_mb,
+        running_tasks,
+    };
+
+    let url = format!(
+        "{}/internal/v1/nodes/{}/heartbeat",
+        cfg.control_url.trim_end_matches('/'),
+        cfg.node_id
+    );
+    let resp = http
+        .post(&url)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if resp.status().as_u16() == 404 && cfg.auto_register {
+        let _ = register_self(http, cfg, git_handle).await;
+        return Ok(());
+    }
+    if !resp.status().is_success() {
+        return Err(format!("heartbeat HTTP {}", resp.status()));
+    }
+    if let Ok(body) = resp.json::<NodeHeartbeatResponse>().await {
+        for fenced_task_id in body.fencing_kill_list {
+            tracing::warn!(task_id = %fenced_task_id, "received fencing_kill_list entry; terminating stale local process");
+            let _ = hub.publish(
+                AGENT_TASK_FENCED,
+                Destination::Component(ComponentRef::module("session-supervisor")),
+                TaskFencedEvent {
+                    task_id: fenced_task_id.clone(),
+                },
+                MessageOptions {
+                    lane_key: Some(fenced_task_id),
+                    ..Default::default()
+                },
+                PublishPolicy::DropNewest,
+            );
+        }
+    }
+    Ok(())
+}

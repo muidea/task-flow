@@ -1,0 +1,15 @@
+[package]
+name = "taskflow-control"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+clap.workspace = true
+modorch.workspace = true
+taskflow-control-mods.workspace = true
+taskflow-storage.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

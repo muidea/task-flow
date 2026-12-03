@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/taskflow-proto",
+    "crates/taskflow-storage",
+    "crates/taskflow-control-mods",
+    "crates/taskflow-agent-mods",
+    "bins/taskflow-control",
+    "bins/taskflow-agent",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.dependencies]
+axum = { version = "0.8", features = ["json"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+modorch = { git = "https://github.com/muidea/modorch-rs", rev = "972f10c47086325d27373c54c808192ca61a5e45", version = "=0.0.4", features = ["runtime", "eventhub", "scheduler", "config-toml", "observability"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "migrate"] }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+taskflow-proto = { path = "crates/taskflow-proto" }
+taskflow-storage = { path = "crates/taskflow-storage" }
+taskflow-control-mods = { path = "crates/taskflow-control-mods" }
+taskflow-agent-mods = { path = "crates/taskflow-agent-mods" }

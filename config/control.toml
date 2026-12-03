@@ -1,0 +1,49 @@
+[application]
+name = "taskflow-control"
+
+[initiators.storage]
+enabled = true
+
+[initiators.storage.config]
+database_url = "sqlite://./data/taskflow.db"
+
+[modules.node-registry]
+enabled = true
+
+[modules.node-registry.config]
+health_sweep_interval_secs = 5
+suspect_after_secs = 15
+unreachable_after_secs = 45
+
+[modules.state-ledger]
+enabled = true
+
+[modules.migration-orchestrator]
+enabled = true
+
+[modules.migration-orchestrator.config]
+quiesce_timeout_secs = 30
+gc_retain_secs = 1800
+wait_for_heartbeat = true
+
+# Phase 2 automated scheduler module (disabled by default in v1.1)
+[modules.auto-scheduler]
+enabled = false
+
+[modules.control-http]
+enabled = true
+
+[modules.control-http.config]
+listen_addr = "0.0.0.0:8080"
+# 启用 Web 工作台：默认直接提供编译内嵌的离线版静态资源，实现单文件部署。
+enable_ui = true
+# 仅前端开发调试时可取消注释，改用外部磁盘目录实时热重载：
+# frontend_dir = "./frontend"
+
+[messaging]
+default_queue_capacity = 256
+per_shard_capacity = 64
+publish_when_full = "reject"
+
+[shutdown]
+grace_period_secs = 30
