@@ -1,12 +1,15 @@
-use crate::messages::{
-    MigrationExecuteMsg, NodeHeartbeatMsg, NodePatchMsg, NodeRegisterMsg, RuntimeHealthSlot,
-    TaskActionMsg, TaskCreateMsg, TaskDeleteMsg, TaskReportMsg, TaskStateCommitMsg, decode_reply,
-    map_hub_err,
+use crate::{
+    messages::{
+        MigrationExecuteMsg, NodeHeartbeatMsg, NodePatchMsg, NodeRegisterMsg, RuntimeHealthSlot,
+        TaskActionMsg, TaskCreateMsg, TaskDeleteMsg, TaskReportMsg, TaskStateCommitMsg,
+        decode_reply, map_hub_err,
+    },
+    update_coordinator::{UpdateCoordinator, UpdateCoordinatorConfig},
 };
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, patch, post},
 };
@@ -20,10 +23,12 @@ use std::{
     time::Duration,
 };
 use taskflow_proto::{
-    ApiErrorBody, AuthoritativeTaskState, CommitTaskStateRequest, CreateNodeRequest,
-    CreateTaskRequest, MigrateTaskRequest, MigrationOrder, NodeHeartbeatRequest,
-    NodeHeartbeatResponse, PatchNodeRequest, ReportTaskStatusRequest, TaskActionRequest,
-    TaskFlowError, TaskListQuery, WorkTask, WorkerNodeView,
+    ApiErrorBody, AuthoritativeTaskState, BatchNodeUpdateRequest, BatchNodeUpdateResponse,
+    CommitTaskStateRequest, CreateNodeRequest, CreateTaskRequest, HostingMode, MigrateTaskRequest,
+    MigrationOrder, NodeHeartbeatRequest, NodeHeartbeatResponse, PatchNodeRequest, ReleaseManifest,
+    ReportTaskStatusRequest, TaskActionRequest, TaskFlowError, TaskListQuery,
+    TriggerControlUpdateRequest, TriggerNodeUpdateRequest, UpdateCheckRequest, UpdateJob,
+    UpdateRole, UpdateStatusResponse, WorkTask, WorkerNodeView,
     topics::{
         CONTROL_NODES_HEARTBEAT, CONTROL_NODES_PATCH, CONTROL_NODES_REGISTER, CONTROL_TASKS_ACTION,
         CONTROL_TASKS_CREATE, CONTROL_TASKS_DELETE, CONTROL_TASKS_REPORT,
@@ -31,6 +36,7 @@ use taskflow_proto::{
     },
 };
 use taskflow_storage::TaskFlowRepo;
+use taskflow_updater::RestartTrigger;
 use tokio::net::TcpSocket;
 use tower_http::{cors::CorsLayer, services::ServeDir};
 
@@ -42,6 +48,8 @@ pub struct ControlHttpConfig {
     pub enable_ui: bool,
     #[serde(default)]
     pub frontend_dir: Option<String>,
+    #[serde(default)]
+    pub update: UpdateCoordinatorConfig,
 }
 
 fn default_listen_addr() -> String {
@@ -58,6 +66,7 @@ impl Default for ControlHttpConfig {
             listen_addr: default_listen_addr(),
             enable_ui: default_enable_ui(),
             frontend_dir: None,
+            update: UpdateCoordinatorConfig::default(),
         }
     }
 }
@@ -80,6 +89,9 @@ pub fn control_http_descriptor() -> ComponentDescriptor {
 pub struct ControlHttpFactory {
     pub bound_addr: Arc<Mutex<Option<SocketAddr>>>,
     pub runtime_health: RuntimeHealthSlot,
+    pub hosting_mode: HostingMode,
+    pub service_name: Option<String>,
+    pub restart_trigger: Arc<RestartTrigger>,
 }
 
 impl ControlHttpFactory {
@@ -87,7 +99,22 @@ impl ControlHttpFactory {
         Self {
             bound_addr: Arc::new(Mutex::new(None)),
             runtime_health,
+            hosting_mode: HostingMode::Manual,
+            service_name: None,
+            restart_trigger: Arc::new(RestartTrigger::new()),
         }
+    }
+
+    pub fn with_update_runtime(
+        mut self,
+        hosting_mode: HostingMode,
+        service_name: Option<String>,
+        restart_trigger: Arc<RestartTrigger>,
+    ) -> Self {
+        self.hosting_mode = hosting_mode;
+        self.service_name = service_name;
+        self.restart_trigger = restart_trigger;
+        self
     }
 }
 
@@ -117,13 +144,23 @@ impl ModuleFactory for ControlHttpFactory {
                 FrameworkError::InvalidConfig(format!("invalid control-http config: {e}"))
             })?
         };
+        let coord = UpdateCoordinator::new(
+            cfg.update.clone(),
+            self.hosting_mode,
+            self.service_name.clone(),
+            self.restart_trigger.clone(),
+        )
+        .map_err(FrameworkError::InvalidConfig)?;
+
         Ok(Box::new(ControlHttpModule {
             config: cfg,
             bound_addr: self.bound_addr.clone(),
             runtime_health: self.runtime_health.clone(),
+            update_coord: Arc::new(coord),
             socket: None,
             repo_handle: None,
             server_task: None,
+            update_timer: None,
         }))
     }
 }
@@ -132,9 +169,11 @@ pub struct ControlHttpModule {
     config: ControlHttpConfig,
     bound_addr: Arc<Mutex<Option<SocketAddr>>>,
     runtime_health: RuntimeHealthSlot,
+    update_coord: Arc<UpdateCoordinator>,
     socket: Option<TcpSocket>,
     repo_handle: Option<ServiceHandle<TaskFlowRepo>>,
     server_task: Option<TaskHandle>,
+    update_timer: Option<TimerHandle>,
 }
 
 fn io_err(e: std::io::Error) -> FrameworkError {
@@ -176,6 +215,10 @@ impl Lifecycle for ControlHttpModule {
     }
 
     async fn quiesce(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
+        if let Some(timer) = self.update_timer.take() {
+            timer.cancel();
+            timer.wait().await;
+        }
         if let Some(task) = &self.server_task {
             let _ = task.wait_finished().await;
         }
@@ -185,6 +228,7 @@ impl Lifecycle for ControlHttpModule {
     async fn teardown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
         self.socket.take();
         self.server_task.take();
+        self.update_timer.take();
         self.repo_handle.take();
         Ok(())
     }
@@ -208,11 +252,15 @@ impl Module for ControlHttpModule {
         let external = ctx.event_hub.external();
         let runtime_health = self.runtime_health.clone();
         let frontend_dir = self.config.frontend_dir.clone();
+        let local_addr = listener.local_addr().map_err(io_err)?;
+        let update_coord = self.update_coord.clone();
 
         let state = HttpState {
-            repo_handle,
+            repo_handle: repo_handle.clone(),
             external,
             runtime_health,
+            update_coord: update_coord.clone(),
+            local_health_url: format!("http://127.0.0.1:{}/healthz", local_addr.port()),
         };
         let mut router = build_router(state);
         let ui_mode = if self.config.enable_ui {
@@ -229,7 +277,7 @@ impl Module for ControlHttpModule {
         let router = router.layer(CorsLayer::permissive());
 
         tracing::info!(
-            addr = %listener.local_addr().map_err(io_err)?,
+            addr = %local_addr,
             ui_mode,
             "control-http listening"
         );
@@ -241,6 +289,30 @@ impl Module for ControlHttpModule {
                 .await
                 .map_err(|e| FrameworkError::InvalidConfig(format!("axum serve error: {e}")))
         })?);
+
+        if self.config.update.enabled && self.config.update.check_interval_secs > 0 {
+            let coord = update_coord;
+            let repo_bg = repo_handle;
+            let period = Duration::from_secs(self.config.update.check_interval_secs.max(60));
+            self.update_timer = Some(ctx.tasks.interval(
+                IntervalSpec {
+                    period,
+                    policy: TickPolicy::SkipIfRunning,
+                },
+                Arc::new(move |_| {
+                    let coord = coord.clone();
+                    let repo_bg = repo_bg.clone();
+                    Box::pin(async move {
+                        if let Ok(lease) = repo_bg.acquire() {
+                            if let Err(err) = coord.check_latest_release(&lease, None).await {
+                                tracing::debug!(error = %err, "background GitHub release check failed");
+                            }
+                        }
+                        Ok(())
+                    })
+                }),
+            )?);
+        }
         Ok(())
     }
 }
@@ -250,6 +322,8 @@ struct HttpState {
     repo_handle: ServiceHandle<TaskFlowRepo>,
     external: ExternalEventHub,
     runtime_health: RuntimeHealthSlot,
+    update_coord: Arc<UpdateCoordinator>,
+    local_health_url: String,
 }
 
 fn build_router(state: HttpState) -> Router {
@@ -268,6 +342,26 @@ fn build_router(state: HttpState) -> Router {
         .route("/api/v1/tasks/{task_id}/migrate", post(post_migrate_task))
         .route("/api/v1/migrations", get(list_migrations))
         .route("/api/v1/migrations/{order_id}", get(get_migration))
+        // Online Version Update routes
+        .route("/api/v1/updates/status", get(get_update_status))
+        .route("/api/v1/updates/check", post(post_check_updates))
+        .route(
+            "/api/v1/updates/control/apply",
+            post(post_apply_control_update),
+        )
+        .route(
+            "/api/v1/updates/nodes/{node_id}/apply",
+            post(post_apply_node_update),
+        )
+        .route(
+            "/api/v1/updates/nodes/batch-apply",
+            post(post_batch_apply_nodes),
+        )
+        .route("/api/v1/updates/jobs", get(get_update_jobs))
+        .route(
+            "/internal/v1/updates/packages/{version}/{platform}/{role}",
+            get(internal_download_package),
+        )
         // Internal Agent -> Control routes
         .route(
             "/internal/v1/nodes/{node_id}/heartbeat",
@@ -306,7 +400,150 @@ impl IntoResponse for AppHttpError {
 }
 
 async fn healthz() -> impl IntoResponse {
-    Json(serde_json::json!({ "status": "ok" }))
+    Json(serde_json::json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+fn resolve_control_base_url(headers: &HeaderMap, fallback_health: &str) -> String {
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| *s == "https" || *s == "http")
+        .unwrap_or("http");
+    if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        let trimmed = host.trim();
+        if !trimmed.is_empty() {
+            return format!("{scheme}://{trimmed}");
+        }
+    }
+    fallback_health.trim_end_matches("/healthz").to_string()
+}
+
+async fn get_update_status(
+    State(s): State<HttpState>,
+) -> Result<Json<UpdateStatusResponse>, AppHttpError> {
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(s.update_coord.get_status(&lease).await?))
+}
+
+async fn post_check_updates(
+    State(s): State<HttpState>,
+    req_opt: Option<Json<UpdateCheckRequest>>,
+) -> Result<Json<ReleaseManifest>, AppHttpError> {
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let prerelease = req_opt.and_then(|j| j.0.prerelease);
+    Ok(Json(
+        s.update_coord
+            .check_latest_release(&lease, prerelease)
+            .await?,
+    ))
+}
+
+async fn post_apply_control_update(
+    State(s): State<HttpState>,
+    req_opt: Option<Json<TriggerControlUpdateRequest>>,
+) -> Result<(StatusCode, Json<UpdateJob>), AppHttpError> {
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let req = req_opt.map(|j| j.0).unwrap_or_default();
+    let job = s
+        .update_coord
+        .apply_control_update(&lease, req, &s.local_health_url)
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+async fn post_apply_node_update(
+    State(s): State<HttpState>,
+    Path(node_id): Path<String>,
+    headers: HeaderMap,
+    req_opt: Option<Json<TriggerNodeUpdateRequest>>,
+) -> Result<(StatusCode, Json<UpdateJob>), AppHttpError> {
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let base_url = resolve_control_base_url(&headers, &s.local_health_url);
+    let req = req_opt.map(|j| j.0).unwrap_or_default();
+    let job = s
+        .update_coord
+        .apply_node_update(&lease, &node_id, req, &base_url)
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+async fn post_batch_apply_nodes(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    req_opt: Option<Json<BatchNodeUpdateRequest>>,
+) -> Result<Json<BatchNodeUpdateResponse>, AppHttpError> {
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let base_url = resolve_control_base_url(&headers, &s.local_health_url);
+    let req = req_opt.map(|j| j.0).unwrap_or_default();
+    Ok(Json(
+        s.update_coord
+            .batch_apply_node_updates(&lease, req, &base_url)
+            .await?,
+    ))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct UpdateJobsQuery {
+    limit: Option<i64>,
+}
+
+async fn get_update_jobs(
+    State(s): State<HttpState>,
+    Query(q): Query<UpdateJobsQuery>,
+) -> Result<Json<Vec<UpdateJob>>, AppHttpError> {
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    Ok(Json(lease.list_update_jobs(limit).await?))
+}
+
+async fn internal_download_package(
+    State(s): State<HttpState>,
+    Path((version, platform, role_raw)): Path<(String, String, String)>,
+) -> Result<Response, AppHttpError> {
+    let role = UpdateRole::parse(&role_raw)
+        .ok_or_else(|| TaskFlowError::InvalidRequest(format!("invalid role {role_raw}")))?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let (bytes, filename) = s
+        .update_coord
+        .read_cached_package(&lease, &version, &platform, role)
+        .await?;
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{filename}\""),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 async fn get_overview(State(s): State<HttpState>) -> Result<Json<Value>, AppHttpError> {

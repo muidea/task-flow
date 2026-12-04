@@ -2122,6 +2122,8 @@ dependencies = [
  "clap",
  "modorch",
  "taskflow-agent-mods",
+ "taskflow-proto",
+ "taskflow-updater",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -2138,6 +2140,7 @@ dependencies = [
  "serde",
  "serde_json",
  "taskflow-proto",
+ "taskflow-updater",
  "tokio",
  "tracing",
 ]
@@ -2149,7 +2152,9 @@ dependencies = [
  "clap",
  "modorch",
  "taskflow-control-mods",
+ "taskflow-proto",
  "taskflow-storage",
+ "taskflow-updater",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -2168,6 +2173,7 @@ dependencies = [
  "taskflow-agent-mods",
  "taskflow-proto",
  "taskflow-storage",
+ "taskflow-updater",
  "tempfile",
  "tokio",
  "tower-http",
@@ -2197,6 +2203,19 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "taskflow-updater"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "taskflow-proto",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

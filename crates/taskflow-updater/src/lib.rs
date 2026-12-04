@@ -1,0 +1,972 @@
+pub mod win_service;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    cmp::Ordering,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use taskflow_proto::{HostingMode, UpdateRole};
+use tokio::{io::AsyncWriteExt, sync::Notify};
+
+pub fn current_platform() -> String {
+    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+pub fn detect_hosting_mode(
+    cli_override: Option<&str>,
+    running_as_win_service: bool,
+) -> HostingMode {
+    if let Some(raw) = cli_override.map(str::trim).filter(|s| !s.is_empty()) {
+        if !raw.eq_ignore_ascii_case("auto") {
+            if let Some(mode) = HostingMode::parse(raw) {
+                return mode;
+            }
+        }
+    }
+    if let Ok(env_val) = std::env::var("TASKFLOW_HOSTING_MODE") {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
+            if let Some(mode) = HostingMode::parse(trimmed) {
+                return mode;
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    if running_as_win_service {
+        return HostingMode::WinService;
+    }
+
+    #[cfg(not(windows))]
+    let _ = running_as_win_service;
+
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("INVOCATION_ID").is_some() || std::env::var_os("NOTIFY_SOCKET").is_some() {
+        return HostingMode::Systemd;
+    }
+
+    HostingMode::Manual
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSemver {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Option<String>,
+}
+
+fn parse_semver(raw: &str) -> Option<ParsedSemver> {
+    let clean = raw.trim().trim_start_matches('v').trim_start_matches('V');
+    let (core, pre) = match clean.split_once('-') {
+        Some((c, p)) => (c, Some(p.to_string())),
+        None => (clean, None),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    Some(ParsedSemver {
+        major,
+        minor,
+        patch,
+        pre,
+    })
+}
+
+pub fn compare_semver(a: &str, b: &str) -> Ordering {
+    match (parse_semver(a), parse_semver(b)) {
+        (Some(pa), Some(pb)) => {
+            match (pa.major, pa.minor, pa.patch).cmp(&(pb.major, pb.minor, pb.patch)) {
+                Ordering::Equal => match (&pa.pre, &pb.pre) {
+                    (None, None) => Ordering::Equal,
+                    (None, Some(_)) => Ordering::Greater,
+                    (Some(_), None) => Ordering::Less,
+                    (Some(x), Some(y)) => x.cmp(y),
+                },
+                other => other,
+            }
+        }
+        _ => a.trim().cmp(b.trim()),
+    }
+}
+
+pub fn is_newer_version(current: &str, candidate: &str) -> bool {
+    compare_semver(candidate, current) == Ordering::Greater
+}
+
+pub fn sha256_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex_encode(&hasher.finalize())
+}
+
+pub fn sha256_file(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)
+        .map_err(|e| format!("failed opening {}: {e}", path.to_string_lossy()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("failed reading {}: {e}", path.to_string_lossy()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_encode(&hasher.finalize()))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+pub async fn download_and_verify(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    expected_sha256: &str,
+    expected_size: Option<u64>,
+) -> Result<u64, String> {
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| format!("create dir failed: {e}"))?;
+        }
+    }
+
+    let tmp_path = dest.with_extension("part");
+    if tmp_path.exists() {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+    }
+
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("download {url} failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("download {url} returned HTTP {}", resp.status()));
+    }
+
+    let mut file = tokio::fs::File::create(&tmp_path)
+        .await
+        .map_err(|e| format!("create temp file failed: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+
+    let mut resp = resp;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("stream chunk failed: {e}"))?
+    {
+        total = total.saturating_add(chunk.len() as u64);
+        hasher.update(&chunk);
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| format!("write temp file failed: {e}"))?;
+    }
+    file.flush()
+        .await
+        .map_err(|e| format!("flush temp file failed: {e}"))?;
+    drop(file);
+
+    if let Some(exp_sz) = expected_size.filter(|&s| s > 0) {
+        if total != exp_sz {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(format!(
+                "size mismatch for {url}: expected {exp_sz} bytes, got {total}"
+            ));
+        }
+    }
+
+    let actual_sha = hex_encode(&hasher.finalize());
+    let expected_norm = expected_sha256.trim().to_ascii_lowercase();
+    if expected_norm.is_empty() {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(format!("missing expected sha256 checksum for {url}"));
+    }
+    if actual_sha != expected_norm {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(format!(
+            "sha256 mismatch for {url}: expected {expected_norm}, got {actual_sha}"
+        ));
+    }
+
+    if dest.exists() {
+        let _ = tokio::fs::remove_file(dest).await;
+    }
+    tokio::fs::rename(&tmp_path, dest)
+        .await
+        .map_err(|e| format!("rename staged binary failed: {e}"))?;
+    Ok(total)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingVerifyState {
+    pub job_id: String,
+    pub role: UpdateRole,
+    pub from_version: String,
+    pub to_version: String,
+    pub exe_path: String,
+    pub backup_path: String,
+    pub hosting_mode: HostingMode,
+    pub attempts: u32,
+}
+
+fn pending_verify_file(state_dir: &Path) -> PathBuf {
+    state_dir.join("pending-verify.json")
+}
+
+pub fn write_pending_verify(state_dir: &Path, state: &PendingVerifyState) -> Result<(), String> {
+    std::fs::create_dir_all(state_dir)
+        .map_err(|e| format!("create update state dir failed: {e}"))?;
+    let json = serde_json::to_string_pretty(state)
+        .map_err(|e| format!("serialize pending-verify failed: {e}"))?;
+    std::fs::write(pending_verify_file(state_dir), json)
+        .map_err(|e| format!("write pending-verify failed: {e}"))
+}
+
+pub fn read_pending_verify(state_dir: &Path) -> Option<PendingVerifyState> {
+    let text = std::fs::read_to_string(pending_verify_file(state_dir)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupVerifyOutcome {
+    None,
+    Verified(PendingVerifyState),
+    RolledBack(PendingVerifyState),
+}
+
+/// Reconciles `pending-verify.json` on startup after initialization succeeds.
+/// Recognizes both forward upgrade verification (`running_version == to_version`)
+/// and watchdog/external rollback recovery (`running_version == from_version`).
+pub fn reconcile_startup_verify(
+    state_dir: &Path,
+    running_version: &str,
+) -> Result<StartupVerifyOutcome, String> {
+    let Some(state) = read_pending_verify(state_dir) else {
+        cleanup_old_exe_beside_current();
+        return Ok(StartupVerifyOutcome::None);
+    };
+
+    if state.to_version == running_version {
+        let _ = std::fs::remove_file(pending_verify_file(state_dir));
+        cleanup_old_exe_beside_current();
+        Ok(StartupVerifyOutcome::Verified(state))
+    } else if state.from_version == running_version {
+        let _ = std::fs::remove_file(pending_verify_file(state_dir));
+        cleanup_old_exe_beside_current();
+        Ok(StartupVerifyOutcome::RolledBack(state))
+    } else {
+        Ok(StartupVerifyOutcome::None)
+    }
+}
+
+/// Called after the newly started process completes startup initialization cleanly.
+/// Returns `Some(PendingVerifyState)` if this startup closed a pending upgrade verification.
+pub fn mark_startup_verified(
+    state_dir: &Path,
+    running_version: &str,
+) -> Result<Option<PendingVerifyState>, String> {
+    match reconcile_startup_verify(state_dir, running_version)? {
+        StartupVerifyOutcome::Verified(state) => Ok(Some(state)),
+        StartupVerifyOutcome::RolledBack(_) | StartupVerifyOutcome::None => Ok(None),
+    }
+}
+
+/// Called if startup fails while a `pending-verify.json` file matches `running_version`.
+/// Restores the backed-up binary so the supervisor or user can cleanly boot the previous version.
+pub fn rollback_on_startup_failure(
+    state_dir: &Path,
+    running_version: &str,
+) -> Result<Option<PendingVerifyState>, String> {
+    let Some(state) = read_pending_verify(state_dir) else {
+        return Ok(None);
+    };
+    if state.to_version != running_version {
+        return Ok(None);
+    }
+
+    let backup = PathBuf::from(&state.backup_path);
+    let exe = PathBuf::from(&state.exe_path);
+    if !backup.is_file() {
+        return Err(format!(
+            "cannot rollback {}: backup file {} missing",
+            running_version, state.backup_path
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let swap_tmp = exe.with_extension("rollback_swap");
+        if swap_tmp.exists() {
+            let _ = std::fs::remove_file(&swap_tmp);
+        }
+        std::fs::copy(&backup, &swap_tmp).map_err(|e| format!("rollback copy failed: {e}"))?;
+        let mut perms = std::fs::metadata(&swap_tmp)
+            .map_err(|e| e.to_string())?
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&swap_tmp, perms)
+            .map_err(|e| format!("rollback chmod 755 failed: {e}"))?;
+        std::fs::rename(&swap_tmp, &exe).map_err(|e| format!("rollback rename failed: {e}"))?;
+    }
+
+    #[cfg(windows)]
+    {
+        let failed_path = exe.with_extension("failed");
+        if failed_path.exists() {
+            let _ = std::fs::remove_file(&failed_path);
+        }
+        let _ = std::fs::rename(&exe, &failed_path);
+        std::fs::copy(&backup, &exe).map_err(|e| format!("rollback copy failed: {e}"))?;
+    }
+
+    let _ = std::fs::remove_file(pending_verify_file(state_dir));
+    Ok(Some(state))
+}
+
+fn cleanup_old_exe_beside_current() {
+    if let Ok(exe) = std::env::current_exe() {
+        let old = exe.with_extension("old");
+        if old.is_file() {
+            let _ = std::fs::remove_file(&old);
+        }
+    }
+    #[cfg(windows)]
+    {
+        let tmp = std::env::temp_dir();
+        if let Ok(entries) = std::fs::read_dir(&tmp) {
+            let now = SystemTime::now();
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with("taskflow-updater-") && name_str.ends_with(".exe") {
+                    if let Ok(meta) = entry.metadata() {
+                        if let Ok(modified) = meta.modified() {
+                            if now
+                                .duration_since(modified)
+                                .is_ok_and(|age| age > Duration::from_secs(60))
+                            {
+                                let _ = std::fs::remove_file(entry.path());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum PendingRestartPlan {
+    SystemdExit,
+    LinuxManualExec {
+        exe: PathBuf,
+        args: Vec<std::ffi::OsString>,
+    },
+    WindowsWatchdogSpawned,
+}
+
+#[derive(Default)]
+pub struct RestartTrigger {
+    notify: Notify,
+    plan: Mutex<Option<PendingRestartPlan>>,
+}
+
+impl RestartTrigger {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn trigger(&self, plan: PendingRestartPlan) {
+        *self.plan.lock().unwrap() = Some(plan);
+        self.notify.notify_waiters();
+    }
+
+    pub async fn notified(&self) {
+        self.notify.notified().await;
+    }
+
+    pub fn take_plan(&self) -> Option<PendingRestartPlan> {
+        self.plan.lock().unwrap().take()
+    }
+}
+
+pub fn execute_post_shutdown_restart(plan: PendingRestartPlan) -> Result<(), String> {
+    match plan {
+        PendingRestartPlan::SystemdExit => {
+            tracing::info!("systemd hosting mode: exiting with code 0 for supervisor restart");
+            Ok(())
+        }
+        PendingRestartPlan::WindowsWatchdogSpawned => {
+            tracing::info!("windows watchdog spawned: exiting old process so updater can complete");
+            Ok(())
+        }
+        PendingRestartPlan::LinuxManualExec { exe, args } => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                tracing::info!(exe = %exe.display(), "executing updated binary in-place via exec");
+                let mut cmd = std::process::Command::new(&exe);
+                if args.len() > 1 {
+                    cmd.args(&args[1..]);
+                }
+                let err = cmd.exec();
+                Err(format!("exec {} failed: {err}", exe.display()))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (exe, args);
+                Ok(())
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn stage_and_swap_binary(
+    staged_path: &Path,
+    backup_dir: &Path,
+    state_dir: &Path,
+    job_id: &str,
+    role: UpdateRole,
+    from_version: &str,
+    to_version: &str,
+    hosting_mode: HostingMode,
+    health_url: &str,
+    service_name: Option<&str>,
+) -> Result<(PathBuf, PendingRestartPlan), String> {
+    if !staged_path.is_file() {
+        return Err(format!(
+            "staged binary {} does not exist",
+            staged_path.to_string_lossy()
+        ));
+    }
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("failed resolving current_exe: {e}"))?;
+
+    std::fs::create_dir_all(backup_dir).map_err(|e| format!("failed creating backup dir: {e}"))?;
+    std::fs::create_dir_all(state_dir).map_err(|e| format!("failed creating state dir: {e}"))?;
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let bin_name = current_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("taskflow");
+    let backup_path = backup_dir.join(format!("{bin_name}.v{from_version}.{stamp}.bak"));
+    std::fs::copy(&current_exe, &backup_path)
+        .map_err(|e| format!("failed backing up current binary: {e}"))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = (health_url, service_name);
+        let mut perms = std::fs::metadata(staged_path)
+            .map_err(|e| e.to_string())?
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(staged_path, perms)
+            .map_err(|e| format!("chmod 755 failed: {e}"))?;
+
+        let swap_tmp = current_exe.with_extension("staging_swap");
+        if swap_tmp.exists() {
+            let _ = std::fs::remove_file(&swap_tmp);
+        }
+        std::fs::copy(staged_path, &swap_tmp)
+            .map_err(|e| format!("copy staged to exe dir failed: {e}"))?;
+        let mut swap_perms = std::fs::metadata(&swap_tmp)
+            .map_err(|e| e.to_string())?
+            .permissions();
+        swap_perms.set_mode(0o755);
+        std::fs::set_permissions(&swap_tmp, swap_perms)
+            .map_err(|e| format!("chmod swap_tmp failed: {e}"))?;
+        std::fs::rename(&swap_tmp, &current_exe)
+            .map_err(|e| format!("atomic rename swap failed: {e}"))?;
+
+        write_pending_verify(
+            state_dir,
+            &PendingVerifyState {
+                job_id: job_id.to_string(),
+                role,
+                from_version: from_version.to_string(),
+                to_version: to_version.to_string(),
+                exe_path: current_exe.to_string_lossy().to_string(),
+                backup_path: backup_path.to_string_lossy().to_string(),
+                hosting_mode,
+                attempts: 0,
+            },
+        )?;
+
+        let plan = match hosting_mode {
+            HostingMode::Systemd => PendingRestartPlan::SystemdExit,
+            HostingMode::Manual | HostingMode::WinService => PendingRestartPlan::LinuxManualExec {
+                exe: current_exe,
+                args: std::env::args_os().collect(),
+            },
+        };
+        Ok((backup_path, plan))
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+        // Basic PE header verification ("MZ").
+        let head = std::fs::read(staged_path)
+            .map(|b| b.starts_with(b"MZ"))
+            .unwrap_or(false);
+        if !head {
+            return Err("staged Windows executable missing PE MZ header".to_string());
+        }
+
+        let old_exe = current_exe.with_extension("old");
+        if old_exe.exists() {
+            let _ = std::fs::remove_file(&old_exe);
+        }
+        std::fs::rename(&current_exe, &old_exe)
+            .map_err(|e| format!("rename running exe to .old failed: {e}"))?;
+
+        if let Err(err) = std::fs::copy(staged_path, &current_exe) {
+            let _ = std::fs::rename(&old_exe, &current_exe);
+            return Err(format!("copy staged binary to target exe failed: {err}"));
+        }
+
+        let pid = std::process::id();
+        let helper_exe = std::env::temp_dir().join(format!("taskflow-updater-{pid}.exe"));
+        std::fs::copy(&old_exe, &helper_exe)
+            .map_err(|e| format!("copy helper watchdog exe failed: {e}"))?;
+
+        let raw_args: Vec<String> = std::env::args()
+            .skip(1)
+            .filter(|a| a != "--complete-update")
+            .collect();
+        let args_json = serde_json::to_string(&raw_args).unwrap_or_else(|_| "[]".into());
+        let cwd = std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .to_string_lossy()
+            .to_string();
+
+        write_pending_verify(
+            state_dir,
+            &PendingVerifyState {
+                job_id: job_id.to_string(),
+                role,
+                from_version: from_version.to_string(),
+                to_version: to_version.to_string(),
+                exe_path: current_exe.to_string_lossy().to_string(),
+                backup_path: backup_path.to_string_lossy().to_string(),
+                hosting_mode,
+                attempts: 0,
+            },
+        )?;
+
+        let mut cmd = std::process::Command::new(&helper_exe);
+        cmd.arg("--complete-update")
+            .arg("--old-pid")
+            .arg(pid.to_string())
+            .arg("--mode")
+            .arg(hosting_mode.as_str())
+            .arg("--exe-path")
+            .arg(&current_exe)
+            .arg("--old-path")
+            .arg(&old_exe)
+            .arg("--work-dir")
+            .arg(&cwd)
+            .arg("--health-url")
+            .arg(health_url)
+            .arg("--args-json")
+            .arg(&args_json)
+            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+
+        if let Some(svc) = service_name {
+            cmd.arg("--service-name").arg(svc);
+        }
+
+        if let Err(err) = cmd.spawn() {
+            let _ = std::fs::remove_file(&current_exe);
+            let _ = std::fs::rename(&old_exe, &current_exe);
+            return Err(format!("failed spawning update watchdog: {err}"));
+        }
+
+        Ok((backup_path, PendingRestartPlan::WindowsWatchdogSpawned))
+    }
+}
+
+pub fn run_complete_update_watchdog(args: &[String]) -> Result<(), String> {
+    let mut old_pid: Option<u32> = None;
+    let mut mode = HostingMode::Manual;
+    let mut exe_path: Option<PathBuf> = None;
+    let mut old_path: Option<PathBuf> = None;
+    let mut work_dir: Option<PathBuf> = None;
+    let mut health_url: Option<String> = None;
+    let mut service_name: Option<String> = None;
+    let mut args_json = "[]".to_string();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--old-pid" => {
+                i += 1;
+                old_pid = args.get(i).and_then(|s| s.parse::<u32>().ok());
+            }
+            "--mode" => {
+                i += 1;
+                if let Some(m) = args.get(i).and_then(|s| HostingMode::parse(s)) {
+                    mode = m;
+                }
+            }
+            "--exe-path" => {
+                i += 1;
+                exe_path = args.get(i).map(PathBuf::from);
+            }
+            "--old-path" => {
+                i += 1;
+                old_path = args.get(i).map(PathBuf::from);
+            }
+            "--work-dir" => {
+                i += 1;
+                work_dir = args.get(i).map(PathBuf::from);
+            }
+            "--health-url" => {
+                i += 1;
+                health_url = args.get(i).cloned();
+            }
+            "--service-name" => {
+                i += 1;
+                service_name = args.get(i).cloned();
+            }
+            "--args-json" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    args_json = v.clone();
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let exe = exe_path.ok_or_else(|| "missing --exe-path".to_string())?;
+    let old = old_path.ok_or_else(|| "missing --old-path".to_string())?;
+    let dir = work_dir.unwrap_or_else(|| PathBuf::from("."));
+    let child_args: Vec<String> = serde_json::from_str(&args_json).unwrap_or_default();
+
+    if let Some(pid) = old_pid {
+        wait_for_pid_exit(pid, Duration::from_secs(35));
+    } else {
+        std::thread::sleep(Duration::from_secs(2));
+    }
+
+    let start_res = start_target(mode, &exe, &dir, &child_args, service_name.as_deref());
+    let healthy = if start_res.is_ok() {
+        match &health_url {
+            Some(url) => poll_healthz(url, Duration::from_secs(25)),
+            None => true,
+        }
+    } else {
+        false
+    };
+
+    if !healthy {
+        if mode == HostingMode::WinService {
+            if let Some(svc) = service_name.as_deref() {
+                let _ = std::process::Command::new("sc.exe")
+                    .args(["stop", svc])
+                    .status();
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        }
+        let failed = exe.with_extension("failed");
+        let _ = std::fs::remove_file(&failed);
+        let _ = std::fs::rename(&exe, &failed);
+        let _ = std::fs::rename(&old, &exe);
+        let _ = start_target(mode, &exe, &dir, &child_args, service_name.as_deref());
+        return Err("new version failed health check; rolled back to previous binary".to_string());
+    }
+
+    let _ = std::fs::remove_file(&old);
+    Ok(())
+}
+
+fn start_target(
+    mode: HostingMode,
+    exe: &Path,
+    work_dir: &Path,
+    child_args: &[String],
+    service_name: Option<&str>,
+) -> Result<(), String> {
+    if mode == HostingMode::WinService {
+        let svc =
+            service_name.ok_or_else(|| "missing --service-name for win-service".to_string())?;
+        for _ in 0..10 {
+            let out = std::process::Command::new("sc.exe")
+                .args(["start", svc])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if out.status.success() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        return Err(format!("sc.exe start {svc} failed"));
+    }
+
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(child_args).current_dir(work_dir);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("failed launching {}: {e}", exe.display()))
+}
+
+fn poll_healthz(url: &str, timeout: Duration) -> bool {
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return false;
+    };
+    rt.block_on(async move {
+        let Ok(client) = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+        else {
+            return false;
+        };
+        let deadline = tokio::time::Instant::now() + timeout;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(resp) = client.get(url).send().await {
+                if resp.status().is_success() {
+                    return true;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        false
+    })
+}
+
+#[cfg(windows)]
+fn wait_for_pid_exit(pid: u32, timeout: Duration) {
+    use std::ffi::c_void;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut c_void;
+        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    unsafe {
+        let handle = OpenProcess(SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            std::thread::sleep(Duration::from_secs(1));
+            return;
+        }
+        let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+        let _ = WaitForSingleObject(handle, ms);
+        let _ = CloseHandle(handle);
+    }
+}
+
+#[cfg(not(windows))]
+fn wait_for_pid_exit(_pid: u32, timeout: Duration) {
+    std::thread::sleep(timeout.min(Duration::from_secs(2)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_comparison_handles_tags_and_prereleases() {
+        assert!(is_newer_version("0.1.0", "0.2.0"));
+        assert!(is_newer_version("v0.1.0", "v0.1.1"));
+        assert!(is_newer_version("0.2.0-rc.1", "0.2.0"));
+        assert!(!is_newer_version("0.2.0", "0.2.0"));
+        assert!(!is_newer_version("0.2.0", "0.1.9"));
+    }
+
+    #[test]
+    fn detect_hosting_mode_respects_override() {
+        assert_eq!(
+            detect_hosting_mode(Some("systemd"), false),
+            HostingMode::Systemd
+        );
+        assert_eq!(
+            detect_hosting_mode(Some("win-service"), false),
+            HostingMode::WinService
+        );
+        assert_eq!(
+            detect_hosting_mode(Some("manual"), true),
+            HostingMode::Manual
+        );
+    }
+
+    #[tokio::test]
+    async fn download_and_verify_checks_sha256_and_rejects_tamper() {
+        let dir = std::env::temp_dir().join(format!("tf-updater-dl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let payload = b"hello taskflow update binary payload";
+        let expected_sha = sha256_bytes(payload);
+
+        // Spin up local TCP HTTP listener returning payload.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bytes_vec = payload.to_vec();
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes_vec.len()
+                );
+                sock.write_all(hdr.as_bytes()).await.unwrap();
+                sock.write_all(&bytes_vec).await.unwrap();
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/bin");
+
+        let ok_dest = dir.join("ok.bin");
+        let n = download_and_verify(
+            &client,
+            &url,
+            &ok_dest,
+            &expected_sha,
+            Some(payload.len() as u64),
+        )
+        .await
+        .unwrap();
+        assert_eq!(n, payload.len() as u64);
+        assert_eq!(sha256_file(&ok_dest).unwrap(), expected_sha);
+
+        let bad_dest = dir.join("bad.bin");
+        let err = download_and_verify(
+            &client,
+            &url,
+            &bad_dest,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("sha256 mismatch"));
+        assert!(!bad_dest.exists());
+
+        let empty_sha_err = download_and_verify(&client, &url, &bad_dest, "   ", None)
+            .await
+            .unwrap_err();
+        assert!(empty_sha_err.contains("missing expected sha256"));
+        assert!(!bad_dest.exists());
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_verify_rollback_restores_backup_binary() {
+        let dir = std::env::temp_dir().join(format!("tf-updater-rb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let exe = dir.join("app.bin");
+        let backup = dir.join("app.v0.1.0.bak");
+        std::fs::write(&exe, b"broken-v0.2.0").unwrap();
+        std::fs::write(&backup, b"good-v0.1.0").unwrap();
+
+        write_pending_verify(
+            &dir,
+            &PendingVerifyState {
+                job_id: "UPD-1".into(),
+                role: UpdateRole::Control,
+                from_version: "0.1.0".into(),
+                to_version: "0.2.0".into(),
+                exe_path: exe.to_string_lossy().to_string(),
+                backup_path: backup.to_string_lossy().to_string(),
+                hosting_mode: HostingMode::Manual,
+                attempts: 0,
+            },
+        )
+        .unwrap();
+
+        let rolled = rollback_on_startup_failure(&dir, "0.2.0").unwrap().unwrap();
+        assert_eq!(rolled.from_version, "0.1.0");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"good-v0.1.0");
+        assert!(read_pending_verify(&dir).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_startup_verify_detects_verified_and_rolled_back() {
+        let dir = std::env::temp_dir().join(format!("tf-updater-rc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let state = PendingVerifyState {
+            job_id: "UPD-2".into(),
+            role: UpdateRole::Control,
+            from_version: "0.1.0".into(),
+            to_version: "0.2.0".into(),
+            exe_path: dir.join("ctrl").to_string_lossy().to_string(),
+            backup_path: dir.join("ctrl.bak").to_string_lossy().to_string(),
+            hosting_mode: HostingMode::Manual,
+            attempts: 0,
+        };
+
+        write_pending_verify(&dir, &state).unwrap();
+        assert_eq!(
+            reconcile_startup_verify(&dir, "0.2.0").unwrap(),
+            StartupVerifyOutcome::Verified(state.clone())
+        );
+        assert!(read_pending_verify(&dir).is_none());
+
+        write_pending_verify(&dir, &state).unwrap();
+        assert_eq!(
+            reconcile_startup_verify(&dir, "0.1.0").unwrap(),
+            StartupVerifyOutcome::RolledBack(state)
+        );
+        assert!(read_pending_verify(&dir).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

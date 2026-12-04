@@ -119,4 +119,40 @@ export class TaskFlowApiClient {
   getMigrations() {
     return this._request('/migrations');
   }
+
+  getUpdateStatus() {
+    return this._request('/updates/status');
+  }
+
+  checkUpdates(payload = {}) {
+    return this._request('/updates/check', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  triggerControlUpdate(payload = {}) {
+    return this._request('/updates/control/apply', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  triggerNodeUpdate(nodeId, payload = {}) {
+    return this._request(`/updates/nodes/${encodeURIComponent(nodeId)}/apply`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  triggerBatchNodeUpdate(payload = {}) {
+    return this._request('/updates/nodes/batch-apply', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  listUpdateJobs(limit = 50) {
+    return this._request(`/updates/jobs?limit=${encodeURIComponent(String(limit))}`);
+  }
 }

@@ -70,6 +70,33 @@ const REASON_META = {
   FINAL_COMPLETE: '执行完成',
 };
 
+const HOSTING_META = {
+  SYSTEMD: { label: 'systemd', cls: 'bg-sky-50 text-sky-700 border-sky-200' },
+  WIN_SERVICE: { label: 'Windows 服务', cls: 'bg-violet-50 text-violet-700 border-violet-200' },
+  MANUAL: { label: '手动启动', cls: 'bg-slate-100 text-slate-700 border-slate-200' },
+};
+
+const UPDATE_JOB_META = {
+  PENDING: { label: '排队中', cls: 'bg-slate-100 text-slate-700 border-slate-200' },
+  DOWNLOADING: { label: '下载校验中', cls: 'bg-sky-50 text-sky-700 border-sky-200' },
+  VERIFYING: { label: '启动自检中', cls: 'bg-cyan-50 text-cyan-700 border-cyan-200' },
+  DRAINING: { label: '排空准备中', cls: 'bg-amber-50 text-amber-700 border-amber-200' },
+  APPLYING: { label: '替换二进制中', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+  RESTARTING: { label: '重启上线中', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+  SUCCEEDED: { label: '升级成功', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+  ROLLED_BACK: { label: '已自动回滚', cls: 'bg-orange-50 text-orange-700 border-orange-200' },
+  FAILED: { label: '升级失败', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
+};
+
+function hostingBadgeHtml(mode) {
+  const key = String(mode || 'manual')
+    .trim()
+    .toUpperCase()
+    .replace(/-/g, '_');
+  const hm = HOSTING_META[key] || { label: mode || '手动启动', cls: 'bg-slate-100 text-slate-700 border-slate-200' };
+  return `<span class="px-2 py-0.5 rounded border text-[10px] font-medium ${hm.cls}">${esc(hm.label)}</span>`;
+}
+
 const TAB_HEADERS = {
   overview: {
     title: '监控总览',
@@ -96,6 +123,9 @@ const state = {
   onboardTab: 'auto',
   osCmdMode: 'windows',
   openHostNodeId: null,
+  updateStatus: null,
+  updateDrawerOpen: false,
+  checkingUpdates: false,
   overview: null,
   nodes: [],
   tasks: [],
@@ -301,12 +331,13 @@ async function refreshData() {
     const nodeId = document.getElementById('filter-node')?.value || 'all';
     const q = document.getElementById('filter-q')?.value || '';
 
-    const [overview, nodes, tasks, allTasks, migrations] = await Promise.all([
+    const [overview, nodes, tasks, allTasks, migrations, updateStatus] = await Promise.all([
       api.getOverview(),
       api.getNodes(),
       api.getTasks({ status, priority, node_id: nodeId, q }),
       api.getTasks(),
       api.getMigrations(),
+      api.getUpdateStatus().catch(() => null),
     ]);
 
     state.overview = overview;
@@ -314,6 +345,9 @@ async function refreshData() {
     state.tasks = tasks;
     state.allTasks = allTasks;
     state.migrations = migrations;
+    if (updateStatus) {
+      state.updateStatus = updateStatus;
+    }
 
     const conn = document.getElementById('conn-badge');
     if (conn) {
@@ -340,10 +374,14 @@ function render() {
   renderOverview();
   renderNodeSelectors();
   renderTasks();
+  renderUpdateStrip();
   renderTopology();
   renderMigrations();
   if (state.openHostNodeId) {
     renderHostDrawer(state.openHostNodeId);
+  }
+  if (state.updateDrawerOpen) {
+    renderUpdateDrawer();
   }
   bindDynamicDragAndDrop();
 }
@@ -574,6 +612,74 @@ function renderTasks() {
   }
 }
 
+function renderUpdateStrip() {
+  const el = document.getElementById('cluster-update-strip');
+  if (!el) return;
+  const us = state.updateStatus;
+  if (!us) {
+    el.innerHTML = `
+      <div class="flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div class="flex items-center gap-2 text-slate-600">
+          <span class="font-semibold text-slate-900">版本与在线升级</span>
+          <span class="text-slate-400">正在同步集群版本信息...</span>
+        </div>
+        <button data-action="check-updates" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 font-medium">检查更新</button>
+      </div>
+    `;
+    return;
+  }
+
+  const latest = us.latest_release;
+  const latestLabel = latest
+    ? `<span class="badge-mono font-semibold text-indigo-700">v${esc(latest.version)}</span>${latest.prerelease ? ' <span class="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 text-[10px]">预发布</span>' : ''}`
+    : '<span class="text-slate-400">尚未拉取 Release 缓存</span>';
+  const idleUpgradeable = (us.nodes || []).filter(n => n.update_available && n.can_upgrade && !n.active_job);
+  const outdatedTotal = (us.nodes || []).filter(n => n.update_available).length;
+  const ctrlActive = us.control_active_job;
+  const ctrlJobMeta = ctrlActive
+    ? (UPDATE_JOB_META[ctrlActive.status] || { label: ctrlActive.status, cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' })
+    : null;
+  const canUpgradeCtrl = Boolean(us.control_update_available && us.control_active_migrations === 0 && !ctrlActive);
+  const ctrlBtnTitle = !us.control_update_available
+    ? 'Control 已是最新版本'
+    : us.control_active_migrations > 0
+      ? `仍有 ${us.control_active_migrations} 个进行中的迁移订单，请稍后升级`
+      : ctrlActive
+        ? `升级任务 ${ctrlActive.job_id} 进行中`
+        : '执行 SQLite 备份并重启升级 Control';
+
+  el.innerHTML = `
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div class="flex flex-wrap items-center gap-2.5 text-xs">
+        <span class="font-bold text-slate-900">集群版本与在线升级</span>
+        <span class="px-2 py-0.5 rounded-lg bg-slate-100 text-slate-700 border border-slate-200 badge-mono">
+          Control v${esc(us.control_version)} (${esc(us.control_platform)})
+        </span>
+        ${hostingBadgeHtml(us.control_hosting_mode)}
+        ${ctrlJobMeta ? `<span class="px-2 py-0.5 rounded-full border text-[11px] font-semibold ${ctrlJobMeta.cls}">Control: ${esc(ctrlJobMeta.label)}</span>` : ''}
+        <span class="text-slate-300">|</span>
+        <span class="text-slate-600">GitHub 最新: ${latestLabel}</span>
+        ${outdatedTotal > 0 ? `<span class="px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 text-[11px]">待升级节点 ${outdatedTotal} 台（空闲可升 ${idleUpgradeable.length} 台）</span>` : (latest ? '<span class="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px]">全部节点已是最新</span>' : '')}
+        ${us.last_checked_at ? `<span class="text-[11px] text-slate-400">检查于 ${esc(us.last_checked_at)}</span>` : ''}
+      </div>
+      <div class="flex flex-wrap items-center gap-2 text-xs">
+        <button data-action="check-updates" type="button" ${state.checkingUpdates ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 font-medium disabled:opacity-50">
+          ${state.checkingUpdates ? '检查中...' : '检查更新'}
+        </button>
+        <button data-action="upgrade-control" type="button" ${canUpgradeCtrl ? '' : 'disabled'} title="${esc(ctrlBtnTitle)}" class="px-3 py-1.5 rounded-lg font-medium ${canUpgradeCtrl ? 'bg-indigo-600 text-white hover:bg-indigo-700' : 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed'}">
+          ${us.control_update_available && latest ? `升级 Control -> v${esc(latest.version)}` : 'Control 已最新'}
+        </button>
+        <button data-action="upgrade-idle-nodes" type="button" ${idleUpgradeable.length > 0 ? '' : 'disabled'} class="px-3 py-1.5 rounded-lg font-medium ${idleUpgradeable.length > 0 ? 'bg-emerald-600 text-white hover:bg-emerald-700' : 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed'}">
+          升级全部空闲节点 (${idleUpgradeable.length})
+        </button>
+        <button data-action="open-update-drawer" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 font-medium">
+          更新记录 (${(us.recent_jobs || []).length})
+        </button>
+      </div>
+    </div>
+  `;
+}
+
 function renderTopology() {
   const poolTasks = state.allTasks.filter(t => !t.assigned_node_id && !['COMPLETED'].includes(t.status));
   document.getElementById('pool-count').textContent = `${poolTasks.length} 个待派发任务`;
@@ -591,6 +697,9 @@ function renderTopology() {
     </div>
   `).join('') || '<div class="col-span-full text-xs text-slate-400 py-3 text-center border border-dashed rounded-xl">待调度任务池为空</div>';
 
+  const updateNodeMap = new Map((state.updateStatus?.nodes || []).map(u => [u.node_id, u]));
+  const latestVersion = state.updateStatus?.latest_release?.version || null;
+
   document.getElementById('nodes-grid').innerHTML = state.nodes.map(n => {
     const hosted = state.allTasks.filter(t => t.assigned_node_id === n.node_id);
     const slotPct = Math.min(100, Math.round((n.used_slots / Math.max(1, n.max_slots)) * 100));
@@ -602,6 +711,32 @@ function renderTopology() {
     const cpuArch = hi.cpu_cores ? `${hi.cpu_cores} vCPU · ${hi.arch || '--'}` : (hi.arch || 'CPU 待采集');
     const memTotal = formatMemoryMb(hi.mem_total_mb);
     const primaryIp = Array.isArray(hi.ip_addresses) && hi.ip_addresses.length ? hi.ip_addresses[0] : '';
+    const upd = updateNodeMap.get(n.node_id);
+    const hostingMode = upd?.hosting_mode || hi.hosting_mode || 'MANUAL';
+    const currentVer = upd?.current_version || hi.agent_version || '';
+    const updJob = upd?.active_job || null;
+    const updJobMeta = updJob
+      ? (UPDATE_JOB_META[updJob.status] || { label: updJob.status, cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' })
+      : null;
+
+    let upgradeControlHtml = '';
+    if (updJobMeta) {
+      upgradeControlHtml = `<span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${updJobMeta.cls}">${esc(updJobMeta.label)} (${esc(updJob.job_id)})</span>`;
+    } else if (upd?.update_available && latestVersion) {
+      if (upd.can_upgrade) {
+        upgradeControlHtml = `<button data-action="upgrade-node" data-id="${esc(n.node_id)}" type="button" class="px-2.5 py-1 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 text-[11px] font-medium">升级 Agent -> v${esc(latestVersion)}</button>`;
+      } else {
+        const reason = upd.block_reason || `节点仍在托管 ${upd.hosted_task_count} 个任务，请先排空`;
+        upgradeControlHtml = `
+          <button disabled type="button" title="${esc(reason)}" class="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-400 border border-slate-200 text-[11px] cursor-not-allowed">
+            需先排空 (${upd.hosted_task_count})
+          </button>
+          ${n.admin_status !== 'DRAINING' && upd.hosted_task_count > 0 ? `<button data-action="drain-node" data-id="${esc(n.node_id)}" type="button" class="px-2 py-1 rounded-lg border border-amber-300 bg-amber-50 text-amber-700 hover:bg-amber-100 text-[11px] font-medium">置为排空</button>` : ''}
+        `;
+      }
+    } else if (latestVersion && currentVer) {
+      upgradeControlHtml = '<span class="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px]">版本已最新</span>';
+    }
 
     return `
       <div data-drop-node="${esc(n.node_id)}" class="node-dropzone bg-white rounded-2xl p-4 border-2 border-slate-200 shadow-sm space-y-3 flex flex-col">
@@ -635,8 +770,11 @@ function renderTopology() {
           <span class="px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-700">⚙ ${esc(cpuArch)}</span>
           <span class="px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-700">💾 RAM ${esc(memTotal)}</span>
           ${primaryIp ? `<span class="badge-mono px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-700">🌐 ${esc(primaryIp)}</span>` : ''}
-          ${hi.agent_version ? `<span class="badge-mono px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-500">Agent v${esc(hi.agent_version)}</span>` : ''}
+          ${currentVer ? `<span class="badge-mono px-2 py-0.5 rounded bg-white border ${upd?.update_available ? 'border-amber-300 text-amber-700 bg-amber-50' : 'border-slate-200 text-slate-500'}">Agent v${esc(currentVer)}${upd?.update_available && latestVersion ? ` -> v${esc(latestVersion)}` : ''}</span>` : ''}
+          ${hostingBadgeHtml(hostingMode)}
         </div>
+
+        ${upgradeControlHtml ? `<div class="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-slate-50 border border-slate-100 text-[11px]"><span class="text-slate-500">在线版本维护</span><div class="flex flex-wrap items-center gap-1.5">${upgradeControlHtml}</div></div>` : ''}
 
         <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
           <div class="p-2 rounded-lg bg-slate-50">
@@ -719,6 +857,7 @@ function renderHostDrawer(nodeId) {
         <div><div class="text-[11px] text-slate-500">CPU 架构</div><div class="badge-mono font-semibold text-slate-900">${esc(hi.arch || '--')}</div></div>
         <div><div class="text-[11px] text-slate-500">Git 版本</div><div class="badge-mono font-semibold text-slate-900">${esc(hi.git_version || '--')}</div></div>
         <div><div class="text-[11px] text-slate-500">Agent 版本</div><div class="badge-mono font-semibold text-slate-900">${esc(hi.agent_version ? `v${hi.agent_version}` : '--')}</div></div>
+        <div><div class="text-[11px] text-slate-500">托管模式</div><div class="mt-0.5">${hostingBadgeHtml(hi.hosting_mode)}</div></div>
         <div><div class="text-[11px] text-slate-500">上报序号 (Seq)</div><div class="badge-mono font-semibold text-slate-900">#${node.last_report_seq}</div></div>
       </div>
     </div>
@@ -767,6 +906,78 @@ function closeHostDrawer() {
     el.classList.add('hidden');
     el.classList.remove('flex');
   }
+}
+
+function openUpdateDrawer() {
+  state.updateDrawerOpen = true;
+  renderUpdateDrawer();
+  const el = document.getElementById('update-jobs-drawer-backdrop');
+  if (el) {
+    el.classList.remove('hidden');
+    el.classList.add('flex');
+  }
+}
+
+function closeUpdateDrawer() {
+  state.updateDrawerOpen = false;
+  const el = document.getElementById('update-jobs-drawer-backdrop');
+  if (el) {
+    el.classList.add('hidden');
+    el.classList.remove('flex');
+  }
+}
+
+function renderUpdateDrawer() {
+  const body = document.getElementById('update-drawer-body');
+  if (!body) return;
+  const us = state.updateStatus;
+  if (!us) {
+    body.innerHTML = '<div class="text-slate-400 text-center py-8">暂无版本状态数据</div>';
+    return;
+  }
+  const latest = us.latest_release;
+  const safeNotesUrl = latest?.notes_url && /^https?:\/\//i.test(latest.notes_url) ? latest.notes_url : '';
+  const releaseCard = latest
+    ? `
+      <div class="p-3.5 rounded-xl border border-indigo-200 bg-indigo-50/50 space-y-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="font-bold text-slate-900">最新缓存 Release: ${esc(latest.tag)} (v${esc(latest.version)})</div>
+          <span class="text-[11px] text-slate-500">${esc(latest.published_at || us.last_checked_at || '--')}</span>
+        </div>
+        <div class="text-slate-600">${esc(latest.notes_summary || 'GitHub Release 离线校验包已就绪')}</div>
+        <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+          <span>仓库: <span class="badge-mono">${esc(us.github_repo)}</span> · 最低兼容 Control: <span class="badge-mono">v${esc(latest.min_compatible_control_version || '0.1.0')}</span></span>
+          ${safeNotesUrl ? `<a href="${esc(safeNotesUrl)}" target="_blank" rel="noopener noreferrer" class="text-indigo-700 font-medium hover:underline">查看 GitHub Release ↗</a>` : ''}
+        </div>
+      </div>
+    `
+    : '<div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 text-slate-500">尚未检查到 GitHub Release 缓存，请点击“检查更新”。</div>';
+
+  const jobs = us.recent_jobs || [];
+  const jobsHtml = jobs.map(j => {
+    const jm = UPDATE_JOB_META[j.status] || { label: j.status, cls: 'bg-slate-100 text-slate-700 border-slate-200' };
+    return `
+      <div class="p-3 rounded-xl border border-slate-200 bg-white space-y-1.5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="badge-mono font-bold text-slate-800">${esc(j.job_id)}</span>
+            <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-semibold">${esc(j.role)}</span>
+            <span class="badge-mono text-slate-700">${esc(j.target_id)}</span>
+            ${hostingBadgeHtml(j.hosting_mode)}
+          </div>
+          <span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${jm.cls}">${esc(jm.label)}</span>
+        </div>
+        <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+          <span>版本: <span class="badge-mono">v${esc(j.from_version)} -> v${esc(j.to_version)}</span> (${esc(j.platform)})</span>
+          <span class="badge-mono text-slate-400">${esc(j.started_at)}${j.finished_at ? ` -> ${esc(j.finished_at)}` : ''}</span>
+        </div>
+        ${j.backup_path ? `<div class="text-[11px] text-slate-500 truncate">备份: <span class="badge-mono">${esc(j.backup_path)}</span></div>` : ''}
+        ${j.error_detail ? `<div class="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2 py-1">${esc(j.error_detail)}</div>` : ''}
+      </div>
+    `;
+  }).join('') || '<div class="text-slate-400 text-center py-6 border border-dashed rounded-xl">暂无在线升级执行记录</div>';
+
+  body.innerHTML = `${releaseCard}<div class="space-y-2"><div class="font-bold text-slate-800">升级审计工单 (${jobs.length})</div>${jobsHtml}</div>`;
 }
 
 function formatDuration(startedAt, finishedAt) {
@@ -977,6 +1188,13 @@ document.getElementById('host-drawer-backdrop')?.addEventListener('click', e => 
   }
 });
 
+document.getElementById('close-update-drawer')?.addEventListener('click', closeUpdateDrawer);
+document.getElementById('update-jobs-drawer-backdrop')?.addEventListener('click', e => {
+  if (e.target === document.getElementById('update-jobs-drawer-backdrop')) {
+    closeUpdateDrawer();
+  }
+});
+
 // Onboard Modal Tabs & Live Command Preview
 document.querySelectorAll('.onboard-tab-btn').forEach(btn => {
   btn.addEventListener('click', () => {
@@ -1054,6 +1272,37 @@ document.addEventListener('click', async e => {
       }
       toast(`已注销节点 ${btn.dataset.id}`);
       refreshData();
+    } else if (action === 'check-updates') {
+      state.checkingUpdates = true;
+      renderUpdateStrip();
+      try {
+        const rel = await api.checkUpdates({});
+        toast(`已获取最新版本 v${rel.version}`);
+      } finally {
+        state.checkingUpdates = false;
+      }
+      await refreshData();
+    } else if (action === 'upgrade-control') {
+      if (!window.confirm('确认执行 Control 在线升级？升级前会自动通过 VACUUM INTO 备份数据库，服务将在短暂停顿后自动重启。')) {
+        return;
+      }
+      const job = await api.triggerControlUpdate({});
+      toast(`Control 升级已启动 (${job.job_id})，等待重启上线`);
+      await refreshData();
+    } else if (action === 'upgrade-node') {
+      const job = await api.triggerNodeUpdate(btn.dataset.id, {});
+      toast(`节点 ${btn.dataset.id} 升级已触发 (${job.job_id})`);
+      await refreshData();
+    } else if (action === 'upgrade-idle-nodes') {
+      const res = await api.triggerBatchNodeUpdate({});
+      toast(`已触发 ${res.triggered.length} 台空闲节点升级，跳过 ${res.skipped.length} 台`);
+      await refreshData();
+    } else if (action === 'drain-node') {
+      await api.patchNode(btn.dataset.id, { admin_status: 'DRAINING' });
+      toast(`已将节点 ${btn.dataset.id} 置为排空中，请迁移存量任务后升级`);
+      await refreshData();
+    } else if (action === 'open-update-drawer') {
+      openUpdateDrawer();
     }
   } catch (err) {
     toast(err.message, true);

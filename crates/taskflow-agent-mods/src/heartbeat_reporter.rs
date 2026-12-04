@@ -41,6 +41,8 @@ pub struct HeartbeatReporterConfig {
     pub auto_register: bool,
     #[serde(default = "default_workspace_root")]
     pub workspace_root: String,
+    #[serde(default)]
+    pub hosting_mode: Option<String>,
 }
 
 fn default_node_id() -> String {
@@ -84,6 +86,7 @@ impl Default for HeartbeatReporterConfig {
             interval_secs: default_interval_secs(),
             auto_register: default_auto_register(),
             workspace_root: default_workspace_root(),
+            hosting_mode: None,
         }
     }
 }
@@ -339,10 +342,15 @@ async fn register_self(
         .unwrap_or_else(|| PathBuf::from(&cfg.workspace_root));
     let mut cpu = None;
     let metrics = collect_host_metrics(&root, &mut cpu).await;
-    let host_info = {
+    let mut host_info = {
         let mut guard = host_info_collector.lock().await;
         guard.collect().await
     };
+    if let Some(ref mode) = cfg.hosting_mode {
+        if !mode.trim().is_empty() {
+            host_info.hosting_mode = mode.trim().to_string();
+        }
+    }
 
     let url = format!("{}/api/v1/nodes", cfg.control_url.trim_end_matches('/'));
     let req = CreateNodeRequest {
@@ -404,10 +412,15 @@ async fn send_heartbeat_once(
         let mut guard = prev_cpu.lock().await;
         collect_host_metrics(&root, &mut guard).await
     };
-    let host_info = {
+    let mut host_info = {
         let mut guard = host_info_collector.lock().await;
         guard.collect().await
     };
+    if let Some(ref mode) = cfg.hosting_mode {
+        if !mode.trim().is_empty() {
+            host_info.hosting_mode = mode.trim().to_string();
+        }
+    }
 
     let running_tasks: Vec<RunningTaskReport> = match hub.request::<_, Vec<RunningTaskReport>>(
         AGENT_TASKS_SNAPSHOT,

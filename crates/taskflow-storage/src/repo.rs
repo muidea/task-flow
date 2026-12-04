@@ -6,12 +6,12 @@ use sqlx::{
 use std::{collections::BTreeMap, str::FromStr, sync::Arc};
 use taskflow_proto::{
     AuthoritativeTaskState, CommitReason, CommitTaskStateRequest, CreateNodeRequest,
-    CreateTaskRequest, ExecType, HostInfo, MigrateTaskRequest, MigrationActionType, MigrationMode,
-    MigrationOrder, MigrationPhase, ModorchRuntimeSummary, NodeAdminStatus, NodeHealthStatus,
-    NodeHeartbeatRequest, NodeHeartbeatResponse, OverviewAlertTask, OverviewResponse,
-    PatchNodeRequest, ReportTaskStatusRequest, SessionMode, TaskAction, TaskFlowError,
-    TaskFlowResult, TaskLifecycleStatus, TaskListQuery, TaskPriority, WorkTask, WorkerNode,
-    WorkerNodeView,
+    CreateTaskRequest, ExecType, HostInfo, HostingMode, MigrateTaskRequest, MigrationActionType,
+    MigrationMode, MigrationOrder, MigrationPhase, ModorchRuntimeSummary, NodeAdminStatus,
+    NodeHealthStatus, NodeHeartbeatRequest, NodeHeartbeatResponse, OverviewAlertTask,
+    OverviewResponse, PatchNodeRequest, ReleaseManifest, ReportTaskStatusRequest, SessionMode,
+    TaskAction, TaskFlowError, TaskFlowResult, TaskLifecycleStatus, TaskListQuery, TaskPriority,
+    UpdateJob, UpdateJobStatus, UpdateRole, WorkTask, WorkerNode, WorkerNodeView,
 };
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -131,6 +131,51 @@ struct MigrationRow {
     finished_at: Option<String>,
     base_commit_sha: Option<String>,
     final_commit_sha: Option<String>,
+}
+
+#[derive(FromRow)]
+struct UpdateJobRow {
+    job_id: String,
+    role: String,
+    target_id: String,
+    from_version: String,
+    to_version: String,
+    platform: String,
+    hosting_mode: String,
+    status: String,
+    package_sha256: String,
+    backup_path: Option<String>,
+    restore_admin_status: Option<String>,
+    error_detail: Option<String>,
+    started_at: String,
+    finished_at: Option<String>,
+}
+
+impl UpdateJobRow {
+    fn into_model(self) -> TaskFlowResult<UpdateJob> {
+        let role = UpdateRole::parse(&self.role)
+            .ok_or_else(|| TaskFlowError::Internal(format!("bad update role {}", self.role)))?;
+        let hosting_mode = HostingMode::parse(&self.hosting_mode).unwrap_or(HostingMode::Manual);
+        let status = UpdateJobStatus::parse(&self.status).ok_or_else(|| {
+            TaskFlowError::Internal(format!("bad update job status {}", self.status))
+        })?;
+        Ok(UpdateJob {
+            job_id: self.job_id,
+            role,
+            target_id: self.target_id,
+            from_version: self.from_version,
+            to_version: self.to_version,
+            platform: self.platform,
+            hosting_mode,
+            status,
+            package_sha256: self.package_sha256,
+            backup_path: self.backup_path,
+            restore_admin_status: self.restore_admin_status,
+            error_detail: self.error_detail,
+            started_at: self.started_at,
+            finished_at: self.finished_at,
+        })
+    }
 }
 
 fn now_utc_str() -> String {
@@ -1909,5 +1954,371 @@ impl TaskFlowRepo {
             session_idle_tasks,
             runtime,
         })
+    }
+
+    pub async fn count_active_migrations(&self) -> TaskFlowResult<i64> {
+        let row: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM migration_orders WHERE phase IN ('PRE_FETCHING', 'QUIESCING_SOURCE', 'ACTIVATING_TARGET')",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.0)
+    }
+
+    pub async fn save_release_cache(&self, manifest: &ReleaseManifest) -> TaskFlowResult<()> {
+        let json = serde_json::to_string(manifest)
+            .map_err(|e| TaskFlowError::Internal(format!("serialize release manifest: {e}")))?;
+        let now = now_utc_str();
+        sqlx::query(
+            r#"
+            INSERT INTO release_cache (version, manifest_json, fetched_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(version) DO UPDATE SET
+                manifest_json = excluded.manifest_json,
+                fetched_at = excluded.fetched_at
+            "#,
+        )
+        .bind(&manifest.version)
+        .bind(&json)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn get_latest_release_cache(
+        &self,
+    ) -> TaskFlowResult<Option<(ReleaseManifest, String)>> {
+        let row: Option<(String, String)> = sqlx::query_as(
+            "SELECT manifest_json, fetched_at FROM release_cache ORDER BY fetched_at DESC LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let Some((json, fetched_at)) = row else {
+            return Ok(None);
+        };
+        let manifest: ReleaseManifest = serde_json::from_str(&json)
+            .map_err(|e| TaskFlowError::Internal(format!("parse release_cache: {e}")))?;
+        Ok(Some((manifest, fetched_at)))
+    }
+
+    pub async fn get_release_cache(
+        &self,
+        version: &str,
+    ) -> TaskFlowResult<Option<ReleaseManifest>> {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT manifest_json FROM release_cache WHERE version = ?")
+                .bind(version)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_err)?;
+        let Some((json,)) = row else {
+            return Ok(None);
+        };
+        let manifest: ReleaseManifest = serde_json::from_str(&json)
+            .map_err(|e| TaskFlowError::Internal(format!("parse release_cache: {e}")))?;
+        Ok(Some(manifest))
+    }
+
+    pub async fn create_update_job(&self, job: &UpdateJob) -> TaskFlowResult<UpdateJob> {
+        sqlx::query(
+            r#"
+            INSERT INTO update_jobs (
+                job_id, role, target_id, from_version, to_version, platform, hosting_mode,
+                status, package_sha256, backup_path, restore_admin_status, error_detail,
+                started_at, finished_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&job.job_id)
+        .bind(job.role.as_str())
+        .bind(&job.target_id)
+        .bind(&job.from_version)
+        .bind(&job.to_version)
+        .bind(&job.platform)
+        .bind(job.hosting_mode.as_str())
+        .bind(job.status.as_str())
+        .bind(&job.package_sha256)
+        .bind(&job.backup_path)
+        .bind(&job.restore_admin_status)
+        .bind(&job.error_detail)
+        .bind(&job.started_at)
+        .bind(&job.finished_at)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        self.get_update_job(&job.job_id).await
+    }
+
+    pub async fn update_job_status(
+        &self,
+        job_id: &str,
+        status: UpdateJobStatus,
+        backup_path: Option<&str>,
+        error_detail: Option<&str>,
+        finished: bool,
+    ) -> TaskFlowResult<()> {
+        let finished_at = if finished || status.is_terminal() {
+            Some(now_utc_str())
+        } else {
+            None
+        };
+        sqlx::query(
+            r#"
+            UPDATE update_jobs
+            SET status = ?,
+                backup_path = COALESCE(?, backup_path),
+                error_detail = COALESCE(?, error_detail),
+                finished_at = COALESCE(?, finished_at)
+            WHERE job_id = ?
+            "#,
+        )
+        .bind(status.as_str())
+        .bind(backup_path)
+        .bind(error_detail)
+        .bind(finished_at.as_deref())
+        .bind(job_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn get_update_job(&self, job_id: &str) -> TaskFlowResult<UpdateJob> {
+        let row: Option<UpdateJobRow> = sqlx::query_as(
+            r#"
+            SELECT job_id, role, target_id, from_version, to_version, platform, hosting_mode,
+                   status, package_sha256, backup_path, restore_admin_status, error_detail,
+                   started_at, finished_at
+            FROM update_jobs WHERE job_id = ?
+            "#,
+        )
+        .bind(job_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        row.ok_or_else(|| TaskFlowError::NotFound(format!("update job {job_id} not found")))?
+            .into_model()
+    }
+
+    pub async fn get_active_update_job(
+        &self,
+        role: UpdateRole,
+        target_id: &str,
+    ) -> TaskFlowResult<Option<UpdateJob>> {
+        let row: Option<UpdateJobRow> = sqlx::query_as(
+            r#"
+            SELECT job_id, role, target_id, from_version, to_version, platform, hosting_mode,
+                   status, package_sha256, backup_path, restore_admin_status, error_detail,
+                   started_at, finished_at
+            FROM update_jobs
+            WHERE role = ? AND target_id = ?
+              AND status NOT IN ('SUCCEEDED', 'ROLLED_BACK', 'FAILED')
+            ORDER BY started_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(role.as_str())
+        .bind(target_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        match row {
+            Some(r) => Ok(Some(r.into_model()?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn list_update_jobs(&self, limit: i64) -> TaskFlowResult<Vec<UpdateJob>> {
+        let rows: Vec<UpdateJobRow> = sqlx::query_as(
+            r#"
+            SELECT job_id, role, target_id, from_version, to_version, platform, hosting_mode,
+                   status, package_sha256, backup_path, restore_admin_status, error_detail,
+                   started_at, finished_at
+            FROM update_jobs
+            ORDER BY started_at DESC, job_id DESC
+            LIMIT ?
+            "#,
+        )
+        .bind(limit.max(1))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        rows.into_iter().map(UpdateJobRow::into_model).collect()
+    }
+
+    pub async fn backup_database_vacuum_into(
+        &self,
+        target_path: &std::path::Path,
+    ) -> TaskFlowResult<String> {
+        if let Some(parent) = target_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    TaskFlowError::Internal(format!("failed creating backup dir: {e}"))
+                })?;
+            }
+        }
+        if target_path.exists() {
+            let _ = std::fs::remove_file(target_path);
+        }
+        let abs = if target_path.is_absolute() {
+            target_path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|e| TaskFlowError::Internal(e.to_string()))?
+                .join(target_path)
+        };
+        let path_str = abs.to_string_lossy().to_string();
+        sqlx::query("VACUUM INTO ?")
+            .bind(&path_str)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(path_str)
+    }
+
+    pub async fn reconcile_restarted_control_jobs(
+        &self,
+        current_version: &str,
+        rolled_back_from: Option<&str>,
+    ) -> TaskFlowResult<usize> {
+        let rows: Vec<UpdateJobRow> = sqlx::query_as(
+            r#"
+            SELECT job_id, role, target_id, from_version, to_version, platform, hosting_mode,
+                   status, package_sha256, backup_path, restore_admin_status, error_detail,
+                   started_at, finished_at
+            FROM update_jobs
+            WHERE role = 'CONTROL'
+              AND status IN ('APPLYING', 'RESTARTING')
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        let mut updated = 0;
+        let now = now_utc_str();
+        for row in rows {
+            let job = row.into_model()?;
+            let (new_status, detail): (UpdateJobStatus, Option<String>) =
+                if job.to_version == current_version {
+                    (
+                        UpdateJobStatus::Succeeded,
+                        Some("control restarted and startup self-check passed".to_string()),
+                    )
+                } else if rolled_back_from == Some(job.to_version.as_str()) {
+                    (
+                        UpdateJobStatus::RolledBack,
+                        Some(format!(
+                            "control rolled back from {} to {}",
+                            job.to_version, current_version
+                        )),
+                    )
+                } else {
+                    continue;
+                };
+
+            sqlx::query(
+                "UPDATE update_jobs SET status = ?, error_detail = COALESCE(?, error_detail), finished_at = ? WHERE job_id = ?",
+            )
+            .bind(new_status.as_str())
+            .bind(detail.as_deref())
+            .bind(&now)
+            .bind(&job.job_id)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+            updated += 1;
+        }
+        Ok(updated)
+    }
+
+    pub async fn reconcile_restarted_agent_job(
+        &self,
+        node_id: &str,
+        reported_agent_version: &str,
+    ) -> TaskFlowResult<bool> {
+        self.reconcile_restarted_agent_job_with_grace(node_id, reported_agent_version, 180)
+            .await
+    }
+
+    pub async fn reconcile_restarted_agent_job_with_grace(
+        &self,
+        node_id: &str,
+        reported_agent_version: &str,
+        rollback_grace_secs: i64,
+    ) -> TaskFlowResult<bool> {
+        let Some(job) = self
+            .get_active_update_job(UpdateRole::Agent, node_id)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if !matches!(
+            job.status,
+            UpdateJobStatus::Applying | UpdateJobStatus::Restarting | UpdateJobStatus::Draining
+        ) {
+            return Ok(false);
+        }
+
+        let (new_status, detail): (UpdateJobStatus, Option<String>) = if job.to_version
+            == reported_agent_version
+        {
+            (UpdateJobStatus::Succeeded, None)
+        } else if job.from_version == reported_agent_version
+            && job.status == UpdateJobStatus::Restarting
+        {
+            let expired = DateTime::parse_from_rfc3339(&job.started_at)
+                .map(|dt| {
+                    (Utc::now() - dt.with_timezone(&Utc)).num_seconds() >= rollback_grace_secs
+                })
+                .unwrap_or(false);
+            if !expired {
+                return Ok(false);
+            }
+            (
+                    UpdateJobStatus::RolledBack,
+                    Some(
+                        "agent continued reporting previous version past restart window; marked rolled back"
+                            .to_string(),
+                    ),
+                )
+        } else {
+            return Ok(false);
+        };
+
+        let now = now_utc_str();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        sqlx::query(
+            "UPDATE update_jobs SET status = ?, error_detail = COALESCE(?, error_detail), finished_at = ? WHERE job_id = ?",
+        )
+        .bind(new_status.as_str())
+        .bind(detail.as_deref())
+        .bind(&now)
+        .bind(&job.job_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let restore = job
+            .restore_admin_status
+            .as_deref()
+            .and_then(NodeAdminStatus::parse)
+            .unwrap_or(NodeAdminStatus::Online);
+        sqlx::query("UPDATE worker_nodes SET admin_status = ? WHERE node_id = ?")
+            .bind(restore.as_str())
+            .bind(node_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(true)
     }
 }

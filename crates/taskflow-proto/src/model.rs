@@ -373,6 +373,8 @@ pub struct HostInfo {
     pub agent_version: String,
     #[serde(default)]
     pub boot_uptime_secs: u64,
+    #[serde(default)]
+    pub hosting_mode: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

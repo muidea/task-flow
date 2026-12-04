@@ -1,6 +1,6 @@
 use crate::messages::{
-    AgentTaskActionMsg, TaskActivateMsg, TaskQuiesceMsg, WorkspaceGcMsg, WorkspacePrefetchMsg,
-    decode_reply,
+    AgentTaskActionMsg, TaskActivateMsg, TaskQuiesceMsg, TasksSnapshotMsg, WorkspaceGcMsg,
+    WorkspacePrefetchMsg, decode_reply,
 };
 use axum::{
     Json, Router,
@@ -15,34 +15,50 @@ use serde_json::Value;
 use std::{
     net::SocketAddr,
     num::NonZeroUsize,
-    sync::{Arc, Mutex},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use taskflow_proto::{
     ActivateTaskRequest, ActivateTaskResponse, AgentTaskActionRequest, AgentTaskActionResponse,
-    ApiErrorBody, GcWorkspaceRequest, GcWorkspaceResponse, PrefetchRequest, PrefetchResponse,
-    QuiesceTaskRequest, QuiesceTaskResponse, TaskFlowError,
+    AgentUpgradeRequest, AgentUpgradeResponse, ApiErrorBody, GcWorkspaceRequest,
+    GcWorkspaceResponse, HostingMode, PrefetchRequest, PrefetchResponse, QuiesceTaskRequest,
+    QuiesceTaskResponse, RunningTaskReport, TaskFlowError, UpdateRole,
     topics::{
-        AGENT_TASK_ACTION, AGENT_TASK_ACTIVATE, AGENT_TASK_QUIESCE, AGENT_WORKSPACE_GC,
-        AGENT_WORKSPACE_PREFETCH,
+        AGENT_TASK_ACTION, AGENT_TASK_ACTIVATE, AGENT_TASK_QUIESCE, AGENT_TASKS_SNAPSHOT,
+        AGENT_WORKSPACE_GC, AGENT_WORKSPACE_PREFETCH,
     },
 };
+use taskflow_updater::{RestartTrigger, download_and_verify, stage_and_swap_binary};
 use tokio::net::TcpSocket;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AgentRpcConfig {
     #[serde(default = "default_listen_addr")]
     pub listen_addr: String,
+    #[serde(default = "default_update_state_dir")]
+    pub update_state_dir: String,
+    #[serde(default)]
+    pub update_http_proxy: String,
 }
 
 fn default_listen_addr() -> String {
     "0.0.0.0:8081".to_string()
 }
 
+fn default_update_state_dir() -> String {
+    "./data/update-state".to_string()
+}
+
 impl Default for AgentRpcConfig {
     fn default() -> Self {
         Self {
             listen_addr: default_listen_addr(),
+            update_state_dir: default_update_state_dir(),
+            update_http_proxy: String::new(),
         }
     }
 }
@@ -62,13 +78,33 @@ pub fn agent_rpc_descriptor() -> ComponentDescriptor {
 
 pub struct AgentRpcFactory {
     pub bound_addr: Arc<Mutex<Option<SocketAddr>>>,
+    pub hosting_mode: HostingMode,
+    pub service_name: Option<String>,
+    pub restart_trigger: Arc<RestartTrigger>,
 }
 
 impl Default for AgentRpcFactory {
     fn default() -> Self {
         Self {
             bound_addr: Arc::new(Mutex::new(None)),
+            hosting_mode: HostingMode::Manual,
+            service_name: None,
+            restart_trigger: Arc::new(RestartTrigger::new()),
         }
+    }
+}
+
+impl AgentRpcFactory {
+    pub fn with_update_runtime(
+        mut self,
+        hosting_mode: HostingMode,
+        service_name: Option<String>,
+        restart_trigger: Arc<RestartTrigger>,
+    ) -> Self {
+        self.hosting_mode = hosting_mode;
+        self.service_name = service_name;
+        self.restart_trigger = restart_trigger;
+        self
     }
 }
 
@@ -100,6 +136,9 @@ impl ModuleFactory for AgentRpcFactory {
         Ok(Box::new(AgentRpcModule {
             config: cfg,
             bound_addr: self.bound_addr.clone(),
+            hosting_mode: self.hosting_mode,
+            service_name: self.service_name.clone(),
+            restart_trigger: self.restart_trigger.clone(),
             socket: None,
             server_task: None,
         }))
@@ -109,6 +148,9 @@ impl ModuleFactory for AgentRpcFactory {
 pub struct AgentRpcModule {
     config: AgentRpcConfig,
     bound_addr: Arc<Mutex<Option<SocketAddr>>>,
+    hosting_mode: HostingMode,
+    service_name: Option<String>,
+    restart_trigger: Arc<RestartTrigger>,
     socket: Option<TcpSocket>,
     server_task: Option<TaskHandle>,
 }
@@ -172,6 +214,12 @@ impl Module for AgentRpcModule {
             .take()
             .ok_or_else(|| FrameworkError::InvalidConfig("agent-rpc socket missing".into()))?;
         let listener = socket.listen(256).map_err(io_err)?;
+        let local_addr = listener.local_addr().map_err(io_err)?;
+        let local_health_url = if local_addr.ip().is_unspecified() {
+            format!("http://127.0.0.1:{}/healthz", local_addr.port())
+        } else {
+            format!("http://{local_addr}/healthz")
+        };
         let external = ctx.event_hub.external();
 
         let router = Router::new()
@@ -181,9 +229,20 @@ impl Module for AgentRpcModule {
             .route("/agent/v1/tasks/quiesce", post(post_quiesce))
             .route("/agent/v1/tasks/activate", post(post_activate))
             .route("/agent/v1/tasks/action", post(post_action))
-            .with_state(AgentRpcState { external });
+            .route("/agent/v1/upgrade", post(post_upgrade))
+            .with_state(AgentRpcState {
+                external,
+                hosting_mode: self.hosting_mode,
+                service_name: self.service_name.clone(),
+                restart_trigger: self.restart_trigger.clone(),
+                update_state_dir: PathBuf::from(&self.config.update_state_dir),
+                update_http_proxy: (!self.config.update_http_proxy.trim().is_empty())
+                    .then(|| self.config.update_http_proxy.trim().to_string()),
+                local_health_url,
+                upgrade_in_progress: Arc::new(AtomicBool::new(false)),
+            });
 
-        tracing::info!(addr = %listener.local_addr().map_err(io_err)?, "agent-rpc listening");
+        tracing::info!(addr = %local_addr, "agent-rpc listening");
         self.server_task = Some(ctx.tasks.spawn(move |cancel| async move {
             axum::serve(listener, router)
                 .with_graceful_shutdown(async move {
@@ -199,6 +258,44 @@ impl Module for AgentRpcModule {
 #[derive(Clone)]
 struct AgentRpcState {
     external: ExternalEventHub,
+    hosting_mode: HostingMode,
+    service_name: Option<String>,
+    restart_trigger: Arc<RestartTrigger>,
+    update_state_dir: PathBuf,
+    update_http_proxy: Option<String>,
+    local_health_url: String,
+    upgrade_in_progress: Arc<AtomicBool>,
+}
+
+struct UpgradeFlightGuard {
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl UpgradeFlightGuard {
+    fn acquire(flag: Arc<AtomicBool>) -> Result<Self, TaskFlowError> {
+        if flag
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(TaskFlowError::Conflict(
+                "agent upgrade already in progress".into(),
+            ));
+        }
+        Ok(Self { flag, armed: true })
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for UpgradeFlightGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(false, Ordering::SeqCst);
+        }
+    }
 }
 
 struct RpcHttpError(TaskFlowError);
@@ -226,8 +323,12 @@ fn map_err(e: FrameworkError) -> TaskFlowError {
     TaskFlowError::Internal(format!("agent hub error: {e}"))
 }
 
-async fn healthz() -> impl IntoResponse {
-    Json(serde_json::json!({ "status": "ok" }))
+async fn healthz(State(s): State<AgentRpcState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+        "hosting_mode": s.hosting_mode.as_str(),
+    }))
 }
 
 async fn post_prefetch(
@@ -346,4 +447,94 @@ async fn post_action(
         .await
         .map_err(map_err)?;
     Ok(Json(decode_reply(reply)?))
+}
+
+async fn post_upgrade(
+    State(s): State<AgentRpcState>,
+    Json(req): Json<AgentUpgradeRequest>,
+) -> Result<(StatusCode, Json<AgentUpgradeResponse>), RpcHttpError> {
+    let guard = UpgradeFlightGuard::acquire(s.upgrade_in_progress.clone())?;
+
+    let snapshot_handle = s
+        .external
+        .request::<_, Vec<RunningTaskReport>>(
+            AGENT_TASKS_SNAPSHOT,
+            Destination::Component(ComponentRef::module("session-supervisor")),
+            TasksSnapshotMsg,
+            MessageOptions {
+                lane_key: Some("__snapshot__".into()),
+                ..Default::default()
+            },
+        )
+        .map_err(map_err)?;
+    let running_tasks = snapshot_handle
+        .wait(Duration::from_secs(3))
+        .await
+        .map_err(map_err)?;
+    if !running_tasks.is_empty() {
+        return Err(TaskFlowError::NodeBusy(format!(
+            "agent still hosts {} running task(s)",
+            running_tasks.len()
+        ))
+        .into());
+    }
+
+    let mut client_builder = reqwest::Client::builder().timeout(Duration::from_secs(180));
+    if let Some(ref proxy_url) = s.update_http_proxy {
+        if let Ok(proxy) = reqwest::Proxy::all(proxy_url) {
+            client_builder = client_builder.proxy(proxy);
+        }
+    } else {
+        client_builder = client_builder.no_proxy();
+    }
+    let http = client_builder
+        .build()
+        .map_err(|e| TaskFlowError::UpdateFailed(format!("build download client failed: {e}")))?;
+
+    let staged_name = if cfg!(windows) {
+        format!("taskflow-agent-{}.exe.staged", req.target_version)
+    } else {
+        format!("taskflow-agent-{}.staged", req.target_version)
+    };
+    let staged_path = s.update_state_dir.join("staging").join(staged_name);
+    download_and_verify(
+        &http,
+        &req.package_url,
+        &staged_path,
+        &req.sha256,
+        (req.expected_size_bytes > 0).then_some(req.expected_size_bytes),
+    )
+    .await
+    .map_err(|e| TaskFlowError::UpdateFailed(format!("download/verify agent package: {e}")))?;
+
+    let (_backup_path, plan) = stage_and_swap_binary(
+        &staged_path,
+        &s.update_state_dir.join("backup"),
+        &s.update_state_dir,
+        &req.job_id,
+        UpdateRole::Agent,
+        env!("CARGO_PKG_VERSION"),
+        &req.target_version,
+        s.hosting_mode,
+        &s.local_health_url,
+        s.service_name.as_deref(),
+    )
+    .map_err(|e| TaskFlowError::UpdateFailed(format!("stage/swap agent binary: {e}")))?;
+
+    let trigger = s.restart_trigger.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        trigger.trigger(plan);
+    });
+    guard.disarm();
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(AgentUpgradeResponse {
+            accepted: true,
+            job_id: req.job_id,
+            hosting_mode: s.hosting_mode,
+            message: "upgrade staged; restarting agent".to_string(),
+        }),
+    ))
 }

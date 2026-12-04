@@ -64,6 +64,9 @@ pub async fn collect_host_info_once() -> HostInfo {
             .unwrap_or(1),
         git_version: read_git_version().await.unwrap_or_default(),
         agent_version: env!("CARGO_PKG_VERSION").to_string(),
+        hosting_mode: taskflow_updater::detect_hosting_mode(None, false)
+            .as_str()
+            .to_string(),
         ..Default::default()
     };
 

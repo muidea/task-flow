@@ -16,6 +16,7 @@ pub struct AgentBootstrapOptions {
     pub capability_tags: Option<Vec<String>>,
     pub interval_secs: Option<u64>,
     pub auto_register: Option<bool>,
+    pub hosting_mode: Option<String>,
 }
 
 impl AgentBootstrapOptions {
@@ -74,6 +75,9 @@ impl AgentBootstrapOptions {
                 }
             }
         }
+        if self.hosting_mode.is_none() {
+            self.hosting_mode = env_opt("TASKFLOW_HOSTING_MODE");
+        }
         self
     }
 }
@@ -89,6 +93,7 @@ pub struct AgentRuntimeSpec {
     pub resolved_control_url: String,
     pub resolved_listen_addr: String,
     pub resolved_advertise_endpoint: String,
+    pub update_state_dir: PathBuf,
 }
 
 pub fn sanitize_node_id(raw: &str) -> String {
@@ -273,6 +278,10 @@ pub fn build_agent_runtime_spec(opts: AgentBootstrapOptions) -> Result<AgentRunt
             str_from_map(&hb_cfg, "advertise_endpoint")
                 .unwrap_or_else(|| "http://127.0.0.1:8081".to_string())
         };
+        let update_state_dir = str_from_map(&rpc_cfg, "update_state_dir")
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("./data/update-state"));
 
         if opts.node_id.is_some() {
             hb_cfg.insert("node_id".into(), Value::String(resolved_node_id.clone()));
@@ -325,6 +334,9 @@ pub fn build_agent_runtime_spec(opts: AgentBootstrapOptions) -> Result<AgentRunt
         if let Some(auto_reg) = opts.auto_register {
             hb_cfg.insert("auto_register".into(), Value::Bool(auto_reg));
         }
+        if let Some(ref mode) = opts.hosting_mode {
+            hb_cfg.insert("hosting_mode".into(), Value::String(mode.clone()));
+        }
 
         let mut selection = ComponentSelection::new();
         for (id, settings) in &comp_cfg.initiators {
@@ -373,6 +385,7 @@ pub fn build_agent_runtime_spec(opts: AgentBootstrapOptions) -> Result<AgentRunt
             resolved_control_url,
             resolved_listen_addr,
             resolved_advertise_endpoint,
+            update_state_dir,
         });
     }
 
@@ -431,6 +444,7 @@ pub fn build_agent_runtime_spec(opts: AgentBootstrapOptions) -> Result<AgentRunt
         "interval_secs": interval_secs,
         "auto_register": auto_register,
         "workspace_root": workspace_root,
+        "hosting_mode": opts.hosting_mode,
     });
     let rpc_val = serde_json::json!({
         "listen_addr": listen_addr,
@@ -452,6 +466,7 @@ pub fn build_agent_runtime_spec(opts: AgentBootstrapOptions) -> Result<AgentRunt
         resolved_control_url: control_url,
         resolved_listen_addr: listen_addr,
         resolved_advertise_endpoint: advertise_endpoint,
+        update_state_dir: PathBuf::from("./data/update-state"),
     })
 }
 

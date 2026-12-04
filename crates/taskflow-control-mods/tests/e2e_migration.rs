@@ -1175,6 +1175,7 @@ async fn e2e_zero_config_auto_register_self_heal_and_host_info() {
             capability_tags: Some(vec!["Process".into(), "Git-Sync".into()]),
             interval_secs: Some(1),
             auto_register: Some(true),
+            hosting_mode: None,
         })
         .unwrap();
 
@@ -1267,6 +1268,386 @@ async fn e2e_zero_config_auto_register_self_heal_and_host_info() {
 
     assert_eq!(
         agent_handle
+            .shutdown_checked(ShutdownOptions::graceful())
+            .await
+            .unwrap(),
+        ShutdownReceipt::GracefullyStopped
+    );
+    assert_eq!(
+        ctrl_handle
+            .shutdown_checked(ShutdownOptions::graceful())
+            .await
+            .unwrap(),
+        ShutdownReceipt::GracefullyStopped
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn e2e_online_update_manifest_cache_busy_gate_and_package_serve() {
+    use axum::{Json, Router, body::Bytes, http::StatusCode, routing::get};
+    use taskflow_proto::{ArtifactEntry, PlatformArtifacts, ReleaseManifest, UpdateStatusResponse};
+
+    let tmp = TempDir::new().unwrap();
+    let bare_repo = init_bare_git_repo(tmp.path());
+    let db_path = tmp.path().join("control.db");
+    let ws_a = tmp.path().join("ws-upd-a");
+    let upd_cache = tmp.path().join("upd-cache");
+    let upd_backup = tmp.path().join("upd-backup");
+    let upd_state = tmp.path().join("upd-state");
+
+    let mock_agent_bytes: Vec<u8> = b"MOCK_TASKFLOW_AGENT_BINARY_V9_9_9".to_vec();
+    let mock_control_bytes: Vec<u8> = b"MOCK_TASKFLOW_CONTROL_BINARY_V9_9_9".to_vec();
+    let mock_agent_sha = taskflow_updater::sha256_bytes(&mock_agent_bytes);
+    let mock_control_sha = taskflow_updater::sha256_bytes(&mock_control_bytes);
+    let platform = taskflow_updater::current_platform();
+
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_base = format!("http://{mock_addr}");
+
+    let manifest = ReleaseManifest {
+        schema_version: "1".into(),
+        repo: "muidea/task-flow".into(),
+        tag: "v9.9.9".into(),
+        version: "9.9.9".into(),
+        prerelease: false,
+        published_at: "2026-12-04T00:00:00Z".into(),
+        notes_url: format!("{mock_base}/releases/v9.9.9"),
+        notes_summary: "Mock online update release v9.9.9".into(),
+        min_compatible_control_version: "0.1.0".into(),
+        artifacts: std::collections::BTreeMap::from([(
+            platform.clone(),
+            PlatformArtifacts {
+                control: Some(ArtifactEntry {
+                    filename: format!("taskflow-control-{platform}"),
+                    url: format!("{mock_base}/assets/mock-control.bin"),
+                    sha256: mock_control_sha,
+                    size_bytes: mock_control_bytes.len() as u64,
+                }),
+                agent: Some(ArtifactEntry {
+                    filename: format!("taskflow-agent-{platform}"),
+                    url: format!("{mock_base}/assets/mock-agent.bin"),
+                    sha256: mock_agent_sha,
+                    size_bytes: mock_agent_bytes.len() as u64,
+                }),
+            },
+        )]),
+    };
+
+    let manifest_clone = manifest.clone();
+    let mock_base_clone = mock_base.clone();
+    let mock_agent_clone = mock_agent_bytes.clone();
+    let mock_control_clone = mock_control_bytes.clone();
+
+    let mock_router = Router::new()
+        .route(
+            "/repos/muidea/task-flow/releases/latest",
+            get(move || {
+                let base = mock_base_clone.clone();
+                async move {
+                    Json(json!({
+                        "tag_name": "v9.9.9",
+                        "name": "TaskFlow v9.9.9",
+                        "prerelease": false,
+                        "published_at": "2026-12-04T00:00:00Z",
+                        "html_url": format!("{base}/releases/v9.9.9"),
+                        "body": "Mock online update release v9.9.9",
+                        "assets": [
+                            {
+                                "name": "release-manifest.json",
+                                "browser_download_url": format!("{base}/assets/release-manifest.json"),
+                            }
+                        ]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/assets/release-manifest.json",
+            get(move || {
+                let m = manifest_clone.clone();
+                async move { Json(m) }
+            }),
+        )
+        .route(
+            "/assets/mock-control.bin",
+            get(move || {
+                let b = mock_control_clone.clone();
+                async move { (StatusCode::OK, Bytes::from(b)) }
+            }),
+        )
+        .route(
+            "/assets/mock-agent.bin",
+            get(move || {
+                let b = mock_agent_clone.clone();
+                async move { (StatusCode::OK, Bytes::from(b)) }
+            }),
+        );
+
+    let (mock_stop_tx, mock_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let mock_task = tokio::spawn(async move {
+        axum::serve(mock_listener, mock_router)
+            .with_graceful_shutdown(async move {
+                let _ = mock_stop_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+
+    let toml_text = format!(
+        r#"
+[application]
+name = "taskflow-control-update-e2e"
+
+[initiators.storage]
+enabled = true
+[initiators.storage.config]
+database_url = "sqlite://{}"
+
+[modules.node-registry]
+enabled = true
+[modules.node-registry.config]
+health_sweep_interval_secs = 2
+suspect_after_secs = 15
+unreachable_after_secs = 45
+
+[modules.state-ledger]
+enabled = true
+
+[modules.migration-orchestrator]
+enabled = true
+[modules.migration-orchestrator.config]
+quiesce_timeout_secs = 10
+gc_retain_secs = 0
+wait_for_heartbeat = true
+
+[modules.auto-scheduler]
+enabled = false
+
+[modules.control-http]
+enabled = true
+[modules.control-http.config]
+listen_addr = "127.0.0.1:0"
+enable_ui = false
+
+[modules.control-http.config.update]
+enabled = true
+github_repo = "muidea/task-flow"
+github_api_base = "{}"
+cache_dir = "{}"
+backup_dir = "{}"
+state_dir = "{}"
+
+[messaging]
+default_queue_capacity = 256
+per_shard_capacity = 64
+publish_when_full = "reject"
+
+[shutdown]
+grace_period_secs = 15
+"#,
+        db_path.to_string_lossy(),
+        mock_base,
+        upd_cache.to_string_lossy(),
+        upd_backup.to_string_lossy(),
+        upd_state.to_string_lossy()
+    );
+    let comp = CompositionConfig::parse(&toml_text).unwrap();
+    let runtime_health = RuntimeHealthSlot::new("taskflow-control-update-e2e");
+    let http_factory = ControlHttpFactory::new(runtime_health.clone());
+    let bound = http_factory.bound_addr.clone();
+
+    let mut builder = ApplicationBuilder::new("taskflow-control-update-e2e");
+    builder
+        .register_initiator(StorageFactory)
+        .unwrap()
+        .register_module(NodeRegistryFactory)
+        .unwrap()
+        .register_module(StateLedgerFactory)
+        .unwrap()
+        .register_module(MigrationOrchestratorFactory)
+        .unwrap()
+        .register_module(AutoSchedulerFactory)
+        .unwrap()
+        .register_module(http_factory)
+        .unwrap();
+
+    let ctrl_handle = builder
+        .selection(comp.selection().unwrap())
+        .resolve_dependencies(DependencyResolution::RequireSelected)
+        .task_limits(512, 128)
+        .build()
+        .unwrap()
+        .start()
+        .await
+        .unwrap();
+    runtime_health.attach(ctrl_handle.clone());
+    let ctrl_addr = bound.lock().unwrap().unwrap();
+    let ctrl_url = format!("http://{ctrl_addr}");
+
+    let (agent_a, _ep_a) = start_agent("node-upd-01", &ws_a, &ctrl_url).await;
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    for _ in 0..30 {
+        let nodes: Vec<WorkerNodeView> = http
+            .get(format!("{ctrl_url}/api/v1/nodes"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if nodes.iter().any(|n| n.node.node_id == "node-upd-01") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    // 1. Check release via mock GitHub Releases endpoint.
+    let check_resp = http
+        .post(format!("{ctrl_url}/api/v1/updates/check"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(check_resp.status().as_u16(), 200);
+    let rel: ReleaseManifest = check_resp.json().await.unwrap();
+    assert_eq!(rel.version, "9.9.9");
+
+    // 2. Idle node must be reported as upgradeable in /api/v1/updates/status.
+    let status_idle: UpdateStatusResponse = http
+        .get(format!("{ctrl_url}/api/v1/updates/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(status_idle.control_update_available);
+    assert_eq!(
+        status_idle
+            .latest_release
+            .as_ref()
+            .map(|r| r.version.as_str()),
+        Some("9.9.9")
+    );
+    let node_ov = status_idle
+        .nodes
+        .iter()
+        .find(|n| n.node_id == "node-upd-01")
+        .expect("node overview missing");
+    assert!(node_ov.update_available);
+    assert!(node_ov.can_upgrade);
+    assert_eq!(node_ov.hosted_task_count, 0);
+
+    // 3. Dispatch a live task onto the node and verify upgrade busy gate returns 409 ERR_NODE_BUSY.
+    let create_req = CreateTaskRequest {
+        task_id: Some("TSK-UPD-BUSY".into()),
+        name: "Update Busy Gate Task".into(),
+        owner_group: "ops".into(),
+        session_mode: taskflow_proto::SessionMode::LongSession,
+        priority: TaskPriority::P1,
+        exec_type: taskflow_proto::ExecType::Process,
+        exec_command: "trap 'exit 0' TERM; while true; do sleep 1; done".into(),
+        git_repo_url: bare_repo,
+        git_base_ref: "main".into(),
+        required_slots: 1,
+        disk_quota_mb: 128,
+        affinity_tags: vec!["Process".into()],
+        assigned_node_id: Some("node-upd-01".into()),
+        env_config: json!({}),
+    };
+    let created = http
+        .post(format!("{ctrl_url}/api/v1/tasks"))
+        .json(&create_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status().as_u16(), 201);
+
+    let mut task_running = false;
+    for _ in 0..40 {
+        let t: WorkTask = http
+            .get(format!("{ctrl_url}/api/v1/tasks/TSK-UPD-BUSY"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if t.status == TaskLifecycleStatus::Running {
+            task_running = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(task_running, "task did not enter RUNNING before busy check");
+
+    let status_busy: UpdateStatusResponse = http
+        .get(format!("{ctrl_url}/api/v1/updates/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let busy_node_ov = status_busy
+        .nodes
+        .iter()
+        .find(|n| n.node_id == "node-upd-01")
+        .unwrap();
+    assert!(!busy_node_ov.can_upgrade);
+    assert_eq!(busy_node_ov.hosted_task_count, 1);
+
+    let busy_resp = http
+        .post(format!("{ctrl_url}/api/v1/updates/nodes/node-upd-01/apply"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(busy_resp.status().as_u16(), 409);
+    let err_body: ApiErrorBody = busy_resp.json().await.unwrap();
+    assert_eq!(err_body.code, "ERR_NODE_BUSY");
+
+    // 4. Verify batch-apply skips busy node with clear reason, and /api/v1/updates/jobs?limit=5 responds OK.
+    let batch_resp: taskflow_proto::BatchNodeUpdateResponse = http
+        .post(format!("{ctrl_url}/api/v1/updates/nodes/batch-apply"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(batch_resp.triggered.is_empty());
+    assert_eq!(batch_resp.skipped.len(), 1);
+    assert_eq!(batch_resp.skipped[0].node_id, "node-upd-01");
+    assert!(batch_resp.skipped[0].reason.contains("active tasks"));
+
+    let jobs_resp = http
+        .get(format!("{ctrl_url}/api/v1/updates/jobs?limit=5"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(jobs_resp.status().as_u16(), 200);
+
+    // 5. Verify internal package download endpoint caches from mock GitHub and serves exact bytes.
+    let pkg_resp = http
+        .get(format!(
+            "{ctrl_url}/internal/v1/updates/packages/9.9.9/{platform}/agent"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pkg_resp.status().as_u16(), 200);
+    let pkg_bytes = pkg_resp.bytes().await.unwrap();
+    assert_eq!(pkg_bytes.as_ref(), mock_agent_bytes.as_slice());
+
+    let _ = mock_stop_tx.send(());
+    let _ = mock_task.await;
+    assert_eq!(
+        agent_a
             .shutdown_checked(ShutdownOptions::graceful())
             .await
             .unwrap(),

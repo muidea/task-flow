@@ -1,0 +1,1071 @@
+use chrono::Utc;
+use serde::Deserialize;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use taskflow_proto::{
+    AgentUpgradeRequest, AgentUpgradeResponse, ApiErrorBody, ArtifactEntry, BatchNodeUpdateRequest,
+    BatchNodeUpdateResponse, HostingMode, NodeAdminStatus, NodeHealthStatus, NodeUpdateOverview,
+    PatchNodeRequest, PlatformArtifacts, ReleaseManifest, SkippedNodeUpdate, TaskFlowError,
+    TaskFlowResult, TriggerControlUpdateRequest, TriggerNodeUpdateRequest, UpdateJob,
+    UpdateJobStatus, UpdateRole, UpdateStatusResponse,
+};
+use taskflow_storage::TaskFlowRepo;
+use taskflow_updater::{
+    RestartTrigger, current_platform, download_and_verify, is_newer_version, sha256_file,
+    stage_and_swap_binary,
+};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateCoordinatorConfig {
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_github_repo")]
+    pub github_repo: String,
+    #[serde(default = "default_github_api_base")]
+    pub github_api_base: String,
+    #[serde(default = "default_check_interval_secs")]
+    pub check_interval_secs: u64,
+    #[serde(default)]
+    pub include_prereleases: bool,
+    #[serde(default = "default_cache_dir")]
+    pub cache_dir: String,
+    #[serde(default = "default_backup_dir")]
+    pub backup_dir: String,
+    #[serde(default = "default_state_dir")]
+    pub state_dir: String,
+    #[serde(default)]
+    pub update_http_proxy: Option<String>,
+    #[serde(default)]
+    pub control_advertise_url: Option<String>,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+fn default_github_repo() -> String {
+    "muidea/task-flow".to_string()
+}
+fn default_github_api_base() -> String {
+    "https://api.github.com".to_string()
+}
+fn default_check_interval_secs() -> u64 {
+    21600
+}
+fn default_cache_dir() -> String {
+    "./data/updates/cache".to_string()
+}
+fn default_backup_dir() -> String {
+    "./data/backups".to_string()
+}
+fn default_state_dir() -> String {
+    "./data/updates".to_string()
+}
+
+impl Default for UpdateCoordinatorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_enabled(),
+            github_repo: default_github_repo(),
+            github_api_base: default_github_api_base(),
+            check_interval_secs: default_check_interval_secs(),
+            include_prereleases: false,
+            cache_dir: default_cache_dir(),
+            backup_dir: default_backup_dir(),
+            state_dir: default_state_dir(),
+            update_http_proxy: None,
+            control_advertise_url: None,
+        }
+    }
+}
+
+fn validate_path_segment(label: &str, raw: &str) -> TaskFlowResult<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "invalid {label} path segment: {raw}"
+        )));
+    }
+    Ok(())
+}
+
+fn is_loopback_or_unspecified(host: &str) -> bool {
+    let h = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "127.0.0.1" | "localhost" | "::1" | "0.0.0.0" | "::"
+    )
+}
+
+fn split_http_url(url: &str) -> (&str, String, Option<u16>) {
+    let trimmed = url.trim().trim_end_matches('/');
+    let (scheme, rest) = match trimmed.split_once("://") {
+        Some((s, r)) => (s, r),
+        None => ("http", trimmed),
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        if let Some((h, r)) = bracketed.split_once(']') {
+            let port = r.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+            return (scheme, h.to_string(), port);
+        }
+    }
+    if let Some((h, p_str)) = authority.rsplit_once(':') {
+        if let Ok(port) = p_str.parse::<u16>() {
+            return (scheme, h.to_string(), Some(port));
+        }
+    }
+    (scheme, authority.to_string(), None)
+}
+
+fn resolve_agent_package_base_url(
+    configured: Option<&str>,
+    req_base: &str,
+    agent_endpoint: &str,
+) -> String {
+    if let Some(url) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+        return url.trim_end_matches('/').to_string();
+    }
+    let clean_req = req_base.trim().trim_end_matches('/');
+    let (req_scheme, req_host, req_port) = split_http_url(clean_req);
+    let (_ag_scheme, ag_host, ag_port) = split_http_url(agent_endpoint);
+
+    if is_loopback_or_unspecified(&req_host)
+        && !ag_host.is_empty()
+        && !is_loopback_or_unspecified(&ag_host)
+    {
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            let target_port = ag_port.unwrap_or(8081);
+            if sock.connect((ag_host.as_str(), target_port)).is_ok() {
+                if let Ok(std::net::SocketAddr::V4(v4)) = sock.local_addr() {
+                    let ip = v4.ip();
+                    if !ip.is_loopback() && !ip.is_unspecified() {
+                        return match req_port {
+                            Some(p) => format!("{req_scheme}://{ip}:{p}"),
+                            None => format!("{req_scheme}://{ip}"),
+                        };
+                    }
+                }
+            }
+        }
+    }
+    clean_req.to_string()
+}
+
+#[derive(Clone)]
+pub struct UpdateCoordinator {
+    pub config: UpdateCoordinatorConfig,
+    pub hosting_mode: HostingMode,
+    pub service_name: Option<String>,
+    pub restart_trigger: Arc<RestartTrigger>,
+    ext_http: reqwest::Client,
+    int_http: reqwest::Client,
+}
+
+impl UpdateCoordinator {
+    pub fn new(
+        config: UpdateCoordinatorConfig,
+        hosting_mode: HostingMode,
+        service_name: Option<String>,
+        restart_trigger: Arc<RestartTrigger>,
+    ) -> Result<Self, String> {
+        let mut ext_builder = reqwest::Client::builder()
+            .user_agent(concat!("TaskFlow-Control/", env!("CARGO_PKG_VERSION")))
+            .timeout(Duration::from_secs(120));
+        if let Some(proxy_url) = config
+            .update_http_proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let proxy = reqwest::Proxy::all(proxy_url)
+                .map_err(|e| format!("invalid update_http_proxy {proxy_url}: {e}"))?;
+            ext_builder = ext_builder.proxy(proxy);
+        } else if config.github_api_base.starts_with("http://127.0.0.1")
+            || config.github_api_base.starts_with("http://localhost")
+        {
+            ext_builder = ext_builder.no_proxy();
+        }
+        let ext_http = ext_builder
+            .build()
+            .map_err(|e| format!("build external update HTTP client failed: {e}"))?;
+
+        let int_http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .map_err(|e| format!("build internal update HTTP client failed: {e}"))?;
+
+        Ok(Self {
+            config,
+            hosting_mode,
+            service_name,
+            restart_trigger,
+            ext_http,
+            int_http,
+        })
+    }
+
+    fn apply_github_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let req = req.header("Accept", "application/vnd.github+json");
+        if let Ok(tok) = std::env::var("TASKFLOW_GITHUB_TOKEN") {
+            let t = tok.trim();
+            if !t.is_empty() {
+                return req.bearer_auth(t);
+            }
+        }
+        req
+    }
+
+    pub async fn check_latest_release(
+        &self,
+        repo: &TaskFlowRepo,
+        include_prereleases: Option<bool>,
+    ) -> TaskFlowResult<ReleaseManifest> {
+        let pre = include_prereleases.unwrap_or(self.config.include_prereleases);
+        let api_base = self.config.github_api_base.trim_end_matches('/');
+        let gh_url = if pre {
+            format!(
+                "{api_base}/repos/{}/releases?per_page=5",
+                self.config.github_repo
+            )
+        } else {
+            format!(
+                "{api_base}/repos/{}/releases/latest",
+                self.config.github_repo
+            )
+        };
+
+        let resp = self
+            .apply_github_auth(self.ext_http.get(&gh_url))
+            .send()
+            .await
+            .map_err(|e| {
+                TaskFlowError::UpdateFailed(format!("github releases query failed: {e}"))
+            })?;
+        if !resp.status().is_success() {
+            return Err(TaskFlowError::UpdateFailed(format!(
+                "github releases returned HTTP {}",
+                resp.status()
+            )));
+        }
+
+        let body: serde_json::Value = resp.json().await.map_err(|e| {
+            TaskFlowError::UpdateFailed(format!("parse github release JSON failed: {e}"))
+        })?;
+        let release_obj = if pre {
+            body.as_array()
+                .and_then(|arr| arr.first())
+                .cloned()
+                .ok_or_else(|| {
+                    TaskFlowError::NotFound("no releases found on GitHub repository".into())
+                })?
+        } else {
+            body
+        };
+
+        let manifest = self
+            .parse_github_release_into_manifest(&release_obj)
+            .await?;
+        repo.save_release_cache(&manifest).await?;
+        Ok(manifest)
+    }
+
+    async fn parse_github_release_into_manifest(
+        &self,
+        rel: &serde_json::Value,
+    ) -> TaskFlowResult<ReleaseManifest> {
+        let assets = rel
+            .get("assets")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        // 1. Prefer standardized `release-manifest.json` asset if published.
+        if let Some(manifest_asset) = assets
+            .iter()
+            .find(|a| a.get("name").and_then(|n| n.as_str()) == Some("release-manifest.json"))
+        {
+            if let Some(dl_url) = manifest_asset
+                .get("browser_download_url")
+                .and_then(|u| u.as_str())
+            {
+                let resp = self
+                    .apply_github_auth(self.ext_http.get(dl_url))
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        TaskFlowError::UpdateFailed(format!(
+                            "download release-manifest.json failed: {e}"
+                        ))
+                    })?;
+                if resp.status().is_success() {
+                    let parsed: ReleaseManifest = resp.json().await.map_err(|e| {
+                        TaskFlowError::UpdateFailed(format!(
+                            "parse release-manifest.json failed: {e}"
+                        ))
+                    })?;
+                    return Ok(parsed);
+                }
+            }
+        }
+
+        // 2. Fallback: synthesize manifest from standalone binary assets + SHA256SUMS.
+        let tag = rel
+            .get("tag_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("v0.0.0")
+            .to_string();
+        let version = tag
+            .trim_start_matches('v')
+            .trim_start_matches('V')
+            .to_string();
+        let prerelease = rel
+            .get("prerelease")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let published_at = rel
+            .get("published_at")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let notes_url = rel
+            .get("html_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let notes_summary = rel
+            .get("body")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let mut sha_map: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(sums_asset) = assets
+            .iter()
+            .find(|a| a.get("name").and_then(|n| n.as_str()) == Some("SHA256SUMS"))
+        {
+            if let Some(sums_url) = sums_asset
+                .get("browser_download_url")
+                .and_then(|u| u.as_str())
+            {
+                if let Ok(resp) = self
+                    .apply_github_auth(self.ext_http.get(sums_url))
+                    .send()
+                    .await
+                {
+                    if let Ok(txt) = resp.text().await {
+                        for line in txt.lines() {
+                            let mut parts = line.split_whitespace();
+                            if let (Some(hash), Some(name)) = (parts.next(), parts.next()) {
+                                sha_map.insert(name.to_string(), hash.to_ascii_lowercase());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut artifacts: BTreeMap<String, PlatformArtifacts> = BTreeMap::new();
+        let pairs = [
+            (
+                "linux-x86_64",
+                "taskflow-control-linux-x86_64",
+                "taskflow-agent-linux-x86_64",
+            ),
+            (
+                "windows-x86_64",
+                "taskflow-control-windows-x86_64.exe",
+                "taskflow-agent-windows-x86_64.exe",
+            ),
+        ];
+        for (platform, ctrl_name, agent_name) in pairs {
+            let find_entry = |fname: &str| -> Option<ArtifactEntry> {
+                let asset = assets
+                    .iter()
+                    .find(|a| a.get("name").and_then(|n| n.as_str()) == Some(fname))?;
+                let url = asset
+                    .get("browser_download_url")
+                    .and_then(|u| u.as_str())?
+                    .to_string();
+                let size_bytes = asset.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
+                let sha256 = sha_map.get(fname).cloned().unwrap_or_default();
+                Some(ArtifactEntry {
+                    filename: fname.to_string(),
+                    url,
+                    sha256,
+                    size_bytes,
+                })
+            };
+
+            let control = find_entry(ctrl_name);
+            let agent = find_entry(agent_name);
+            if control.is_some() || agent.is_some() {
+                artifacts.insert(platform.to_string(), PlatformArtifacts { control, agent });
+            }
+        }
+
+        Ok(ReleaseManifest {
+            schema_version: "1.0".to_string(),
+            repo: self.config.github_repo.clone(),
+            tag,
+            version: version.clone(),
+            prerelease,
+            published_at,
+            notes_url,
+            notes_summary,
+            min_compatible_control_version: version,
+            artifacts,
+        })
+    }
+
+    pub async fn get_status(&self, repo: &TaskFlowRepo) -> TaskFlowResult<UpdateStatusResponse> {
+        let control_version = env!("CARGO_PKG_VERSION").to_string();
+        let control_platform = current_platform();
+        let cached = repo.get_latest_release_cache().await?;
+        let (latest_release, last_checked_at) = match cached {
+            Some((m, ts)) => (Some(m), Some(ts)),
+            None => (None, None),
+        };
+
+        let control_update_available = latest_release
+            .as_ref()
+            .is_some_and(|m| is_newer_version(&control_version, &m.version));
+
+        let control_active_migrations = repo.count_active_migrations().await?;
+        let control_active_job = repo
+            .get_active_update_job(UpdateRole::Control, "control")
+            .await?;
+
+        let node_views = repo.list_nodes().await?;
+        let mut nodes = Vec::with_capacity(node_views.len());
+        for view in node_views {
+            let n = &view.node;
+            let hi = &n.host_info;
+            let platform = if !hi.os_family.is_empty() && !hi.arch.is_empty() {
+                format!("{}-{}", hi.os_family, hi.arch)
+            } else {
+                String::new()
+            };
+            let current_ver = hi.agent_version.clone();
+            let update_available = latest_release.as_ref().is_some_and(|m| {
+                !current_ver.is_empty() && is_newer_version(&current_ver, &m.version)
+            });
+            let active_job = repo
+                .get_active_update_job(UpdateRole::Agent, &n.node_id)
+                .await?;
+
+            let mut can_upgrade = update_available && active_job.is_none();
+            let mut block_reason = None;
+            if active_job.is_some() {
+                can_upgrade = false;
+                block_reason = Some("升级正在执行中".to_string());
+            } else if view.hosted_task_count > 0 {
+                can_upgrade = false;
+                block_reason = Some(format!(
+                    "节点尚有 {} 个活跃任务，需先排空或迁移完成后升级",
+                    view.hosted_task_count
+                ));
+            } else if n.health_status != NodeHealthStatus::Healthy {
+                can_upgrade = false;
+                block_reason = Some(format!("节点健康状态为 {:?}", n.health_status));
+            } else if platform.is_empty() || current_ver.is_empty() {
+                can_upgrade = false;
+                block_reason = Some("等待节点上报 HostInfo 平台与版本信息".to_string());
+            } else if n.endpoint.starts_with("sim://") {
+                can_upgrade = false;
+                block_reason = Some("模拟节点不支持在线升级".to_string());
+            }
+
+            nodes.push(NodeUpdateOverview {
+                node_id: n.node_id.clone(),
+                name: n.name.clone(),
+                platform,
+                hosting_mode: if hi.hosting_mode.is_empty() {
+                    "manual".to_string()
+                } else {
+                    hi.hosting_mode.clone()
+                },
+                current_version: current_ver,
+                update_available,
+                hosted_task_count: view.hosted_task_count,
+                admin_status: n.admin_status.as_str().to_string(),
+                health_status: n.health_status.as_str().to_string(),
+                can_upgrade,
+                block_reason,
+                active_job,
+            });
+        }
+
+        let recent_jobs = repo.list_update_jobs(50).await?;
+
+        Ok(UpdateStatusResponse {
+            control_version,
+            control_platform,
+            control_hosting_mode: self.hosting_mode,
+            control_update_available,
+            control_active_migrations,
+            control_active_job,
+            github_repo: self.config.github_repo.clone(),
+            latest_release,
+            last_checked_at,
+            nodes,
+            recent_jobs,
+        })
+    }
+
+    async fn resolve_manifest(
+        &self,
+        repo: &TaskFlowRepo,
+        target_version: Option<&str>,
+        allow_prerelease: bool,
+    ) -> TaskFlowResult<ReleaseManifest> {
+        if let Some(ver) = target_version {
+            let clean = ver.trim().trim_start_matches('v').trim_start_matches('V');
+            if let Some(cached) = repo.get_release_cache(clean).await? {
+                return Ok(cached);
+            }
+        } else if let Some((cached, _)) = repo.get_latest_release_cache().await? {
+            return Ok(cached);
+        }
+        let fetched = self
+            .check_latest_release(repo, Some(allow_prerelease))
+            .await?;
+        if let Some(ver) = target_version {
+            let clean = ver.trim().trim_start_matches('v').trim_start_matches('V');
+            if fetched.version != clean {
+                return Err(TaskFlowError::NotFound(format!(
+                    "release version {clean} not found"
+                )));
+            }
+        }
+        Ok(fetched)
+    }
+
+    pub async fn ensure_cached_artifact(
+        &self,
+        repo: &TaskFlowRepo,
+        version: Option<&str>,
+        allow_prerelease: bool,
+        platform: &str,
+        role: UpdateRole,
+    ) -> TaskFlowResult<(ReleaseManifest, PathBuf, ArtifactEntry)> {
+        let manifest = self
+            .resolve_manifest(repo, version, allow_prerelease)
+            .await?;
+        let plat = manifest.artifacts.get(platform).ok_or_else(|| {
+            TaskFlowError::NotFound(format!(
+                "no artifacts for platform {platform} in release {}",
+                manifest.version
+            ))
+        })?;
+        let entry = match role {
+            UpdateRole::Control => plat.control.as_ref(),
+            UpdateRole::Agent => plat.agent.as_ref(),
+        }
+        .ok_or_else(|| {
+            TaskFlowError::NotFound(format!(
+                "missing {:?} artifact for {platform} in release {}",
+                role, manifest.version
+            ))
+        })?
+        .clone();
+
+        validate_path_segment("version", &manifest.version)?;
+        validate_path_segment("platform", platform)?;
+        validate_path_segment("filename", &entry.filename)?;
+        if entry.sha256.trim().is_empty() {
+            return Err(TaskFlowError::UpdateFailed(format!(
+                "artifact {} missing required sha256 checksum",
+                entry.filename
+            )));
+        }
+
+        let dest = PathBuf::from(&self.config.cache_dir)
+            .join(&manifest.version)
+            .join(platform)
+            .join(&entry.filename);
+
+        let already_valid = if dest.is_file() && !entry.sha256.trim().is_empty() {
+            sha256_file(&dest).is_ok_and(|s| s == entry.sha256.trim().to_ascii_lowercase())
+        } else {
+            false
+        };
+
+        if !already_valid {
+            download_and_verify(
+                &self.ext_http,
+                &entry.url,
+                &dest,
+                &entry.sha256,
+                if entry.size_bytes > 0 {
+                    Some(entry.size_bytes)
+                } else {
+                    None
+                },
+            )
+            .await
+            .map_err(TaskFlowError::UpdateFailed)?;
+        }
+
+        Ok((manifest, dest, entry))
+    }
+
+    pub async fn read_cached_package(
+        &self,
+        repo: &TaskFlowRepo,
+        version: &str,
+        platform: &str,
+        role: UpdateRole,
+    ) -> TaskFlowResult<(Vec<u8>, String)> {
+        let (_, path, entry) = self
+            .ensure_cached_artifact(repo, Some(version), true, platform, role)
+            .await?;
+        let bytes = tokio::fs::read(&path)
+            .await
+            .map_err(|e| TaskFlowError::Internal(format!("read cached package failed: {e}")))?;
+        Ok((bytes, entry.filename))
+    }
+
+    pub async fn apply_control_update(
+        &self,
+        repo: &TaskFlowRepo,
+        req: TriggerControlUpdateRequest,
+        local_health_url: &str,
+    ) -> TaskFlowResult<UpdateJob> {
+        let active_migrations = repo.count_active_migrations().await?;
+        if active_migrations > 0 {
+            return Err(TaskFlowError::Conflict(format!(
+                "cannot update control while {active_migrations} migrations are active"
+            )));
+        }
+        if let Some(active) = repo
+            .get_active_update_job(UpdateRole::Control, "control")
+            .await?
+        {
+            return Err(TaskFlowError::Conflict(format!(
+                "control update job {} already in progress ({:?})",
+                active.job_id, active.status
+            )));
+        }
+
+        let platform = current_platform();
+        let (manifest, staged_path, entry) = self
+            .ensure_cached_artifact(
+                repo,
+                req.target_version.as_deref(),
+                req.allow_prerelease,
+                &platform,
+                UpdateRole::Control,
+            )
+            .await?;
+
+        let from_version = env!("CARGO_PKG_VERSION").to_string();
+        if !is_newer_version(&from_version, &manifest.version) {
+            return Err(TaskFlowError::Conflict(format!(
+                "control is already running version {from_version} (target {})",
+                manifest.version
+            )));
+        }
+        let job_id = format!(
+            "UPD-{}-{}",
+            Utc::now().format("%Y%m%d"),
+            Uuid::new_v4().simple().to_string()[..6].to_uppercase()
+        );
+
+        let db_backup_path = PathBuf::from(&self.config.backup_dir)
+            .join(format!("taskflow-pre-v{}.db", manifest.version));
+        let db_backup_str = repo.backup_database_vacuum_into(&db_backup_path).await?;
+
+        let _job = repo
+            .create_update_job(&UpdateJob {
+                job_id: job_id.clone(),
+                role: UpdateRole::Control,
+                target_id: "control".to_string(),
+                from_version: from_version.clone(),
+                to_version: manifest.version.clone(),
+                platform: platform.clone(),
+                hosting_mode: self.hosting_mode,
+                status: UpdateJobStatus::Applying,
+                package_sha256: entry.sha256.clone(),
+                backup_path: Some(db_backup_str.clone()),
+                restore_admin_status: None,
+                error_detail: None,
+                started_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                finished_at: None,
+            })
+            .await?;
+
+        let swap_res = stage_and_swap_binary(
+            &staged_path,
+            Path::new(&self.config.backup_dir),
+            Path::new(&self.config.state_dir),
+            &job_id,
+            UpdateRole::Control,
+            &from_version,
+            &manifest.version,
+            self.hosting_mode,
+            local_health_url,
+            self.service_name.as_deref(),
+        );
+
+        let (_bin_backup, plan) = match swap_res {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = repo
+                    .update_job_status(&job_id, UpdateJobStatus::Failed, None, Some(&err), true)
+                    .await;
+                return Err(TaskFlowError::UpdateFailed(err));
+            }
+        };
+
+        repo.update_job_status(
+            &job_id,
+            UpdateJobStatus::Restarting,
+            Some(&db_backup_str),
+            None,
+            false,
+        )
+        .await?;
+
+        let trigger = self.restart_trigger.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            trigger.trigger(plan);
+        });
+
+        repo.get_update_job(&job_id).await
+    }
+
+    pub async fn apply_node_update(
+        &self,
+        repo: &TaskFlowRepo,
+        node_id: &str,
+        req: TriggerNodeUpdateRequest,
+        control_base_url: &str,
+    ) -> TaskFlowResult<UpdateJob> {
+        let view = repo.get_node(node_id).await?;
+        if view.hosted_task_count > 0 {
+            return Err(TaskFlowError::NodeBusy(format!(
+                "node {node_id} still has {} active tasks; drain or migrate them before upgrading",
+                view.hosted_task_count
+            )));
+        }
+        if view.node.health_status != NodeHealthStatus::Healthy {
+            return Err(TaskFlowError::NodeNotSchedulable(format!(
+                "node {node_id} health is {:?}, expected HEALTHY",
+                view.node.health_status
+            )));
+        }
+        if view.node.endpoint.starts_with("sim://") {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "node {node_id} uses simulated endpoint and cannot be online-updated"
+            )));
+        }
+        if let Some(active) = repo
+            .get_active_update_job(UpdateRole::Agent, node_id)
+            .await?
+        {
+            return Err(TaskFlowError::Conflict(format!(
+                "node {node_id} already has active update job {} ({:?})",
+                active.job_id, active.status
+            )));
+        }
+
+        let hi = &view.node.host_info;
+        if hi.os_family.is_empty() || hi.arch.is_empty() {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "node {node_id} has not reported os_family/arch in HostInfo yet"
+            )));
+        }
+        let platform = format!("{}-{}", hi.os_family, hi.arch);
+        let hosting_mode = HostingMode::parse(&hi.hosting_mode).unwrap_or(HostingMode::Manual);
+        let (manifest, _cached_path, entry) = self
+            .ensure_cached_artifact(
+                repo,
+                req.target_version.as_deref(),
+                false,
+                &platform,
+                UpdateRole::Agent,
+            )
+            .await?;
+
+        if !hi.agent_version.is_empty() && !is_newer_version(&hi.agent_version, &manifest.version) {
+            return Err(TaskFlowError::Conflict(format!(
+                "node {node_id} is already at version {} (target {})",
+                hi.agent_version, manifest.version
+            )));
+        }
+
+        let prev_admin = view.node.admin_status;
+        if prev_admin != NodeAdminStatus::Draining {
+            repo.patch_node(
+                node_id,
+                PatchNodeRequest {
+                    admin_status: Some(NodeAdminStatus::Draining),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        }
+        let locked_view = repo.get_node(node_id).await?;
+        if locked_view.hosted_task_count > 0 {
+            if prev_admin != NodeAdminStatus::Draining {
+                let _ = repo
+                    .patch_node(
+                        node_id,
+                        PatchNodeRequest {
+                            admin_status: Some(prev_admin),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+            }
+            return Err(TaskFlowError::NodeBusy(format!(
+                "node {node_id} received {} active tasks while locking for upgrade",
+                locked_view.hosted_task_count
+            )));
+        }
+        let restore_after_success = if prev_admin == NodeAdminStatus::Offline {
+            NodeAdminStatus::Offline
+        } else {
+            NodeAdminStatus::Online
+        };
+
+        let job_id = format!(
+            "UPD-{}-{}",
+            Utc::now().format("%Y%m%d"),
+            Uuid::new_v4().simple().to_string()[..6].to_uppercase()
+        );
+        let from_version = if hi.agent_version.is_empty() {
+            "unknown".to_string()
+        } else {
+            hi.agent_version.clone()
+        };
+
+        repo.create_update_job(&UpdateJob {
+            job_id: job_id.clone(),
+            role: UpdateRole::Agent,
+            target_id: node_id.to_string(),
+            from_version,
+            to_version: manifest.version.clone(),
+            platform: platform.clone(),
+            hosting_mode,
+            status: UpdateJobStatus::Draining,
+            package_sha256: entry.sha256.clone(),
+            backup_path: None,
+            restore_admin_status: Some(restore_after_success.as_str().to_string()),
+            error_detail: None,
+            started_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            finished_at: None,
+        })
+        .await?;
+
+        let base = resolve_agent_package_base_url(
+            self.config.control_advertise_url.as_deref(),
+            control_base_url,
+            &view.node.endpoint,
+        );
+        let pkg_url = format!(
+            "{base}/internal/v1/updates/packages/{}/{}/agent",
+            manifest.version, platform
+        );
+        let agent_upgrade_url = format!(
+            "{}/agent/v1/upgrade",
+            view.node.endpoint.trim_end_matches('/')
+        );
+
+        let rpc_res = self
+            .int_http
+            .post(&agent_upgrade_url)
+            .json(&AgentUpgradeRequest {
+                job_id: job_id.clone(),
+                target_version: manifest.version.clone(),
+                package_url: pkg_url,
+                sha256: entry.sha256.clone(),
+                expected_size_bytes: entry.size_bytes,
+            })
+            .send()
+            .await;
+
+        let restore_prev_admin = || async {
+            if prev_admin != NodeAdminStatus::Draining {
+                let _ = repo
+                    .patch_node(
+                        node_id,
+                        PatchNodeRequest {
+                            admin_status: Some(prev_admin),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+            }
+        };
+
+        match rpc_res {
+            Ok(resp) if resp.status().is_success() => {
+                let _parsed: Option<AgentUpgradeResponse> = resp.json().await.ok();
+                repo.update_job_status(&job_id, UpdateJobStatus::Restarting, None, None, false)
+                    .await?;
+                repo.get_update_job(&job_id).await
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                let err_txt = resp.text().await.unwrap_or_default();
+                let msg = serde_json::from_str::<ApiErrorBody>(&err_txt)
+                    .map(|b| format!("[{}] {}", b.code, b.message))
+                    .unwrap_or_else(|_| format!("agent upgrade returned HTTP {status}: {err_txt}"));
+                let _ = repo
+                    .update_job_status(&job_id, UpdateJobStatus::Failed, None, Some(&msg), true)
+                    .await;
+                restore_prev_admin().await;
+                if status.as_u16() == 409 {
+                    Err(TaskFlowError::NodeBusy(msg))
+                } else {
+                    Err(TaskFlowError::UpdateFailed(msg))
+                }
+            }
+            Err(err) => {
+                let msg = format!("failed calling agent upgrade endpoint: {err}");
+                let _ = repo
+                    .update_job_status(&job_id, UpdateJobStatus::Failed, None, Some(&msg), true)
+                    .await;
+                restore_prev_admin().await;
+                Err(TaskFlowError::UpdateFailed(msg))
+            }
+        }
+    }
+
+    pub async fn batch_apply_node_updates(
+        &self,
+        repo: &TaskFlowRepo,
+        req: BatchNodeUpdateRequest,
+        control_base_url: &str,
+    ) -> TaskFlowResult<BatchNodeUpdateResponse> {
+        let targets: Vec<String> = if req.node_ids.is_empty() {
+            repo.list_nodes()
+                .await?
+                .into_iter()
+                .map(|v| v.node.node_id)
+                .collect()
+        } else {
+            req.node_ids
+        };
+
+        let mut triggered = Vec::new();
+        let mut skipped = Vec::new();
+        for node_id in targets {
+            match self
+                .apply_node_update(
+                    repo,
+                    &node_id,
+                    TriggerNodeUpdateRequest {
+                        target_version: req.target_version.clone(),
+                    },
+                    control_base_url,
+                )
+                .await
+            {
+                Ok(job) => triggered.push(job),
+                Err(err) => skipped.push(SkippedNodeUpdate {
+                    node_id,
+                    reason: err.to_string(),
+                }),
+            }
+        }
+        Ok(BatchNodeUpdateResponse { triggered, skipped })
+    }
+}
+
+pub fn extract_update_state_dir(comp_cfg: &modorch::config::CompositionConfig) -> PathBuf {
+    if let Some(http_settings) = comp_cfg.modules.get("control-http") {
+        if let Ok(val) = serde_json::to_value(&http_settings.config) {
+            if let Some(s) = val
+                .get("update")
+                .and_then(|u| u.get("state_dir"))
+                .and_then(|v| v.as_str())
+            {
+                if !s.trim().is_empty() {
+                    return PathBuf::from(s);
+                }
+            }
+        }
+    }
+    PathBuf::from(UpdateCoordinatorConfig::default().state_dir)
+}
+
+pub fn extract_database_url(comp_cfg: &modorch::config::CompositionConfig) -> String {
+    if let Some(st) = comp_cfg.initiators.get("storage") {
+        if let Ok(val) = serde_json::to_value(&st.config) {
+            if let Some(s) = val.get("database_url").and_then(|v| v.as_str()) {
+                if !s.trim().is_empty() {
+                    return s.to_string();
+                }
+            }
+        }
+    }
+    "sqlite://./data/taskflow.db".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_path_segment_blocks_traversal_and_separators() {
+        assert!(validate_path_segment("version", "0.2.0").is_ok());
+        assert!(validate_path_segment("platform", "linux-x86_64").is_ok());
+        assert!(validate_path_segment("filename", "taskflow-agent.exe").is_ok());
+        assert!(validate_path_segment("version", "").is_err());
+        assert!(validate_path_segment("version", "..").is_err());
+        assert!(validate_path_segment("filename", "../evil").is_err());
+        assert!(validate_path_segment("filename", r"dir\file").is_err());
+    }
+
+    #[test]
+    fn resolve_agent_package_base_url_respects_override_and_loopback() {
+        assert_eq!(
+            resolve_agent_package_base_url(
+                Some("http://10.20.0.5:8080/"),
+                "http://127.0.0.1:8080",
+                "http://10.20.0.99:8081"
+            ),
+            "http://10.20.0.5:8080"
+        );
+        assert_eq!(
+            resolve_agent_package_base_url(
+                None,
+                "http://192.168.1.10:8080",
+                "http://192.168.1.11:8081"
+            ),
+            "http://192.168.1.10:8080"
+        );
+        assert_eq!(
+            resolve_agent_package_base_url(
+                None,
+                "http://127.0.0.1:19080",
+                "http://127.0.0.1:19081"
+            ),
+            "http://127.0.0.1:19080"
+        );
+    }
+}

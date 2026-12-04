@@ -241,7 +241,18 @@ impl SerialHandler for NodeRegistryHandler {
         match message.topic.as_str() {
             CONTROL_NODES_REGISTER => {
                 let msg = extract_payload::<NodeRegisterMsg>(&message)?;
+                let ver = msg
+                    .0
+                    .host_info
+                    .as_ref()
+                    .map(|h| h.agent_version.clone())
+                    .unwrap_or_default();
                 let res = lease.upsert_node(msg.0.clone()).await;
+                if res.is_ok() && !ver.is_empty() {
+                    if let Some(ref nid) = msg.0.node_id {
+                        let _ = lease.reconcile_restarted_agent_job(nid, &ver).await;
+                    }
+                }
                 reply_result(res)
             }
             CONTROL_NODES_PATCH => {
@@ -303,7 +314,18 @@ impl SerialHandler for NodeRegistryHandler {
             }
             CONTROL_NODES_HEARTBEAT => {
                 let msg = extract_payload::<NodeHeartbeatMsg>(&message)?;
+                let reported_ver = msg
+                    .req
+                    .host_info
+                    .as_ref()
+                    .map(|h| h.agent_version.clone())
+                    .unwrap_or_default();
                 let res = lease.record_heartbeat(&msg.node_id, msg.req.clone()).await;
+                if res.is_ok() && !reported_ver.is_empty() {
+                    let _ = lease
+                        .reconcile_restarted_agent_job(&msg.node_id, &reported_ver)
+                        .await;
+                }
                 match res {
                     Ok(outcome) => {
                         for gc in outcome.gc_targets {

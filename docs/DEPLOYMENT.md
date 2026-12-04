@@ -421,3 +421,43 @@ curl --noproxy '*' -s -X PATCH "${CTRL}/api/v1/nodes/node-01" \
 | 任务失败且 `last_error` 含磁盘配额提示 | 工作区体积超过创建任务时指定的 `disk_quota_mb` | 清理不必要中间产物并提高任务 `disk_quota_mb`，或执行 `RETRY` |
 | Windows PowerShell 报错 `PSSecurityException`（在此系统上禁止运行脚本） | Windows 默认脚本执行策略为 `Restricted`，或下载的压缩包带来源锁定标记 | 使用 `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-cluster.ps1`，或执行 `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` 与 `Get-ChildItem .\scripts -Filter *.ps1 \| Unblock-File` |
 | Windows 任务启动报 `git` 找不到或 shell 命令失败 | 未安装 Git for Windows 或任务命令使用了 Linux shell 语法 | 安装 Git for Windows 并确认在 `PATH` 中；Windows 节点任务通过 `cmd /C` 执行，运行 `.ps1` 脚本请填写 `powershell -NoProfile -ExecutionPolicy Bypass -File ...` |
+
+---
+
+## 7. 在线版本更新与多托管模式（v1.3）
+
+TaskFlow v1.3 起内置**控制面代理拉取、SHA256 校验与多托管安全重启**能力，集成在 Web 工作台 **「节点与迁移」** 顶部状态条与各节点卡片中，同时保留 `taskflow-control` 与 `taskflow-agent` 两条独立升级链路。
+
+### 7.1 核心安全约束
+
+1. **单一外网出口**：仅 `taskflow-control` 查询 GitHub Releases（`muidea/task-flow`）并将校准后的发布包缓存至本地目录，各 Worker Agent 通过内网 `/internal/v1/updates/packages/{version}/{platform}/{role}` 从 Control 拉取安装包。
+2. **节点空闲 / 排空门禁**：无论页面触发还是直接调用 `POST /api/v1/updates/nodes/{node_id}/apply`，Control 与 Agent 均执行双重校验；若节点仍有托管任务（`hosted_task_count > 0`），直接返回 `409 ERR_NODE_BUSY`，需先将节点置为 `DRAINING` 并迁出或等待任务结束后再升级。
+3. **Control SQLite 自动备份**：`taskflow-control` 在替换二进制前自动执行 `VACUUM INTO` 生成一致性数据库快照；集群存在活跃迁移订单时禁止触发 Control 升级。
+4. **排空加锁与自动上线**：空闲节点进入升级流程后 Control 自动置为 `DRAINING` 防新任务落入，新版本 Agent 携带新 `agent_version` 心跳上线后自动恢复为 `ONLINE` 并回填 `update_jobs` 审计工单；若新版本启动自检失败，启动器自动回退至备份二进制。
+
+### 7.2 Control 在线升级配置（`control.toml`）
+
+```toml
+[modules.control-http.config.update]
+enabled = true
+github_repo = "muidea/task-flow"
+github_api_base = "https://api.github.com"
+check_interval_secs = 21600
+include_prereleases = false
+cache_dir = "./data/updates/cache"
+backup_dir = "./data/backups"
+state_dir = "./data/updates"
+# 可选：外网访问 GitHub 的代理（Control <-> Agent 内网请求保持 no_proxy）
+# update_http_proxy = "http://127.0.0.1:7890"
+# control_advertise_url = "http://10.0.1.10:8080"
+```
+
+- 如需提高 GitHub API 限额或访问受限仓库，可在 Control 进程环境变量中配置 `TASKFLOW_GITHUB_TOKEN`。
+
+### 7.3 三种托管运行模式部署与重启策略
+
+| 托管模式 | 启动方式 / 安装脚本参数 | 升级后重启机制 |
+| --- | --- | --- |
+| **Linux systemd** | 使用 `./scripts/install-agent.sh --systemd`（自动写入 `--hosting-mode systemd`），或 systemd Unit 中传 `--hosting-mode systemd` | 新二进制落盘后应用优雅停机并以 code 0 退出，由 systemd `Restart=always` 自动拉起新版本 |
+| **Windows Service（SCM）** | Control：`.\scripts\windows\install-control.ps1 -AsService`；Agent：`.\scripts\windows\install-agent.ps1 -ControlUrl http://<IP>:8080 -AsService` | 程序后台拉起 `--complete-update --mode win-service`  watchdog，当前进程停止后由 watchdog 替换被锁定的 `.exe` 并调用 SCM 启动服务 + `/healthz` 失败回滚 |
+| **Linux / Windows 手动启动** | 直接运行二进制或 `start-control.*` / `start-agent.*`（默认 `--hosting-mode auto`） | Linux 在优雅停机释放监听端口后通过 `CommandExt::exec` 原地替换进程映像；Windows 通过 `--complete-update --mode manual` watchdog 等待原 PID 退出、替换 `.exe` 后重新拉起并校验 `/healthz` |

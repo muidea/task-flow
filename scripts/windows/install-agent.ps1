@@ -8,6 +8,8 @@ param(
     [string]$AdvertiseEndpoint = '',
     [string]$Zone = 'default',
     [int]$MaxSlots = 0,
+    [switch]$AsService,
+    [string]$ServiceName = 'TaskFlowAgent',
     [switch]$AutoStart
 )
 
@@ -173,7 +175,32 @@ $cmdBody = "@echo off`r`ncd /d `"$resolvedInstallDir`"`r`n`"$targetExe`" --confi
 Write-Host "[install] Configured node '$NodeId' -> control=$ControlUrl, advertise=$AdvertiseEndpoint"
 Write-Host "[install] Start helper created at: $cmdPath"
 
-if ($AutoStart) {
+if ($AsService) {
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if (-not $isAdmin) {
+        throw "Installing Windows Service requires an elevated Administrator PowerShell prompt. Please re-run as Administrator."
+    }
+
+    $existingSvc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if ($existingSvc) {
+        Write-Host "[install] Stopping and replacing existing Windows Service '$ServiceName'..."
+        if ($existingSvc.Status -ne 'Stopped') {
+            Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
+            $existingSvc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15))
+        }
+        & sc.exe delete $ServiceName | Out-Null
+        Start-Sleep -Seconds 1
+    }
+
+    $binPath = "`"$targetExe`" --config `"$tomlPath`" --service --service-name `"$ServiceName`" --hosting-mode win-service"
+    & sc.exe create $ServiceName binPath= $binPath start= auto DisplayName= "TaskFlow Worker Agent ($NodeId)" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to create Windows Service '$ServiceName' (exit $LASTEXITCODE)."
+    }
+    & sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null
+    Start-Service -Name $ServiceName
+    Write-Host "[install] Windows Service '$ServiceName' created and started."
+} elseif ($AutoStart) {
     $taskName = "TaskFlowAgent-$NodeId"
     try {
         & schtasks /Create /F /SC ONLOGON /TN $taskName /TR "`"$cmdPath`"" | Out-Null
@@ -189,7 +216,9 @@ if ($AutoStart) {
         -RedirectStandardOutput (Join-Path $logDir 'agent.out.log') `
         -RedirectStandardError (Join-Path $logDir 'agent.err.log') `
         -WindowStyle Hidden | Out-Null
+}
 
+if ($AsService -or $AutoStart) {
     $confirmed = $false
     for ($i = 0; $i -lt 30; $i++) {
         try {

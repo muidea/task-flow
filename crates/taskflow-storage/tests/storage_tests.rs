@@ -1,9 +1,11 @@
 use serde_json::json;
+use std::collections::BTreeMap;
 use taskflow_proto::{
-    CommitReason, CommitTaskStateRequest, CreateNodeRequest, CreateTaskRequest, HostInfo,
-    MigrateTaskRequest, MigrationMode, MigrationPhase, NodeAdminStatus, NodeHealthStatus,
-    NodeHeartbeatRequest, PatchNodeRequest, RunningTaskReport, TaskAction, TaskFlowError,
-    TaskLifecycleStatus, TaskPriority,
+    ArtifactEntry, CommitReason, CommitTaskStateRequest, CreateNodeRequest, CreateTaskRequest,
+    HostInfo, HostingMode, MigrateTaskRequest, MigrationMode, MigrationPhase, NodeAdminStatus,
+    NodeHealthStatus, NodeHeartbeatRequest, PatchNodeRequest, PlatformArtifacts, ReleaseManifest,
+    RunningTaskReport, TaskAction, TaskFlowError, TaskLifecycleStatus, TaskPriority, UpdateJob,
+    UpdateJobStatus, UpdateRole,
 };
 use taskflow_storage::TaskFlowRepo;
 
@@ -400,6 +402,7 @@ async fn host_info_persistence_and_idempotent_reregister() {
         git_version: "2.46.0".into(),
         agent_version: "0.1.0".into(),
         boot_uptime_secs: 1200,
+        hosting_mode: "win-service".into(),
     };
 
     let created = repo
@@ -569,4 +572,176 @@ async fn host_info_persistence_and_idempotent_reregister() {
         .unwrap();
     assert!(after_restart.response.accepted);
     assert!(!after_restart.response.ignored_stale);
+}
+
+#[tokio::test]
+async fn update_jobs_release_cache_vacuum_backup_and_reconcile() {
+    let dir = std::env::temp_dir().join(format!("tf-storage-upd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("control.db");
+    let db_url = format!("sqlite://{}", db_path.to_string_lossy());
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+
+    // 1. Release manifest cache round-trip.
+    let mut artifacts = BTreeMap::new();
+    artifacts.insert(
+        "linux-x86_64".into(),
+        PlatformArtifacts {
+            control: Some(ArtifactEntry {
+                filename: "taskflow-control-linux-x86_64".into(),
+                url: "https://example.com/control".into(),
+                sha256: "aaaa".into(),
+                size_bytes: 100,
+            }),
+            agent: Some(ArtifactEntry {
+                filename: "taskflow-agent-linux-x86_64".into(),
+                url: "https://example.com/agent".into(),
+                sha256: "bbbb".into(),
+                size_bytes: 200,
+            }),
+        },
+    );
+    let manifest = ReleaseManifest {
+        schema_version: "1.0".into(),
+        repo: "muidea/task-flow".into(),
+        tag: "v0.2.0".into(),
+        version: "0.2.0".into(),
+        prerelease: false,
+        published_at: "2026-12-04T12:00:00Z".into(),
+        notes_url: "https://example.com/notes".into(),
+        notes_summary: "v0.2.0 release".into(),
+        min_compatible_control_version: "0.2.0".into(),
+        artifacts,
+    };
+    repo.save_release_cache(&manifest).await.unwrap();
+    let (loaded, _) = repo.get_latest_release_cache().await.unwrap().unwrap();
+    assert_eq!(loaded, manifest);
+
+    // 2. VACUUM INTO backup produces valid non-empty SQLite file.
+    let backup_path = dir.join("backups/pre-v0.2.0.db");
+    let saved_path = repo
+        .backup_database_vacuum_into(&backup_path)
+        .await
+        .unwrap();
+    assert!(std::path::Path::new(&saved_path).is_file());
+    assert!(std::fs::metadata(&saved_path).unwrap().len() > 0);
+
+    // 3. Agent update job reconciliation restores DRAINING -> ONLINE.
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("node-upd-1".into()),
+        name: "Upd Node".into(),
+        endpoint: "http://127.0.0.1:9911".into(),
+        zone: "default".into(),
+        capability_tags: vec!["Process".into()],
+        max_slots: 4,
+        disk_total_mb: 10000,
+        disk_used_mb: 100,
+        host_info: Some(HostInfo {
+            agent_version: "0.1.0".into(),
+            ..Default::default()
+        }),
+    })
+    .await
+    .unwrap();
+    repo.patch_node(
+        "node-upd-1",
+        PatchNodeRequest {
+            admin_status: Some(NodeAdminStatus::Draining),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let job = UpdateJob {
+        job_id: "UPD-TEST-1".into(),
+        role: UpdateRole::Agent,
+        target_id: "node-upd-1".into(),
+        from_version: "0.1.0".into(),
+        to_version: "0.2.0".into(),
+        platform: "linux-x86_64".into(),
+        hosting_mode: HostingMode::Systemd,
+        status: UpdateJobStatus::Restarting,
+        package_sha256: "bbbb".into(),
+        backup_path: None,
+        restore_admin_status: Some("ONLINE".into()),
+        error_detail: None,
+        started_at: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        finished_at: None,
+    };
+    repo.create_update_job(&job).await.unwrap();
+    assert!(
+        repo.get_active_update_job(UpdateRole::Agent, "node-upd-1")
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Old version heartbeat within grace window does NOT reconcile yet.
+    assert!(
+        !repo
+            .reconcile_restarted_agent_job("node-upd-1", "0.1.0")
+            .await
+            .unwrap()
+    );
+    // New version heartbeat reconciles -> SUCCEEDED + ONLINE.
+    assert!(
+        repo.reconcile_restarted_agent_job("node-upd-1", "0.2.0")
+            .await
+            .unwrap()
+    );
+    let done_job = repo.get_update_job("UPD-TEST-1").await.unwrap();
+    assert_eq!(done_job.status, UpdateJobStatus::Succeeded);
+    assert!(done_job.finished_at.is_some());
+    assert_eq!(
+        repo.get_node("node-upd-1").await.unwrap().node.admin_status,
+        NodeAdminStatus::Online
+    );
+
+    // Rollback after grace window: RESTARTING job still reporting from_version -> ROLLED_BACK + ONLINE.
+    repo.patch_node(
+        "node-upd-1",
+        PatchNodeRequest {
+            admin_status: Some(NodeAdminStatus::Draining),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let aged_ts = (chrono::Utc::now() - chrono::Duration::seconds(300))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    repo.create_update_job(&UpdateJob {
+        job_id: "UPD-TEST-RB".into(),
+        role: UpdateRole::Agent,
+        target_id: "node-upd-1".into(),
+        from_version: "0.1.0".into(),
+        to_version: "0.2.0".into(),
+        platform: "linux-x86_64".into(),
+        hosting_mode: HostingMode::Manual,
+        status: UpdateJobStatus::Restarting,
+        package_sha256: "cccc".into(),
+        backup_path: None,
+        restore_admin_status: Some("ONLINE".into()),
+        error_detail: None,
+        started_at: aged_ts,
+        finished_at: None,
+    })
+    .await
+    .unwrap();
+    assert!(
+        repo.reconcile_restarted_agent_job("node-upd-1", "0.1.0")
+            .await
+            .unwrap()
+    );
+    let rb_job = repo.get_update_job("UPD-TEST-RB").await.unwrap();
+    assert_eq!(rb_job.status, UpdateJobStatus::RolledBack);
+    assert!(rb_job.finished_at.is_some());
+    assert_eq!(
+        repo.get_node("node-upd-1").await.unwrap().node.admin_status,
+        NodeAdminStatus::Online
+    );
+    repo.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

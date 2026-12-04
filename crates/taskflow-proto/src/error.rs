@@ -20,6 +20,10 @@ pub enum TaskFlowError {
     Conflict(String),
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+    #[error("node busy with active tasks: {0}")]
+    NodeBusy(String),
+    #[error("update failed: {0}")]
+    UpdateFailed(String),
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -36,19 +40,24 @@ impl TaskFlowError {
             Self::NotFound(_) => "ERR_NOT_FOUND",
             Self::Conflict(_) => "ERR_CONFLICT",
             Self::InvalidRequest(_) => "ERR_INVALID_REQUEST",
+            Self::NodeBusy(_) => "ERR_NODE_BUSY",
+            Self::UpdateFailed(_) => "ERR_UPDATE_FAILED",
             Self::Internal(_) => "ERR_INTERNAL",
         }
     }
 
     pub fn http_status(&self) -> u16 {
         match self {
-            Self::EpochFenced(_) | Self::MigrationInProgress(_) | Self::Conflict(_) => 409,
+            Self::EpochFenced(_)
+            | Self::MigrationInProgress(_)
+            | Self::Conflict(_)
+            | Self::NodeBusy(_) => 409,
             Self::NodeNotSchedulable(_)
             | Self::InsufficientSlots(_)
             | Self::InsufficientDisk(_)
             | Self::InvalidRequest(_) => 400,
             Self::NotFound(_) => 404,
-            Self::GitSyncFailed(_) => 502,
+            Self::GitSyncFailed(_) | Self::UpdateFailed(_) => 502,
             Self::Internal(_) => 500,
         }
     }

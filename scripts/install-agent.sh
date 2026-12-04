@@ -260,7 +260,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=${INSTALL_DIR}
-ExecStart=${TARGET_BIN} --config ${INSTALL_DIR}/config/agent.toml
+ExecStart=${TARGET_BIN} --config ${INSTALL_DIR}/config/agent.toml --hosting-mode systemd
 Restart=always
 RestartSec=3
 KillSignal=SIGTERM

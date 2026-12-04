@@ -87,6 +87,8 @@ jobs:
         run: |
           python scripts/package-windows.py --binary-dir target/release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item target/release/taskflow-control.exe dist/taskflow-control-windows-x86_64.exe -Force
+          Copy-Item target/release/taskflow-agent.exe dist/taskflow-agent-windows-x86_64.exe -Force
 
       - name: Upload Windows release artifact
         uses: actions/upload-artifact@v4
@@ -95,6 +97,7 @@ jobs:
           path: |
             dist/taskflow-*.zip
             dist/SHA256SUMS
+            dist/taskflow-*-windows-x86_64.exe
 
   build-linux:
     runs-on: ubuntu-latest
@@ -127,6 +130,8 @@ jobs:
         run: |
           bash -n scripts/build-verify-bundle.sh
           ./scripts/build-verify-bundle.sh
+          cp target/release/taskflow-control dist/taskflow-control-linux-x86_64
+          cp target/release/taskflow-agent dist/taskflow-agent-linux-x86_64
 
       - name: Upload Linux release artifact
         uses: actions/upload-artifact@v4
@@ -135,6 +140,7 @@ jobs:
           path: |
             dist/taskflow-*-linux-x86_64.tar.gz
             dist/taskflow-*-linux-x86_64.tar.gz.sha256
+            dist/taskflow-*-linux-x86_64
 
   publish-release:
     needs: [build-windows, build-linux]
@@ -164,8 +170,59 @@ jobs:
 
           mkdir -p upload
           cp release-assets/taskflow-windows-x64/*.zip upload/
+          cp release-assets/taskflow-windows-x64/taskflow-*-windows-x86_64.exe upload/
           cp release-assets/taskflow-linux-x64/*.tar.gz upload/
-          (cd upload && sha256sum *.zip *.tar.gz > SHA256SUMS)
+          cp release-assets/taskflow-linux-x64/taskflow-*-linux-x86_64 upload/
+          (cd upload && sha256sum *.zip *.tar.gz taskflow-control-* taskflow-agent-* > SHA256SUMS)
+
+          python3 - "${{ github.repository }}" "${TAG}" "${VERSION}" "${IS_PRERELEASE}" "${NOTES_PATH}" <<'PYEOF'
+import datetime, hashlib, json, pathlib, sys
+
+repo, tag, version, pre_raw, notes_path = sys.argv[1:6]
+upload_dir = pathlib.Path("upload")
+notes_file = pathlib.Path(notes_path)
+notes_summary = ""
+if notes_file.is_file():
+    lines = [ln.strip() for ln in notes_file.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    notes_summary = " ".join(lines[:3])[:300]
+if not notes_summary:
+    notes_summary = f"TaskFlow {tag}"
+
+def entry(filename: str) -> dict:
+    p = upload_dir / filename
+    data = p.read_bytes()
+    return {
+        "filename": filename,
+        "url": f"https://github.com/{repo}/releases/download/{tag}/{filename}",
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "size_bytes": len(data),
+    }
+
+manifest = {
+    "schema_version": "1",
+    "repo": repo,
+    "tag": tag,
+    "version": version,
+    "prerelease": pre_raw == "true",
+    "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "notes_url": f"https://github.com/{repo}/releases/tag/{tag}",
+    "notes_summary": notes_summary,
+    "min_compatible_control_version": "0.1.0",
+    "artifacts": {
+        "linux-x86_64": {
+            "control": entry("taskflow-control-linux-x86_64"),
+            "agent": entry("taskflow-agent-linux-x86_64"),
+        },
+        "windows-x86_64": {
+            "control": entry("taskflow-control-windows-x86_64.exe"),
+            "agent": entry("taskflow-agent-windows-x86_64.exe"),
+        },
+    },
+}
+(upload_dir / "release-manifest.json").write_text(
+    json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+)
+PYEOF
 
           echo "TAG=${TAG}" >> "${GITHUB_ENV}"
           echo "VERSION=${VERSION}" >> "${GITHUB_ENV}"
@@ -186,6 +243,9 @@ jobs:
             release create "${TAG}"
             upload/*.zip
             upload/*.tar.gz
+            upload/taskflow-control-*
+            upload/taskflow-agent-*
+            upload/release-manifest.json
             upload/SHA256SUMS
             --title "TaskFlow ${TAG}"
             --notes-file "${NOTES_PATH}"

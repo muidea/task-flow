@@ -1,0 +1,1739 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TaskFlow v1.3 交互原型 - 节点与迁移内嵌在线版本更新</title>
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    :root {
+      --bg-app: #f8fafc;
+      --bg-surface: #ffffff;
+      --bg-subtle: #f1f5f9;
+      --bg-muted: #f8fafc;
+      --text-main: #0f172a;
+      --text-secondary: #334155;
+      --text-muted: #64748b;
+      --text-light: #94a3b8;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --blue-600: #2563eb;
+      --blue-700: #1d4ed8;
+      --blue-50: #eff6ff;
+      --blue-200: #bfdbfe;
+      --emerald-50: #ecfdf5;
+      --emerald-100: #d1fae5;
+      --emerald-700: #047857;
+      --amber-50: #fffbeb;
+      --amber-100: #fef3c7;
+      --amber-700: #b45309;
+      --rose-50: #fff1f2;
+      --rose-100: #ffe4e6;
+      --rose-700: #be123c;
+      --indigo-50: #eef2ff;
+      --indigo-200: #c7d2fe;
+      --indigo-600: #4f46e5;
+      --indigo-700: #4338ca;
+      --slate-900: #0f172a;
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+      --shadow-md: 0 6px 16px rgba(15, 23, 42, 0.1);
+      --shadow-xl: 0 22px 40px -10px rgba(15, 23, 42, 0.24);
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+      color: var(--text-main);
+      background: var(--bg-app);
+    }
+
+    button, input, select {
+      font-family: inherit;
+      font-size: inherit;
+      color: inherit;
+    }
+
+    button {
+      cursor: pointer;
+      background: transparent;
+      border: 1px solid transparent;
+    }
+
+    h1, h2, h3, p, pre {
+      margin: 0;
+    }
+
+    .mono {
+      font-family: var(--font-mono);
+    }
+
+    /* Prototype Banner */
+    .proto-banner {
+      background: linear-gradient(90deg, #0f172a 0%, #1e293b 100%);
+      color: #e2e8f0;
+      padding: 8px 16px;
+      font-size: 12px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      border-bottom: 1px solid #334155;
+      position: relative;
+      z-index: 60;
+    }
+
+    .proto-banner-left {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .proto-pill {
+      background: rgba(59, 130, 246, 0.22);
+      color: #93c5fd;
+      border: 1px solid rgba(96, 165, 250, 0.35);
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-weight: 600;
+      font-size: 11px;
+    }
+
+    .proto-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .proto-btn {
+      padding: 4px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      color: #f8fafc;
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+    }
+
+    .proto-btn:hover {
+      background: rgba(255, 255, 255, 0.18);
+    }
+
+    .toggle-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 4px 10px;
+      border-radius: 7px;
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      font-size: 12px;
+      cursor: pointer;
+    }
+
+    /* App Shell */
+    .app-shell {
+      display: flex;
+      min-height: calc(100vh - 38px);
+      width: 100%;
+    }
+
+    .sidebar-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.48);
+      z-index: 40;
+      display: none;
+    }
+
+    .sidebar-backdrop.open {
+      display: block;
+    }
+
+    .sidebar {
+      position: fixed;
+      top: 0;
+      bottom: 0;
+      left: 0;
+      width: 240px;
+      background: var(--slate-900);
+      color: #e2e8f0;
+      display: flex;
+      flex-direction: column;
+      z-index: 50;
+      transform: translateX(-100%);
+      transition: transform 0.2s ease, width 0.2s ease;
+      border-right: 1px solid #1e293b;
+      flex-shrink: 0;
+    }
+
+    .sidebar.mobile-open {
+      transform: translateX(0);
+    }
+
+    @media (min-width: 1024px) {
+      .sidebar {
+        position: sticky;
+        top: 0;
+        height: 100vh;
+        transform: translateX(0);
+      }
+      .sidebar.collapsed {
+        width: 72px;
+      }
+      .sidebar.collapsed .sb-hide {
+        display: none;
+      }
+      .sidebar.collapsed .nav-btn {
+        justify-content: center;
+        padding: 10px;
+      }
+      .sidebar.collapsed .collapse-icon {
+        transform: rotate(180deg);
+      }
+    }
+
+    .sidebar-brand {
+      height: 58px;
+      padding: 0 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid #1e293b;
+    }
+
+    .brand-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .brand-logo {
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, #3b82f6 0%, #4f46e5 100%);
+      color: #fff;
+      font-weight: 700;
+      font-size: 13px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .brand-title {
+      font-weight: 700;
+      font-size: 15px;
+      color: #ffffff;
+    }
+
+    .brand-sub {
+      font-size: 11px;
+      color: #94a3b8;
+    }
+
+    .sidebar-nav {
+      padding: 14px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      flex: 1;
+    }
+
+    .nav-btn {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 9px;
+      color: #cbd5e1;
+      font-weight: 500;
+      font-size: 13.5px;
+      text-align: left;
+    }
+
+    .nav-btn:hover {
+      background: rgba(255, 255, 255, 0.08);
+      color: #ffffff;
+    }
+
+    .nav-btn.active {
+      background: #2563eb;
+      color: #ffffff;
+      box-shadow: 0 2px 8px rgba(37, 99, 235, 0.35);
+    }
+
+    .nav-badge {
+      margin-left: auto;
+      font-size: 11px;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.14);
+      color: #e2e8f0;
+      font-weight: 600;
+    }
+
+    .nav-badge-dot {
+      font-size: 10px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: #10b981;
+      color: #052e16;
+      font-weight: 700;
+    }
+
+    .sidebar-footer {
+      padding: 12px;
+      border-top: 1px solid #1e293b;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .collapse-btn {
+      display: none;
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      color: #94a3b8;
+      align-items: center;
+      justify-content: center;
+      background: rgba(255, 255, 255, 0.06);
+    }
+
+    @media (min-width: 1024px) {
+      .collapse-btn {
+        display: inline-flex;
+      }
+    }
+
+    /* Main Workspace */
+    .workspace {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: rgba(255, 255, 255, 0.95);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 18px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    @media (min-width: 1280px) {
+      .topbar {
+        padding: 10px 26px;
+      }
+    }
+
+    .topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .mobile-menu-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 36px;
+      height: 36px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-surface);
+    }
+
+    @media (min-width: 1024px) {
+      .mobile-menu-btn {
+        display: none;
+      }
+    }
+
+    .page-title {
+      font-size: 16px;
+      font-weight: 700;
+    }
+
+    .page-subtitle {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .topbar-right {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .main-content {
+      width: 100%;
+      padding: 18px;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    @media (min-width: 1280px) {
+      .main-content {
+        padding: 20px 26px;
+      }
+    }
+
+    /* Buttons & Badges */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 7px 13px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      font-weight: 600;
+      border: 1px solid transparent;
+      white-space: nowrap;
+      transition: all 0.15s ease;
+    }
+
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .btn-sm {
+      padding: 5px 10px;
+      font-size: 12px;
+      border-radius: 7px;
+    }
+
+    .btn-primary {
+      background: var(--blue-600);
+      color: #fff;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: var(--blue-700);
+    }
+
+    .btn-indigo {
+      background: var(--indigo-600);
+      color: #fff;
+    }
+
+    .btn-indigo:hover:not(:disabled) {
+      background: var(--indigo-700);
+    }
+
+    .btn-secondary {
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+      border-color: var(--border-strong);
+    }
+
+    .btn-secondary:hover:not(:disabled) {
+      background: var(--bg-subtle);
+    }
+
+    .btn-amber {
+      background: var(--amber-50);
+      color: var(--amber-700);
+      border-color: #fde68a;
+    }
+
+    .btn-amber:hover:not(:disabled) {
+      background: var(--amber-100);
+    }
+
+    .btn-soft-blue {
+      background: var(--blue-50);
+      color: var(--blue-700);
+      border-color: var(--blue-200);
+    }
+
+    .btn-soft-blue:hover:not(:disabled) {
+      background: #dbeafe;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+
+    .badge-green { background: var(--emerald-50); color: var(--emerald-700); border-color: var(--emerald-100); }
+    .badge-blue { background: var(--blue-50); color: var(--blue-700); border-color: var(--blue-200); }
+    .badge-indigo { background: var(--indigo-50); color: var(--indigo-700); border-color: var(--indigo-200); }
+    .badge-amber { background: var(--amber-50); color: var(--amber-700); border-color: var(--amber-100); }
+    .badge-rose { background: var(--rose-50); color: var(--rose-700); border-color: var(--rose-100); }
+    .badge-slate { background: var(--bg-subtle); color: var(--text-secondary); border-color: var(--border); }
+
+    .select {
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface);
+      border-radius: 8px;
+      padding: 5px 9px;
+      font-size: 12px;
+    }
+
+    /* Integrated Cluster Version & Update Strip inside Topology Tab */
+    .update-strip {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      box-shadow: var(--shadow-sm);
+      overflow: hidden;
+    }
+
+    .update-strip-bar {
+      padding: 13px 16px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: linear-gradient(90deg, #ffffff 0%, #f8faff 100%);
+    }
+
+    .update-strip-left {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .update-strip-details {
+      border-top: 1px solid var(--border);
+      padding: 14px 16px;
+      background: var(--bg-muted);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .pipeline {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    @media (min-width: 768px) {
+      .pipeline {
+        grid-template-columns: repeat(5, minmax(0, 1fr));
+      }
+    }
+
+    .step-box {
+      padding: 7px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-surface);
+      font-size: 12px;
+    }
+
+    .step-box.active {
+      border-color: var(--blue-600);
+      background: var(--blue-50);
+      color: var(--blue-700);
+      font-weight: 600;
+    }
+
+    .step-box.done {
+      border-color: #a7f3d0;
+      background: var(--emerald-50);
+      color: var(--emerald-700);
+    }
+
+    .step-box.fail {
+      border-color: #fecdd3;
+      background: var(--rose-50);
+      color: var(--rose-700);
+    }
+
+    .notes-box {
+      background: #0f172a;
+      color: #cbd5e1;
+      border-radius: 9px;
+      padding: 10px 12px;
+      font-size: 12px;
+      line-height: 1.55;
+      white-space: pre-wrap;
+    }
+
+    /* Pending Pool & Node Cards */
+    .card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      box-shadow: var(--shadow-sm);
+      overflow: hidden;
+    }
+
+    .pending-pool {
+      background: var(--bg-surface);
+      border: 1px dashed var(--border-strong);
+      border-radius: 14px;
+      padding: 13px 16px;
+    }
+
+    .pending-pool-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 10px;
+    }
+
+    .nodes-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 16px;
+    }
+
+    @media (min-width: 768px) {
+      .nodes-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (min-width: 1440px) {
+      .nodes-grid {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+    }
+
+    .node-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 15px 16px;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+
+    .node-card.drop-target {
+      border-color: var(--blue-600);
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.16);
+      background: #f8fbff;
+    }
+
+    .node-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .host-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 8px 10px;
+      border-radius: 9px;
+      background: var(--bg-muted);
+      border: 1px solid #eef2f7;
+      font-size: 11.5px;
+    }
+
+    .chip {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 2px 7px;
+      color: var(--text-secondary);
+    }
+
+    .metrics-row {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+      font-size: 11.5px;
+    }
+
+    .metric-cell {
+      background: var(--bg-muted);
+      border-radius: 8px;
+      padding: 7px 8px;
+      border: 1px solid #eef2f7;
+    }
+
+    .progress-track {
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      background: #e2e8f0;
+      overflow: hidden;
+      margin-top: 4px;
+    }
+
+    .progress-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: var(--blue-600);
+      transition: width 0.25s ease;
+    }
+
+    .progress-fill.ok { background: #10b981; }
+    .progress-fill.amber { background: #f59e0b; }
+    .progress-fill.fail { background: #f43f5e; }
+
+    /* Node Inline Upgrade Box */
+    .node-upgrade-box {
+      border-radius: 10px;
+      padding: 9px 11px;
+      border: 1px solid var(--border);
+      background: #fafcff;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      font-size: 12px;
+    }
+
+    .node-upgrade-box.busy {
+      background: #fffaf5;
+      border-color: #fed7aa;
+    }
+
+    .node-upgrade-box.latest {
+      background: #f6fef9;
+      border-color: #bbf7d0;
+    }
+
+    .node-upgrade-box.rollback {
+      background: #fff5f6;
+      border-color: #fecdd3;
+    }
+
+    .node-tasks-zone {
+      border-top: 1px solid var(--border);
+      padding-top: 9px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      min-height: 58px;
+    }
+
+    .drag-task-chip {
+      border: 1px solid var(--border);
+      background: var(--bg-muted);
+      border-radius: 8px;
+      padding: 7px 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      cursor: grab;
+      font-size: 12px;
+    }
+
+    .drag-task-chip:hover {
+      border-color: var(--blue-600);
+    }
+
+    /* Slide-Over Drawer for Update Audit Logs */
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.48);
+      z-index: 80;
+      display: none;
+      justify-content: flex-end;
+    }
+
+    .drawer-backdrop.open {
+      display: flex;
+    }
+
+    .drawer-panel {
+      width: 100%;
+      max-width: 680px;
+      height: 100%;
+      background: var(--bg-surface);
+      box-shadow: var(--shadow-xl);
+      display: flex;
+      flex-direction: column;
+      border-left: 1px solid var(--border);
+    }
+
+    .drawer-head {
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .drawer-body {
+      padding: 16px 20px;
+      overflow-y: auto;
+      flex: 1;
+    }
+
+    .table-wrap {
+      width: 100%;
+      overflow-x: auto;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      text-align: left;
+      font-size: 12.5px;
+    }
+
+    th {
+      padding: 9px 11px;
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--text-muted);
+      background: var(--bg-muted);
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+
+    td {
+      padding: 10px 11px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    .tab-panel {
+      display: none;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .tab-panel.active {
+      display: flex;
+    }
+
+    .hidden {
+      display: none !important;
+    }
+
+    /* Toast */
+    .toast-container {
+      position: fixed;
+      right: 18px;
+      bottom: 18px;
+      z-index: 120;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-width: 390px;
+    }
+
+    .toast {
+      background: var(--slate-900);
+      color: #ffffff;
+      padding: 10px 14px;
+      border-radius: 9px;
+      font-size: 13px;
+      box-shadow: var(--shadow-md);
+      border-left: 4px solid #3b82f6;
+    }
+
+    .toast.success { border-left-color: #10b981; }
+    .toast.warn { border-left-color: #f59e0b; }
+    .toast.error { border-left-color: #f43f5e; }
+
+    .text-xs { font-size: 12px; }
+    .text-muted { color: var(--text-muted); }
+    .font-semibold { font-weight: 600; }
+    .flex-gap { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  </style>
+</head>
+<body>
+  <!-- Prototype Simulation Bar -->
+  <div class="proto-banner">
+    <div class="proto-banner-left">
+      <span class="proto-pill">TaskFlow v1.3 交互原型（已集成至“节点与迁移”）</span>
+      <span>保持 4 个主菜单不膨胀 · GitHub Releases 更新源 · 节点排空门禁 · 支持 Windows 服务 / Linux systemd / 手动启动</span>
+    </div>
+    <div class="proto-actions">
+      <label class="toggle-pill">
+        <input id="sim-fail-rollback" type="checkbox" />
+        <span>演示：模拟升级失败自动回滚</span>
+      </label>
+      <button id="sim-reset-btn" class="proto-btn" type="button">重置演示环境 (v0.1.0)</button>
+    </div>
+  </div>
+
+  <div class="app-shell">
+    <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
+
+    <!-- Unchanged 4-Item Sidebar -->
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-left">
+          <div class="brand-logo">TF</div>
+          <div class="sb-hide">
+            <div class="brand-title">TaskFlow</div>
+            <div class="brand-sub">Control Console</div>
+          </div>
+        </div>
+      </div>
+
+      <nav class="sidebar-nav">
+        <button class="nav-btn" data-tab="overview" type="button">
+          <span>📊</span>
+          <span class="sb-hide">监控总览</span>
+        </button>
+        <button class="nav-btn" data-tab="tasks" type="button">
+          <span>📋</span>
+          <span class="sb-hide">任务管理</span>
+          <span id="nav-tasks-count" class="nav-badge sb-hide">3</span>
+        </button>
+        <button class="nav-btn active" data-tab="topology" type="button">
+          <span>🖥️</span>
+          <span class="sb-hide">节点与迁移</span>
+          <span id="nav-update-dot" class="nav-badge-dot sb-hide">新版</span>
+        </button>
+        <button class="nav-btn" data-tab="audit" type="button">
+          <span>🕘</span>
+          <span class="sb-hide">迁移记录</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="sb-hide text-xs" style="color:#94a3b8;">
+          <div>Control: <span id="sb-ctrl-ver" class="mono">v0.1.0</span></div>
+          <div>Source: GitHub Releases</div>
+        </div>
+        <button id="collapse-sidebar-btn" class="collapse-btn" type="button" title="收起/展开侧边栏">
+          <span class="collapse-icon">◀</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="workspace">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="open-mobile-sidebar" class="mobile-menu-btn" type="button" aria-label="打开菜单">☰</button>
+          <div>
+            <div class="flex-gap">
+              <h1 id="topbar-title" class="page-title">节点与迁移</h1>
+              <span id="topbar-ctrl-pill" class="badge badge-slate mono">Control v0.1.0</span>
+              <span id="topbar-avail-pill" class="badge badge-green">发现新版 v0.2.0</span>
+            </div>
+            <p class="page-subtitle">同一视图内完成节点拓扑调度、Host 主机查看与 Control/Agent 在线版本更新</p>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <button id="open-update-jobs-btn" class="btn btn-secondary" type="button">更新记录 (<span id="jobs-count-btn">2</span>)</button>
+          <button class="btn btn-primary" type="button" onclick="alert('此处保留原有 + 新建任务 弹窗入口')">+ 创建任务</button>
+        </div>
+      </header>
+
+      <main class="main-content">
+        <!-- TAB: Topology (Default Active, Includes Integrated Version & Update Panel) -->
+        <section id="tab-topology" class="tab-panel active">
+          <!-- Integrated Cluster Version & Update Strip -->
+          <div class="update-strip">
+            <div class="update-strip-bar">
+              <div class="update-strip-left">
+                <span style="font-weight:700; font-size:14px;">集群版本与在线更新</span>
+                <span class="badge badge-slate mono">Control: <span id="strip-ctrl-ver">v0.1.0</span></span>
+                <span id="strip-release-badge" class="badge badge-green mono">GitHub Latest: v0.2.0</span>
+                <span id="strip-nodes-summary" class="badge badge-amber">空闲可升 2 台 · 任务占位 2 台</span>
+              </div>
+              <div class="flex-gap">
+                <select id="ctrl-hosting-select" class="select" title="切换 Control 当前托管方式以演示重启策略">
+                  <option value="systemd">Control 托管: Linux systemd</option>
+                  <option value="win-service">Control 托管: Windows 服务</option>
+                  <option value="manual">Control 托管: 手动启动 (exec / 接力器)</option>
+                </select>
+                <button id="check-release-btn" class="btn btn-secondary btn-sm" type="button">检查 GitHub Releases</button>
+                <button id="toggle-ctrl-details-btn" class="btn btn-soft-blue btn-sm" type="button">详情 / 发布说明</button>
+                <button id="apply-ctrl-update-btn" class="btn btn-indigo btn-sm" type="button">升级 Control 至 v0.2.0</button>
+                <button id="batch-update-btn" class="btn btn-primary btn-sm" type="button">升级全部空闲节点</button>
+              </div>
+            </div>
+
+            <div id="update-strip-details" class="update-strip-details">
+              <div class="flex-gap" style="justify-content:space-between; font-size:12px;">
+                <span id="ctrl-mode-explain">当前控制面运行方式：<strong>Linux systemd</strong>。升级前自动通过 SQLite <span class="mono">VACUUM INTO</span> 备份，并确认活跃迁移数 = 0。</span>
+                <span class="text-muted">最近 DB 备份：<span id="ctrl-backup-path" class="mono">尚未备份</span> · 最近检查：<span id="manifest-checked-at">刚刚</span></span>
+              </div>
+              <div id="ctrl-pipeline" class="pipeline"></div>
+              <div id="release-notes-wrap" class="hidden">
+                <pre id="manifest-notes" class="notes-box"></pre>
+              </div>
+            </div>
+          </div>
+
+          <!-- Pending Pool -->
+          <div class="pending-pool">
+            <div class="flex-gap" style="justify-content:space-between;">
+              <div>
+                <h2 style="font-size:14px; font-weight:700;">待调度任务池（可拖拽至下方在线节点，或先将任务迁出后再升级节点）</h2>
+              </div>
+              <span id="pool-count" class="badge badge-slate">1 个待派发任务</span>
+            </div>
+            <div id="pending-pool-grid" class="pending-pool-grid"></div>
+          </div>
+
+          <!-- Node Topology Grid (with Per-Node Upgrade Controls) -->
+          <div id="nodes-grid" class="nodes-grid"></div>
+        </section>
+
+        <!-- Placeholder Simple Views for Other 3 Tabs -->
+        <section id="tab-overview" class="tab-panel">
+          <div class="card" style="padding:20px;">
+            <h2 style="font-size:15px; font-weight:700; margin-bottom:6px;">监控总览（与 v1.2 一致）</h2>
+            <p class="text-xs text-muted">顶部 KPI 栏、Draining 告警与 Chart.js 图表保持不变；更新管理已统一合并入「节点与迁移」页面。</p>
+          </div>
+        </section>
+
+        <section id="tab-tasks" class="tab-panel">
+          <div class="card" style="padding:20px;">
+            <h2 style="font-size:15px; font-weight:700; margin-bottom:6px;">任务管理（与 v1.2 一致）</h2>
+            <p class="text-xs text-muted">点击顶部「节点与迁移」可体验内嵌的 Control/Agent 在线更新与任务拖拽排空门禁。</p>
+          </div>
+        </section>
+
+        <section id="tab-audit" class="tab-panel">
+          <div class="card" style="padding:20px;">
+            <h2 style="font-size:15px; font-weight:700; margin-bottom:6px;">迁移记录（与 v1.2 一致）</h2>
+            <p class="text-xs text-muted">任务跨节点迁移历史仍在此保留；版本更新的审计记录请点击右上角「更新记录」抽屉查看。</p>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Slide-Over Update Audit Drawer -->
+  <div id="jobs-drawer-backdrop" class="drawer-backdrop">
+    <div class="drawer-panel">
+      <div class="drawer-head">
+        <div>
+          <h2 style="font-size:15.5px; font-weight:700;">版本更新与回滚审计 (<span class="mono">update_jobs</span>)</h2>
+          <p class="text-xs text-muted">记录 Control 与各 Agent 的版本跃迁、SHA256 校验与托管重启结果</p>
+        </div>
+        <button id="close-jobs-drawer" class="btn btn-secondary btn-sm" type="button">关闭</button>
+      </div>
+      <div class="drawer-body">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>工单 / 时间</th>
+                <th>角色与目标</th>
+                <th>版本</th>
+                <th>托管方式</th>
+                <th>状态 / 说明</th>
+              </tr>
+            </thead>
+            <tbody id="jobs-audit-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+
+  <script>
+    (function () {
+      const RELEASE_NOTES =
+        'TaskFlow v0.2.0 Release Notes (GitHub Releases: muidea/task-flow):\n' +
+        '• Control 统一拉取 release-manifest.json 并经内网接口向 Agent 分发缓存安装包\n' +
+        '• 强制节点排空/空闲门禁（409 ERR_NODE_BUSY），升级期锁定 DRAINING，完成后自动恢复 ONLINE\n' +
+        '• 全面兼容 Linux systemd /原地 exec、Windows 原生服务 (SCM) / 重启接力器，失败自动回滚';
+
+      function initialData() {
+        return {
+          control: {
+            currentVersion: '0.1.0',
+            targetVersion: '0.2.0',
+            hostingMode: 'systemd',
+            backupPath: '尚未备份',
+            phase: 'IDLE',
+            stepIndex: -1
+          },
+          manifest: {
+            latestVersion: '0.2.0',
+            checkedAt: '刚刚',
+            shaPrefix: '9f84b2e1c7a0'
+          },
+          showNotes: false,
+          nodes: [
+            {
+              id: 'node-win-svc-01',
+              os: 'Windows Server 2022',
+              platform: 'windows-x86_64',
+              hostingMode: 'win-service',
+              adminStatus: 'ONLINE',
+              healthStatus: 'HEALTHY',
+              agentVersion: '0.1.0',
+              cpuCores: 24,
+              memGb: 32,
+              ip: '192.168.10.21',
+              cpuPct: 34.2,
+              memPct: 48.0,
+              diskPct: 41.0,
+              maxSlots: 6,
+              upgradePhase: 'IDLE',
+              upgradeProgress: 0,
+              note: '运行中：需先排空任务才能升级'
+            },
+            {
+              id: 'node-linux-sys-02',
+              os: 'Ubuntu 24.04 LTS',
+              platform: 'linux-x86_64',
+              hostingMode: 'systemd',
+              adminStatus: 'ONLINE',
+              healthStatus: 'HEALTHY',
+              agentVersion: '0.1.0',
+              cpuCores: 32,
+              memGb: 128,
+              ip: '192.168.10.22',
+              cpuPct: 4.5,
+              memPct: 19.2,
+              diskPct: 28.0,
+              maxSlots: 8,
+              upgradePhase: 'IDLE',
+              upgradeProgress: 0,
+              note: '空闲节点，可直接一键升级'
+            },
+            {
+              id: 'node-win-man-03',
+              os: 'Windows 11 Pro',
+              platform: 'windows-x86_64',
+              hostingMode: 'manual',
+              adminStatus: 'DRAINING',
+              healthStatus: 'HEALTHY',
+              agentVersion: '0.1.0',
+              cpuCores: 16,
+              memGb: 64,
+              ip: '192.168.10.23',
+              cpuPct: 3.1,
+              memPct: 24.5,
+              diskPct: 35.0,
+              maxSlots: 4,
+              upgradePhase: 'IDLE',
+              upgradeProgress: 0,
+              note: '手动脚本运行 · 已排空空闲'
+            },
+            {
+              id: 'node-linux-man-04',
+              os: 'Debian 12',
+              platform: 'linux-x86_64',
+              hostingMode: 'manual',
+              adminStatus: 'ONLINE',
+              healthStatus: 'HEALTHY',
+              agentVersion: '0.1.0',
+              cpuCores: 16,
+              memGb: 32,
+              ip: '192.168.10.24',
+              cpuPct: 27.6,
+              memPct: 41.0,
+              diskPct: 33.0,
+              maxSlots: 4,
+              upgradePhase: 'IDLE',
+              upgradeProgress: 0,
+              note: '手动脚本运行 · 当前仍有任务'
+            }
+          ],
+          tasks: [
+            { id: 'TSK-201', name: 'Windows CI 构建长会话', nodeId: 'node-win-svc-01' },
+            { id: 'TSK-202', name: '多端集成联调任务', nodeId: 'node-win-svc-01' },
+            { id: 'TSK-203', name: 'Debian 模型预处理', nodeId: 'node-linux-man-04' },
+            { id: 'TSK-204', name: '待调度自动化检查任务', nodeId: null }
+          ],
+          jobs: [
+            {
+              id: 'UPD-001',
+              role: 'CONTROL',
+              target: 'control',
+              fromVer: '0.0.9',
+              toVer: '0.1.0',
+              hostingMode: 'systemd',
+              status: 'SUCCEEDED',
+              detail: 'VACUUM 备份 + systemd 拉起健康检查通过',
+              time: '2026-12-03 18:20:14'
+            },
+            {
+              id: 'UPD-002',
+              role: 'AGENT',
+              target: 'node-linux-sys-02',
+              fromVer: '0.0.9',
+              toVer: '0.1.0',
+              hostingMode: 'systemd',
+              status: 'SUCCEEDED',
+              detail: '内网分发校验通过，自动恢复 ONLINE',
+              time: '2026-12-03 18:23:05'
+            }
+          ]
+        };
+      }
+
+      let model = initialData();
+      let draggingTaskId = null;
+      let sidebarCollapsed = false;
+
+      function byId(id) {
+        return document.getElementById(id);
+      }
+
+      function showToast(msg, kind) {
+        const box = byId('toast-container');
+        const el = document.createElement('div');
+        el.className = 'toast ' + (kind || 'info');
+        el.textContent = msg;
+        box.appendChild(el);
+        setTimeout(function () { el.remove(); }, 3400);
+      }
+
+      function hostingLabel(mode) {
+        if (mode === 'systemd') return 'Linux systemd';
+        if (mode === 'win-service') return 'Windows 服务';
+        return '手动启动 (exec/接力器)';
+      }
+
+      function statusBadge(st) {
+        if (st === 'ONLINE' || st === 'HEALTHY' || st === 'SUCCEEDED') return '<span class="badge badge-green">' + st + '</span>';
+        if (st === 'DRAINING') return '<span class="badge badge-amber">' + st + '</span>';
+        if (st === 'ROLLED_BACK' || st === 'FAILED' || st === 'SUSPECT') return '<span class="badge badge-rose">' + st + '</span>';
+        return '<span class="badge badge-slate">' + st + '</span>';
+      }
+
+      function hostedTaskCount(nodeId) {
+        return model.tasks.filter(function (t) { return t.nodeId === nodeId; }).length;
+      }
+
+      function renderStrip() {
+        const c = model.control;
+        const latest = model.manifest.latestVersion;
+        const busy = c.phase !== 'IDLE' && c.phase !== 'DONE' && c.phase !== 'ROLLED_BACK';
+        const ctrlLatest = c.currentVersion === latest;
+
+        const idleOutdated = model.nodes.filter(function (n) {
+          return n.agentVersion !== latest && hostedTaskCount(n.id) === 0;
+        }).length;
+        const busyOutdated = model.nodes.filter(function (n) {
+          return n.agentVersion !== latest && hostedTaskCount(n.id) > 0;
+        }).length;
+
+        byId('sb-ctrl-ver').textContent = 'v' + c.currentVersion;
+        byId('topbar-ctrl-pill').textContent = 'Control v' + c.currentVersion;
+        byId('strip-ctrl-ver').textContent = 'v' + c.currentVersion;
+        byId('ctrl-backup-path').textContent = c.backupPath;
+        byId('manifest-checked-at').textContent = model.manifest.checkedAt;
+        byId('manifest-notes').textContent = RELEASE_NOTES;
+        byId('jobs-count-btn').textContent = String(model.jobs.length);
+
+        const navDot = byId('nav-update-dot');
+        const availPill = byId('topbar-avail-pill');
+        const relBadge = byId('strip-release-badge');
+        if (!ctrlLatest || idleOutdated + busyOutdated > 0) {
+          navDot.style.display = 'inline-block';
+          availPill.textContent = '发现新版 v' + latest;
+          availPill.className = 'badge badge-green';
+          relBadge.textContent = 'GitHub Latest: v' + latest;
+          relBadge.className = 'badge badge-green mono';
+        } else {
+          navDot.style.display = 'none';
+          availPill.textContent = '全集群已是最新 v' + latest;
+          availPill.className = 'badge badge-blue';
+          relBadge.textContent = '全集群最新 v' + latest;
+          relBadge.className = 'badge badge-blue mono';
+        }
+
+        byId('strip-nodes-summary').textContent = '空闲可升 ' + idleOutdated + ' 台 · 任务占位 ' + busyOutdated + ' 台';
+        byId('ctrl-mode-explain').innerHTML =
+          '当前控制面托管方式：<strong>' + hostingLabel(c.hostingMode) + '</strong> — ' +
+          (c.hostingMode === 'systemd'
+            ? '原子重命名替换 + modorch 停机退出后由 systemd 拉起新版本。'
+            : (c.hostingMode === 'win-service'
+              ? '运行中 .exe 改名 .old + 独立接力器等待退出并 sc start 重启服务。'
+              : 'Linux 原地 exec 保留 PID / Windows 接力器按原命令行重拉进程。'));
+
+        const ctrlBtn = byId('apply-ctrl-update-btn');
+        if (ctrlLatest) {
+          ctrlBtn.disabled = true;
+          ctrlBtn.textContent = 'Control 已最新 v' + latest;
+        } else if (busy) {
+          ctrlBtn.disabled = true;
+          ctrlBtn.textContent = 'Control 升级中 (' + c.phase + ')...';
+        } else {
+          ctrlBtn.disabled = false;
+          ctrlBtn.textContent = '升级 Control 至 v' + latest;
+        }
+
+        byId('batch-update-btn').disabled = !model.nodes.some(function (n) {
+          return n.agentVersion !== latest && hostedTaskCount(n.id) === 0 && n.upgradePhase === 'IDLE';
+        });
+
+        const steps = [
+          '1. 拉取 Release & SHA256',
+          '2. SQLite VACUUM 备份',
+          '3. 替换二进制 / .old 换位',
+          '4. 停机重启 (' + c.hostingMode + ')',
+          '5. /healthz 自检与收口'
+        ];
+        byId('ctrl-pipeline').innerHTML = steps.map(function (label, idx) {
+          let cls = 'step-box';
+          if (c.phase === 'ROLLED_BACK') cls += idx < 4 ? ' done' : ' fail';
+          else if (c.stepIndex > idx || c.phase === 'DONE' || ctrlLatest) cls += ' done';
+          else if (c.stepIndex === idx && busy) cls += ' active';
+          return '<div class="' + cls + '">' + label + '</div>';
+        }).join('');
+
+        byId('release-notes-wrap').classList.toggle('hidden', !model.showNotes);
+      }
+
+      function renderTopology() {
+        const latest = model.manifest.latestVersion;
+        const poolTasks = model.tasks.filter(function (t) { return !t.nodeId; });
+        byId('pool-count').textContent = poolTasks.length + ' 个待派发任务';
+        byId('pending-pool-grid').innerHTML = poolTasks.map(function (t) {
+          return '<div class="drag-task-chip" draggable="true" data-task-id="' + t.id + '">' +
+            '<span class="mono font-semibold">' + t.id + '</span><span>' + t.name + '</span><span class="badge badge-amber">待派发</span>' +
+          '</div>';
+        }).join('') || '<span class="text-xs text-muted">待调度任务池为空</span>';
+
+        byId('nodes-grid').innerHTML = model.nodes.map(function (n) {
+          const nodeTasks = model.tasks.filter(function (t) { return t.nodeId === n.id; });
+          const taskCount = nodeTasks.length;
+          const isLatest = n.agentVersion === latest;
+          const isBusy = taskCount > 0;
+          const isUpgrading = n.upgradePhase !== 'IDLE' && n.upgradePhase !== 'DONE' && n.upgradePhase !== 'ROLLED_BACK';
+          const slotPct = Math.min(100, Math.round((taskCount / n.maxSlots) * 100));
+
+          let boxClass = 'node-upgrade-box';
+          if (n.upgradePhase === 'ROLLED_BACK') boxClass += ' rollback';
+          else if (isLatest) boxClass += ' latest';
+          else if (isBusy) boxClass += ' busy';
+
+          let upgradeActionHtml = '';
+          if (isLatest) {
+            upgradeActionHtml = '<span class="badge badge-green">已是最新</span>';
+          } else if (isUpgrading) {
+            upgradeActionHtml = '<span class="badge badge-amber">升级中 ' + n.upgradeProgress + '%</span>';
+          } else if (isBusy) {
+            upgradeActionHtml =
+              '<div class="flex-gap">' +
+                '<button class="btn btn-amber btn-sm" data-action="drain-finish" data-node-id="' + n.id + '" type="button">排空并模拟任务结束</button>' +
+                '<button class="btn btn-secondary btn-sm" data-action="try-upgrade" data-node-id="' + n.id + '" type="button">触发升级(拦截)</button>' +
+              '</div>';
+          } else {
+            upgradeActionHtml = '<button class="btn btn-primary btn-sm" data-action="try-upgrade" data-node-id="' + n.id + '" type="button">升级至 v' + latest + '</button>';
+          }
+
+          return '<div class="node-card" data-node-drop="' + n.id + '">' +
+            '<div class="node-head">' +
+              '<div>' +
+                '<div class="flex-gap">' +
+                  '<strong style="font-size:15px;">' + n.id + '</strong>' +
+                  statusBadge(n.adminStatus) +
+                  statusBadge(n.healthStatus) +
+                  (isLatest
+                    ? '<span class="badge badge-green mono">v' + n.agentVersion + '</span>'
+                    : '<span class="badge badge-amber mono">v' + n.agentVersion + ' → v' + latest + '</span>') +
+                '</div>' +
+                '<div class="text-xs text-muted" style="margin-top:2px;">托管: ' + hostingLabel(n.hostingMode) + ' · IP: <span class="mono">' + n.ip + '</span></div>' +
+              '</div>' +
+              '<select class="select" data-action="set-admin" data-node-id="' + n.id + '">' +
+                '<option value="ONLINE"' + (n.adminStatus === 'ONLINE' ? ' selected' : '') + '>在线</option>' +
+                '<option value="DRAINING"' + (n.adminStatus === 'DRAINING' ? ' selected' : '') + '>排空中</option>' +
+              '</select>' +
+            '</div>' +
+
+            '<div class="host-chips">' +
+              '<span class="chip">' + n.os + '</span>' +
+              '<span class="chip">' + n.cpuCores + ' vCPU</span>' +
+              '<span class="chip">RAM ' + n.memGb + ' GB</span>' +
+            '</div>' +
+
+            '<div class="metrics-row">' +
+              '<div class="metric-cell"><div>槽位 ' + taskCount + '/' + n.maxSlots + '</div><div class="progress-track"><div class="progress-fill" style="width:' + slotPct + '%"></div></div></div>' +
+              '<div class="metric-cell"><div>CPU ' + n.cpuPct.toFixed(1) + '%</div><div class="progress-track"><div class="progress-fill ok" style="width:' + n.cpuPct + '%"></div></div></div>' +
+              '<div class="metric-cell"><div>内存 ' + n.memPct.toFixed(1) + '%</div><div class="progress-track"><div class="progress-fill amber" style="width:' + n.memPct + '%"></div></div></div>' +
+              '<div class="metric-cell"><div>磁盘 ' + n.diskPct.toFixed(0) + '%</div><div class="progress-track"><div class="progress-fill" style="width:' + n.diskPct + '%"></div></div></div>' +
+            '</div>' +
+
+            '<div class="' + boxClass + '">' +
+              '<div class="flex-gap" style="justify-content:space-between;">' +
+                '<span>' +
+                  (isLatest
+                    ? '✅ 版本已对齐 v' + latest
+                    : (isBusy
+                      ? '⛔ 门禁限制：仍有 <strong>' + taskCount + '</strong> 个活跃任务（需排空/迁移）'
+                      : '🟢 已空闲（0 任务），允许安全升级')) +
+                '</span>' +
+                upgradeActionHtml +
+              '</div>' +
+              ((isUpgrading || n.upgradePhase === 'DONE' || n.upgradePhase === 'ROLLED_BACK')
+                ? '<div><div class="text-xs text-muted" style="display:flex; justify-content:space-between;"><span>' + n.note + '</span><span>' + n.upgradeProgress + '%</span></div>' +
+                  '<div class="progress-track"><div class="progress-fill ' + (n.upgradePhase === 'ROLLED_BACK' ? 'fail' : (n.upgradePhase === 'DONE' ? 'ok' : '')) + '" style="width:' + n.upgradeProgress + '%"></div></div></div>'
+                : '') +
+            '</div>' +
+
+            '<div class="node-tasks-zone">' +
+              (nodeTasks.map(function (t) {
+                return '<div class="drag-task-chip" draggable="true" data-task-id="' + t.id + '">' +
+                  '<span class="mono font-semibold">' + t.id + '</span>' +
+                  '<span style="flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">' + t.name + '</span>' +
+                  '<span class="badge badge-green">RUNNING</span>' +
+                '</div>';
+              }).join('') || '<div class="text-xs text-muted" style="text-align:center; padding:8px 0;">当前无运行中任务（可拖拽任务迁入）</div>') +
+            '</div>' +
+          '</div>';
+        }).join('');
+
+        bindDnD();
+      }
+
+      function renderJobsTable() {
+        byId('jobs-audit-tbody').innerHTML = model.jobs.map(function (j) {
+          return '<tr>' +
+            '<td class="mono"><div class="font-semibold">' + j.id + '</div><div class="text-xs text-muted">' + j.time + '</div></td>' +
+            '<td><span class="badge badge-slate">' + j.role + '</span> <span class="mono font-semibold">' + j.target + '</span></td>' +
+            '<td class="mono">v' + j.fromVer + ' → <strong>v' + j.toVer + '</strong></td>' +
+            '<td class="text-xs">' + hostingLabel(j.hostingMode) + '</td>' +
+            '<td>' + statusBadge(j.status) + '<div class="text-xs text-muted" style="margin-top:3px;">' + j.detail + '</div></td>' +
+          '</tr>';
+        }).join('');
+      }
+
+      function renderAll() {
+        renderStrip();
+        renderTopology();
+        renderJobsTable();
+      }
+
+      function addJob(entry) {
+        model.jobs.unshift({
+          id: 'UPD-00' + (model.jobs.length + 1),
+          role: entry.role,
+          target: entry.target,
+          fromVer: entry.fromVer,
+          toVer: entry.toVer,
+          hostingMode: entry.hostingMode,
+          status: entry.status,
+          detail: entry.detail,
+          time: new Date().toISOString().slice(0, 19).replace('T', ' ')
+        });
+      }
+
+      function runControlUpgrade() {
+        const c = model.control;
+        const latest = model.manifest.latestVersion;
+        if (c.currentVersion === latest) return;
+        const failDemo = byId('sim-fail-rollback').checked;
+
+        [
+          { phase: 'DOWNLOADING', step: 0, delay: 400, msg: '正在拉取 GitHub Release 并校验 SHA256...' },
+          { phase: 'BACKUP', step: 1, delay: 900, msg: 'SQLite VACUUM INTO 一致性备份完成', backup: './data/backups/taskflow-pre-v' + latest + '.db' },
+          { phase: 'APPLYING', step: 2, delay: 1400 },
+          { phase: 'RESTARTING', step: 3, delay: 1950 }
+        ].forEach(function (s) {
+          setTimeout(function () {
+            c.phase = s.phase;
+            c.stepIndex = s.step;
+            if (s.backup) c.backupPath = s.backup;
+            if (s.msg) showToast(s.msg, 'info');
+            renderAll();
+          }, s.delay);
+        });
+
+        setTimeout(function () {
+          if (failDemo) {
+            c.phase = 'ROLLED_BACK';
+            c.stepIndex = 4;
+            addJob({
+              role: 'CONTROL',
+              target: 'control',
+              fromVer: c.currentVersion,
+              toVer: latest,
+              hostingMode: c.hostingMode,
+              status: 'ROLLED_BACK',
+              detail: '模拟 /healthz 探活超时，自动回滚旧版本并恢复服务'
+            });
+            showToast('模拟启动自检失败：Control 已自动回滚至 v' + c.currentVersion, 'error');
+          } else {
+            const oldVer = c.currentVersion;
+            c.currentVersion = latest;
+            c.phase = 'DONE';
+            c.stepIndex = 5;
+            addJob({
+              role: 'CONTROL',
+              target: 'control',
+              fromVer: oldVer,
+              toVer: latest,
+              hostingMode: c.hostingMode,
+              status: 'SUCCEEDED',
+              detail: 'SQLite 备份完成，按 ' + hostingLabel(c.hostingMode) + ' 安全重启上线'
+            });
+            showToast('Control 已在线升级至 v' + latest + '，现在可升级空闲 Agent 节点', 'success');
+          }
+          renderAll();
+        }, 2600);
+      }
+
+      function runNodeUpgrade(nodeId) {
+        const node = model.nodes.find(function (n) { return n.id === nodeId; });
+        if (!node) return;
+        const latest = model.manifest.latestVersion;
+        const count = hostedTaskCount(nodeId);
+        if (count > 0) {
+          showToast('409 ERR_NODE_BUSY：节点 ' + nodeId + ' 仍有 ' + count + ' 个运行中任务，请先排空或拖拽迁出！', 'error');
+          return;
+        }
+        if (model.control.currentVersion !== latest) {
+          showToast('提示：建议先升级 Control 至 v' + latest + ' 再升级节点（继续演示节点更新）', 'warn');
+        }
+
+        const failDemo = byId('sim-fail-rollback').checked;
+        const prevAdmin = node.adminStatus;
+        node.adminStatus = 'DRAINING';
+        node.upgradePhase = 'DOWNLOADING';
+        node.upgradeProgress = 25;
+        node.note = '已锁定 DRAINING · 从 Control 内网缓存拉取包';
+        renderAll();
+
+        setTimeout(function () {
+          node.upgradePhase = 'APPLYING';
+          node.upgradeProgress = 60;
+          node.note = 'SHA256 校验 & 本地活跃任务复核=0，正在替换重启 (' + hostingLabel(node.hostingMode) + ')';
+          renderAll();
+        }, 650);
+
+        setTimeout(function () {
+          node.upgradePhase = 'RESTARTING';
+          node.upgradeProgress = 85;
+          node.healthStatus = 'SUSPECT';
+          node.note = '等待新进程 /healthz 与首个心跳上报...';
+          renderAll();
+        }, 1350);
+
+        setTimeout(function () {
+          if (failDemo) {
+            node.upgradePhase = 'ROLLED_BACK';
+            node.upgradeProgress = 0;
+            node.healthStatus = 'HEALTHY';
+            node.adminStatus = prevAdmin;
+            node.note = '探活超时，接力器已回滚恢复旧版 v' + node.agentVersion;
+            addJob({
+              role: 'AGENT',
+              target: node.id,
+              fromVer: node.agentVersion,
+              toVer: latest,
+              hostingMode: node.hostingMode,
+              status: 'ROLLED_BACK',
+              detail: '模拟启动失败，自动还原 .old/.bak 并重启旧版本'
+            });
+            showToast('节点 ' + node.id + ' 模拟失败并自动回滚至 v' + node.agentVersion, 'error');
+          } else {
+            const oldVer = node.agentVersion;
+            node.agentVersion = latest;
+            node.upgradePhase = 'DONE';
+            node.upgradeProgress = 100;
+            node.healthStatus = 'HEALTHY';
+            node.adminStatus = 'ONLINE';
+            node.note = '心跳已确认 v' + latest + ' · 自动恢复 ONLINE';
+            addJob({
+              role: 'AGENT',
+              target: node.id,
+              fromVer: oldVer,
+              toVer: latest,
+              hostingMode: node.hostingMode,
+              status: 'SUCCEEDED',
+              detail: '通过 ' + hostingLabel(node.hostingMode) + ' 完成替换重启并上线'
+            });
+            showToast('节点 ' + node.id + ' 已升级至 v' + latest + ' 并恢复 ONLINE', 'success');
+          }
+          renderAll();
+        }, 2150);
+      }
+
+      function bindDnD() {
+        document.querySelectorAll('.drag-task-chip[draggable="true"]').forEach(function (chip) {
+          chip.addEventListener('dragstart', function () {
+            draggingTaskId = chip.getAttribute('data-task-id');
+          });
+        });
+        document.querySelectorAll('[data-node-drop]').forEach(function (card) {
+          card.addEventListener('dragover', function (ev) {
+            ev.preventDefault();
+            card.classList.add('drop-target');
+          });
+          card.addEventListener('dragleave', function () {
+            card.classList.remove('drop-target');
+          });
+          card.addEventListener('drop', function (ev) {
+            ev.preventDefault();
+            card.classList.remove('drop-target');
+            const dstId = card.getAttribute('data-node-drop');
+            const dst = model.nodes.find(function (n) { return n.id === dstId; });
+            const task = model.tasks.find(function (t) { return t.id === draggingTaskId; });
+            if (!dst || !task || task.nodeId === dstId) return;
+            if (dst.adminStatus === 'DRAINING') {
+              showToast('节点 ' + dstId + ' 处于排空/升级锁定状态，拒绝迁入新任务', 'warn');
+              return;
+            }
+            const srcId = task.nodeId;
+            task.nodeId = dstId;
+            renderAll();
+            showToast('已将 ' + task.id + ' 从 ' + (srcId || '待调度池') + ' 迁移到 ' + dstId, 'success');
+          });
+        });
+      }
+
+      // Sidebar & Navigation (4 items)
+      document.querySelectorAll('.nav-btn[data-tab]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          const tab = btn.getAttribute('data-tab');
+          document.querySelectorAll('.nav-btn').forEach(function (b) { b.classList.toggle('active', b === btn); });
+          document.querySelectorAll('.tab-panel').forEach(function (p) { p.classList.toggle('active', p.id === 'tab-' + tab); });
+          const titles = { overview: '监控总览', tasks: '任务管理', topology: '节点与迁移', audit: '迁移记录' };
+          byId('topbar-title').textContent = titles[tab] || 'TaskFlow';
+          byId('sidebar').classList.remove('mobile-open');
+          byId('sidebar-backdrop').classList.remove('open');
+        });
+      });
+
+      byId('open-mobile-sidebar').addEventListener('click', function () {
+        byId('sidebar').classList.add('mobile-open');
+        byId('sidebar-backdrop').classList.add('open');
+      });
+
+      byId('sidebar-backdrop').addEventListener('click', function () {
+        byId('sidebar').classList.remove('mobile-open');
+        byId('sidebar-backdrop').classList.remove('open');
+      });
+
+      byId('collapse-sidebar-btn').addEventListener('click', function () {
+        sidebarCollapsed = !sidebarCollapsed;
+        byId('sidebar').classList.toggle('collapsed', sidebarCollapsed);
+      });
+
+      byId('ctrl-hosting-select').addEventListener('change', function (ev) {
+        model.control.hostingMode = ev.target.value;
+        renderAll();
+      });
+
+      byId('toggle-ctrl-details-btn').addEventListener('click', function () {
+        model.showNotes = !model.showNotes;
+        renderStrip();
+      });
+
+      byId('check-release-btn').addEventListener('click', function () {
+        model.manifest.checkedAt = new Date().toLocaleTimeString();
+        renderAll();
+        showToast('已连接 GitHub Releases (muidea/task-flow) 检查最新清单 v' + model.manifest.latestVersion, 'success');
+      });
+
+      byId('apply-ctrl-update-btn').addEventListener('click', runControlUpgrade);
+
+      byId('batch-update-btn').addEventListener('click', function () {
+        const latest = model.manifest.latestVersion;
+        const targets = model.nodes.filter(function (n) {
+          return n.agentVersion !== latest && hostedTaskCount(n.id) === 0 && n.upgradePhase === 'IDLE';
+        });
+        if (!targets.length) {
+          showToast('当前没有符合空闲门禁的节点', 'warn');
+          return;
+        }
+        targets.forEach(function (n, idx) {
+          setTimeout(function () { runNodeUpgrade(n.id); }, idx * 250);
+        });
+        showToast('已向 ' + targets.length + ' 台空闲节点下发批量升级', 'info');
+      });
+
+      byId('open-update-jobs-btn').addEventListener('click', function () {
+        byId('jobs-drawer-backdrop').classList.add('open');
+      });
+      byId('close-jobs-drawer').addEventListener('click', function () {
+        byId('jobs-drawer-backdrop').classList.remove('open');
+      });
+      byId('jobs-drawer-backdrop').addEventListener('click', function (ev) {
+        if (ev.target === byId('jobs-drawer-backdrop')) {
+          byId('jobs-drawer-backdrop').classList.remove('open');
+        }
+      });
+
+      byId('sim-reset-btn').addEventListener('click', function () {
+        model = initialData();
+        byId('ctrl-hosting-select').value = model.control.hostingMode;
+        byId('sim-fail-rollback').checked = false;
+        renderAll();
+        showToast('已重置演示环境至 v0.1.0', 'info');
+      });
+
+      document.addEventListener('click', function (ev) {
+        const btn = ev.target.closest('[data-action]');
+        if (!btn) return;
+        const action = btn.getAttribute('data-action');
+        const nodeId = btn.getAttribute('data-node-id');
+        const node = model.nodes.find(function (n) { return n.id === nodeId; });
+        if (!node) return;
+        if (action === 'try-upgrade') {
+          runNodeUpgrade(nodeId);
+        } else if (action === 'drain-finish') {
+          node.adminStatus = 'DRAINING';
+          renderAll();
+          showToast('已设为 DRAINING，等待该节点任务结束并提交检查点...', 'info');
+          setTimeout(function () {
+            model.tasks = model.tasks.filter(function (t) { return t.nodeId !== nodeId; });
+            node.note = '存量任务已结束 · 已满足升级门禁';
+            renderAll();
+            showToast('节点 ' + nodeId + ' 已排空空闲，可直接升级！', 'success');
+          }, 800);
+        }
+      });
+
+      document.addEventListener('change', function (ev) {
+        const sel = ev.target.closest('[data-action="set-admin"]');
+        if (!sel) return;
+        const node = model.nodes.find(function (n) { return n.id === sel.getAttribute('data-node-id'); });
+        if (node) {
+          node.adminStatus = sel.value;
+          renderAll();
+        }
+      });
+
+      renderAll();
+    })();
+  </script>
+</body>
+</html>
