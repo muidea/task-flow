@@ -19,7 +19,7 @@ use serde_json::Value;
 use std::{
     net::SocketAddr,
     num::NonZeroUsize,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 use taskflow_proto::{
@@ -319,6 +319,11 @@ impl Module for ControlHttpModule {
 
 const INSTALL_AGENT_SH: &[u8] = include_bytes!("../../../scripts/install-agent.sh");
 const INSTALL_AGENT_PS1: &[u8] = include_bytes!("../../../scripts/windows/install-agent.ps1");
+static INSTALL_AGENT_SH_LF: LazyLock<Vec<u8>> = LazyLock::new(|| strip_cr(INSTALL_AGENT_SH));
+
+fn strip_cr(input: &[u8]) -> Vec<u8> {
+    input.iter().copied().filter(|&b| b != b'\r').collect()
+}
 
 #[derive(Clone)]
 struct HttpState {
@@ -530,7 +535,7 @@ async fn serve_install_agent_sh() -> Response {
             (header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8"),
             (header::CACHE_CONTROL, "no-cache"),
         ],
-        INSTALL_AGENT_SH,
+        INSTALL_AGENT_SH_LF.as_slice(),
     )
         .into_response()
 }
@@ -925,9 +930,17 @@ async fn post_report_task_status(
 
 #[cfg(test)]
 mod tests {
-    use super::{serve_install_agent_ps1, serve_install_agent_sh};
+    use super::{serve_install_agent_ps1, serve_install_agent_sh, strip_cr};
     use axum::body::to_bytes;
     use axum::http::{StatusCode, header};
+
+    #[test]
+    fn strip_cr_normalizes_crlf_to_lf() {
+        assert_eq!(
+            strip_cr(b"#!/usr/bin/env bash\r\nset -euo pipefail\r\necho ok\r\n"),
+            b"#!/usr/bin/env bash\nset -euo pipefail\necho ok\n"
+        );
+    }
 
     #[tokio::test]
     async fn embedded_install_scripts_serve_expected_content() {
@@ -943,6 +956,7 @@ mod tests {
         let sh_bytes = to_bytes(sh_resp.into_body(), usize::MAX)
             .await
             .expect("read sh body");
+        assert!(!sh_bytes.contains(&b'\r'), "agent.sh must use LF only");
         let sh_text = std::str::from_utf8(&sh_bytes).expect("utf-8 sh");
         assert!(sh_text.contains("--control-url"));
         assert!(sh_text.contains("--data-dir"));
