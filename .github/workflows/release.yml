@@ -176,53 +176,53 @@ jobs:
           (cd upload && sha256sum *.zip *.tar.gz taskflow-control-* taskflow-agent-* > SHA256SUMS)
 
           python3 - "${{ github.repository }}" "${TAG}" "${VERSION}" "${IS_PRERELEASE}" "${NOTES_PATH}" <<'PYEOF'
-import datetime, hashlib, json, pathlib, sys
+          import datetime, hashlib, json, pathlib, sys
 
-repo, tag, version, pre_raw, notes_path = sys.argv[1:6]
-upload_dir = pathlib.Path("upload")
-notes_file = pathlib.Path(notes_path)
-notes_summary = ""
-if notes_file.is_file():
-    lines = [ln.strip() for ln in notes_file.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
-    notes_summary = " ".join(lines[:3])[:300]
-if not notes_summary:
-    notes_summary = f"TaskFlow {tag}"
+          repo, tag, version, pre_raw, notes_path = sys.argv[1:6]
+          upload_dir = pathlib.Path("upload")
+          notes_file = pathlib.Path(notes_path)
+          notes_summary = ""
+          if notes_file.is_file():
+              lines = [ln.strip() for ln in notes_file.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+              notes_summary = " ".join(lines[:3])[:300]
+          if not notes_summary:
+              notes_summary = f"TaskFlow {tag}"
 
-def entry(filename: str) -> dict:
-    p = upload_dir / filename
-    data = p.read_bytes()
-    return {
-        "filename": filename,
-        "url": f"https://github.com/{repo}/releases/download/{tag}/{filename}",
-        "sha256": hashlib.sha256(data).hexdigest(),
-        "size_bytes": len(data),
-    }
+          def entry(filename: str) -> dict:
+              p = upload_dir / filename
+              data = p.read_bytes()
+              return {
+                  "filename": filename,
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{filename}",
+                  "sha256": hashlib.sha256(data).hexdigest(),
+                  "size_bytes": len(data),
+              }
 
-manifest = {
-    "schema_version": "1",
-    "repo": repo,
-    "tag": tag,
-    "version": version,
-    "prerelease": pre_raw == "true",
-    "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    "notes_url": f"https://github.com/{repo}/releases/tag/{tag}",
-    "notes_summary": notes_summary,
-    "min_compatible_control_version": "0.1.0",
-    "artifacts": {
-        "linux-x86_64": {
-            "control": entry("taskflow-control-linux-x86_64"),
-            "agent": entry("taskflow-agent-linux-x86_64"),
-        },
-        "windows-x86_64": {
-            "control": entry("taskflow-control-windows-x86_64.exe"),
-            "agent": entry("taskflow-agent-windows-x86_64.exe"),
-        },
-    },
-}
-(upload_dir / "release-manifest.json").write_text(
-    json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-)
-PYEOF
+          manifest = {
+              "schema_version": "1",
+              "repo": repo,
+              "tag": tag,
+              "version": version,
+              "prerelease": pre_raw == "true",
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "notes_url": f"https://github.com/{repo}/releases/tag/{tag}",
+              "notes_summary": notes_summary,
+              "min_compatible_control_version": "0.1.0",
+              "artifacts": {
+                  "linux-x86_64": {
+                      "control": entry("taskflow-control-linux-x86_64"),
+                      "agent": entry("taskflow-agent-linux-x86_64"),
+                  },
+                  "windows-x86_64": {
+                      "control": entry("taskflow-control-windows-x86_64.exe"),
+                      "agent": entry("taskflow-agent-windows-x86_64.exe"),
+                  },
+              },
+          }
+          (upload_dir / "release-manifest.json").write_text(
+              json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+          )
+          PYEOF
 
           echo "TAG=${TAG}" >> "${GITHUB_ENV}"
           echo "VERSION=${VERSION}" >> "${GITHUB_ENV}"
