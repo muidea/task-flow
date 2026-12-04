@@ -2,7 +2,7 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
-use taskflow_proto::HostInfo;
+use taskflow_proto::{DiskPartitionInfo, HostInfo};
 use tokio::process::Command;
 
 #[derive(Debug, Clone)]
@@ -11,6 +11,7 @@ pub struct HostMetrics {
     pub mem_usage_pct: f64,
     pub disk_total_mb: i64,
     pub disk_used_mb: i64,
+    pub disks: Vec<DiskPartitionInfo>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -329,6 +330,94 @@ pub async fn sample_cpu() -> Option<CpuSample> {
     None
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn parse_disk_partition_entry(item: &serde_json::Value) -> Option<DiskPartitionInfo> {
+    let total_mb = item.get("total_mb").and_then(|x| x.as_i64()).unwrap_or(0);
+    if total_mb <= 0 {
+        return None;
+    }
+    let name = item
+        .get("name")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let mount_point = item
+        .get("mount_point")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let fs_type = item
+        .get("fs_type")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let used_mb = item
+        .get("used_mb")
+        .and_then(|x| x.as_i64())
+        .unwrap_or(0)
+        .max(0);
+    let is_workspace = item
+        .get("is_workspace")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    Some(DiskPartitionInfo {
+        name,
+        mount_point,
+        fs_type,
+        total_mb,
+        used_mb,
+        is_workspace,
+    })
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_windows_metrics_json(text: &str) -> Option<HostMetrics> {
+    let v: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
+    let round1 = |val: f64| ((val.clamp(0.0, 100.0)) * 10.0).round() / 10.0;
+    let cpu = round1(v.get("cpu").and_then(|x| x.as_f64()).unwrap_or(0.0));
+    let mem = round1(v.get("mem").and_then(|x| x.as_f64()).unwrap_or(0.0));
+
+    let mut disks: Vec<DiskPartitionInfo> = match v.get("disks") {
+        Some(serde_json::Value::Array(arr)) => {
+            arr.iter().filter_map(parse_disk_partition_entry).collect()
+        }
+        Some(obj @ serde_json::Value::Object(_)) => {
+            parse_disk_partition_entry(obj).into_iter().collect()
+        }
+        _ => Vec::new(),
+    };
+    disks.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let fallback_total = v
+        .get("disk_total_mb")
+        .and_then(|x| x.as_i64())
+        .unwrap_or(102400);
+    let fallback_used = v
+        .get("disk_used_mb")
+        .and_then(|x| x.as_i64())
+        .unwrap_or(1024);
+
+    let ws_disk = disks
+        .iter()
+        .find(|d| d.is_workspace)
+        .or_else(|| disks.first());
+    let (disk_total_mb, disk_used_mb) = match ws_disk {
+        Some(d) => (d.total_mb, d.used_mb),
+        None => (fallback_total, fallback_used),
+    };
+
+    Some(HostMetrics {
+        cpu_usage_pct: cpu,
+        mem_usage_pct: mem,
+        disk_total_mb,
+        disk_used_mb,
+        disks,
+    })
+}
+
 #[cfg(target_os = "windows")]
 async fn collect_windows_metrics(workspace_root: &Path) -> HostMetrics {
     let _ = tokio::fs::create_dir_all(workspace_root).await;
@@ -340,10 +429,29 @@ async fn collect_windows_metrics(workspace_root: &Path) -> HostMetrics {
             "$cpu = if ($loads.Count -gt 0) {{ ($loads | Measure-Object -Average).Average }} else {{ 0.0 }};",
             "$os = Get-CimInstance Win32_OperatingSystem;",
             "$mem = if ($os -and $os.TotalVisibleMemorySize -gt 0) {{ (($os.TotalVisibleMemorySize - $os.FreePhysicalMemory) / [double]$os.TotalVisibleMemorySize) * 100.0 }} else {{ 0.0 }};",
+            "$wsDrive = '';",
+            "try {{ $wsDrive = ([System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath('{path_str}'))).TrimEnd('\\').ToUpperInvariant() }} catch {{}};",
+            "$disks = @(",
+            "  Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction SilentlyContinue | ",
+            "  Where-Object {{ $_.Size -gt 0 }} | Sort-Object DeviceID | ForEach-Object {{",
+            "    $did = if ($_.DeviceID) {{ $_.DeviceID.Trim().ToUpperInvariant() }} else {{ '' }};",
+            "    $totalMb = [int64]($_.Size / 1MB);",
+            "    $freeMb = if ($_.FreeSpace -ne $null) {{ [int64]($_.FreeSpace / 1MB) }} else {{ 0 }};",
+            "    $usedMb = [int64][Math]::Max(0, $totalMb - $freeMb);",
+            "    [pscustomobject]@{{",
+            "      name = $did;",
+            "      mount_point = if ($did) {{ \"$did\\\" }} else {{ '' }};",
+            "      fs_type = if ($_.FileSystem) {{ $_.FileSystem }} else {{ '' }};",
+            "      total_mb = $totalMb;",
+            "      used_mb = $usedMb;",
+            "      is_workspace = ($wsDrive -ne '' -and $did -eq $wsDrive)",
+            "    }}",
+            "  }}",
+            ");",
             "$d = (Get-Item -LiteralPath '{path_str}' -ErrorAction SilentlyContinue).PSDrive;",
             "$diskTotal = if ($d -and ($d.Free -ne $null) -and ($d.Used -ne $null)) {{ [int64](($d.Used + $d.Free) / 1MB) }} else {{ 102400 }};",
             "$diskUsed = if ($d -and ($d.Used -ne $null)) {{ [int64]($d.Used / 1MB) }} else {{ 1024 }};",
-            "[pscustomobject]@{{ cpu = [double]$cpu; mem = [double]$mem; disk_total_mb = $diskTotal; disk_used_mb = $diskUsed }} | ConvertTo-Json -Compress"
+            "[pscustomobject]@{{ cpu = [double]$cpu; mem = [double]$mem; disk_total_mb = $diskTotal; disk_used_mb = $diskUsed; disks = $disks }} | ConvertTo-Json -Depth 4 -Compress"
         ),
         path_str = path_str
     );
@@ -355,24 +463,8 @@ async fn collect_windows_metrics(workspace_root: &Path) -> HostMetrics {
         && out.status.success()
     {
         let text = String::from_utf8_lossy(&out.stdout);
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim()) {
-            let round1 = |val: f64| ((val.clamp(0.0, 100.0)) * 10.0).round() / 10.0;
-            let cpu = round1(v.get("cpu").and_then(|x| x.as_f64()).unwrap_or(0.0));
-            let mem = round1(v.get("mem").and_then(|x| x.as_f64()).unwrap_or(0.0));
-            let disk_total_mb = v
-                .get("disk_total_mb")
-                .and_then(|x| x.as_i64())
-                .unwrap_or(102400);
-            let disk_used_mb = v
-                .get("disk_used_mb")
-                .and_then(|x| x.as_i64())
-                .unwrap_or(1024);
-            return HostMetrics {
-                cpu_usage_pct: cpu,
-                mem_usage_pct: mem,
-                disk_total_mb,
-                disk_used_mb,
-            };
+        if let Some(metrics) = parse_windows_metrics_json(&text) {
+            return metrics;
         }
     }
 
@@ -381,6 +473,7 @@ async fn collect_windows_metrics(workspace_root: &Path) -> HostMetrics {
         mem_usage_pct: 0.0,
         disk_total_mb: 102400,
         disk_used_mb: 1024,
+        disks: Vec::new(),
     }
 }
 
@@ -414,14 +507,15 @@ pub async fn collect_host_metrics(
             0.0
         };
         let mem_usage_pct = read_mem_usage_pct().await.unwrap_or(0.0);
-        let (disk_total_mb, disk_used_mb) =
-            read_disk_mb(workspace_root).await.unwrap_or((102400, 1024));
+        let (ws_pair, disks) = read_disk_info(workspace_root).await;
+        let (disk_total_mb, disk_used_mb) = ws_pair.unwrap_or((102400, 1024));
 
         HostMetrics {
             cpu_usage_pct,
             mem_usage_pct,
             disk_total_mb,
             disk_used_mb,
+            disks,
         }
     }
 }
@@ -453,33 +547,143 @@ async fn read_mem_usage_pct() -> Option<f64> {
     None
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn is_virtual_fs(fs_type: &str) -> bool {
+    matches!(
+        fs_type,
+        "tmpfs"
+            | "devtmpfs"
+            | "overlay"
+            | "squashfs"
+            | "proc"
+            | "sysfs"
+            | "cgroup"
+            | "cgroup2"
+            | "udev"
+            | "efivarfs"
+            | "fuse.lxcfs"
+            | "nsfs"
+            | "autofs"
+            | "mqueue"
+            | "hugetlbfs"
+            | "ramfs"
+            | "tracefs"
+            | "debugfs"
+            | "pstore"
+            | "bpf"
+            | "securityfs"
+            | "configfs"
+            | "fusectl"
+            | "devpts"
+            | "iso9660"
+            | "rootfs"
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_df_partitions(
+    df_output: &str,
+    workspace_mount: Option<&str>,
+) -> Vec<DiskPartitionInfo> {
+    use std::collections::BTreeMap;
+
+    let mut by_source: BTreeMap<String, DiskPartitionInfo> = BTreeMap::new();
+    for line in df_output.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 7 {
+            continue;
+        }
+        let source = cols[0];
+        let fs_type = cols[1];
+        if is_virtual_fs(fs_type) {
+            continue;
+        }
+        let Ok(total_mb) = cols[2].parse::<i64>() else {
+            continue;
+        };
+        let Ok(used_mb) = cols[3].parse::<i64>() else {
+            continue;
+        };
+        if total_mb <= 0 {
+            continue;
+        }
+        let mount_point = cols[6..].join(" ");
+        let is_workspace = workspace_mount.is_some_and(|w| w == mount_point);
+        let entry = DiskPartitionInfo {
+            name: mount_point.clone(),
+            mount_point: mount_point.clone(),
+            fs_type: fs_type.to_string(),
+            total_mb,
+            used_mb: used_mb.max(0),
+            is_workspace,
+        };
+
+        let replace = match by_source.get(source) {
+            None => true,
+            Some(existing) => {
+                !existing.is_workspace
+                    && (entry.is_workspace
+                        || (entry.mount_point.len(), &entry.mount_point)
+                            < (existing.mount_point.len(), &existing.mount_point))
+            }
+        };
+        if replace {
+            by_source.insert(source.to_string(), entry);
+        }
+    }
+
+    let mut partitions: Vec<DiskPartitionInfo> = by_source.into_values().collect();
+    partitions.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
+    partitions
+}
+
 #[cfg(not(windows))]
-async fn read_disk_mb(workspace_root: &Path) -> Option<(i64, i64)> {
+async fn read_disk_info(workspace_root: &Path) -> (Option<(i64, i64)>, Vec<DiskPartitionInfo>) {
     let _ = tokio::fs::create_dir_all(workspace_root).await;
     #[cfg(unix)]
     {
-        let out = Command::new("df")
+        let mut ws_pair: Option<(i64, i64)> = None;
+        let mut ws_mount: Option<String> = None;
+        if let Ok(out) = Command::new("df")
             .arg("-Pm")
             .arg(workspace_root)
             .output()
             .await
-            .ok()?;
-        if !out.status.success() {
-            return None;
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(line) = text.lines().nth(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 6
+                    && let (Ok(total_mb), Ok(used_mb)) =
+                        (cols[1].parse::<i64>(), cols[2].parse::<i64>())
+                {
+                    ws_pair = Some((total_mb, used_mb));
+                    ws_mount = Some(cols[5..].join(" "));
+                }
+            }
         }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let line = text.lines().nth(1)?;
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 4 {
-            return None;
-        }
-        let total_mb = cols[1].parse::<i64>().ok()?;
-        let used_mb = cols[2].parse::<i64>().ok()?;
-        Some((total_mb, used_mb))
+
+        #[cfg(target_os = "linux")]
+        let partitions = if let Ok(df_all) = Command::new("df").arg("-lPmT").output().await
+            && df_all.status.success()
+        {
+            let text = String::from_utf8_lossy(&df_all.stdout);
+            parse_linux_df_partitions(&text, ws_mount.as_deref())
+        } else {
+            Vec::new()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let partitions = {
+            let _ = ws_mount;
+            Vec::new()
+        };
+
+        (ws_pair, partitions)
     }
     #[cfg(not(unix))]
     {
-        None
+        (None, Vec::new())
     }
 }
 
@@ -494,5 +698,44 @@ mod tests {
         assert!(!info.arch.is_empty());
         assert!(!info.agent_version.is_empty());
         assert!(info.cpu_cores >= 1);
+    }
+
+    #[test]
+    fn parse_windows_metrics_handles_multi_and_single_partition_json() {
+        let multi = r#"{"cpu":12.5,"mem":44.2,"disk_total_mb":1000,"disk_used_mb":500,"disks":[{"name":"E:","mount_point":"E:\\","fs_type":"NTFS","total_mb":2048000,"used_mb":1024000,"is_workspace":false},{"name":"C:","mount_point":"C:\\","fs_type":"NTFS","total_mb":512000,"used_mb":128000,"is_workspace":true}]}"#;
+        let parsed = parse_windows_metrics_json(multi).expect("parse multi");
+        assert_eq!(parsed.disks.len(), 2);
+        assert_eq!(parsed.disks[0].name, "C:");
+        assert!(parsed.disks[0].is_workspace);
+        assert_eq!(parsed.disks[1].name, "E:");
+        assert!(!parsed.disks[1].is_workspace);
+        assert_eq!(parsed.disk_total_mb, 512000);
+        assert_eq!(parsed.disk_used_mb, 128000);
+
+        let single_obj = r#"{"cpu":5.0,"mem":20.0,"disk_total_mb":0,"disk_used_mb":0,"disks":{"name":"D:","mount_point":"D:\\","fs_type":"NTFS","total_mb":102400,"used_mb":20480,"is_workspace":true}}"#;
+        let parsed_single = parse_windows_metrics_json(single_obj).expect("parse single");
+        assert_eq!(parsed_single.disks.len(), 1);
+        assert_eq!(parsed_single.disk_total_mb, 102400);
+        assert_eq!(parsed_single.disk_used_mb, 20480);
+    }
+
+    #[test]
+    fn parse_linux_df_filters_virtual_fs_and_marks_workspace() {
+        let sample = "\
+Filesystem     Type     1048576-blocks   Used Available Capacity Mounted on
+udev           devtmpfs          15900      0     15900       0% /dev
+tmpfs          tmpfs              3200      4      3196       1% /run
+/dev/nvme0n1p2 ext4             200000  80000    110000      43% /
+/dev/nvme1n1   ext4             950000 120000    830000      13% /data
+/dev/nvme0n1p2 ext4             200000  80000    110000      43% /var/lib/docker
+overlay        overlay          200000  80000    110000      43% /var/lib/docker/overlay2/abc
+";
+        let parts = parse_linux_df_partitions(sample, Some("/data"));
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].mount_point, "/");
+        assert!(!parts[0].is_workspace);
+        assert_eq!(parts[1].mount_point, "/data");
+        assert!(parts[1].is_workspace);
+        assert_eq!(parts[1].total_mb, 950000);
     }
 }

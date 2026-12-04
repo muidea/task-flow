@@ -348,6 +348,22 @@ pub struct WorkTask {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct DiskPartitionInfo {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub mount_point: String,
+    #[serde(default)]
+    pub fs_type: String,
+    #[serde(default)]
+    pub total_mb: i64,
+    #[serde(default)]
+    pub used_mb: i64,
+    #[serde(default)]
+    pub is_workspace: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct HostInfo {
     #[serde(default)]
     pub hostname: String,
@@ -375,6 +391,8 @@ pub struct HostInfo {
     pub boot_uptime_secs: u64,
     #[serde(default)]
     pub hosting_mode: String,
+    #[serde(default)]
+    pub disks: Vec<DiskPartitionInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -178,8 +178,15 @@ function formatMemoryMb(mb) {
 
 function formatDiskMb(mb) {
   if (mb === null || mb === undefined || mb < 0) return '--';
+  if (mb >= 1024 * 1024) return `${(mb / (1024 * 1024)).toFixed(2)} TB`;
   if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`;
   return `${mb} MB`;
+}
+
+function diskBarColor(pct) {
+  if (pct >= 90) return 'bg-rose-500';
+  if (pct >= 80) return 'bg-amber-500';
+  return 'bg-cyan-600';
 }
 
 function formatUptime(secs) {
@@ -776,6 +783,12 @@ function renderTopology() {
     const adm = ADMIN_META[n.admin_status] || { label: n.admin_status, cls: 'bg-slate-100' };
     const hlth = HEALTH_META[n.health_status] || { label: n.health_status, cls: 'bg-slate-100' };
     const hi = n.host_info || {};
+    const disks = Array.isArray(hi.disks) ? hi.disks : [];
+    const wsDisk = disks.find(d => d.is_workspace) || disks[0] || null;
+    const diskLabel = wsDisk?.name ? `磁盘 (${wsDisk.name})` : '磁盘';
+    const diskTitle = disks.length
+      ? disks.map(d => `${d.name || d.mount_point}${d.is_workspace ? '[工作区]' : ''}: ${formatDiskMb(d.used_mb)} / ${formatDiskMb(d.total_mb)}`).join('\n')
+      : `${formatDiskMb(n.disk_used_mb)} / ${formatDiskMb(n.disk_total_mb)}`;
     const osLabel = hi.os_name || hi.os_family || '待心跳上报 OS';
     const cpuArch = hi.cpu_cores ? `${hi.cpu_cores} vCPU · ${hi.arch || '--'}` : (hi.arch || 'CPU 待采集');
     const memTotal = formatMemoryMb(hi.mem_total_mb);
@@ -860,11 +873,30 @@ function renderTopology() {
             <div class="flex justify-between"><span>内存</span><span>${n.mem_usage_pct.toFixed(1)}%</span></div>
             <div class="w-full h-1.5 bg-slate-200 rounded-full mt-1"><div class="h-full bg-amber-500 rounded-full" style="width:${Math.min(100, n.mem_usage_pct)}%"></div></div>
           </div>
-          <div class="p-2 rounded-lg bg-slate-50">
-            <div class="flex justify-between"><span>磁盘</span><span>${diskPct}%</span></div>
-            <div class="w-full h-1.5 bg-slate-200 rounded-full mt-1"><div class="h-full bg-cyan-600 rounded-full" style="width:${diskPct}%"></div></div>
+          <div class="p-2 rounded-lg bg-slate-50" title="${esc(diskTitle)}">
+            <div class="flex justify-between gap-1"><span class="truncate">${esc(diskLabel)}</span><span>${diskPct}%</span></div>
+            <div class="w-full h-1.5 bg-slate-200 rounded-full mt-1"><div class="h-full ${diskBarColor(diskPct)} rounded-full" style="width:${diskPct}%"></div></div>
           </div>
         </div>
+
+        ${disks.length > 1 ? `
+          <div class="grid grid-cols-2 sm:grid-cols-3 gap-1.5 text-[10px]">
+            ${disks.map(d => {
+              const pct = Math.min(100, Math.round((d.used_mb / Math.max(1, d.total_mb)) * 100));
+              const label = d.name || d.mount_point || '--';
+              return `
+                <div class="px-2 py-1.5 rounded-lg border ${d.is_workspace ? 'border-cyan-200 bg-cyan-50/50' : 'border-slate-200 bg-slate-50'}" title="${esc(d.mount_point || label)} (${esc(d.fs_type || '--')})">
+                  <div class="flex items-center justify-between gap-1">
+                    <span class="badge-mono font-semibold text-slate-800 truncate">${esc(label)}${d.is_workspace ? ' <span class="text-cyan-700 font-normal">[工作区]</span>' : ''}</span>
+                    <span class="text-slate-500 shrink-0">${pct}%</span>
+                  </div>
+                  <div class="w-full h-1 bg-slate-200 rounded-full mt-1"><div class="h-full ${diskBarColor(pct)} rounded-full" style="width:${pct}%"></div></div>
+                  <div class="text-slate-400 mt-0.5 truncate">${esc(formatDiskMb(d.used_mb))} / ${esc(formatDiskMb(d.total_mb))}</div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        ` : ''}
 
         <div class="space-y-1.5 flex-1">
           ${hosted.map(t => `
@@ -942,6 +974,30 @@ function renderHostDrawer(nodeId) {
         <div><div class="text-[11px] text-slate-500">工作区磁盘已用 / 总量</div><div class="font-semibold text-slate-900">${esc(formatDiskMb(node.disk_used_mb))} / ${esc(formatDiskMb(node.disk_total_mb))}</div></div>
         <div><div class="text-[11px] text-slate-500">并发槽位 (已用/预留/最大)</div><div class="font-semibold text-slate-900">${node.used_slots} / ${node.reserved_slots || 0} / ${node.max_slots}</div></div>
       </div>
+      ${Array.isArray(hi.disks) && hi.disks.length > 0 ? `
+        <div class="pt-2 border-t border-slate-200/80 space-y-1.5">
+          <div class="text-[11px] text-slate-500 font-medium">磁盘分区明细 (${hi.disks.length} 个本地分区)</div>
+          <div class="space-y-1.5">
+            ${hi.disks.map(d => {
+              const pct = Math.min(100, Math.round((d.used_mb / Math.max(1, d.total_mb)) * 100));
+              const title = d.name && d.mount_point && d.name !== d.mount_point ? `${d.name} (${d.mount_point})` : (d.name || d.mount_point || '--');
+              return `
+                <div class="p-2 rounded-lg bg-white border border-slate-200 space-y-1">
+                  <div class="flex items-center justify-between gap-2 text-[11px]">
+                    <div class="flex items-center gap-1.5 min-w-0">
+                      <span class="badge-mono font-semibold text-slate-800 truncate">${esc(title)}</span>
+                      ${d.fs_type ? `<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 text-[10px]">${esc(d.fs_type)}</span>` : ''}
+                      ${d.is_workspace ? '<span class="px-1.5 py-0.5 rounded bg-cyan-50 text-cyan-700 border border-cyan-200 text-[10px]">工作区</span>' : ''}
+                    </div>
+                    <span class="badge-mono text-slate-700 shrink-0">${esc(formatDiskMb(d.used_mb))} / ${esc(formatDiskMb(d.total_mb))} (${pct}%)</span>
+                  </div>
+                  <div class="w-full h-1.5 bg-slate-200 rounded-full"><div class="h-full ${diskBarColor(pct)} rounded-full" style="width:${pct}%"></div></div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      ` : ''}
     </div>
 
     <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2">

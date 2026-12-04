@@ -2,10 +2,10 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use taskflow_proto::{
     ArtifactEntry, CommitReason, CommitTaskStateRequest, CreateNodeRequest, CreateTaskRequest,
-    HostInfo, HostingMode, MigrateTaskRequest, MigrationMode, MigrationPhase, NodeAdminStatus,
-    NodeHealthStatus, NodeHeartbeatRequest, PatchNodeRequest, PlatformArtifacts, ReleaseManifest,
-    RunningTaskReport, TaskAction, TaskFlowError, TaskLifecycleStatus, TaskPriority, UpdateJob,
-    UpdateJobStatus, UpdateRole,
+    DiskPartitionInfo, HostInfo, HostingMode, MigrateTaskRequest, MigrationMode, MigrationPhase,
+    NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest, PatchNodeRequest, PlatformArtifacts,
+    ReleaseManifest, RunningTaskReport, TaskAction, TaskFlowError, TaskLifecycleStatus,
+    TaskPriority, UpdateJob, UpdateJobStatus, UpdateRole,
 };
 use taskflow_storage::TaskFlowRepo;
 
@@ -403,6 +403,24 @@ async fn host_info_persistence_and_idempotent_reregister() {
         agent_version: "0.1.0".into(),
         boot_uptime_secs: 1200,
         hosting_mode: "win-service".into(),
+        disks: vec![
+            DiskPartitionInfo {
+                name: "C:".into(),
+                mount_point: "C:\\".into(),
+                fs_type: "NTFS".into(),
+                total_mb: 256_000,
+                used_mb: 120_000,
+                is_workspace: false,
+            },
+            DiskPartitionInfo {
+                name: "D:".into(),
+                mount_point: "D:\\".into(),
+                fs_type: "NTFS".into(),
+                total_mb: 1_024_000,
+                used_mb: 310_000,
+                is_workspace: true,
+            },
+        ],
     };
 
     let created = repo

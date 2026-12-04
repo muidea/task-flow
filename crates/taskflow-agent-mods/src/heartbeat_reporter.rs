@@ -346,6 +346,7 @@ async fn register_self(
         let mut guard = host_info_collector.lock().await;
         guard.collect().await
     };
+    host_info.disks = metrics.disks.clone();
     if let Some(ref mode) = cfg.hosting_mode {
         if !mode.trim().is_empty() {
             host_info.hosting_mode = mode.trim().to_string();
@@ -416,6 +417,7 @@ async fn send_heartbeat_once(
         let mut guard = host_info_collector.lock().await;
         guard.collect().await
     };
+    host_info.disks = metrics.disks.clone();
     if let Some(ref mode) = cfg.hosting_mode {
         if !mode.trim().is_empty() {
             host_info.hosting_mode = mode.trim().to_string();
