@@ -1340,7 +1340,8 @@ async fn e2e_online_update_manifest_cache_busy_gate_and_package_serve() {
     };
 
     let manifest_clone = manifest.clone();
-    let mock_base_clone = mock_base.clone();
+    let mock_base_latest = mock_base.clone();
+    let mock_base_list = mock_base.clone();
     let mock_agent_clone = mock_agent_bytes.clone();
     let mock_control_clone = mock_control_bytes.clone();
 
@@ -1348,7 +1349,7 @@ async fn e2e_online_update_manifest_cache_busy_gate_and_package_serve() {
         .route(
             "/repos/muidea/task-flow/releases/latest",
             get(move || {
-                let base = mock_base_clone.clone();
+                let base = mock_base_latest.clone();
                 async move {
                     Json(json!({
                         "tag_name": "v9.9.9",
@@ -1364,6 +1365,29 @@ async fn e2e_online_update_manifest_cache_busy_gate_and_package_serve() {
                             }
                         ]
                     }))
+                }
+            }),
+        )
+        .route(
+            "/repos/muidea/task-flow/releases",
+            get(move || {
+                let base = mock_base_list.clone();
+                async move {
+                    Json(json!([{
+                        "tag_name": "v9.9.9",
+                        "name": "TaskFlow v9.9.9",
+                        "prerelease": false,
+                        "draft": false,
+                        "published_at": "2026-12-04T00:00:00Z",
+                        "html_url": format!("{base}/releases/v9.9.9"),
+                        "body": "Mock online update release v9.9.9",
+                        "assets": [
+                            {
+                                "name": "release-manifest.json",
+                                "browser_download_url": format!("{base}/assets/release-manifest.json"),
+                            }
+                        ]
+                    }]))
                 }
             }),
         )

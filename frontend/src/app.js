@@ -126,6 +126,7 @@ const state = {
   updateStatus: null,
   updateDrawerOpen: false,
   checkingUpdates: false,
+  includePrereleases: null,
   overview: null,
   nodes: [],
   tasks: [],
@@ -612,10 +613,23 @@ function renderTasks() {
   }
 }
 
+function resolveIncludePrereleases() {
+  if (typeof state.includePrereleases === 'boolean') {
+    return state.includePrereleases;
+  }
+  return Boolean(state.updateStatus?.control_version?.includes('-'));
+}
+
 function renderUpdateStrip() {
   const el = document.getElementById('cluster-update-strip');
   if (!el) return;
   const us = state.updateStatus;
+  if (us?.control_version) {
+    const sbVer = document.getElementById('sidebar-console-version');
+    const hdrVer = document.getElementById('header-version-badge');
+    if (sbVer) sbVer.textContent = `Control Console v${us.control_version}`;
+    if (hdrVer) hdrVer.textContent = `v${us.control_version}`;
+  }
   if (!us) {
     el.innerHTML = `
       <div class="flex flex-wrap items-center justify-between gap-3 text-xs">
@@ -629,12 +643,14 @@ function renderUpdateStrip() {
     return;
   }
 
+  const includePre = resolveIncludePrereleases();
   const latest = us.latest_release;
   const latestLabel = latest
     ? `<span class="badge-mono font-semibold text-indigo-700">v${esc(latest.version)}</span>${latest.prerelease ? ' <span class="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 text-[10px]">预发布</span>' : ''}`
     : '<span class="text-slate-400">尚未拉取 Release 缓存</span>';
   const idleUpgradeable = (us.nodes || []).filter(n => n.update_available && n.can_upgrade && !n.active_job);
   const outdatedTotal = (us.nodes || []).filter(n => n.update_available).length;
+  const legacyNodes = (us.nodes || []).filter(n => !n.current_version);
   const ctrlActive = us.control_active_job;
   const ctrlJobMeta = ctrlActive
     ? (UPDATE_JOB_META[ctrlActive.status] || { label: ctrlActive.status, cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' })
@@ -648,6 +664,15 @@ function renderUpdateStrip() {
         ? `升级任务 ${ctrlActive.job_id} 进行中`
         : '执行 SQLite 备份并重启升级 Control';
 
+  let clusterNodeSummaryBadge = '';
+  if (outdatedTotal > 0) {
+    clusterNodeSummaryBadge = `<span class="px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 text-[11px]">待升级节点 ${outdatedTotal} 台（空闲可升 ${idleUpgradeable.length} 台）</span>`;
+  } else if (legacyNodes.length > 0) {
+    clusterNodeSummaryBadge = `<span class="px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 text-[11px]">含 ${legacyNodes.length} 台旧版节点（未上报版本，需手动升级）</span>`;
+  } else if (latest) {
+    clusterNodeSummaryBadge = '<span class="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px]">全部节点已是最新</span>';
+  }
+
   el.innerHTML = `
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="flex flex-wrap items-center gap-2.5 text-xs">
@@ -659,10 +684,14 @@ function renderUpdateStrip() {
         ${ctrlJobMeta ? `<span class="px-2 py-0.5 rounded-full border text-[11px] font-semibold ${ctrlJobMeta.cls}">Control: ${esc(ctrlJobMeta.label)}</span>` : ''}
         <span class="text-slate-300">|</span>
         <span class="text-slate-600">GitHub 最新: ${latestLabel}</span>
-        ${outdatedTotal > 0 ? `<span class="px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 text-[11px]">待升级节点 ${outdatedTotal} 台（空闲可升 ${idleUpgradeable.length} 台）</span>` : (latest ? '<span class="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px]">全部节点已是最新</span>' : '')}
+        ${clusterNodeSummaryBadge}
         ${us.last_checked_at ? `<span class="text-[11px] text-slate-400">检查于 ${esc(us.last_checked_at)}</span>` : ''}
       </div>
       <div class="flex flex-wrap items-center gap-2 text-xs">
+        <label class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-slate-700 cursor-pointer select-none">
+          <input id="update-prerelease-toggle" data-action="toggle-prerelease" type="checkbox" ${includePre ? 'checked' : ''} class="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500" />
+          <span>含预发布</span>
+        </label>
         <button data-action="check-updates" type="button" ${state.checkingUpdates ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 font-medium disabled:opacity-50">
           ${state.checkingUpdates ? '检查中...' : '检查更新'}
         </button>
@@ -736,6 +765,8 @@ function renderTopology() {
       }
     } else if (latestVersion && currentVer) {
       upgradeControlHtml = '<span class="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px]">版本已最新</span>';
+    } else if (!currentVer) {
+      upgradeControlHtml = '<span class="px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 text-[10px]">旧版 Agent（未上报版本，需手动升级至 v0.2.0+）</span>';
     }
 
     return `
@@ -1276,7 +1307,7 @@ document.addEventListener('click', async e => {
       state.checkingUpdates = true;
       renderUpdateStrip();
       try {
-        const rel = await api.checkUpdates({});
+        const rel = await api.checkUpdates({ prerelease: resolveIncludePrereleases() });
         toast(`已获取最新版本 v${rel.version}`);
       } finally {
         state.checkingUpdates = false;
@@ -1286,7 +1317,7 @@ document.addEventListener('click', async e => {
       if (!window.confirm('确认执行 Control 在线升级？升级前会自动通过 VACUUM INTO 备份数据库，服务将在短暂停顿后自动重启。')) {
         return;
       }
-      const job = await api.triggerControlUpdate({});
+      const job = await api.triggerControlUpdate({ allow_prerelease: resolveIncludePrereleases() });
       toast(`Control 升级已启动 (${job.job_id})，等待重启上线`);
       await refreshData();
     } else if (action === 'upgrade-node') {
@@ -1310,6 +1341,11 @@ document.addEventListener('click', async e => {
 });
 
 document.addEventListener('change', async e => {
+  const preToggle = e.target.closest('[data-action="toggle-prerelease"]');
+  if (preToggle) {
+    state.includePrereleases = Boolean(preToggle.checked);
+    return;
+  }
   const sel = e.target.closest('[data-action="node-admin"]');
   if (!sel) return;
   try {

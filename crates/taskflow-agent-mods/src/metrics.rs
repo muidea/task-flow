@@ -213,6 +213,7 @@ async fn populate_platform_host_info(info: &mut HostInfo) {
 #[cfg(target_os = "windows")]
 async fn populate_platform_host_info(info: &mut HostInfo) {
     let ps = concat!(
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);",
         "$os = Get-CimInstance Win32_OperatingSystem;",
         "$cpus = @(Get-CimInstance Win32_Processor);",
         "$cpuFirst = $cpus | Select-Object -First 1;",
@@ -334,6 +335,7 @@ async fn collect_windows_metrics(workspace_root: &Path) -> HostMetrics {
     let path_str = workspace_root.to_string_lossy().replace('\'', "''");
     let ps = format!(
         concat!(
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);",
             "$loads = @(Get-CimInstance Win32_Processor | Where-Object {{ $_.LoadPercentage -ne $null }} | Select-Object -ExpandProperty LoadPercentage);",
             "$cpu = if ($loads.Count -gt 0) {{ ($loads | Measure-Object -Average).Average }} else {{ 0.0 }};",
             "$os = Get-CimInstance Win32_OperatingSystem;",

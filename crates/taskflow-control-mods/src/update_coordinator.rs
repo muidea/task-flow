@@ -225,6 +225,11 @@ impl UpdateCoordinator {
         })
     }
 
+    fn effective_include_prereleases(&self, override_opt: Option<bool>) -> bool {
+        override_opt
+            .unwrap_or(self.config.include_prereleases || env!("CARGO_PKG_VERSION").contains('-'))
+    }
+
     fn apply_github_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         let req = req.header("Accept", "application/vnd.github+json");
         if let Ok(tok) = std::env::var("TASKFLOW_GITHUB_TOKEN") {
@@ -241,7 +246,7 @@ impl UpdateCoordinator {
         repo: &TaskFlowRepo,
         include_prereleases: Option<bool>,
     ) -> TaskFlowResult<ReleaseManifest> {
-        let pre = include_prereleases.unwrap_or(self.config.include_prereleases);
+        let pre = self.effective_include_prereleases(include_prereleases);
         let api_base = self.config.github_api_base.trim_end_matches('/');
         let gh_url = if pre {
             format!(
@@ -274,7 +279,10 @@ impl UpdateCoordinator {
         })?;
         let release_obj = if pre {
             body.as_array()
-                .and_then(|arr| arr.first())
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|r| !r.get("draft").and_then(|d| d.as_bool()).unwrap_or(false))
+                })
                 .cloned()
                 .ok_or_else(|| {
                     TaskFlowError::NotFound("no releases found on GitHub repository".into())
@@ -673,7 +681,7 @@ impl UpdateCoordinator {
             .ensure_cached_artifact(
                 repo,
                 req.target_version.as_deref(),
-                req.allow_prerelease,
+                self.effective_include_prereleases(req.allow_prerelease.then_some(true)),
                 &platform,
                 UpdateRole::Control,
             )
@@ -803,7 +811,7 @@ impl UpdateCoordinator {
             .ensure_cached_artifact(
                 repo,
                 req.target_version.as_deref(),
-                false,
+                self.effective_include_prereleases(None),
                 &platform,
                 UpdateRole::Agent,
             )
