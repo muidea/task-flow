@@ -66,16 +66,12 @@ mod win_impl {
     }
 
     pub type ServiceReadyCallback = Box<dyn FnOnce() + Send>;
+    type ServiceFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+    type ServiceRunner = Box<dyn FnOnce(Arc<Notify>, ServiceReadyCallback) -> ServiceFuture + Send>;
 
     struct PendingSvc {
         service_name: String,
-        runner: Box<
-            dyn FnOnce(
-                    Arc<Notify>,
-                    ServiceReadyCallback,
-                ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
-                + Send,
-        >,
+        runner: ServiceRunner,
     }
 
     struct GlobalSlot {

@@ -236,49 +236,60 @@ async fn populate_platform_host_info(info: &mut HostInfo) {
         .args(["-NoProfile", "-Command", ps])
         .output()
         .await
+        && out.status.success()
     {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim()) {
-                if let Some(s) = v.get("os_name").and_then(|x| x.as_str()) {
-                    if !s.is_empty() {
-                        info.os_name = s.to_string();
-                    }
-                }
-                if let Some(s) = v.get("os_version").and_then(|x| x.as_str()) {
-                    if !s.is_empty() {
-                        info.os_version = s.to_string();
-                    }
-                }
-                if let Some(s) = v.get("cpu_model").and_then(|x| x.as_str()) {
-                    if !s.is_empty() {
-                        info.cpu_model = s.to_string();
-                    }
-                }
-                if let Some(c) = v.get("cpu_cores").and_then(|x| x.as_u64()) {
-                    if c > 0 {
-                        info.cpu_cores = c as u32;
-                    }
-                }
-                if let Some(m) = v.get("mem_total_mb").and_then(|x| x.as_i64()) {
-                    if m > 0 {
-                        info.mem_total_mb = m;
-                    }
-                }
-                if let Some(arr) = v.get("ip_addresses").and_then(|x| x.as_array()) {
-                    info.ip_addresses = arr
-                        .iter()
-                        .filter_map(|item| item.as_str().map(str::to_string))
-                        .filter(|ip| !ip.is_empty())
-                        .collect();
-                } else if let Some(single) = v.get("ip_addresses").and_then(|x| x.as_str()) {
-                    if !single.is_empty() {
-                        info.ip_addresses = vec![single.to_string()];
-                    }
-                }
-                if let Some(up) = v.get("boot_uptime_secs").and_then(|x| x.as_u64()) {
-                    info.boot_uptime_secs = up;
-                }
+        let text = String::from_utf8_lossy(&out.stdout);
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim()) {
+            if let Some(s) = v
+                .get("os_name")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                info.os_name = s.to_string();
+            }
+            if let Some(s) = v
+                .get("os_version")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                info.os_version = s.to_string();
+            }
+            if let Some(s) = v
+                .get("cpu_model")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                info.cpu_model = s.to_string();
+            }
+            if let Some(c) = v
+                .get("cpu_cores")
+                .and_then(|x| x.as_u64())
+                .filter(|&c| c > 0)
+            {
+                info.cpu_cores = c as u32;
+            }
+            if let Some(m) = v
+                .get("mem_total_mb")
+                .and_then(|x| x.as_i64())
+                .filter(|&m| m > 0)
+            {
+                info.mem_total_mb = m;
+            }
+            if let Some(arr) = v.get("ip_addresses").and_then(|x| x.as_array()) {
+                info.ip_addresses = arr
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .filter(|ip| !ip.is_empty())
+                    .collect();
+            } else if let Some(single) = v
+                .get("ip_addresses")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                info.ip_addresses = vec![single.to_string()];
+            }
+            if let Some(up) = v.get("boot_uptime_secs").and_then(|x| x.as_u64()) {
+                info.boot_uptime_secs = up;
             }
         }
     }
@@ -339,28 +350,27 @@ async fn collect_windows_metrics(workspace_root: &Path) -> HostMetrics {
         .args(["-NoProfile", "-Command", &ps])
         .output()
         .await
+        && out.status.success()
     {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim()) {
-                let round1 = |val: f64| ((val.clamp(0.0, 100.0)) * 10.0).round() / 10.0;
-                let cpu = round1(v.get("cpu").and_then(|x| x.as_f64()).unwrap_or(0.0));
-                let mem = round1(v.get("mem").and_then(|x| x.as_f64()).unwrap_or(0.0));
-                let disk_total_mb = v
-                    .get("disk_total_mb")
-                    .and_then(|x| x.as_i64())
-                    .unwrap_or(102400);
-                let disk_used_mb = v
-                    .get("disk_used_mb")
-                    .and_then(|x| x.as_i64())
-                    .unwrap_or(1024);
-                return HostMetrics {
-                    cpu_usage_pct: cpu,
-                    mem_usage_pct: mem,
-                    disk_total_mb,
-                    disk_used_mb,
-                };
-            }
+        let text = String::from_utf8_lossy(&out.stdout);
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim()) {
+            let round1 = |val: f64| ((val.clamp(0.0, 100.0)) * 10.0).round() / 10.0;
+            let cpu = round1(v.get("cpu").and_then(|x| x.as_f64()).unwrap_or(0.0));
+            let mem = round1(v.get("mem").and_then(|x| x.as_f64()).unwrap_or(0.0));
+            let disk_total_mb = v
+                .get("disk_total_mb")
+                .and_then(|x| x.as_i64())
+                .unwrap_or(102400);
+            let disk_used_mb = v
+                .get("disk_used_mb")
+                .and_then(|x| x.as_i64())
+                .unwrap_or(1024);
+            return HostMetrics {
+                cpu_usage_pct: cpu,
+                mem_usage_pct: mem,
+                disk_total_mb,
+                disk_used_mb,
+            };
         }
     }
 
