@@ -266,16 +266,35 @@ function copyTextWithFallback(text) {
   });
 }
 
+function sanitizeCliValue(val) {
+  return String(val || '').replace(/"/g, '\\"');
+}
+
+function normalizeUserPath(val) {
+  let s = String(val || '').trim();
+  if (s.length > 1 && !/^[A-Za-z]:[\\/]?$/.test(s)) {
+    s = s.replace(/[\\/]+$/, '');
+  }
+  return sanitizeCliValue(s);
+}
+
 function updateOnboardCommandPreview() {
   const ctrlInput = document.getElementById('ob-control-url');
   const rawControlUrl = (ctrlInput?.value || '').trim().replace(/\/+$/, '');
-  const controlUrl = rawControlUrl || defaultControlOrigin();
+  const controlUrl = sanitizeCliValue(rawControlUrl || defaultControlOrigin());
   const port = document.getElementById('ob-port')?.value.trim() || '8081';
-  const nodeId = document.getElementById('ob-node-id')?.value.trim() || '';
-  const nodeName = document.getElementById('ob-node-name')?.value.trim() || '';
-  const zone = document.getElementById('ob-zone')?.value.trim() || 'default';
+  const nodeId = sanitizeCliValue(document.getElementById('ob-node-id')?.value.trim() || '');
+  const nodeName = sanitizeCliValue(document.getElementById('ob-node-name')?.value.trim() || '');
+  const zone = sanitizeCliValue(document.getElementById('ob-zone')?.value.trim() || 'default');
   const slots = document.getElementById('ob-slots')?.value.trim() || '';
-  const autoStart = document.getElementById('ob-autostart')?.checked ?? true;
+  const dataDir = normalizeUserPath(document.getElementById('ob-data-dir')?.value || '');
+  const deploySource = document.getElementById('ob-deploy-source')?.value || 'intranet';
+  const runModeEl = document.getElementById('ob-run-mode');
+  const runMode = runModeEl?.value || 'service';
+  const isCli = deploySource === 'cli';
+  if (runModeEl) runModeEl.disabled = isCli;
+  const dataDirEl = document.getElementById('ob-data-dir');
+  if (dataDirEl) dataDirEl.disabled = isCli;
 
   const hintEl = document.getElementById('ob-localhost-hint');
   if (hintEl) {
@@ -284,39 +303,60 @@ function updateOnboardCommandPreview() {
   }
 
   let cmd = '';
-  if (state.osCmdMode === 'windows') {
+  if (isCli) {
+    const exe = state.osCmdMode === 'windows' ? '.\\taskflow-agent.exe' : './taskflow-agent';
+    const cont = state.osCmdMode === 'windows' ? " `\n" : " \\\n";
     const parts = [
-      'powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\install-agent.ps1',
-      `  -ControlUrl "${controlUrl}"`,
-      `  -ListenPort ${port}`,
-      nodeId ? `  -NodeId "${nodeId}"` : null,
-      nodeName ? `  -NodeName "${nodeName}"` : null,
-      zone ? `  -Zone "${zone}"` : null,
-      slots ? `  -MaxSlots ${slots}` : null,
-      autoStart ? '  -AutoStart' : null,
-    ].filter(Boolean);
-    cmd = parts.join(" `\n");
-  } else if (state.osCmdMode === 'linux') {
-    const parts = [
-      'bash ./scripts/install-agent.sh',
-      `  --control-url "${controlUrl}"`,
-      `  --listen-port ${port}`,
-      nodeId ? `  --node-id "${nodeId}"` : null,
-      nodeName ? `  --node-name "${nodeName}"` : null,
-      zone ? `  --zone "${zone}"` : null,
-      slots ? `  --max-slots ${slots}` : null,
-      autoStart ? '  --start' : null,
-    ].filter(Boolean);
-    cmd = parts.join(" \\\n");
-  } else {
-    const parts = [
-      './taskflow-agent',
+      exe,
       `  --control-url "${controlUrl}"`,
       `  --listen-addr "0.0.0.0:${port}"`,
       nodeId ? `  --node-id "${nodeId}"` : null,
       nodeName ? `  --node-name "${nodeName}"` : null,
       zone ? `  --zone "${zone}"` : null,
       slots ? `  --max-slots ${slots}` : null,
+    ].filter(Boolean);
+    cmd = parts.join(cont);
+  } else if (state.osCmdMode === 'windows') {
+    let head = 'powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\install-agent.ps1';
+    if (deploySource === 'intranet') {
+      head = `& ([scriptblock]::Create((irm "${controlUrl}/install/agent.ps1")))`;
+    } else if (deploySource === 'online') {
+      head = '& ([scriptblock]::Create((irm https://raw.githubusercontent.com/muidea/task-flow/master/scripts/windows/install-agent.ps1)))';
+    }
+    const modeFlag = runMode === 'service' ? '  -AsService' : (runMode === 'background' ? '  -AutoStart' : null);
+    const parts = [
+      head,
+      `  -ControlUrl "${controlUrl}"`,
+      deploySource === 'intranet' ? '  -FromControl' : null,
+      dataDir ? `  -DataDir "${dataDir}"` : null,
+      `  -ListenPort ${port}`,
+      nodeId ? `  -NodeId "${nodeId}"` : null,
+      nodeName ? `  -NodeName "${nodeName}"` : null,
+      zone ? `  -Zone "${zone}"` : null,
+      slots ? `  -MaxSlots ${slots}` : null,
+      modeFlag,
+    ].filter(Boolean);
+    cmd = parts.join(" `\n");
+  } else {
+    const sudoPrefix = runMode === 'service' ? 'sudo ' : '';
+    let head = `${sudoPrefix}bash ./scripts/install-agent.sh`;
+    if (deploySource === 'intranet') {
+      head = `curl -fsSL "${controlUrl}/install/agent.sh" | ${sudoPrefix}bash -s --`;
+    } else if (deploySource === 'online') {
+      head = `curl -fsSL https://raw.githubusercontent.com/muidea/task-flow/master/scripts/install-agent.sh | ${sudoPrefix}bash -s --`;
+    }
+    const modeFlag = runMode === 'service' ? '  --systemd' : (runMode === 'background' ? '  --start' : null);
+    const parts = [
+      head,
+      `  --control-url "${controlUrl}"`,
+      deploySource === 'intranet' ? '  --from-control' : null,
+      dataDir ? `  --data-dir "${dataDir}"` : null,
+      `  --listen-port ${port}`,
+      nodeId ? `  --node-id "${nodeId}"` : null,
+      nodeName ? `  --node-name "${nodeName}"` : null,
+      zone ? `  --zone "${zone}"` : null,
+      slots ? `  --max-slots ${slots}` : null,
+      modeFlag,
     ].filter(Boolean);
     cmd = parts.join(" \\\n");
   }
@@ -1254,7 +1294,7 @@ document.querySelectorAll('.os-mode-btn').forEach(btn => {
   });
 });
 
-['ob-control-url', 'ob-port', 'ob-node-id', 'ob-node-name', 'ob-zone', 'ob-slots', 'ob-autostart'].forEach(id => {
+['ob-control-url', 'ob-port', 'ob-node-id', 'ob-node-name', 'ob-zone', 'ob-slots', 'ob-data-dir', 'ob-deploy-source', 'ob-run-mode'].forEach(id => {
   const el = document.getElementById(id);
   el?.addEventListener('input', updateOnboardCommandPreview);
   el?.addEventListener('change', updateOnboardCommandPreview);

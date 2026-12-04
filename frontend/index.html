@@ -359,18 +359,33 @@
               <label class="block font-medium mb-1">最大并发槽位（留空按 CPU 核数推导）</label>
               <input id="ob-slots" type="number" min="1" max="64" placeholder="自动" class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
             </div>
+            <div class="sm:col-span-2">
+              <label class="block font-medium mb-1">数据目录（可选，留空默认 ~/.taskflow/agent 或 %USERPROFILE%\.taskflow\agent）</label>
+              <input id="ob-data-dir" type="text" placeholder="留空使用当前用户 Home 目录下默认数据目录" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
+            </div>
+            <div>
+              <label class="block font-medium mb-1">部署方式</label>
+              <select id="ob-deploy-source" class="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white">
+                <option value="intranet" selected>内网 Control 一键部署（推荐，零公网）</option>
+                <option value="online">GitHub 在线一键部署</option>
+                <option value="local">本地离线包脚本部署</option>
+                <option value="cli">免配置直接前台启动（CLI）</option>
+              </select>
+            </div>
+            <div>
+              <label class="block font-medium mb-1">托管与启动模式</label>
+              <select id="ob-run-mode" class="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white">
+                <option value="service" selected>系统服务托管（systemd / Windows Service）</option>
+                <option value="background">后台手动运行（普通用户可用）</option>
+                <option value="install_only">仅安装生成配置（稍后手动启动）</option>
+              </select>
+            </div>
           </div>
-
-          <label class="inline-flex items-center gap-2 text-slate-700 cursor-pointer">
-            <input id="ob-autostart" type="checkbox" checked class="rounded border-slate-300" />
-            <span>安装后立即启动并注册守护自启</span>
-          </label>
 
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="inline-flex p-1 rounded-lg bg-slate-100 border border-slate-200 gap-1">
               <button type="button" data-os-mode="windows" class="os-mode-btn px-2.5 py-1 rounded-md font-semibold bg-white text-slate-900 shadow-sm">Windows PowerShell</button>
               <button type="button" data-os-mode="linux" class="os-mode-btn px-2.5 py-1 rounded-md font-semibold text-slate-600">Linux Bash</button>
-              <button type="button" data-os-mode="cli" class="os-mode-btn px-2.5 py-1 rounded-md font-semibold text-slate-600">免配置直启 CLI</button>
             </div>
             <button id="ob-copy-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 font-semibold">复制命令</button>
           </div>

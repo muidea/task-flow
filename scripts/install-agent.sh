@@ -2,8 +2,15 @@
 set -euo pipefail
 
 CONTROL_URL=""
-INSTALL_DIR="/opt/taskflow-agent"
+INSTALL_DIR=""
+DATA_DIR=""
+TARGET_USER=""
 BINARY_PATH=""
+VERSION=""
+ALLOW_PRERELEASE=0
+GITHUB_REPO="muidea/task-flow"
+FROM_CONTROL=0
+PROXY_URL=""
 NODE_ID=""
 NODE_NAME=""
 LISTEN_PORT="8081"
@@ -13,17 +20,26 @@ MAX_SLOTS=""
 TAGS="Process,Git-Sync,linux"
 ENABLE_SYSTEMD=0
 START_NOW=0
+UNINSTALL=0
 
 usage() {
   cat <<'EOF'
 Usage: install-agent.sh --control-url <URL> [OPTIONS]
 
-Required:
+Required (unless --uninstall):
   --control-url <URL>          TaskFlow Control URL (e.g. http://192.168.10.10:8080)
 
 Options:
-  --install-dir <DIR>          Installation directory (default: /opt/taskflow-agent)
-  --binary <PATH>              Path to taskflow-agent binary (auto-detected if omitted)
+  --install-dir <DIR>          Install dir (default: /opt/taskflow-agent for root/systemd,
+                               or ~/.local/taskflow-agent for regular user)
+  --data-dir <DIR>             Persistent data dir (default: <USER_HOME>/.taskflow/agent)
+  --user <USER>                Service owner user (default: SUDO_USER or current user)
+  --binary <PATH>              Local taskflow-agent binary (auto-detected if nearby)
+  --version <VER>              Release tag/version to download
+  --prerelease                 Allow downloading prerelease versions from GitHub Releases
+  --github-repo <OWNER/REPO>   GitHub repository for releases (default: muidea/task-flow)
+  --from-control               Require downloading taskflow-agent binary directly from Control
+  --proxy <URL>                HTTP/HTTPS proxy for GitHub API & binary download only
   --node-id <ID>               Worker node ID (default: sanitized hostname)
   --node-name <NAME>           Display name (default: hostname)
   --listen-port <PORT>         Agent RPC port (default: 8081)
@@ -33,6 +49,7 @@ Options:
   --tags <T1,T2,...>           Comma-separated capability tags (default: Process,Git-Sync,linux)
   --systemd                    Install & enable systemd service taskflow-agent.service
   --start                      Start daemon in background if --systemd is not used
+  --uninstall                  Stop and remove service/binaries (preserves data directory)
   -h, --help                   Show this help
 EOF
 }
@@ -60,74 +77,169 @@ escape_toml() {
   printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
 
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --control-url) require_arg "$1" "$#"; CONTROL_URL="$2"; shift 2 ;;
-    --install-dir) require_arg "$1" "$#"; INSTALL_DIR="$2"; shift 2 ;;
-    --binary) require_arg "$1" "$#"; BINARY_PATH="$2"; shift 2 ;;
-    --node-id) require_arg "$1" "$#"; NODE_ID="$2"; shift 2 ;;
-    --node-name) require_arg "$1" "$#"; NODE_NAME="$2"; shift 2 ;;
-    --listen-port) require_arg "$1" "$#"; LISTEN_PORT="$2"; shift 2 ;;
-    --advertise-endpoint) require_arg "$1" "$#"; ADVERTISE_ENDPOINT="$2"; shift 2 ;;
-    --zone) require_arg "$1" "$#"; ZONE="$2"; shift 2 ;;
-    --max-slots) require_arg "$1" "$#"; MAX_SLOTS="$2"; shift 2 ;;
-    --tags) require_arg "$1" "$#"; TAGS="$2"; shift 2 ;;
-    --systemd) ENABLE_SYSTEMD=1; shift ;;
-    --start) START_NOW=1; shift ;;
-    -h|--help) usage; exit 0 ;;
-    *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
-  esac
-done
+abspath() {
+  local p="$1"
+  local base_home="${2:-${HOME:-}}"
+  if [[ -n "${base_home}" ]]; then
+    case "${p}" in
+      "~") p="${base_home}" ;;
+      "~/"*) p="${base_home}/${p#~/}" ;;
+    esac
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os,sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$p"
+  elif command -v realpath >/dev/null 2>&1; then
+    realpath -m "$p"
+  else
+    case "$p" in
+      /*) printf '%s\n' "$p" ;;
+      *) printf '%s/%s\n' "$(pwd)" "$p" ;;
+    esac
+  fi
+}
 
-if [[ -z "${CONTROL_URL}" ]]; then
-  echo "ERROR: --control-url is required." >&2
-  usage
-  exit 1
-fi
-CONTROL_URL="${CONTROL_URL%/}"
+curl_github() {
+  local args=(-fsSL -H "Accept: application/vnd.github+json" -H "User-Agent: taskflow-installer")
+  if [[ -n "${PROXY_URL}" ]]; then
+    args+=(--proxy "${PROXY_URL}")
+  fi
+  curl "${args[@]}" "$@"
+}
 
-if ! command -v git >/dev/null 2>&1; then
-  echo "ERROR: git executable is required by taskflow-agent." >&2
-  exit 1
-fi
-echo "[install] Git detected: $(git --version)"
+curl_github_status() {
+  local url="$1"
+  local out_file="$2"
+  local args=(-sSL -o "${out_file}" -w '%{http_code}' -H "Accept: application/vnd.github+json" -H "User-Agent: taskflow-installer")
+  if [[ -n "${PROXY_URL}" ]]; then
+    args+=(--proxy "${PROXY_URL}")
+  fi
+  curl "${args[@]}" "${url}" || echo "000"
+}
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [[ -z "${BINARY_PATH}" ]]; then
-  for cand in \
-    "${SCRIPT_DIR}/taskflow-agent" \
-    "${SCRIPT_DIR}/../bin/taskflow-agent" \
-    "${SCRIPT_DIR}/../target/release/taskflow-agent" \
-    "./taskflow-agent" \
-    "./bin/taskflow-agent"; do
-    if [[ -f "${cand}" ]]; then
-      BINARY_PATH="${cand}"
-      break
+json_extract_manifest_url() {
+  local json_file="$1"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "${json_file}" <<'PYEOF'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+def find_manifest(rel):
+    if rel.get("draft"):
+        return ""
+    for a in rel.get("assets") or []:
+        if a.get("name") == "release-manifest.json":
+            return a.get("browser_download_url") or ""
+    return ""
+if isinstance(data, list):
+    for rel in data:
+        u = find_manifest(rel)
+        if u:
+            print(u)
+            break
+elif isinstance(data, dict):
+    u = find_manifest(data)
+    if u:
+        print(u)
+PYEOF
+  elif command -v jq >/dev/null 2>&1; then
+    jq -r 'if type=="array" then [.[] | select(.draft != true) | (.assets[]? | select(.name=="release-manifest.json") | .browser_download_url)][0] // "" else (select(.draft != true) | .assets[]? | select(.name=="release-manifest.json") | .browser_download_url) // "" end' "${json_file}"
+  else
+    echo "ERROR: python3 or jq is required to parse GitHub release metadata." >&2
+    return 1
+  fi
+}
+
+json_extract_artifact() {
+  local manifest_file="$1"
+  local platform="$2"
+  local role="$3"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "${manifest_file}" "${platform}" "${role}" <<'PYEOF'
+import json, sys
+m = json.load(open(sys.argv[1], encoding="utf-8"))
+entry = ((m.get("artifacts") or {}).get(sys.argv[2]) or {}).get(sys.argv[3]) or {}
+ver = m.get("version") or ""
+url = entry.get("url") or ""
+sha = (entry.get("sha256") or "").strip().lower()
+if not url or not sha:
+    sys.exit(1)
+print(f"{ver}\t{url}\t{sha}")
+PYEOF
+  elif command -v jq >/dev/null 2>&1; then
+    jq -r --arg p "${platform}" --arg r "${role}" '
+      .artifacts[$p][$r] as $e |
+      if ($e.url // "") == "" or ($e.sha256 // "") == "" then error("missing") else
+      "\(.version // "")\t\($e.url)\t\($e.sha256 | ascii_downcase)"
+      end
+    ' "${manifest_file}"
+  else
+    return 1
+  fi
+}
+
+verify_sha256() {
+  local file="$1"
+  local expected
+  expected="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
+  local actual
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "${file}" | awk '{print tolower($1)}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "${file}" | awk '{print tolower($1)}')"
+  else
+    echo "ERROR: sha256sum or shasum is required to verify binary integrity." >&2
+    return 1
+  fi
+  if [[ "${actual}" != "${expected}" ]]; then
+    echo "ERROR: SHA256 mismatch for downloaded binary (expected ${expected}, got ${actual})." >&2
+    return 1
+  fi
+}
+
+stop_pid_file() {
+  local pid_file="$1"
+  if [[ ! -f "${pid_file}" ]]; then
+    return 0
+  fi
+  local pid
+  pid="$(cat "${pid_file}" 2>/dev/null || true)"
+  if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
+    echo "[install] Stopping running taskflow-agent (PID ${pid})..."
+    kill -TERM "${pid}" 2>/dev/null || true
+    for _ in $(seq 1 30); do
+      if ! kill -0 "${pid}" 2>/dev/null; then
+        break
+      fi
+      sleep 0.5
+    done
+    if kill -0 "${pid}" 2>/dev/null; then
+      kill -KILL "${pid}" 2>/dev/null || true
     fi
-  done
-fi
+  fi
+  rm -f "${pid_file}"
+}
 
-if [[ -z "${BINARY_PATH}" || ! -f "${BINARY_PATH}" ]]; then
-  echo "ERROR: taskflow-agent binary not found; pass --binary <PATH>." >&2
-  exit 1
-fi
-
-RAW_HOST="$(hostname 2>/dev/null || echo 'node-01')"
-if [[ -z "${NODE_NAME}" ]]; then
-  NODE_NAME="${RAW_HOST}"
-fi
-if [[ -z "${NODE_ID}" ]]; then
-  NODE_ID="$(normalize_node_id "${RAW_HOST}")"
-else
-  NODE_ID="$(normalize_node_id "${NODE_ID}")"
-fi
-
-if [[ -z "${MAX_SLOTS}" ]]; then
-  CORES="$(nproc 2>/dev/null || echo 4)"
-  if (( CORES < 1 )); then CORES=1; fi
-  if (( CORES > 64 )); then CORES=64; fi
-  MAX_SLOTS="${CORES}"
-fi
+download_from_control() {
+  local ver_seg="current"
+  if [[ -n "${VERSION}" ]]; then
+    ver_seg="${VERSION#v}"
+    ver_seg="${ver_seg#V}"
+  fi
+  local pkg_url="${CONTROL_URL}/internal/v1/updates/packages/${ver_seg}/linux-x86_64/agent"
+  local hdr_file="$1"
+  local out_bin="$2"
+  echo "[install] Fetching taskflow-agent from Control: ${pkg_url}"
+  if ! curl --noproxy '*' -fsSL -D "${hdr_file}" -o "${out_bin}" "${pkg_url}"; then
+    return 1
+  fi
+  local sha_hdr
+  sha_hdr="$(tr -d '\r' < "${hdr_file}" | grep -i '^x-taskflow-sha256:' | head -n1 | cut -d: -f2- | xargs || true)"
+  if [[ -z "${sha_hdr}" ]]; then
+    echo "ERROR: Control package response missing X-TaskFlow-Sha256 header." >&2
+    return 1
+  fi
+  verify_sha256 "${out_bin}" "${sha_hdr}"
+  echo "[install] Verified Control package SHA256: ${sha_hdr}"
+}
 
 probe_ip() {
   local ctrl="$1"
@@ -154,6 +266,212 @@ PYEOF
   echo "127.0.0.1"
 }
 
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --control-url) require_arg "$1" "$#"; CONTROL_URL="$2"; shift 2 ;;
+    --install-dir) require_arg "$1" "$#"; INSTALL_DIR="$2"; shift 2 ;;
+    --data-dir) require_arg "$1" "$#"; DATA_DIR="$2"; shift 2 ;;
+    --user) require_arg "$1" "$#"; TARGET_USER="$2"; shift 2 ;;
+    --binary) require_arg "$1" "$#"; BINARY_PATH="$2"; shift 2 ;;
+    --version) require_arg "$1" "$#"; VERSION="$2"; shift 2 ;;
+    --prerelease) ALLOW_PRERELEASE=1; shift ;;
+    --github-repo) require_arg "$1" "$#"; GITHUB_REPO="$2"; shift 2 ;;
+    --from-control) FROM_CONTROL=1; shift ;;
+    --proxy) require_arg "$1" "$#"; PROXY_URL="$2"; shift 2 ;;
+    --node-id) require_arg "$1" "$#"; NODE_ID="$2"; shift 2 ;;
+    --node-name) require_arg "$1" "$#"; NODE_NAME="$2"; shift 2 ;;
+    --listen-port) require_arg "$1" "$#"; LISTEN_PORT="$2"; shift 2 ;;
+    --advertise-endpoint) require_arg "$1" "$#"; ADVERTISE_ENDPOINT="$2"; shift 2 ;;
+    --zone) require_arg "$1" "$#"; ZONE="$2"; shift 2 ;;
+    --max-slots) require_arg "$1" "$#"; MAX_SLOTS="$2"; shift 2 ;;
+    --tags) require_arg "$1" "$#"; TAGS="$2"; shift 2 ;;
+    --systemd) ENABLE_SYSTEMD=1; shift ;;
+    --start) START_NOW=1; shift ;;
+    --uninstall) UNINSTALL=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
+  esac
+done
+
+if [[ "${ENABLE_SYSTEMD}" -eq 1 && "${EUID}" -ne 0 ]]; then
+  echo "ERROR: --systemd requires root privileges (re-run with sudo)." >&2
+  exit 1
+fi
+
+RUN_USER="${TARGET_USER:-${SUDO_USER:-$(id -un)}}"
+RUN_GROUP="$(id -gn "${RUN_USER}" 2>/dev/null || id -gn)"
+USER_HOME="$(getent passwd "${RUN_USER}" 2>/dev/null | cut -d: -f6 || true)"
+if [[ -z "${USER_HOME}" ]]; then
+  if [[ "${RUN_USER}" == "root" ]]; then
+    USER_HOME="/root"
+  else
+    USER_HOME="${HOME:-/tmp}"
+  fi
+fi
+
+if [[ -z "${INSTALL_DIR}" ]]; then
+  if [[ "${EUID}" -eq 0 || "${ENABLE_SYSTEMD}" -eq 1 ]]; then
+    INSTALL_DIR="/opt/taskflow-agent"
+  else
+    INSTALL_DIR="${USER_HOME}/.local/taskflow-agent"
+  fi
+fi
+if [[ -z "${DATA_DIR}" ]]; then
+  DATA_DIR="${USER_HOME}/.taskflow/agent"
+fi
+
+INSTALL_DIR="$(abspath "${INSTALL_DIR}" "${USER_HOME}")"
+DATA_DIR="$(abspath "${DATA_DIR}" "${USER_HOME}")"
+
+if [[ "${UNINSTALL}" -eq 1 ]]; then
+  UNIT_PATH="/etc/systemd/system/taskflow-agent.service"
+  if [[ -f "${UNIT_PATH}" ]]; then
+    if [[ "${EUID}" -ne 0 ]]; then
+      echo "ERROR: Removing ${UNIT_PATH} requires root (re-run with sudo)." >&2
+      exit 1
+    fi
+    systemctl disable --now taskflow-agent.service >/dev/null 2>&1 || true
+    rm -f "${UNIT_PATH}"
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    echo "[uninstall] Removed systemd unit taskflow-agent.service."
+  fi
+  stop_pid_file "${DATA_DIR}/agent.pid"
+  rm -f "${INSTALL_DIR}/bin/taskflow-agent" "${INSTALL_DIR}/start-agent.sh"
+  rmdir "${INSTALL_DIR}/bin" 2>/dev/null || true
+  echo "[uninstall] Uninstalled taskflow-agent from ${INSTALL_DIR}."
+  echo "[uninstall] Preserved data directory: ${DATA_DIR}"
+  exit 0
+fi
+
+if [[ -z "${CONTROL_URL}" ]]; then
+  echo "ERROR: --control-url is required." >&2
+  usage
+  exit 1
+fi
+CONTROL_URL="${CONTROL_URL%/}"
+
+if ! command -v git >/dev/null 2>&1; then
+  echo "ERROR: git executable is required by taskflow-agent." >&2
+  exit 1
+fi
+echo "[install] Git detected: $(git --version)"
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "${TMP_DIR}"' EXIT
+
+SCRIPT_PATH="${BASH_SOURCE[0]:-}"
+if [[ -z "${BINARY_PATH}" && -z "${VERSION}" && "${FROM_CONTROL}" -eq 0 && -n "${SCRIPT_PATH}" && -f "${SCRIPT_PATH}" ]]; then
+  SCRIPT_DIR="$(cd "$(dirname "${SCRIPT_PATH}")" && pwd)"
+  for cand in \
+    "${SCRIPT_DIR}/taskflow-agent" \
+    "${SCRIPT_DIR}/../bin/taskflow-agent" \
+    "${SCRIPT_DIR}/../target/release/taskflow-agent" \
+    "./taskflow-agent" \
+    "./bin/taskflow-agent"; do
+    if [[ -f "${cand}" ]]; then
+      BINARY_PATH="${cand}"
+      break
+    fi
+  done
+fi
+
+if [[ -z "${BINARY_PATH}" ]]; then
+  CTRL_HDR="${TMP_DIR}/control-pkg.hdr"
+  CTRL_BIN="${TMP_DIR}/taskflow-agent-ctrl"
+  if download_from_control "${CTRL_HDR}" "${CTRL_BIN}"; then
+    BINARY_PATH="${CTRL_BIN}"
+  elif [[ "${FROM_CONTROL}" -eq 1 ]]; then
+    echo "ERROR: --from-control failed: Control could not provide linux-x86_64 agent binary." >&2
+    exit 1
+  else
+    echo "[install] Control package unavailable; falling back to GitHub Releases (${GITHUB_REPO})..."
+  fi
+fi
+
+if [[ -z "${BINARY_PATH}" ]]; then
+  REL_JSON="${TMP_DIR}/release.json"
+  MANIFEST_JSON="${TMP_DIR}/release-manifest.json"
+  MANIFEST_URL=""
+
+  if [[ -n "${VERSION}" ]]; then
+    CLEAN_VER="${VERSION#v}"
+    CLEAN_VER="${CLEAN_VER#V}"
+    for tag in "v${CLEAN_VER}" "${CLEAN_VER}" "${VERSION}"; do
+      code="$(curl_github_status "https://api.github.com/repos/${GITHUB_REPO}/releases/tags/${tag}" "${REL_JSON}")"
+      if [[ "${code}" == "200" ]]; then
+        MANIFEST_URL="$(json_extract_manifest_url "${REL_JSON}" || true)"
+        if [[ -n "${MANIFEST_URL}" ]]; then
+          break
+        fi
+      fi
+    done
+    if [[ -z "${MANIFEST_URL}" ]]; then
+      echo "ERROR: Release '${VERSION}' with release-manifest.json not found in ${GITHUB_REPO}." >&2
+      exit 1
+    fi
+  else
+    if [[ "${ALLOW_PRERELEASE}" -eq 0 ]]; then
+      code="$(curl_github_status "https://api.github.com/repos/${GITHUB_REPO}/releases/latest" "${REL_JSON}")"
+      if [[ "${code}" == "200" ]]; then
+        MANIFEST_URL="$(json_extract_manifest_url "${REL_JSON}" || true)"
+      fi
+      if [[ -z "${MANIFEST_URL}" ]]; then
+        echo "[install] No stable release found; checking latest non-draft prerelease..."
+      fi
+    fi
+    if [[ -z "${MANIFEST_URL}" ]]; then
+      code="$(curl_github_status "https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=15" "${REL_JSON}")"
+      if [[ "${code}" != "200" ]]; then
+        echo "ERROR: Failed to query GitHub Releases for ${GITHUB_REPO} (HTTP ${code})." >&2
+        exit 1
+      fi
+      MANIFEST_URL="$(json_extract_manifest_url "${REL_JSON}" || true)"
+    fi
+    if [[ -z "${MANIFEST_URL}" ]]; then
+      echo "ERROR: No release with release-manifest.json found in ${GITHUB_REPO}." >&2
+      exit 1
+    fi
+  fi
+
+  echo "[install] Downloading release manifest: ${MANIFEST_URL}"
+  curl_github "${MANIFEST_URL}" -o "${MANIFEST_JSON}"
+
+  ARTIFACT_LINE="$(json_extract_artifact "${MANIFEST_JSON}" "linux-x86_64" "agent" || true)"
+  if [[ -z "${ARTIFACT_LINE}" ]]; then
+    echo "ERROR: Missing linux-x86_64 agent artifact in release-manifest.json." >&2
+    exit 1
+  fi
+  IFS=$'\t' read -r DL_VER DL_URL DL_SHA256 <<< "${ARTIFACT_LINE}"
+  echo "[install] Downloading taskflow-agent v${DL_VER} from GitHub Releases..."
+  DL_BIN="${TMP_DIR}/taskflow-agent"
+  curl_github "${DL_URL}" -o "${DL_BIN}"
+  verify_sha256 "${DL_BIN}" "${DL_SHA256}"
+  echo "[install] Verified SHA256: ${DL_SHA256}"
+  BINARY_PATH="${DL_BIN}"
+elif [[ ! -f "${BINARY_PATH}" ]]; then
+  echo "ERROR: Specified --binary does not exist: ${BINARY_PATH}" >&2
+  exit 1
+else
+  echo "[install] Using local binary: ${BINARY_PATH}"
+fi
+
+RAW_HOST="$(hostname 2>/dev/null || echo 'node-01')"
+if [[ -z "${NODE_NAME}" ]]; then
+  NODE_NAME="${RAW_HOST}"
+fi
+if [[ -z "${NODE_ID}" ]]; then
+  NODE_ID="$(normalize_node_id "${RAW_HOST}")"
+else
+  NODE_ID="$(normalize_node_id "${NODE_ID}")"
+fi
+
+if [[ -z "${MAX_SLOTS}" ]]; then
+  CORES="$(nproc 2>/dev/null || echo 4)"
+  if (( CORES < 1 )); then CORES=1; fi
+  if (( CORES > 64 )); then CORES=64; fi
+  MAX_SLOTS="${CORES}"
+fi
+
 if [[ -z "${ADVERTISE_ENDPOINT}" ]]; then
   OUTBOUND_IP="$(probe_ip "${CONTROL_URL}")"
   ADVERTISE_ENDPOINT="http://${OUTBOUND_IP}:${LISTEN_PORT}"
@@ -161,12 +479,23 @@ else
   ADVERTISE_ENDPOINT="${ADVERTISE_ENDPOINT%/}"
 fi
 
-mkdir -p "${INSTALL_DIR}/bin" "${INSTALL_DIR}/config" "${INSTALL_DIR}/data/workspaces/${NODE_ID}" "${INSTALL_DIR}/data/logs"
+if [[ "${EUID}" -eq 0 ]] && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet taskflow-agent.service 2>/dev/null; then
+  systemctl stop taskflow-agent.service >/dev/null 2>&1 || true
+fi
+stop_pid_file "${DATA_DIR}/agent.pid"
+
+WS_DIR="${DATA_DIR}/workspaces/${NODE_ID}"
+UPDATE_STATE_DIR="${DATA_DIR}/updates/state"
+mkdir -p "${INSTALL_DIR}/bin" "${INSTALL_DIR}/config" "${WS_DIR}" "${DATA_DIR}/logs" "${UPDATE_STATE_DIR}"
+
 TARGET_BIN="${INSTALL_DIR}/bin/taskflow-agent"
 if [[ ! -e "${TARGET_BIN}" || ! "${BINARY_PATH}" -ef "${TARGET_BIN}" ]]; then
-  cp "${BINARY_PATH}" "${TARGET_BIN}"
+  cp "${BINARY_PATH}" "${TARGET_BIN}.tmp"
+  chmod +x "${TARGET_BIN}.tmp"
+  mv -f "${TARGET_BIN}.tmp" "${TARGET_BIN}"
+else
+  chmod +x "${TARGET_BIN}"
 fi
-chmod +x "${TARGET_BIN}"
 
 TAGS_TOML="$(printf '%s' "${TAGS}" | awk -F',' '{
   printf "[";
@@ -182,7 +511,8 @@ TAGS_TOML="$(printf '%s' "${TAGS}" | awk -F',' '{
   printf "]";
 }')"
 
-WS_TOML="$(escape_toml "${INSTALL_DIR}/data/workspaces/${NODE_ID}")"
+WS_TOML="$(escape_toml "${WS_DIR}")"
+UPDATE_STATE_TOML="$(escape_toml "${UPDATE_STATE_DIR}")"
 NODE_ID_TOML="$(escape_toml "${NODE_ID}")"
 NODE_NAME_TOML="$(escape_toml "${NODE_NAME}")"
 CTRL_TOML="$(escape_toml "${CONTROL_URL}")"
@@ -229,6 +559,7 @@ enabled = true
 
 [modules.agent-rpc.config]
 listen_addr = "0.0.0.0:${LISTEN_PORT}"
+update_state_dir = "${UPDATE_STATE_TOML}"
 
 [messaging]
 default_queue_capacity = 128
@@ -247,7 +578,17 @@ exec "${TARGET_BIN}" --config "${INSTALL_DIR}/config/agent.toml"
 EOF
 chmod +x "${INSTALL_DIR}/start-agent.sh"
 
-echo "[install] Configured node '${NODE_ID}' -> control=${CONTROL_URL}, advertise=${ADVERTISE_ENDPOINT}"
+if [[ "${EUID}" -eq 0 && "${RUN_USER}" != "root" ]]; then
+  chown -R "${RUN_USER}:${RUN_GROUP}" "${INSTALL_DIR}" "${DATA_DIR}"
+fi
+
+echo "[install] Configured node '${NODE_ID}':"
+echo "  Binary     : ${TARGET_BIN}"
+echo "  Config     : ${INSTALL_DIR}/config/agent.toml"
+echo "  Data dir   : ${DATA_DIR}"
+echo "  Workspaces : ${WS_DIR}"
+echo "  Control    : ${CONTROL_URL}"
+echo "  Advertise  : ${ADVERTISE_ENDPOINT} (owner=${RUN_USER}:${RUN_GROUP})"
 
 if [[ "${ENABLE_SYSTEMD}" -eq 1 ]]; then
   UNIT_PATH="/etc/systemd/system/taskflow-agent.service"
@@ -259,8 +600,12 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=${RUN_USER}
+Group=${RUN_GROUP}
+Environment=HOME=${USER_HOME}
+Environment=RUST_LOG=info,taskflow_agent=info,modorch=info
 WorkingDirectory=${INSTALL_DIR}
-ExecStart=${TARGET_BIN} --config ${INSTALL_DIR}/config/agent.toml --hosting-mode systemd
+ExecStart="${TARGET_BIN}" --config "${INSTALL_DIR}/config/agent.toml" --hosting-mode systemd
 Restart=always
 RestartSec=3
 KillSignal=SIGTERM
@@ -270,14 +615,28 @@ TimeoutStopSec=40
 WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
-  systemctl enable --now taskflow-agent.service
+  systemctl enable taskflow-agent.service
+  systemctl restart taskflow-agent.service
   echo "[install] Systemd service taskflow-agent.service enabled and started."
 elif [[ "${START_NOW}" -eq 1 ]]; then
-  nohup "${TARGET_BIN}" --config "${INSTALL_DIR}/config/agent.toml" \
-    >"${INSTALL_DIR}/data/logs/agent.log" 2>&1 &
-  AGENT_PID=$!
-  echo "${AGENT_PID}" > "${INSTALL_DIR}/data/agent.pid"
-  echo "[install] Started background agent (PID ${AGENT_PID})."
+  if [[ "${EUID}" -eq 0 && "${RUN_USER}" != "root" ]]; then
+    if command -v runuser >/dev/null 2>&1; then
+      runuser -u "${RUN_USER}" -- env HOME="${USER_HOME}" bash -c \
+        'nohup "$1" --config "$2" >"$3" 2>&1 & echo $! > "$4"' _ \
+        "${TARGET_BIN}" "${INSTALL_DIR}/config/agent.toml" "${DATA_DIR}/logs/agent.log" "${DATA_DIR}/agent.pid"
+    else
+      su -s /bin/bash "${RUN_USER}" -c \
+        'HOME="$1" nohup "$2" --config "$3" >"$4" 2>&1 & echo $! > "$5"' _ \
+        "${USER_HOME}" "${TARGET_BIN}" "${INSTALL_DIR}/config/agent.toml" "${DATA_DIR}/logs/agent.log" "${DATA_DIR}/agent.pid"
+    fi
+    AGENT_PID="$(cat "${DATA_DIR}/agent.pid")"
+  else
+    nohup "${TARGET_BIN}" --config "${INSTALL_DIR}/config/agent.toml" \
+      >"${DATA_DIR}/logs/agent.log" 2>&1 &
+    AGENT_PID=$!
+    echo "${AGENT_PID}" > "${DATA_DIR}/agent.pid"
+  fi
+  echo "[install] Started background agent (PID ${AGENT_PID}, owner=${RUN_USER})."
 fi
 
 if [[ "${ENABLE_SYSTEMD}" -eq 1 || "${START_NOW}" -eq 1 ]]; then
@@ -312,7 +671,7 @@ PYEOF
   if [[ "${confirmed}" -eq 1 ]]; then
     echo "[install] Node '${NODE_ID}' confirmed ONLINE/HEALTHY on Control (${CONTROL_URL})."
   else
-    echo "[install] WARNING: Node '${NODE_ID}' not yet ONLINE/HEALTHY on ${CONTROL_URL}/api/v1/nodes (check logs at ${INSTALL_DIR}/data/logs/agent.log)."
+    echo "[install] WARNING: Node '${NODE_ID}' not yet ONLINE/HEALTHY on ${CONTROL_URL}/api/v1/nodes (check logs at ${DATA_DIR}/logs/agent.log)."
   fi
 else
   echo "[install] Run '${INSTALL_DIR}/start-agent.sh' to start and auto-register."

@@ -28,8 +28,9 @@ chmod +x "${PKG_DIR}/bin/taskflow-control" "${PKG_DIR}/bin/taskflow-agent"
 
 cp "${REPO_ROOT}/README.md" "${PKG_DIR}/README.md"
 cp "${REPO_ROOT}/docs/DEPLOYMENT.md" "${PKG_DIR}/docs/DEPLOYMENT.md"
+cp "${REPO_ROOT}/scripts/install-control.sh" "${PKG_DIR}/scripts/install-control.sh"
 cp "${REPO_ROOT}/scripts/install-agent.sh" "${PKG_DIR}/scripts/install-agent.sh"
-chmod +x "${PKG_DIR}/scripts/install-agent.sh"
+chmod +x "${PKG_DIR}/scripts/install-control.sh" "${PKG_DIR}/scripts/install-agent.sh"
 
 echo "[3/5] Writing verification cluster configs & scripts..."
 cat > "${PKG_DIR}/config/control.toml" <<'EOF'
@@ -870,6 +871,8 @@ __PKG_NAME__/
 ├── docs/
 │   └── DEPLOYMENT.md             # 完整使用与生产部署指南（含 systemd/TOML/API/排障）
 ├── scripts/
+│   ├── install-control.sh        # 控制面一键部署脚本（支持 systemd/手动与 ~/.taskflow/control 数据分离）
+│   ├── install-agent.sh          # 计算节点一键部署脚本（支持内网从 Control 拉取与 systemd 托管）
 │   ├── start-cluster.sh          # 初始化 demo-repo.git 并启动控制面 + 双 Agent
 │   ├── smoke-verify.sh           # 执行 10 项自动化 API / 迁移 / 围栏 / 异常处理验收
 │   ├── stop-cluster.sh           # 发送 SIGTERM 触发 modorch 受检优雅停机

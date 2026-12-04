@@ -317,6 +317,9 @@ impl Module for ControlHttpModule {
     }
 }
 
+const INSTALL_AGENT_SH: &[u8] = include_bytes!("../../../scripts/install-agent.sh");
+const INSTALL_AGENT_PS1: &[u8] = include_bytes!("../../../scripts/windows/install-agent.ps1");
+
 #[derive(Clone)]
 struct HttpState {
     repo_handle: ServiceHandle<TaskFlowRepo>,
@@ -358,6 +361,8 @@ fn build_router(state: HttpState) -> Router {
             post(post_batch_apply_nodes),
         )
         .route("/api/v1/updates/jobs", get(get_update_jobs))
+        .route("/install/agent.sh", get(serve_install_agent_sh))
+        .route("/install/agent.ps1", get(serve_install_agent_ps1))
         .route(
             "/internal/v1/updates/packages/{version}/{platform}/{role}",
             get(internal_download_package),
@@ -518,6 +523,30 @@ async fn get_update_jobs(
     Ok(Json(lease.list_update_jobs(limit).await?))
 }
 
+async fn serve_install_agent_sh() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        INSTALL_AGENT_SH,
+    )
+        .into_response()
+}
+
+async fn serve_install_agent_ps1() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        INSTALL_AGENT_PS1,
+    )
+        .into_response()
+}
+
 async fn internal_download_package(
     State(s): State<HttpState>,
     Path((version, platform, role_raw)): Path<(String, String, String)>,
@@ -528,7 +557,7 @@ async fn internal_download_package(
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    let (bytes, filename) = s
+    let pkg = s
         .update_coord
         .read_cached_package(&lease, &version, &platform, role)
         .await?;
@@ -538,10 +567,18 @@ async fn internal_download_package(
             (header::CONTENT_TYPE, "application/octet-stream".to_string()),
             (
                 header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"{filename}\""),
+                format!("attachment; filename=\"{}\"", pkg.filename),
+            ),
+            (
+                header::HeaderName::from_static("x-taskflow-sha256"),
+                pkg.sha256,
+            ),
+            (
+                header::HeaderName::from_static("x-taskflow-version"),
+                pkg.version,
             ),
         ],
-        bytes,
+        pkg.bytes,
     )
         .into_response())
 }
@@ -884,4 +921,50 @@ async fn post_report_task_status(
         .map_err(map_hub_err)?;
     let task: WorkTask = decode_reply(reply)?;
     Ok(Json(task))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{serve_install_agent_ps1, serve_install_agent_sh};
+    use axum::body::to_bytes;
+    use axum::http::{StatusCode, header};
+
+    #[tokio::test]
+    async fn embedded_install_scripts_serve_expected_content() {
+        let sh_resp = serve_install_agent_sh().await;
+        assert_eq!(sh_resp.status(), StatusCode::OK);
+        assert_eq!(
+            sh_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/x-shellscript; charset=utf-8")
+        );
+        let sh_bytes = to_bytes(sh_resp.into_body(), usize::MAX)
+            .await
+            .expect("read sh body");
+        let sh_text = std::str::from_utf8(&sh_bytes).expect("utf-8 sh");
+        assert!(sh_text.contains("--control-url"));
+        assert!(sh_text.contains("--data-dir"));
+
+        let ps_resp = serve_install_agent_ps1().await;
+        assert_eq!(ps_resp.status(), StatusCode::OK);
+        assert_eq!(
+            ps_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/plain; charset=utf-8")
+        );
+        let ps_bytes = to_bytes(ps_resp.into_body(), usize::MAX)
+            .await
+            .expect("read ps1 body");
+        let ps_text = std::str::from_utf8(&ps_bytes).expect("utf-8 ps1");
+        assert!(ps_text.contains("-ControlUrl"));
+        assert!(ps_text.contains("$DataDir"));
+        assert!(
+            ps_bytes.iter().all(|b| *b < 128),
+            "ps1 must stay pure ASCII"
+        );
+    }
 }

@@ -1,6 +1,6 @@
-# TaskFlow v1.1 使用与部署指南
+# TaskFlow 使用与部署指南
 
-本文档面向开发者与运维人员，说明 **TaskFlow v1.1**（`taskflow-control` 控制面、`taskflow-agent` 计算节点代理及 Web 控制台）的环境依赖、多种部署方案、完整 TOML 配置参考、Worker 任务接入规范、API 操作示例及常见故障排查。
+本文档面向开发者与运维人员，说明 **TaskFlow**（`taskflow-control` 控制面、`taskflow-agent` 计算节点代理及内置 Web 控制台）的环境依赖、**Control 与 Agent 一键部署命令**、**默认安装与用户 Home 数据目录规划**、服务运维卸载、完整 TOML 配置、Worker 任务接入规范、在线版本更新及故障排查。
 
 ---
 
@@ -10,19 +10,20 @@
 
 | 角色 | 依赖项 | 说明 |
 | --- | --- | --- |
-| 编译机 | Rust `>= 1.85`（Edition 2024）、Cargo | 仅源码编译需要；使用预编译验证包可免安装 Rust |
-| 运行机（Control / Agent） | Linux x86_64（`git`、`bash`、`curl`）或 Windows x64（`git`、PowerShell） | Agent 需本机 `git` CLI 执行工作区拉取与纪元分支推送 |
-| 中心 Git 仓库 | Bare Git 仓库（本地目录、SSH、或 HTTP/HTTPS Git 服务） | 用于存放 `refs/heads/task/{task_id}/epoch-{epoch}` 权威工作区提交 |
-| 持久化存储 | SQLite（内置 `sqlx` WAL 模式） | 控制面自动创建库文件与执行 `0001_init.sql` 迁移，无需外部 DB |
-| 浏览器（可选） | 现代浏览器（Chrome / Edge / Firefox） | 访问 Web 控制台；Tailwind CSS 与 Chart.js 已离线内嵌于二进制，内网零外网依赖 |
+| 编译机 | Rust `>= 1.85`（Edition 2024）、Cargo | 仅源码编译需要；使用一键安装或预编译包无需 Rust 工具链 |
+| 控制机（Control） | Linux x86_64（`bash`、`curl`）或 Windows x64（PowerShell 5.1+） | 建议控制机可联网查询 GitHub Releases 以缓存分发安装包 |
+| 计算节点（Agent） | Linux x86_64（`git`、`bash`、`curl`）或 Windows x64（**Git for Windows**、PowerShell） | Agent 依赖本机 `git` CLI 拉取工作区与推送纪元分支；内网模式无需公网 |
+| 中心 Git 仓库 | Bare Git 仓库（本地目录、SSH 或 HTTP/HTTPS Git 服务） | 存放 `refs/heads/task/{task_id}/epoch-{epoch}` 权威工作区提交 |
+| 持久化存储 | SQLite（内置 `sqlx` WAL 模式） | 控制面自动建库并执行迁移，无需外部数据库 |
+| 浏览器（可选） | 现代浏览器（Chrome / Edge / Firefox） | 访问 Web 控制台；Tailwind CSS 与 Chart.js 已内嵌在控制面中 |
 
-### 1.2 标准部署拓扑
+### 1.2 标准部署拓扑与端口规划
 
 ```text
-                    HTTP :8080 (Web UI + /api/v1/*)
+                    HTTP :8080 (Web UI + /api/v1/* + /install/agent.*)
   [管理员 / 调度端] ──────────────────────────────────▶ [taskflow-control]
                                                              │  ▲
-                         HTTP /agent/v1/* (Quiesce/Activate) │  │ 心跳 / 状态提交 / 状态上报
+                         HTTP /agent/v1/* (Quiesce/Activate) │  │ 心跳 / 状态上报 / 内网拉包
                                                              ▼  │ (/internal/v1/*)
                                                ┌────────────────┴────────────────┐
                                                │                                 │
@@ -33,197 +34,353 @@
                                                     refs/heads/task/{id}/epoch-{n}
 ```
 
-- **端口规划**：
-  - `taskflow-control` 默认监听 `0.0.0.0:8080`（独立验证包默认改用 `19080` 以避开常见本机占用）。
-  - 每个 `taskflow-agent` 默认监听 `0.0.0.0:8081`（多机部署每台可用相同端口，同机多实例需分别配置不同端口，如 `19081` / `19082`）。
+- `taskflow-control` 默认监听 `0.0.0.0:8080`（演示验证包使用 `19080` 避免冲突）。
+- `taskflow-agent` 默认监听 `0.0.0.0:8081`（多机部署各节点可用同一端口；同机多实例请分别指定 `--listen-port`）。
+
+### 1.3 程序目录与用户 Home 数据目录分离原则
+
+为解决系统目录写权限受限及后续数据盘独立扩容问题，一键安装脚本将**程序目录**与**数据目录**严格分离，且**数据目录默认放在当前用户的 Home 目录下**：
+
+| 角色 | 平台 | 默认程序目录（`--install-dir` / `-InstallDir`） | 默认数据目录（`--data-dir` / `-DataDir`） |
+| --- | --- | --- | --- |
+| **Control** | Linux | root/`--systemd`：`/opt/taskflow-control`<br>普通用户：`$HOME/.local/taskflow-control` | `$USER_HOME/.taskflow/control` |
+| **Control** | Windows | 管理员/`-AsService`：`C:\taskflow-control`<br>普通用户：`%LOCALAPPDATA%\taskflow-control` | `%USERPROFILE%\.taskflow\control` |
+| **Agent** | Linux | root/`--systemd`：`/opt/taskflow-agent`<br>普通用户：`$HOME/.local/taskflow-agent` | `$USER_HOME/.taskflow/agent` |
+| **Agent** | Windows | 管理员/`-AsService`：`C:\taskflow-agent`<br>普通用户：`%LOCALAPPDATA%\taskflow-agent` | `%USERPROFILE%\.taskflow\agent` |
+
+> **关键设计细节**：
+> 1. 所有写入 `control.toml` 与 `agent.toml` 的路径（`database_url`、`workspace_root`、`cache_dir`、`backup_dir`、`state_dir`、`update_state_dir`）均会自动展开为**绝对路径**，确保在 `systemd` 或 Windows Service SCM（工作目录默认 `C:\Windows\System32`）下路径稳定。
+> 2. 如需将数据落到独立大容量磁盘，直接追加 `--data-dir /data/taskflow-agent` 或 `-DataDir D:\taskflow-data\agent` 即可，不影响程序目录位置。
+> 3. 当前版本若仓库尚无正式 Release（`releases/latest` 为 404），在线安装脚本会自动回退至最新的非草稿预发布版（如 `v0.2.0-rc.1`）；也可随时通过 `--version` / `-Version` 显式锁定版本。
 
 ---
 
-## 2. 三种部署方式
+## 2. Control 控制面一键部署
 
-### 方式 A：使用独立验证包（开箱即用，推荐快速验收）
+### 2.1 Linux 一键部署
 
-若已获取或通过 `./scripts/build-verify-bundle.sh` 构建了 `dist/taskflow-<version>-linux-x86_64.tar.gz`（例如 `taskflow-0.2.0-rc.1-linux-x86_64.tar.gz`）：
+```bash
+# 1. 在线一键部署并注册为 systemd 服务（推荐，自动归属调用 sudo 的用户及对应 ~/.taskflow/control）
+curl -fsSL https://raw.githubusercontent.com/muidea/task-flow/master/scripts/install-control.sh | \
+  sudo bash -s -- --listen-port 8080 --systemd
 
+# 2. 普通用户后台手动启动（无需 sudo，安装至 ~/.local/taskflow-control）
+curl -fsSL https://raw.githubusercontent.com/muidea/task-flow/master/scripts/install-control.sh | \
+  bash -s -- --listen-port 8080 --start
+
+# 3. 自定义数据盘路径、指定版本或代理
+curl -fsSL https://raw.githubusercontent.com/muidea/task-flow/master/scripts/install-control.sh | \
+  sudo bash -s -- --listen-port 8080 --data-dir /data/taskflow/control --version v0.2.0-rc.1 --systemd
+
+# 4. 离线解压包内本地执行（自动识别同目录或 ../bin/taskflow-control，无需公网）
+sudo ./scripts/install-control.sh --listen-port 8080 --systemd
+```
+
+### 2.2 Windows 一键部署 (PowerShell)
+
+> Windows 上采用 `& ([scriptblock]::Create((irm ...)))` 形式可直接传命名参数且不受默认 `Restricted` 本地脚本策略限制；所有与本机回环/内网相关的探活与包校验请求均自动绕过系统代理。
+
+```powershell
+# 1. 在线一键部署并注册为 Windows Service（推荐，需管理员 PowerShell，服务名 TaskFlowControl）
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/muidea/task-flow/master/scripts/windows/install-control.ps1))) `
+  -ListenPort 8080 -AsService
+
+# 2. 普通用户后台运行（安装至 %LOCALAPPDATA%\taskflow-control，数据目录 %USERPROFILE%\.taskflow\control）
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/muidea/task-flow/master/scripts/windows/install-control.ps1))) `
+  -ListenPort 8080 -AutoStart
+
+# 3. 自定义数据盘路径或指定版本
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/muidea/task-flow/master/scripts/windows/install-control.ps1))) `
+  -ListenPort 8080 -DataDir "D:\taskflow-data\control" -Version v0.2.0-rc.1 -AsService
+
+# 4. 离线解压包内本地执行（自动识别同目录或上层 taskflow-control.exe）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-control.ps1 -ListenPort 8080 -AsService
+```
+
+### 2.3 Control 安装参数对照表
+
+| Linux 参数 | Windows 参数 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `--listen-port <PORT>` | `-ListenPort <PORT>` | `8080` | Control HTTP 与 Web 控制台监听端口 |
+| `--install-dir <DIR>` | `-InstallDir <DIR>` | Linux: `/opt/taskflow-control` 或 `~/.local/taskflow-control`<br>Win: `C:\taskflow-control` 或 `%LOCALAPPDATA%\taskflow-control` | 程序与配置安装根目录 |
+| `--data-dir <DIR>` | `-DataDir <DIR>` | Linux: `<USER_HOME>/.taskflow/control`<br>Win: `%USERPROFILE%\.taskflow\control` | 数据库、日志与升级缓存根目录 |
+| `--user <USER>` | — | `${SUDO_USER:-$(id -un)}` | Linux 服务与数据目录属主 |
+| `--control-advertise-url <URL>` | `-ControlAdvertiseUrl <URL>` | 空（自动推导） | NAT/多网卡环境下下发给 Agent 的控制面拉包基址 |
+| `--version <VER>` | `-Version <VER>` | 空（最新可用版本） | 锁定安装指定 GitHub Release 版本 |
+| `--prerelease` | `-Prerelease` | 关闭（无正式版时自动回退） | 强制允许选择预发布版本 |
+| `--github-repo <OWNER/REPO>` | `-GitHubRepo <OWNER/REPO>` | `muidea/task-flow` | 发布源 GitHub 仓库 |
+| `--proxy <URL>` | `-Proxy <URL>` | 空 | 仅用于 GitHub API/安装包下载代理（并写入 `update_http_proxy`） |
+| `--binary <PATH>` | `-BinaryPath <PATH>` | 自动探测 | 指定本地已有二进制路径（跳过联网下载） |
+| `--systemd` / `--start` | `-AsService` / `-AutoStart` | 仅安装不启动 | 分别注册系统服务或直接后台运行 |
+| `--uninstall` | `-Uninstall` | 关闭 | 卸载服务与可执行文件（默认保留数据目录） |
+
+### 2.4 Control 安装后目录与数据目录结构
+
+**程序与配置目录**（以 Linux `/opt/taskflow-control`、Windows `C:\taskflow-control` 为例）：
+
+```text
+<control-install-dir>/
+├── bin/
+│   └── taskflow-control(.exe)      # 控制面二进制（已编译内嵌 Web 控制台）
+├── config/
+│   └── control.toml                # 自动生成的控制面配置（数据路径全部为绝对路径）
+└── start-control.sh / .cmd         # 手动前台启动辅助脚本
+```
+
+**持久化数据目录**（默认 `~/.taskflow/control` 或 `%USERPROFILE%\.taskflow\control`）：
+
+```text
+<control-data-dir>/
+├── taskflow.db                     # SQLite WAL 主库（随附 taskflow.db-wal / taskflow.db-shm）
+├── logs/
+│   └── control.log                 # 手动后台运行日志（Windows 为 control.out.log / control.err.log）
+├── control.pid                     # Linux 手动后台模式 PID 文件
+└── updates/
+    ├── cache/                      # Control 代理拉取并校验后的 GitHub 安装包缓存（供内网 Agent 拉取）
+    ├── backup/                     # Control 在线升级前的 SQLite 热备（VACUUM INTO）与旧版二进制备份
+    └── state/                      # 在线更新状态标记与失败回滚自检状态
+```
+
+> **Linux systemd 权限归属**：即使使用 `sudo ... | bash -s -- --systemd` 安装，脚本也会自动识别 `$SUDO_USER`（或显式 `--user`），将其真实 `$HOME/.taskflow/control` 作为数据目录，并在 `taskflow-control.service` 中写入 `User=<RUN_USER>` 与 `Environment=HOME=<USER_HOME>`，使普通用户即可直接备份 `taskflow.db`、查看日志及执行在线更新写操作。
+> **Windows Service 权限归属**：管理员模式下安装脚本会自动为 `%USERPROFILE%\.taskflow\control` 授予 `NT AUTHORITY\SYSTEM`（`*S-1-5-18`）与当前用户的完全访问权限。
+
+---
+
+## 3. Agent 计算节点一键部署
+
+### 3.1 Linux 一键部署
+
+```bash
+# 1. 内网零公网一键部署（推荐：节点无需访问 GitHub，直接从 Control 拉取脚本与二进制并校验 X-TaskFlow-Sha256）
+curl -fsSL "http://<CONTROL_IP>:8080/install/agent.sh" | \
+  sudo bash -s -- --control-url "http://<CONTROL_IP>:8080" --from-control --systemd
+
+# 2. 联网一键部署（自动优先尝试 Control，不可达时回退 GitHub Releases；自动探测出口 IP、主机名与 CPU 核数）
+curl -fsSL https://raw.githubusercontent.com/muidea/task-flow/master/scripts/install-agent.sh | \
+  sudo bash -s -- --control-url "http://<CONTROL_IP>:8080" --systemd
+
+# 3. 普通用户后台运行（自定义节点 ID、可用区、监听端口与独立数据盘）
+curl -fsSL "http://<CONTROL_IP>:8080/install/agent.sh" | \
+  bash -s -- --control-url "http://<CONTROL_IP>:8080" --from-control \
+  --data-dir /data/taskflow/agent --node-id gpu-worker-01 --zone gpu-pool \
+  --listen-port 8081 --max-slots 8 --start
+
+# 4. 离线解压包内本地执行
+sudo ./scripts/install-agent.sh --control-url "http://<CONTROL_IP>:8080" --systemd
+
+# 5. 免配置直接前台启动（适合临时节点或调试）
+./taskflow-agent --control-url "http://<CONTROL_IP>:8080" --listen-addr 0.0.0.0:8081
+```
+
+### 3.2 Windows 一键部署 (PowerShell)
+
+> 目标 Windows 节点需提前安装 **Git for Windows**，并确保命令行可运行 `git --version`。
+
+```powershell
+# 1. 内网零公网一键部署并注册 Windows Service（推荐，需管理员 PowerShell，服务名 TaskFlowAgent）
+& ([scriptblock]::Create((irm "http://<CONTROL_IP>:8080/install/agent.ps1"))) `
+  -ControlUrl "http://<CONTROL_IP>:8080" -FromControl -AsService
+
+# 2. 联网一键部署（普通用户后台运行 + 注册登录自启任务）
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/muidea/task-flow/master/scripts/windows/install-agent.ps1))) `
+  -ControlUrl "http://<CONTROL_IP>:8080" -AutoStart
+
+# 3. 自定义数据盘路径、节点 ID 与端口
+& ([scriptblock]::Create((irm "http://<CONTROL_IP>:8080/install/agent.ps1"))) `
+  -ControlUrl "http://<CONTROL_IP>:8080" -FromControl -DataDir "D:\taskflow-data\agent" `
+  -NodeId win-worker-01 -Zone windows-pool -ListenPort 8081 -AsService
+
+# 4. 离线解压包内本地执行
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-agent.ps1 `
+  -ControlUrl "http://<CONTROL_IP>:8080" -AsService
+
+# 5. 免配置直接前台启动
+.\taskflow-agent.exe --control-url "http://<CONTROL_IP>:8080"
+```
+
+> 控制面 Web 工作台右上角点击 **「`+ 接入节点`」**，可选择「内网 Control 一键部署 / GitHub 在线一键部署 / 本地离线包 / 免配置 CLI」与托管方式，实时生成可复制的一键命令。
+
+### 3.3 Agent 安装参数对照表
+
+| Linux 参数 | Windows 参数 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `--control-url <URL>` | `-ControlUrl <URL>` | 必填（卸载除外） | Control 服务访问地址，如 `http://192.168.10.10:8080` |
+| `--from-control` | `-FromControl` | 关闭（未指定本地包时默认先尝试 Control 再回退 GitHub） | 强制仅从 Control 内网端点下载二进制，禁用 GitHub 回退 |
+| `--install-dir <DIR>` | `-InstallDir <DIR>` | Linux: `/opt/taskflow-agent` 或 `~/.local/taskflow-agent`<br>Win: `C:\taskflow-agent` 或 `%LOCALAPPDATA%\taskflow-agent` | 程序与配置安装根目录 |
+| `--data-dir <DIR>` | `-DataDir <DIR>` | Linux: `<USER_HOME>/.taskflow/agent`<br>Win: `%USERPROFILE%\.taskflow\agent` | 工作区、日志与更新状态根目录 |
+| `--user <USER>` | — | `${SUDO_USER:-$(id -un)}` | Linux 服务与数据目录属主（复用该用户 `~/.ssh` 与 `~/.gitconfig`） |
+| `--node-id <ID>` | `-NodeId <ID>` | 按主机名自动规范化 | 节点唯一 ID（全集群唯一） |
+| `--node-name <NAME>` | `-NodeName <NAME>` | 本机主机名 | Web 控制台节点展示名称 |
+| `--listen-port <PORT>` | `-ListenPort <PORT>` | `8081` | Agent RPC 监听端口 |
+| `--advertise-endpoint <URL>` | `-AdvertiseEndpoint <URL>` | 自动探测连通 Control 的出口 IPv4 | Control 回访本节点的地址（跨 NAT/代理环境可手动覆盖） |
+| `--zone <ZONE>` | `-Zone <ZONE>` | `default` | 节点调度可用区标签 |
+| `--max-slots <N>` | `-MaxSlots <N>` | CPU 核数（限制在 `1..64`） | 节点最大并发任务槽位数 |
+| `--tags <T1,T2,...>` | — | `Process,Git-Sync,linux`（Win 内置含 `windows`） | 逗号分隔能力标签，用于调度亲和匹配 |
+| `--version <VER>` / `--prerelease` | `-Version <VER>` / `-Prerelease` | 与 Control 同版本 / 最新可用版本 | 显式锁定安装版本 |
+| `--binary <PATH>` | `-BinaryPath <PATH>` | 自动探测 | 指定本地已有二进制路径 |
+| `--systemd` / `--start` | `-AsService` / `-AutoStart` | 仅安装不启动 | 注册系统服务或后台启动（Win `-AutoStart` 另创建登录自启任务） |
+| `--uninstall` | `-Uninstall` | 关闭 | 卸载服务与可执行文件（默认保留数据目录） |
+
+### 3.4 Agent 安装后目录与数据目录结构
+
+**程序与配置目录**（以 Linux `/opt/taskflow-agent`、Windows `C:\taskflow-agent` 为例）：
+
+```text
+<agent-install-dir>/
+├── bin/
+│   └── taskflow-agent(.exe)        # 节点代理二进制
+├── config/
+│   └── agent.toml                  # 自动生成的节点配置（含绝对路径 workspace_root 与 update_state_dir）
+└── start-agent.sh / .cmd           # 手动前台启动辅助脚本
+```
+
+**运行数据目录**（默认 `~/.taskflow/agent` 或 `%USERPROFILE%\.taskflow\agent`）：
+
+```text
+<agent-data-dir>/
+├── workspaces/
+│   └── <node_id>/                  # 任务本地 Git 纪元工作区根目录（Agent 会上报该目录所在分区磁盘水位）
+├── logs/
+│   └── agent.log                   # 手动后台运行日志（Windows 为 agent.out.log / agent.err.log）
+├── agent.pid                       # Linux 手动后台模式 PID 文件
+└── updates/
+    └── state/                      # Agent 在线自更新暂存（staging/）、旧版备份（backup/）与回滚校验状态
+```
+
+> **私有 Git 仓库凭据复用**：Linux 下通过 `User=<RUN_USER>` 与 `Environment=HOME=<USER_HOME>` 运行 Agent 时，执行任务同步私有 Git 仓库会直接复用对应用户的 `~/.ssh/id_*` 密钥与 `~/.gitconfig`；Windows Service 下可通过 Control `TASKFLOW_GIT_TOKEN` 或系统级 Git Credential 配置认证。
+
+---
+
+## 4. 服务日常运维、幂等升级与安全卸载
+
+### 4.1 启停与日志排查命令
+
+| 操作 | Linux (`systemd`) | Windows (`Windows Service`) |
+| --- | --- | --- |
+| 查看服务状态 | `sudo systemctl status taskflow-control`<br>`sudo systemctl status taskflow-agent` | `Get-Service TaskFlowControl, TaskFlowAgent` |
+| 实时查看日志 | `journalctl -u taskflow-control -f`<br>`journalctl -u taskflow-agent -f` | 手动模式查看 `%USERPROFILE%\.taskflow\{control,agent}\logs\`；系统服务可通过控制台 `主机配置` / `迁移记录` 与 Windows 事件查看器排查 |
+| 重启 / 停止服务 | `sudo systemctl restart taskflow-agent`<br>`sudo systemctl stop taskflow-agent` | `Restart-Service TaskFlowAgent`<br>`Stop-Service TaskFlowAgent` |
+| 健康检查 | `curl --noproxy '*' -s http://127.0.0.1:8080/healthz` | `Invoke-RestMethod http://127.0.0.1:8080/healthz` |
+
+### 4.2 重装覆盖升级与 `--uninstall` 安全卸载
+
+- **幂等覆盖重装**：重新运行对应的一键安装命令（携带新 `--version` 或最新 Release）时，安装脚本会自动先停止运行中的 `systemd` 服务 / Windows Service / 后台进程，再原子替换 `bin/` 二进制并保留已有数据目录。日常线上版本更新更推荐直接通过 Web 控制台触发 v1.3 在线更新。
+- **安全卸载（默认保留数据目录，防止误删数据库与工作区）**：
+
+```bash
+# Linux 卸载 Control / Agent（仅停服并移除 systemd unit 与 bin 二进制，保留 ~/.taskflow/{control,agent}）
+curl -fsSL https://raw.githubusercontent.com/muidea/task-flow/master/scripts/install-control.sh | sudo bash -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/muidea/task-flow/master/scripts/install-agent.sh | sudo bash -s -- --uninstall
+```
+
+```powershell
+# Windows 卸载 Control / Agent（管理员 PowerShell，仅删服务与可执行文件，保留 %USERPROFILE%\.taskflow\{control,agent}）
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/muidea/task-flow/master/scripts/windows/install-control.ps1))) -Uninstall
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/muidea/task-flow/master/scripts/windows/install-agent.ps1))) -Uninstall
+```
+
+> 若确认不再保留历史数据库与本地 Git 工作区，请在卸载后再手工删除数据目录（`~/.taskflow/{control,agent}` 或 `%USERPROFILE%\.taskflow\{control,agent}`）。
+
+---
+
+## 5. 独立验证包（三节点本地演示）与源码部署
+
+### 5.1 使用预编译验证包体验三节点演示集群
+
+若下载了 `taskflow-<version>-linux-x86_64.tar.gz` 或 `taskflow-<version>-windows-x86_64.zip`，解压后即可一键拉起 **1 个 Control (`19080`) + 2 个本地节点 (`node-a:19081`、`node-b:19082`)** 并执行完整功能验收：
+
+#### Linux
 ```bash
 sha256sum -c taskflow-<version>-linux-x86_64.tar.gz.sha256
 tar -xzf taskflow-<version>-linux-x86_64.tar.gz
 cd taskflow-<version>-linux-x86_64
 
-# 1. 启动控制面 + node-a + node-b（自动初始化 ./data/demo-repo.git）
-./scripts/start-cluster.sh
-
-# 2. 运行 10 项全流程自动化验收（API / 热迁移 / 围栏 / 大输出 / OFFLINE 等）
-./scripts/smoke-verify.sh
-
-# 3. 访问 Web 工作台
-# 浏览器打开 http://127.0.0.1:19080/
-
-# 4. 优雅停止集群（触发 modorch 四阶段受检停机）
-./scripts/stop-cluster.sh
+./scripts/start-cluster.sh    # 自动初始化 ./data/demo-repo.git 并启动演示集群
+./scripts/smoke-verify.sh     # 运行 10 项全流程自动化验收（热迁移/围栏/大输出/OFFLINE等）
+./scripts/stop-cluster.sh     # 优雅停机（触发 modorch 四阶段受检退出）
 ```
 
-验证包内各目录结构与校验说明另见包内 `README_VERIFY.md` 与 `MANIFEST.txt`。
-
----
-
-### Windows x64 平台部署包说明
-
-GitHub Releases / Actions（`.github/workflows/ci.yml` / `.github/workflows/release.yml`）或原生 Windows 构建环境会产出独立安装包 `taskflow-<version>-windows-x86_64.zip` 与校验清单 `SHA256SUMS`。
-
-> **前置依赖**：目标 Windows 主机需已安装 **Git for Windows**，并确保命令行执行 `git --version` 可用。
-
+#### Windows (PowerShell)
 ```powershell
-# 1. 校验压缩包 SHA256（对照 SHA256SUMS）
 Get-FileHash .\taskflow-<version>-windows-x86_64.zip -Algorithm SHA256
-
-# 2. 解压并进入部署目录（路径中若含空格请做好引号包裹）
 Expand-Archive -Path .\taskflow-<version>-windows-x86_64.zip -DestinationPath D:\taskflow
 cd D:\taskflow\taskflow
 
-# 3. 一键启动演示集群（控制面 :19080 + node-a :19081 + node-b :19082）
-# 注意：Windows 默认禁止直接运行 .ps1，推荐加 -ExecutionPolicy Bypass 启动
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-cluster.ps1
-# 启动后浏览器打开 http://127.0.0.1:19080/
-
-# 4. 停止演示集群
+# 访问 http://127.0.0.1:19080/ 后可使用 .\scripts\demo-worker.ps1 验证长会话迁移
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\stop-cluster.ps1
 ```
 
-#### 如需简化后续命令（可选，当前用户一次性放开本地脚本）
-
-```powershell
-Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
-Get-ChildItem -Path .\scripts -Filter *.ps1 | Unblock-File
-# 放开并解除锁定后可直接执行：.\scripts\start-cluster.ps1 与 .\scripts\stop-cluster.ps1
-```
-
-#### Windows 多主机与单节点独立运行
-
-- **单机拆分前台启动**（分别在不同 PowerShell 窗口运行）：
-  ```powershell
-  .\taskflow-control.exe --config .\config\control.toml
-  .\taskflow-agent.exe --config .\config\agent-node-a.toml
-  ```
-- **跨主机分布式部署（推荐免手写 TOML 一键接入）**：
-  1. 在控制机运行 `taskflow-control.exe`，确保防火墙放行 `control.toml` 中的端口（如 `19080` 或 `8080`）。
-  2. 在每台计算节点无需手写 `agent.toml`，直接指定控制面地址安装或启动 Agent（自动探测出口 IP、自动注册并上报 Host 主机配置）：
-     - **Windows（安装并注册开机自启）**：
-       ```powershell
-       powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-agent.ps1 -ControlUrl "http://<控制机IP>:19080" -AutoStart
-       ```
-     - **Windows 免配置直接前台启动**：
-       ```powershell
-       .\taskflow-agent.exe --control-url http://<控制机IP>:19080
-       ```
-     - **Linux（一键安装与启动）**：
-       ```bash
-       ./scripts/install-agent.sh --control-url http://<控制机IP>:19080 --start
-       # 或免配置直启：
-       ./taskflow-agent --control-url http://<控制机IP>:19080
-       ```
-  3. 控制面 Web 控制台右上角点击「`+ 接入节点`」可直接填写参数并复制对应平台的安装命令；节点上线后点击卡片右上角「**主机配置**」即可查看宿主机 OS、CPU、内存、IP 与 Git 版本详情。
-- **在页面快速创建测试任务**：`start-cluster.ps1` 会自动初始化演示仓库 `.\data\demo-repo.git`（分支 `main`）；在控制台新建任务时，可将 `Git 仓库地址` 填为该仓库绝对路径，长会话测试命令可使用启动横幅打印出的 `powershell -NoProfile -ExecutionPolicy Bypass -File "...\scripts\demo-worker.ps1"`。
-
-> 若从源码在 Windows 主机手动构建，可依次执行 `cargo build --workspace --release --bins --locked` 与 `python scripts/package-windows.py --binary-dir target/release --validation` 生成本地部署验证包。
-
----
-
-### 方式 B：源码编译与前台启动（开发 / 测试环境）
+### 5.2 从源码编译构建与打包
 
 ```bash
 cd /path/to/task-flow
 
-# 1. 构建 Release 二进制
-cargo build --release --bins
-# 产物：target/release/taskflow-control 与 target/release/taskflow-agent
+# 1. 编译 Release 二进制（产物：target/release/taskflow-control 与 target/release/taskflow-agent）
+cargo build --release --bins --locked
 
-# 2. 终端 1：启动控制面（默认监听 0.0.0.0:8080，直接提供二进制内嵌 Web 工作台）
+# 2. 前台调试启动
 ./target/release/taskflow-control --config config/control.toml
-
-# 3. 终端 2：启动计算节点代理（默认监听 0.0.0.0:8081 并自动向控制面注册）
 ./target/release/taskflow-agent --config config/agent.toml
-```
 
-> 若要在同一台机器上源码启动多个 Agent，请复制 `config/agent.toml` 并修改其中的：
-> `[initiators.git-workspace.config].workspace_root`、`[modules.session-supervisor.config].node_id`、`[modules.heartbeat-reporter.config].{node_id, node_name, advertise_endpoint, workspace_root}` 以及 `[modules.agent-rpc.config].listen_addr`。
-
-如需直接从源码重新打包独立验证包：
-
-```bash
-./scripts/build-verify-bundle.sh
+# 3. 构建本地离线发布验证包
+./scripts/build-verify-bundle.sh                                    # Linux tar.gz
+python scripts/package-windows.py --binary-dir target/release --validation  # Windows zip
 ```
 
 ---
 
-### 方式 C：生产多节点 `systemd` 部署
+## 6. 完整配置参考
 
-推荐将控制面与各计算节点分别部署在不同主机，控制面主机同时提供中心 Git 仓库或通过 HTTPS/SSH 连接已有 Git 服务器。
+### 6.1 控制面配置（`control.toml`）
 
-#### 1. 安装目录规划
+| Section | 配置项 | 默认值 / 一键脚本默认值 | 说明 |
+| --- | --- | --- | --- |
+| `[application]` | `name` | `"taskflow-control"` | `modorch` 应用实例名 |
+| `[initiators.storage.config]` | `database_url` | 一键安装：`sqlite://<DATA_DIR>/taskflow.db` | SQLite 连接串，自动开启 WAL 与执行内嵌迁移 |
+| `[modules.node-registry.config]` | `health_sweep_interval_secs` | `5` | 节点心跳超时巡检周期（秒） |
+| `[modules.node-registry.config]` | `suspect_after_secs` | `20`（二进制默认 `15`） | 超过该秒数无心跳标为 `SUSPECT` |
+| `[modules.node-registry.config]` | `unreachable_after_secs` | `60`（二进制默认 `45`） | 超过该秒数无心跳标为 `UNREACHABLE` |
+| `[modules.migration-orchestrator.config]` | `quiesce_timeout_secs` | `30` | Phase 2 源节点冻结超时（秒） |
+| `[modules.migration-orchestrator.config]` | `activation_timeout_secs` | `60` | Phase 4 等待目标节点激活看门狗超时（秒） |
+| `[modules.migration-orchestrator.config]` | `gc_retain_secs` | `1800` | 迁移成功后源节点旧工作区保留时长（秒） |
+| `[modules.migration-orchestrator.config]` | `wait_for_heartbeat` | `true` | 是否等待目标节点心跳确认新纪元后再置 `SUCCEEDED` |
+| `[modules.migration-orchestrator.config]` | `git_scoped_token` | `None` | 可选 HTTPS Git Bearer Token；未设置时自动读取 `TASKFLOW_GIT_TOKEN` |
+| `[modules.auto-scheduler]` | `enabled` | 一键安装：`true`（示例 `false`） | 自动调度模块开关，支持按 `scan_interval_secs` 调度待分配任务及断联再平衡 |
+| `[modules.control-http.config]` | `listen_addr` | `"0.0.0.0:8080"` | 控制面 HTTP 监听地址 |
+| `[modules.control-http.config]` | `enable_ui` | `true` | 是否启用同进程内嵌 Web 工作台 |
+| `[modules.control-http.config]` | `frontend_dir` | `None` | 可选外部前端目录覆盖项（仅本地前端调试时配置） |
+| `[modules.control-http.config.update]` | `github_repo` | `"muidea/task-flow"` | GitHub Releases 检查仓库 |
+| `[modules.control-http.config.update]` | `cache_dir` / `backup_dir` / `state_dir` | `<DATA_DIR>/updates/{cache,backup,state}` | 安装包缓存目录、SQLite/二进制备份目录、更新状态目录 |
+| `[modules.control-http.config.update]` | `control_advertise_url` | `None` | 可选覆盖 Control 供远端 Agent 下载升级包的基址 |
+| `[modules.control-http.config.update]` | `update_http_proxy` | `None` | 可选查询 GitHub Releases 的外网代理 |
+| `[shutdown]` | `grace_period_secs` | `30` | 优雅停机总超时（秒） |
 
-```text
-/opt/taskflow/
-├── bin/
-│   ├── taskflow-control          # 仅控制面机器需要（已内嵌离线 Web 工作台，无需外带前端目录）
-│   └── taskflow-agent            # 仅计算节点需要
-├── config/
-│   ├── control.toml
-│   └── agent.toml
-└── data/
-    ├── taskflow.db               # 控制面 SQLite WAL 数据文件
-    └── workspaces/               # Agent 节点本地 Git 纪元工作区根目录
-```
+### 6.2 节点代理配置（`agent.toml`）
 
-#### 2. 控制面 `systemd` 单元示例（`/etc/systemd/system/taskflow-control.service`）
+| Section | 配置项 | 一键脚本默认值 | 说明 |
+| --- | --- | --- | --- |
+| `[application]` | `name` | `"taskflow-agent"` | `modorch` 应用实例名 |
+| `[initiators.git-workspace.config]` | `workspace_root` | `<DATA_DIR>/workspaces/<node_id>` | 本地任务工作区根目录（启动时自动规范化为绝对路径） |
+| `[initiators.git-workspace.config]` | `git_user_name` / `git_user_email` | `"TaskFlow <node_name>"` / `"<node_id>@localhost"` | 自动写入各任务仓库本地 Git 提交身份 |
+| `[modules.session-supervisor.config]` | `node_id` / `control_url` | 一键生成或主机名推导 | 节点唯一 ID 与控制面地址 |
+| `[modules.session-supervisor.config]` | `safepoint_interval_secs` | `10` | 定期安全点刷新周期（下限保护 `>= 2` 秒） |
+| `[modules.session-supervisor.config]` | `max_local_retries` | `2` | 子进程非零退出时本机原地最大自动重试次数 |
+| `[modules.session-supervisor.config]` | `gc_retain_secs` | `1800` | 任务 `FinalComplete` 后旧工作区延迟清理时间（秒） |
+| `[modules.heartbeat-reporter.config]` | `advertise_endpoint` | 自动探测出口 IPv4 + 端口 | 控制面回访本节点的 RPC 地址 |
+| `[modules.heartbeat-reporter.config]` | `zone` / `capability_tags` / `max_slots` | `"default"` / 平台标签 / CPU 核数 | 节点可用区、亲和标签与最大并发槽位 |
+| `[modules.heartbeat-reporter.config]` | `interval_secs` / `auto_register` | `5` / `true` | 心跳上报周期与启动/404 自愈重注册开关 |
+| `[modules.heartbeat-reporter.config]` | `workspace_root` | `<DATA_DIR>/workspaces/<node_id>` | 用于采集所在分区磁盘总量与已用空间上报给控制面 |
+| `[modules.agent-rpc.config]` | `listen_addr` | `"0.0.0.0:8081"` | Agent RPC 监听地址 |
+| `[modules.agent-rpc.config]` | `update_state_dir` | `<DATA_DIR>/updates/state` | 在线更新暂存、旧版二进制备份与回滚校验目录 |
 
-```ini
-[Unit]
-Description=TaskFlow v1.1 Control Plane
-After=network-online.target
-Wants=network-online.target
+### 6.3 关键环境变量与 Nginx 反代参考
 
-[Service]
-Type=simple
-WorkingDirectory=/opt/taskflow
-Environment=RUST_LOG=info,taskflow_control=info,modorch=info
-# 若使用私有 HTTP/HTTPS Git 仓库，建议通过环境变量文件注入凭证：
-# EnvironmentFile=/etc/taskflow/control.env
-ExecStart=/opt/taskflow/bin/taskflow-control --config /opt/taskflow/config/control.toml
-KillSignal=SIGTERM
-TimeoutStopSec=40
-Restart=on-failure
-RestartSec=3
+- **`RUST_LOG`**：控制日志级别，例如 `RUST_LOG=info,taskflow_control=debug,modorch=info`。
+- **`TASKFLOW_GIT_TOKEN`**：控制面下发给 Agent 的 HTTP/HTTPS Git Bearer Token，通过 `GIT_CONFIG_COUNT` 等环境变量安全透传给 `git`，不会暴露在命令行参数中。
+- **`TASKFLOW_GITHUB_TOKEN`**：提高控制面查询 GitHub Releases API 限额。
 
-[Install]
-WantedBy=multi-user.target
-```
-
-#### 3. 节点代理 `systemd` 单元示例（`/etc/systemd/system/taskflow-agent.service`）
-
-```ini
-[Unit]
-Description=TaskFlow v1.1 Compute Node Agent
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-WorkingDirectory=/opt/taskflow
-Environment=RUST_LOG=info,taskflow_agent=info,modorch=info
-ExecStart=/opt/taskflow/bin/taskflow-agent --config /opt/taskflow/config/agent.toml
-KillSignal=SIGTERM
-TimeoutStopSec=40
-Restart=on-failure
-RestartSec=3
-
-[Install]
-WantedBy=multi-user.target
-```
-
-> **停机超时要求**：`TimeoutStopSec` 应大于配置文件中的 `[shutdown].grace_period_secs`（默认 `30s`），确保 `modorch` 在收到 `SIGTERM` 后有充足时间完成 `BeginShutdown -> Quiesce -> Drain -> Teardown` 刷盘交接与 `GracefullyStopped` 收尾。
-
-#### 4. Nginx 反向代理参考（可选 HTTPS/统一入口）
+Nginx 反向代理参考（前端 `frontend/src/api.js` 自动使用 `${window.location.origin}/api/v1`，反代无需改前端代码）：
 
 ```nginx
 server {
@@ -240,74 +397,13 @@ server {
 }
 ```
 
-前端 `frontend/src/api.js` 会自动使用 `${window.location.origin}/api/v1`，因此反代至任意域名或端口均无需修改前端代码。
-
 ---
 
-## 3. 完整配置参考
+## 7. Worker 任务接入规范与常用 REST API
 
-### 3.1 控制面配置（`control.toml`）
+### 7.1 注入给任务进程的环境变量与状态约定
 
-| Section | 配置项 | 默认值 | 说明 |
-| --- | --- | --- | --- |
-| `[application]` | `name` | `"taskflow-control"` | `modorch` 应用实例名 |
-| `[initiators.storage.config]` | `database_url` | `"sqlite://./data/taskflow.db"` | SQLite 连接串，自动开启 WAL 与运行内嵌迁移 |
-| `[modules.node-registry.config]` | `health_sweep_interval_secs` | `5` | 节点心跳超时巡检周期（秒） |
-| `[modules.node-registry.config]` | `suspect_after_secs` | `15` | 超过该秒数无心跳标为 `SUSPECT` |
-| `[modules.node-registry.config]` | `unreachable_after_secs` | `45` | 超过该秒数无心跳标为 `UNREACHABLE` |
-| `[modules.migration-orchestrator.config]` | `quiesce_timeout_secs` | `30` | Phase 2 源节点冻结超时（秒） |
-| `[modules.migration-orchestrator.config]` | `activation_timeout_secs` | `60` | Phase 4 等待目标节点激活/首帧心跳看门狗超时（秒） |
-| `[modules.migration-orchestrator.config]` | `gc_retain_secs` | `1800` | 迁移成功后源节点旧工作区保留时长（秒） |
-| `[modules.migration-orchestrator.config]` | `wait_for_heartbeat` | `true` | 是否在 Phase 4 等待目标节点心跳确认新纪元后再置 `SUCCEEDED` |
-| `[modules.migration-orchestrator.config]` | `git_scoped_token` | `None` | 可选 HTTPS Git Bearer Token；未设置时自动回退读取环境变量 `TASKFLOW_GIT_TOKEN` |
-| `[modules.auto-scheduler]` | `enabled` | `false` | Phase 2 自动调度模块开关（v1.1 默认关闭，支持手动按需开启） |
-| `[modules.control-http.config]` | `listen_addr` | `"0.0.0.0:8080"` | 控制面 HTTP 监听地址 |
-| `[modules.control-http.config]` | `enable_ui` | `true` | 是否启用同进程 Web 工作台（默认提供编译内嵌的离线静态资源） |
-| `[modules.control-http.config]` | `frontend_dir` | `None` | 可选外部前端目录覆盖项（如 `"./frontend"`）；仅在本地前端调试覆盖内嵌资源时配置 |
-| `[messaging]` | `default_queue_capacity` | `256` | `modorch` EventHub 默认队列容量 |
-| `[messaging]` | `per_shard_capacity` | `64` | 分片/动态车道单车道容量 |
-| `[messaging]` | `publish_when_full` | `"reject"` | 队列满策略 |
-| `[shutdown]` | `grace_period_secs` | `30` | 优雅停机总超时（秒） |
-
-### 3.2 节点代理配置（`agent.toml`）
-
-| Section | 配置项 | 默认值 | 说明 |
-| --- | --- | --- | --- |
-| `[application]` | `name` | `"taskflow-agent"` | `modorch` 应用实例名 |
-| `[initiators.git-workspace.config]` | `workspace_root` | `"/var/lib/taskflow/workspaces"` | 本地任务工作区根目录（支持相对路径，启动时自动规范化为绝对路径） |
-| `[initiators.git-workspace.config]` | `git_user_name` | `"TaskFlow Agent"` | 自动写入各任务仓库本地 `git config user.name` |
-| `[initiators.git-workspace.config]` | `git_user_email` | `"taskflow-agent@localhost"` | 自动写入各任务仓库本地 `git config user.email` |
-| `[modules.session-supervisor.config]` | `node_id` | `"node-01"` | 当前节点唯一 ID（需与 `heartbeat-reporter.config.node_id` 一致） |
-| `[modules.session-supervisor.config]` | `control_url` | `"http://127.0.0.1:8080"` | 控制面 HTTP 地址 |
-| `[modules.session-supervisor.config]` | `safepoint_interval_secs` | `10` | 定期安全点刷新周期（秒，代码下限保护为 `>= 2` 秒） |
-| `[modules.session-supervisor.config]` | `max_local_retries` | `2` | 子进程非零退出时本机原地最大自动重试次数 |
-| `[modules.session-supervisor.config]` | `gc_retain_secs` | `1800` | 任务 `FinalComplete` 后本地旧目录延迟回收时间（秒） |
-| `[modules.heartbeat-reporter.config]` | `node_id` | `"node-01"` | 上报控制面的节点 ID |
-| `[modules.heartbeat-reporter.config]` | `node_name` | `"Compute Node 01"` | 节点展示名称 |
-| `[modules.heartbeat-reporter.config]` | `advertise_endpoint` | `"http://127.0.0.1:8081"` | 控制面回访本节点的 RPC 地址（跨机部署请填内网可达 IP/域名） |
-| `[modules.heartbeat-reporter.config]` | `zone` | `"AZ-Compute-A"` | 节点所属可用区/分组标签 |
-| `[modules.heartbeat-reporter.config]` | `capability_tags` | `["Process"]` | 节点能力标签数组（用于调度亲和匹配） |
-| `[modules.heartbeat-reporter.config]` | `max_slots` | `8` | 节点最大并发任务槽位 |
-| `[modules.heartbeat-reporter.config]` | `control_url` | `"http://127.0.0.1:8080"` | 控制面 HTTP 地址 |
-| `[modules.heartbeat-reporter.config]` | `interval_secs` | `5` | 心跳上报间隔（秒） |
-| `[modules.heartbeat-reporter.config]` | `auto_register` | `true` | 启动时自动调用 `/api/v1/nodes` 完成自注册 |
-| `[modules.heartbeat-reporter.config]` | `workspace_root` | `"/var/lib/taskflow/workspaces"` | 用于采集所在分区磁盘总量与已用空间上报给控制面 |
-| `[modules.agent-rpc.config]` | `listen_addr` | `"0.0.0.0:8081"` | Agent RPC 监听地址 |
-
-### 3.3 关键环境变量
-
-- **`RUST_LOG`**：控制日志级别，例如 `RUST_LOG=info,taskflow_control=debug,modorch=info`。
-- **`TASKFLOW_GIT_TOKEN`**：控制面用于下发给 Agent 的 HTTP/HTTPS Git Bearer Token；Agent 会通过 `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_0`/`GIT_CONFIG_VALUE_0` 环境变量透传给 `git`，不会暴露在命令行参数中。
-
----
-
-## 4. Worker 任务接入规范
-
-TaskFlow v1.1 通过 `sh -c "<exec_command>"` 在独立进程组（`process_group(0)`）中启动任务子进程，并自动将标准输出与标准错误追加重定向至工作区 `.taskflow/session.log`（彻底避免大输出管道阻塞）。
-
-> **执行类型说明**：当前版本完整支持 `exec_type = "PROCESS"`；`CONTAINER` 执行类型会在校验阶段被显式拒绝并将任务保持/回退至 `PAUSED`（附带错误说明）。
-
-### 4.1 注入给任务进程的环境变量
+TaskFlow 支持 `exec_type = "PROCESS"`（Linux 使用 `sh -c`、Windows 使用 `cmd /C` 在独立进程组启动），标准输出与标准错误自动追加重定向至工作区 `.taskflow/session.log`。
 
 | 变量名 | 说明 |
 | --- | --- |
@@ -318,35 +414,12 @@ TaskFlow v1.1 通过 `sh -c "<exec_command>"` 在独立进程组（`process_grou
 | `TASKFLOW_PROGRESS_PCT` | 恢复/迁移启动时的上一权威进度百分比 |
 | `TASKFLOW_SESSION_CURSOR` | 恢复/迁移启动时的上一权威会话游标 JSON |
 
-### 4.2 状态刷盘与信号处理约定
+状态刷盘与退出码约定：
+1. **原子更新 `.taskflow/state.json`**：先写入临时文件再原子覆盖 `.taskflow/state.json`，避免控制点读取半截 JSON；跨节点产物放在工作区普通路径或 `artifacts/` 目录下。
+2. **信号协同（Linux）**：Agent 在巡检和 Quiesce 前检测进程 `SigCgt` 位掩码，**仅当主进程显式捕获 `SIGUSR1` 时**才发送 `SIGUSR1` 通知立即刷盘；`SIGTERM` 用于暂停、迁出或节点停机（5 秒内未退出将清理整个进程组）。
+3. **退出码语义**：`exit 0` 自动以 `FINAL_COMPLETE` 收口 `100%` 并置 `COMPLETED`；非 `0` 退出按 `max_local_retries` 自动重试，耗尽后转 `FAILED`。
 
-1. **原子更新 `.taskflow/state.json`**：Worker 应先写入 `.taskflow/state.json.tmp` 再 `mv` 覆盖 `.taskflow/state.json`，避免控制点抓取半截 JSON。
-2. **过程文件存放**：需跨节点延续的产物放在工作区普通路径或 `artifacts/` 目录下；`.taskflow/runtime.lock`、`target/`、`tmp_cache/`、`*.log` 会被自动加入 `.gitignore`。
-3. **信号协同（强烈建议在长会话脚本中实现）**：
-   - **`SIGUSR1`**：Agent 会在安全点巡检和 Quiesce 前检测进程 `/proc/{pid}/status` 的 `SigCgt` 位掩码，**仅当主进程显式捕获 `SIGUSR1` 时**才向主进程发送 `SIGUSR1` 通知其立即刷盘（因此未捕获 `SIGUSR1` 的普通命令不会被误杀）。
-   - **`SIGTERM`**：用于暂停、迁出或节点停机；Worker 收到后应完成最后一次状态刷盘并 `exit 0`（5 秒内未退出将被发送 `SIGKILL` 清理整个进程组）。
-4. **运行退出码语义**：
-   - `exit 0`：Agent 自动以 `FINAL_COMPLETE` 提交，进度强制置为 `100%` 且控制面状态转入 `COMPLETED`。
-   - 非 `0` 退出：Agent 按 `max_local_retries` 自动重试，重试耗尽后上报控制面将任务转入 `FAILED` 并记录 `last_error`。
-
-示例脚本模板见：`scripts/demo-worker.sh`（独立验证包内）。
-
----
-
-## 5. 使用说明与运维操作
-
-### 5.1 Web 工作台四大模块
-
-访问控制面根地址（默认 `http://127.0.0.1:8080/`，演示包 `http://127.0.0.1:19080/`）：
-
-1. **监控总览**：查看纳管总任务、运行/空闲/迁移/待调度状态计数、可调度健康节点数与并发槽位占用、节点槽位与磁盘使用率图表、任务状态分布图，以及待维护/空闲挂起任务快捷迁移提示。
-2. **任务管理**：支持按关键字、状态、优先级、节点筛选与表格/看板双视图切换；可一键创建任务，以及在列表中直接触发 **暂停 / 恢复 / 重试 / 迁移 / 删除**，并点击 **检查点** 查看快照历史。
-3. **节点与迁移**：查看待调度任务池及各计算节点的在线状态、槽位与 CPU/内存/磁盘水位，支持修改节点状态（`在线` / `排空中` / `已下线`），或直接拖拽任务卡片到目标节点发起跨节点迁移。
-4. **迁移记录**：审计每笔派发与迁移工单的类型、模式、轮次跃迁、执行状态、耗时及前后提交 SHA，并支持导出 JSON / CSV。
-
-### 5.2 常用 REST API 操作示例
-
-以下示例以 `CTRL=http://127.0.0.1:8080` 为例（如本机存在 `HTTP_PROXY` 环境变量，本地调用请加 `--noproxy '*'`）：
+### 7.2 常用 REST API 操作示例
 
 ```bash
 CTRL=http://127.0.0.1:8080
@@ -358,7 +431,7 @@ curl --noproxy '*' -s "${CTRL}/api/v1/overview"
 # 2. 查看节点列表与槽位占用
 curl --noproxy '*' -s "${CTRL}/api/v1/nodes"
 
-# 3. 幂等创建并派发任务到指定节点（重复携带同一 X-Request-Id 返回同一 task_id）
+# 3. 幂等创建并派发任务
 curl --noproxy '*' -s -X POST "${CTRL}/api/v1/tasks" \
   -H "Content-Type: application/json" \
   -H "X-Request-Id: req-demo-001" \
@@ -378,23 +451,12 @@ curl --noproxy '*' -s -X POST "${CTRL}/api/v1/tasks" \
     "assigned_node_id": "node-01"
   }'
 
-# 4. 暂停任务（需匹配当前乐观锁 version，可选传 expected_version）
-curl --noproxy '*' -s -X POST "${CTRL}/api/v1/tasks/TSK-DEMO-001/actions" \
-  -H "Content-Type: application/json" \
-  -d '{"action":"PAUSE","expected_version":2,"reason":"manual pause"}'
-
-# 5. 触发跨节点迁移（mode 可选: LIVE_CHECKPOINT | WARM_PAUSE | COLD_RESTART | UNBIND）
+# 4. 触发跨节点迁移（mode 可选: LIVE_CHECKPOINT | WARM_PAUSE | COLD_RESTART | UNBIND）
 curl --noproxy '*' -s -X POST "${CTRL}/api/v1/tasks/TSK-DEMO-001/migrate" \
   -H "Content-Type: application/json" \
-  -d '{
-    "target_node_id": "node-02",
-    "mode": "LIVE_CHECKPOINT",
-    "operator": "admin",
-    "reason": "rebalance",
-    "force_takeover": false
-  }'
+  -d '{"target_node_id":"node-02","mode":"LIVE_CHECKPOINT","operator":"admin","reason":"rebalance","force_takeover":false}'
 
-# 6. 节点置为 DRAINING（禁止新派发与迁入）或 OFFLINE（先优雅冻结运行中任务再暂停）
+# 5. 节点置为 DRAINING 或 OFFLINE
 curl --noproxy '*' -s -X PATCH "${CTRL}/api/v1/nodes/node-01" \
   -H "Content-Type: application/json" \
   -d '{"admin_status":"DRAINING"}'
@@ -402,62 +464,32 @@ curl --noproxy '*' -s -X PATCH "${CTRL}/api/v1/nodes/node-01" \
 
 ---
 
-## 6. 数据备份与常见故障排查
+## 8. 在线版本更新（v1.3）与故障排查
 
-### 6.1 数据备份与迁移
+### 8.1 在线版本更新机制
 
-- **控制面元数据**：SQLite 使用 WAL 模式（`taskflow.db`、`taskflow.db-wal`、`taskflow.db-shm`），建议停机后备份或在运行期使用 `sqlite3 data/taskflow.db ".backup '/backup/taskflow.db'"` 做一致性热备。
-- **任务运行现场**：权威运行现场全部保存在中心 Git 仓库各 `refs/heads/task/{task_id}/epoch-{epoch}` 分支上，只需定时备份中心 Git 仓库即可实现跨节点重建与 `COLD_RESTART`。
+TaskFlow 内置**控制面代理拉取、SHA256 校验与多托管安全重启**能力，集成在 Web 工作台 **「节点与迁移」** 顶部更新条与各节点卡片中：
 
-### 6.2 常见故障排查
+1. **单一外网出口与内网分发**：仅 `taskflow-control` 查询 GitHub Releases 并将安装包缓存至 `<control-data-dir>/updates/cache/`；Agent 无论是线上自更新还是初次 `--from-control` 装机，均通过内网 `/internal/v1/updates/packages/{version}/{platform}/{role}` 拉取并校验 SHA256。
+2. **节点空闲与迁移安全门禁**：存在托管任务（`hosted_task_count > 0`）的节点返回 `409 ERR_NODE_BUSY`；存在活跃迁移工单时禁止升级 Control。
+3. **排空加锁与自动回滚**：Control 在替换二进制前执行 SQLite `VACUUM INTO` 热备至 `<control-data-dir>/updates/backup/`；Agent 进入升级后自动置为 `DRAINING`，新版本上线心跳确认后恢复 `ONLINE`，启动失败自动回退旧二进制。
+
+| 托管模式 | 一键脚本参数 | 升级后重启机制 |
+| --- | --- | --- |
+| **Linux systemd** | `--systemd`（Unit 自动传 `--hosting-mode systemd`） | 新二进制落盘后应用优雅停机以 code 0 退出，由 `systemd` `Restart=always` 自动拉起新版本 |
+| **Windows Service (SCM)** | `-AsService`（服务命令行自动传 `--service --service-name ... --hosting-mode win-service`） | 后台拉起 `--complete-update --mode win-service` watchdog 等待服务停止、替换被锁定的 `.exe` 并调用 SCM 启动与 `/healthz` 失败回滚 |
+| **Linux / Windows 手动运行** | `--start` / `-AutoStart` 或直接运行二进制 | Linux 在优雅停机释放监听端口后原地 `exec`；Windows 通过 `--complete-update --mode manual` watchdog 等待原 PID 退出后替换重启 |
+
+### 8.2 数据备份与常见故障排查
+
+- **控制面备份**：停机或在线使用 `sqlite3 ~/.taskflow/control/taskflow.db ".backup '/backup/taskflow.db'"` 即可一致性热备主库；任务运行现场权威提交全部保存在中心 Git 仓库各 `refs/heads/task/{task_id}/epoch-{epoch}` 分支中。
 
 | 现象 / 错误 | 常见原因 | 处理建议 |
 | --- | --- | --- |
-| `Address already in use (os error 98)` | 控制面或 Agent 监听端口已被占用 | 修改 `control.toml` / `agent.toml` 的 `listen_addr`（独立验证包默认已改为 `19080-19082`） |
-| `curl` 访问 `127.0.0.1` 超时或返回 502 | 终端中存在 `HTTP_PROXY` / `http_proxy` 环境变量 | 调用时使用 `curl --noproxy '*'` 或先 `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY`（Rust 内部客户端已内置 `.no_proxy()`） |
-| `409 Conflict`（乐观锁版本不匹配） | 在执行 `PAUSE` / 状态刷新期间 `work_tasks.version` 已由 Agent 安全点提交推进 | 重新 `GET /api/v1/tasks/{id}` 读取最新 `version` 后再发起 `RESUME` 或操作 |
-| `409 ERR_EPOCH_FENCED` | 旧实例携带已过期 `epoch` 或 `instance_token` 提交状态 | 属纪元防脑裂预期行为，Agent 将自动根据控制面下发的 `fencing_kill_list` 清理旧进程 |
-| `ERR_GIT_SYNC_FAILED` | Git 仓库路径不可达、凭证缺失或分支不存在 | 检查 `git_repo_url`、`git_base_ref`、`TASKFLOW_GIT_TOKEN`；若日志包含 `session.log` 线索可在工作区 `.taskflow/session.log` 排查命令标准输出 |
-| 任务失败且 `last_error` 含磁盘配额提示 | 工作区体积超过创建任务时指定的 `disk_quota_mb` | 清理不必要中间产物并提高任务 `disk_quota_mb`，或执行 `RETRY` |
-| Windows PowerShell 报错 `PSSecurityException`（在此系统上禁止运行脚本） | Windows 默认脚本执行策略为 `Restricted`，或下载的压缩包带来源锁定标记 | 使用 `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-cluster.ps1`，或执行 `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` 与 `Get-ChildItem .\scripts -Filter *.ps1 \| Unblock-File` |
-| Windows 任务启动报 `git` 找不到或 shell 命令失败 | 未安装 Git for Windows 或任务命令使用了 Linux shell 语法 | 安装 Git for Windows 并确认在 `PATH` 中；Windows 节点任务通过 `cmd /C` 执行，运行 `.ps1` 脚本请填写 `powershell -NoProfile -ExecutionPolicy Bypass -File ...` |
-
----
-
-## 7. 在线版本更新与多托管模式（v1.3）
-
-TaskFlow v1.3 起内置**控制面代理拉取、SHA256 校验与多托管安全重启**能力，集成在 Web 工作台 **「节点与迁移」** 顶部状态条与各节点卡片中，同时保留 `taskflow-control` 与 `taskflow-agent` 两条独立升级链路。
-
-### 7.1 核心安全约束
-
-1. **单一外网出口**：仅 `taskflow-control` 查询 GitHub Releases（`muidea/task-flow`）并将校准后的发布包缓存至本地目录，各 Worker Agent 通过内网 `/internal/v1/updates/packages/{version}/{platform}/{role}` 从 Control 拉取安装包。
-2. **节点空闲 / 排空门禁**：无论页面触发还是直接调用 `POST /api/v1/updates/nodes/{node_id}/apply`，Control 与 Agent 均执行双重校验；若节点仍有托管任务（`hosted_task_count > 0`），直接返回 `409 ERR_NODE_BUSY`，需先将节点置为 `DRAINING` 并迁出或等待任务结束后再升级。
-3. **Control SQLite 自动备份**：`taskflow-control` 在替换二进制前自动执行 `VACUUM INTO` 生成一致性数据库快照；集群存在活跃迁移订单时禁止触发 Control 升级。
-4. **排空加锁与自动上线**：空闲节点进入升级流程后 Control 自动置为 `DRAINING` 防新任务落入，新版本 Agent 携带新 `agent_version` 心跳上线后自动恢复为 `ONLINE` 并回填 `update_jobs` 审计工单；若新版本启动自检失败，启动器自动回退至备份二进制。
-
-### 7.2 Control 在线升级配置（`control.toml`）
-
-```toml
-[modules.control-http.config.update]
-enabled = true
-github_repo = "muidea/task-flow"
-github_api_base = "https://api.github.com"
-check_interval_secs = 21600
-include_prereleases = false
-cache_dir = "./data/updates/cache"
-backup_dir = "./data/backups"
-state_dir = "./data/updates"
-# 可选：外网访问 GitHub 的代理（Control <-> Agent 内网请求保持 no_proxy）
-# update_http_proxy = "http://127.0.0.1:7890"
-# control_advertise_url = "http://10.0.1.10:8080"
-```
-
-- 如需提高 GitHub API 限额或访问受限仓库，可在 Control 进程环境变量中配置 `TASKFLOW_GITHUB_TOKEN`。
-
-### 7.3 三种托管运行模式部署与重启策略
-
-| 托管模式 | 启动方式 / 安装脚本参数 | 升级后重启机制 |
-| --- | --- | --- |
-| **Linux systemd** | 使用 `./scripts/install-agent.sh --systemd`（自动写入 `--hosting-mode systemd`），或 systemd Unit 中传 `--hosting-mode systemd` | 新二进制落盘后应用优雅停机并以 code 0 退出，由 systemd `Restart=always` 自动拉起新版本 |
-| **Windows Service（SCM）** | Control：`.\scripts\windows\install-control.ps1 -AsService`；Agent：`.\scripts\windows\install-agent.ps1 -ControlUrl http://<IP>:8080 -AsService` | 程序后台拉起 `--complete-update --mode win-service`  watchdog，当前进程停止后由 watchdog 替换被锁定的 `.exe` 并调用 SCM 启动服务 + `/healthz` 失败回滚 |
-| **Linux / Windows 手动启动** | 直接运行二进制或 `start-control.*` / `start-agent.*`（默认 `--hosting-mode auto`） | Linux 在优雅停机释放监听端口后通过 `CommandExt::exec` 原地替换进程映像；Windows 通过 `--complete-update --mode manual` watchdog 等待原 PID 退出、替换 `.exe` 后重新拉起并校验 `/healthz` |
+| `Address already in use` | 控制面或 Agent 监听端口被占用 | 通过 `--listen-port` / `-ListenPort` 更换端口，或检查是否已有旧实例运行 |
+| 内网 `curl` 访问 Control 超时或报 502 | Shell 中存在 `HTTP_PROXY` / `HTTPS_PROXY` 环境变量 | 加 `--noproxy '*'`（安装脚本与 Rust 内部客户端访问控制面和本机回环时已自动绕过代理） |
+| PowerShell 报错 `PSSecurityException` | Windows 默认禁止直接运行未签名 `.ps1` | 在线一键请使用 `& ([scriptblock]::Create((irm ...))) ...`；本地包脚本请加 `powershell -NoProfile -ExecutionPolicy Bypass -File ...` |
+| GitHub 下载版本报 404 | 仓库当前仅发布了预发布版（如 `v0.2.0-rc.1`）或版本号拼写有误 | 安装脚本默认会自动回退至最新非草稿预发布版；也可显式传 `--version v0.2.0-rc.1` / `-Version v0.2.0-rc.1` |
+| `--from-control` 安装 Agent 失败 | Control 机器无外网无法缓存 GitHub 包且控制面 `bin/` 下未放对应平台 `taskflow-agent` | 确保 Control 可访问 GitHub（必要时给 Control 配 `--proxy`），或手工将 `taskflow-agent` 放入 Control 的缓存/同级目录，或改用 GitHub 在线/离线包安装 |
+| `409 ERR_EPOCH_FENCED` | 旧实例携带过期 `epoch` / `instance_token` 提交状态 | 属防脑裂预期行为，Agent 将按控制面返回的 `fencing_kill_list` 清理旧进程 |
+| `ERR_GIT_SYNC_FAILED` | Git 仓库不可达、凭证缺失或分支不存在 | 检查 `git_repo_url`、`git_base_ref`、`TASKFLOW_GIT_TOKEN` 或运行用户的 `~/.ssh` 权限，并查看工作区 `.taskflow/session.log` |

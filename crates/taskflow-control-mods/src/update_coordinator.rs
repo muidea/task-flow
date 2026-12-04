@@ -15,8 +15,8 @@ use taskflow_proto::{
 };
 use taskflow_storage::TaskFlowRepo;
 use taskflow_updater::{
-    RestartTrigger, current_platform, download_and_verify, is_newer_version, sha256_file,
-    stage_and_swap_binary,
+    RestartTrigger, current_platform, download_and_verify, is_newer_version, sha256_bytes,
+    sha256_file, stage_and_swap_binary,
 };
 use uuid::Uuid;
 
@@ -569,17 +569,12 @@ impl UpdateCoordinator {
         Ok(fetched)
     }
 
-    pub async fn ensure_cached_artifact(
+    fn extract_artifact_dest(
         &self,
-        repo: &TaskFlowRepo,
-        version: Option<&str>,
-        allow_prerelease: bool,
+        manifest: &ReleaseManifest,
         platform: &str,
         role: UpdateRole,
-    ) -> TaskFlowResult<(ReleaseManifest, PathBuf, ArtifactEntry)> {
-        let manifest = self
-            .resolve_manifest(repo, version, allow_prerelease)
-            .await?;
+    ) -> TaskFlowResult<(ArtifactEntry, PathBuf)> {
         let plat = manifest.artifacts.get(platform).ok_or_else(|| {
             TaskFlowError::NotFound(format!(
                 "no artifacts for platform {platform} in release {}",
@@ -612,6 +607,21 @@ impl UpdateCoordinator {
             .join(&manifest.version)
             .join(platform)
             .join(&entry.filename);
+        Ok((entry, dest))
+    }
+
+    pub async fn ensure_cached_artifact(
+        &self,
+        repo: &TaskFlowRepo,
+        version: Option<&str>,
+        allow_prerelease: bool,
+        platform: &str,
+        role: UpdateRole,
+    ) -> TaskFlowResult<(ReleaseManifest, PathBuf, ArtifactEntry)> {
+        let manifest = self
+            .resolve_manifest(repo, version, allow_prerelease)
+            .await?;
+        let (entry, dest) = self.extract_artifact_dest(&manifest, platform, role)?;
 
         let already_valid = if dest.is_file() && !entry.sha256.trim().is_empty() {
             sha256_file(&dest).is_ok_and(|s| s == entry.sha256.trim().to_ascii_lowercase())
@@ -638,20 +648,104 @@ impl UpdateCoordinator {
         Ok((manifest, dest, entry))
     }
 
+    async fn load_cached_package_from_artifact(
+        &self,
+        repo: &TaskFlowRepo,
+        version: Option<&str>,
+        allow_prerelease: bool,
+        platform: &str,
+        role: UpdateRole,
+    ) -> TaskFlowResult<CachedPackage> {
+        let (manifest, path, entry) = self
+            .ensure_cached_artifact(repo, version, allow_prerelease, platform, role)
+            .await?;
+        let bytes = tokio::fs::read(&path)
+            .await
+            .map_err(|e| TaskFlowError::Internal(format!("read cached package failed: {e}")))?;
+        Ok(CachedPackage {
+            bytes,
+            filename: entry.filename,
+            sha256: entry.sha256.trim().to_ascii_lowercase(),
+            version: manifest.version,
+        })
+    }
+
+    async fn try_read_disk_cached_package(
+        &self,
+        repo: &TaskFlowRepo,
+        version: &str,
+        platform: &str,
+        role: UpdateRole,
+    ) -> TaskFlowResult<Option<CachedPackage>> {
+        let clean = version.trim().trim_start_matches(['v', 'V']);
+        let Some(manifest) = repo.get_release_cache(clean).await? else {
+            return Ok(None);
+        };
+        let (entry, dest) = match self.extract_artifact_dest(&manifest, platform, role) {
+            Ok(pair) => pair,
+            Err(_) => return Ok(None),
+        };
+        if !dest.is_file() {
+            return Ok(None);
+        }
+        let (bytes, actual_sha) = read_and_hash_file(dest).await?;
+        let expected_sha = entry.sha256.trim().to_ascii_lowercase();
+        if actual_sha != expected_sha {
+            return Ok(None);
+        }
+        Ok(Some(CachedPackage {
+            bytes,
+            filename: entry.filename,
+            sha256: expected_sha,
+            version: manifest.version,
+        }))
+    }
+
     pub async fn read_cached_package(
         &self,
         repo: &TaskFlowRepo,
         version: &str,
         platform: &str,
         role: UpdateRole,
-    ) -> TaskFlowResult<(Vec<u8>, String)> {
-        let (_, path, entry) = self
-            .ensure_cached_artifact(repo, Some(version), true, platform, role)
-            .await?;
-        let bytes = tokio::fs::read(&path)
+    ) -> TaskFlowResult<CachedPackage> {
+        if version.eq_ignore_ascii_case("current") {
+            let current_ver = env!("CARGO_PKG_VERSION");
+            if let Some(pkg) = self
+                .try_read_disk_cached_package(repo, current_ver, platform, role)
+                .await?
+            {
+                return Ok(pkg);
+            }
+
+            if role == UpdateRole::Agent
+                && platform == current_platform()
+                && let Some(pkg) = try_read_adjacent_agent_binary(current_ver).await?
+            {
+                return Ok(pkg);
+            }
+
+            match self
+                .load_cached_package_from_artifact(repo, Some(current_ver), true, platform, role)
+                .await
+            {
+                Ok(pkg) => return Ok(pkg),
+                Err(TaskFlowError::NotFound(_)) => {}
+                Err(err) => return Err(err),
+            }
+
+            return self
+                .load_cached_package_from_artifact(
+                    repo,
+                    None,
+                    self.effective_include_prereleases(None),
+                    platform,
+                    role,
+                )
+                .await;
+        }
+
+        self.load_cached_package_from_artifact(repo, Some(version), true, platform, role)
             .await
-            .map_err(|e| TaskFlowError::Internal(format!("read cached package failed: {e}")))?;
-        Ok((bytes, entry.filename))
     }
 
     pub async fn apply_control_update(
@@ -1002,6 +1096,52 @@ impl UpdateCoordinator {
         }
         Ok(BatchNodeUpdateResponse { triggered, skipped })
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedPackage {
+    pub bytes: Vec<u8>,
+    pub filename: String,
+    pub sha256: String,
+    pub version: String,
+}
+
+async fn read_and_hash_file(path: PathBuf) -> TaskFlowResult<(Vec<u8>, String)> {
+    tokio::task::spawn_blocking(move || -> TaskFlowResult<(Vec<u8>, String)> {
+        let bytes = std::fs::read(&path)
+            .map_err(|e| TaskFlowError::Internal(format!("read package file failed: {e}")))?;
+        let sha = sha256_bytes(&bytes);
+        Ok((bytes, sha))
+    })
+    .await
+    .map_err(|e| TaskFlowError::Internal(format!("hash task join failed: {e}")))?
+}
+
+async fn try_read_adjacent_agent_binary(
+    current_ver: &str,
+) -> TaskFlowResult<Option<CachedPackage>> {
+    let Ok(exe) = std::env::current_exe() else {
+        return Ok(None);
+    };
+    let Some(dir) = exe.parent() else {
+        return Ok(None);
+    };
+    let filename = if cfg!(windows) {
+        "taskflow-agent.exe"
+    } else {
+        "taskflow-agent"
+    };
+    let candidate = dir.join(filename);
+    if !candidate.is_file() {
+        return Ok(None);
+    }
+    let (bytes, sha256) = read_and_hash_file(candidate).await?;
+    Ok(Some(CachedPackage {
+        bytes,
+        filename: filename.to_string(),
+        sha256,
+        version: current_ver.to_string(),
+    }))
 }
 
 pub fn extract_update_state_dir(comp_cfg: &modorch::config::CompositionConfig) -> PathBuf {

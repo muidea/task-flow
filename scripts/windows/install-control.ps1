@@ -1,16 +1,26 @@
 param(
-    [string]$InstallDir = 'C:\taskflow-control',
+    [string]$InstallDir = '',
+    [string]$DataDir = '',
     [string]$BinaryPath = '',
     [int]$ListenPort = 8080,
+    [string]$ControlAdvertiseUrl = '',
+    [string]$Version = '',
+    [switch]$Prerelease,
+    [string]$GitHubRepo = 'muidea/task-flow',
+    [string]$Proxy = '',
     [switch]$AsService,
     [string]$ServiceName = 'TaskFlowControl',
-    [switch]$AutoStart
+    [switch]$AutoStart,
+    [switch]$Uninstall
 )
 
 $ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-foreach ($name in @('http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'all_proxy')) {
-    Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+function Test-IsAdmin {
+    return ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator
+    )
 }
 
 function Escape-TomlStr([string]$Value) {
@@ -18,13 +28,138 @@ function Escape-TomlStr([string]$Value) {
     return $Value.Replace('\', '\\').Replace('"', '\"')
 }
 
-$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-if ([string]::IsNullOrWhiteSpace($BinaryPath)) {
+function Stop-TrackedProcess([string]$PidFile, [string]$ExePath) {
+    if (Test-Path $PidFile) {
+        $rawPid = (Get-Content -Path $PidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+        $parsedPid = 0
+        if ($rawPid -and [int]::TryParse($rawPid.Trim(), [ref]$parsedPid) -and $parsedPid -gt 0) {
+            $proc = Get-Process -Id $parsedPid -ErrorAction SilentlyContinue
+            if ($proc) {
+                Write-Host "[install] Stopping tracked process (PID $parsedPid)..."
+                Stop-Process -Id $parsedPid -Force -ErrorAction SilentlyContinue
+                try { $proc.WaitForExit(10000) | Out-Null } catch {}
+            }
+        }
+        Remove-Item -Path $PidFile -Force -ErrorAction SilentlyContinue
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ExePath)) {
+        $fullExe = [System.IO.Path]::GetFullPath($ExePath)
+        foreach ($p in @(Get-Process -ErrorAction SilentlyContinue)) {
+            try {
+                if ($p.Path -and [StringComparer]::OrdinalIgnoreCase.Compare([System.IO.Path]::GetFullPath($p.Path), $fullExe) -eq 0) {
+                    Write-Host "[install] Stopping running binary process '$($p.ProcessName)' (PID $($p.Id))..."
+                    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+                    try { $p.WaitForExit(10000) | Out-Null } catch {}
+                }
+            } catch {}
+        }
+    }
+}
+
+function Invoke-DirectGetText([string]$Uri, [int]$TimeoutMs = 3000) {
+    $req = [System.Net.HttpWebRequest]::Create($Uri)
+    $req.Method = 'GET'
+    $req.Timeout = $TimeoutMs
+    $req.Proxy = $null
+    $resp = $req.GetResponse()
+    try {
+        $reader = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+        try {
+            return $reader.ReadToEnd()
+        } finally {
+            $reader.Dispose()
+        }
+    } finally {
+        $resp.Dispose()
+    }
+}
+
+function Invoke-GitHubJson([string]$Uri) {
+    $params = @{
+        Uri     = $Uri
+        Headers = @{ 'Accept' = 'application/vnd.github+json'; 'User-Agent' = 'taskflow-installer' }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Proxy)) {
+        $params['Proxy'] = $Proxy
+    }
+    return Invoke-RestMethod @params
+}
+
+function Invoke-GitHubDownload([string]$Uri, [string]$OutFile) {
+    $params = @{
+        Uri             = $Uri
+        OutFile         = $OutFile
+        Headers         = @{ 'User-Agent' = 'taskflow-installer' }
+        UseBasicParsing = $true
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Proxy)) {
+        $params['Proxy'] = $Proxy
+    }
+    Invoke-WebRequest @params | Out-Null
+}
+
+function Get-ManifestAssetUrl($ReleaseObj) {
+    if (-not $ReleaseObj -or $ReleaseObj.draft) { return '' }
+    foreach ($asset in @($ReleaseObj.assets)) {
+        if ($asset.name -eq 'release-manifest.json' -and -not [string]::IsNullOrWhiteSpace($asset.browser_download_url)) {
+            return [string]$asset.browser_download_url
+        }
+    }
+    return ''
+}
+
+$isAdmin = Test-IsAdmin
+if ([string]::IsNullOrWhiteSpace($InstallDir)) {
+    if ($isAdmin -or $AsService) {
+        $InstallDir = 'C:\taskflow-control'
+    } else {
+        $baseLocal = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { $env:LOCALAPPDATA } else { $env:USERPROFILE }
+        $InstallDir = Join-Path $baseLocal 'taskflow-control'
+    }
+}
+if ([string]::IsNullOrWhiteSpace($DataDir)) {
+    $DataDir = Join-Path $env:USERPROFILE '.taskflow\control'
+}
+
+$resolvedInstallDir = [System.IO.Path]::GetFullPath($InstallDir)
+$resolvedDataDir = [System.IO.Path]::GetFullPath($DataDir)
+$binDir = Join-Path $resolvedInstallDir 'bin'
+$cfgDir = Join-Path $resolvedInstallDir 'config'
+$targetExe = Join-Path $binDir 'taskflow-control.exe'
+$cmdPath = Join-Path $resolvedInstallDir 'start-control.cmd'
+$pidFile = Join-Path $resolvedDataDir 'control.pid'
+
+if ($Uninstall) {
+    $existingSvc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if ($existingSvc) {
+        if (-not $isAdmin) {
+            throw "Removing Windows Service '$ServiceName' requires an elevated Administrator PowerShell prompt."
+        }
+        Write-Host "[uninstall] Stopping and removing Windows Service '$ServiceName'..."
+        if ($existingSvc.Status -ne 'Stopped') {
+            Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
+            try { $existingSvc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15)) } catch {}
+        }
+        & sc.exe delete $ServiceName | Out-Null
+    }
+    Stop-TrackedProcess $pidFile $targetExe
+    if (Test-Path $cmdPath) { Remove-Item -Path $cmdPath -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $targetExe) { Remove-Item -Path $targetExe -Force -ErrorAction SilentlyContinue }
+    Write-Host "[uninstall] Uninstalled taskflow-control from $resolvedInstallDir."
+    Write-Host "[uninstall] Preserved data directory: $resolvedDataDir"
+    exit 0
+}
+
+$scriptPath = $MyInvocation.MyCommand.Path
+if ([string]::IsNullOrWhiteSpace($BinaryPath) -and [string]::IsNullOrWhiteSpace($Version) -and -not [string]::IsNullOrWhiteSpace($scriptPath)) {
+    $scriptDir = Split-Path -Parent $scriptPath
     $candidates = @(
         (Join-Path $scriptDir 'taskflow-control.exe'),
         (Join-Path $scriptDir '..\taskflow-control.exe'),
+        (Join-Path $scriptDir '..\bin\taskflow-control.exe'),
         (Join-Path $scriptDir '..\..\target\release\taskflow-control.exe'),
-        '.\taskflow-control.exe'
+        '.\taskflow-control.exe',
+        '.\bin\taskflow-control.exe'
     )
     foreach ($c in $candidates) {
         if (Test-Path $c) {
@@ -34,33 +169,126 @@ if ([string]::IsNullOrWhiteSpace($BinaryPath)) {
     }
 }
 
-if ([string]::IsNullOrWhiteSpace($BinaryPath) -or -not (Test-Path $BinaryPath)) {
-    throw 'Could not locate taskflow-control.exe. Pass -BinaryPath <path>.'
-}
+$tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("tf-ctrl-install-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
+try {
+    if ([string]::IsNullOrWhiteSpace($BinaryPath)) {
+        $manifestUrl = ''
+        if (-not [string]::IsNullOrWhiteSpace($Version)) {
+            $cleanVer = $Version.TrimStart('v', 'V')
+            foreach ($tag in @("v$cleanVer", $cleanVer, $Version)) {
+                try {
+                    $rel = Invoke-GitHubJson "https://api.github.com/repos/$GitHubRepo/releases/tags/$tag"
+                    $manifestUrl = Get-ManifestAssetUrl $rel
+                    if (-not [string]::IsNullOrWhiteSpace($manifestUrl)) { break }
+                } catch {}
+            }
+            if ([string]::IsNullOrWhiteSpace($manifestUrl)) {
+                throw "Release '$Version' with release-manifest.json not found in $GitHubRepo."
+            }
+        } else {
+            if (-not $Prerelease) {
+                try {
+                    $rel = Invoke-GitHubJson "https://api.github.com/repos/$GitHubRepo/releases/latest"
+                    $manifestUrl = Get-ManifestAssetUrl $rel
+                } catch {}
+                if ([string]::IsNullOrWhiteSpace($manifestUrl)) {
+                    Write-Host '[install] No stable release found; checking latest non-draft prerelease...'
+                }
+            }
+            if ([string]::IsNullOrWhiteSpace($manifestUrl)) {
+                $rels = Invoke-GitHubJson "https://api.github.com/repos/$GitHubRepo/releases?per_page=15"
+                foreach ($rel in @($rels)) {
+                    $manifestUrl = Get-ManifestAssetUrl $rel
+                    if (-not [string]::IsNullOrWhiteSpace($manifestUrl)) { break }
+                }
+            }
+            if ([string]::IsNullOrWhiteSpace($manifestUrl)) {
+                throw "No release with release-manifest.json found in $GitHubRepo."
+            }
+        }
 
-$resolvedInstallDir = [System.IO.Path]::GetFullPath($InstallDir)
-$binDir = Join-Path $resolvedInstallDir 'bin'
-$cfgDir = Join-Path $resolvedInstallDir 'config'
-$dataDir = Join-Path $resolvedInstallDir 'data'
-$logDir = Join-Path $dataDir 'logs'
-$updateCacheDir = Join-Path $dataDir 'updates\cache'
-$updateBackupDir = Join-Path $dataDir 'updates\backup'
-$updateStateDir = Join-Path $dataDir 'updates\state'
+        Write-Host "[install] Downloading release manifest: $manifestUrl"
+        $manifestPath = Join-Path $tempDir 'release-manifest.json'
+        Invoke-GitHubDownload $manifestUrl $manifestPath
+        $manifest = (Get-Content -Path $manifestPath -Raw -Encoding UTF8) | ConvertFrom-Json
 
-New-Item -ItemType Directory -Force -Path $binDir, $cfgDir, $dataDir, $logDir, $updateCacheDir, $updateBackupDir, $updateStateDir | Out-Null
+        $platNode = $manifest.artifacts.'windows-x86_64'
+        if (-not $platNode -or -not $platNode.control) {
+            throw 'Missing windows-x86_64 control artifact in release-manifest.json.'
+        }
+        $dlUrl = [string]$platNode.control.url
+        $expectedSha = ([string]$platNode.control.sha256).Trim().ToLowerInvariant()
+        if ([string]::IsNullOrWhiteSpace($dlUrl) -or [string]::IsNullOrWhiteSpace($expectedSha)) {
+            throw 'Invalid windows-x86_64 control entry in release-manifest.json.'
+        }
 
-$targetExe = Join-Path $binDir 'taskflow-control.exe'
-if ([System.IO.Path]::GetFullPath($BinaryPath) -ne $targetExe) {
-    Copy-Item -Path $BinaryPath -Destination $targetExe -Force
-}
+        Write-Host "[install] Downloading taskflow-control v$($manifest.version) from GitHub Releases..."
+        $dlExe = Join-Path $tempDir 'taskflow-control.exe'
+        Invoke-GitHubDownload $dlUrl $dlExe
+        $actualSha = (Get-FileHash -Path $dlExe -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actualSha -ne $expectedSha) {
+            throw "SHA256 mismatch for taskflow-control.exe (expected $expectedSha, got $actualSha)."
+        }
+        Write-Host "[install] Verified SHA256: $expectedSha"
+        $BinaryPath = $dlExe
+    } elseif (-not (Test-Path $BinaryPath)) {
+        throw "Could not locate taskflow-control.exe at '$BinaryPath'."
+    } else {
+        $BinaryPath = (Resolve-Path $BinaryPath).Path
+        Write-Host "[install] Using local binary: $BinaryPath"
+    }
 
-$dbPath = Join-Path $dataDir 'taskflow.db'
-$dbUrlToml = Escape-TomlStr("sqlite://$($dbPath.Replace('\', '/'))")
-$cacheToml = Escape-TomlStr($updateCacheDir)
-$backupToml = Escape-TomlStr($updateBackupDir)
-$stateToml = Escape-TomlStr($updateStateDir)
+    if ($AsService -and -not $isAdmin) {
+        throw 'Installing Windows Service requires an elevated Administrator PowerShell prompt. Please re-run as Administrator.'
+    }
 
-$tomlContent = @"
+    $existingSvc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if ($existingSvc -and $existingSvc.Status -ne 'Stopped') {
+        if (-not $isAdmin) {
+            throw "Existing Windows Service '$ServiceName' is running; stopping it requires an elevated Administrator PowerShell prompt."
+        }
+        Write-Host "[install] Stopping existing Windows Service '$ServiceName' before updating binary..."
+        Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
+        try { $existingSvc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15)) } catch {}
+    }
+    Stop-TrackedProcess $pidFile $targetExe
+
+    $logDir = Join-Path $resolvedDataDir 'logs'
+    $updateCacheDir = Join-Path $resolvedDataDir 'updates\cache'
+    $updateBackupDir = Join-Path $resolvedDataDir 'updates\backup'
+    $updateStateDir = Join-Path $resolvedDataDir 'updates\state'
+    New-Item -ItemType Directory -Force -Path $binDir, $cfgDir, $resolvedDataDir, $logDir, $updateCacheDir, $updateBackupDir, $updateStateDir | Out-Null
+
+    if ($isAdmin -or $AsService) {
+        try {
+            $userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            & icacls.exe $resolvedDataDir /grant "*S-1-5-18:(OI)(CI)F" "*${userSid}:(OI)(CI)F" /T /C 2>$null | Out-Null
+        } catch {}
+    }
+
+    if ([StringComparer]::OrdinalIgnoreCase.Compare([System.IO.Path]::GetFullPath($BinaryPath), $targetExe) -ne 0) {
+        Copy-Item -Path $BinaryPath -Destination $targetExe -Force
+    }
+
+    $dbPath = Join-Path $resolvedDataDir 'taskflow.db'
+    $dbUrlToml = Escape-TomlStr ("sqlite://$($dbPath.Replace('\', '/'))")
+    $repoToml = Escape-TomlStr $GitHubRepo
+    $cacheToml = Escape-TomlStr ($updateCacheDir.Replace('\', '/'))
+    $backupToml = Escape-TomlStr ($updateBackupDir.Replace('\', '/'))
+    $stateToml = Escape-TomlStr ($updateStateDir.Replace('\', '/'))
+
+    $extraUpdateLines = ''
+    if (-not [string]::IsNullOrWhiteSpace($ControlAdvertiseUrl)) {
+        $advToml = Escape-TomlStr ($ControlAdvertiseUrl.TrimEnd('/'))
+        $extraUpdateLines += "`r`ncontrol_advertise_url = `"$advToml`""
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Proxy)) {
+        $proxyToml = Escape-TomlStr $Proxy
+        $extraUpdateLines += "`r`nupdate_http_proxy = `"$proxyToml`""
+    }
+
+    $tomlContent = @"
 [application]
 name = "taskflow-control"
 
@@ -100,9 +328,10 @@ enable_ui = true
 
 [modules.control-http.config.update]
 enabled = true
+github_repo = "$repoToml"
 cache_dir = "$cacheToml"
 backup_dir = "$backupToml"
-state_dir = "$stateToml"
+state_dir = "$stateToml"$extraUpdateLines
 
 [messaging]
 default_queue_capacity = 256
@@ -113,65 +342,70 @@ publish_when_full = "reject"
 grace_period_secs = 30
 "@
 
-$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-$tomlPath = Join-Path $cfgDir 'control.toml'
-[System.IO.File]::WriteAllText($tomlPath, $tomlContent, $utf8NoBom)
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $tomlPath = Join-Path $cfgDir 'control.toml'
+    [System.IO.File]::WriteAllText($tomlPath, $tomlContent, $utf8NoBom)
 
-$cmdPath = Join-Path $resolvedInstallDir 'start-control.cmd'
-$cmdBody = "@echo off`r`ncd /d `"$resolvedInstallDir`"`r`n`"$targetExe`" --config `"$tomlPath`"`r`n"
-[System.IO.File]::WriteAllText($cmdPath, $cmdBody, $utf8NoBom)
+    $cmdBody = "@echo off`r`ncd /d `"$resolvedInstallDir`"`r`n`"$targetExe`" --config `"$tomlPath`"`r`n"
+    [System.IO.File]::WriteAllText($cmdPath, $cmdBody, $utf8NoBom)
 
-Write-Host "[install] Configured taskflow-control on 0.0.0.0:$ListenPort"
-Write-Host "[install] Start helper created at: $cmdPath"
+    Write-Host "[install] Configured taskflow-control:"
+    Write-Host "  Binary   : $targetExe"
+    Write-Host "  Config   : $tomlPath"
+    Write-Host "  Data dir : $resolvedDataDir"
+    Write-Host "  Listen   : 0.0.0.0:$ListenPort"
 
-if ($AsService) {
-    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    if (-not $isAdmin) {
-        throw "Installing Windows Service requires an elevated Administrator PowerShell prompt. Please re-run as Administrator."
-    }
-
-    $existingSvc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-    if ($existingSvc) {
-        Write-Host "[install] Stopping and replacing existing Windows Service '$ServiceName'..."
-        if ($existingSvc.Status -ne 'Stopped') {
-            Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
-            $existingSvc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15))
-        }
-        & sc.exe delete $ServiceName | Out-Null
-        Start-Sleep -Seconds 1
-    }
-
-    $binPath = "`"$targetExe`" --config `"$tomlPath`" --service --service-name `"$ServiceName`" --hosting-mode win-service"
-    & sc.exe create $ServiceName binPath= $binPath start= auto DisplayName= "TaskFlow Control Plane" | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to create Windows Service '$ServiceName' (exit $LASTEXITCODE)."
-    }
-    & sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null
-    Start-Service -Name $ServiceName
-    Write-Host "[install] Windows Service '$ServiceName' created and started."
-} elseif ($AutoStart) {
-    Start-Process -FilePath $targetExe -ArgumentList @('--config', $tomlPath) `
-        -WorkingDirectory $resolvedInstallDir `
-        -RedirectStandardOutput (Join-Path $logDir 'control.out.log') `
-        -RedirectStandardError (Join-Path $logDir 'control.err.log') `
-        -WindowStyle Hidden | Out-Null
-}
-
-if ($AsService -or $AutoStart) {
-    $healthy = $false
-    for ($i = 0; $i -lt 30; $i++) {
-        try {
-            $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$ListenPort/healthz" -TimeoutSec 2
-            if ($resp.status -eq 'ok') {
-                $healthy = $true
-                break
+    if ($AsService) {
+        $binPath = "`"$targetExe`" --config `"$tomlPath`" --service --service-name `"$ServiceName`" --hosting-mode win-service"
+        if ($existingSvc) {
+            Write-Host "[install] Updating existing Windows Service '$ServiceName'..."
+            & sc.exe config $ServiceName binPath= $binPath start= auto DisplayName= "TaskFlow Control Plane" | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to update Windows Service '$ServiceName' (exit $LASTEXITCODE)."
             }
-        } catch {}
-        Start-Sleep -Milliseconds 500
-    }
-    if ($healthy) {
-        Write-Host "[install] taskflow-control confirmed healthy at http://127.0.0.1:$ListenPort/healthz."
+        } else {
+            & sc.exe create $ServiceName binPath= $binPath start= auto DisplayName= "TaskFlow Control Plane" | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to create Windows Service '$ServiceName' (exit $LASTEXITCODE)."
+            }
+        }
+        & sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null
+        Start-Service -Name $ServiceName
+        Write-Host "[install] Windows Service '$ServiceName' configured and started."
+    } elseif ($AutoStart) {
+        $proc = Start-Process -FilePath $targetExe -ArgumentList @('--config', "`"$tomlPath`"") `
+            -WorkingDirectory $resolvedInstallDir `
+            -RedirectStandardOutput (Join-Path $logDir 'control.out.log') `
+            -RedirectStandardError (Join-Path $logDir 'control.err.log') `
+            -WindowStyle Hidden -PassThru
+        if ($proc) {
+            [System.IO.File]::WriteAllText($pidFile, [string]$proc.Id, $utf8NoBom)
+        }
+        Write-Host "[install] Started background process (PID $($proc.Id), logs: $logDir)."
     } else {
-        Write-Warning "taskflow-control did not answer /healthz yet; check logs in $logDir."
+        Write-Host "[install] Run `"$cmdPath`" to start taskflow-control."
     }
+
+    if ($AsService -or $AutoStart) {
+        $healthy = $false
+        for ($i = 0; $i -lt 30; $i++) {
+            try {
+                $body = Invoke-DirectGetText "http://127.0.0.1:$ListenPort/healthz" 2000
+                $resp = $body | ConvertFrom-Json
+                if ($resp.status -eq 'ok') {
+                    $healthy = $true
+                    break
+                }
+            } catch {}
+            Start-Sleep -Milliseconds 500
+        }
+        if ($healthy) {
+            Write-Host "[install] Control confirmed healthy at http://127.0.0.1:$ListenPort/healthz"
+            Write-Host "[install] Web Console: http://127.0.0.1:$ListenPort/"
+        } else {
+            Write-Warning "taskflow-control did not answer /healthz yet; check logs in $logDir."
+        }
+    }
+} finally {
+    Remove-Item -Path $tempDir -Recurse -Force -ErrorAction SilentlyContinue
 }
