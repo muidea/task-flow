@@ -173,8 +173,9 @@ mod win_impl {
             .build();
         let outcome = match rt {
             Ok(runtime) => {
+                let handle_raw = handle as usize;
                 let mark_running: ServiceReadyCallback = Box::new(move || {
-                    set_status(handle, SERVICE_RUNNING, NO_ERROR, 0);
+                    set_status(handle_raw as HANDLE, SERVICE_RUNNING, NO_ERROR, 0);
                 });
                 runtime.block_on((pending.runner)(notify, mark_running))
             }
