@@ -39,9 +39,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Windows'
         with:
-          name: taskflow-windows-x64
+          name: taskflow-windows-x86_64
           path: |
-            dist/taskflow-*-windows-x64.zip
+            dist/taskflow-*-windows-x86_64.zip
             dist/SHA256SUMS
       - name: Build and verify Linux bundle
         if: runner.os == 'Linux'
@@ -51,7 +51,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Linux'
         with:
-          name: taskflow-linux-x64
+          name: taskflow-linux-x86_64
           path: |
             dist/taskflow-*-linux-x86_64.tar.gz
             dist/taskflow-*-linux-x86_64.tar.gz.sha256

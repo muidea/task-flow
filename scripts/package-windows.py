@@ -202,7 +202,7 @@ def main() -> None:
             parser.error(f"Missing package input: {source}")
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    package = args.output_dir / f"taskflow-{version}-windows-x64.zip"
+    package = args.output_dir / f"taskflow-{version}-windows-x86_64.zip"
     if package.exists():
         parser.error(
             f"Package already exists: {package}. "
@@ -226,7 +226,7 @@ def main() -> None:
 
     now = datetime.now(timezone.utc)
     metadata = (
-        f"version={version}\nsource_commit={revision}\nplatform=windows-x64\n"
+        f"version={version}\nsource_commit={revision}\nplatform=windows-x86_64\n"
     )
     if args.validation:
         source_files, tree_hash = source_manifest(root)

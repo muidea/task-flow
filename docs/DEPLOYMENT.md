@@ -43,12 +43,12 @@
 
 ### 方式 A：使用独立验证包（开箱即用，推荐快速验收）
 
-若已获取或通过 `./scripts/build-verify-bundle.sh` 构建了 `dist/taskflow-v1.1-verify-linux-x86_64.tar.gz`：
+若已获取或通过 `./scripts/build-verify-bundle.sh` 构建了 `dist/taskflow-<version>-linux-x86_64.tar.gz`（例如 `taskflow-0.2.0-rc.1-linux-x86_64.tar.gz`）：
 
 ```bash
-sha256sum -c taskflow-v1.1-verify-linux-x86_64.tar.gz.sha256
-tar -xzf taskflow-v1.1-verify-linux-x86_64.tar.gz
-cd taskflow-v1.1-verify-linux-x86_64
+sha256sum -c taskflow-<version>-linux-x86_64.tar.gz.sha256
+tar -xzf taskflow-<version>-linux-x86_64.tar.gz
+cd taskflow-<version>-linux-x86_64
 
 # 1. 启动控制面 + node-a + node-b（自动初始化 ./data/demo-repo.git）
 ./scripts/start-cluster.sh
@@ -69,16 +69,16 @@ cd taskflow-v1.1-verify-linux-x86_64
 
 ### Windows x64 平台部署包说明
 
-GitHub Releases / Actions（`.github/workflows/ci.yml` / `.github/workflows/release.yml`）或原生 Windows 构建环境会产出独立安装包 `taskflow-<version>-windows-x64.zip` 与校验清单 `SHA256SUMS`。
+GitHub Releases / Actions（`.github/workflows/ci.yml` / `.github/workflows/release.yml`）或原生 Windows 构建环境会产出独立安装包 `taskflow-<version>-windows-x86_64.zip` 与校验清单 `SHA256SUMS`。
 
 > **前置依赖**：目标 Windows 主机需已安装 **Git for Windows**，并确保命令行执行 `git --version` 可用。
 
 ```powershell
 # 1. 校验压缩包 SHA256（对照 SHA256SUMS）
-Get-FileHash .\taskflow-0.1.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\taskflow-<version>-windows-x86_64.zip -Algorithm SHA256
 
 # 2. 解压并进入部署目录（路径中若含空格请做好引号包裹）
-Expand-Archive -Path .\taskflow-0.1.0-windows-x64.zip -DestinationPath D:\taskflow
+Expand-Archive -Path .\taskflow-<version>-windows-x86_64.zip -DestinationPath D:\taskflow
 cd D:\taskflow\taskflow
 
 # 3. 一键启动演示集群（控制面 :19080 + node-a :19081 + node-b :19082）

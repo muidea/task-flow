@@ -4,7 +4,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DIST_DIR="${REPO_ROOT}/dist"
-PKG_NAME="taskflow-v1.1-verify-linux-x86_64"
+VERSION="$(python3 -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('${REPO_ROOT}/Cargo.toml').read_text(encoding='utf-8'))['workspace']['package']['version'])")"
+PKG_NAME="taskflow-${VERSION}-linux-x86_64"
 PKG_DIR="${DIST_DIR}/${PKG_NAME}"
 TARBALL="${DIST_DIR}/${PKG_NAME}.tar.gz"
 SHA_FILE="${TARBALL}.sha256"
@@ -851,14 +852,14 @@ chmod +x \
   "${PKG_DIR}/scripts/smoke-verify.sh"
 
 cat > "${PKG_DIR}/README_VERIFY.md" <<'EOF'
-# TaskFlow v1.1 独立验证包 (Linux x86_64)
+# TaskFlow v__VERSION__ 独立部署与验证包 (Linux x86_64)
 
-本验证包已预编译 Release 版 `taskflow-control` 与 `taskflow-agent` 二进制、前端静态控制台、本地双节点示例配置及全流程自动化冒烟脚本，无需在目标机配置 Rust 工具链即可完成开箱验收。
+本压缩包已预编译 Release 版 `taskflow-control` 与 `taskflow-agent` 二进制、前端静态控制台、本地双节点示例配置及全流程自动化冒烟脚本，无需在目标机配置 Rust 工具链即可完成开箱验收。
 
 ## 目录结构
 
 ```text
-taskflow-v1.1-verify-linux-x86_64/
+__PKG_NAME__/
 ├── bin/
 │   ├── taskflow-control          # 控制面守护进程 (监听 0.0.0.0:19080，已编译内嵌离线 Web UI)
 │   └── taskflow-agent            # 计算节点代理 (node-a: 19081, node-b: 19082)
@@ -889,9 +890,9 @@ taskflow-v1.1-verify-linux-x86_64/
 ### 1. 解压并校验完整性
 
 ```bash
-sha256sum -c taskflow-v1.1-verify-linux-x86_64.tar.gz.sha256
-tar -xzf taskflow-v1.1-verify-linux-x86_64.tar.gz
-cd taskflow-v1.1-verify-linux-x86_64
+sha256sum -c __PKG_NAME__.tar.gz.sha256
+tar -xzf __PKG_NAME__.tar.gz
+cd __PKG_NAME__
 ```
 
 ### 2. 一键启动演示集群
@@ -936,6 +937,8 @@ cd taskflow-v1.1-verify-linux-x86_64
 rm -rf ./data
 ```
 EOF
+
+sed -i "s|__PKG_NAME__|${PKG_NAME}|g; s|__VERSION__|${VERSION}|g" "${PKG_DIR}/README_VERIFY.md"
 
 echo "[4/5] Generating MANIFEST.txt..."
 GIT_REV="$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown)"

@@ -18,7 +18,7 @@ TaskFlow 是一个**统一任务进展管理与跨计算节点调度迁移平台
 #### Windows (PowerShell)
 
 ```powershell
-Expand-Archive -Path .\taskflow-0.1.0-windows-x64.zip -DestinationPath .\taskflow-win
+Expand-Archive -Path .\taskflow-<version>-windows-x86_64.zip -DestinationPath .\taskflow-win
 cd .\taskflow-win\taskflow
 
 # 启动本地 1 控制端 + 2 节点演示集群（使用 -ExecutionPolicy Bypass 避免默认脚本策略拦截）
@@ -32,8 +32,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\stop-cluster.ps1
 
 ```bash
 # 如从源码本地生成 Linux 验证包可先运行：./scripts/build-verify-bundle.sh
-tar -xzf taskflow-v1.1-verify-linux-x86_64.tar.gz
-cd taskflow-v1.1-verify-linux-x86_64
+tar -xzf taskflow-<version>-linux-x86_64.tar.gz
+cd taskflow-<version>-linux-x86_64
 
 ./scripts/start-cluster.sh   # 启动演示集群
 ./scripts/smoke-verify.sh    # 运行自动化功能体验检查

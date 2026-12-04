@@ -93,11 +93,12 @@ jobs:
       - name: Upload Windows release artifact
         uses: actions/upload-artifact@v4
         with:
-          name: taskflow-windows-x64
+          name: taskflow-windows-x86_64
           path: |
-            dist/taskflow-*.zip
+            dist/taskflow-*-windows-x86_64.zip
             dist/SHA256SUMS
-            dist/taskflow-*-windows-x86_64.exe
+            dist/taskflow-control-windows-x86_64.exe
+            dist/taskflow-agent-windows-x86_64.exe
 
   build-linux:
     runs-on: ubuntu-latest
@@ -136,11 +137,12 @@ jobs:
       - name: Upload Linux release artifact
         uses: actions/upload-artifact@v4
         with:
-          name: taskflow-linux-x64
+          name: taskflow-linux-x86_64
           path: |
             dist/taskflow-*-linux-x86_64.tar.gz
             dist/taskflow-*-linux-x86_64.tar.gz.sha256
-            dist/taskflow-*-linux-x86_64
+            dist/taskflow-control-linux-x86_64
+            dist/taskflow-agent-linux-x86_64
 
   publish-release:
     needs: [build-windows, build-linux]
@@ -169,10 +171,12 @@ jobs:
           fi
 
           mkdir -p upload
-          cp release-assets/taskflow-windows-x64/*.zip upload/
-          cp release-assets/taskflow-windows-x64/taskflow-*-windows-x86_64.exe upload/
-          cp release-assets/taskflow-linux-x64/*.tar.gz upload/
-          cp release-assets/taskflow-linux-x64/taskflow-*-linux-x86_64 upload/
+          cp release-assets/taskflow-windows-x86_64/*.zip upload/
+          cp release-assets/taskflow-windows-x86_64/taskflow-control-windows-x86_64.exe upload/
+          cp release-assets/taskflow-windows-x86_64/taskflow-agent-windows-x86_64.exe upload/
+          cp release-assets/taskflow-linux-x86_64/*.tar.gz upload/
+          cp release-assets/taskflow-linux-x86_64/taskflow-control-linux-x86_64 upload/
+          cp release-assets/taskflow-linux-x86_64/taskflow-agent-linux-x86_64 upload/
           (cd upload && sha256sum *.zip *.tar.gz taskflow-control-* taskflow-agent-* > SHA256SUMS)
 
           python3 - "${{ github.repository }}" "${TAG}" "${VERSION}" "${IS_PRERELEASE}" "${NOTES_PATH}" <<'PYEOF'
