@@ -15,8 +15,9 @@ use taskflow_proto::{
 };
 use taskflow_storage::TaskFlowRepo;
 use taskflow_updater::{
-    RestartTrigger, current_platform, download_and_verify, is_newer_version, sha256_bytes,
-    sha256_file, stage_and_swap_binary,
+    RestartTrigger, build_external_http_client_async, current_platform, download_and_verify,
+    is_newer_version, proxy::normalize_http_proxy_url, sha256_bytes, sha256_file,
+    stage_and_swap_binary,
 };
 use uuid::Uuid;
 
@@ -177,7 +178,6 @@ pub struct UpdateCoordinator {
     pub hosting_mode: HostingMode,
     pub service_name: Option<String>,
     pub restart_trigger: Arc<RestartTrigger>,
-    ext_http: reqwest::Client,
     int_http: reqwest::Client,
 }
 
@@ -188,26 +188,17 @@ impl UpdateCoordinator {
         service_name: Option<String>,
         restart_trigger: Arc<RestartTrigger>,
     ) -> Result<Self, String> {
-        let mut ext_builder = reqwest::Client::builder()
-            .user_agent(concat!("TaskFlow-Control/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(120));
-        if let Some(proxy_url) = config
+        if let Some(proxy_raw) = config
             .update_http_proxy
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let proxy = reqwest::Proxy::all(proxy_url)
-                .map_err(|e| format!("invalid update_http_proxy {proxy_url}: {e}"))?;
-            ext_builder = ext_builder.proxy(proxy);
-        } else if config.github_api_base.starts_with("http://127.0.0.1")
-            || config.github_api_base.starts_with("http://localhost")
-        {
-            ext_builder = ext_builder.no_proxy();
+            let proxy_url = normalize_http_proxy_url(proxy_raw)
+                .ok_or_else(|| format!("invalid update_http_proxy {proxy_raw}"))?;
+            reqwest::Proxy::all(&proxy_url)
+                .map_err(|e| format!("invalid update_http_proxy {proxy_raw}: {e}"))?;
         }
-        let ext_http = ext_builder
-            .build()
-            .map_err(|e| format!("build external update HTTP client failed: {e}"))?;
 
         let int_http = reqwest::Client::builder()
             .no_proxy()
@@ -220,9 +211,19 @@ impl UpdateCoordinator {
             hosting_mode,
             service_name,
             restart_trigger,
-            ext_http,
             int_http,
         })
+    }
+
+    async fn ext_http_for(&self, target_url: &str) -> TaskFlowResult<reqwest::Client> {
+        build_external_http_client_async(
+            self.config.update_http_proxy.clone(),
+            target_url.to_string(),
+            concat!("TaskFlow-Control/", env!("CARGO_PKG_VERSION")),
+            Duration::from_secs(120),
+        )
+        .await
+        .map_err(TaskFlowError::UpdateFailed)
     }
 
     fn effective_include_prereleases(&self, override_opt: Option<bool>) -> bool {
@@ -260,8 +261,9 @@ impl UpdateCoordinator {
             )
         };
 
+        let ext_http = self.ext_http_for(&gh_url).await?;
         let resp = self
-            .apply_github_auth(self.ext_http.get(&gh_url))
+            .apply_github_auth(ext_http.get(&gh_url))
             .send()
             .await
             .map_err(|e| {
@@ -317,8 +319,9 @@ impl UpdateCoordinator {
                 .get("browser_download_url")
                 .and_then(|u| u.as_str())
             {
+                let ext_http = self.ext_http_for(dl_url).await?;
                 let resp = self
-                    .apply_github_auth(self.ext_http.get(dl_url))
+                    .apply_github_auth(ext_http.get(dl_url))
                     .send()
                     .await
                     .map_err(|e| {
@@ -376,16 +379,14 @@ impl UpdateCoordinator {
                 .get("browser_download_url")
                 .and_then(|u| u.as_str())
             {
-                if let Ok(resp) = self
-                    .apply_github_auth(self.ext_http.get(sums_url))
-                    .send()
-                    .await
-                {
-                    if let Ok(txt) = resp.text().await {
-                        for line in txt.lines() {
-                            let mut parts = line.split_whitespace();
-                            if let (Some(hash), Some(name)) = (parts.next(), parts.next()) {
-                                sha_map.insert(name.to_string(), hash.to_ascii_lowercase());
+                if let Ok(ext_http) = self.ext_http_for(sums_url).await {
+                    if let Ok(resp) = self.apply_github_auth(ext_http.get(sums_url)).send().await {
+                        if let Ok(txt) = resp.text().await {
+                            for line in txt.lines() {
+                                let mut parts = line.split_whitespace();
+                                if let (Some(hash), Some(name)) = (parts.next(), parts.next()) {
+                                    sha_map.insert(name.to_string(), hash.to_ascii_lowercase());
+                                }
                             }
                         }
                     }
@@ -630,8 +631,9 @@ impl UpdateCoordinator {
         };
 
         if !already_valid {
+            let ext_http = self.ext_http_for(&entry.url).await?;
             download_and_verify(
-                &self.ext_http,
+                &ext_http,
                 &entry.url,
                 &dest,
                 &entry.sha256,
@@ -1215,5 +1217,143 @@ mod tests {
             ),
             "http://127.0.0.1:19080"
         );
+    }
+
+    #[tokio::test]
+    async fn read_cached_package_current_routes_github_fetch_through_proxy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+
+        let fake_agent_bytes: &'static [u8] = b"fake-cross-platform-agent-binary";
+        let fake_sha = sha256_bytes(fake_agent_bytes);
+        let target_platform = if current_platform() == "linux-x86_64" {
+            "windows-x86_64"
+        } else {
+            "linux-x86_64"
+        };
+        let target_filename = if target_platform == "windows-x86_64" {
+            "taskflow-agent-windows-x86_64.exe"
+        } else {
+            "taskflow-agent-linux-x86_64"
+        };
+        let current_ver = env!("CARGO_PKG_VERSION").to_string();
+
+        let manifest = ReleaseManifest {
+            schema_version: "1.0".into(),
+            repo: "muidea/task-flow".into(),
+            tag: format!("v{current_ver}"),
+            version: current_ver.clone(),
+            prerelease: current_ver.contains('-'),
+            published_at: "2026-12-04T00:00:00Z".into(),
+            notes_url: String::new(),
+            notes_summary: String::new(),
+            min_compatible_control_version: current_ver.clone(),
+            artifacts: BTreeMap::from([(
+                target_platform.to_string(),
+                PlatformArtifacts {
+                    control: None,
+                    agent: Some(ArtifactEntry {
+                        filename: target_filename.into(),
+                        url: format!("http://github-dl.invalid/{target_filename}"),
+                        sha256: fake_sha.clone(),
+                        size_bytes: fake_agent_bytes.len() as u64,
+                    }),
+                },
+            )]),
+        };
+        let manifest_json = serde_json::to_vec(&manifest).unwrap();
+        let release_obj = serde_json::json!({
+            "tag_name": format!("v{current_ver}"),
+            "draft": false,
+            "prerelease": current_ver.contains('-'),
+            "assets": [{
+                "name": "release-manifest.json",
+                "browser_download_url": "http://github-dl.invalid/release-manifest.json"
+            }]
+        });
+        let releases_arr_json = serde_json::to_vec(&serde_json::json!([release_obj])).unwrap();
+        let release_obj_json = serde_json::to_vec(&release_obj).unwrap();
+
+        let srv = tokio::spawn(async move {
+            let mut seen_targets = Vec::new();
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let req_text = String::from_utf8_lossy(&buf);
+                let first_line = req_text.lines().next().unwrap_or("");
+                let target = first_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_string();
+                seen_targets.push(target.clone());
+
+                let (ctype, body): (&str, Vec<u8>) = if target.contains("/releases/latest") {
+                    ("application/json", release_obj_json.clone())
+                } else if target.contains("/releases") {
+                    ("application/json", releases_arr_json.clone())
+                } else if target.ends_with("/release-manifest.json") {
+                    ("application/json", manifest_json.clone())
+                } else if target.ends_with(target_filename) {
+                    ("application/octet-stream", fake_agent_bytes.to_vec())
+                } else {
+                    panic!("unexpected proxied target: {first_line}");
+                };
+
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                sock.write_all(hdr.as_bytes()).await.unwrap();
+                sock.write_all(&body).await.unwrap();
+            }
+            seen_targets
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let cfg = UpdateCoordinatorConfig {
+            github_api_base: "http://github-api.invalid".into(),
+            cache_dir: tmp.path().join("cache").to_string_lossy().to_string(),
+            backup_dir: tmp.path().join("backup").to_string_lossy().to_string(),
+            state_dir: tmp.path().join("state").to_string_lossy().to_string(),
+            update_http_proxy: Some(format!("http://{proxy_addr}")),
+            ..Default::default()
+        };
+        let coord = UpdateCoordinator::new(
+            cfg,
+            HostingMode::Manual,
+            None,
+            Arc::new(RestartTrigger::new()),
+        )
+        .unwrap();
+
+        let pkg = coord
+            .read_cached_package(&repo, "current", target_platform, UpdateRole::Agent)
+            .await
+            .unwrap();
+        assert_eq!(pkg.bytes, fake_agent_bytes);
+        assert_eq!(pkg.sha256, fake_sha);
+        assert_eq!(pkg.version, current_ver);
+
+        let seen = srv.await.unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen[0].starts_with("http://github-api.invalid/repos/muidea/task-flow/releases"));
+        assert_eq!(seen[1], "http://github-dl.invalid/release-manifest.json");
+        assert!(seen[2].ends_with(target_filename));
     }
 }

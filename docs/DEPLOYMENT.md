@@ -109,7 +109,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-control.ps
 | `--version <VER>` | `-Version <VER>` | 空（最新可用版本） | 锁定安装指定 GitHub Release 版本 |
 | `--prerelease` | `-Prerelease` | 关闭（无正式版时自动回退） | 强制允许选择预发布版本 |
 | `--github-repo <OWNER/REPO>` | `-GitHubRepo <OWNER/REPO>` | `muidea/task-flow` | 发布源 GitHub 仓库 |
-| `--proxy <URL>` | `-Proxy <URL>` | 空 | 仅用于 GitHub API/安装包下载代理（并写入 `update_http_proxy`） |
+| `--proxy <URL>` | `-Proxy <URL>` | 自动探测宿主机系统代理 | 手动覆盖 GitHub API/下载代理（留空自动读取环境变量、Windows 系统代理 / 注册表、Linux `/etc/environment`/桌面代理与 WSL 宿主机代理，内网/回环流量自动直连） |
 | `--binary <PATH>` | `-BinaryPath <PATH>` | 自动探测 | 指定本地已有二进制路径（跳过联网下载） |
 | `--systemd` / `--start` | `-AsService` / `-AutoStart` | 仅安装不启动 | 分别注册系统服务或直接后台运行 |
 | `--uninstall` | `-Uninstall` | 关闭 | 卸载服务与可执行文件（默认保留数据目录） |
@@ -205,7 +205,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-agent.ps1 
 | Linux 参数 | Windows 参数 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `--control-url <URL>` | `-ControlUrl <URL>` | 必填（卸载除外） | Control 服务访问地址，如 `http://192.168.10.10:8080` |
-| `--from-control` | `-FromControl` | 关闭（未指定本地包时默认先尝试 Control 再回退 GitHub） | 强制仅从 Control 内网端点下载二进制，禁用 GitHub 回退 |
+| `--from-control` | `-FromControl` | 关闭（未指定本地包时默认先尝试 Control 再回退 GitHub） | 强制仅从 Control 端点下载二进制，禁用 GitHub 回退；Control 拉取并缓存对应平台 Agent 时也会自动使用 Control 宿主机系统代理 |
 | `--install-dir <DIR>` | `-InstallDir <DIR>` | Linux: `/opt/taskflow-agent` 或 `~/.local/taskflow-agent`<br>Win: `C:\taskflow-agent` 或 `%LOCALAPPDATA%\taskflow-agent` | 程序与配置安装根目录 |
 | `--data-dir <DIR>` | `-DataDir <DIR>` | Linux: `<USER_HOME>/.taskflow/agent`<br>Win: `%USERPROFILE%\.taskflow\agent` | 工作区、日志与更新状态根目录 |
 | `--user <USER>` | — | `${SUDO_USER:-$(id -un)}` | Linux 服务与数据目录属主（复用该用户 `~/.ssh` 与 `~/.gitconfig`） |
@@ -217,6 +217,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-agent.ps1 
 | `--max-slots <N>` | `-MaxSlots <N>` | CPU 核数（限制在 `1..64`） | 节点最大并发任务槽位数 |
 | `--tags <T1,T2,...>` | — | `Process,Git-Sync,linux`（Win 内置含 `windows`） | 逗号分隔能力标签，用于调度亲和匹配 |
 | `--version <VER>` / `--prerelease` | `-Version <VER>` / `-Prerelease` | 与 Control 同版本 / 最新可用版本 | 显式锁定安装版本 |
+| `--proxy <URL>` | `-Proxy <URL>` | 自动探测宿主机系统代理 | 手动覆盖下载代理（留空时自动读取宿主机系统代理，用于公网域名访问控制面或 GitHub 下载；局域网/回环 Control 地址默认直连） |
 | `--binary <PATH>` | `-BinaryPath <PATH>` | 自动探测 | 指定本地已有二进制路径 |
 | `--systemd` / `--start` | `-AsService` / `-AutoStart` | 仅安装不启动 | 注册系统服务或后台启动（Win `-AutoStart` 另创建登录自启任务） |
 | `--uninstall` | `-Uninstall` | 关闭 | 卸载服务与可执行文件（默认保留数据目录） |
@@ -372,7 +373,7 @@ python scripts/package-windows.py --binary-dir target/release --validation  # Wi
 | `[modules.control-http.config.update]` | `github_repo` | `"muidea/task-flow"` | GitHub Releases 检查仓库 |
 | `[modules.control-http.config.update]` | `cache_dir` / `backup_dir` / `state_dir` | `<DATA_DIR>/updates/{cache,backup,state}` | 安装包缓存目录、SQLite/二进制备份目录、更新状态目录 |
 | `[modules.control-http.config.update]` | `control_advertise_url` | `None` | 可选覆盖 Control 供远端 Agent 下载升级包的基址 |
-| `[modules.control-http.config.update]` | `update_http_proxy` | `None` | 可选查询 GitHub Releases 的外网代理 |
+| `[modules.control-http.config.update]` | `update_http_proxy` | `None` | 手动覆盖查询 GitHub Releases 的外网代理（留空时自动跟随宿主机系统代理，访问内网/回环地址自动直连） |
 | `[shutdown]` | `grace_period_secs` | `30` | 优雅停机总超时（秒） |
 
 ### 6.2 节点代理配置（`agent.toml`）

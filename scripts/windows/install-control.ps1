@@ -74,26 +74,178 @@ function Invoke-DirectGetText([string]$Uri, [int]$TimeoutMs = 3000) {
     }
 }
 
+function Normalize-HttpProxy([string]$Raw) {
+    if ([string]::IsNullOrWhiteSpace($Raw)) { return '' }
+    $s = $Raw.Trim().Trim('"', "'").Trim()
+    if ([string]::IsNullOrWhiteSpace($s)) { return '' }
+    if ($s -match '^(?i)(https?)://') {
+        return $s.TrimEnd('/')
+    }
+    if ($s -match '://') {
+        return ''
+    }
+    return ('http://' + $s.TrimEnd('/'))
+}
+
+function Parse-WindowsProxyServer([string]$Raw) {
+    if ([string]::IsNullOrWhiteSpace($Raw)) { return '' }
+    $t = $Raw.Trim()
+    if (-not $t.Contains('=')) {
+        return (Normalize-HttpProxy $t)
+    }
+    $httpVal = ''
+    $httpsVal = ''
+    foreach ($part in ($t -split '[;,]')) {
+        $kv = $part.Trim().Split('=', 2)
+        if ($kv.Count -ne 2) { continue }
+        $k = $kv[0].Trim().ToLowerInvariant()
+        if ($k -eq 'https' -and [string]::IsNullOrWhiteSpace($httpsVal)) {
+            $httpsVal = Normalize-HttpProxy $kv[1]
+        } elseif ($k -eq 'http' -and [string]::IsNullOrWhiteSpace($httpVal)) {
+            $httpVal = Normalize-HttpProxy $kv[1]
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($httpsVal)) { return $httpsVal }
+    return $httpVal
+}
+
+function Test-ProxyBypassHost([string]$TargetHost, [string]$BypassList) {
+    if ([string]::IsNullOrWhiteSpace($TargetHost) -or [string]::IsNullOrWhiteSpace($BypassList)) { return $false }
+    $h = $TargetHost.Trim().Trim('[', ']').ToLowerInvariant()
+    foreach ($rawEntry in ($BypassList -split '[,;]')) {
+        $entry = $rawEntry.Trim().ToLowerInvariant()
+        if ([string]::IsNullOrWhiteSpace($entry)) { continue }
+        if ($entry -eq '*') { return $true }
+        if ($entry -eq '<local>') {
+            if (-not $h.Contains('.') -or $h -eq 'localhost') { return $true }
+            $ip = $null
+            if ([System.Net.IPAddress]::TryParse($h, [ref]$ip)) {
+                if ([System.Net.IPAddress]::IsLoopback($ip)) { return $true }
+                $bytes = $ip.GetAddressBytes()
+                if ($bytes.Length -eq 4 -and ($bytes[0] -eq 10 -or $bytes[0] -eq 127 -or ($bytes[0] -eq 192 -and $bytes[1] -eq 168) -or ($bytes[0] -eq 169 -and $bytes[1] -eq 254) -or ($bytes[0] -eq 172 -and $bytes[1] -ge 16 -and $bytes[1] -le 31))) {
+                    return $true
+                }
+            }
+            continue
+        }
+        $eh = if ($entry -match '^(.*):(\d+)$') { $Matches[1] } else { $entry }
+        if ($eh.EndsWith('.*')) {
+            $pfx = $eh.Substring(0, $eh.Length - 2)
+            if ($h.StartsWith($pfx + '.')) { return $true }
+            continue
+        }
+        if ($eh.EndsWith('*')) {
+            $pfx = $eh.Substring(0, $eh.Length - 1)
+            if (-not [string]::IsNullOrWhiteSpace($pfx) -and $h.StartsWith($pfx)) { return $true }
+            continue
+        }
+        if ($eh.StartsWith('*.')) {
+            $sfx = $eh.Substring(2)
+            if ($h -eq $sfx -or $h.EndsWith('.' + $sfx)) { return $true }
+            continue
+        }
+        if ($eh.StartsWith('.')) {
+            $sfx = $eh.Substring(1)
+            if ($h -eq $sfx -or $h.EndsWith('.' + $sfx)) { return $true }
+            continue
+        }
+        if ($h -eq $eh) { return $true }
+    }
+    return $false
+}
+
+function Get-HostSystemProxy([string]$TargetUrl = 'https://api.github.com') {
+    $targetHost = ''
+    $targetUri = $null
+    try {
+        $targetUri = [Uri]$TargetUrl
+        $targetHost = $targetUri.Host.Trim('[', ']').ToLowerInvariant()
+    } catch {}
+    foreach ($npKey in @('NO_PROXY', 'no_proxy')) {
+        $bp = [Environment]::GetEnvironmentVariable($npKey)
+        if (-not [string]::IsNullOrWhiteSpace($bp) -and (Test-ProxyBypassHost $targetHost $bp)) {
+            return ''
+        }
+    }
+    foreach ($k in @('HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy')) {
+        $v = [Environment]::GetEnvironmentVariable($k)
+        $norm = Normalize-HttpProxy $v
+        if (-not [string]::IsNullOrWhiteSpace($norm)) {
+            return $norm
+        }
+    }
+    $usedSysWebProxy = $false
+    try {
+        if ($targetUri) {
+            $sysProxy = [System.Net.WebRequest]::GetSystemWebProxy()
+            if ($sysProxy) {
+                $usedSysWebProxy = $true
+                if ($sysProxy.IsBypassed($targetUri)) {
+                    return ''
+                }
+                $proxyUri = $sysProxy.GetProxy($targetUri)
+                if ($proxyUri -and ($proxyUri.AbsoluteUri -ne $targetUri.AbsoluteUri) -and ($proxyUri.Scheme -in @('http', 'https'))) {
+                    return $proxyUri.AbsoluteUri.TrimEnd('/')
+                }
+            }
+        }
+    } catch {}
+    if (-not $usedSysWebProxy) {
+        try {
+            $inet = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
+            if ($inet -and $inet.ProxyEnable -eq 1 -and $inet.ProxyServer) {
+                if ($inet.ProxyOverride -and (Test-ProxyBypassHost $targetHost ([string]$inet.ProxyOverride))) {
+                    return ''
+                }
+                $parsed = Parse-WindowsProxyServer ([string]$inet.ProxyServer)
+                if (-not [string]::IsNullOrWhiteSpace($parsed)) {
+                    return $parsed
+                }
+            }
+        } catch {}
+    }
+    return ''
+}
+
+$script:EffectiveProxy = ''
+$script:AutoDetectedProxy = $false
+$script:GitHubProxyResolved = $false
+
+function Initialize-GitHubProxy {
+    if ($script:GitHubProxyResolved) { return }
+    $script:GitHubProxyResolved = $true
+    if (-not [string]::IsNullOrWhiteSpace($Proxy)) {
+        $script:EffectiveProxy = Normalize-HttpProxy $Proxy
+    } else {
+        $script:EffectiveProxy = Get-HostSystemProxy
+        if (-not [string]::IsNullOrWhiteSpace($script:EffectiveProxy)) {
+            $script:AutoDetectedProxy = $true
+        }
+    }
+}
+
 function Invoke-GitHubJson([string]$Uri) {
+    Initialize-GitHubProxy
     $params = @{
         Uri     = $Uri
         Headers = @{ 'Accept' = 'application/vnd.github+json'; 'User-Agent' = 'taskflow-installer' }
     }
-    if (-not [string]::IsNullOrWhiteSpace($Proxy)) {
-        $params['Proxy'] = $Proxy
+    if (-not [string]::IsNullOrWhiteSpace($script:EffectiveProxy)) {
+        $params['Proxy'] = $script:EffectiveProxy
     }
     return Invoke-RestMethod @params
 }
 
 function Invoke-GitHubDownload([string]$Uri, [string]$OutFile) {
+    Initialize-GitHubProxy
     $params = @{
         Uri             = $Uri
         OutFile         = $OutFile
         Headers         = @{ 'User-Agent' = 'taskflow-installer' }
         UseBasicParsing = $true
     }
-    if (-not [string]::IsNullOrWhiteSpace($Proxy)) {
-        $params['Proxy'] = $Proxy
+    if (-not [string]::IsNullOrWhiteSpace($script:EffectiveProxy)) {
+        $params['Proxy'] = $script:EffectiveProxy
     }
     Invoke-WebRequest @params | Out-Null
 }
@@ -173,6 +325,10 @@ $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("tf-ctrl-install-" + [Gu
 New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
 try {
     if ([string]::IsNullOrWhiteSpace($BinaryPath)) {
+        Initialize-GitHubProxy
+        if ($script:AutoDetectedProxy -and -not [string]::IsNullOrWhiteSpace($script:EffectiveProxy)) {
+            Write-Host "[install] Auto-detected host system proxy for GitHub downloads: $($script:EffectiveProxy)"
+        }
         $manifestUrl = ''
         if (-not [string]::IsNullOrWhiteSpace($Version)) {
             $cleanVer = $Version.TrimStart('v', 'V')

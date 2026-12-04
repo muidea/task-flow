@@ -71,10 +71,196 @@ abspath() {
   fi
 }
 
+normalize_http_proxy() {
+  local raw="${1:-}"
+  raw="$(printf '%s' "${raw}" | tr -d '\r' | sed -E 's/^[[:space:]]+|[[:space:]]+$//g; s/^["'\'']|["'\'']$//g')"
+  [[ -n "${raw}" ]] || return 1
+  case "${raw}" in
+    http://*|https://*|HTTP://*|HTTPS://*)
+      printf '%s' "${raw%/}"
+      return 0
+      ;;
+    *://*)
+      # Skip non-HTTP(S) schemes such as socks5:// unless explicit.
+      return 1
+      ;;
+    *)
+      printf 'http://%s' "${raw%/}"
+      return 0
+      ;;
+  esac
+}
+
+tcp_port_reachable() {
+  local host="$1"
+  local port="$2"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "${host}" "${port}" <<'PYEOF'
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(0.25)
+try:
+    sys.exit(0 if s.connect_ex((sys.argv[1], int(sys.argv[2]))) == 0 else 1)
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+PYEOF
+    return $?
+  fi
+  return 1
+}
+
+trim_ws() {
+  printf '%s' "${1:-}" | tr -d '\r' | sed -E 's/^[[:space:]]+|[[:space:]]+$//g'
+}
+
+proxy_loopback_usable() {
+  local norm="$1"
+  local hp host port
+  hp="${norm#*://}"
+  hp="${hp##*@}"
+  hp="${hp%%/*}"
+  if [[ "${hp}" == \[*\]* ]]; then
+    host="${hp#\[}"
+    host="${host%%\]*}"
+    port="${hp#*\]:}"
+    [[ "${port}" != "${hp}" && -n "${port}" ]] || port="8080"
+  else
+    host="${hp%%:*}"
+    port="${hp##*:}"
+    [[ "${port}" != "${hp}" && -n "${port}" ]] || port="8080"
+  fi
+  if [[ "${host}" == "127.0.0.1" || "${host}" == "localhost" || "${host}" == "::1" ]]; then
+    tcp_port_reachable "127.0.0.1" "${port}" || tcp_port_reachable "::1" "${port}"
+    return $?
+  fi
+  return 0
+}
+
+parse_win_proxy_server() {
+  local raw
+  raw="$(trim_ws "${1:-}")"
+  [[ -n "${raw}" ]] || return 1
+  if [[ "${raw}" != *=* ]]; then
+    normalize_http_proxy "${raw}"
+    return $?
+  fi
+  local candidate=""
+  candidate="$(printf '%s' "${raw}" | tr ';,' '\n' | awk -F= 'tolower($1)=="https"{print $2; exit}')"
+  if [[ -z "${candidate}" ]]; then
+    candidate="$(printf '%s' "${raw}" | tr ';,' '\n' | awk -F= 'tolower($1)=="http"{print $2; exit}')"
+  fi
+  [[ -n "${candidate}" ]] && normalize_http_proxy "${candidate}"
+}
+
+detect_system_proxy() {
+  local k v norm
+  for k in HTTPS_PROXY https_proxy HTTP_PROXY http_proxy ALL_PROXY all_proxy; do
+    v="${!k:-}"
+    if norm="$(normalize_http_proxy "${v}" 2>/dev/null)"; then
+      printf '%s' "${norm}"
+      return 0
+    fi
+  done
+
+  if [[ -r /etc/environment ]]; then
+    for k in HTTPS_PROXY https_proxy HTTP_PROXY http_proxy ALL_PROXY all_proxy; do
+      v="$(grep -E "^[[:space:]]*(export[[:space:]]+)?${k}=" /etc/environment 2>/dev/null | head -n1 | cut -d= -f2- || true)"
+      if norm="$(normalize_http_proxy "${v}" 2>/dev/null)"; then
+        printf '%s' "${norm}"
+        return 0
+      fi
+    done
+  fi
+
+  local kio_file="${USER_HOME:-${HOME:-}}/.config/kioslaverc"
+  if [[ -r "${kio_file}" ]]; then
+    local ptype
+    ptype="$(trim_ws "$(grep -E '^[[:space:]]*ProxyType=' "${kio_file}" 2>/dev/null | head -n1 | cut -d= -f2- || true)")"
+    if [[ "${ptype}" == "1" ]]; then
+      for k in httpsProxy httpProxy; do
+        v="$(grep -E "^[[:space:]]*${k}=" "${kio_file}" 2>/dev/null | head -n1 | cut -d= -f2- || true)"
+        if norm="$(normalize_http_proxy "${v}" 2>/dev/null)" && proxy_loopback_usable "${norm}"; then
+          printf '%s' "${norm}"
+          return 0
+        fi
+      done
+    fi
+  fi
+
+  if command -v gsettings >/dev/null 2>&1; then
+    local gmode="" ghost="" gport=""
+    if [[ "${EUID}" -eq 0 && -n "${RUN_USER:-}" && "${RUN_USER}" != "root" ]] && command -v runuser >/dev/null 2>&1; then
+      gmode="$(runuser -u "${RUN_USER}" -- gsettings get org.gnome.system.proxy mode 2>/dev/null | tr -d "'" || true)"
+      if [[ "${gmode}" == "manual" ]]; then
+        ghost="$(runuser -u "${RUN_USER}" -- gsettings get org.gnome.system.proxy.https host 2>/dev/null | tr -d "'" || true)"
+        gport="$(runuser -u "${RUN_USER}" -- gsettings get org.gnome.system.proxy.https port 2>/dev/null || true)"
+        if [[ -z "${ghost}" || "${gport}" == "0" || -z "${gport}" ]]; then
+          ghost="$(runuser -u "${RUN_USER}" -- gsettings get org.gnome.system.proxy.http host 2>/dev/null | tr -d "'" || true)"
+          gport="$(runuser -u "${RUN_USER}" -- gsettings get org.gnome.system.proxy.http port 2>/dev/null || true)"
+        fi
+      fi
+    else
+      gmode="$(gsettings get org.gnome.system.proxy mode 2>/dev/null | tr -d "'" || true)"
+      if [[ "${gmode}" == "manual" ]]; then
+        ghost="$(gsettings get org.gnome.system.proxy.https host 2>/dev/null | tr -d "'" || true)"
+        gport="$(gsettings get org.gnome.system.proxy.https port 2>/dev/null || true)"
+        if [[ -z "${ghost}" || "${gport}" == "0" || -z "${gport}" ]]; then
+          ghost="$(gsettings get org.gnome.system.proxy.http host 2>/dev/null | tr -d "'" || true)"
+          gport="$(gsettings get org.gnome.system.proxy.http port 2>/dev/null || true)"
+        fi
+      fi
+    fi
+    if [[ -n "${ghost}" && -n "${gport}" && "${gport}" != "0" ]]; then
+      local gnorm="http://${ghost}:${gport}"
+      if proxy_loopback_usable "${gnorm}"; then
+        printf '%s' "${gnorm}"
+        return 0
+      fi
+    fi
+  fi
+
+  if [[ -x /mnt/c/Windows/System32/reg.exe ]] && grep -qiE 'microsoft|wsl' /proc/sys/kernel/osrelease /proc/version 2>/dev/null; then
+    local reg_out penable pserver
+    reg_out="$(/mnt/c/Windows/System32/reg.exe query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings' 2>/dev/null | tr -d '\r' || true)"
+    penable="$(printf '%s\n' "${reg_out}" | awk '$1=="ProxyEnable"{print tolower($3); exit}' || true)"
+    if [[ "${penable}" == "0x1" || "${penable}" == "1" ]]; then
+      pserver="$(printf '%s\n' "${reg_out}" | awk '$1=="ProxyServer"{ $1=""; $2=""; sub(/^[[:space:]]+/, ""); print; exit }' || true)"
+      if norm="$(parse_win_proxy_server "${pserver}" 2>/dev/null)"; then
+        local hp host port gw
+        hp="${norm#*://}"
+        hp="${hp##*@}"
+        hp="${hp%%/*}"
+        host="${hp%%:*}"
+        port="${hp##*:}"
+        if [[ "${port}" == "${hp}" || -z "${port}" ]]; then port="8080"; fi
+        if [[ "${host}" == "127.0.0.1" || "${host}" == "localhost" ]]; then
+          if tcp_port_reachable "127.0.0.1" "${port}"; then
+            printf 'http://127.0.0.1:%s' "${port}"
+            return 0
+          fi
+          gw="$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}' || true)"
+          if [[ -n "${gw}" ]] && tcp_port_reachable "${gw}" "${port}"; then
+            printf 'http://%s:%s' "${gw}" "${port}"
+            return 0
+          fi
+        else
+          printf '%s' "${norm}"
+          return 0
+        fi
+      fi
+    fi
+  fi
+
+  return 0
+}
+
 curl_github() {
   local args=(-fsSL -H "Accept: application/vnd.github+json" -H "User-Agent: taskflow-installer")
-  if [[ -n "${PROXY_URL}" ]]; then
-    args+=(--proxy "${PROXY_URL}")
+  local eff="${EFFECTIVE_PROXY:-${PROXY_URL:-}}"
+  if [[ -n "${eff}" ]]; then
+    args+=(--proxy "${eff}")
   fi
   curl "${args[@]}" "$@"
 }
@@ -83,8 +269,9 @@ curl_github_status() {
   local url="$1"
   local out_file="$2"
   local args=(-sSL -o "${out_file}" -w '%{http_code}' -H "Accept: application/vnd.github+json" -H "User-Agent: taskflow-installer")
-  if [[ -n "${PROXY_URL}" ]]; then
-    args+=(--proxy "${PROXY_URL}")
+  local eff="${EFFECTIVE_PROXY:-${PROXY_URL:-}}"
+  if [[ -n "${eff}" ]]; then
+    args+=(--proxy "${eff}")
   fi
   curl "${args[@]}" "${url}" || echo "000"
 }
@@ -281,6 +468,15 @@ if [[ -z "${BINARY_PATH}" && -z "${VERSION}" && -n "${SCRIPT_PATH}" && -f "${SCR
 fi
 
 if [[ -z "${BINARY_PATH}" ]]; then
+  EFFECTIVE_PROXY=""
+  if [[ -n "${PROXY_URL}" ]]; then
+    EFFECTIVE_PROXY="$(normalize_http_proxy "${PROXY_URL}" || printf '%s' "${PROXY_URL}")"
+  else
+    EFFECTIVE_PROXY="$(detect_system_proxy || true)"
+    if [[ -n "${EFFECTIVE_PROXY}" ]]; then
+      echo "[install] Auto-detected host system proxy for GitHub downloads: ${EFFECTIVE_PROXY}"
+    fi
+  fi
   REL_JSON="${TMP_DIR}/release.json"
   MANIFEST_JSON="${TMP_DIR}/release-manifest.json"
   MANIFEST_URL=""

@@ -291,6 +291,28 @@ function normalizeUserPath(val) {
   return sanitizeCliValue(s);
 }
 
+function isPrivateOrLoopbackUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || '').trim());
+    const host = (parsed.hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+    if (!host || host === 'localhost' || host === '::1' || host.endsWith('.local') || host.endsWith('.localhost')) {
+      return true;
+    }
+    const m = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+    if (m) {
+      const a = Number(m[1]);
+      const b = Number(m[2]);
+      if (a === 10 || a === 127) return true;
+      if (a === 169 && b === 254) return true;
+      if (a === 192 && b === 168) return true;
+      if (a === 172 && b >= 16 && b <= 31) return true;
+    }
+    return false;
+  } catch {
+    return /^https?:\/\/(127\.|localhost|\[::1\]|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/i.test(String(rawUrl || '').trim());
+  }
+}
+
 function updateOnboardCommandPreview() {
   const ctrlInput = document.getElementById('ob-control-url');
   const rawControlUrl = (ctrlInput?.value || '').trim().replace(/\/+$/, '');
@@ -358,7 +380,8 @@ function updateOnboardCommandPreview() {
     const sudoPrefix = runMode === 'service' ? 'sudo ' : '';
     let head = `${sudoPrefix}bash ./scripts/install-agent.sh`;
     if (deploySource === 'intranet') {
-      head = `curl -fsSL "${controlUrl}/install/agent.sh" | ${sudoPrefix}bash -s --`;
+      const noproxyFlag = isPrivateOrLoopbackUrl(controlUrl) ? "--noproxy '*' " : '';
+      head = `curl ${noproxyFlag}-fsSL "${controlUrl}/install/agent.sh" | ${sudoPrefix}bash -s --`;
     } else if (deploySource === 'online') {
       head = `curl -fsSL https://raw.githubusercontent.com/muidea/task-flow/master/scripts/install-agent.sh | ${sudoPrefix}bash -s --`;
     }
@@ -431,7 +454,8 @@ function buildNodeUninstallCommand({
       ? `"${cleanCtrl}/uninstall/${role}.sh"`
       : `https://raw.githubusercontent.com/muidea/task-flow/master/scripts/uninstall-${role}.sh`;
   const bashPart = args.length > 0 ? `${sudoPrefix}bash -s --` : `${sudoPrefix}bash`;
-  return [`curl -fsSL ${url} | ${bashPart}`, ...args].join(" \\\n");
+  const noproxyFlag = source === 'intranet' && isPrivateOrLoopbackUrl(cleanCtrl) ? "--noproxy '*' " : '';
+  return [`curl ${noproxyFlag}-fsSL ${url} | ${bashPart}`, ...args].join(" \\\n");
 }
 
 function updateUninstallCommandPreview() {

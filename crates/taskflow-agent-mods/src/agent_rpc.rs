@@ -32,7 +32,9 @@ use taskflow_proto::{
         AGENT_WORKSPACE_GC, AGENT_WORKSPACE_PREFETCH,
     },
 };
-use taskflow_updater::{RestartTrigger, download_and_verify, stage_and_swap_binary};
+use taskflow_updater::{
+    RestartTrigger, build_external_http_client_async, download_and_verify, stage_and_swap_binary,
+};
 use tokio::net::TcpSocket;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -479,17 +481,14 @@ async fn post_upgrade(
         .into());
     }
 
-    let mut client_builder = reqwest::Client::builder().timeout(Duration::from_secs(180));
-    if let Some(ref proxy_url) = s.update_http_proxy {
-        if let Ok(proxy) = reqwest::Proxy::all(proxy_url) {
-            client_builder = client_builder.proxy(proxy);
-        }
-    } else {
-        client_builder = client_builder.no_proxy();
-    }
-    let http = client_builder
-        .build()
-        .map_err(|e| TaskFlowError::UpdateFailed(format!("build download client failed: {e}")))?;
+    let http = build_external_http_client_async(
+        s.update_http_proxy.clone(),
+        req.package_url.clone(),
+        concat!("TaskFlow-Agent/", env!("CARGO_PKG_VERSION")),
+        Duration::from_secs(180),
+    )
+    .await
+    .map_err(TaskFlowError::UpdateFailed)?;
 
     let staged_name = if cfg!(windows) {
         format!("taskflow-agent-{}.exe.staged", req.target_version)

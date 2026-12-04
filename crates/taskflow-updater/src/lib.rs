@@ -1,4 +1,9 @@
+pub mod proxy;
 pub mod win_service;
+
+pub use proxy::{
+    build_external_http_client, build_external_http_client_async, resolve_outbound_proxy,
+};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
