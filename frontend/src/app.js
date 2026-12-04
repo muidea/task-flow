@@ -122,6 +122,8 @@ const state = {
   sidebarCollapsed: false,
   onboardTab: 'auto',
   osCmdMode: 'windows',
+  unOsMode: 'windows',
+  hostUninstallPurge: false,
   openHostNodeId: null,
   updateStatus: null,
   updateDrawerOpen: false,
@@ -245,6 +247,10 @@ function initOnboardControlUrlIfEmpty() {
   const ctrlInput = document.getElementById('ob-control-url');
   if (ctrlInput && !ctrlInput.value.trim()) {
     ctrlInput.value = defaultControlOrigin();
+  }
+  const unCtrlInput = document.getElementById('un-control-url');
+  if (unCtrlInput && !unCtrlInput.value.trim()) {
+    unCtrlInput.value = defaultControlOrigin();
   }
 }
 
@@ -374,6 +380,86 @@ function updateOnboardCommandPreview() {
   }
 
   const pre = document.getElementById('ob-cmd-preview');
+  if (pre) pre.textContent = cmd;
+}
+
+function buildNodeUninstallCommand({
+  role = 'agent',
+  source = 'intranet',
+  osMode = 'windows',
+  controlUrl = '',
+  nodeId = '',
+  deregister = true,
+  purge = false,
+  useSudo = true,
+}) {
+  const cleanCtrl = sanitizeCliValue(String(controlUrl || '').trim().replace(/\/+$/, '') || defaultControlOrigin());
+  const cleanNodeId = sanitizeCliValue(String(nodeId || '').trim());
+  const isAgent = role === 'agent';
+
+  if (osMode === 'windows') {
+    let head = `powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\uninstall-${role}.ps1`;
+    if (source === 'intranet') {
+      head = `& ([scriptblock]::Create((irm "${cleanCtrl}/uninstall/${role}.ps1")))`;
+    } else if (source === 'online') {
+      head = `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/muidea/task-flow/master/scripts/windows/uninstall-${role}.ps1)))`;
+    }
+    const parts = [
+      head,
+      isAgent && deregister ? `  -ControlUrl "${cleanCtrl}"` : null,
+      isAgent && cleanNodeId ? `  -NodeId "${cleanNodeId}"` : null,
+      isAgent && deregister ? '  -Deregister' : null,
+      purge ? '  -Purge' : null,
+    ].filter(Boolean);
+    return parts.join(" `\n");
+  }
+
+  const sudoPrefix = useSudo ? 'sudo ' : '';
+  const args = [
+    isAgent && deregister ? `  --control-url "${cleanCtrl}"` : null,
+    isAgent && cleanNodeId ? `  --node-id "${cleanNodeId}"` : null,
+    isAgent && deregister ? '  --deregister' : null,
+    purge ? '  --purge' : null,
+  ].filter(Boolean);
+
+  if (source === 'local') {
+    const head = `${sudoPrefix}bash ./scripts/uninstall-${role}.sh`;
+    return [head, ...args].join(" \\\n");
+  }
+  const url =
+    source === 'intranet'
+      ? `"${cleanCtrl}/uninstall/${role}.sh"`
+      : `https://raw.githubusercontent.com/muidea/task-flow/master/scripts/uninstall-${role}.sh`;
+  const bashPart = args.length > 0 ? `${sudoPrefix}bash -s --` : `${sudoPrefix}bash`;
+  return [`curl -fsSL ${url} | ${bashPart}`, ...args].join(" \\\n");
+}
+
+function updateUninstallCommandPreview() {
+  const role = document.getElementById('un-role')?.value || 'agent';
+  const source = document.getElementById('un-source')?.value || 'intranet';
+  const ctrlEl = document.getElementById('un-control-url');
+  const nodeIdEl = document.getElementById('un-node-id');
+  const deregEl = document.getElementById('un-deregister');
+  const purgeEl = document.getElementById('un-purge');
+
+  const isAgent = role === 'agent';
+  if (nodeIdEl) nodeIdEl.disabled = !isAgent;
+  if (deregEl) deregEl.disabled = !isAgent;
+  if (ctrlEl) {
+    ctrlEl.disabled = source !== 'intranet' && (!isAgent || !deregEl?.checked);
+  }
+
+  const cmd = buildNodeUninstallCommand({
+    role,
+    source,
+    osMode: state.unOsMode,
+    controlUrl: ctrlEl?.value || defaultControlOrigin(),
+    nodeId: nodeIdEl?.value || '',
+    deregister: Boolean(deregEl?.checked),
+    purge: Boolean(purgeEl?.checked),
+    useSudo: true,
+  });
+  const pre = document.getElementById('un-cmd-preview');
   if (pre) pre.textContent = cmd;
 }
 
@@ -940,6 +1026,19 @@ function renderHostDrawer(nodeId) {
     ? hi.ip_addresses.map(ip => `<span class="badge-mono px-2 py-0.5 rounded bg-white border border-slate-200">${esc(ip)}</span>`).join(' ')
     : '<span class="text-slate-400">暂未采集到非回环 IPv4 地址</span>';
 
+  const isWinNode = String(hi.os_family || '').trim().toLowerCase() === 'windows';
+  const isSystemdNode = String(hi.hosting_mode || '').trim().toUpperCase() === 'SYSTEMD';
+  const uninstallCmd = buildNodeUninstallCommand({
+    role: 'agent',
+    source: 'intranet',
+    osMode: isWinNode ? 'windows' : 'linux',
+    controlUrl: defaultControlOrigin(),
+    nodeId: node.node_id,
+    deregister: true,
+    purge: state.hostUninstallPurge,
+    useSudo: isSystemdNode,
+  });
+
   document.getElementById('host-drawer-body').innerHTML = `
     <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2.5">
       <div class="font-bold text-slate-800 flex items-center justify-between">
@@ -1017,6 +1116,20 @@ function renderHostDrawer(nodeId) {
           ${(node.capability_tags || []).map(t => `<span class="px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-700">${esc(t)}</span>`).join('') || '<span class="text-slate-400">无标签</span>'}
         </div>
       </div>
+    </div>
+
+    <div class="p-3.5 rounded-xl border border-rose-200 bg-rose-50/40 space-y-2">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="font-bold text-slate-800">一键卸载该节点</span>
+        <div class="flex items-center gap-3">
+          <label class="flex items-center gap-1.5 text-[11px] text-rose-700 cursor-pointer">
+            <input data-action="toggle-host-uninstall-purge" type="checkbox" ${state.hostUninstallPurge ? 'checked' : ''} class="rounded border-rose-300" />
+            <span>清理配置与数据目录</span>
+          </label>
+          <button data-action="copy-host-uninstall" type="button" class="px-2.5 py-1 rounded-lg border border-rose-200 bg-white text-rose-700 hover:bg-rose-50 text-[11px] font-semibold">复制卸载命令</button>
+        </div>
+      </div>
+      <pre id="host-uninstall-cmd" class="bg-slate-900 text-slate-100 p-2.5 rounded-lg font-mono text-[11px] leading-relaxed overflow-x-auto whitespace-pre-wrap break-all">${esc(uninstallCmd)}</pre>
     </div>
   `;
 }
@@ -1310,6 +1423,7 @@ document.getElementById('open-create-task-btn')?.addEventListener('click', () =>
 document.getElementById('open-create-node-btn')?.addEventListener('click', () => {
   initOnboardControlUrlIfEmpty();
   updateOnboardCommandPreview();
+  updateUninstallCommandPreview();
   openModal('create-node-modal');
 });
 
@@ -1339,7 +1453,38 @@ document.querySelectorAll('.onboard-tab-btn').forEach(btn => {
     });
     document.getElementById('onboard-auto-panel')?.classList.toggle('hidden', state.onboardTab !== 'auto');
     document.getElementById('new-node-form')?.classList.toggle('hidden', state.onboardTab !== 'manual');
+    document.getElementById('onboard-uninstall-panel')?.classList.toggle('hidden', state.onboardTab !== 'uninstall');
+    if (state.onboardTab === 'uninstall') {
+      updateUninstallCommandPreview();
+    }
   });
+});
+
+document.querySelectorAll('.un-os-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    state.unOsMode = btn.dataset.unOs;
+    document.querySelectorAll('.un-os-btn').forEach(b => {
+      const active = b === btn;
+      b.className = active
+        ? 'un-os-btn px-2.5 py-1 rounded-md font-semibold bg-white text-slate-900 shadow-sm'
+        : 'un-os-btn px-2.5 py-1 rounded-md font-semibold text-slate-600';
+    });
+    updateUninstallCommandPreview();
+  });
+});
+
+['un-role', 'un-source', 'un-control-url', 'un-node-id', 'un-deregister', 'un-purge'].forEach(id => {
+  const el = document.getElementById(id);
+  el?.addEventListener('input', updateUninstallCommandPreview);
+  el?.addEventListener('change', updateUninstallCommandPreview);
+});
+
+document.getElementById('un-copy-btn')?.addEventListener('click', () => {
+  const text = document.getElementById('un-cmd-preview')?.textContent || '';
+  copyTextWithFallback(text).then(
+    () => toast('已复制卸载命令到剪贴板'),
+    () => toast('复制失败，请手动选中命令复制', true)
+  );
 });
 
 document.querySelectorAll('.os-mode-btn').forEach(btn => {
@@ -1443,6 +1588,12 @@ document.addEventListener('click', async e => {
       await refreshData();
     } else if (action === 'open-update-drawer') {
       openUpdateDrawer();
+    } else if (action === 'copy-host-uninstall') {
+      const text = document.getElementById('host-uninstall-cmd')?.textContent || '';
+      copyTextWithFallback(text).then(
+        () => toast('已复制节点卸载命令到剪贴板'),
+        () => toast('复制失败，请手动选中命令复制', true)
+      );
     }
   } catch (err) {
     toast(err.message, true);
@@ -1453,6 +1604,14 @@ document.addEventListener('change', async e => {
   const preToggle = e.target.closest('[data-action="toggle-prerelease"]');
   if (preToggle) {
     state.includePrereleases = Boolean(preToggle.checked);
+    return;
+  }
+  const purgeToggle = e.target.closest('[data-action="toggle-host-uninstall-purge"]');
+  if (purgeToggle) {
+    state.hostUninstallPurge = Boolean(purgeToggle.checked);
+    if (state.openHostNodeId) {
+      renderHostDrawer(state.openHostNodeId);
+    }
     return;
   }
   const sel = e.target.closest('[data-action="node-admin"]');
@@ -1561,6 +1720,7 @@ document.getElementById('filter-q')?.addEventListener('input', refreshData);
 window.addEventListener('DOMContentLoaded', () => {
   initOnboardControlUrlIfEmpty();
   updateOnboardCommandPreview();
+  updateUninstallCommandPreview();
   refreshData();
   setInterval(refreshData, 4000);
 });

@@ -319,7 +319,15 @@ impl Module for ControlHttpModule {
 
 const INSTALL_AGENT_SH: &[u8] = include_bytes!("../../../scripts/install-agent.sh");
 const INSTALL_AGENT_PS1: &[u8] = include_bytes!("../../../scripts/windows/install-agent.ps1");
+const UNINSTALL_AGENT_SH: &[u8] = include_bytes!("../../../scripts/uninstall-agent.sh");
+const UNINSTALL_AGENT_PS1: &[u8] = include_bytes!("../../../scripts/windows/uninstall-agent.ps1");
+const UNINSTALL_CONTROL_SH: &[u8] = include_bytes!("../../../scripts/uninstall-control.sh");
+const UNINSTALL_CONTROL_PS1: &[u8] =
+    include_bytes!("../../../scripts/windows/uninstall-control.ps1");
 static INSTALL_AGENT_SH_LF: LazyLock<Vec<u8>> = LazyLock::new(|| strip_cr(INSTALL_AGENT_SH));
+static UNINSTALL_AGENT_SH_LF: LazyLock<Vec<u8>> = LazyLock::new(|| strip_cr(UNINSTALL_AGENT_SH));
+static UNINSTALL_CONTROL_SH_LF: LazyLock<Vec<u8>> =
+    LazyLock::new(|| strip_cr(UNINSTALL_CONTROL_SH));
 
 fn strip_cr(input: &[u8]) -> Vec<u8> {
     input.iter().copied().filter(|&b| b != b'\r').collect()
@@ -368,6 +376,10 @@ fn build_router(state: HttpState) -> Router {
         .route("/api/v1/updates/jobs", get(get_update_jobs))
         .route("/install/agent.sh", get(serve_install_agent_sh))
         .route("/install/agent.ps1", get(serve_install_agent_ps1))
+        .route("/uninstall/agent.sh", get(serve_uninstall_agent_sh))
+        .route("/uninstall/agent.ps1", get(serve_uninstall_agent_ps1))
+        .route("/uninstall/control.sh", get(serve_uninstall_control_sh))
+        .route("/uninstall/control.ps1", get(serve_uninstall_control_ps1))
         .route(
             "/internal/v1/updates/packages/{version}/{platform}/{role}",
             get(internal_download_package),
@@ -548,6 +560,54 @@ async fn serve_install_agent_ps1() -> Response {
             (header::CACHE_CONTROL, "no-cache"),
         ],
         INSTALL_AGENT_PS1,
+    )
+        .into_response()
+}
+
+async fn serve_uninstall_agent_sh() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        UNINSTALL_AGENT_SH_LF.as_slice(),
+    )
+        .into_response()
+}
+
+async fn serve_uninstall_agent_ps1() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        UNINSTALL_AGENT_PS1,
+    )
+        .into_response()
+}
+
+async fn serve_uninstall_control_sh() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        UNINSTALL_CONTROL_SH_LF.as_slice(),
+    )
+        .into_response()
+}
+
+async fn serve_uninstall_control_ps1() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        UNINSTALL_CONTROL_PS1,
     )
         .into_response()
 }
@@ -930,7 +990,11 @@ async fn post_report_task_status(
 
 #[cfg(test)]
 mod tests {
-    use super::{serve_install_agent_ps1, serve_install_agent_sh, strip_cr};
+    use super::{
+        serve_install_agent_ps1, serve_install_agent_sh, serve_uninstall_agent_ps1,
+        serve_uninstall_agent_sh, serve_uninstall_control_ps1, serve_uninstall_control_sh,
+        strip_cr,
+    };
     use axum::body::to_bytes;
     use axum::http::{StatusCode, header};
 
@@ -980,5 +1044,67 @@ mod tests {
             ps_bytes.iter().all(|b| *b < 128),
             "ps1 must stay pure ASCII"
         );
+    }
+
+    #[tokio::test]
+    async fn embedded_uninstall_scripts_serve_expected_content() {
+        for (resp, label, must_have) in [
+            (
+                serve_uninstall_agent_sh().await,
+                "uninstall-agent.sh",
+                &["--purge", "--deregister"][..],
+            ),
+            (
+                serve_uninstall_control_sh().await,
+                "uninstall-control.sh",
+                &["--purge", "--purge-config"][..],
+            ),
+        ] {
+            assert_eq!(resp.status(), StatusCode::OK, "{label}");
+            assert_eq!(
+                resp.headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("text/x-shellscript; charset=utf-8"),
+                "{label}"
+            );
+            let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            assert!(!bytes.contains(&b'\r'), "{label} must use LF only");
+            let text = std::str::from_utf8(&bytes).unwrap();
+            for pat in must_have {
+                assert!(text.contains(pat), "{label} missing {pat}");
+            }
+        }
+
+        for (resp, label, must_have) in [
+            (
+                serve_uninstall_agent_ps1().await,
+                "uninstall-agent.ps1",
+                &["-Purge", "-Deregister"][..],
+            ),
+            (
+                serve_uninstall_control_ps1().await,
+                "uninstall-control.ps1",
+                &["-Purge", "$PurgeConfig"][..],
+            ),
+        ] {
+            assert_eq!(resp.status(), StatusCode::OK, "{label}");
+            assert_eq!(
+                resp.headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("text/plain; charset=utf-8"),
+                "{label}"
+            );
+            let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            assert!(
+                bytes.iter().all(|b| *b < 128),
+                "{label} must stay pure ASCII"
+            );
+            let text = std::str::from_utf8(&bytes).unwrap();
+            for pat in must_have {
+                assert!(text.contains(pat), "{label} missing {pat}");
+            }
+        }
     }
 }

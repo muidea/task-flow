@@ -196,6 +196,8 @@ def main() -> None:
         (root / "scripts/windows/demo-worker.ps1", "scripts/demo-worker.ps1"),
         (root / "scripts/windows/install-agent.ps1", "scripts/install-agent.ps1"),
         (root / "scripts/windows/install-control.ps1", "scripts/install-control.ps1"),
+        (root / "scripts/windows/uninstall-agent.ps1", "scripts/uninstall-agent.ps1"),
+        (root / "scripts/windows/uninstall-control.ps1", "scripts/uninstall-control.ps1"),
     ]
     for source, _ in disk_files:
         if not source.is_file():

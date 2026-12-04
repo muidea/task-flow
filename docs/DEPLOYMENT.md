@@ -274,24 +274,31 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-agent.ps1 
 | 重启 / 停止服务 | `sudo systemctl restart taskflow-agent`<br>`sudo systemctl stop taskflow-agent` | `Restart-Service TaskFlowAgent`<br>`Stop-Service TaskFlowAgent` |
 | 健康检查 | `curl --noproxy '*' -s http://127.0.0.1:8080/healthz` | `Invoke-RestMethod http://127.0.0.1:8080/healthz` |
 
-### 4.2 重装覆盖升级与 `--uninstall` 安全卸载
+### 4.2 重装覆盖升级与安全卸载
 
 - **幂等覆盖重装**：重新运行对应的一键安装命令（携带新 `--version` 或最新 Release）时，安装脚本会自动先停止运行中的 `systemd` 服务 / Windows Service / 后台进程，再原子替换 `bin/` 二进制并保留已有数据目录。日常线上版本更新更推荐直接通过 Web 控制台触发 v1.3 在线更新。
-- **安全卸载（默认保留数据目录，防止误删数据库与工作区）**：
+- **专用卸载脚本（默认保留数据与配置目录，可选 `--deregister` / `--purge-config` / `--purge`）**：
 
 ```bash
-# Linux 卸载 Control / Agent（仅停服并移除 systemd unit 与 bin 二进制，保留 ~/.taskflow/{control,agent}）
-curl -fsSL https://raw.githubusercontent.com/muidea/task-flow/master/scripts/install-control.sh | sudo bash -s -- --uninstall
-curl -fsSL https://raw.githubusercontent.com/muidea/task-flow/master/scripts/install-agent.sh | sudo bash -s -- --uninstall
+# Linux / WSL 卸载 Control 或 Agent（在线 / 内网 / 离线均可；默认保留 ~/.taskflow/{control,agent}）
+curl -fsSL https://raw.githubusercontent.com/muidea/task-flow/master/scripts/uninstall-control.sh | sudo bash
+curl -fsSL "http://<CONTROL_IP>:8080/uninstall/agent.sh" | sudo bash -s -- --deregister
+
+# 若需彻底清理（删除安装目录、配置与全部历史数据库/工作区），可额外附加 --purge：
+curl -fsSL https://raw.githubusercontent.com/muidea/task-flow/master/scripts/uninstall-agent.sh | sudo bash -s -- --deregister --purge
 ```
 
 ```powershell
-# Windows 卸载 Control / Agent（管理员 PowerShell，仅删服务与可执行文件，保留 %USERPROFILE%\.taskflow\{control,agent}）
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/muidea/task-flow/master/scripts/windows/install-control.ps1))) -Uninstall
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/muidea/task-flow/master/scripts/windows/install-agent.ps1))) -Uninstall
+# Windows 卸载 Control 或 Agent（管理员 PowerShell；默认保留 %USERPROFILE%\.taskflow\{control,agent}）
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/muidea/task-flow/master/scripts/windows/uninstall-control.ps1)))
+& ([scriptblock]::Create((irm "http://<CONTROL_IP>:8080/uninstall/agent.ps1"))) -Deregister
+
+# 若需彻底清理（含配置、计划任务与全部工作区/日志/数据库），可额外附加 -Purge：
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/muidea/task-flow/master/scripts/windows/uninstall-agent.ps1))) -Deregister -Purge
 ```
 
-> 若确认不再保留历史数据库与本地 Git 工作区，请在卸载后再手工删除数据目录（`~/.taskflow/{control,agent}` 或 `%USERPROFILE%\.taskflow\{control,agent}`）。
+> - 本地解压验证包内也可直接执行 `./scripts/uninstall-control.sh` / `./scripts/uninstall-agent.sh` 或 `.\scripts\uninstall-control.ps1` / `.\scripts\uninstall-agent.ps1`（仍兼容旧参数 `install-*.sh --uninstall` 与 `install-*.ps1 -Uninstall`）。
+> - `--purge-config` / `-PurgeConfig` 仅删 `config/` 与空安装目录而保留业务数据；`--purge` / `-Purge` 会连同数据目录一并清除（脚本内置关键系统目录保护防误删）。
 
 ---
 

@@ -30,7 +30,10 @@ cp "${REPO_ROOT}/README.md" "${PKG_DIR}/README.md"
 cp "${REPO_ROOT}/docs/DEPLOYMENT.md" "${PKG_DIR}/docs/DEPLOYMENT.md"
 cp "${REPO_ROOT}/scripts/install-control.sh" "${PKG_DIR}/scripts/install-control.sh"
 cp "${REPO_ROOT}/scripts/install-agent.sh" "${PKG_DIR}/scripts/install-agent.sh"
-chmod +x "${PKG_DIR}/scripts/install-control.sh" "${PKG_DIR}/scripts/install-agent.sh"
+cp "${REPO_ROOT}/scripts/uninstall-control.sh" "${PKG_DIR}/scripts/uninstall-control.sh"
+cp "${REPO_ROOT}/scripts/uninstall-agent.sh" "${PKG_DIR}/scripts/uninstall-agent.sh"
+chmod +x "${PKG_DIR}/scripts/install-control.sh" "${PKG_DIR}/scripts/install-agent.sh" \
+  "${PKG_DIR}/scripts/uninstall-control.sh" "${PKG_DIR}/scripts/uninstall-agent.sh"
 
 echo "[3/5] Writing verification cluster configs & scripts..."
 cat > "${PKG_DIR}/config/control.toml" <<'EOF'
