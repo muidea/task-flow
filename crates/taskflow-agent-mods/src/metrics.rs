@@ -446,7 +446,7 @@ async fn read_mem_usage_pct() -> Option<f64> {
     Some((pct * 10.0).round() / 10.0)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 async fn read_mem_usage_pct() -> Option<f64> {
     None
 }
