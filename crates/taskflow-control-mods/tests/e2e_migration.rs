@@ -474,6 +474,7 @@ while true; do sleep 1; done
                 process_state: TaskLifecycleStatus::Running,
                 local_head_sha: None,
             }],
+            host_info: None,
         })
         .send()
         .await
@@ -1135,6 +1136,137 @@ exit 0
 
     assert_eq!(
         agent_a
+            .shutdown_checked(ShutdownOptions::graceful())
+            .await
+            .unwrap(),
+        ShutdownReceipt::GracefullyStopped
+    );
+    assert_eq!(
+        ctrl_handle
+            .shutdown_checked(ShutdownOptions::graceful())
+            .await
+            .unwrap(),
+        ShutdownReceipt::GracefullyStopped
+    );
+}
+
+#[tokio::test]
+async fn e2e_zero_config_auto_register_self_heal_and_host_info() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("control-zc.db");
+    let (ctrl_handle, ctrl_url) = start_control(&db_path).await;
+
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let agent_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let ws_root = dir.path().join("ws-zero");
+    let spec =
+        taskflow_agent_mods::build_agent_runtime_spec(taskflow_agent_mods::AgentBootstrapOptions {
+            config_path: None,
+            control_url: Some(ctrl_url.clone()),
+            node_id: Some("node-zc-01".into()),
+            node_name: Some("Zero Config Host".into()),
+            listen_addr: Some(format!("127.0.0.1:{agent_port}")),
+            advertise_endpoint: Some(format!("http://127.0.0.1:{agent_port}")),
+            zone: Some("zone-zc".into()),
+            max_slots: Some(4),
+            workspace_root: Some(ws_root.to_string_lossy().to_string()),
+            capability_tags: Some(vec!["Process".into(), "Git-Sync".into()]),
+            interval_secs: Some(1),
+            auto_register: Some(true),
+        })
+        .unwrap();
+
+    let mut builder = ApplicationBuilder::new(&spec.app_name);
+    builder
+        .register_initiator(GitWorkspaceFactory)
+        .unwrap()
+        .register_module(SessionSupervisorFactory)
+        .unwrap()
+        .register_module(HeartbeatReporterFactory)
+        .unwrap()
+        .register_module(AgentRpcFactory::default())
+        .unwrap();
+
+    let agent_handle = builder
+        .selection(spec.selection)
+        .resolve_dependencies(DependencyResolution::RequireSelected)
+        .task_limits(512, 128)
+        .queue_capacities(spec.default_queue_capacity, spec.per_shard_capacity)
+        .build()
+        .unwrap()
+        .start()
+        .await
+        .unwrap();
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Wait for automatic registration and HostInfo population.
+    let mut registered_node: Option<WorkerNodeView> = None;
+    for _ in 0..40 {
+        let nodes: Vec<WorkerNodeView> = http
+            .get(format!("{ctrl_url}/api/v1/nodes"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(found) = nodes.into_iter().find(|n| n.node.node_id == "node-zc-01") {
+            if found.node.health_status == taskflow_proto::NodeHealthStatus::Healthy
+                && !found.node.host_info.hostname.is_empty()
+                && found.node.host_info.cpu_cores >= 1
+            {
+                registered_node = Some(found);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let node_view = registered_node.expect("zero-config agent did not auto-register with HostInfo");
+    assert_eq!(
+        node_view.node.admin_status,
+        taskflow_proto::NodeAdminStatus::Online
+    );
+    assert!(!node_view.node.host_info.os_family.is_empty());
+    assert!(!node_view.node.host_info.agent_version.is_empty());
+
+    // 2. Delete the node on Control and verify heartbeat 404 self-healing re-registration.
+    let del_resp = http
+        .delete(format!("{ctrl_url}/api/v1/nodes/node-zc-01"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status().as_u16(), 204);
+
+    let mut healed = false;
+    for _ in 0..40 {
+        let nodes: Vec<WorkerNodeView> = http
+            .get(format!("{ctrl_url}/api/v1/nodes"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(found) = nodes.into_iter().find(|n| n.node.node_id == "node-zc-01") {
+            if found.node.health_status == taskflow_proto::NodeHealthStatus::Healthy
+                && found.node.host_info.cpu_cores >= 1
+            {
+                healed = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(
+        healed,
+        "agent did not self-heal re-register after control node deletion"
+    );
+
+    assert_eq!(
+        agent_handle
             .shutdown_checked(ShutdownOptions::graceful())
             .await
             .unwrap(),

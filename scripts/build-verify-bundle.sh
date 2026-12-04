@@ -27,6 +27,8 @@ chmod +x "${PKG_DIR}/bin/taskflow-control" "${PKG_DIR}/bin/taskflow-agent"
 
 cp "${REPO_ROOT}/README.md" "${PKG_DIR}/README.md"
 cp "${REPO_ROOT}/docs/DEPLOYMENT.md" "${PKG_DIR}/docs/DEPLOYMENT.md"
+cp "${REPO_ROOT}/scripts/install-agent.sh" "${PKG_DIR}/scripts/install-agent.sh"
+chmod +x "${PKG_DIR}/scripts/install-agent.sh"
 
 echo "[3/5] Writing verification cluster configs & scripts..."
 cat > "${PKG_DIR}/config/control.toml" <<'EOF'
@@ -490,6 +492,10 @@ by_id = {n["node_id"]: n for n in nodes}
 for nid in ("node-a", "node-b"):
     assert by_id[nid]["admin_status"] == "ONLINE", by_id[nid]
     assert by_id[nid]["health_status"] == "HEALTHY", by_id[nid]
+    hi = by_id[nid].get("host_info") or {}
+    assert hi.get("os_family"), by_id[nid]
+    assert int(hi.get("cpu_cores") or 0) >= 1, by_id[nid]
+    assert hi.get("agent_version"), by_id[nid]
 assert ov["schedulable_nodes"] >= 2, ov
 PYEOF
 pass "2. Nodes node-a/node-b ONLINE+HEALTHY & schedulable_nodes >= 2"

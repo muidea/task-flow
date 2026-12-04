@@ -1,9 +1,9 @@
 use serde_json::json;
 use taskflow_proto::{
-    CommitReason, CommitTaskStateRequest, CreateNodeRequest, CreateTaskRequest, MigrateTaskRequest,
-    MigrationMode, MigrationPhase, NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest,
-    PatchNodeRequest, RunningTaskReport, TaskAction, TaskFlowError, TaskLifecycleStatus,
-    TaskPriority,
+    CommitReason, CommitTaskStateRequest, CreateNodeRequest, CreateTaskRequest, HostInfo,
+    MigrateTaskRequest, MigrationMode, MigrationPhase, NodeAdminStatus, NodeHealthStatus,
+    NodeHeartbeatRequest, PatchNodeRequest, RunningTaskReport, TaskAction, TaskFlowError,
+    TaskLifecycleStatus, TaskPriority,
 };
 use taskflow_storage::TaskFlowRepo;
 
@@ -26,6 +26,7 @@ async fn storage_crud_fencing_and_migrations() {
             max_slots: 4,
             disk_total_mb: 50000,
             disk_used_mb: 1000,
+            host_info: None,
         })
         .await
         .unwrap();
@@ -41,6 +42,7 @@ async fn storage_crud_fencing_and_migrations() {
             max_slots: 2,
             disk_total_mb: 20000,
             disk_used_mb: 1000,
+            host_info: None,
         })
         .await
         .unwrap();
@@ -219,6 +221,7 @@ async fn storage_crud_fencing_and_migrations() {
                     process_state: TaskLifecycleStatus::Running,
                     local_head_sha: None,
                 }],
+                host_info: None,
             },
         )
         .await
@@ -242,6 +245,7 @@ async fn storage_crud_fencing_and_migrations() {
                     process_state: TaskLifecycleStatus::Running,
                     local_head_sha: Some(sha1_hex('a')),
                 }],
+                host_info: None,
             },
         )
         .await
@@ -329,6 +333,7 @@ async fn concurrent_migration_orders_cannot_oversubscribe_slots() {
         max_slots: 2,
         disk_total_mb: 50000,
         disk_used_mb: 1000,
+        host_info: None,
     })
     .await
     .unwrap();
@@ -376,4 +381,192 @@ async fn concurrent_migration_orders_cannot_oversubscribe_slots() {
         .count();
     assert_eq!(ok_count, 1);
     assert_eq!(slot_err_count, 1);
+}
+
+#[tokio::test]
+async fn host_info_persistence_and_idempotent_reregister() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+
+    let initial_info = HostInfo {
+        hostname: "dev-win-01".into(),
+        os_name: "Windows 11 Pro".into(),
+        os_family: "windows".into(),
+        os_version: "23H2".into(),
+        arch: "x86_64".into(),
+        cpu_model: "AMD Ryzen 9 7950X".into(),
+        cpu_cores: 32,
+        mem_total_mb: 65536,
+        ip_addresses: vec!["192.168.10.21".into()],
+        git_version: "2.46.0".into(),
+        agent_version: "0.1.0".into(),
+        boot_uptime_secs: 1200,
+    };
+
+    let created = repo
+        .upsert_node(CreateNodeRequest {
+            node_id: Some("node-host-1".into()),
+            name: "Host One".into(),
+            endpoint: "http://192.168.10.21:8081".into(),
+            zone: "office-a".into(),
+            capability_tags: vec!["Process".into(), "windows".into()],
+            max_slots: 8,
+            disk_total_mb: 100_000,
+            disk_used_mb: 10_000,
+            host_info: Some(initial_info.clone()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(created.node.host_info, initial_info);
+    assert_eq!(
+        repo.list_nodes().await.unwrap()[0].node.host_info,
+        initial_info
+    );
+
+    // Offline node re-registers -> restored to ONLINE/HEALTHY and host_info updated.
+    repo.patch_node(
+        "node-host-1",
+        PatchNodeRequest {
+            admin_status: Some(NodeAdminStatus::Offline),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut updated_info = initial_info.clone();
+    updated_info.boot_uptime_secs = 2400;
+    updated_info.ip_addresses.push("172.24.0.1".into());
+
+    let reregistered = repo
+        .upsert_node(CreateNodeRequest {
+            node_id: Some("node-host-1".into()),
+            name: "Host One Updated".into(),
+            endpoint: "http://192.168.10.21:8081".into(),
+            zone: "office-b".into(),
+            capability_tags: vec!["Process".into()],
+            max_slots: 12,
+            disk_total_mb: 120_000,
+            disk_used_mb: 12_000,
+            host_info: Some(updated_info.clone()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(reregistered.node.admin_status, NodeAdminStatus::Online);
+    assert_eq!(reregistered.node.health_status, NodeHealthStatus::Healthy);
+    assert_eq!(reregistered.node.host_info, updated_info);
+
+    // DRAINING status is preserved across idempotent re-registration.
+    repo.patch_node(
+        "node-host-1",
+        PatchNodeRequest {
+            admin_status: Some(NodeAdminStatus::Draining),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let still_draining = repo
+        .upsert_node(CreateNodeRequest {
+            node_id: Some("node-host-1".into()),
+            name: "Host One Updated".into(),
+            endpoint: "http://192.168.10.21:8081".into(),
+            zone: "office-b".into(),
+            capability_tags: vec!["Process".into()],
+            max_slots: 12,
+            disk_total_mb: 120_000,
+            disk_used_mb: 12_000,
+            host_info: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(still_draining.node.admin_status, NodeAdminStatus::Draining);
+    assert_eq!(still_draining.node.host_info, updated_info);
+
+    // Heartbeat without host_info keeps existing host_info; heartbeat with host_info updates it.
+    repo.record_heartbeat(
+        "node-host-1",
+        NodeHeartbeatRequest {
+            report_seq: 1,
+            cpu_usage_pct: 18.5,
+            mem_usage_pct: 42.0,
+            disk_total_mb: 120_000,
+            disk_used_mb: 15_000,
+            running_tasks: vec![],
+            host_info: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_node("node-host-1").await.unwrap().node.host_info,
+        updated_info
+    );
+
+    let mut hb_info = updated_info.clone();
+    hb_info.boot_uptime_secs = 3600;
+    hb_info.git_version = "2.47.1".into();
+    repo.record_heartbeat(
+        "node-host-1",
+        NodeHeartbeatRequest {
+            report_seq: 2,
+            cpu_usage_pct: 22.0,
+            mem_usage_pct: 44.0,
+            disk_total_mb: 120_000,
+            disk_used_mb: 16_000,
+            running_tasks: vec![],
+            host_info: Some(hb_info.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_node("node-host-1").await.unwrap().node.host_info,
+        hb_info
+    );
+
+    // Advance report_seq to 50, then simulate agent restart via upsert_node -> seq=1 must be accepted.
+    repo.record_heartbeat(
+        "node-host-1",
+        NodeHeartbeatRequest {
+            report_seq: 50,
+            cpu_usage_pct: 25.0,
+            mem_usage_pct: 45.0,
+            disk_total_mb: 120_000,
+            disk_used_mb: 16_000,
+            running_tasks: vec![],
+            host_info: None,
+        },
+    )
+    .await
+    .unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("node-host-1".into()),
+        name: "Host One Restarted".into(),
+        endpoint: "http://192.168.10.21:8081".into(),
+        zone: "office-b".into(),
+        capability_tags: vec!["Process".into()],
+        max_slots: 12,
+        disk_total_mb: 120_000,
+        disk_used_mb: 16_000,
+        host_info: Some(hb_info.clone()),
+    })
+    .await
+    .unwrap();
+    let after_restart = repo
+        .record_heartbeat(
+            "node-host-1",
+            NodeHeartbeatRequest {
+                report_seq: 1,
+                cpu_usage_pct: 12.0,
+                mem_usage_pct: 35.0,
+                disk_total_mb: 120_000,
+                disk_used_mb: 16_000,
+                running_tasks: vec![],
+                host_info: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(after_restart.response.accepted);
+    assert!(!after_restart.response.ignored_stale);
 }

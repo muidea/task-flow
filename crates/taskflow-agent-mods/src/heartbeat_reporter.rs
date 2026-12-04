@@ -1,7 +1,7 @@
 use crate::{
     git_workspace::GitWorkspaceService,
     messages::{HeartbeatTriggerMsg, TaskFencedEvent},
-    metrics::{CpuSample, collect_host_metrics},
+    metrics::{CpuSample, HostInfoCollector, collect_host_metrics},
 };
 use modorch::{prelude::*, *};
 use serde::Deserialize;
@@ -9,7 +9,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::Duration,
 };
@@ -143,6 +143,8 @@ impl ModuleFactory for HeartbeatReporterFactory {
                 .map_err(|e| FrameworkError::InvalidConfig(e.to_string()))?,
             seq: Arc::new(AtomicI64::new(0)),
             prev_cpu: Arc::new(Mutex::new(None)),
+            registered: Arc::new(AtomicBool::new(false)),
+            host_info_collector: Arc::new(Mutex::new(HostInfoCollector::new())),
         }))
     }
 }
@@ -154,6 +156,8 @@ pub struct HeartbeatReporterModule {
     http: reqwest::Client,
     seq: Arc<AtomicI64>,
     prev_cpu: Arc<Mutex<Option<CpuSample>>>,
+    registered: Arc<AtomicBool>,
+    host_info_collector: Arc<Mutex<HostInfoCollector>>,
 }
 
 #[async_trait]
@@ -192,6 +196,8 @@ impl Module for HeartbeatReporterModule {
         let http = self.http.clone();
         let seq = self.seq.clone();
         let prev_cpu = self.prev_cpu.clone();
+        let registered = self.registered.clone();
+        let host_info_collector = self.host_info_collector.clone();
         let git_handle = self.git_handle.clone();
         let target = ComponentRef::module("heartbeat-reporter");
         Ok(Some(HandlerRegistration::Serial {
@@ -200,6 +206,8 @@ impl Module for HeartbeatReporterModule {
                 http,
                 seq,
                 prev_cpu,
+                registered,
+                host_info_collector,
                 git_handle,
             }),
             subscriptions: vec![SubscriptionSpec::new(1300, target, AGENT_HEARTBEAT_TRIGGER)],
@@ -211,15 +219,44 @@ impl Module for HeartbeatReporterModule {
         let http = self.http.clone();
         let seq = self.seq.clone();
         let prev_cpu = self.prev_cpu.clone();
+        let registered = self.registered.clone();
+        let host_info_collector = self.host_info_collector.clone();
         let git_handle = self.git_handle.clone();
         let hub = ctx.event_hub.clone();
 
         if cfg.auto_register {
-            let _ = register_self(&http, &cfg, git_handle.as_ref()).await;
+            if let Err(err) = register_self(
+                &http,
+                &cfg,
+                &registered,
+                &host_info_collector,
+                git_handle.as_ref(),
+            )
+            .await
+            {
+                tracing::warn!(
+                    node_id = %cfg.node_id,
+                    control_url = %cfg.control_url,
+                    error = %err,
+                    "initial auto_register failed; heartbeat loop will retry automatically"
+                );
+            }
+        } else {
+            registered.store(true, Ordering::SeqCst);
         }
 
         // Send an initial heartbeat immediately on startup.
-        let _ = send_heartbeat_once(&http, &hub, &cfg, &seq, &prev_cpu, git_handle.as_ref()).await;
+        let _ = send_heartbeat_once(
+            &http,
+            &hub,
+            &cfg,
+            &seq,
+            &prev_cpu,
+            &registered,
+            &host_info_collector,
+            git_handle.as_ref(),
+        )
+        .await;
 
         let period = Duration::from_secs(cfg.interval_secs);
         self.timer = Some(ctx.tasks.interval(
@@ -232,6 +269,8 @@ impl Module for HeartbeatReporterModule {
                 let http = http.clone();
                 let seq = seq.clone();
                 let prev_cpu = prev_cpu.clone();
+                let registered = registered.clone();
+                let host_info_collector = host_info_collector.clone();
                 let git_handle = git_handle.clone();
                 let hub = hub.clone();
                 Box::pin(async move {
@@ -241,6 +280,8 @@ impl Module for HeartbeatReporterModule {
                         &cfg,
                         &seq,
                         &prev_cpu,
+                        &registered,
+                        &host_info_collector,
                         git_handle.as_ref(),
                     )
                     .await;
@@ -257,6 +298,8 @@ struct HeartbeatTriggerHandler {
     http: reqwest::Client,
     seq: Arc<AtomicI64>,
     prev_cpu: Arc<Mutex<Option<CpuSample>>>,
+    registered: Arc<AtomicBool>,
+    host_info_collector: Arc<Mutex<HostInfoCollector>>,
     git_handle: Option<ServiceHandle<GitWorkspaceService>>,
 }
 
@@ -274,6 +317,8 @@ impl SerialHandler for HeartbeatTriggerHandler {
             &self.cfg,
             &self.seq,
             &self.prev_cpu,
+            &self.registered,
+            &self.host_info_collector,
             self.git_handle.as_ref(),
         )
         .await;
@@ -284,6 +329,8 @@ impl SerialHandler for HeartbeatTriggerHandler {
 async fn register_self(
     http: &reqwest::Client,
     cfg: &HeartbeatReporterConfig,
+    registered: &Arc<AtomicBool>,
+    host_info_collector: &Arc<Mutex<HostInfoCollector>>,
     git_handle: Option<&ServiceHandle<GitWorkspaceService>>,
 ) -> Result<(), String> {
     let root = git_handle
@@ -292,6 +339,10 @@ async fn register_self(
         .unwrap_or_else(|| PathBuf::from(&cfg.workspace_root));
     let mut cpu = None;
     let metrics = collect_host_metrics(&root, &mut cpu).await;
+    let host_info = {
+        let mut guard = host_info_collector.lock().await;
+        guard.collect().await
+    };
 
     let url = format!("{}/api/v1/nodes", cfg.control_url.trim_end_matches('/'));
     let req = CreateNodeRequest {
@@ -303,23 +354,47 @@ async fn register_self(
         max_slots: cfg.max_slots,
         disk_total_mb: metrics.disk_total_mb,
         disk_used_mb: metrics.disk_used_mb,
+        host_info: Some(host_info),
     };
-    http.post(&url)
+    let resp = http
+        .post(&url)
         .json(&req)
         .send()
         .await
         .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("register HTTP {}", resp.status()));
+    }
+    registered.store(true, Ordering::SeqCst);
+    tracing::info!(
+        node_id = %cfg.node_id,
+        control_url = %cfg.control_url,
+        endpoint = %cfg.advertise_endpoint,
+        "registered node on control plane"
+    );
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_heartbeat_once(
     http: &reqwest::Client,
     hub: &EventHub,
     cfg: &HeartbeatReporterConfig,
     seq: &Arc<AtomicI64>,
     prev_cpu: &Arc<Mutex<Option<CpuSample>>>,
+    registered: &Arc<AtomicBool>,
+    host_info_collector: &Arc<Mutex<HostInfoCollector>>,
     git_handle: Option<&ServiceHandle<GitWorkspaceService>>,
 ) -> Result<(), String> {
+    if cfg.auto_register && !registered.load(Ordering::SeqCst) {
+        if let Err(err) =
+            register_self(http, cfg, registered, host_info_collector, git_handle).await
+        {
+            tracing::warn!(node_id = %cfg.node_id, error = %err, "auto_register before heartbeat failed");
+            return Err(err);
+        }
+    }
+
     let root = git_handle
         .and_then(|h| h.acquire().ok())
         .map(|l| l.workspace_root().to_path_buf())
@@ -328,6 +403,10 @@ async fn send_heartbeat_once(
     let metrics = {
         let mut guard = prev_cpu.lock().await;
         collect_host_metrics(&root, &mut guard).await
+    };
+    let host_info = {
+        let mut guard = host_info_collector.lock().await;
+        guard.collect().await
     };
 
     let running_tasks: Vec<RunningTaskReport> = match hub.request::<_, Vec<RunningTaskReport>>(
@@ -355,6 +434,7 @@ async fn send_heartbeat_once(
         disk_total_mb: metrics.disk_total_mb,
         disk_used_mb: metrics.disk_used_mb,
         running_tasks,
+        host_info: Some(host_info),
     };
 
     let url = format!(
@@ -362,7 +442,7 @@ async fn send_heartbeat_once(
         cfg.control_url.trim_end_matches('/'),
         cfg.node_id
     );
-    let resp = http
+    let mut resp = http
         .post(&url)
         .json(&payload)
         .send()
@@ -370,8 +450,15 @@ async fn send_heartbeat_once(
         .map_err(|e| e.to_string())?;
 
     if resp.status().as_u16() == 404 && cfg.auto_register {
-        let _ = register_self(http, cfg, git_handle).await;
-        return Ok(());
+        registered.store(false, Ordering::SeqCst);
+        tracing::warn!(node_id = %cfg.node_id, "heartbeat returned 404; attempting self-healing re-registration");
+        register_self(http, cfg, registered, host_info_collector, git_handle).await?;
+        resp = http
+            .post(&url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
     }
     if !resp.status().is_success() {
         return Err(format!("heartbeat HTTP {}", resp.status()));

@@ -1,0 +1,560 @@
+use modorch::{ComponentKind, ComponentRef, ComponentSelection, config::CompositionConfig};
+use serde_json::{Map, Value};
+use std::{net::UdpSocket, path::PathBuf, time::Duration};
+
+#[derive(Debug, Clone, Default)]
+pub struct AgentBootstrapOptions {
+    pub config_path: Option<PathBuf>,
+    pub control_url: Option<String>,
+    pub node_id: Option<String>,
+    pub node_name: Option<String>,
+    pub listen_addr: Option<String>,
+    pub advertise_endpoint: Option<String>,
+    pub zone: Option<String>,
+    pub max_slots: Option<i32>,
+    pub workspace_root: Option<String>,
+    pub capability_tags: Option<Vec<String>>,
+    pub interval_secs: Option<u64>,
+    pub auto_register: Option<bool>,
+}
+
+impl AgentBootstrapOptions {
+    pub fn with_env_fallback(mut self) -> Self {
+        let env_opt = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+
+        if self.control_url.is_none() {
+            self.control_url = env_opt("TASKFLOW_CONTROL_URL");
+        }
+        if self.node_id.is_none() {
+            self.node_id = env_opt("TASKFLOW_NODE_ID");
+        }
+        if self.node_name.is_none() {
+            self.node_name = env_opt("TASKFLOW_NODE_NAME");
+        }
+        if self.listen_addr.is_none() {
+            self.listen_addr = env_opt("TASKFLOW_AGENT_LISTEN_ADDR");
+        }
+        if self.advertise_endpoint.is_none() {
+            self.advertise_endpoint = env_opt("TASKFLOW_ADVERTISE_ENDPOINT");
+        }
+        if self.zone.is_none() {
+            self.zone = env_opt("TASKFLOW_ZONE");
+        }
+        if self.max_slots.is_none() {
+            if let Some(raw) = env_opt("TASKFLOW_MAX_SLOTS") {
+                if let Ok(parsed) = raw.parse::<i32>() {
+                    self.max_slots = Some(parsed);
+                }
+            }
+        }
+        if self.workspace_root.is_none() {
+            self.workspace_root = env_opt("TASKFLOW_WORKSPACE_ROOT");
+        }
+        if self.capability_tags.is_none() {
+            if let Some(raw) = env_opt("TASKFLOW_CAPABILITY_TAGS") {
+                let tags: Vec<String> = raw
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !tags.is_empty() {
+                    self.capability_tags = Some(tags);
+                }
+            }
+        }
+        if self.interval_secs.is_none() {
+            if let Some(raw) = env_opt("TASKFLOW_HEARTBEAT_INTERVAL_SECS") {
+                if let Ok(parsed) = raw.parse::<u64>() {
+                    self.interval_secs = Some(parsed);
+                }
+            }
+        }
+        self
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentRuntimeSpec {
+    pub app_name: String,
+    pub selection: ComponentSelection,
+    pub default_queue_capacity: usize,
+    pub per_shard_capacity: usize,
+    pub grace_period: Duration,
+    pub resolved_node_id: String,
+    pub resolved_control_url: String,
+    pub resolved_listen_addr: String,
+    pub resolved_advertise_endpoint: String,
+}
+
+pub fn sanitize_node_id(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in raw.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "node-01".to_string()
+    } else {
+        out
+    }
+}
+
+pub fn detect_hostname() -> String {
+    for key in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    if let Ok(out) = std::process::Command::new("hostname").output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    "node-01".to_string()
+}
+
+pub fn probe_outbound_ipv4(control_url: &str) -> String {
+    let (host, port) = parse_host_port(control_url);
+    if host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1" {
+        return "127.0.0.1".to_string();
+    }
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect((host.as_str(), port)).is_ok() {
+            if let Ok(local) = sock.local_addr() {
+                let ip = local.ip();
+                if ip.is_ipv4() && !ip.is_unspecified() {
+                    return ip.to_string();
+                }
+            }
+        }
+    }
+    "127.0.0.1".to_string()
+}
+
+fn parse_host_port(url: &str) -> (String, u16) {
+    let is_https = url
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("https://");
+    let without_scheme = url
+        .trim()
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or_else(|| url.trim());
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let authority = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let default_port = if is_https { 443 } else { 80 };
+
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        if let Some((host, rest)) = bracketed.split_once(']') {
+            let port = rest
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(default_port);
+            return (host.to_string(), port);
+        }
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':') {
+        if let Ok(port) = port_str.parse::<u16>() {
+            return (host.to_string(), port);
+        }
+    }
+    (
+        if authority.is_empty() {
+            "127.0.0.1".to_string()
+        } else {
+            authority.to_string()
+        },
+        default_port,
+    )
+}
+
+fn extract_port_from_addr(addr: &str) -> u16 {
+    addr.rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .unwrap_or(8081)
+}
+
+fn default_max_slots() -> i32 {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get() as i32)
+        .unwrap_or(4);
+    cores.clamp(1, 64)
+}
+
+fn str_from_map(map: &Map<String, Value>, key: &str) -> Option<String> {
+    map.get(key).and_then(|v| v.as_str()).map(str::to_string)
+}
+
+pub fn build_agent_runtime_spec(opts: AgentBootstrapOptions) -> Result<AgentRuntimeSpec, String> {
+    let fallback_cfg = PathBuf::from("config/agent.toml");
+    let config_to_load = if let Some(ref p) = opts.config_path {
+        Some(p.clone())
+    } else if opts.control_url.is_none() && fallback_cfg.is_file() {
+        Some(fallback_cfg)
+    } else {
+        None
+    };
+
+    if let Some(cfg_path) = config_to_load {
+        let toml_text = std::fs::read_to_string(&cfg_path).map_err(|e| {
+            format!(
+                "failed reading agent config {}: {e}",
+                cfg_path.to_string_lossy()
+            )
+        })?;
+        let comp_cfg = CompositionConfig::parse(&toml_text)
+            .map_err(|e| format!("failed parsing agent config: {e}"))?;
+
+        let mut git_cfg = component_map_from_toml(&comp_cfg.initiators, "git-workspace")?;
+        let mut sup_cfg = component_map_from_toml(&comp_cfg.modules, "session-supervisor")?;
+        let mut hb_cfg = component_map_from_toml(&comp_cfg.modules, "heartbeat-reporter")?;
+        let mut rpc_cfg = component_map_from_toml(&comp_cfg.modules, "agent-rpc")?;
+
+        let resolved_node_id = opts
+            .node_id
+            .as_deref()
+            .map(sanitize_node_id)
+            .or_else(|| str_from_map(&hb_cfg, "node_id"))
+            .or_else(|| str_from_map(&sup_cfg, "node_id"))
+            .unwrap_or_else(|| sanitize_node_id(&detect_hostname()));
+        let resolved_control_url = opts
+            .control_url
+            .as_deref()
+            .map(|u| u.trim_end_matches('/').to_string())
+            .or_else(|| {
+                str_from_map(&hb_cfg, "control_url").map(|u| u.trim_end_matches('/').to_string())
+            })
+            .or_else(|| {
+                str_from_map(&sup_cfg, "control_url").map(|u| u.trim_end_matches('/').to_string())
+            })
+            .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
+        let resolved_listen_addr = opts
+            .listen_addr
+            .clone()
+            .or_else(|| str_from_map(&rpc_cfg, "listen_addr"))
+            .unwrap_or_else(|| "0.0.0.0:8081".to_string());
+        let recompute_advertise = opts.advertise_endpoint.is_none()
+            && (opts.listen_addr.is_some() || opts.control_url.is_some());
+        let resolved_advertise_endpoint = if let Some(ref ep) = opts.advertise_endpoint {
+            ep.trim_end_matches('/').to_string()
+        } else if recompute_advertise || str_from_map(&hb_cfg, "advertise_endpoint").is_none() {
+            let ip = probe_outbound_ipv4(&resolved_control_url);
+            let port = extract_port_from_addr(&resolved_listen_addr);
+            format!("http://{ip}:{port}")
+        } else {
+            str_from_map(&hb_cfg, "advertise_endpoint")
+                .unwrap_or_else(|| "http://127.0.0.1:8081".to_string())
+        };
+
+        if opts.node_id.is_some() {
+            hb_cfg.insert("node_id".into(), Value::String(resolved_node_id.clone()));
+            sup_cfg.insert("node_id".into(), Value::String(resolved_node_id.clone()));
+        }
+        if let Some(ref name) = opts.node_name {
+            hb_cfg.insert("node_name".into(), Value::String(name.clone()));
+        }
+        if opts.control_url.is_some() {
+            hb_cfg.insert(
+                "control_url".into(),
+                Value::String(resolved_control_url.clone()),
+            );
+            sup_cfg.insert(
+                "control_url".into(),
+                Value::String(resolved_control_url.clone()),
+            );
+        }
+        if opts.listen_addr.is_some() {
+            rpc_cfg.insert(
+                "listen_addr".into(),
+                Value::String(resolved_listen_addr.clone()),
+            );
+        }
+        if opts.advertise_endpoint.is_some() || recompute_advertise {
+            hb_cfg.insert(
+                "advertise_endpoint".into(),
+                Value::String(resolved_advertise_endpoint.clone()),
+            );
+        }
+        if let Some(ref zone) = opts.zone {
+            hb_cfg.insert("zone".into(), Value::String(zone.clone()));
+        }
+        if let Some(slots) = opts.max_slots {
+            hb_cfg.insert("max_slots".into(), Value::Number(slots.into()));
+        }
+        if let Some(ref ws) = opts.workspace_root {
+            git_cfg.insert("workspace_root".into(), Value::String(ws.clone()));
+            hb_cfg.insert("workspace_root".into(), Value::String(ws.clone()));
+        }
+        if let Some(ref tags) = opts.capability_tags {
+            hb_cfg.insert(
+                "capability_tags".into(),
+                Value::Array(tags.iter().cloned().map(Value::String).collect()),
+            );
+        }
+        if let Some(iv) = opts.interval_secs {
+            hb_cfg.insert("interval_secs".into(), Value::Number(iv.into()));
+        }
+        if let Some(auto_reg) = opts.auto_register {
+            hb_cfg.insert("auto_register".into(), Value::Bool(auto_reg));
+        }
+
+        let mut selection = ComponentSelection::new();
+        for (id, settings) in &comp_cfg.initiators {
+            if settings.enabled {
+                let val = if id == "git-workspace" {
+                    Value::Object(git_cfg.clone())
+                } else {
+                    serde_json::to_value(&settings.config)
+                        .map_err(|e| format!("failed serializing initiator {id} config: {e}"))?
+                };
+                selection.configure(
+                    ComponentRef {
+                        kind: ComponentKind::Initiator,
+                        id: id.clone(),
+                    },
+                    val,
+                );
+            }
+        }
+        for (id, settings) in &comp_cfg.modules {
+            if settings.enabled {
+                let val = match id.as_str() {
+                    "session-supervisor" => Value::Object(sup_cfg.clone()),
+                    "heartbeat-reporter" => Value::Object(hb_cfg.clone()),
+                    "agent-rpc" => Value::Object(rpc_cfg.clone()),
+                    _ => serde_json::to_value(&settings.config)
+                        .map_err(|e| format!("failed serializing module {id} config: {e}"))?,
+                };
+                selection.configure(
+                    ComponentRef {
+                        kind: ComponentKind::Module,
+                        id: id.clone(),
+                    },
+                    val,
+                );
+            }
+        }
+
+        return Ok(AgentRuntimeSpec {
+            app_name: comp_cfg.application.name.clone(),
+            selection,
+            default_queue_capacity: comp_cfg.messaging.default_queue_capacity,
+            per_shard_capacity: comp_cfg.messaging.per_shard_capacity,
+            grace_period: comp_cfg.grace_period(),
+            resolved_node_id,
+            resolved_control_url,
+            resolved_listen_addr,
+            resolved_advertise_endpoint,
+        });
+    }
+
+    // Zero-config mode: requires `--control-url` or `TASKFLOW_CONTROL_URL`.
+    let control_url = opts.control_url.ok_or_else(|| {
+        "neither --config nor --control-url (or TASKFLOW_CONTROL_URL) was provided, and default config/agent.toml was not found. Pass --control-url http://<CONTROL_IP>:8080 or --config <PATH>".to_string()
+    })?;
+
+    let hostname = detect_hostname();
+    let node_id = opts
+        .node_id
+        .map(|s| sanitize_node_id(&s))
+        .unwrap_or_else(|| sanitize_node_id(&hostname));
+    let node_name = opts.node_name.unwrap_or(hostname);
+    let listen_addr = opts
+        .listen_addr
+        .unwrap_or_else(|| "0.0.0.0:8081".to_string());
+    let listen_port = extract_port_from_addr(&listen_addr);
+    let advertise_endpoint = opts.advertise_endpoint.unwrap_or_else(|| {
+        let ip = probe_outbound_ipv4(&control_url);
+        format!("http://{ip}:{listen_port}")
+    });
+    let zone = opts.zone.unwrap_or_else(|| "default".to_string());
+    let max_slots = opts.max_slots.unwrap_or_else(default_max_slots).max(1);
+    let workspace_root = opts
+        .workspace_root
+        .unwrap_or_else(|| format!("./data/workspaces/{node_id}"));
+    let capability_tags = opts.capability_tags.unwrap_or_else(|| {
+        vec![
+            "Process".to_string(),
+            "Git-Sync".to_string(),
+            std::env::consts::OS.to_string(),
+        ]
+    });
+    let interval_secs = opts.interval_secs.unwrap_or(5).max(1);
+    let auto_register = opts.auto_register.unwrap_or(true);
+
+    let git_val = serde_json::json!({
+        "workspace_root": workspace_root,
+        "git_user_name": format!("TaskFlow {node_name}"),
+        "git_user_email": format!("{node_id}@localhost"),
+    });
+    let sup_val = serde_json::json!({
+        "node_id": node_id,
+        "control_url": control_url,
+        "safepoint_interval_secs": 10,
+    });
+    let hb_val = serde_json::json!({
+        "node_id": node_id,
+        "node_name": node_name,
+        "advertise_endpoint": advertise_endpoint,
+        "zone": zone,
+        "capability_tags": capability_tags,
+        "max_slots": max_slots,
+        "control_url": control_url,
+        "interval_secs": interval_secs,
+        "auto_register": auto_register,
+        "workspace_root": workspace_root,
+    });
+    let rpc_val = serde_json::json!({
+        "listen_addr": listen_addr,
+    });
+
+    let mut selection = ComponentSelection::new();
+    selection.configure(ComponentRef::initiator("git-workspace"), git_val);
+    selection.configure(ComponentRef::module("session-supervisor"), sup_val);
+    selection.configure(ComponentRef::module("heartbeat-reporter"), hb_val);
+    selection.configure(ComponentRef::module("agent-rpc"), rpc_val);
+
+    Ok(AgentRuntimeSpec {
+        app_name: "taskflow-agent".to_string(),
+        selection,
+        default_queue_capacity: 128,
+        per_shard_capacity: 64,
+        grace_period: Duration::from_secs(30),
+        resolved_node_id: node_id,
+        resolved_control_url: control_url,
+        resolved_listen_addr: listen_addr,
+        resolved_advertise_endpoint: advertise_endpoint,
+    })
+}
+
+fn component_map_from_toml(
+    entries: &std::collections::BTreeMap<String, modorch::config::ComponentSettings>,
+    key: &str,
+) -> Result<Map<String, Value>, String> {
+    let Some(settings) = entries.get(key) else {
+        return Ok(Map::new());
+    };
+    let val = serde_json::to_value(&settings.config)
+        .map_err(|e| format!("failed serializing {key} config: {e}"))?;
+    match val {
+        Value::Object(map) => Ok(map),
+        _ => Ok(Map::new()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_node_id_normalizes_hostnames() {
+        assert_eq!(sanitize_node_id("WIN_DEV-01.local"), "win-dev-01-local");
+        assert_eq!(sanitize_node_id("   "), "node-01");
+        assert_eq!(sanitize_node_id("My Host!!"), "my-host");
+    }
+
+    #[test]
+    fn probe_outbound_ipv4_returns_loopback_for_localhost() {
+        assert_eq!(probe_outbound_ipv4("http://127.0.0.1:8080"), "127.0.0.1");
+        assert_eq!(probe_outbound_ipv4("http://localhost:19080"), "127.0.0.1");
+    }
+
+    #[test]
+    fn zero_config_bootstrap_derives_expected_fields() {
+        let spec = build_agent_runtime_spec(AgentBootstrapOptions {
+            config_path: None,
+            control_url: Some("http://127.0.0.1:19080".into()),
+            node_id: Some("Dev Node 09".into()),
+            node_name: Some("Dev Workstation".into()),
+            listen_addr: Some("0.0.0.0:19099".into()),
+            zone: Some("lab-a".into()),
+            max_slots: Some(6),
+            ..Default::default()
+        })
+        .unwrap();
+
+        assert_eq!(spec.resolved_node_id, "dev-node-09");
+        assert_eq!(spec.resolved_control_url, "http://127.0.0.1:19080");
+        assert_eq!(spec.resolved_listen_addr, "0.0.0.0:19099");
+        assert_eq!(spec.resolved_advertise_endpoint, "http://127.0.0.1:19099");
+    }
+
+    #[test]
+    fn config_file_with_cli_overrides_applies_cli_precedence() {
+        let dir =
+            std::env::temp_dir().join(format!("taskflow-bootstrap-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("agent.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+[application]
+name = "custom-agent"
+[initiators.git-workspace]
+enabled = true
+[initiators.git-workspace.config]
+workspace_root = "./old-ws"
+[modules.session-supervisor]
+enabled = true
+[modules.session-supervisor.config]
+node_id = "old-node"
+control_url = "http://127.0.0.1:8080"
+[modules.heartbeat-reporter]
+enabled = true
+[modules.heartbeat-reporter.config]
+node_id = "old-node"
+control_url = "http://127.0.0.1:8080"
+advertise_endpoint = "http://127.0.0.1:8081"
+[modules.agent-rpc]
+enabled = true
+[modules.agent-rpc.config]
+listen_addr = "0.0.0.0:8081"
+"#,
+        )
+        .unwrap();
+
+        let spec = build_agent_runtime_spec(AgentBootstrapOptions {
+            config_path: Some(cfg_path),
+            control_url: Some("http://127.0.0.1:19999/".into()),
+            node_id: Some("Override Node!".into()),
+            listen_addr: Some("0.0.0.0:19991".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(spec.app_name, "custom-agent");
+        assert_eq!(spec.resolved_node_id, "override-node");
+        assert_eq!(spec.resolved_control_url, "http://127.0.0.1:19999");
+        assert_eq!(spec.resolved_listen_addr, "0.0.0.0:19991");
+        assert_eq!(spec.resolved_advertise_endpoint, "http://127.0.0.1:19991");
+    }
+}

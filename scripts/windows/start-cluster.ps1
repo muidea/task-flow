@@ -119,6 +119,6 @@ Write-Host ' Web Console   : http://127.0.0.1:19080/'
 Write-Host ' Control API   : http://127.0.0.1:19080/api/v1/overview'
 Write-Host ' Nodes         : node-a (19081), node-b (19082) [ONLINE/HEALTHY]'
 Write-Host " Demo Git Repo : $DemoRepo"
-Write-Host " Demo Worker   : powershell -ExecutionPolicy Bypass -File `"$(Join-Path $PSScriptRoot 'demo-worker.ps1')`""
-Write-Host ' Stop Command  : .\scripts\stop-cluster.ps1'
+Write-Host " Demo Worker   : powershell -NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $PSScriptRoot 'demo-worker.ps1')`""
+Write-Host ' Stop Command  : powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\stop-cluster.ps1'
 Write-Host '================================================================='

@@ -69,27 +69,61 @@ cd taskflow-v1.1-verify-linux-x86_64
 
 ### Windows x64 平台部署包说明
 
-GitHub Actions（`.github/workflows/ci.yml` / `.github/workflows/release.yml`）或原生 Windows 构建环境通过 `python scripts/package-windows.py` 会产出独立安装包 `taskflow-<version>-windows-x64.zip` 与校验清单 `SHA256SUMS`。
+GitHub Releases / Actions（`.github/workflows/ci.yml` / `.github/workflows/release.yml`）或原生 Windows 构建环境会产出独立安装包 `taskflow-<version>-windows-x64.zip` 与校验清单 `SHA256SUMS`。
+
+> **前置依赖**：目标 Windows 主机需已安装 **Git for Windows**，并确保命令行执行 `git --version` 可用。
 
 ```powershell
 # 1. 校验压缩包 SHA256（对照 SHA256SUMS）
 Get-FileHash .\taskflow-0.1.0-windows-x64.zip -Algorithm SHA256
 
-# 2. 解压并进入部署目录
-Expand-Archive -Path .\taskflow-0.1.0-windows-x64.zip -DestinationPath .\taskflow-win
-cd .\taskflow-win\taskflow
+# 2. 解压并进入部署目录（路径中若含空格请做好引号包裹）
+Expand-Archive -Path .\taskflow-0.1.0-windows-x64.zip -DestinationPath D:\taskflow
+cd D:\taskflow\taskflow
 
 # 3. 一键启动演示集群（控制面 :19080 + node-a :19081 + node-b :19082）
-.\scripts\start-cluster.ps1
-# 浏览器打开 http://127.0.0.1:19080/
+# 注意：Windows 默认禁止直接运行 .ps1，推荐加 -ExecutionPolicy Bypass 启动
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-cluster.ps1
+# 启动后浏览器打开 http://127.0.0.1:19080/
 
-# 4. 如需单节点前台启动（分别在不同终端执行）
-.\taskflow-control.exe --config .\config\control.toml
-.\taskflow-agent.exe --config .\config\agent-node-a.toml
-
-# 5. 停止演示集群
-.\scripts\stop-cluster.ps1
+# 4. 停止演示集群
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\stop-cluster.ps1
 ```
+
+#### 如需简化后续命令（可选，当前用户一次性放开本地脚本）
+
+```powershell
+Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
+Get-ChildItem -Path .\scripts -Filter *.ps1 | Unblock-File
+# 放开并解除锁定后可直接执行：.\scripts\start-cluster.ps1 与 .\scripts\stop-cluster.ps1
+```
+
+#### Windows 多主机与单节点独立运行
+
+- **单机拆分前台启动**（分别在不同 PowerShell 窗口运行）：
+  ```powershell
+  .\taskflow-control.exe --config .\config\control.toml
+  .\taskflow-agent.exe --config .\config\agent-node-a.toml
+  ```
+- **跨主机分布式部署（推荐免手写 TOML 一键接入）**：
+  1. 在控制机运行 `taskflow-control.exe`，确保防火墙放行 `control.toml` 中的端口（如 `19080` 或 `8080`）。
+  2. 在每台计算节点无需手写 `agent.toml`，直接指定控制面地址安装或启动 Agent（自动探测出口 IP、自动注册并上报 Host 主机配置）：
+     - **Windows（安装并注册开机自启）**：
+       ```powershell
+       powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-agent.ps1 -ControlUrl "http://<控制机IP>:19080" -AutoStart
+       ```
+     - **Windows 免配置直接前台启动**：
+       ```powershell
+       .\taskflow-agent.exe --control-url http://<控制机IP>:19080
+       ```
+     - **Linux（一键安装与启动）**：
+       ```bash
+       ./scripts/install-agent.sh --control-url http://<控制机IP>:19080 --start
+       # 或免配置直启：
+       ./taskflow-agent --control-url http://<控制机IP>:19080
+       ```
+  3. 控制面 Web 控制台右上角点击「`+ 接入节点`」可直接填写参数并复制对应平台的安装命令；节点上线后点击卡片右上角「**主机配置**」即可查看宿主机 OS、CPU、内存、IP 与 Git 版本详情。
+- **在页面快速创建测试任务**：`start-cluster.ps1` 会自动初始化演示仓库 `.\data\demo-repo.git`（分支 `main`）；在控制台新建任务时，可将 `Git 仓库地址` 填为该仓库绝对路径，长会话测试命令可使用启动横幅打印出的 `powershell -NoProfile -ExecutionPolicy Bypass -File "...\scripts\demo-worker.ps1"`。
 
 > 若从源码在 Windows 主机手动构建，可依次执行 `cargo build --workspace --release --bins --locked` 与 `python scripts/package-windows.py --binary-dir target/release --validation` 生成本地部署验证包。
 
@@ -303,12 +337,12 @@ TaskFlow v1.1 通过 `sh -c "<exec_command>"` 在独立进程组（`process_grou
 
 ### 5.1 Web 工作台四大模块
 
-访问控制面根地址（默认 `http://127.0.0.1:8080/`，验证包 `http://127.0.0.1:19080/`）：
+访问控制面根地址（默认 `http://127.0.0.1:8080/`，演示包 `http://127.0.0.1:19080/`）：
 
-1. **监控总览**：查看可调度节点数（`schedulable_nodes`）、在线/健康节点数、槽位与磁盘水位、7 态任务分布堆叠柱状图、`SESSION_IDLE` 建议迁移提醒及 `modorch` 运行时就绪/排队指标。
-2. **任务进展（看板 / 列表）**：按状态/关键字/节点过滤任务；支持一键创建任务，以及在任务卡片或详情抽屉中触发 **暂停（PAUSE）/ 恢复（RESUME）/ 重试（RETRY）/ 迁移 / 删除**，并查看 `authoritative_task_states` 历史快照。
-3. **节点拓扑与可视化迁移**：以物理节点槽位视图展示各节点承载的任务，支持修改节点管理态（`ONLINE` / `DRAINING` / `OFFLINE`）、在目标节点上直接发起跨节点迁移，以及查看最近一次迁移工单结果。
-4. **迁移工单与权威状态审计**：审计每笔迁移工单的阶段、耗时、源/目标纪元与 `base_commit_sha` / `final_commit_sha` 提交指针，排查迁移失败详情。
+1. **监控总览**：查看纳管总任务、运行/空闲/迁移/待调度状态计数、可调度健康节点数与并发槽位占用、节点槽位与磁盘使用率图表、任务状态分布图，以及待维护/空闲挂起任务快捷迁移提示。
+2. **任务管理**：支持按关键字、状态、优先级、节点筛选与表格/看板双视图切换；可一键创建任务，以及在列表中直接触发 **暂停 / 恢复 / 重试 / 迁移 / 删除**，并点击 **检查点** 查看快照历史。
+3. **节点与迁移**：查看待调度任务池及各计算节点的在线状态、槽位与 CPU/内存/磁盘水位，支持修改节点状态（`在线` / `排空中` / `已下线`），或直接拖拽任务卡片到目标节点发起跨节点迁移。
+4. **迁移记录**：审计每笔派发与迁移工单的类型、模式、轮次跃迁、执行状态、耗时及前后提交 SHA，并支持导出 JSON / CSV。
 
 ### 5.2 常用 REST API 操作示例
 
@@ -385,3 +419,5 @@ curl --noproxy '*' -s -X PATCH "${CTRL}/api/v1/nodes/node-01" \
 | `409 ERR_EPOCH_FENCED` | 旧实例携带已过期 `epoch` 或 `instance_token` 提交状态 | 属纪元防脑裂预期行为，Agent 将自动根据控制面下发的 `fencing_kill_list` 清理旧进程 |
 | `ERR_GIT_SYNC_FAILED` | Git 仓库路径不可达、凭证缺失或分支不存在 | 检查 `git_repo_url`、`git_base_ref`、`TASKFLOW_GIT_TOKEN`；若日志包含 `session.log` 线索可在工作区 `.taskflow/session.log` 排查命令标准输出 |
 | 任务失败且 `last_error` 含磁盘配额提示 | 工作区体积超过创建任务时指定的 `disk_quota_mb` | 清理不必要中间产物并提高任务 `disk_quota_mb`，或执行 `RETRY` |
+| Windows PowerShell 报错 `PSSecurityException`（在此系统上禁止运行脚本） | Windows 默认脚本执行策略为 `Restricted`，或下载的压缩包带来源锁定标记 | 使用 `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-cluster.ps1`，或执行 `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` 与 `Get-ChildItem .\scripts -Filter *.ps1 \| Unblock-File` |
+| Windows 任务启动报 `git` 找不到或 shell 命令失败 | 未安装 Git for Windows 或任务命令使用了 Linux shell 语法 | 安装 Git for Windows 并确认在 `PATH` 中；Windows 节点任务通过 `cmd /C` 执行，运行 `.ps1` 脚本请填写 `powershell -NoProfile -ExecutionPolicy Bypass -File ...` |

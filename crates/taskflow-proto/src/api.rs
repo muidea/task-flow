@@ -74,6 +74,8 @@ pub struct CreateNodeRequest {
     pub disk_total_mb: i64,
     #[serde(default)]
     pub disk_used_mb: i64,
+    #[serde(default)]
+    pub host_info: Option<HostInfo>,
 }
 
 fn default_zone() -> String {
@@ -199,6 +201,8 @@ pub struct NodeHeartbeatRequest {
     pub disk_used_mb: i64,
     #[serde(default)]
     pub running_tasks: Vec<RunningTaskReport>,
+    #[serde(default)]
+    pub host_info: Option<HostInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

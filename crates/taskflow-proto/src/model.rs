@@ -347,6 +347,34 @@ pub struct WorkTask {
     pub head_stage_name: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct HostInfo {
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub os_name: String,
+    #[serde(default)]
+    pub os_family: String,
+    #[serde(default)]
+    pub os_version: String,
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default)]
+    pub cpu_model: String,
+    #[serde(default)]
+    pub cpu_cores: u32,
+    #[serde(default)]
+    pub mem_total_mb: i64,
+    #[serde(default)]
+    pub ip_addresses: Vec<String>,
+    #[serde(default)]
+    pub git_version: String,
+    #[serde(default)]
+    pub agent_version: String,
+    #[serde(default)]
+    pub boot_uptime_secs: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerNode {
     pub node_id: String,
@@ -364,6 +392,8 @@ pub struct WorkerNode {
     pub last_report_seq: i64,
     pub last_heartbeat_at: Option<String>,
     pub created_at: String,
+    #[serde(default)]
+    pub host_info: HostInfo,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -17,9 +17,29 @@ body {
   transform: translateY(-2px);
 }
 
-.tab-btn.active {
-  background-color: #0f172a;
+.nav-btn.active {
+  background-color: #2563eb;
   color: #ffffff;
+}
+
+@media (min-width: 1024px) {
+  #sidebar.sidebar-collapsed {
+    width: 68px;
+  }
+
+  #sidebar.sidebar-collapsed .sb-label {
+    display: none;
+  }
+
+  #sidebar.sidebar-collapsed .nav-btn {
+    justify-content: center;
+    padding-left: 0.5rem;
+    padding-right: 0.5rem;
+  }
+
+  #sidebar.sidebar-collapsed #collapse-icon {
+    transform: rotate(180deg);
+  }
 }
 
 .kanban-col {

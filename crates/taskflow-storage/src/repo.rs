@@ -6,7 +6,7 @@ use sqlx::{
 use std::{collections::BTreeMap, str::FromStr, sync::Arc};
 use taskflow_proto::{
     AuthoritativeTaskState, CommitReason, CommitTaskStateRequest, CreateNodeRequest,
-    CreateTaskRequest, ExecType, MigrateTaskRequest, MigrationActionType, MigrationMode,
+    CreateTaskRequest, ExecType, HostInfo, MigrateTaskRequest, MigrationActionType, MigrationMode,
     MigrationOrder, MigrationPhase, ModorchRuntimeSummary, NodeAdminStatus, NodeHealthStatus,
     NodeHeartbeatRequest, NodeHeartbeatResponse, OverviewAlertTask, OverviewResponse,
     PatchNodeRequest, ReportTaskStatusRequest, SessionMode, TaskAction, TaskFlowError,
@@ -60,6 +60,7 @@ struct NodeRow {
     last_report_seq: i64,
     last_heartbeat_at: Option<String>,
     created_at: String,
+    host_info_json: String,
 }
 
 #[derive(FromRow)]
@@ -160,6 +161,7 @@ impl NodeRow {
         let health_status = NodeHealthStatus::parse(&self.health_status).ok_or_else(|| {
             TaskFlowError::Internal(format!("bad health_status {}", self.health_status))
         })?;
+        let host_info: HostInfo = serde_json::from_str(&self.host_info_json).unwrap_or_default();
         Ok(WorkerNode {
             node_id: self.node_id,
             name: self.name,
@@ -176,6 +178,7 @@ impl NodeRow {
             last_report_seq: self.last_report_seq,
             last_heartbeat_at: self.last_heartbeat_at,
             created_at: self.created_at,
+            host_info,
         })
     }
 }
@@ -325,7 +328,8 @@ impl TaskFlowRepo {
             r#"
             SELECT node_id, name, endpoint, zone, capability_tags_json, max_slots,
                    cpu_usage_pct, mem_usage_pct, disk_total_mb, disk_used_mb,
-                   admin_status, health_status, last_report_seq, last_heartbeat_at, created_at
+                   admin_status, health_status, last_report_seq, last_heartbeat_at, created_at,
+                   host_info_json
             FROM worker_nodes
             ORDER BY created_at ASC, node_id ASC
             "#,
@@ -351,7 +355,8 @@ impl TaskFlowRepo {
             r#"
             SELECT node_id, name, endpoint, zone, capability_tags_json, max_slots,
                    cpu_usage_pct, mem_usage_pct, disk_total_mb, disk_used_mb,
-                   admin_status, health_status, last_report_seq, last_heartbeat_at, created_at
+                   admin_status, health_status, last_report_seq, last_heartbeat_at, created_at,
+                   host_info_json
             FROM worker_nodes
             WHERE node_id = ?
             "#,
@@ -503,35 +508,69 @@ impl TaskFlowRepo {
                 .await
                 .map_err(db_err)?;
 
+        let host_info_opt_json = req
+            .host_info
+            .as_ref()
+            .and_then(|info| serde_json::to_string(info).ok());
+
         if existing.is_some() {
-            sqlx::query(
-                r#"
-                UPDATE worker_nodes
-                SET name = ?, endpoint = ?, zone = ?, capability_tags_json = ?,
-                    max_slots = ?, disk_total_mb = ?, disk_used_mb = ?,
-                    health_status = 'HEALTHY', last_heartbeat_at = ?
-                WHERE node_id = ?
-                "#,
-            )
-            .bind(&req.name)
-            .bind(&req.endpoint)
-            .bind(&req.zone)
-            .bind(&tags_json)
-            .bind(req.max_slots)
-            .bind(req.disk_total_mb)
-            .bind(req.disk_used_mb)
-            .bind(&now)
-            .bind(&node_id)
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
+            if let Some(ref host_json) = host_info_opt_json {
+                sqlx::query(
+                    r#"
+                    UPDATE worker_nodes
+                    SET name = ?, endpoint = ?, zone = ?, capability_tags_json = ?,
+                        max_slots = ?, disk_total_mb = ?, disk_used_mb = ?,
+                        admin_status = CASE WHEN admin_status = 'OFFLINE' THEN 'ONLINE' ELSE admin_status END,
+                        health_status = 'HEALTHY', last_report_seq = 0, last_heartbeat_at = ?, host_info_json = ?
+                    WHERE node_id = ?
+                    "#,
+                )
+                .bind(&req.name)
+                .bind(&req.endpoint)
+                .bind(&req.zone)
+                .bind(&tags_json)
+                .bind(req.max_slots)
+                .bind(req.disk_total_mb)
+                .bind(req.disk_used_mb)
+                .bind(&now)
+                .bind(host_json)
+                .bind(&node_id)
+                .execute(&self.pool)
+                .await
+                .map_err(db_err)?;
+            } else {
+                sqlx::query(
+                    r#"
+                    UPDATE worker_nodes
+                    SET name = ?, endpoint = ?, zone = ?, capability_tags_json = ?,
+                        max_slots = ?, disk_total_mb = ?, disk_used_mb = ?,
+                        admin_status = CASE WHEN admin_status = 'OFFLINE' THEN 'ONLINE' ELSE admin_status END,
+                        health_status = 'HEALTHY', last_report_seq = 0, last_heartbeat_at = ?
+                    WHERE node_id = ?
+                    "#,
+                )
+                .bind(&req.name)
+                .bind(&req.endpoint)
+                .bind(&req.zone)
+                .bind(&tags_json)
+                .bind(req.max_slots)
+                .bind(req.disk_total_mb)
+                .bind(req.disk_used_mb)
+                .bind(&now)
+                .bind(&node_id)
+                .execute(&self.pool)
+                .await
+                .map_err(db_err)?;
+            }
         } else {
+            let insert_host_json = host_info_opt_json.unwrap_or_else(|| "{}".to_string());
             sqlx::query(
                 r#"
                 INSERT INTO worker_nodes (
                     node_id, name, endpoint, zone, capability_tags_json, max_slots,
-                    disk_total_mb, disk_used_mb, admin_status, health_status, last_heartbeat_at, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ONLINE', 'HEALTHY', ?, ?)
+                    disk_total_mb, disk_used_mb, admin_status, health_status, last_heartbeat_at, created_at,
+                    host_info_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ONLINE', 'HEALTHY', ?, ?, ?)
                 "#,
             )
             .bind(&node_id)
@@ -544,6 +583,7 @@ impl TaskFlowRepo {
             .bind(req.disk_used_mb)
             .bind(&now)
             .bind(&now)
+            .bind(&insert_host_json)
             .execute(&self.pool)
             .await
             .map_err(db_err)?;
@@ -680,7 +720,8 @@ impl TaskFlowRepo {
             r#"
             SELECT node_id, name, endpoint, zone, capability_tags_json, max_slots,
                    cpu_usage_pct, mem_usage_pct, disk_total_mb, disk_used_mb,
-                   admin_status, health_status, last_report_seq, last_heartbeat_at, created_at
+                   admin_status, health_status, last_report_seq, last_heartbeat_at, created_at,
+                   host_info_json
             FROM worker_nodes
             WHERE node_id = ?
             "#,
@@ -708,24 +749,48 @@ impl TaskFlowRepo {
         }
 
         let now = now_utc_str();
-        sqlx::query(
-            r#"
-            UPDATE worker_nodes
-            SET cpu_usage_pct = ?, mem_usage_pct = ?, disk_total_mb = ?, disk_used_mb = ?,
-                health_status = 'HEALTHY', last_report_seq = ?, last_heartbeat_at = ?
-            WHERE node_id = ?
-            "#,
-        )
-        .bind(req.cpu_usage_pct)
-        .bind(req.mem_usage_pct)
-        .bind(req.disk_total_mb)
-        .bind(req.disk_used_mb)
-        .bind(req.report_seq)
-        .bind(&now)
-        .bind(node_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        if let Some(ref info) = req.host_info {
+            let host_json = serde_json::to_string(info).unwrap_or_else(|_| "{}".to_string());
+            sqlx::query(
+                r#"
+                UPDATE worker_nodes
+                SET cpu_usage_pct = ?, mem_usage_pct = ?, disk_total_mb = ?, disk_used_mb = ?,
+                    health_status = 'HEALTHY', last_report_seq = ?, last_heartbeat_at = ?,
+                    host_info_json = ?
+                WHERE node_id = ?
+                "#,
+            )
+            .bind(req.cpu_usage_pct)
+            .bind(req.mem_usage_pct)
+            .bind(req.disk_total_mb)
+            .bind(req.disk_used_mb)
+            .bind(req.report_seq)
+            .bind(&now)
+            .bind(&host_json)
+            .bind(node_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        } else {
+            sqlx::query(
+                r#"
+                UPDATE worker_nodes
+                SET cpu_usage_pct = ?, mem_usage_pct = ?, disk_total_mb = ?, disk_used_mb = ?,
+                    health_status = 'HEALTHY', last_report_seq = ?, last_heartbeat_at = ?
+                WHERE node_id = ?
+                "#,
+            )
+            .bind(req.cpu_usage_pct)
+            .bind(req.mem_usage_pct)
+            .bind(req.disk_total_mb)
+            .bind(req.disk_used_mb)
+            .bind(req.report_seq)
+            .bind(&now)
+            .bind(node_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
 
         let mut fencing_kill_list = Vec::new();
         let mut completed_migrations = Vec::new();
@@ -1503,7 +1568,8 @@ impl TaskFlowRepo {
                 r#"
                 SELECT node_id, name, endpoint, zone, capability_tags_json, max_slots,
                        cpu_usage_pct, mem_usage_pct, disk_total_mb, disk_used_mb,
-                       admin_status, health_status, last_report_seq, last_heartbeat_at, created_at
+                       admin_status, health_status, last_report_seq, last_heartbeat_at, created_at,
+                       host_info_json
                 FROM worker_nodes
                 WHERE node_id = ?
                 "#,

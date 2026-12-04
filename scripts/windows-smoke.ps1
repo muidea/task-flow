@@ -203,7 +203,9 @@ grace_period_secs = 15
         foreach ($n in $nodes) { $byId[$n.node_id] = $n }
         if ($byId.ContainsKey('node-a') -and $byId.ContainsKey('node-b') -and
             $byId['node-a'].admin_status -eq 'ONLINE' -and $byId['node-a'].health_status -eq 'HEALTHY' -and
-            $byId['node-b'].admin_status -eq 'ONLINE' -and $byId['node-b'].health_status -eq 'HEALTHY') {
+            $byId['node-b'].admin_status -eq 'ONLINE' -and $byId['node-b'].health_status -eq 'HEALTHY' -and
+            $byId['node-a'].host_info.os_family -eq 'windows' -and $byId['node-a'].host_info.cpu_cores -ge 1 -and
+            -not [string]::IsNullOrWhiteSpace($byId['node-a'].host_info.agent_version)) {
             $nodesOk = $true
             break
         }

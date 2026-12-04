@@ -1,0 +1,2588 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TaskFlow v1.2 交互原型 - 自适应布局 / 自动注册 / Host 配置</title>
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    :root {
+      --bg-app: #f8fafc;
+      --bg-surface: #ffffff;
+      --bg-subtle: #f1f5f9;
+      --bg-muted: #f8fafc;
+      --text-main: #0f172a;
+      --text-secondary: #334155;
+      --text-muted: #64748b;
+      --text-light: #94a3b8;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --blue-600: #2563eb;
+      --blue-700: #1d4ed8;
+      --blue-50: #eff6ff;
+      --blue-100: #dbeafe;
+      --blue-200: #bfdbfe;
+      --emerald-50: #ecfdf5;
+      --emerald-100: #d1fae5;
+      --emerald-600: #059669;
+      --emerald-700: #047857;
+      --amber-50: #fffbeb;
+      --amber-100: #fef3c7;
+      --amber-500: #f59e0b;
+      --amber-700: #b45309;
+      --rose-50: #fff1f2;
+      --rose-100: #ffe4e6;
+      --rose-500: #f43f5e;
+      --rose-700: #be123c;
+      --indigo-50: #eef2ff;
+      --indigo-200: #c7d2fe;
+      --indigo-600: #4f46e5;
+      --indigo-700: #4338ca;
+      --slate-900: #0f172a;
+      --slate-800: #1e293b;
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+      --shadow-md: 0 4px 12px rgba(15, 23, 42, 0.08);
+      --shadow-xl: 0 20px 35px -8px rgba(15, 23, 42, 0.22);
+      --radius-md: 8px;
+      --radius-lg: 12px;
+      --radius-xl: 16px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+      color: var(--text-main);
+      background: var(--bg-app);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    button, input, select, textarea {
+      font-family: inherit;
+      font-size: inherit;
+      color: inherit;
+    }
+
+    button {
+      cursor: pointer;
+      background: transparent;
+      border: 1px solid transparent;
+    }
+
+    h1, h2, h3, h4, p, pre {
+      margin: 0;
+    }
+
+    /* Prototype Banner */
+    .proto-banner {
+      background: linear-gradient(90deg, #1e293b 0%, #0f172a 100%);
+      color: #e2e8f0;
+      padding: 8px 16px;
+      font-size: 12px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      border-bottom: 1px solid #334155;
+      position: relative;
+      z-index: 60;
+    }
+
+    .proto-banner-left {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    .proto-pill {
+      background: rgba(59, 130, 246, 0.22);
+      color: #93c5fd;
+      border: 1px solid rgba(96, 165, 250, 0.35);
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-weight: 600;
+      font-size: 11px;
+    }
+
+    .proto-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .proto-btn {
+      padding: 4px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      color: #f8fafc;
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      transition: background 0.15s ease;
+    }
+
+    .proto-btn:hover {
+      background: rgba(255, 255, 255, 0.16);
+    }
+
+    /* App Shell Layout */
+    .app-shell {
+      display: flex;
+      min-height: calc(100vh - 38px);
+      width: 100%;
+      position: relative;
+    }
+
+    .sidebar-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.48);
+      z-index: 40;
+      display: none;
+    }
+
+    .sidebar-backdrop.open {
+      display: block;
+    }
+
+    .sidebar {
+      position: fixed;
+      top: 0;
+      bottom: 0;
+      left: 0;
+      width: 240px;
+      background: var(--slate-900);
+      color: #e2e8f0;
+      display: flex;
+      flex-direction: column;
+      z-index: 50;
+      transform: translateX(-100%);
+      transition: transform 0.2s ease, width 0.2s ease;
+      border-right: 1px solid #1e293b;
+      flex-shrink: 0;
+    }
+
+    .sidebar.mobile-open {
+      transform: translateX(0);
+    }
+
+    @media (min-width: 1024px) {
+      .sidebar {
+        position: sticky;
+        top: 0;
+        height: 100vh;
+        transform: translateX(0);
+      }
+      .sidebar.collapsed {
+        width: 72px;
+      }
+      .sidebar.collapsed .sb-hide-collapsed {
+        display: none;
+      }
+      .sidebar.collapsed .nav-btn {
+        justify-content: center;
+        padding: 10px;
+      }
+      .sidebar.collapsed .sidebar-brand {
+        justify-content: center;
+      }
+      .sidebar.collapsed .sidebar-footer-info {
+        display: none;
+      }
+      .sidebar.collapsed .collapse-icon {
+        transform: rotate(180deg);
+      }
+    }
+
+    .sidebar-brand {
+      height: 58px;
+      padding: 0 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid #1e293b;
+      gap: 10px;
+    }
+
+    .brand-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .brand-logo {
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, #3b82f6 0%, #4f46e5 100%);
+      color: #fff;
+      font-weight: 700;
+      font-size: 13px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .brand-title {
+      font-weight: 700;
+      font-size: 15px;
+      color: #ffffff;
+      white-space: nowrap;
+    }
+
+    .brand-sub {
+      font-size: 11px;
+      color: #94a3b8;
+      white-space: nowrap;
+    }
+
+    .mobile-close-btn {
+      color: #94a3b8;
+      padding: 4px 8px;
+      border-radius: 6px;
+      font-size: 16px;
+    }
+
+    @media (min-width: 1024px) {
+      .mobile-close-btn {
+        display: none;
+      }
+    }
+
+    .sidebar-nav {
+      padding: 14px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      flex: 1;
+    }
+
+    .nav-btn {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 9px;
+      color: #cbd5e1;
+      font-weight: 500;
+      font-size: 13.5px;
+      transition: background 0.15s ease, color 0.15s ease;
+      text-align: left;
+    }
+
+    .nav-btn:hover {
+      background: rgba(255, 255, 255, 0.08);
+      color: #ffffff;
+    }
+
+    .nav-btn.active {
+      background: #2563eb;
+      color: #ffffff;
+      box-shadow: 0 2px 8px rgba(37, 99, 235, 0.35);
+    }
+
+    .nav-icon {
+      width: 18px;
+      height: 18px;
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .nav-badge {
+      margin-left: auto;
+      font-size: 11px;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.14);
+      color: #e2e8f0;
+      font-weight: 600;
+    }
+
+    .sidebar-footer {
+      padding: 12px;
+      border-top: 1px solid #1e293b;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .sidebar-footer-info {
+      font-size: 11.5px;
+      color: #94a3b8;
+      line-height: 1.4;
+      min-width: 0;
+    }
+
+    .collapse-btn {
+      display: none;
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      color: #94a3b8;
+      align-items: center;
+      justify-content: center;
+      background: rgba(255, 255, 255, 0.05);
+      flex-shrink: 0;
+    }
+
+    .collapse-btn:hover {
+      color: #fff;
+      background: rgba(255, 255, 255, 0.12);
+    }
+
+    @media (min-width: 1024px) {
+      .collapse-btn {
+        display: inline-flex;
+      }
+    }
+
+    .collapse-icon {
+      transition: transform 0.2s ease;
+    }
+
+    /* Workspace Column (Fluid Full-Width) */
+    .workspace {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-app);
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: rgba(255, 255, 255, 0.94);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 16px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    @media (min-width: 1024px) {
+      .topbar {
+        padding: 10px 24px;
+      }
+    }
+
+    .topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .mobile-menu-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 36px;
+      height: 36px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+    }
+
+    @media (min-width: 1024px) {
+      .mobile-menu-btn {
+        display: none;
+      }
+    }
+
+    .page-title {
+      font-size: 16px;
+      font-weight: 700;
+      color: var(--text-main);
+    }
+
+    .page-subtitle {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .topbar-right {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .status-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      background: var(--emerald-50);
+      color: var(--emerald-700);
+      border: 1px solid var(--emerald-100);
+      font-weight: 500;
+    }
+
+    .dot-pulse {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      background: #10b981;
+      display: inline-block;
+    }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 7px 13px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      border: 1px solid transparent;
+      transition: all 0.15s ease;
+      white-space: nowrap;
+    }
+
+    .btn-sm {
+      padding: 5px 10px;
+      font-size: 12px;
+      border-radius: 7px;
+    }
+
+    .btn-primary {
+      background: var(--blue-600);
+      color: #ffffff;
+    }
+
+    .btn-primary:hover {
+      background: var(--blue-700);
+    }
+
+    .btn-secondary {
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+      border-color: var(--border-strong);
+    }
+
+    .btn-secondary:hover {
+      background: var(--bg-subtle);
+    }
+
+    .btn-soft-indigo {
+      background: var(--indigo-50);
+      color: var(--indigo-700);
+      border-color: var(--indigo-200);
+    }
+
+    .btn-soft-indigo:hover {
+      background: #e0e7ff;
+    }
+
+    .btn-soft-blue {
+      background: var(--blue-50);
+      color: var(--blue-700);
+      border-color: var(--blue-200);
+    }
+
+    .btn-soft-blue:hover {
+      background: var(--blue-100);
+    }
+
+    .btn-danger-outline {
+      background: var(--rose-50);
+      color: var(--rose-700);
+      border-color: var(--rose-100);
+    }
+
+    .btn-danger-outline:hover {
+      background: var(--rose-100);
+    }
+
+    /* Main Content Container - Full Width Fluid */
+    .main-content {
+      width: 100%;
+      padding: 16px;
+      flex: 1;
+    }
+
+    @media (min-width: 768px) {
+      .main-content {
+        padding: 20px;
+      }
+    }
+
+    @media (min-width: 1280px) {
+      .main-content {
+        padding: 22px 26px;
+      }
+    }
+
+    .tab-panel {
+      display: none;
+    }
+
+    .tab-panel.active {
+      display: block;
+    }
+
+    /* KPI Strip */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+
+    @media (min-width: 768px) {
+      .kpi-grid {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+    }
+
+    @media (min-width: 1280px) {
+      .kpi-grid {
+        grid-template-columns: repeat(6, minmax(0, 1fr));
+      }
+    }
+
+    .kpi-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 14px 16px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .kpi-label {
+      font-size: 12px;
+      color: var(--text-muted);
+      font-weight: 500;
+      margin-bottom: 6px;
+    }
+
+    .kpi-value {
+      font-size: 24px;
+      font-weight: 700;
+      color: var(--text-main);
+      line-height: 1.15;
+    }
+
+    .kpi-meta {
+      font-size: 11.5px;
+      color: var(--text-light);
+      margin-top: 4px;
+    }
+
+    /* Cards */
+    .card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-sm);
+    }
+
+    .card-header {
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .card-title {
+      font-size: 14.5px;
+      font-weight: 700;
+      color: var(--text-main);
+    }
+
+    .card-sub {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .card-body {
+      padding: 16px 18px;
+    }
+
+    /* Overview 12-Col Grid (8 : 4 on XL+) */
+    .overview-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 16px;
+      margin-bottom: 18px;
+    }
+
+    @media (min-width: 1280px) {
+      .overview-grid {
+        grid-template-columns: 8fr 4fr;
+      }
+    }
+
+    /* Pure CSS/HTML Grouped Bar Chart */
+    .bar-chart-list {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .bar-node-row {
+      background: var(--bg-muted);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+
+    .bar-node-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .bar-node-name {
+      font-weight: 700;
+      font-size: 13.5px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .bar-metrics {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 8px;
+    }
+
+    @media (min-width: 640px) {
+      .bar-metrics {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 14px;
+      }
+    }
+
+    .bar-line-head {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--text-secondary);
+      margin-bottom: 4px;
+    }
+
+    .progress-track {
+      width: 100%;
+      height: 8px;
+      background: #e2e8f0;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+
+    .progress-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.25s ease;
+    }
+
+    .fill-blue { background: #3b82f6; }
+    .fill-emerald { background: #10b981; }
+    .fill-amber { background: #f59e0b; }
+    .fill-rose { background: #f43f5e; }
+    .fill-indigo { background: #6366f1; }
+
+    /* Pure SVG Donut Chart */
+    .donut-wrap {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 16px;
+    }
+
+    @media (min-width: 640px) and (max-width: 1279px) {
+      .donut-wrap {
+        flex-direction: row;
+        justify-content: space-around;
+      }
+    }
+
+    .donut-svg-box {
+      position: relative;
+      width: 176px;
+      height: 176px;
+      flex-shrink: 0;
+    }
+
+    .donut-center {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      pointer-events: none;
+    }
+
+    .donut-total {
+      font-size: 26px;
+      font-weight: 800;
+      color: var(--text-main);
+      line-height: 1.1;
+    }
+
+    .donut-caption {
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    .donut-legend {
+      width: 100%;
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    .legend-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 10px;
+      border-radius: 8px;
+      background: var(--bg-muted);
+      border: 1px solid var(--border);
+      font-size: 12px;
+    }
+
+    .legend-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--text-secondary);
+    }
+
+    .legend-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 999px;
+      flex-shrink: 0;
+    }
+
+    /* Badges */
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 600;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+
+    .badge-green { background: var(--emerald-50); color: var(--emerald-700); border-color: var(--emerald-100); }
+    .badge-blue { background: var(--blue-50); color: var(--blue-700); border-color: var(--blue-200); }
+    .badge-amber { background: var(--amber-50); color: var(--amber-700); border-color: var(--amber-100); }
+    .badge-rose { background: var(--rose-50); color: var(--rose-700); border-color: var(--rose-100); }
+    .badge-slate { background: var(--bg-subtle); color: var(--text-secondary); border-color: var(--border); }
+
+    /* Filters Toolbar */
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+
+    .filter-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      flex: 1;
+    }
+
+    .input, .select, .textarea {
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface);
+      border-radius: 8px;
+      padding: 7px 11px;
+      font-size: 13px;
+      outline: none;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    .input:focus, .select:focus, .textarea:focus {
+      border-color: var(--blue-600);
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+    }
+
+    .segmented {
+      display: inline-flex;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 2px;
+      gap: 2px;
+    }
+
+    .seg-btn {
+      padding: 5px 11px;
+      border-radius: 6px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+
+    .seg-btn.active {
+      background: var(--bg-surface);
+      color: var(--text-main);
+      box-shadow: var(--shadow-sm);
+    }
+
+    /* Tables */
+    .table-wrap {
+      width: 100%;
+      overflow-x: auto;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      text-align: left;
+      font-size: 13px;
+    }
+
+    th {
+      padding: 10px 14px;
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--text-muted);
+      background: var(--bg-muted);
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+      text-transform: uppercase;
+      letter-spacing: 0.02em;
+    }
+
+    td {
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+
+    tr:last-child td {
+      border-bottom: none;
+    }
+
+    tr:hover td {
+      background: #fafcff;
+    }
+
+    .mono {
+      font-family: var(--font-mono);
+    }
+
+    /* Kanban */
+    .kanban-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 14px;
+    }
+
+    @media (min-width: 768px) {
+      .kanban-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (min-width: 1280px) {
+      .kanban-grid {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+      }
+    }
+
+    .kanban-col {
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px;
+      min-height: 220px;
+    }
+
+    .kanban-col-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 13px;
+      font-weight: 700;
+      margin-bottom: 10px;
+    }
+
+    .kanban-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .kanban-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px 12px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    /* Topology & Node Cards */
+    .pending-pool {
+      background: var(--bg-surface);
+      border: 1px dashed var(--border-strong);
+      border-radius: var(--radius-lg);
+      padding: 14px 16px;
+      margin-bottom: 16px;
+    }
+
+    .pending-pool-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 10px;
+    }
+
+    .nodes-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 16px;
+    }
+
+    @media (min-width: 768px) {
+      .nodes-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (min-width: 1280px) {
+      .nodes-grid {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+    }
+
+    @media (min-width: 1700px) {
+      .nodes-grid {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+      }
+    }
+
+    .node-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 16px;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    .node-card.drop-target {
+      border-color: var(--blue-600);
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.18);
+      background: #f8fbff;
+    }
+
+    .node-card-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .node-title-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      flex-wrap: wrap;
+    }
+
+    .node-name {
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--text-main);
+    }
+
+    .node-os-line {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-top: 3px;
+    }
+
+    .node-metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+      background: var(--bg-muted);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px 12px;
+    }
+
+    .metric-box-label {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      display: flex;
+      justify-content: space-between;
+      margin-bottom: 4px;
+    }
+
+    .node-host-summary {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px 10px;
+      font-size: 12px;
+      color: var(--text-secondary);
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: #f8fafc;
+      border: 1px solid #eef2f7;
+    }
+
+    .node-tasks-zone {
+      border-top: 1px solid var(--border);
+      padding-top: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      min-height: 74px;
+    }
+
+    .drag-task-chip {
+      border: 1px solid var(--border);
+      background: var(--bg-surface);
+      border-radius: 8px;
+      padding: 8px 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      cursor: grab;
+      transition: border-color 0.15s ease, transform 0.12s ease;
+    }
+
+    .drag-task-chip:hover {
+      border-color: var(--blue-600);
+    }
+
+    .drag-task-chip.dragging {
+      opacity: 0.5;
+    }
+
+    .node-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      border-top: 1px solid var(--border);
+      padding-top: 10px;
+      margin-top: auto;
+    }
+
+    /* Slide-over Host Drawer */
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.45);
+      z-index: 80;
+      display: none;
+      justify-content: flex-end;
+    }
+
+    .drawer-backdrop.open {
+      display: flex;
+    }
+
+    .drawer-panel {
+      width: 100%;
+      max-width: 560px;
+      height: 100%;
+      background: var(--bg-surface);
+      box-shadow: var(--shadow-xl);
+      display: flex;
+      flex-direction: column;
+      border-left: 1px solid var(--border);
+    }
+
+    .drawer-head {
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .drawer-body {
+      padding: 18px 20px;
+      overflow-y: auto;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .drawer-section {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 13px 15px;
+      background: var(--bg-muted);
+    }
+
+    .drawer-section-title {
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--text-main);
+      margin-bottom: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .kv-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px 14px;
+      font-size: 12.5px;
+    }
+
+    .kv-label {
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-bottom: 2px;
+    }
+
+    .kv-val {
+      font-weight: 600;
+      color: var(--text-main);
+      word-break: break-word;
+    }
+
+    /* Modals */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.5);
+      z-index: 90;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+
+    .modal-backdrop.open {
+      display: flex;
+    }
+
+    .modal-dialog {
+      width: 100%;
+      max-width: 700px;
+      max-height: 92vh;
+      background: var(--bg-surface);
+      border-radius: var(--radius-xl);
+      box-shadow: var(--shadow-xl);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+
+    .modal-dialog-sm {
+      max-width: 520px;
+    }
+
+    .modal-head {
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .modal-body {
+      padding: 18px 20px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .form-grid-2 {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 12px;
+    }
+
+    @media (min-width: 640px) {
+      .form-grid-2 {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    .field-label {
+      display: block;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      margin-bottom: 5px;
+    }
+
+    .w-full {
+      width: 100%;
+    }
+
+    .cmd-box {
+      background: #0f172a;
+      color: #e2e8f0;
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.55;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+      border: 1px solid #334155;
+    }
+
+    .info-callout {
+      background: var(--blue-50);
+      border: 1px solid var(--blue-200);
+      color: #1e3a8a;
+      border-radius: 9px;
+      padding: 10px 12px;
+      font-size: 12.5px;
+    }
+
+    /* Toast */
+    .toast-container {
+      position: fixed;
+      right: 18px;
+      bottom: 18px;
+      z-index: 120;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-width: 360px;
+    }
+
+    .toast {
+      background: var(--slate-900);
+      color: #ffffff;
+      padding: 10px 14px;
+      border-radius: 9px;
+      font-size: 13px;
+      box-shadow: var(--shadow-md);
+      border-left: 4px solid #3b82f6;
+    }
+
+    .toast.success { border-left-color: #10b981; }
+    .toast.warn { border-left-color: #f59e0b; }
+
+    .hidden {
+      display: none !important;
+    }
+
+    .text-muted { color: var(--text-muted); }
+    .text-xs { font-size: 12px; }
+    .font-semibold { font-weight: 600; }
+    .flex-row-gap { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  </style>
+</head>
+<body>
+  <!-- Prototype Control Bar -->
+  <div class="proto-banner">
+    <div class="proto-banner-left">
+      <span class="proto-pill">TaskFlow v1.2 单文件交互原型</span>
+      <span>1. 全宽自适应无留白布局 &nbsp;|&nbsp; 2. Agent 指定 Control 自动注册 &nbsp;|&nbsp; 3. Host 主机配置抽屉</span>
+    </div>
+    <div class="proto-actions">
+      <button id="sim-open-onboard" class="proto-btn" type="button">+ 安装接入引导</button>
+      <button id="sim-open-host" class="proto-btn" type="button">查看 Host 配置抽屉</button>
+    </div>
+  </div>
+
+  <!-- App Shell -->
+  <div class="app-shell">
+    <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
+
+    <!-- Collapsible Left Sidebar -->
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-left">
+          <div class="brand-logo">TF</div>
+          <div class="sb-hide-collapsed">
+            <div class="brand-title">TaskFlow</div>
+            <div class="brand-sub">Control Console v1.2</div>
+          </div>
+        </div>
+        <button id="close-mobile-sidebar" class="mobile-close-btn" type="button" aria-label="关闭导航">✕</button>
+      </div>
+
+      <nav class="sidebar-nav">
+        <button class="nav-btn" data-tab="overview" type="button">
+          <span class="nav-icon">📊</span>
+          <span class="sb-hide-collapsed">监控总览</span>
+        </button>
+        <button class="nav-btn" data-tab="tasks" type="button">
+          <span class="nav-icon">📋</span>
+          <span class="sb-hide-collapsed">任务管理</span>
+          <span id="badge-tasks-count" class="nav-badge sb-hide-collapsed">5</span>
+        </button>
+        <button class="nav-btn active" data-tab="topology" type="button">
+          <span class="nav-icon">🖥️</span>
+          <span class="sb-hide-collapsed">节点与迁移</span>
+          <span id="badge-nodes-count" class="nav-badge sb-hide-collapsed">3</span>
+        </button>
+        <button class="nav-btn" data-tab="audit" type="button">
+          <span class="nav-icon">🕘</span>
+          <span class="sb-hide-collapsed">迁移记录</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="sidebar-footer-info sb-hide-collapsed">
+          <div>Control: <span class="mono">192.168.10.10:8080</span></div>
+          <div>协议: HTTP/JSON v1.2</div>
+        </div>
+        <button id="collapse-sidebar-btn" class="collapse-btn" type="button" title="收起/展开侧边栏">
+          <span class="collapse-icon">◀</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Fluid Workspace -->
+    <div class="workspace">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="open-mobile-sidebar" class="mobile-menu-btn" type="button" aria-label="打开菜单">☰</button>
+          <div>
+            <h1 id="topbar-title" class="page-title">节点与迁移</h1>
+            <p class="page-subtitle">自适应全宽工作台 · 支持拖拽任务跨主机迁移与自动注册接入</p>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <span class="status-chip"><span class="dot-pulse"></span> Control 在线 · 自动注册已启用</span>
+          <button id="open-new-node-btn" class="btn btn-soft-indigo" type="button">+ 安装 / 注册节点</button>
+          <button id="open-new-task-btn" class="btn btn-primary" type="button">+ 新建任务</button>
+        </div>
+      </header>
+
+      <main class="main-content">
+        <!-- KPI Strip -->
+        <section id="kpi-strip" class="kpi-grid"></section>
+
+        <!-- TAB 1: Overview -->
+        <section id="tab-overview" class="tab-panel">
+          <div class="overview-grid">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">节点负载与磁盘对比</h2>
+                  <p class="card-sub">纯 HTML/CSS 自适应柱状图（含槽位利用率与磁盘使用率）</p>
+                </div>
+                <span class="badge badge-blue">实时模拟数据</span>
+              </div>
+              <div class="card-body">
+                <div id="chart-nodes-wrap" class="bar-chart-list"></div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">任务状态分布</h2>
+                  <p class="card-sub">纯 SVG 环形图（零第三方图表脚本依赖）</p>
+                </div>
+              </div>
+              <div class="card-body">
+                <div id="chart-status-wrap" class="donut-wrap"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">集群主机配置与实时指标概览</h2>
+                <p class="card-sub">点击“查看 Host 配置”可打开右侧完整主机档案抽屉</p>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>节点 ID</th>
+                    <th>主机名 &amp; 操作系统</th>
+                    <th>CPU / 内存配置</th>
+                    <th>CPU / 内存实时负载</th>
+                    <th>网络 IP</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="overview-nodes-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: Tasks -->
+        <section id="tab-tasks" class="tab-panel">
+          <div class="toolbar">
+            <div class="filter-group">
+              <input id="filter-q" class="input" type="text" placeholder="搜索任务 ID、名称或分支..." style="min-width: 220px;" />
+              <select id="filter-status" class="select">
+                <option value="all">全部状态</option>
+                <option value="running">运行中</option>
+                <option value="pending">待分配</option>
+                <option value="completed">已完成</option>
+                <option value="failed">失败</option>
+              </select>
+              <select id="filter-node" class="select">
+                <option value="all">全部节点</option>
+              </select>
+            </div>
+            <div class="segmented">
+              <button id="view-table-btn" class="seg-btn active" type="button">列表视图</button>
+              <button id="view-kanban-btn" class="seg-btn" type="button">看板视图</button>
+            </div>
+          </div>
+
+          <div id="tasks-table-container" class="card">
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>任务 ID</th>
+                    <th>任务名称 &amp; 仓库</th>
+                    <th>状态</th>
+                    <th>所在节点</th>
+                    <th>PID / 端口</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="tasks-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div id="tasks-kanban-container" class="kanban-grid hidden"></div>
+        </section>
+
+        <!-- TAB 3: Topology (Default Active) -->
+        <section id="tab-topology" class="tab-panel active">
+          <div class="pending-pool">
+            <div class="flex-row-gap" style="justify-content: space-between;">
+              <div>
+                <h2 class="card-title">待分配任务池（支持拖拽至下方任意在线节点）</h2>
+                <p class="card-sub">将运行中或待分配任务卡片拖动到目标节点卡片内，即可触发迁移预览并写入迁移记录</p>
+              </div>
+              <span class="badge badge-slate">跨平台 Windows / Linux 调度</span>
+            </div>
+            <div id="pending-pool-grid" class="pending-pool-grid"></div>
+          </div>
+
+          <div id="nodes-grid" class="nodes-grid"></div>
+        </section>
+
+        <!-- TAB 4: Audit -->
+        <section id="tab-audit" class="tab-panel">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">任务迁移历史与审计日志</h2>
+                <p class="card-sub">记录每次拖拽调度、目标节点与状态变迁</p>
+              </div>
+              <button id="export-json-btn" class="btn btn-secondary btn-sm" type="button">导出 JSON</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>记录 ID</th>
+                    <th>任务 ID</th>
+                    <th>源节点</th>
+                    <th>目标节点</th>
+                    <th>原因</th>
+                    <th>状态</th>
+                    <th>时间</th>
+                  </tr>
+                </thead>
+                <tbody id="migrations-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Host Configuration Slide-Over Drawer -->
+  <div id="host-drawer-backdrop" class="drawer-backdrop">
+    <div class="drawer-panel">
+      <div class="drawer-head">
+        <div>
+          <div class="flex-row-gap">
+            <h2 id="hd-node-id" class="card-title" style="font-size: 16px;">node-win-01</h2>
+            <span id="hd-status-badge" class="badge badge-green">online</span>
+          </div>
+          <p id="hd-subtitle" class="card-sub" style="margin-top: 4px;"></p>
+        </div>
+        <button id="close-host-drawer" class="btn btn-secondary btn-sm" type="button">关闭</button>
+      </div>
+      <div id="hd-body" class="drawer-body"></div>
+    </div>
+  </div>
+
+  <!-- Onboard / Register Node Modal -->
+  <div id="onboard-node-modal" class="modal-backdrop">
+    <div class="modal-dialog">
+      <div class="modal-head">
+        <div>
+          <h2 class="card-title" style="font-size: 16px;">Agent 节点接入与自动注册</h2>
+          <p class="card-sub">安装 Agent 时直接指定 Control 地址，启动后自动心跳注册并上报主机 HostInfo</p>
+        </div>
+        <button id="close-onboard-modal" class="btn btn-secondary btn-sm" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="segmented" style="align-self: flex-start;">
+          <button class="seg-btn onboard-tab-btn active" data-onboard-tab="auto" type="button">方式一：Agent 自动注册（推荐）</button>
+          <button class="seg-btn onboard-tab-btn" data-onboard-tab="manual" type="button">方式二：手工预登记</button>
+        </div>
+
+        <!-- Auto Onboard Panel -->
+        <div id="onboard-panel-auto" style="display: flex; flex-direction: column; gap: 12px;">
+          <div class="info-callout">
+            说明：v1.2 支持 Agent 启动时自动读取 <span class="mono">--control-url</span>（或环境变量 <span class="mono">TASKFLOW_CONTROL_URL</span>），首次启动即向 Control 发起幂等注册并周期性上报主机配置。
+          </div>
+
+          <div class="form-grid-2">
+            <div>
+              <label class="field-label" for="ob-control-url">Control 服务地址</label>
+              <input id="ob-control-url" class="input w-full" type="text" value="http://192.168.10.10:8080" />
+            </div>
+            <div>
+              <label class="field-label" for="ob-port">Agent 监听端口</label>
+              <input id="ob-port" class="input w-full" type="number" value="9090" />
+            </div>
+            <div>
+              <label class="field-label" for="ob-node-name">节点 ID（可选，留空按主机名生成）</label>
+              <input id="ob-node-name" class="input w-full" type="text" value="node-win-04" />
+            </div>
+            <div>
+              <label class="field-label" for="ob-zone">可用区 / 分组标签</label>
+              <input id="ob-zone" class="input w-full" type="text" value="office-lan-b" />
+            </div>
+            <div>
+              <label class="field-label" for="ob-slots">最大并发槽位</label>
+              <input id="ob-slots" class="input w-full" type="number" value="4" min="1" max="64" />
+            </div>
+            <div style="display: flex; align-items: flex-end; padding-bottom: 6px;">
+              <label style="display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-size: 13px;">
+                <input id="ob-autostart" type="checkbox" checked />
+                <span>安装后立即启动并注册守护进程</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="flex-row-gap" style="justify-content: space-between;">
+            <div class="segmented">
+              <button class="seg-btn os-cmd-btn active" data-os="windows" type="button">Windows PowerShell</button>
+              <button class="seg-btn os-cmd-btn" data-os="linux" type="button">Linux Bash</button>
+              <button class="seg-btn os-cmd-btn" data-os="cli" type="button">直接运行 CLI</button>
+            </div>
+            <button id="copy-onboard-cmd" class="btn btn-secondary btn-sm" type="button">复制命令</button>
+          </div>
+
+          <pre id="onboard-cmd-preview" class="cmd-box"></pre>
+
+          <div class="flex-row-gap" style="justify-content: flex-end;">
+            <button id="simulate-auto-register" class="btn btn-primary" type="button">模拟该 Agent 启动并自动注册</button>
+          </div>
+        </div>
+
+        <!-- Manual Form Panel -->
+        <form id="new-node-form" class="hidden" style="display: flex; flex-direction: column; gap: 12px;">
+          <div class="form-grid-2">
+            <div>
+              <label class="field-label" for="mn-id">节点 ID</label>
+              <input id="mn-id" class="input w-full" type="text" placeholder="例如 node-linux-05" required />
+            </div>
+            <div>
+              <label class="field-label" for="mn-endpoint">Agent Endpoint</label>
+              <input id="mn-endpoint" class="input w-full" type="text" placeholder="http://192.168.10.55:9090" required />
+            </div>
+            <div>
+              <label class="field-label" for="mn-zone">可用区</label>
+              <input id="mn-zone" class="input w-full" type="text" value="dc-shanghai-1" />
+            </div>
+            <div>
+              <label class="field-label" for="mn-slots">最大并发槽位</label>
+              <input id="mn-slots" class="input w-full" type="number" value="4" min="1" max="64" />
+            </div>
+          </div>
+          <div class="flex-row-gap" style="justify-content: flex-end;">
+            <button class="btn btn-primary" type="submit">保存手工节点</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- Create Task Modal -->
+  <div id="new-task-modal" class="modal-backdrop">
+    <div class="modal-dialog modal-dialog-sm">
+      <div class="modal-head">
+        <h2 class="card-title" style="font-size: 16px;">新建调度任务</h2>
+        <button id="close-task-modal" class="btn btn-secondary btn-sm" type="button">✕</button>
+      </div>
+      <form id="new-task-form" class="modal-body">
+        <div>
+          <label class="field-label" for="nt-name">任务名称</label>
+          <input id="nt-name" class="input w-full" type="text" placeholder="例如 订单服务 v2.4 热修复验证" required />
+        </div>
+        <div class="form-grid-2">
+          <div>
+            <label class="field-label" for="nt-repo">Git 仓库地址</label>
+            <input id="nt-repo" class="input w-full" type="text" value="ssh://git@repo.internal/team/core-api.git" required />
+          </div>
+          <div>
+            <label class="field-label" for="nt-branch">分支</label>
+            <input id="nt-branch" class="input w-full" type="text" value="feat/v1.2-auto-register" required />
+          </div>
+        </div>
+        <div>
+          <label class="field-label" for="nt-node">初始调度节点（留空则进入待分配池）</label>
+          <select id="nt-node" class="select w-full"></select>
+        </div>
+        <div class="flex-row-gap" style="justify-content: flex-end;">
+          <button class="btn btn-primary" type="submit">创建任务</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+
+  <script>
+    (function () {
+      const mockNodes = [
+        {
+          id: 'node-win-01',
+          endpoint: 'http://192.168.10.21:9090',
+          status: 'online',
+          zone: 'office-win-a',
+          max_slots: 6,
+          used_slots: 2,
+          cpu_pct: 28.4,
+          mem_pct: 46.2,
+          disk_pct: 38.0,
+          register_mode: 'auto',
+          last_heartbeat: '2 秒前',
+          host_info: {
+            hostname: 'DEV-WORKSTATION-01',
+            os_type: 'windows',
+            os_name: 'Windows 11 Pro 23H2',
+            os_version: '10.0.22631',
+            arch: 'x86_64',
+            kernel_version: '10.0.22631.4317',
+            cpu_model: 'AMD Ryzen 9 7950X 16-Core Processor',
+            cpu_cores: 32,
+            memory_total_bytes: 68719476736,
+            memory_used_bytes: 31748399104,
+            disk_total_bytes: 1099511627776,
+            disk_free_bytes: 681697209344,
+            ip_addresses: ['192.168.10.21', '172.24.160.1'],
+            agent_version: '0.2.0',
+            git_version: 'git version 2.46.0.windows.1',
+            workspace_root: 'D:\\taskflow\\workspaces',
+            uptime_secs: 412840
+          }
+        },
+        {
+          id: 'node-linux-02',
+          endpoint: 'http://192.168.10.22:9090',
+          status: 'online',
+          zone: 'dc-beijing-a',
+          max_slots: 8,
+          used_slots: 1,
+          cpu_pct: 41.7,
+          mem_pct: 52.8,
+          disk_pct: 29.5,
+          register_mode: 'auto',
+          last_heartbeat: '1 秒前',
+          host_info: {
+            hostname: 'ci-runner-ubuntu-02',
+            os_type: 'linux',
+            os_name: 'Ubuntu 24.04.1 LTS',
+            os_version: '24.04',
+            arch: 'x86_64',
+            kernel_version: '6.8.0-45-generic',
+            cpu_model: 'Intel(R) Xeon(R) Gold 6338 CPU @ 2.00GHz',
+            cpu_cores: 32,
+            memory_total_bytes: 137438953472,
+            memory_used_bytes: 72567767040,
+            disk_total_bytes: 2199023255552,
+            disk_free_bytes: 1550311395164,
+            ip_addresses: ['192.168.10.22', '10.200.4.12'],
+            agent_version: '0.2.0',
+            git_version: 'git version 2.43.0',
+            workspace_root: '/var/lib/taskflow/workspaces',
+            uptime_secs: 1849200
+          }
+        },
+        {
+          id: 'node-win-03',
+          endpoint: 'http://192.168.10.23:9090',
+          status: 'draining',
+          zone: 'office-win-b',
+          max_slots: 4,
+          used_slots: 1,
+          cpu_pct: 12.1,
+          mem_pct: 31.5,
+          disk_pct: 61.2,
+          register_mode: 'manual',
+          last_heartbeat: '4 秒前',
+          host_info: {
+            hostname: 'BUILD-SRV-WIN2022',
+            os_type: 'windows',
+            os_name: 'Windows Server 2022 Standard',
+            os_version: '10.0.20348',
+            arch: 'x86_64',
+            kernel_version: '10.0.20348.2762',
+            cpu_model: 'Intel(R) Core(TM) i9-14900K',
+            cpu_cores: 24,
+            memory_total_bytes: 34359738368,
+            memory_used_bytes: 10823317504,
+            disk_total_bytes: 549755813888,
+            disk_free_bytes: 213305255772,
+            ip_addresses: ['192.168.10.23'],
+            agent_version: '0.1.9',
+            git_version: 'git version 2.45.2.windows.1',
+            workspace_root: 'C:\\taskflow\\workspaces',
+            uptime_secs: 92400
+          }
+        }
+      ];
+
+      const mockTasks = [
+        { id: 'TSK-DEMO-001', name: 'Rust Control 自愈注册接口联调', repo: 'task-flow.git', branch: 'feat/auto-register', status: 'running', node_id: 'node-win-01', pid: 18420, port: 19001 },
+        { id: 'TSK-DEMO-002', name: 'Windows sysinfo CPU 采样修复验证', repo: 'task-flow.git', branch: 'fix/win-metrics', status: 'running', node_id: 'node-win-01', pid: 22104, port: 19002 },
+        { id: 'TSK-DEMO-003', name: 'Linux 集成测试与镜像构建', repo: 'edge-gateway.git', branch: 'main', status: 'running', node_id: 'node-linux-02', pid: 8831, port: 19010 },
+        { id: 'TSK-DEMO-004', name: '旧版构建机存量任务收敛', repo: 'billing-core.git', branch: 'release/3.1', status: 'completed', node_id: 'node-win-03', pid: null, port: null },
+        { id: 'TSK-DEMO-005', name: 'Web 全宽响应布局回归检查', repo: 'task-flow.git', branch: 'ui/responsive-v1.2', status: 'pending', node_id: null, pid: null, port: null }
+      ];
+
+      const mockMigrations = [
+        { id: 'MIG-901', task_id: 'TSK-DEMO-002', from_node: 'node-win-03', to_node: 'node-win-01', reason: '目标节点开启维护排水', status: 'succeeded', created_at: '2026-12-04 10:12:08' },
+        { id: 'MIG-902', task_id: 'TSK-DEMO-003', from_node: 'pending-pool', to_node: 'node-linux-02', reason: 'Linux 环境标签匹配', status: 'succeeded', created_at: '2026-12-04 10:45:31' }
+      ];
+
+      const state = {
+        activeTab: 'topology',
+        taskView: 'table',
+        osCmdMode: 'windows',
+        onboardTab: 'auto',
+        sidebarCollapsed: false,
+        draggingTaskId: null
+      };
+
+      const tabTitles = {
+        overview: '监控总览',
+        tasks: '任务管理',
+        topology: '节点与迁移',
+        audit: '迁移记录'
+      };
+
+      function byId(id) {
+        return document.getElementById(id);
+      }
+
+      function formatBytes(bytes) {
+        if (!bytes && bytes !== 0) return '-';
+        const gb = bytes / (1024 * 1024 * 1024);
+        if (gb >= 1024) return (gb / 1024).toFixed(1) + ' TB';
+        return gb.toFixed(0) + ' GB';
+      }
+
+      function formatUptime(secs) {
+        if (!secs) return '-';
+        const d = Math.floor(secs / 86400);
+        const h = Math.floor((secs % 86400) / 3600);
+        const m = Math.floor((secs % 3600) / 60);
+        if (d > 0) return d + ' 天 ' + h + ' 小时';
+        return h + ' 小时 ' + m + ' 分';
+      }
+
+      function showToast(msg, type) {
+        const container = byId('toast-container');
+        const el = document.createElement('div');
+        el.className = 'toast ' + (type || 'info');
+        el.textContent = msg;
+        container.appendChild(el);
+        setTimeout(function () {
+          el.remove();
+        }, 3200);
+      }
+
+      function statusBadge(status) {
+        if (status === 'online' || status === 'running' || status === 'succeeded') return '<span class="badge badge-green">' + status + '</span>';
+        if (status === 'draining' || status === 'pending') return '<span class="badge badge-amber">' + status + '</span>';
+        if (status === 'completed') return '<span class="badge badge-blue">' + status + '</span>';
+        if (status === 'failed' || status === 'offline') return '<span class="badge badge-rose">' + status + '</span>';
+        return '<span class="badge badge-slate">' + status + '</span>';
+      }
+
+      function recalcNodeSlots() {
+        mockNodes.forEach(function (n) {
+          n.used_slots = mockTasks.filter(function (t) {
+            return t.node_id === n.id && t.status === 'running';
+          }).length;
+        });
+      }
+
+      function renderKPIs() {
+        recalcNodeSlots();
+        const onlineNodes = mockNodes.filter(function (n) { return n.status === 'online'; }).length;
+        const autoNodes = mockNodes.filter(function (n) { return n.register_mode === 'auto'; }).length;
+        const totalSlots = mockNodes.reduce(function (acc, n) { return acc + n.max_slots; }, 0);
+        const usedSlots = mockNodes.reduce(function (acc, n) { return acc + n.used_slots; }, 0);
+        const runningTasks = mockTasks.filter(function (t) { return t.status === 'running'; }).length;
+        const pendingTasks = mockTasks.filter(function (t) { return t.status === 'pending'; }).length;
+        const totalCores = mockNodes.reduce(function (acc, n) { return acc + (n.host_info ? n.host_info.cpu_cores : 0); }, 0);
+
+        const items = [
+          { label: '集群节点', value: mockNodes.length, meta: onlineNodes + ' 在线 / ' + autoNodes + ' 自动注册' },
+          { label: '并发槽位使用', value: usedSlots + ' / ' + totalSlots, meta: '利用率 ' + (totalSlots ? Math.round((usedSlots / totalSlots) * 100) : 0) + '%' },
+          { label: '运行中任务', value: runningTasks, meta: '全部活跃执行实例' },
+          { label: '待分配任务', value: pendingTasks, meta: '可从待分配池直接拖拽' },
+          { label: '总物理逻辑核心', value: totalCores + ' vCPU', meta: 'HostInfo 自动聚合' },
+          { label: '迁移审计记录', value: mockMigrations.length, meta: '跨主机调度追踪' }
+        ];
+
+        byId('kpi-strip').innerHTML = items.map(function (it) {
+          return '<div class="kpi-card">' +
+            '<div class="kpi-label">' + it.label + '</div>' +
+            '<div class="kpi-value">' + it.value + '</div>' +
+            '<div class="kpi-meta">' + it.meta + '</div>' +
+          '</div>';
+        }).join('');
+
+        byId('badge-tasks-count').textContent = String(mockTasks.length);
+        byId('badge-nodes-count').textContent = String(mockNodes.length);
+      }
+
+      function renderCharts() {
+        // 1. Node Slots & Disk Horizontal Bars
+        byId('chart-nodes-wrap').innerHTML = mockNodes.map(function (n) {
+          const slotPct = n.max_slots ? Math.min(100, Math.round((n.used_slots / n.max_slots) * 100)) : 0;
+          const diskPct = Math.round(n.disk_pct || 0);
+          return '<div class="bar-node-row">' +
+            '<div class="bar-node-head">' +
+              '<div class="bar-node-name">' +
+                '<span>' + n.id + '</span>' +
+                statusBadge(n.status) +
+              '</div>' +
+              '<span class="text-xs text-muted">' + (n.host_info ? n.host_info.os_name : '-') + ' · ' + n.zone + '</span>' +
+            '</div>' +
+            '<div class="bar-metrics">' +
+              '<div>' +
+                '<div class="bar-line-head"><span>槽位利用率 (' + n.used_slots + '/' + n.max_slots + ')</span><span class="font-semibold">' + slotPct + '%</span></div>' +
+                '<div class="progress-track"><div class="progress-fill fill-blue" style="width:' + slotPct + '%"></div></div>' +
+              '</div>' +
+              '<div>' +
+                '<div class="bar-line-head"><span>磁盘已用率</span><span class="font-semibold">' + diskPct + '%</span></div>' +
+                '<div class="progress-track"><div class="progress-fill ' + (diskPct > 80 ? 'fill-rose' : 'fill-emerald') + '" style="width:' + diskPct + '%"></div></div>' +
+              '</div>' +
+            '</div>' +
+          '</div>';
+        }).join('');
+
+        // 2. Pure SVG Donut Chart
+        const segments = [
+          { key: 'running', label: '运行中', color: '#10b981', count: 0 },
+          { key: 'pending', label: '待分配', color: '#f59e0b', count: 0 },
+          { key: 'completed', label: '已完成', color: '#3b82f6', count: 0 },
+          { key: 'failed', label: '失败', color: '#f43f5e', count: 0 }
+        ];
+        mockTasks.forEach(function (t) {
+          const seg = segments.find(function (s) { return s.key === t.status; });
+          if (seg) seg.count += 1;
+        });
+
+        const total = mockTasks.length || 1;
+        const r = 64;
+        const c = 2 * Math.PI * r;
+        let offset = 0;
+
+        const circles = segments.filter(function (s) { return s.count > 0; }).map(function (s) {
+          const len = (s.count / total) * c;
+          const dash = len.toFixed(2) + ' ' + (c - len).toFixed(2);
+          const curOffset = (-offset).toFixed(2);
+          offset += len;
+          return '<circle cx="90" cy="90" r="' + r + '" fill="none" stroke="' + s.color + '" stroke-width="22" ' +
+            'stroke-dasharray="' + dash + '" stroke-dashoffset="' + curOffset + '" transform="rotate(-90 90 90)" />';
+        }).join('');
+
+        const legendHtml = segments.map(function (s) {
+          return '<div class="legend-item">' +
+            '<span class="legend-left"><span class="legend-dot" style="background:' + s.color + '"></span>' + s.label + '</span>' +
+            '<span class="font-semibold">' + s.count + '</span>' +
+          '</div>';
+        }).join('');
+
+        byId('chart-status-wrap').innerHTML =
+          '<div class="donut-svg-box">' +
+            '<svg viewBox="0 0 180 180" width="176" height="176" aria-label="任务状态环形图">' +
+              '<circle cx="90" cy="90" r="' + r + '" fill="none" stroke="#e2e8f0" stroke-width="22" />' +
+              circles +
+            '</svg>' +
+            '<div class="donut-center">' +
+              '<div class="donut-total">' + mockTasks.length + '</div>' +
+              '<div class="donut-caption">总任务数</div>' +
+            '</div>' +
+          '</div>' +
+          '<div class="donut-legend">' + legendHtml + '</div>';
+      }
+
+      function renderOverviewNodesTable() {
+        byId('overview-nodes-tbody').innerHTML = mockNodes.map(function (n) {
+          const hi = n.host_info || {};
+          return '<tr>' +
+            '<td><div class="font-semibold">' + n.id + '</div><div class="text-xs text-muted">' + (n.register_mode === 'auto' ? '自动注册' : '手工登记') + '</div></td>' +
+            '<td><div class="font-semibold">' + (hi.hostname || '-') + '</div><div class="text-xs text-muted">' + (hi.os_name || '-') + ' (' + (hi.arch || '-') + ')</div></td>' +
+            '<td><div>' + (hi.cpu_cores || 0) + ' 核 / ' + formatBytes(hi.memory_total_bytes) + '</div><div class="text-xs text-muted">' + (hi.cpu_model || '-') + '</div></td>' +
+            '<td><div>CPU ' + n.cpu_pct.toFixed(1) + '%</div><div class="text-xs text-muted">内存 ' + n.mem_pct.toFixed(1) + '%</div></td>' +
+            '<td class="mono text-xs">' + ((hi.ip_addresses || []).join(', ') || '-') + '</td>' +
+            '<td><button class="btn btn-soft-blue btn-sm" data-action="view-host" data-node-id="' + n.id + '" type="button">查看 Host 配置</button></td>' +
+          '</tr>';
+        }).join('');
+      }
+
+      function renderNodeFilterOptions() {
+        const opts = ['<option value="all">全部节点</option>'].concat(mockNodes.map(function (n) {
+          return '<option value="' + n.id + '">' + n.id + ' (' + n.zone + ')</option>';
+        }));
+        byId('filter-node').innerHTML = opts.join('');
+
+        const ntOpts = ['<option value="">放入待分配任务池</option>'].concat(mockNodes.map(function (n) {
+          return '<option value="' + n.id + '">' + n.id + ' (' + n.status + ')</option>';
+        }));
+        byId('nt-node').innerHTML = ntOpts.join('');
+      }
+
+      function getFilteredTasks() {
+        const q = byId('filter-q').value.trim().toLowerCase();
+        const st = byId('filter-status').value;
+        const nd = byId('filter-node').value;
+        return mockTasks.filter(function (t) {
+          if (st !== 'all' && t.status !== st) return false;
+          if (nd !== 'all' && (t.node_id || '') !== nd) return false;
+          if (q) {
+            const hay = (t.id + ' ' + t.name + ' ' + t.repo + ' ' + t.branch).toLowerCase();
+            if (hay.indexOf(q) === -1) return false;
+          }
+          return true;
+        });
+      }
+
+      function renderTasks() {
+        const list = getFilteredTasks();
+        byId('tasks-tbody').innerHTML = list.map(function (t) {
+          return '<tr>' +
+            '<td class="mono font-semibold">' + t.id + '</td>' +
+            '<td><div class="font-semibold">' + t.name + '</div><div class="text-xs text-muted mono">' + t.repo + ' · ' + t.branch + '</div></td>' +
+            '<td>' + statusBadge(t.status) + '</td>' +
+            '<td>' + (t.node_id ? '<span class="mono font-semibold">' + t.node_id + '</span>' : '<span class="text-muted">待分配池</span>') + '</td>' +
+            '<td class="mono text-xs">' + (t.pid ? 'PID ' + t.pid + ' / :' + t.port : '-') + '</td>' +
+            '<td>' +
+              (t.status === 'running'
+                ? '<button class="btn btn-danger-outline btn-sm" data-action="stop-task" data-task-id="' + t.id + '" type="button">停止</button>'
+                : '<button class="btn btn-secondary btn-sm" data-action="rerun-task" data-task-id="' + t.id + '" type="button">重新排队</button>') +
+            '</td>' +
+          '</tr>';
+        }).join('') || '<tr><td colspan="6" class="text-muted" style="text-align:center; padding: 24px;">没有匹配筛选条件的任务</td></tr>';
+
+        const cols = [
+          { key: 'pending', title: '待分配', badge: 'badge-amber' },
+          { key: 'running', title: '运行中', badge: 'badge-green' },
+          { key: 'completed', title: '已完成', badge: 'badge-blue' },
+          { key: 'failed', title: '失败', badge: 'badge-rose' }
+        ];
+        byId('tasks-kanban-container').innerHTML = cols.map(function (col) {
+          const items = list.filter(function (t) { return t.status === col.key; });
+          return '<div class="kanban-col">' +
+            '<div class="kanban-col-head"><span>' + col.title + '</span><span class="badge ' + col.badge + '">' + items.length + '</span></div>' +
+            '<div class="kanban-list">' +
+              (items.map(function (t) {
+                return '<div class="kanban-card">' +
+                  '<div class="mono text-xs text-muted">' + t.id + '</div>' +
+                  '<div class="font-semibold" style="margin: 3px 0;">' + t.name + '</div>' +
+                  '<div class="text-xs text-muted">' + (t.node_id || '待分配池') + ' · ' + t.branch + '</div>' +
+                '</div>';
+              }).join('') || '<div class="text-xs text-muted">暂无任务</div>') +
+            '</div>' +
+          '</div>';
+        }).join('');
+      }
+
+      function renderTopology() {
+        recalcNodeSlots();
+        const pending = mockTasks.filter(function (t) { return !t.node_id || t.status === 'pending'; });
+        byId('pending-pool-grid').innerHTML = pending.map(function (t) {
+          return '<div class="drag-task-chip" draggable="true" data-task-id="' + t.id + '">' +
+            '<div><div class="mono text-xs font-semibold">' + t.id + '</div><div class="text-xs text-muted">' + t.name + '</div></div>' +
+            statusBadge(t.status) +
+          '</div>';
+        }).join('') || '<span class="text-xs text-muted">当前无待分配任务，可点击右上角“+ 新建任务”或将节点内任务拖至其他主机</span>';
+
+        byId('nodes-grid').innerHTML = mockNodes.map(function (n) {
+          const hi = n.host_info || {};
+          const nodeTasks = mockTasks.filter(function (t) { return t.node_id === n.id; });
+          const memLabel = formatBytes(hi.memory_total_bytes);
+          return '<div class="node-card" data-node-drop="' + n.id + '">' +
+            '<div class="node-card-head">' +
+              '<div>' +
+                '<div class="node-title-row">' +
+                  '<span class="node-name">' + n.id + '</span>' +
+                  statusBadge(n.status) +
+                  (n.register_mode === 'auto' ? '<span class="badge badge-blue">自动注册</span>' : '<span class="badge badge-slate">手工</span>') +
+                '</div>' +
+                '<div class="node-os-line">' + (hi.os_name || '-') + ' · ' + (hi.hostname || '-') + '</div>' +
+              '</div>' +
+              '<span class="badge badge-slate">' + n.used_slots + '/' + n.max_slots + ' 槽位</span>' +
+            '</div>' +
+
+            '<div class="node-metrics-grid">' +
+              '<div>' +
+                '<div class="metric-box-label"><span>CPU</span><span class="font-semibold">' + n.cpu_pct.toFixed(1) + '%</span></div>' +
+                '<div class="progress-track"><div class="progress-fill fill-blue" style="width:' + Math.min(100, n.cpu_pct) + '%"></div></div>' +
+              '</div>' +
+              '<div>' +
+                '<div class="metric-box-label"><span>内存 (' + memLabel + ')</span><span class="font-semibold">' + n.mem_pct.toFixed(1) + '%</span></div>' +
+                '<div class="progress-track"><div class="progress-fill fill-indigo" style="width:' + Math.min(100, n.mem_pct) + '%"></div></div>' +
+              '</div>' +
+            '</div>' +
+
+            '<div class="node-host-summary">' +
+              '<div>核心: <strong>' + (hi.cpu_cores || '-') + ' vCPU</strong></div>' +
+              '<div>架构: <strong>' + (hi.arch || '-') + '</strong></div>' +
+              '<div class="mono">IP: ' + ((hi.ip_addresses && hi.ip_addresses[0]) || '-') + '</div>' +
+              '<div>Agent: <strong>v' + (hi.agent_version || '-') + '</strong></div>' +
+            '</div>' +
+
+            '<div class="node-tasks-zone">' +
+              (nodeTasks.map(function (t) {
+                return '<div class="drag-task-chip" draggable="true" data-task-id="' + t.id + '">' +
+                  '<div style="min-width:0;"><div class="mono text-xs font-semibold">' + t.id + '</div><div class="text-xs text-muted" style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">' + t.name + '</div></div>' +
+                  statusBadge(t.status) +
+                '</div>';
+              }).join('') || '<div class="text-xs text-muted" style="padding:12px 0; text-align:center;">拖拽任务卡片到此处以调度/迁移</div>') +
+            '</div>' +
+
+            '<div class="node-actions">' +
+              '<span class="text-xs text-muted">心跳: ' + n.last_heartbeat + '</span>' +
+              '<div class="flex-row-gap">' +
+                '<button class="btn btn-soft-blue btn-sm" data-action="view-host" data-node-id="' + n.id + '" type="button">主机配置</button>' +
+                '<button class="btn btn-secondary btn-sm" data-action="toggle-drain" data-node-id="' + n.id + '" type="button">' + (n.status === 'draining' ? '恢复调度' : '排水') + '</button>' +
+              '</div>' +
+            '</div>' +
+          '</div>';
+        }).join('');
+
+        bindDnD();
+      }
+
+      function renderMigrations() {
+        byId('migrations-tbody').innerHTML = mockMigrations.map(function (m) {
+          return '<tr>' +
+            '<td class="mono font-semibold">' + m.id + '</td>' +
+            '<td class="mono">' + m.task_id + '</td>' +
+            '<td class="mono">' + m.from_node + '</td>' +
+            '<td class="mono font-semibold">' + m.to_node + '</td>' +
+            '<td>' + m.reason + '</td>' +
+            '<td>' + statusBadge(m.status) + '</td>' +
+            '<td class="mono text-xs text-muted">' + m.created_at + '</td>' +
+          '</tr>';
+        }).join('');
+      }
+
+      function bindDnD() {
+        document.querySelectorAll('.drag-task-chip[draggable="true"]').forEach(function (chip) {
+          chip.addEventListener('dragstart', function () {
+            state.draggingTaskId = chip.getAttribute('data-task-id');
+            chip.classList.add('dragging');
+          });
+          chip.addEventListener('dragend', function () {
+            chip.classList.remove('dragging');
+          });
+        });
+
+        document.querySelectorAll('[data-node-drop]').forEach(function (card) {
+          card.addEventListener('dragover', function (ev) {
+            ev.preventDefault();
+            card.classList.add('drop-target');
+          });
+          card.addEventListener('dragleave', function () {
+            card.classList.remove('drop-target');
+          });
+          card.addEventListener('drop', function (ev) {
+            ev.preventDefault();
+            card.classList.remove('drop-target');
+            const targetNodeId = card.getAttribute('data-node-drop');
+            const taskId = state.draggingTaskId;
+            if (!taskId) return;
+            const task = mockTasks.find(function (t) { return t.id === taskId; });
+            const targetNode = mockNodes.find(function (n) { return n.id === targetNodeId; });
+            if (!task || !targetNode) return;
+            if (targetNode.status === 'draining') {
+              showToast('节点 ' + targetNodeId + ' 处于排水状态，拒绝迁入新任务', 'warn');
+              return;
+            }
+            if (task.node_id === targetNodeId) return;
+            const prevNode = task.node_id || 'pending-pool';
+            task.node_id = targetNodeId;
+            task.status = 'running';
+            task.pid = task.pid || (12000 + Math.floor(Math.random() * 8000));
+            task.port = task.port || (19100 + Math.floor(Math.random() * 90));
+            mockMigrations.unshift({
+              id: 'MIG-' + (901 + mockMigrations.length),
+              task_id: task.id,
+              from_node: prevNode,
+              to_node: targetNodeId,
+              reason: 'Web 拓扑拖拽实时迁移',
+              status: 'succeeded',
+              created_at: new Date().toISOString().slice(0, 19).replace('T', ' ')
+            });
+            refreshAll();
+            showToast('已将 ' + task.id + ' 迁移至 ' + targetNodeId, 'success');
+          });
+        });
+      }
+
+      function openHostDrawer(nodeId) {
+        const node = mockNodes.find(function (n) { return n.id === nodeId; });
+        if (!node) return;
+        const hi = node.host_info || {};
+        byId('hd-node-id').textContent = node.id;
+        byId('hd-status-badge').className = 'badge ' + (node.status === 'online' ? 'badge-green' : 'badge-amber');
+        byId('hd-status-badge').textContent = node.status;
+        byId('hd-subtitle').textContent = (hi.hostname || '-') + ' · ' + node.endpoint + ' · 可用区 ' + node.zone;
+
+        byId('hd-body').innerHTML =
+          '<div class="drawer-section">' +
+            '<div class="drawer-section-title"><span>操作系统与内核</span><span class="badge badge-slate">' + (hi.os_type || '-') + '</span></div>' +
+            '<div class="kv-grid">' +
+              '<div><div class="kv-label">主机名</div><div class="kv-val mono">' + (hi.hostname || '-') + '</div></div>' +
+              '<div><div class="kv-label">系统版本</div><div class="kv-val">' + (hi.os_name || '-') + '</div></div>' +
+              '<div><div class="kv-label">架构 / 内核</div><div class="kv-val mono">' + (hi.arch || '-') + ' / ' + (hi.kernel_version || '-') + '</div></div>' +
+              '<div><div class="kv-label">持续运行时间</div><div class="kv-val">' + formatUptime(hi.uptime_secs) + '</div></div>' +
+            '</div>' +
+          '</div>' +
+
+          '<div class="drawer-section">' +
+            '<div class="drawer-section-title"><span>硬件资源配置与负载</span></div>' +
+            '<div class="kv-grid">' +
+              '<div style="grid-column: span 2;"><div class="kv-label">CPU 型号</div><div class="kv-val">' + (hi.cpu_model || '-') + '</div></div>' +
+              '<div><div class="kv-label">逻辑核心 / 实时负载</div><div class="kv-val">' + (hi.cpu_cores || '-') + ' 核 (' + node.cpu_pct.toFixed(1) + '%)</div></div>' +
+              '<div><div class="kv-label">物理内存 (已用/总量)</div><div class="kv-val">' + formatBytes(hi.memory_used_bytes) + ' / ' + formatBytes(hi.memory_total_bytes) + ' (' + node.mem_pct.toFixed(1) + '%)</div></div>' +
+              '<div><div class="kv-label">磁盘剩余 / 总容量</div><div class="kv-val">' + formatBytes(hi.disk_free_bytes) + ' / ' + formatBytes(hi.disk_total_bytes) + '</div></div>' +
+              '<div><div class="kv-label">注册模式</div><div class="kv-val">' + (node.register_mode === 'auto' ? 'Agent 启动自动注册' : '手工登记') + '</div></div>' +
+            '</div>' +
+          '</div>' +
+
+          '<div class="drawer-section">' +
+            '<div class="drawer-section-title"><span>网络与工具链环境</span></div>' +
+            '<div class="kv-grid">' +
+              '<div style="grid-column: span 2;"><div class="kv-label">本地 IP 列表</div><div class="kv-val mono">' + ((hi.ip_addresses || []).join(', ') || '-') + '</div></div>' +
+              '<div><div class="kv-label">Agent 版本</div><div class="kv-val mono">v' + (hi.agent_version || '-') + '</div></div>' +
+              '<div><div class="kv-label">Git 工具链</div><div class="kv-val mono">' + (hi.git_version || '-') + '</div></div>' +
+              '<div style="grid-column: span 2;"><div class="kv-label">工作空间根目录</div><div class="kv-val mono">' + (hi.workspace_root || '-') + '</div></div>' +
+            '</div>' +
+          '</div>';
+
+        byId('host-drawer-backdrop').classList.add('open');
+      }
+
+      function updateOnboardCmd() {
+        const controlUrl = byId('ob-control-url').value.trim() || 'http://127.0.0.1:8080';
+        const port = byId('ob-port').value.trim() || '9090';
+        const nodeId = byId('ob-node-name').value.trim();
+        const zone = byId('ob-zone').value.trim() || 'default';
+        const slots = byId('ob-slots').value.trim() || '4';
+        const autostart = byId('ob-autostart').checked;
+
+        let cmd = '';
+        if (state.osCmdMode === 'windows') {
+          cmd = 'powershell -ExecutionPolicy Bypass -File .\\scripts\\install-agent.ps1 `\n' +
+            '  -ControlUrl "' + controlUrl + '" `\n' +
+            '  -ListenPort ' + port + ' `\n' +
+            (nodeId ? '  -NodeId "' + nodeId + '" `\n' : '') +
+            '  -Zone "' + zone + '" `\n' +
+            '  -MaxSlots ' + slots +
+            (autostart ? ' `\n  -StartNow' : '');
+        } else if (state.osCmdMode === 'linux') {
+          cmd = 'curl -fsSL ' + controlUrl + '/install-agent.sh | bash -s -- \\\n' +
+            '  --control-url "' + controlUrl + '" \\\n' +
+            '  --port ' + port + ' \\\n' +
+            (nodeId ? '  --node-id "' + nodeId + '" \\\n' : '') +
+            '  --zone "' + zone + '" \\\n' +
+            '  --max-slots ' + slots +
+            (autostart ? ' \\\n  --start-now' : '');
+        } else {
+          cmd = 'taskflow-agent \\\n' +
+            '  --control-url "' + controlUrl + '" \\\n' +
+            '  --listen "0.0.0.0:' + port + '" \\\n' +
+            (nodeId ? '  --node-id "' + nodeId + '" \\\n' : '') +
+            '  --zone "' + zone + '" \\\n' +
+            '  --max-slots ' + slots + ' \\\n' +
+            '  --auto-register';
+        }
+        byId('onboard-cmd-preview').textContent = cmd;
+      }
+
+      function switchTab(tab) {
+        state.activeTab = tab;
+        document.querySelectorAll('.nav-btn').forEach(function (b) {
+          b.classList.toggle('active', b.getAttribute('data-tab') === tab);
+        });
+        document.querySelectorAll('.tab-panel').forEach(function (p) {
+          p.classList.toggle('active', p.id === 'tab-' + tab);
+        });
+        byId('topbar-title').textContent = tabTitles[tab] || 'TaskFlow';
+        closeMobileSidebar();
+      }
+
+      function closeMobileSidebar() {
+        byId('sidebar').classList.remove('mobile-open');
+        byId('sidebar-backdrop').classList.remove('open');
+      }
+
+      function refreshAll() {
+        renderKPIs();
+        renderCharts();
+        renderOverviewNodesTable();
+        renderNodeFilterOptions();
+        renderTasks();
+        renderTopology();
+        renderMigrations();
+      }
+
+      // Bind Navigation & Sidebar Events
+      document.querySelectorAll('.nav-btn[data-tab]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          switchTab(btn.getAttribute('data-tab'));
+        });
+      });
+
+      byId('open-mobile-sidebar').addEventListener('click', function () {
+        byId('sidebar').classList.add('mobile-open');
+        byId('sidebar-backdrop').classList.add('open');
+      });
+
+      byId('close-mobile-sidebar').addEventListener('click', closeMobileSidebar);
+      byId('sidebar-backdrop').addEventListener('click', closeMobileSidebar);
+
+      byId('collapse-sidebar-btn').addEventListener('click', function () {
+        state.sidebarCollapsed = !state.sidebarCollapsed;
+        byId('sidebar').classList.toggle('collapsed', state.sidebarCollapsed);
+      });
+
+      // Prototype Bar Shortcuts
+      byId('sim-open-onboard').addEventListener('click', function () {
+        updateOnboardCmd();
+        byId('onboard-node-modal').classList.add('open');
+      });
+      byId('sim-open-host').addEventListener('click', function () {
+        openHostDrawer(mockNodes[0].id);
+      });
+
+      // Topbar Buttons
+      byId('open-new-node-btn').addEventListener('click', function () {
+        updateOnboardCmd();
+        byId('onboard-node-modal').classList.add('open');
+      });
+      byId('close-onboard-modal').addEventListener('click', function () {
+        byId('onboard-node-modal').classList.remove('open');
+      });
+
+      byId('open-new-task-btn').addEventListener('click', function () {
+        byId('new-task-modal').classList.add('open');
+      });
+      byId('close-task-modal').addEventListener('click', function () {
+        byId('new-task-modal').classList.remove('open');
+      });
+
+      byId('close-host-drawer').addEventListener('click', function () {
+        byId('host-drawer-backdrop').classList.remove('open');
+      });
+      byId('host-drawer-backdrop').addEventListener('click', function (ev) {
+        if (ev.target === byId('host-drawer-backdrop')) {
+          byId('host-drawer-backdrop').classList.remove('open');
+        }
+      });
+
+      // Task Filters & View Switch
+      byId('filter-q').addEventListener('input', renderTasks);
+      byId('filter-status').addEventListener('change', renderTasks);
+      byId('filter-node').addEventListener('change', renderTasks);
+
+      byId('view-table-btn').addEventListener('click', function () {
+        state.taskView = 'table';
+        byId('view-table-btn').classList.add('active');
+        byId('view-kanban-btn').classList.remove('active');
+        byId('tasks-table-container').classList.remove('hidden');
+        byId('tasks-kanban-container').classList.add('hidden');
+      });
+
+      byId('view-kanban-btn').addEventListener('click', function () {
+        state.taskView = 'kanban';
+        byId('view-kanban-btn').classList.add('active');
+        byId('view-table-btn').classList.remove('active');
+        byId('tasks-table-container').classList.add('hidden');
+        byId('tasks-kanban-container').classList.remove('hidden');
+      });
+
+      // Onboard Modal Tabs & Live Preview
+      document.querySelectorAll('.onboard-tab-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          const tab = btn.getAttribute('data-onboard-tab');
+          state.onboardTab = tab;
+          document.querySelectorAll('.onboard-tab-btn').forEach(function (b) {
+            b.classList.toggle('active', b === btn);
+          });
+          byId('onboard-panel-auto').classList.toggle('hidden', tab !== 'auto');
+          byId('new-node-form').classList.toggle('hidden', tab !== 'manual');
+        });
+      });
+
+      document.querySelectorAll('.os-cmd-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          state.osCmdMode = btn.getAttribute('data-os');
+          document.querySelectorAll('.os-cmd-btn').forEach(function (b) {
+            b.classList.toggle('active', b === btn);
+          });
+          updateOnboardCmd();
+        });
+      });
+
+      ['ob-control-url', 'ob-port', 'ob-node-name', 'ob-zone', 'ob-slots', 'ob-autostart'].forEach(function (id) {
+        byId(id).addEventListener('input', updateOnboardCmd);
+        byId(id).addEventListener('change', updateOnboardCmd);
+      });
+
+      byId('copy-onboard-cmd').addEventListener('click', function () {
+        const text = byId('onboard-cmd-preview').textContent;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(function () {
+            showToast('安装命令已复制到剪贴板', 'success');
+          }).catch(function () {
+            showToast('已选中安装命令（当前环境请手动复制）', 'info');
+          });
+        } else {
+          showToast('当前环境无剪贴板权限，请手动全选复制', 'info');
+        }
+      });
+
+      byId('simulate-auto-register').addEventListener('click', function () {
+        const baseId = byId('ob-node-name').value.trim() || ('node-auto-' + (mockNodes.length + 1));
+        const uniqueId = mockNodes.some(function (n) { return n.id === baseId; })
+          ? baseId + '-' + (mockNodes.length + 1)
+          : baseId;
+        const port = byId('ob-port').value.trim() || '9090';
+        const zone = byId('ob-zone').value.trim() || 'office-lan-b';
+        const slots = parseInt(byId('ob-slots').value, 10) || 4;
+        const isLinux = state.osCmdMode === 'linux';
+
+        mockNodes.push({
+          id: uniqueId,
+          endpoint: 'http://192.168.10.' + (24 + mockNodes.length) + ':' + port,
+          status: 'online',
+          zone: zone,
+          max_slots: slots,
+          used_slots: 0,
+          cpu_pct: 14.6,
+          mem_pct: 29.3,
+          disk_pct: 22.0,
+          register_mode: 'auto',
+          last_heartbeat: '刚刚注册',
+          host_info: {
+            hostname: uniqueId.toUpperCase(),
+            os_type: isLinux ? 'linux' : 'windows',
+            os_name: isLinux ? 'Debian 12 (Bookworm)' : 'Windows 11 Enterprise',
+            os_version: isLinux ? '12.7' : '10.0.22631',
+            arch: 'x86_64',
+            kernel_version: isLinux ? '6.1.0-25-amd64' : '10.0.22631.4317',
+            cpu_model: isLinux ? 'AMD EPYC 7543P' : 'Intel(R) Core(TM) i7-14700K',
+            cpu_cores: 16,
+            memory_total_bytes: 34359738368,
+            memory_used_bytes: 10066329600,
+            disk_total_bytes: 549755813888,
+            disk_free_bytes: 428809534832,
+            ip_addresses: ['192.168.10.' + (24 + mockNodes.length)],
+            agent_version: '0.2.0',
+            git_version: isLinux ? 'git version 2.39.5' : 'git version 2.46.0.windows.1',
+            workspace_root: isLinux ? '/var/lib/taskflow/workspaces' : 'D:\\taskflow\\workspaces',
+            uptime_secs: 320
+          }
+        });
+
+        byId('onboard-node-modal').classList.remove('open');
+        switchTab('topology');
+        refreshAll();
+        showToast('节点 ' + uniqueId + ' 已通过 --control-url 自动注册并上报 HostInfo', 'success');
+      });
+
+      byId('new-node-form').addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        const id = byId('mn-id').value.trim();
+        const endpoint = byId('mn-endpoint').value.trim();
+        const zone = byId('mn-zone').value.trim() || 'default';
+        const slots = parseInt(byId('mn-slots').value, 10) || 4;
+        if (!id || !endpoint) return;
+        mockNodes.push({
+          id: id,
+          endpoint: endpoint,
+          status: 'online',
+          zone: zone,
+          max_slots: slots,
+          used_slots: 0,
+          cpu_pct: 5.0,
+          mem_pct: 18.0,
+          disk_pct: 15.0,
+          register_mode: 'manual',
+          last_heartbeat: '刚刚登记',
+          host_info: {
+            hostname: id,
+            os_type: 'linux',
+            os_name: '待首次心跳上报',
+            arch: 'x86_64',
+            cpu_cores: 8,
+            memory_total_bytes: 17179869184,
+            memory_used_bytes: 3092376453,
+            ip_addresses: [endpoint.replace(/^https?:\/\//, '').split(':')[0]],
+            agent_version: '待心跳连接'
+          }
+        });
+        byId('onboard-node-modal').classList.remove('open');
+        byId('new-node-form').reset();
+        switchTab('topology');
+        refreshAll();
+        showToast('已手工预登记节点 ' + id, 'success');
+      });
+
+      byId('new-task-form').addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        const name = byId('nt-name').value.trim();
+        const repo = byId('nt-repo').value.trim();
+        const branch = byId('nt-branch').value.trim();
+        const nodeId = byId('nt-node').value || null;
+        if (!name) return;
+        const id = 'TSK-DEMO-00' + (mockTasks.length + 1);
+        mockTasks.unshift({
+          id: id,
+          name: name,
+          repo: repo,
+          branch: branch,
+          status: nodeId ? 'running' : 'pending',
+          node_id: nodeId,
+          pid: nodeId ? (15000 + mockTasks.length * 13) : null,
+          port: nodeId ? (19200 + mockTasks.length) : null
+        });
+        byId('new-task-modal').classList.remove('open');
+        byId('new-task-form').reset();
+        refreshAll();
+        showToast('已创建任务 ' + id, 'success');
+      });
+
+      byId('export-json-btn').addEventListener('click', function () {
+        const blob = new Blob([JSON.stringify(mockMigrations, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'taskflow-migrations-audit.json';
+        a.click();
+        URL.revokeObjectURL(url);
+        showToast('已导出迁移记录 JSON', 'success');
+      });
+
+      // Delegated Actions (Host Drawer, Drain Toggle, Task Stop/Rerun)
+      document.addEventListener('click', function (ev) {
+        const btn = ev.target.closest('[data-action]');
+        if (!btn) return;
+        const action = btn.getAttribute('data-action');
+        if (action === 'view-host') {
+          openHostDrawer(btn.getAttribute('data-node-id'));
+        } else if (action === 'toggle-drain') {
+          const nid = btn.getAttribute('data-node-id');
+          const node = mockNodes.find(function (n) { return n.id === nid; });
+          if (node) {
+            node.status = node.status === 'draining' ? 'online' : 'draining';
+            refreshAll();
+            showToast('节点 ' + nid + ' 状态已切换为 ' + node.status, 'info');
+          }
+        } else if (action === 'stop-task') {
+          const tid = btn.getAttribute('data-task-id');
+          const t = mockTasks.find(function (x) { return x.id === tid; });
+          if (t) {
+            t.status = 'completed';
+            t.pid = null;
+            t.port = null;
+            refreshAll();
+            showToast('任务 ' + tid + ' 已停止', 'info');
+          }
+        } else if (action === 'rerun-task') {
+          const tid = btn.getAttribute('data-task-id');
+          const t = mockTasks.find(function (x) { return x.id === tid; });
+          if (t) {
+            t.status = 'pending';
+            t.node_id = null;
+            refreshAll();
+            showToast('任务 ' + tid + ' 已重新放入待分配池', 'info');
+          }
+        }
+      });
+
+      updateOnboardCmd();
+      refreshAll();
+    })();
+  </script>
+</body>
+</html>

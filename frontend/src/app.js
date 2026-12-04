@@ -70,9 +70,32 @@ const REASON_META = {
   FINAL_COMPLETE: '执行完成',
 };
 
+const TAB_HEADERS = {
+  overview: {
+    title: '监控总览',
+    subtitle: '全局任务分布、计算节点槽位磁盘负载与主机资源状态一览',
+  },
+  tasks: {
+    title: '任务管理',
+    subtitle: '工作任务列表与七态看板双视图，支持筛选、暂停/唤醒与迁移追踪',
+  },
+  topology: {
+    title: '节点与迁移',
+    subtitle: '全宽计算节点拓扑视图，支持拖拽跨主机迁移与主机硬件档案查看',
+  },
+  audit: {
+    title: '迁移记录',
+    subtitle: '任务派发与跨节点迁移工单审计日志，支持 JSON/CSV 导出',
+  },
+};
+
 const state = {
   activeTab: 'overview',
   taskViewMode: 'table',
+  sidebarCollapsed: false,
+  onboardTab: 'auto',
+  osCmdMode: 'windows',
+  openHostNodeId: null,
   overview: null,
   nodes: [],
   tasks: [],
@@ -92,6 +115,7 @@ function esc(s) {
 
 function toast(msg, isError = false) {
   const box = document.getElementById('toast-box');
+  if (!box) return;
   const el = document.createElement('div');
   el.className = `px-4 py-2.5 rounded-xl shadow-lg text-xs font-medium text-white max-w-md ${
     isError ? 'bg-rose-700' : 'bg-slate-900'
@@ -113,6 +137,161 @@ function closeModal(id) {
   if (!el) return;
   el.classList.add('hidden');
   el.classList.remove('flex');
+}
+
+function formatMemoryMb(mb) {
+  if (!mb || mb <= 0) return '--';
+  if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`;
+  return `${mb} MB`;
+}
+
+function formatDiskMb(mb) {
+  if (mb === null || mb === undefined || mb < 0) return '--';
+  if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`;
+  return `${mb} MB`;
+}
+
+function formatUptime(secs) {
+  if (!secs || secs <= 0) return '--';
+  const d = Math.floor(secs / 86400);
+  const h = Math.floor((secs % 86400) / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  if (d > 0) return `${d} 天 ${h} 小时`;
+  if (h > 0) return `${h} 小时 ${m} 分`;
+  return `${m} 分`;
+}
+
+function osIcon(family) {
+  if (family === 'windows') return '🪟';
+  if (family === 'linux') return '🐧';
+  if (family === 'macos') return '🍎';
+  return '💻';
+}
+
+function closeMobileSidebar() {
+  const sb = document.getElementById('sidebar');
+  const backdrop = document.getElementById('sidebar-backdrop');
+  sb?.classList.add('-translate-x-full');
+  backdrop?.classList.add('hidden');
+}
+
+function switchTab(tab) {
+  state.activeTab = tab;
+  document.querySelectorAll('.nav-btn[data-tab]').forEach(b => {
+    b.classList.toggle('active', b.dataset.tab === tab);
+  });
+  document.querySelectorAll('.tab-panel').forEach(p => {
+    p.classList.toggle('hidden', p.id !== `tab-${tab}`);
+  });
+  const meta = TAB_HEADERS[tab] || TAB_HEADERS.overview;
+  const titleEl = document.getElementById('page-title');
+  const subEl = document.getElementById('page-subtitle');
+  if (titleEl) titleEl.textContent = meta.title;
+  if (subEl) subEl.textContent = meta.subtitle;
+  closeMobileSidebar();
+  if (tab === 'overview') {
+    setTimeout(() => {
+      state.charts.nodes?.resize();
+      state.charts.status?.resize();
+    }, 30);
+  }
+}
+
+function defaultControlOrigin() {
+  return typeof window !== 'undefined' && window.location && window.location.origin.startsWith('http')
+    ? window.location.origin
+    : 'http://127.0.0.1:8080';
+}
+
+function initOnboardControlUrlIfEmpty() {
+  const ctrlInput = document.getElementById('ob-control-url');
+  if (ctrlInput && !ctrlInput.value.trim()) {
+    ctrlInput.value = defaultControlOrigin();
+  }
+}
+
+function copyTextWithFallback(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText && window.isSecureContext) {
+    return navigator.clipboard.writeText(text);
+  }
+  return new Promise((resolve, reject) => {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      ta.style.top = '0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      if (ok) resolve();
+      else reject(new Error('execCommand returned false'));
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+function updateOnboardCommandPreview() {
+  const ctrlInput = document.getElementById('ob-control-url');
+  const rawControlUrl = (ctrlInput?.value || '').trim().replace(/\/+$/, '');
+  const controlUrl = rawControlUrl || defaultControlOrigin();
+  const port = document.getElementById('ob-port')?.value.trim() || '8081';
+  const nodeId = document.getElementById('ob-node-id')?.value.trim() || '';
+  const nodeName = document.getElementById('ob-node-name')?.value.trim() || '';
+  const zone = document.getElementById('ob-zone')?.value.trim() || 'default';
+  const slots = document.getElementById('ob-slots')?.value.trim() || '';
+  const autoStart = document.getElementById('ob-autostart')?.checked ?? true;
+
+  const hintEl = document.getElementById('ob-localhost-hint');
+  if (hintEl) {
+    const isLoopback = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(controlUrl);
+    hintEl.classList.toggle('hidden', !isLoopback);
+  }
+
+  let cmd = '';
+  if (state.osCmdMode === 'windows') {
+    const parts = [
+      'powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\install-agent.ps1',
+      `  -ControlUrl "${controlUrl}"`,
+      `  -ListenPort ${port}`,
+      nodeId ? `  -NodeId "${nodeId}"` : null,
+      nodeName ? `  -NodeName "${nodeName}"` : null,
+      zone ? `  -Zone "${zone}"` : null,
+      slots ? `  -MaxSlots ${slots}` : null,
+      autoStart ? '  -AutoStart' : null,
+    ].filter(Boolean);
+    cmd = parts.join(" `\n");
+  } else if (state.osCmdMode === 'linux') {
+    const parts = [
+      'bash ./scripts/install-agent.sh',
+      `  --control-url "${controlUrl}"`,
+      `  --listen-port ${port}`,
+      nodeId ? `  --node-id "${nodeId}"` : null,
+      nodeName ? `  --node-name "${nodeName}"` : null,
+      zone ? `  --zone "${zone}"` : null,
+      slots ? `  --max-slots ${slots}` : null,
+      autoStart ? '  --start' : null,
+    ].filter(Boolean);
+    cmd = parts.join(" \\\n");
+  } else {
+    const parts = [
+      './taskflow-agent',
+      `  --control-url "${controlUrl}"`,
+      `  --listen-addr "0.0.0.0:${port}"`,
+      nodeId ? `  --node-id "${nodeId}"` : null,
+      nodeName ? `  --node-name "${nodeName}"` : null,
+      zone ? `  --zone "${zone}"` : null,
+      slots ? `  --max-slots ${slots}` : null,
+    ].filter(Boolean);
+    cmd = parts.join(" \\\n");
+  }
+
+  const pre = document.getElementById('ob-cmd-preview');
+  if (pre) pre.textContent = cmd;
 }
 
 async function refreshData() {
@@ -137,23 +316,35 @@ async function refreshData() {
     state.migrations = migrations;
 
     const conn = document.getElementById('conn-badge');
-    conn.textContent = '服务已连接';
-    conn.className = 'px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200';
+    if (conn) {
+      conn.textContent = '服务已连接';
+      conn.className = 'sb-label px-2.5 py-1 rounded-full text-[11px] font-medium bg-emerald-950/80 text-emerald-300 border border-emerald-700/60 truncate';
+    }
 
     render();
   } catch (err) {
     const conn = document.getElementById('conn-badge');
-    conn.textContent = `连接异常 (${err.message})`;
-    conn.className = 'px-2.5 py-1 rounded-full text-xs font-medium bg-rose-50 text-rose-700 border border-rose-200';
+    if (conn) {
+      conn.textContent = `连接异常 (${err.message})`;
+      conn.className = 'sb-label px-2.5 py-1 rounded-full text-[11px] font-medium bg-rose-950/80 text-rose-300 border border-rose-700/60 truncate';
+    }
   }
 }
 
 function render() {
+  const tasksCount = document.getElementById('nav-tasks-count');
+  const nodesCount = document.getElementById('nav-nodes-count');
+  if (tasksCount) tasksCount.textContent = String(state.allTasks.length);
+  if (nodesCount) nodesCount.textContent = String(state.nodes.length);
+
   renderOverview();
   renderNodeSelectors();
   renderTasks();
   renderTopology();
   renderMigrations();
+  if (state.openHostNodeId) {
+    renderHostDrawer(state.openHostNodeId);
+  }
   bindDynamicDragAndDrop();
 }
 
@@ -172,7 +363,7 @@ function renderOverview() {
   const drainingTasks = ov.draining_node_tasks || [];
   const idleTasks = ov.session_idle_tasks || [];
   alertsEl.innerHTML = `
-    <div class="p-4 rounded-2xl border ${drainingTasks.length ? 'bg-amber-50 border-amber-200' : 'bg-white border-slate-200'}">
+    <div class="p-4 rounded-2xl border shadow-sm ${drainingTasks.length ? 'bg-amber-50 border-amber-200' : 'bg-white border-slate-200'}">
       <div class="text-xs font-semibold ${drainingTasks.length ? 'text-amber-800' : 'text-slate-600'}">
         待维护节点存量任务 (${drainingTasks.length})
       </div>
@@ -185,7 +376,7 @@ function renderOverview() {
         `).join('') || '<div class="text-slate-400">暂无待迁出的存量任务</div>'}
       </div>
     </div>
-    <div class="p-4 rounded-2xl border ${idleTasks.length ? 'bg-cyan-50 border-cyan-200' : 'bg-white border-slate-200'}">
+    <div class="p-4 rounded-2xl border shadow-sm ${idleTasks.length ? 'bg-cyan-50 border-cyan-200' : 'bg-white border-slate-200'}">
       <div class="text-xs font-semibold ${idleTasks.length ? 'text-cyan-800' : 'text-slate-600'}">
         空闲挂起任务（建议迁移） (${idleTasks.length})
       </div>
@@ -323,7 +514,7 @@ function renderTasks() {
           <td class="py-3 px-4">
             <div class="badge-mono text-xs text-indigo-600 font-semibold">${esc(t.task_id)} · ${esc(modeLabel)}</div>
             <div class="font-semibold text-slate-900 text-xs">${esc(t.name)}</div>
-            <div class="badge-mono text-[11px] text-slate-400 truncate max-w-xs">${esc(t.exec_command)}</div>
+            <div class="badge-mono text-[11px] text-slate-400 truncate max-w-md">${esc(t.exec_command)}</div>
           </td>
           <td class="py-3 px-3 text-xs">
             <span class="px-2 py-0.5 rounded bg-slate-100 font-semibold">${esc(t.priority)}</span>
@@ -331,7 +522,7 @@ function renderTasks() {
           </td>
           <td class="py-3 px-3">
             <span class="px-2 py-0.5 rounded-full border text-[11px] font-semibold ${meta.badge}">${esc(meta.label)}</span>
-            ${t.last_error ? `<div class="text-[11px] text-rose-600 mt-1 truncate max-w-[160px]" title="${esc(t.last_error)}">${esc(t.last_error)}</div>` : ''}
+            ${t.last_error ? `<div class="text-[11px] text-rose-600 mt-1 truncate max-w-[180px]" title="${esc(t.last_error)}">${esc(t.last_error)}</div>` : ''}
           </td>
           <td class="py-3 px-3 text-xs">
             <div class="font-medium">${esc(t.assigned_node_id || '待调度池')}</div>
@@ -398,7 +589,7 @@ function renderTopology() {
         <button data-action="open-migrate" data-id="${esc(t.task_id)}" class="px-2 py-0.5 rounded bg-indigo-600 text-white">派发</button>
       </div>
     </div>
-  `).join('') || '<div class="col-span-3 text-xs text-slate-400 py-4 text-center border border-dashed rounded-xl">待调度任务池为空</div>';
+  `).join('') || '<div class="col-span-full text-xs text-slate-400 py-3 text-center border border-dashed rounded-xl">待调度任务池为空</div>';
 
   document.getElementById('nodes-grid').innerHTML = state.nodes.map(n => {
     const hosted = state.allTasks.filter(t => t.assigned_node_id === n.node_id);
@@ -406,23 +597,29 @@ function renderTopology() {
     const diskPct = Math.min(100, Math.round((n.disk_used_mb / Math.max(1, n.disk_total_mb)) * 100));
     const adm = ADMIN_META[n.admin_status] || { label: n.admin_status, cls: 'bg-slate-100' };
     const hlth = HEALTH_META[n.health_status] || { label: n.health_status, cls: 'bg-slate-100' };
+    const hi = n.host_info || {};
+    const osLabel = hi.os_name || hi.os_family || '待心跳上报 OS';
+    const cpuArch = hi.cpu_cores ? `${hi.cpu_cores} vCPU · ${hi.arch || '--'}` : (hi.arch || 'CPU 待采集');
+    const memTotal = formatMemoryMb(hi.mem_total_mb);
+    const primaryIp = Array.isArray(hi.ip_addresses) && hi.ip_addresses.length ? hi.ip_addresses[0] : '';
 
     return `
-      <div data-drop-node="${esc(n.node_id)}" class="node-dropzone bg-white rounded-2xl p-4 border-2 border-slate-200 space-y-3">
+      <div data-drop-node="${esc(n.node_id)}" class="node-dropzone bg-white rounded-2xl p-4 border-2 border-slate-200 shadow-sm space-y-3 flex flex-col">
         <div class="flex flex-wrap items-start justify-between gap-2">
-          <div>
-            <div class="flex items-center gap-1.5">
+          <div class="min-w-0">
+            <div class="flex flex-wrap items-center gap-1.5">
               <span class="font-bold text-slate-900 text-sm">${esc(n.name)}</span>
               <span class="badge-mono text-xs text-slate-500">(${esc(n.node_id)})</span>
               <span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${adm.cls}">${adm.label}</span>
               <span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${hlth.cls}">${hlth.label}</span>
             </div>
-            <div class="badge-mono text-[11px] text-slate-500 mt-0.5">${esc(n.endpoint)} · ${esc(n.zone)}</div>
+            <div class="badge-mono text-[11px] text-slate-500 mt-0.5 truncate">${esc(n.endpoint)} · ${esc(n.zone)}</div>
             <div class="flex flex-wrap gap-1 mt-1.5">
               ${(n.capability_tags || []).map(tag => `<span class="px-1.5 py-0.5 rounded bg-slate-100 text-[10px] text-slate-600">${esc(tag)}</span>`).join('')}
             </div>
           </div>
-          <div class="flex items-center gap-1.5">
+          <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+            <button data-action="view-host" data-id="${esc(n.node_id)}" type="button" class="px-2 py-1 rounded-lg bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100 text-xs font-medium">主机配置</button>
             <select data-action="node-admin" data-id="${esc(n.node_id)}" class="text-xs border border-slate-200 rounded-lg px-2 py-1 bg-white">
               <option value="ONLINE" ${n.admin_status === 'ONLINE' ? 'selected' : ''}>在线</option>
               <option value="DRAINING" ${n.admin_status === 'DRAINING' ? 'selected' : ''}>排空中</option>
@@ -430,6 +627,15 @@ function renderTopology() {
             </select>
             <button data-action="del-node" data-id="${esc(n.node_id)}" class="px-2 py-1 rounded-lg border border-rose-200 text-rose-600 text-xs">注销</button>
           </div>
+        </div>
+
+        <!-- Hardware Summary Chips -->
+        <div class="flex flex-wrap items-center gap-1.5 text-[11px] bg-slate-50 border border-slate-100 rounded-xl px-2.5 py-2">
+          <span class="px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-700">${osIcon(hi.os_family)} ${esc(osLabel)}</span>
+          <span class="px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-700">⚙ ${esc(cpuArch)}</span>
+          <span class="px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-700">💾 RAM ${esc(memTotal)}</span>
+          ${primaryIp ? `<span class="badge-mono px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-700">🌐 ${esc(primaryIp)}</span>` : ''}
+          ${hi.agent_version ? `<span class="badge-mono px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-500">Agent v${esc(hi.agent_version)}</span>` : ''}
         </div>
 
         <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
@@ -451,7 +657,7 @@ function renderTopology() {
           </div>
         </div>
 
-        <div class="space-y-1.5">
+        <div class="space-y-1.5 flex-1">
           ${hosted.map(t => `
             <div draggable="true" data-drag-task="${esc(t.task_id)}" class="p-2.5 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-between text-xs cursor-grab">
               <div class="truncate pr-2">
@@ -468,7 +674,99 @@ function renderTopology() {
         </div>
       </div>
     `;
-  }).join('') || '<div class="col-span-2 bg-white p-8 rounded-2xl border text-center text-xs text-slate-400">暂无已注册的计算节点</div>';
+  }).join('') || '<div class="col-span-full bg-white p-8 rounded-2xl border text-center text-xs text-slate-400">暂无已注册的计算节点，请点击右上角“+ 接入节点”</div>';
+}
+
+function renderHostDrawer(nodeId) {
+  const node = state.nodes.find(n => n.node_id === nodeId);
+  if (!node) return;
+  const hi = node.host_info || {};
+  const adm = ADMIN_META[node.admin_status] || { label: node.admin_status, cls: 'bg-slate-100' };
+  const hlth = HEALTH_META[node.health_status] || { label: node.health_status, cls: 'bg-slate-100' };
+
+  document.getElementById('host-drawer-title').textContent = `${node.name} (${node.node_id})`;
+  const stBadge = document.getElementById('host-drawer-status');
+  stBadge.className = `px-2 py-0.5 rounded-full border text-[11px] font-semibold ${adm.cls}`;
+  stBadge.textContent = `${adm.label} · ${hlth.label}`;
+  document.getElementById('host-drawer-sub').textContent = `${hi.hostname || '主机名待上报'} · ${node.endpoint} · 区域 ${node.zone}`;
+
+  const ips = Array.isArray(hi.ip_addresses) && hi.ip_addresses.length
+    ? hi.ip_addresses.map(ip => `<span class="badge-mono px-2 py-0.5 rounded bg-white border border-slate-200">${esc(ip)}</span>`).join(' ')
+    : '<span class="text-slate-400">暂未采集到非回环 IPv4 地址</span>';
+
+  document.getElementById('host-drawer-body').innerHTML = `
+    <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2.5">
+      <div class="font-bold text-slate-800 flex items-center justify-between">
+        <span>基础标识</span>
+        <span class="badge-mono text-[11px] text-slate-500">最近心跳: ${esc(node.last_heartbeat_at || '--')}</span>
+      </div>
+      <div class="grid grid-cols-2 gap-3">
+        <div><div class="text-[11px] text-slate-500">节点 ID</div><div class="badge-mono font-semibold text-slate-900">${esc(node.node_id)}</div></div>
+        <div><div class="text-[11px] text-slate-500">主机名 (Hostname)</div><div class="badge-mono font-semibold text-slate-900">${esc(hi.hostname || '--')}</div></div>
+        <div><div class="text-[11px] text-slate-500">RPC Endpoint</div><div class="badge-mono font-semibold text-slate-900 break-all">${esc(node.endpoint)}</div></div>
+        <div><div class="text-[11px] text-slate-500">宿主机运行时长</div><div class="font-semibold text-slate-900">${esc(formatUptime(hi.boot_uptime_secs))}</div></div>
+      </div>
+    </div>
+
+    <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2.5">
+      <div class="font-bold text-slate-800 flex items-center justify-between">
+        <span>操作系统与工具链</span>
+        <span class="px-2 py-0.5 rounded bg-white border border-slate-200 text-[11px]">${osIcon(hi.os_family)} ${esc(hi.os_family || '--')}</span>
+      </div>
+      <div class="grid grid-cols-2 gap-3">
+        <div><div class="text-[11px] text-slate-500">操作系统名称</div><div class="font-semibold text-slate-900">${esc(hi.os_name || '--')}</div></div>
+        <div><div class="text-[11px] text-slate-500">系统 / 内核版本</div><div class="badge-mono font-semibold text-slate-900">${esc(hi.os_version || '--')}</div></div>
+        <div><div class="text-[11px] text-slate-500">CPU 架构</div><div class="badge-mono font-semibold text-slate-900">${esc(hi.arch || '--')}</div></div>
+        <div><div class="text-[11px] text-slate-500">Git 版本</div><div class="badge-mono font-semibold text-slate-900">${esc(hi.git_version || '--')}</div></div>
+        <div><div class="text-[11px] text-slate-500">Agent 版本</div><div class="badge-mono font-semibold text-slate-900">${esc(hi.agent_version ? `v${hi.agent_version}` : '--')}</div></div>
+        <div><div class="text-[11px] text-slate-500">上报序号 (Seq)</div><div class="badge-mono font-semibold text-slate-900">#${node.last_report_seq}</div></div>
+      </div>
+    </div>
+
+    <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2.5">
+      <div class="font-bold text-slate-800">计算与存储资源</div>
+      <div class="grid grid-cols-2 gap-3">
+        <div class="col-span-2"><div class="text-[11px] text-slate-500">CPU 型号</div><div class="font-semibold text-slate-900">${esc(hi.cpu_model || '--')}</div></div>
+        <div><div class="text-[11px] text-slate-500">逻辑核数 / 实时负载</div><div class="font-semibold text-slate-900">${hi.cpu_cores || '--'} 核 (${node.cpu_usage_pct.toFixed(1)}%)</div></div>
+        <div><div class="text-[11px] text-slate-500">物理内存总计 / 使用率</div><div class="font-semibold text-slate-900">${esc(formatMemoryMb(hi.mem_total_mb))} (${node.mem_usage_pct.toFixed(1)}%)</div></div>
+        <div><div class="text-[11px] text-slate-500">工作区磁盘已用 / 总量</div><div class="font-semibold text-slate-900">${esc(formatDiskMb(node.disk_used_mb))} / ${esc(formatDiskMb(node.disk_total_mb))}</div></div>
+        <div><div class="text-[11px] text-slate-500">并发槽位 (已用/预留/最大)</div><div class="font-semibold text-slate-900">${node.used_slots} / ${node.reserved_slots || 0} / ${node.max_slots}</div></div>
+      </div>
+    </div>
+
+    <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
+      <div class="font-bold text-slate-800">网络地址与能力标签</div>
+      <div>
+        <div class="text-[11px] text-slate-500 mb-1">IPv4 地址列表</div>
+        <div class="flex flex-wrap gap-1.5">${ips}</div>
+      </div>
+      <div>
+        <div class="text-[11px] text-slate-500 mb-1">能力标签</div>
+        <div class="flex flex-wrap gap-1.5">
+          ${(node.capability_tags || []).map(t => `<span class="px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-700">${esc(t)}</span>`).join('') || '<span class="text-slate-400">无标签</span>'}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function openHostDrawer(nodeId) {
+  state.openHostNodeId = nodeId;
+  renderHostDrawer(nodeId);
+  const el = document.getElementById('host-drawer-backdrop');
+  if (el) {
+    el.classList.remove('hidden');
+    el.classList.add('flex');
+  }
+}
+
+function closeHostDrawer() {
+  state.openHostNodeId = null;
+  const el = document.getElementById('host-drawer-backdrop');
+  if (el) {
+    el.classList.add('hidden');
+    el.classList.remove('flex');
+  }
 }
 
 function formatDuration(startedAt, finishedAt) {
@@ -616,17 +914,38 @@ function downloadFile(filename, content, mime) {
   URL.revokeObjectURL(url);
 }
 
-// Event bindings
-document.querySelectorAll('[data-tab]').forEach(btn => {
-  btn.addEventListener('click', () => {
-    state.activeTab = btn.dataset.tab;
-    document.querySelectorAll('[data-tab]').forEach(b => b.classList.remove('active'));
-    btn.classList.add('active');
-    document.querySelectorAll('.tab-panel').forEach(p => p.classList.add('hidden'));
-    document.getElementById(`tab-${state.activeTab}`)?.classList.remove('hidden');
-  });
+// Sidebar & Navigation Event Bindings
+document.querySelectorAll('.nav-btn[data-tab]').forEach(btn => {
+  btn.addEventListener('click', () => switchTab(btn.dataset.tab));
 });
 
+document.getElementById('open-mobile-sidebar')?.addEventListener('click', () => {
+  document.getElementById('sidebar')?.classList.remove('-translate-x-full');
+  document.getElementById('sidebar-backdrop')?.classList.remove('hidden');
+});
+
+document.getElementById('close-mobile-sidebar')?.addEventListener('click', closeMobileSidebar);
+document.getElementById('sidebar-backdrop')?.addEventListener('click', closeMobileSidebar);
+
+document.getElementById('collapse-sidebar-btn')?.addEventListener('click', () => {
+  state.sidebarCollapsed = !state.sidebarCollapsed;
+  document.getElementById('sidebar')?.classList.toggle('sidebar-collapsed', state.sidebarCollapsed);
+  setTimeout(() => {
+    state.charts.nodes?.resize();
+    state.charts.status?.resize();
+  }, 220);
+});
+
+// ResizeObserver so Chart.js adapts cleanly across sidebar collapse & viewport changes
+const mainWorkspaceEl = document.getElementById('main-workspace');
+if (typeof ResizeObserver !== 'undefined' && mainWorkspaceEl) {
+  new ResizeObserver(() => {
+    state.charts.nodes?.resize();
+    state.charts.status?.resize();
+  }).observe(mainWorkspaceEl);
+}
+
+// Task view toggle
 document.getElementById('view-table-btn')?.addEventListener('click', () => {
   state.taskViewMode = 'table';
   document.getElementById('tasks-table-wrap').classList.remove('hidden');
@@ -643,9 +962,64 @@ document.getElementById('view-kanban-btn')?.addEventListener('click', () => {
   document.getElementById('view-table-btn').className = 'px-3 py-1.5 rounded-lg border border-slate-200 bg-white';
 });
 
+// Modal & Drawer Triggers
 document.getElementById('open-create-task-btn')?.addEventListener('click', () => openModal('create-task-modal'));
-document.getElementById('open-create-node-btn')?.addEventListener('click', () => openModal('create-node-modal'));
+document.getElementById('open-create-node-btn')?.addEventListener('click', () => {
+  initOnboardControlUrlIfEmpty();
+  updateOnboardCommandPreview();
+  openModal('create-node-modal');
+});
 
+document.getElementById('close-host-drawer')?.addEventListener('click', closeHostDrawer);
+document.getElementById('host-drawer-backdrop')?.addEventListener('click', e => {
+  if (e.target === document.getElementById('host-drawer-backdrop')) {
+    closeHostDrawer();
+  }
+});
+
+// Onboard Modal Tabs & Live Command Preview
+document.querySelectorAll('.onboard-tab-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    state.onboardTab = btn.dataset.onboardTab;
+    document.querySelectorAll('.onboard-tab-btn').forEach(b => {
+      const active = b === btn;
+      b.className = active
+        ? 'onboard-tab-btn px-3 py-1.5 rounded-md font-semibold bg-white text-slate-900 shadow-sm'
+        : 'onboard-tab-btn px-3 py-1.5 rounded-md font-semibold text-slate-600';
+    });
+    document.getElementById('onboard-auto-panel')?.classList.toggle('hidden', state.onboardTab !== 'auto');
+    document.getElementById('new-node-form')?.classList.toggle('hidden', state.onboardTab !== 'manual');
+  });
+});
+
+document.querySelectorAll('.os-mode-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    state.osCmdMode = btn.dataset.osMode;
+    document.querySelectorAll('.os-mode-btn').forEach(b => {
+      const active = b === btn;
+      b.className = active
+        ? 'os-mode-btn px-2.5 py-1 rounded-md font-semibold bg-white text-slate-900 shadow-sm'
+        : 'os-mode-btn px-2.5 py-1 rounded-md font-semibold text-slate-600';
+    });
+    updateOnboardCommandPreview();
+  });
+});
+
+['ob-control-url', 'ob-port', 'ob-node-id', 'ob-node-name', 'ob-zone', 'ob-slots', 'ob-autostart'].forEach(id => {
+  const el = document.getElementById(id);
+  el?.addEventListener('input', updateOnboardCommandPreview);
+  el?.addEventListener('change', updateOnboardCommandPreview);
+});
+
+document.getElementById('ob-copy-btn')?.addEventListener('click', () => {
+  const text = document.getElementById('ob-cmd-preview')?.textContent || '';
+  copyTextWithFallback(text).then(
+    () => toast('已复制安装/启动命令到剪贴板'),
+    () => toast('复制失败，请手动选中命令复制', true)
+  );
+});
+
+// Delegated Click Actions
 document.addEventListener('click', async e => {
   const closeBtn = e.target.closest('[data-close-modal]');
   if (closeBtn) {
@@ -656,7 +1030,9 @@ document.addEventListener('click', async e => {
   if (!btn) return;
   const action = btn.dataset.action;
   try {
-    if (action === 'open-migrate') {
+    if (action === 'view-host') {
+      openHostDrawer(btn.dataset.id);
+    } else if (action === 'open-migrate') {
       openMigrateDialog(btn.dataset.id);
     } else if (action === 'view-states') {
       await openStatesModal(btn.dataset.id);
@@ -673,6 +1049,9 @@ document.addEventListener('click', async e => {
       refreshData();
     } else if (action === 'del-node') {
       await api.deleteNode(btn.dataset.id);
+      if (state.openHostNodeId === btn.dataset.id) {
+        closeHostDrawer();
+      }
       toast(`已注销节点 ${btn.dataset.id}`);
       refreshData();
     }
@@ -786,6 +1165,8 @@ document.getElementById('export-csv-btn')?.addEventListener('click', () => {
 document.getElementById('filter-q')?.addEventListener('input', refreshData);
 
 window.addEventListener('DOMContentLoaded', () => {
+  initOnboardControlUrlIfEmpty();
+  updateOnboardCommandPreview();
   refreshData();
   setInterval(refreshData, 4000);
 });

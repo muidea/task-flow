@@ -9,168 +9,233 @@
   <link rel="stylesheet" href="./src/styles.css" />
 </head>
 <body class="min-h-screen bg-slate-50 text-slate-900">
-  <header class="bg-white border-b border-slate-200 px-6 py-3.5 sticky top-0 z-30">
-    <div class="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <div class="flex items-center gap-2">
-          <h1 class="text-lg font-bold tracking-tight">TaskFlow 任务调度与迁移工作台</h1>
-          <span class="px-2 py-0.5 text-[11px] font-semibold rounded bg-indigo-50 text-indigo-700 border border-indigo-200">v1.1</span>
+  <div class="min-h-screen flex relative">
+    <!-- Mobile Sidebar Backdrop -->
+    <div id="sidebar-backdrop" class="fixed inset-0 bg-slate-900/50 z-40 hidden lg:hidden"></div>
+
+    <!-- Collapsible Left Sidebar -->
+    <aside id="sidebar" class="fixed inset-y-0 left-0 z-50 w-60 bg-slate-900 text-slate-100 flex flex-col border-r border-slate-800 transform -translate-x-full lg:translate-x-0 lg:sticky lg:top-0 lg:h-screen transition-all duration-200 shrink-0">
+      <div class="h-14 px-4 flex items-center justify-between border-b border-slate-800">
+        <div class="flex items-center gap-2.5 min-w-0">
+          <div class="w-8 h-8 rounded-lg bg-gradient-to-br from-blue-500 to-indigo-600 flex items-center justify-center text-white font-bold text-xs shrink-0">TF</div>
+          <div class="sb-label truncate">
+            <div class="font-bold text-sm text-white leading-tight">TaskFlow</div>
+            <div class="text-[11px] text-slate-400 leading-tight">Control Console v1.2</div>
+          </div>
         </div>
-        <p class="text-xs text-slate-500">统一任务进展管理 · 跨计算节点实时调度与迁移</p>
+        <button id="close-mobile-sidebar" type="button" class="lg:hidden text-slate-400 hover:text-white px-2 py-1 rounded">✕</button>
       </div>
-      <div class="flex items-center gap-2">
-        <div id="conn-badge" class="px-2.5 py-1 rounded-full text-xs font-medium bg-slate-100 text-slate-600">正在连接服务...</div>
+
+      <nav class="flex-1 px-2.5 py-4 space-y-1.5 overflow-y-auto">
+        <button data-tab="overview" type="button" class="nav-btn active w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition">
+          <span class="text-sm shrink-0">📊</span>
+          <span class="sb-label flex-1 text-left">监控总览</span>
+        </button>
+        <button data-tab="tasks" type="button" class="nav-btn w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition">
+          <span class="text-sm shrink-0">📋</span>
+          <span class="sb-label flex-1 text-left">任务管理</span>
+          <span id="nav-tasks-count" class="sb-label px-2 py-0.5 text-[10px] font-semibold rounded-full bg-slate-800 text-slate-300">0</span>
+        </button>
+        <button data-tab="topology" type="button" class="nav-btn w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition">
+          <span class="text-sm shrink-0">🖥️</span>
+          <span class="sb-label flex-1 text-left">节点与迁移</span>
+          <span id="nav-nodes-count" class="sb-label px-2 py-0.5 text-[10px] font-semibold rounded-full bg-slate-800 text-slate-300">0</span>
+        </button>
+        <button data-tab="audit" type="button" class="nav-btn w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition">
+          <span class="text-sm shrink-0">🕘</span>
+          <span class="sb-label flex-1 text-left">迁移记录</span>
+        </button>
+      </nav>
+
+      <div class="p-3 border-t border-slate-800 flex items-center justify-between gap-2">
+        <div id="conn-badge" class="sb-label px-2.5 py-1 rounded-full text-[11px] font-medium bg-slate-800 text-slate-300 truncate">正在连接服务...</div>
+        <button id="collapse-sidebar-btn" type="button" title="收起/展开侧边栏" class="hidden lg:inline-flex items-center justify-center w-8 h-8 rounded-lg bg-slate-800/70 hover:bg-slate-800 text-slate-300 shrink-0">
+          <span id="collapse-icon" class="text-xs transition-transform">◀</span>
+        </button>
       </div>
+    </aside>
+
+    <!-- Main Full-Width Fluid Workspace -->
+    <div id="main-workspace" class="flex-1 min-w-0 flex flex-col">
+      <header class="bg-white/95 backdrop-blur border-b border-slate-200 px-4 sm:px-6 xl:px-8 py-3 sticky top-0 z-30">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="flex items-center gap-3 min-w-0">
+            <button id="open-mobile-sidebar" type="button" class="lg:hidden inline-flex items-center justify-center w-9 h-9 rounded-lg border border-slate-200 bg-white text-slate-700" aria-label="打开导航">☰</button>
+            <div class="min-w-0">
+              <div class="flex items-center gap-2">
+                <h1 id="page-title" class="text-base sm:text-lg font-bold tracking-tight truncate">监控总览</h1>
+                <span class="px-2 py-0.5 text-[11px] font-semibold rounded bg-indigo-50 text-indigo-700 border border-indigo-200">v1.2</span>
+              </div>
+              <p id="page-subtitle" class="text-xs text-slate-500 truncate">统一任务进展管理 · 跨计算节点实时调度与主机档案监控</p>
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2 text-xs">
+            <button id="open-create-node-btn" type="button" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white font-medium hover:bg-slate-800">+ 接入节点</button>
+            <button id="open-create-task-btn" type="button" class="px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-medium hover:bg-indigo-700">+ 创建任务</button>
+          </div>
+        </div>
+      </header>
+
+      <main class="w-full px-4 sm:px-6 xl:px-8 py-5 space-y-5 flex-1">
+        <!-- TAB 1: Overview Dashboard -->
+        <section id="tab-overview" class="tab-panel space-y-5">
+          <div class="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3.5">
+            <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm"><div class="text-xs text-slate-500">纳管总任务</div><div id="kpi-total" class="text-2xl font-bold mt-1">0</div></div>
+            <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm"><div class="text-xs text-slate-500">运行中 / 空闲挂起</div><div id="kpi-running" class="text-2xl font-bold text-emerald-600 mt-1">0</div></div>
+            <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm"><div class="text-xs text-slate-500">迁移中</div><div id="kpi-migrating" class="text-2xl font-bold text-indigo-600 mt-1">0</div></div>
+            <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm"><div class="text-xs text-slate-500">待调度 / 异常阻塞</div><div id="kpi-pending" class="text-2xl font-bold text-amber-600 mt-1">0 / 0</div></div>
+            <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm"><div class="text-xs text-slate-500">可调度健康节点</div><div id="kpi-nodes" class="text-2xl font-bold mt-1">0 / 0</div></div>
+            <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm"><div class="text-xs text-slate-500">并发槽位占用</div><div id="kpi-slots" class="text-2xl font-bold text-slate-800 mt-1">0 / 0</div></div>
+          </div>
+
+          <div id="overview-alerts" class="grid grid-cols-1 lg:grid-cols-2 gap-4"></div>
+
+          <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <div class="lg:col-span-8 bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
+              <h2 class="text-sm font-semibold mb-3">节点槽位与磁盘使用率 (%)</h2>
+              <div class="h-64"><canvas id="chart-nodes"></canvas></div>
+            </div>
+            <div class="lg:col-span-4 bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
+              <h2 class="text-sm font-semibold mb-3">任务状态分布</h2>
+              <div class="h-64"><canvas id="chart-status"></canvas></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: Tasks Kanban & Table Dual View -->
+        <section id="tab-tasks" class="tab-panel hidden space-y-4">
+          <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-3">
+            <div class="flex flex-wrap items-center gap-2 text-xs">
+              <input id="filter-q" placeholder="搜索任务 ID / 名称 / 命令..." class="px-3 py-1.5 border border-slate-200 rounded-lg w-60" />
+              <select id="filter-status" class="px-3 py-1.5 border border-slate-200 rounded-lg bg-white">
+                <option value="all">全部状态</option>
+                <option value="PENDING">待调度</option>
+                <option value="RUNNING">运行中</option>
+                <option value="SESSION_IDLE">空闲挂起</option>
+                <option value="MIGRATING">迁移中</option>
+                <option value="PAUSED">已暂停</option>
+                <option value="COMPLETED">已完成</option>
+                <option value="FAILED">异常阻塞</option>
+              </select>
+              <select id="filter-priority" class="px-3 py-1.5 border border-slate-200 rounded-lg bg-white">
+                <option value="all">全部优先级</option>
+                <option value="P0">P0</option>
+                <option value="P1">P1</option>
+                <option value="P2">P2</option>
+                <option value="P3">P3</option>
+              </select>
+              <select id="filter-node" class="px-3 py-1.5 border border-slate-200 rounded-lg bg-white">
+                <option value="all">全部节点</option>
+              </select>
+            </div>
+            <div class="flex items-center gap-1 text-xs">
+              <button id="view-table-btn" type="button" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white font-medium">表格视图</button>
+              <button id="view-kanban-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white">看板视图</button>
+            </div>
+          </div>
+
+          <div id="tasks-table-wrap" class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+            <div class="overflow-x-auto">
+              <table class="w-full text-left">
+                <thead class="bg-slate-50 text-xs text-slate-600 border-b border-slate-200">
+                  <tr>
+                    <th class="py-2.5 px-4">任务 / 执行命令</th>
+                    <th class="py-2.5 px-3">优先级与轮次</th>
+                    <th class="py-2.5 px-3">状态</th>
+                    <th class="py-2.5 px-3">所在节点</th>
+                    <th class="py-2.5 px-3">进度与快照</th>
+                    <th class="py-2.5 px-4 text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="tasks-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div id="tasks-kanban-wrap" class="hidden grid grid-cols-1 md:grid-cols-4 xl:grid-cols-7 gap-3"></div>
+        </section>
+
+        <!-- TAB 3: Node Topology & Drag-and-Drop Migration -->
+        <section id="tab-topology" class="tab-panel hidden space-y-5">
+          <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
+            <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+              <div>
+                <h2 class="text-sm font-semibold">待调度任务池（可拖拽至下方节点派发）</h2>
+                <p class="text-xs text-slate-500">支持全宽多列网格自动扩展，拖动任务卡至任意在线节点卡片即可执行迁移或派发</p>
+              </div>
+              <span id="pool-count" class="text-xs px-2.5 py-1 rounded-full bg-slate-100 text-slate-600 font-medium">0 个待派发任务</span>
+            </div>
+            <div id="pending-pool-grid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-2.5"></div>
+          </div>
+
+          <div class="space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <h2 class="text-sm font-semibold">计算节点拓扑（支持拖拽任务卡片跨节点迁移 · 点击“主机配置”查看硬件档案）</h2>
+            </div>
+            <div id="nodes-grid" class="grid grid-cols-1 lg:grid-cols-2 2xl:grid-cols-3 gap-4"></div>
+          </div>
+        </section>
+
+        <!-- TAB 4: Migration Orders & Audit -->
+        <section id="tab-audit" class="tab-panel hidden space-y-4">
+          <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+            <div class="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 class="text-sm font-semibold">迁移记录与审计</h2>
+                <p class="text-xs text-slate-500">记录任务派发与跨节点迁移的执行过程及结果</p>
+              </div>
+              <div class="flex gap-2 text-xs">
+                <button id="export-json-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50">导出 JSON</button>
+                <button id="export-csv-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50">导出 CSV</button>
+              </div>
+            </div>
+            <div class="overflow-x-auto">
+              <table class="w-full text-left">
+                <thead class="bg-slate-50 text-xs text-slate-600 border-b border-slate-200">
+                  <tr>
+                    <th class="py-2.5 px-4">工单编号 / 时间</th>
+                    <th class="py-2.5 px-3">类型与模式</th>
+                    <th class="py-2.5 px-3">任务与轮次</th>
+                    <th class="py-2.5 px-3">迁移路径</th>
+                    <th class="py-2.5 px-3">执行状态</th>
+                    <th class="py-2.5 px-3">耗时与版本</th>
+                    <th class="py-2.5 px-4">原因 / 说明</th>
+                  </tr>
+                </thead>
+                <tbody id="migrations-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      </main>
     </div>
+  </div>
 
-    <nav class="max-w-7xl mx-auto mt-3 flex flex-wrap items-center justify-between gap-2">
-      <div class="flex flex-wrap gap-1.5 text-xs font-medium">
-        <button data-tab="overview" class="tab-btn active px-3.5 py-1.5 rounded-lg border border-slate-200">监控总览</button>
-        <button data-tab="tasks" class="tab-btn px-3.5 py-1.5 rounded-lg border border-slate-200 bg-white">任务管理</button>
-        <button data-tab="topology" class="tab-btn px-3.5 py-1.5 rounded-lg border border-slate-200 bg-white">节点与迁移</button>
-        <button data-tab="audit" class="tab-btn px-3.5 py-1.5 rounded-lg border border-slate-200 bg-white">迁移记录</button>
-      </div>
-      <div class="flex gap-2 text-xs">
-        <button id="open-create-task-btn" class="px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-medium hover:bg-indigo-700">+ 创建任务</button>
-        <button id="open-create-node-btn" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white font-medium hover:bg-slate-800">+ 注册节点</button>
-      </div>
-    </nav>
-  </header>
-
-  <main class="max-w-7xl mx-auto p-6 space-y-6">
-    <!-- TAB 1: Overview Dashboard -->
-    <section id="tab-overview" class="tab-panel space-y-6">
-      <div class="grid grid-cols-2 md:grid-cols-6 gap-3">
-        <div class="bg-white p-4 rounded-2xl border border-slate-200"><div class="text-xs text-slate-500">纳管总任务</div><div id="kpi-total" class="text-2xl font-bold mt-1">0</div></div>
-        <div class="bg-white p-4 rounded-2xl border border-slate-200"><div class="text-xs text-slate-500">运行中 / 空闲挂起</div><div id="kpi-running" class="text-2xl font-bold text-emerald-600 mt-1">0</div></div>
-        <div class="bg-white p-4 rounded-2xl border border-slate-200"><div class="text-xs text-slate-500">迁移中</div><div id="kpi-migrating" class="text-2xl font-bold text-indigo-600 mt-1">0</div></div>
-        <div class="bg-white p-4 rounded-2xl border border-slate-200"><div class="text-xs text-slate-500">待调度 / 异常阻塞</div><div id="kpi-pending" class="text-2xl font-bold text-amber-600 mt-1">0 / 0</div></div>
-        <div class="bg-white p-4 rounded-2xl border border-slate-200"><div class="text-xs text-slate-500">可调度健康节点</div><div id="kpi-nodes" class="text-2xl font-bold mt-1">0 / 0</div></div>
-        <div class="bg-white p-4 rounded-2xl border border-slate-200"><div class="text-xs text-slate-500">并发槽位占用</div><div id="kpi-slots" class="text-2xl font-bold text-slate-800 mt-1">0 / 0</div></div>
-      </div>
-
-      <!-- Alerts for Draining & Idle Tasks -->
-      <div id="overview-alerts" class="grid grid-cols-1 md:grid-cols-2 gap-4"></div>
-
-      <!-- Charts -->
-      <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        <div class="lg:col-span-2 bg-white p-5 rounded-2xl border border-slate-200">
-          <h2 class="text-sm font-semibold mb-3">节点槽位与磁盘使用率 (%)</h2>
-          <div class="h-64"><canvas id="chart-nodes"></canvas></div>
-        </div>
-        <div class="bg-white p-5 rounded-2xl border border-slate-200">
-          <h2 class="text-sm font-semibold mb-3">任务状态分布</h2>
-          <div class="h-64"><canvas id="chart-status"></canvas></div>
-        </div>
-      </div>
-    </section>
-
-    <!-- TAB 2: Tasks Kanban & Table Dual View -->
-    <section id="tab-tasks" class="tab-panel hidden space-y-4">
-      <div class="bg-white p-4 rounded-2xl border border-slate-200 flex flex-wrap items-center justify-between gap-3">
-        <div class="flex flex-wrap items-center gap-2 text-xs">
-          <input id="filter-q" placeholder="搜索任务 ID / 名称 / 命令..." class="px-3 py-1.5 border border-slate-200 rounded-lg w-56" />
-          <select id="filter-status" class="px-3 py-1.5 border border-slate-200 rounded-lg bg-white">
-            <option value="all">全部状态</option>
-            <option value="PENDING">待调度</option>
-            <option value="RUNNING">运行中</option>
-            <option value="SESSION_IDLE">空闲挂起</option>
-            <option value="MIGRATING">迁移中</option>
-            <option value="PAUSED">已暂停</option>
-            <option value="COMPLETED">已完成</option>
-            <option value="FAILED">异常阻塞</option>
-          </select>
-          <select id="filter-priority" class="px-3 py-1.5 border border-slate-200 rounded-lg bg-white">
-            <option value="all">全部优先级</option>
-            <option value="P0">P0</option>
-            <option value="P1">P1</option>
-            <option value="P2">P2</option>
-            <option value="P3">P3</option>
-          </select>
-          <select id="filter-node" class="px-3 py-1.5 border border-slate-200 rounded-lg bg-white">
-            <option value="all">全部节点</option>
-          </select>
-        </div>
-        <div class="flex items-center gap-1 text-xs">
-          <button id="view-table-btn" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white font-medium">表格视图</button>
-          <button id="view-kanban-btn" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white">看板视图</button>
-        </div>
-      </div>
-
-      <div id="tasks-table-wrap" class="bg-white rounded-2xl border border-slate-200 overflow-hidden">
-        <div class="overflow-x-auto">
-          <table class="w-full text-left">
-            <thead class="bg-slate-50 text-xs text-slate-600 border-b border-slate-200">
-              <tr>
-                <th class="py-2.5 px-4">任务 / 执行命令</th>
-                <th class="py-2.5 px-3">优先级与轮次</th>
-                <th class="py-2.5 px-3">状态</th>
-                <th class="py-2.5 px-3">所在节点</th>
-                <th class="py-2.5 px-3">进度与快照</th>
-                <th class="py-2.5 px-4 text-right">操作</th>
-              </tr>
-            </thead>
-            <tbody id="tasks-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-
-      <div id="tasks-kanban-wrap" class="hidden grid grid-cols-1 md:grid-cols-4 xl:grid-cols-7 gap-3"></div>
-    </section>
-
-    <!-- TAB 3: Node Topology & Drag-and-Drop Migration -->
-    <section id="tab-topology" class="tab-panel hidden space-y-5">
-      <div class="bg-white p-4 rounded-2xl border border-slate-200">
-        <div class="flex items-center justify-between mb-3">
-          <h2 class="text-sm font-semibold">待调度任务池（可拖拽至下方节点派发）</h2>
-          <span id="pool-count" class="text-xs text-slate-500">0 个待派发任务</span>
-        </div>
-        <div id="pending-pool-grid" class="grid grid-cols-1 md:grid-cols-3 gap-2.5"></div>
-      </div>
-
-      <div class="space-y-3">
-        <h2 class="text-sm font-semibold">计算节点拓扑（支持拖拽任务卡片跨节点迁移）</h2>
-        <div id="nodes-grid" class="grid grid-cols-1 lg:grid-cols-2 gap-4"></div>
-      </div>
-    </section>
-
-    <!-- TAB 4: Migration Orders & Audit -->
-    <section id="tab-audit" class="tab-panel hidden space-y-4">
-      <div class="bg-white rounded-2xl border border-slate-200 overflow-hidden">
-        <div class="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 class="text-sm font-semibold">迁移记录与审计</h2>
-            <p class="text-xs text-slate-500">记录任务派发与跨节点迁移的执行过程及结果</p>
+  <!-- Host Detail Slide-Over Drawer -->
+  <div id="host-drawer-backdrop" class="fixed inset-0 hidden justify-end bg-slate-900/50 z-50">
+    <div id="host-drawer-panel" class="w-full max-w-xl h-full bg-white shadow-2xl border-l border-slate-200 flex flex-col">
+      <div class="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-3">
+        <div class="min-w-0">
+          <div class="flex flex-wrap items-center gap-2">
+            <h3 id="host-drawer-title" class="text-base font-bold text-slate-900 truncate">主机配置详情</h3>
+            <span id="host-drawer-status" class="px-2 py-0.5 rounded-full border text-[11px] font-semibold bg-slate-100 text-slate-700">--</span>
           </div>
-          <div class="flex gap-2 text-xs">
-            <button id="export-json-btn" class="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50">导出 JSON</button>
-            <button id="export-csv-btn" class="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50">导出 CSV</button>
-          </div>
+          <p id="host-drawer-sub" class="text-xs text-slate-500 mt-0.5 truncate">--</p>
         </div>
-        <div class="overflow-x-auto">
-          <table class="w-full text-left">
-            <thead class="bg-slate-50 text-xs text-slate-600 border-b border-slate-200">
-              <tr>
-                <th class="py-2.5 px-4">工单编号 / 时间</th>
-                <th class="py-2.5 px-3">类型与模式</th>
-                <th class="py-2.5 px-3">任务与轮次</th>
-                <th class="py-2.5 px-3">迁移路径</th>
-                <th class="py-2.5 px-3">执行状态</th>
-                <th class="py-2.5 px-3">耗时与版本</th>
-                <th class="py-2.5 px-4">原因 / 说明</th>
-              </tr>
-            </thead>
-            <tbody id="migrations-tbody"></tbody>
-          </table>
-        </div>
+        <button id="close-host-drawer" type="button" class="px-3 py-1 rounded-lg border border-slate-200 text-xs hover:bg-slate-50 shrink-0">关闭</button>
       </div>
-    </section>
-  </main>
+      <div id="host-drawer-body" class="flex-1 overflow-y-auto p-5 space-y-4 text-xs"></div>
+    </div>
+  </div>
 
   <!-- Create Task Modal -->
   <div id="create-task-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-40">
     <form id="new-task-form" class="bg-white rounded-2xl max-w-lg w-full p-5 space-y-3 text-xs">
-      <h3 class="text-sm font-bold">创建任务</h3>
+      <div class="flex items-center justify-between">
+        <h3 class="text-sm font-bold">创建任务</h3>
+        <button type="button" data-close-modal="create-task-modal" class="px-2 py-1 rounded border border-slate-200">✕</button>
+      </div>
       <div class="grid grid-cols-2 gap-3">
         <div class="col-span-2">
           <label class="block font-medium mb-1">任务名称 *</label>
@@ -228,41 +293,109 @@
     </form>
   </div>
 
-  <!-- Register Node Modal -->
+  <!-- Onboard / Register Node Modal -->
   <div id="create-node-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-40">
-    <form id="new-node-form" class="bg-white rounded-2xl max-w-md w-full p-5 space-y-3 text-xs">
-      <h3 class="text-sm font-bold">注册计算节点</h3>
-      <div>
-        <label class="block font-medium mb-1">节点 ID（可选，留空自动生成）</label>
-        <input name="node_id" placeholder="例如：node-02" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
-      </div>
-      <div>
-        <label class="block font-medium mb-1">节点名称 *</label>
-        <input name="name" required placeholder="例如：计算节点 Node-02" class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
-      </div>
-      <div>
-        <label class="block font-medium mb-1">节点服务地址 *</label>
-        <input name="endpoint" required placeholder="http://127.0.0.1:8082" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
-      </div>
-      <div class="grid grid-cols-2 gap-3">
+    <div class="bg-white rounded-2xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden text-xs">
+      <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2">
         <div>
-          <label class="block font-medium mb-1">所属区域</label>
-          <input name="zone" value="AZ-Compute-A" class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+          <h3 class="text-sm font-bold">接入计算节点</h3>
+          <p class="text-slate-500 mt-0.5">安装或启动 Agent 时直接指定 Control 地址即可自动注册并上报主机 HostInfo</p>
         </div>
-        <div>
-          <label class="block font-medium mb-1">最大并发槽位</label>
-          <input name="max_slots" type="number" min="1" max="128" value="8" class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+        <button type="button" data-close-modal="create-node-modal" class="px-2.5 py-1 rounded-lg border border-slate-200">✕</button>
+      </div>
+
+      <div class="p-5 overflow-y-auto space-y-4">
+        <div class="inline-flex p-1 rounded-lg bg-slate-100 border border-slate-200 gap-1">
+          <button type="button" data-onboard-tab="auto" class="onboard-tab-btn px-3 py-1.5 rounded-md font-semibold bg-white text-slate-900 shadow-sm">自动安装接入（推荐）</button>
+          <button type="button" data-onboard-tab="manual" class="onboard-tab-btn px-3 py-1.5 rounded-md font-semibold text-slate-600">手工预登记节点</button>
         </div>
+
+        <!-- Tab A: Auto Install & Zero-Config CLI -->
+        <div id="onboard-auto-panel" class="space-y-3">
+          <div class="p-3 rounded-xl bg-blue-50 border border-blue-200 text-blue-900 leading-relaxed">
+            Agent 进程启动时会自动探测本机出口 IP、系统环境、CPU/内存/Git 版本等主机配置并幂等注册到 Control；若 Control 稍晚启动或重连，Heartbeat 会触发 404 自愈重注册。
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label class="block font-medium mb-1">Control 服务地址</label>
+              <input id="ob-control-url" type="text" placeholder="http://192.168.10.10:19080" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
+              <div id="ob-localhost-hint" class="hidden text-[11px] text-amber-700 mt-1">提示：当前为本机回环地址；若在其他机器接入节点，请替换为控制机局域网 IP。</div>
+            </div>
+            <div>
+              <label class="block font-medium mb-1">Agent 监听端口</label>
+              <input id="ob-port" type="number" min="1" max="65535" value="8081" class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+            </div>
+            <div>
+              <label class="block font-medium mb-1">节点 ID（可选，留空自动按主机名生成）</label>
+              <input id="ob-node-id" type="text" placeholder="例如：win-workstation-01" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
+            </div>
+            <div>
+              <label class="block font-medium mb-1">节点显示名称（可选）</label>
+              <input id="ob-node-name" type="text" placeholder="例如：Windows 构建节点" class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+            </div>
+            <div>
+              <label class="block font-medium mb-1">所属区域</label>
+              <input id="ob-zone" type="text" value="default" class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+            </div>
+            <div>
+              <label class="block font-medium mb-1">最大并发槽位（留空按 CPU 核数推导）</label>
+              <input id="ob-slots" type="number" min="1" max="64" placeholder="自动" class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+            </div>
+          </div>
+
+          <label class="inline-flex items-center gap-2 text-slate-700 cursor-pointer">
+            <input id="ob-autostart" type="checkbox" checked class="rounded border-slate-300" />
+            <span>安装后立即启动并注册守护自启</span>
+          </label>
+
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="inline-flex p-1 rounded-lg bg-slate-100 border border-slate-200 gap-1">
+              <button type="button" data-os-mode="windows" class="os-mode-btn px-2.5 py-1 rounded-md font-semibold bg-white text-slate-900 shadow-sm">Windows PowerShell</button>
+              <button type="button" data-os-mode="linux" class="os-mode-btn px-2.5 py-1 rounded-md font-semibold text-slate-600">Linux Bash</button>
+              <button type="button" data-os-mode="cli" class="os-mode-btn px-2.5 py-1 rounded-md font-semibold text-slate-600">免配置直启 CLI</button>
+            </div>
+            <button id="ob-copy-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 font-semibold">复制命令</button>
+          </div>
+
+          <pre id="ob-cmd-preview" class="bg-slate-900 text-slate-100 p-3.5 rounded-xl font-mono text-[11px] leading-relaxed overflow-x-auto whitespace-pre-wrap break-all"></pre>
+        </div>
+
+        <!-- Tab B: Manual Registration Form -->
+        <form id="new-node-form" class="hidden space-y-3">
+          <div>
+            <label class="block font-medium mb-1">节点 ID（可选，留空自动生成）</label>
+            <input name="node_id" placeholder="例如：node-02" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
+          </div>
+          <div>
+            <label class="block font-medium mb-1">节点名称 *</label>
+            <input name="name" required placeholder="例如：计算节点 Node-02" class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+          </div>
+          <div>
+            <label class="block font-medium mb-1">节点服务地址 *</label>
+            <input name="endpoint" required placeholder="http://127.0.0.1:8082" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
+          </div>
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="block font-medium mb-1">所属区域</label>
+              <input name="zone" value="AZ-Compute-A" class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+            </div>
+            <div>
+              <label class="block font-medium mb-1">最大并发槽位</label>
+              <input name="max_slots" type="number" min="1" max="128" value="8" class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+            </div>
+          </div>
+          <div>
+            <label class="block font-medium mb-1">能力标签（逗号分隔）</label>
+            <input name="capability_tags" value="Process,Git-Sync" class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+          </div>
+          <div class="flex justify-end gap-2 pt-2">
+            <button type="button" data-close-modal="create-node-modal" class="px-4 py-2 rounded-lg border border-slate-200">取消</button>
+            <button type="submit" class="px-4 py-2 rounded-lg bg-slate-900 text-white font-medium">确认注册</button>
+          </div>
+        </form>
       </div>
-      <div>
-        <label class="block font-medium mb-1">能力标签（逗号分隔）</label>
-        <input name="capability_tags" value="Process,Git-Sync" class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
-      </div>
-      <div class="flex justify-end gap-2 pt-2">
-        <button type="button" data-close-modal="create-node-modal" class="px-4 py-2 rounded-lg border border-slate-200">取消</button>
-        <button type="submit" class="px-4 py-2 rounded-lg bg-slate-900 text-white font-medium">确认注册</button>
-      </div>
-    </form>
+    </div>
   </div>
 
   <!-- Migration Modal -->

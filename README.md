@@ -11,13 +11,29 @@ TaskFlow 是一个**统一任务进展管理与跨计算节点调度迁移平台
 
 ## 快速开始
 
-### 方式一：一键启动本地体验集群（推荐）
+### 方式一：使用预编译部署包运行（推荐）
 
-使用内置打包脚本生成免配置验证包并启动 1 个控制端 + 2 个计算节点：
+从 Releases 下载对应平台压缩包并解压（需预先安装 Git）：
+
+#### Windows (PowerShell)
+
+```powershell
+Expand-Archive -Path .\taskflow-0.1.0-windows-x64.zip -DestinationPath .\taskflow-win
+cd .\taskflow-win\taskflow
+
+# 启动本地 1 控制端 + 2 节点演示集群（使用 -ExecutionPolicy Bypass 避免默认脚本策略拦截）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-cluster.ps1
+
+# 停止集群
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\stop-cluster.ps1
+```
+
+#### Linux
 
 ```bash
-./scripts/build-verify-bundle.sh
-cd dist/taskflow-v1.1-verify-linux-x86_64
+# 如从源码本地生成 Linux 验证包可先运行：./scripts/build-verify-bundle.sh
+tar -xzf taskflow-v1.1-verify-linux-x86_64.tar.gz
+cd taskflow-v1.1-verify-linux-x86_64
 
 ./scripts/start-cluster.sh   # 启动演示集群
 ./scripts/smoke-verify.sh    # 运行自动化功能体验检查
@@ -44,5 +60,5 @@ cargo test --workspace
 
 ## 相关文档
 
-- [使用与部署指南](docs/DEPLOYMENT.md)（包含生产多机部署、配置参数说明、任务接入规范与故障排查）
+- [使用与部署指南](docs/DEPLOYMENT.md)（包含 Windows / Linux 部署、多机配置参数、任务接入规范与故障排查）
 - [系统详细设计说明书](docs/taskflow_system_design.md)（包含系统架构、状态机与协议细节）
