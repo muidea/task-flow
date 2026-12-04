@@ -580,7 +580,7 @@ async fn update_jobs_release_cache_vacuum_backup_and_reconcile() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("control.db");
-    let db_url = format!("sqlite://{}", db_path.to_string_lossy());
+    let db_url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
     let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
 
     // 1. Release manifest cache round-trip.

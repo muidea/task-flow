@@ -60,6 +60,10 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+fn toml_path(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
 async fn start_control(db_path: &Path) -> (ApplicationHandle, String) {
     let toml_text = format!(
         r#"
@@ -104,7 +108,7 @@ publish_when_full = "reject"
 [shutdown]
 grace_period_secs = 15
 "#,
-        db_path.to_string_lossy()
+        toml_path(db_path)
     );
     let comp = CompositionConfig::parse(&toml_text).unwrap();
     let runtime_health = RuntimeHealthSlot::new("taskflow-control-e2e");
@@ -195,8 +199,8 @@ publish_when_full = "reject"
 [shutdown]
 grace_period_secs = 15
 "#,
-        workspace_root.to_string_lossy(),
-        workspace_root.to_string_lossy()
+        toml_path(workspace_root),
+        toml_path(workspace_root)
     );
 
     let comp = CompositionConfig::parse(&toml_text).unwrap();
@@ -1447,11 +1451,11 @@ publish_when_full = "reject"
 [shutdown]
 grace_period_secs = 15
 "#,
-        db_path.to_string_lossy(),
+        toml_path(&db_path),
         mock_base,
-        upd_cache.to_string_lossy(),
-        upd_backup.to_string_lossy(),
-        upd_state.to_string_lossy()
+        toml_path(&upd_cache),
+        toml_path(&upd_backup),
+        toml_path(&upd_state)
     );
     let comp = CompositionConfig::parse(&toml_text).unwrap();
     let runtime_health = RuntimeHealthSlot::new("taskflow-control-update-e2e");
