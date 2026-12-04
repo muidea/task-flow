@@ -253,6 +253,14 @@ fn format_default_node_name(hostname: &str, wsl_distro: Option<&str>) -> String 
     }
 }
 
+fn default_listen_addr_for_env(is_wsl: bool) -> &'static str {
+    if is_wsl {
+        "0.0.0.0:8082"
+    } else {
+        "0.0.0.0:8081"
+    }
+}
+
 pub fn probe_outbound_ipv4(control_url: &str) -> String {
     let (host, port) = parse_host_port(control_url);
     if host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1" {
@@ -547,7 +555,7 @@ pub fn build_agent_runtime_spec(opts: AgentBootstrapOptions) -> Result<AgentRunt
     let wsl_distro = detect_wsl_distro();
     let listen_addr = opts
         .listen_addr
-        .unwrap_or_else(|| "0.0.0.0:8081".to_string());
+        .unwrap_or_else(|| default_listen_addr_for_env(wsl_distro.is_some()).to_string());
     let listen_port = extract_port_from_addr(&listen_addr);
     let advertise_endpoint = opts.advertise_endpoint.unwrap_or_else(|| {
         let ip = probe_outbound_ipv4(&control_url);
@@ -814,5 +822,11 @@ listen_addr = "0.0.0.0:19081"
         .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(spec.resolved_node_id, resolved.resolved_node_id);
+    }
+
+    #[test]
+    fn default_listen_addr_prefers_8082_on_wsl() {
+        assert_eq!(default_listen_addr_for_env(false), "0.0.0.0:8081");
+        assert_eq!(default_listen_addr_for_env(true), "0.0.0.0:8082");
     }
 }

@@ -28,6 +28,7 @@ WSL_DISTRO="${WSL_DISTRO_NAME:-}"
 
 if [[ -n "${WSL_DISTRO}" ]] || grep -qiE 'microsoft|wsl' /proc/sys/kernel/osrelease /proc/version 2>/dev/null; then
   IS_WSL=1
+  LISTEN_PORT="8082"
   TAGS="Process,Git-Sync,linux,wsl"
 fi
 
@@ -51,7 +52,7 @@ Options:
   --proxy <URL>                HTTP/HTTPS proxy for GitHub API & binary download only
   --node-id <ID>               Worker node ID (default: sanitized hostname)
   --node-name <NAME>           Display name (default: hostname)
-  --listen-port <PORT>         Agent RPC port (default: 8081)
+  --listen-port <PORT>         Agent RPC port (default: 8081, or 8082 on WSL)
   --advertise-endpoint <URL>   Reachable agent URL (auto-probed outbound IPv4 if omitted)
   --zone <ZONE>                Scheduling zone label (default: default)
   --max-slots <N>              Max concurrent task slots (default: CPU cores clamped 1..64)
@@ -293,12 +294,29 @@ has_systemd() {
 
 port_is_free() {
   local p="$1"
+  local probe_host="${2:-}"
   if command -v python3 >/dev/null 2>&1; then
-    python3 - "${p}" <<'PYEOF'
+    python3 - "${p}" "${probe_host}" <<'PYEOF'
 import socket, sys
+port = int(sys.argv[1])
+probe_host = sys.argv[2].strip() if len(sys.argv) > 2 else ""
+hosts = ["127.0.0.1"]
+if probe_host and probe_host not in ("127.0.0.1", "localhost", "::1"):
+    hosts.append(probe_host)
+for h in hosts:
+    c = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    c.settimeout(0.2)
+    try:
+        if c.connect_ex((h, port)) == 0:
+            sys.exit(1)
+    except OSError:
+        pass
+    finally:
+        c.close()
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 try:
-    s.bind(("0.0.0.0", int(sys.argv[1])))
+    s.bind(("0.0.0.0", port))
+    s.listen(1)
     sys.exit(0)
 except OSError:
     sys.exit(1)
@@ -313,6 +331,53 @@ PYEOF
     return 0
   fi
   return 0
+}
+
+control_node_os_family() {
+  local nodes_json="$1"
+  local target_id="$2"
+  if [[ -z "${nodes_json}" || -z "${target_id}" ]] || ! command -v python3 >/dev/null 2>&1; then
+    return 0
+  fi
+  python3 - "${nodes_json}" "${target_id}" <<'PYEOF' 2>/dev/null || true
+import json, sys
+try:
+    nodes = json.loads(sys.argv[1])
+except Exception:
+    sys.exit(0)
+target = sys.argv[2]
+for n in nodes:
+    if n.get("node_id") == target:
+        hi = n.get("host_info") or {}
+        os_fam = (hi.get("os_family") or "").strip().lower()
+        if os_fam:
+            print(os_fam)
+        break
+PYEOF
+}
+
+control_endpoint_conflicts() {
+  local nodes_json="$1"
+  local ep="$2"
+  local self_id="${3:-}"
+  if [[ -z "${nodes_json}" || -z "${ep}" ]] || ! command -v python3 >/dev/null 2>&1; then
+    return 1
+  fi
+  python3 - "${nodes_json}" "${ep}" "${self_id}" <<'PYEOF' 2>/dev/null
+import json, sys
+try:
+    nodes = json.loads(sys.argv[1])
+except Exception:
+    sys.exit(1)
+target_ep = sys.argv[2].rstrip("/")
+self_id = sys.argv[3].strip()
+for n in nodes:
+    ep = str(n.get("endpoint") or "").rstrip("/")
+    nid = str(n.get("node_id") or "")
+    if ep == target_ep and (not self_id or nid != self_id):
+        sys.exit(0)
+sys.exit(1)
+PYEOF
 }
 
 derive_unique_node_id() {
@@ -560,13 +625,10 @@ else
   echo "[install] Using local binary: ${BINARY_PATH}"
 fi
 
-EXISTING_CFG="${INSTALL_DIR}/config/agent.toml"
-if [[ "${LISTEN_PORT_EXPLICIT}" -eq 0 && -f "${EXISTING_CFG}" ]]; then
-  EXISTING_PORT="$(grep -E '^[[:space:]]*listen_addr[[:space:]]*=' "${EXISTING_CFG}" | head -n1 | sed -nE 's/.*:([0-9]+)"[[:space:]]*$/\1/p' || true)"
-  if [[ -n "${EXISTING_PORT}" ]]; then
-    LISTEN_PORT="${EXISTING_PORT}"
-  fi
-fi
+RAW_HOST="$(hostname 2>/dev/null || echo 'node-01')"
+BARE_HOST_ID="$(normalize_node_id "${RAW_HOST}")"
+OUTBOUND_IP="$(probe_ip "${CONTROL_URL}")"
+EXISTING_NODES_JSON="$(curl --noproxy '*' -sf --max-time 3 "${CONTROL_URL}/api/v1/nodes" 2>/dev/null || true)"
 
 # Stop any running agent instance before checking port availability so reinstall/upgrade keeps its bound port.
 if [[ "${EUID}" -eq 0 ]] && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet taskflow-agent.service 2>/dev/null; then
@@ -574,24 +636,82 @@ if [[ "${EUID}" -eq 0 ]] && command -v systemctl >/dev/null 2>&1 && systemctl is
 fi
 stop_pid_file "${DATA_DIR}/agent.pid"
 
-if [[ "${IS_WSL}" -eq 1 && "${LISTEN_PORT_EXPLICIT}" -eq 0 ]] && ! port_is_free "${LISTEN_PORT}"; then
-  for cand_port in $(seq 8082 8099); do
-    if port_is_free "${cand_port}"; then
-      echo "[install] Port ${LISTEN_PORT} is already in use; selected available port ${cand_port} for WSL agent."
-      LISTEN_PORT="${cand_port}"
-      break
+EXISTING_CFG="${INSTALL_DIR}/config/agent.toml"
+EXISTING_NODE_ID=""
+if [[ -z "${NODE_ID}" && -f "${EXISTING_CFG}" ]]; then
+  EXISTING_NODE_ID="$(grep -E '^[[:space:]]*node_id[[:space:]]*=' "${EXISTING_CFG}" | head -n1 | sed -E 's/^[^"]*"([^"]*)".*/\1/' || true)"
+  if [[ -n "${EXISTING_NODE_ID}" ]]; then
+    if [[ "${IS_WSL}" -eq 1 && "${EXISTING_NODE_ID}" == "${BARE_HOST_ID}" ]]; then
+      echo "[install] Migrating legacy bare-hostname node_id '${EXISTING_NODE_ID}' on WSL to a unique WSL node_id."
+      EXISTING_NODE_ID=""
+    else
+      reg_os="$(control_node_os_family "${EXISTING_NODES_JSON}" "${EXISTING_NODE_ID}")"
+      if [[ "${reg_os}" == "windows" ]]; then
+        echo "[install] Existing node_id '${EXISTING_NODE_ID}' is registered by a Windows node on Control; generating a distinct Linux/WSL node_id."
+        EXISTING_NODE_ID=""
+      fi
     fi
-  done
+  fi
+fi
+
+SELF_NODE_ID="${EXISTING_NODE_ID}"
+if [[ -n "${NODE_ID}" ]]; then
+  SELF_NODE_ID="$(normalize_node_id "${NODE_ID}")"
+fi
+
+if [[ "${LISTEN_PORT_EXPLICIT}" -eq 0 && -f "${EXISTING_CFG}" ]]; then
+  EXISTING_PORT="$(grep -E '^[[:space:]]*listen_addr[[:space:]]*=' "${EXISTING_CFG}" | head -n1 | sed -nE 's/.*:([0-9]+)"[[:space:]]*$/\1/p' || true)"
+  if [[ -n "${EXISTING_PORT}" ]]; then
+    if [[ "${IS_WSL}" -eq 1 && "${EXISTING_PORT}" == "8081" ]]; then
+      echo "[install] Migrating existing WSL agent port from 8081 to 8082 to avoid colliding with Windows host."
+      LISTEN_PORT="8082"
+    else
+      LISTEN_PORT="${EXISTING_PORT}"
+    fi
+  fi
+fi
+
+port_has_conflict() {
+  local p="$1"
+  if ! port_is_free "${p}" "${OUTBOUND_IP}"; then
+    return 0
+  fi
+  if [[ -z "${ADVERTISE_ENDPOINT}" ]] && control_endpoint_conflicts "${EXISTING_NODES_JSON}" "http://${OUTBOUND_IP}:${p}" "${SELF_NODE_ID}"; then
+    return 0
+  fi
+  return 1
+}
+
+if port_has_conflict "${LISTEN_PORT}"; then
+  if [[ "${LISTEN_PORT_EXPLICIT}" -eq 0 ]] || [[ "${IS_WSL}" -eq 1 && "${LISTEN_PORT}" == "8081" ]]; then
+    if [[ "${LISTEN_PORT_EXPLICIT}" -eq 1 && "${IS_WSL}" -eq 1 && "${LISTEN_PORT}" == "8081" ]]; then
+      echo "[install] WARNING: Explicit port 8081 on WSL conflicts with another service/Windows host agent; auto-selecting an available port."
+    fi
+    start_port=8081
+    if [[ "${IS_WSL}" -eq 1 ]]; then
+      start_port=8082
+    fi
+    found_port=0
+    for cand_port in $(seq "${start_port}" 8099); do
+      if ! port_has_conflict "${cand_port}"; then
+        echo "[install] Port ${LISTEN_PORT} conflicts locally or on Control; selected available port ${cand_port}."
+        LISTEN_PORT="${cand_port}"
+        found_port=1
+        break
+      fi
+    done
+    if [[ "${found_port}" -eq 0 ]]; then
+      echo "[install] WARNING: No free non-conflicting port found in ${start_port}..8099; continuing with port ${LISTEN_PORT}." >&2
+    fi
+  fi
 fi
 
 if [[ -z "${ADVERTISE_ENDPOINT}" ]]; then
-  OUTBOUND_IP="$(probe_ip "${CONTROL_URL}")"
   ADVERTISE_ENDPOINT="http://${OUTBOUND_IP}:${LISTEN_PORT}"
 else
   ADVERTISE_ENDPOINT="${ADVERTISE_ENDPOINT%/}"
 fi
 
-RAW_HOST="$(hostname 2>/dev/null || echo 'node-01')"
 if [[ -z "${NODE_NAME}" ]]; then
   if [[ "${IS_WSL}" -eq 1 ]]; then
     if [[ -n "${WSL_DISTRO}" ]]; then
@@ -604,10 +724,6 @@ if [[ -z "${NODE_NAME}" ]]; then
   fi
 fi
 if [[ -z "${NODE_ID}" ]]; then
-  EXISTING_NODE_ID=""
-  if [[ -f "${EXISTING_CFG}" ]]; then
-    EXISTING_NODE_ID="$(grep -E '^[[:space:]]*node_id[[:space:]]*=' "${EXISTING_CFG}" | head -n1 | sed -E 's/^[^"]*"([^"]*)".*/\1/' || true)"
-  fi
   if [[ -n "${EXISTING_NODE_ID}" ]]; then
     NODE_ID="${EXISTING_NODE_ID}"
   else

@@ -372,7 +372,13 @@ async fn register_self(
         .await
         .map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
-        return Err(format!("register HTTP {}", resp.status()));
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        let detail = body.trim();
+        if detail.is_empty() {
+            return Err(format!("register HTTP {status}"));
+        }
+        return Err(format!("register HTTP {status}: {detail}"));
     }
     registered.store(true, Ordering::SeqCst);
     tracing::info!(

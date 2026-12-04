@@ -21,7 +21,41 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$listenPortExplicit = $PSBoundParameters.ContainsKey('ListenPort')
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
+function Test-PortFree([int]$Port, [string]$ProbeHost) {
+    $hosts = @('127.0.0.1')
+    if (-not [string]::IsNullOrWhiteSpace($ProbeHost) -and $ProbeHost -notin @('127.0.0.1', 'localhost', '::1')) {
+        $hosts += $ProbeHost
+    }
+    foreach ($h in $hosts) {
+        $client = [System.Net.Sockets.TcpClient]::new()
+        try {
+            $ar = $client.BeginConnect($h, $Port, $null, $null)
+            if ($ar.AsyncWaitHandle.WaitOne(200, $false)) {
+                $client.EndConnect($ar)
+                return $false
+            }
+        } catch {
+        } finally {
+            try { $client.Close() } catch {}
+        }
+    }
+    $listener = $null
+    try {
+        $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Any, $Port)
+        $listener.Start()
+        $listener.Stop()
+        return $true
+    } catch {
+        return $false
+    } finally {
+        if ($listener) {
+            try { $listener.Stop() } catch {}
+        }
+    }
+}
 
 function Test-IsAdmin {
     return ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
@@ -378,46 +412,6 @@ try {
         $MaxSlots = [Math]::Min(64, [Math]::Max(1, [Environment]::ProcessorCount))
     }
 
-    if ([string]::IsNullOrWhiteSpace($AdvertiseEndpoint)) {
-        $outboundIp = '127.0.0.1'
-        try {
-            $uri = [Uri]$ControlUrl
-            $ctrlHost = $uri.Host
-            $ctrlPort = if ($uri.Port -gt 0) { $uri.Port } elseif ($uri.Scheme -eq 'https') { 443 } else { 80 }
-            if ($ctrlHost -notin @('localhost', '127.0.0.1', '::1')) {
-                $udp = [System.Net.Sockets.UdpClient]::new()
-                $udp.Connect($ctrlHost, $ctrlPort)
-                $ep = [System.Net.IPEndPoint]$udp.Client.LocalEndPoint
-                $udp.Close()
-                if ($ep -and $ep.Address) {
-                    $outboundIp = $ep.Address.IPAddressToString
-                }
-            }
-        } catch {
-            $outboundIp = '127.0.0.1'
-        }
-        $AdvertiseEndpoint = "http://${outboundIp}:${ListenPort}"
-    } else {
-        $AdvertiseEndpoint = $AdvertiseEndpoint.TrimEnd('/')
-    }
-
-    if ([string]::IsNullOrWhiteSpace($NodeId)) {
-        $existingNodeId = ''
-        if (Test-Path $tomlPath) {
-            $m = Get-Content -Path $tomlPath -ErrorAction SilentlyContinue | Select-String -Pattern '^\s*node_id\s*=\s*"([^"]+)"' | Select-Object -First 1
-            if ($m -and $m.Matches.Count -gt 0) {
-                $existingNodeId = $m.Matches[0].Groups[1].Value.Trim()
-            }
-        }
-        if (-not [string]::IsNullOrWhiteSpace($existingNodeId)) {
-            $NodeId = $existingNodeId
-        } else {
-            $NodeId = Get-UniqueNodeId $rawHost $AdvertiseEndpoint
-        }
-    } else {
-        $NodeId = Normalize-NodeId $NodeId
-    }
-
     if ($AsService -and -not $isAdmin) {
         throw 'Installing Windows Service requires an elevated Administrator PowerShell prompt. Please re-run as Administrator.'
     }
@@ -432,6 +426,116 @@ try {
         try { $existingSvc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15)) } catch {}
     }
     Stop-TrackedProcess $pidFile @($targetExe, $legacyExe)
+
+    $outboundIp = '127.0.0.1'
+    try {
+        $uri = [Uri]$ControlUrl
+        $ctrlHost = $uri.Host
+        $ctrlPort = if ($uri.Port -gt 0) { $uri.Port } elseif ($uri.Scheme -eq 'https') { 443 } else { 80 }
+        if ($ctrlHost -notin @('localhost', '127.0.0.1', '::1')) {
+            $udp = [System.Net.Sockets.UdpClient]::new()
+            $udp.Connect($ctrlHost, $ctrlPort)
+            $ep = [System.Net.IPEndPoint]$udp.Client.LocalEndPoint
+            $udp.Close()
+            if ($ep -and $ep.Address) {
+                $outboundIp = $ep.Address.IPAddressToString
+            }
+        }
+    } catch {
+        $outboundIp = '127.0.0.1'
+    }
+
+    $existingNodes = @()
+    try {
+        $nodesRaw = Invoke-DirectGetText "$ControlUrl/api/v1/nodes" 3000
+        if (-not [string]::IsNullOrWhiteSpace($nodesRaw)) {
+            $parsed = $nodesRaw | ConvertFrom-Json
+            if ($parsed) { $existingNodes = @($parsed) }
+        }
+    } catch {}
+
+    $existingNodeId = ''
+    if ([string]::IsNullOrWhiteSpace($NodeId) -and (Test-Path $tomlPath)) {
+        $m = Get-Content -Path $tomlPath -ErrorAction SilentlyContinue | Select-String -Pattern '^\s*node_id\s*=\s*"([^"]+)"' | Select-Object -First 1
+        if ($m -and $m.Matches.Count -gt 0) {
+            $existingNodeId = $m.Matches[0].Groups[1].Value.Trim()
+        }
+        if (-not [string]::IsNullOrWhiteSpace($existingNodeId)) {
+            foreach ($n in $existingNodes) {
+                if ($n.node_id -eq $existingNodeId -and $n.host_info -and $n.host_info.os_family) {
+                    $osFam = ([string]$n.host_info.os_family).Trim().ToLowerInvariant()
+                    if (-not [string]::IsNullOrWhiteSpace($osFam) -and $osFam -ne 'windows') {
+                        Write-Host "[install] Existing node_id '$existingNodeId' is registered by a '$osFam' node on Control; generating a distinct Windows node_id."
+                        $existingNodeId = ''
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    $selfNodeId = if (-not [string]::IsNullOrWhiteSpace($NodeId)) { Normalize-NodeId $NodeId } else { $existingNodeId }
+
+    if (-not $listenPortExplicit -and (Test-Path $tomlPath)) {
+        $pm = Get-Content -Path $tomlPath -ErrorAction SilentlyContinue | Select-String -Pattern '^\s*listen_addr\s*=\s*"[^"]*:([0-9]+)"' | Select-Object -First 1
+        if ($pm -and $pm.Matches.Count -gt 0) {
+            $parsedPort = 0
+            if ([int]::TryParse($pm.Matches[0].Groups[1].Value, [ref]$parsedPort) -and $parsedPort -gt 0) {
+                $ListenPort = $parsedPort
+            }
+        }
+    }
+
+    $testPortConflicts = {
+        param([int]$CandPort)
+        if (-not (Test-PortFree $CandPort $outboundIp)) { return $true }
+        if ([string]::IsNullOrWhiteSpace($AdvertiseEndpoint)) {
+            $candEp = "http://${outboundIp}:${CandPort}"
+            foreach ($n in $existingNodes) {
+                $nEp = ([string]$n.endpoint).TrimEnd('/')
+                if ($nEp -eq $candEp -and ([string]::IsNullOrWhiteSpace($selfNodeId) -or $n.node_id -ne $selfNodeId)) {
+                    return $true
+                }
+            }
+        }
+        return $false
+    }
+
+    if (& $testPortConflicts $ListenPort) {
+        if (-not $listenPortExplicit -or $ListenPort -eq 8081) {
+            if ($listenPortExplicit -and $ListenPort -eq 8081) {
+                Write-Host "[install] WARNING: Explicit port 8081 conflicts with another service/node; auto-selecting an available port."
+            }
+            $foundPort = $false
+            foreach ($candPort in 8081..8099) {
+                if (-not (& $testPortConflicts $candPort)) {
+                    Write-Host "[install] Port $ListenPort conflicts locally or on Control; selected available port $candPort."
+                    $ListenPort = $candPort
+                    $foundPort = $true
+                    break
+                }
+            }
+            if (-not $foundPort) {
+                Write-Host "[install] WARNING: No free non-conflicting port found in 8081..8099; continuing with port $ListenPort."
+            }
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($AdvertiseEndpoint)) {
+        $AdvertiseEndpoint = "http://${outboundIp}:${ListenPort}"
+    } else {
+        $AdvertiseEndpoint = $AdvertiseEndpoint.TrimEnd('/')
+    }
+
+    if ([string]::IsNullOrWhiteSpace($NodeId)) {
+        if (-not [string]::IsNullOrWhiteSpace($existingNodeId)) {
+            $NodeId = $existingNodeId
+        } else {
+            $NodeId = Get-UniqueNodeId $rawHost $AdvertiseEndpoint
+        }
+    } else {
+        $NodeId = Normalize-NodeId $NodeId
+    }
 
     $wsDir = Join-Path $resolvedDataDir "workspaces\$NodeId"
     $logDir = Join-Path $resolvedDataDir 'logs'

@@ -396,7 +396,7 @@
           </div>
 
           <div id="ob-wsl-hint" class="hidden p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-[11px] leading-relaxed">
-            <strong>WSL2 提示</strong>：脚本会自动识别 WSL、自动附加 <code class="font-mono">-wsl-&lt;hash&gt;</code> 避免与 Windows 宿主机重名，并在未开启 systemd 时自动降级为后台启动；若 Windows 本机已占用 <code class="font-mono">8081</code>，建议将上方端口改为 <code class="font-mono">8082</code>，且 Control 地址优先填写 Windows 宿主机局域网 IP。
+            <strong>WSL2 提示</strong>：WSL 环境默认使用 <code class="font-mono">8082</code> 端口并自动探测 Windows 宿主机与 Control 上的端口/Endpoint 冲突，自动附加 <code class="font-mono">-wsl-&lt;hash&gt;</code>，未开启 systemd 时自动降级后台启动；Control 地址优先填写 Windows 宿主机局域网 IP。
           </div>
 
           <pre id="ob-cmd-preview" class="bg-slate-900 text-slate-100 p-3.5 rounded-xl font-mono text-[11px] leading-relaxed overflow-x-auto whitespace-pre-wrap break-all"></pre>

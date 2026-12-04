@@ -340,7 +340,7 @@ function updateOnboardCommandPreview() {
       `  -ControlUrl "${controlUrl}"`,
       deploySource === 'intranet' ? '  -FromControl' : null,
       dataDir ? `  -DataDir "${dataDir}"` : null,
-      `  -ListenPort ${port}`,
+      port === '8081' ? null : `  -ListenPort ${port}`,
       nodeId ? `  -NodeId "${nodeId}"` : null,
       nodeName ? `  -NodeName "${nodeName}"` : null,
       zone ? `  -Zone "${zone}"` : null,
@@ -357,13 +357,13 @@ function updateOnboardCommandPreview() {
       head = `curl -fsSL https://raw.githubusercontent.com/muidea/task-flow/master/scripts/install-agent.sh | ${sudoPrefix}bash -s --`;
     }
     const modeFlag = runMode === 'service' ? '  --systemd' : (runMode === 'background' ? '  --start' : null);
-    const omitWslDefaultPort = state.osCmdMode === 'wsl' && port === '8081';
+    const omitDefaultPort = (state.osCmdMode === 'linux' && port === '8081') || (state.osCmdMode === 'wsl' && port === '8082');
     const parts = [
       head,
       `  --control-url "${controlUrl}"`,
       deploySource === 'intranet' ? '  --from-control' : null,
       dataDir ? `  --data-dir "${dataDir}"` : null,
-      omitWslDefaultPort ? null : `  --listen-port ${port}`,
+      omitDefaultPort ? null : `  --listen-port ${port}`,
       nodeId ? `  --node-id "${nodeId}"` : null,
       nodeName ? `  --node-name "${nodeName}"` : null,
       zone ? `  --zone "${zone}"` : null,
@@ -1345,6 +1345,14 @@ document.querySelectorAll('.onboard-tab-btn').forEach(btn => {
 document.querySelectorAll('.os-mode-btn').forEach(btn => {
   btn.addEventListener('click', () => {
     state.osCmdMode = btn.dataset.osMode;
+    const portEl = document.getElementById('ob-port');
+    if (portEl) {
+      if (state.osCmdMode === 'wsl' && portEl.value.trim() === '8081') {
+        portEl.value = '8082';
+      } else if (state.osCmdMode !== 'wsl' && portEl.value.trim() === '8082') {
+        portEl.value = '8081';
+      }
+    }
     document.querySelectorAll('.os-mode-btn').forEach(b => {
       const active = b === btn;
       b.className = active

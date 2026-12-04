@@ -211,7 +211,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-agent.ps1 
 | `--user <USER>` | — | `${SUDO_USER:-$(id -un)}` | Linux 服务与数据目录属主（复用该用户 `~/.ssh` 与 `~/.gitconfig`） |
 | `--node-id <ID>` | `-NodeId <ID>` | 自动生成 `<hostname>[-wsl]-<hash>` | 节点唯一 ID（全集群唯一；留空自动带实例指纹后缀，支持主机名重复；重装自动沿用既有 `agent.toml` 中的 `node_id`） |
 | `--node-name <NAME>` | `-NodeName <NAME>` | 本机主机名（WSL 自动带 `(WSL <Distro>)`） | Web 控制台节点展示名称（允许不同节点展示相同名称） |
-| `--listen-port <PORT>` | `-ListenPort <PORT>` | `8081` | Agent RPC 监听端口 |
+| `--listen-port <PORT>` | `-ListenPort <PORT>` | `8081`（WSL 默认 `8082`） | Agent RPC 监听端口（端口冲突时自动避让） |
 | `--advertise-endpoint <URL>` | `-AdvertiseEndpoint <URL>` | 自动探测连通 Control 的出口 IPv4 | Control 回访本节点的地址（跨 NAT/代理环境可手动覆盖） |
 | `--zone <ZONE>` | `-Zone <ZONE>` | `default` | 节点调度可用区标签 |
 | `--max-slots <N>` | `-MaxSlots <N>` | CPU 核数（限制在 `1..64`） | 节点最大并发任务槽位数 |
@@ -257,7 +257,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-agent.ps1 
 2. **WSL2 一键部署适配**：
    - 在 WSL2（如 Ubuntu 24.04）直接运行 `install-agent.sh` 即可（支持 `--from-control` 内网装机与 GitHub 联网装机）。
    - **systemd 自动降级**：若当前 WSL 未在 `/etc/wsl.conf` 开启 `[boot] systemd=true`，即使命令携带 `--systemd`，脚本也会自动提示并平滑切换为普通用户后台进程启动。
-   - **端口冲突自动避让**：同机运行 Windows Agent 占用 `8081` 时，未显式传入 `--listen-port` 的 WSL 安装会自动顺延探测 `8082..8099` 中首个空闲端口。
+   - **端口、Endpoint 与遗留 ID 冲突自动避让**：WSL 默认使用 `8082`（不再与 Windows 宿主机默认 `8081` 争抢），同时安装脚本会结合本地监听/回环探测与 Control `/api/v1/nodes` 检查，自动绕开已被 Windows Agent 占用的端口或 Endpoint；若旧版 `agent.toml` 残留无后缀主机名或与 Windows 节点重名的 `node_id`，WSL 重装会自动迁移生成唯一 `-wsl-<6位指纹>`，确保 NAT / Mirrored 两种 WSL2 网络模式下均可无缝共存。
    - **网络互通提示**：WSL2 默认 NAT 模式下，`127.0.0.1` 指向 WSL 自身而非 Windows 宿主机；若 Control 部署在 Windows 宿主机上，`--control-url` 请填写 **Windows 宿主机局域网 IP**（或当前默认网关 IP，可通过 `ip route show default` 查看）。
    - **OS 与能力标签识别**：自动为节点追加 `wsl` 标签，并在主机名后缀、系统名称及宿主机磁盘列表中自动过滤 WSL2 只读驱动挂载（如 `9p`、`/usr/lib/wsl/*`）。
 
