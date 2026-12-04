@@ -308,6 +308,10 @@ function updateOnboardCommandPreview() {
     const isLoopback = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(controlUrl);
     hintEl.classList.toggle('hidden', !isLoopback);
   }
+  const wslHintEl = document.getElementById('ob-wsl-hint');
+  if (wslHintEl) {
+    wslHintEl.classList.toggle('hidden', state.osCmdMode !== 'wsl');
+  }
 
   let cmd = '';
   if (isCli) {
@@ -353,12 +357,13 @@ function updateOnboardCommandPreview() {
       head = `curl -fsSL https://raw.githubusercontent.com/muidea/task-flow/master/scripts/install-agent.sh | ${sudoPrefix}bash -s --`;
     }
     const modeFlag = runMode === 'service' ? '  --systemd' : (runMode === 'background' ? '  --start' : null);
+    const omitWslDefaultPort = state.osCmdMode === 'wsl' && port === '8081';
     const parts = [
       head,
       `  --control-url "${controlUrl}"`,
       deploySource === 'intranet' ? '  --from-control' : null,
       dataDir ? `  --data-dir "${dataDir}"` : null,
-      `  --listen-port ${port}`,
+      omitWslDefaultPort ? null : `  --listen-port ${port}`,
       nodeId ? `  --node-id "${nodeId}"` : null,
       nodeName ? `  --node-name "${nodeName}"` : null,
       zone ? `  --zone "${zone}"` : null,

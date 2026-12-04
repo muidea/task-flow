@@ -4,6 +4,10 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>TaskFlow — 任务进展与跨节点调度工作台</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="icon" type="image/x-icon" href="./favicon.ico" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
+  <meta name="theme-color" content="#0f172a" />
   <script src="./vendor/tailwindcss.js"></script>
   <script src="./vendor/chart.umd.min.js"></script>
   <link rel="stylesheet" href="./src/styles.css" />
@@ -17,7 +21,7 @@
     <aside id="sidebar" class="fixed inset-y-0 left-0 z-50 w-60 bg-slate-900 text-slate-100 flex flex-col border-r border-slate-800 transform -translate-x-full lg:translate-x-0 lg:sticky lg:top-0 lg:h-screen transition-all duration-200 shrink-0">
       <div class="h-14 px-4 flex items-center justify-between border-b border-slate-800">
         <div class="flex items-center gap-2.5 min-w-0">
-          <div class="w-8 h-8 rounded-lg bg-gradient-to-br from-blue-500 to-indigo-600 flex items-center justify-center text-white font-bold text-xs shrink-0">TF</div>
+          <img src="./favicon.svg" alt="TaskFlow" class="w-8 h-8 rounded-lg shadow-sm shrink-0" />
           <div class="sb-label truncate">
             <div class="font-bold text-sm text-white leading-tight">TaskFlow</div>
             <div id="sidebar-console-version" class="text-[11px] text-slate-400 leading-tight">Control Console</div>
@@ -386,8 +390,13 @@
             <div class="inline-flex p-1 rounded-lg bg-slate-100 border border-slate-200 gap-1">
               <button type="button" data-os-mode="windows" class="os-mode-btn px-2.5 py-1 rounded-md font-semibold bg-white text-slate-900 shadow-sm">Windows PowerShell</button>
               <button type="button" data-os-mode="linux" class="os-mode-btn px-2.5 py-1 rounded-md font-semibold text-slate-600">Linux Bash</button>
+              <button type="button" data-os-mode="wsl" class="os-mode-btn px-2.5 py-1 rounded-md font-semibold text-slate-600">WSL (Linux)</button>
             </div>
             <button id="ob-copy-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 font-semibold">复制命令</button>
+          </div>
+
+          <div id="ob-wsl-hint" class="hidden p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-[11px] leading-relaxed">
+            <strong>WSL2 提示</strong>：脚本会自动识别 WSL、自动附加 <code class="font-mono">-wsl-&lt;hash&gt;</code> 避免与 Windows 宿主机重名，并在未开启 systemd 时自动降级为后台启动；若 Windows 本机已占用 <code class="font-mono">8081</code>，建议将上方端口改为 <code class="font-mono">8082</code>，且 Control 地址优先填写 Windows 宿主机局域网 IP。
           </div>
 
           <pre id="ob-cmd-preview" class="bg-slate-900 text-slate-100 p-3.5 rounded-xl font-mono text-[11px] leading-relaxed overflow-x-auto whitespace-pre-wrap break-all"></pre>

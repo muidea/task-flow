@@ -62,6 +62,8 @@ curl -fsSL https://raw.githubusercontent.com/muidea/task-flow/master/scripts/ins
   sudo bash -s -- --control-url "http://<CONTROL_IP>:8080" --systemd
 ```
 
+> **WSL2 与多机重名支持**：在 **WSL2** 中可直接执行上述 Linux 命令（建议填入 Control 的局域网 IP）；脚本会自动识别 WSL、附加 `wsl` 标签并在未启用 systemd 时自动降级后台运行，若 `8081` 已被 Windows 占用会自动挑选 `8082..8099`。未显式传 `--node-id` 时，默认会结合主机名与机器指纹/地址自动生成 `<hostname>[-wsl]-<6位指纹>`，支持多节点（含同机 Windows + WSL2 或克隆虚机）主机名重复共存。
+
 #### Windows (PowerShell)
 
 ```powershell

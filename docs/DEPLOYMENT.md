@@ -209,8 +209,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-agent.ps1 
 | `--install-dir <DIR>` | `-InstallDir <DIR>` | Linux: `/opt/taskflow-agent` 或 `~/.local/taskflow-agent`<br>Win: `C:\taskflow-agent` 或 `%LOCALAPPDATA%\taskflow-agent` | 程序与配置安装根目录 |
 | `--data-dir <DIR>` | `-DataDir <DIR>` | Linux: `<USER_HOME>/.taskflow/agent`<br>Win: `%USERPROFILE%\.taskflow\agent` | 工作区、日志与更新状态根目录 |
 | `--user <USER>` | — | `${SUDO_USER:-$(id -un)}` | Linux 服务与数据目录属主（复用该用户 `~/.ssh` 与 `~/.gitconfig`） |
-| `--node-id <ID>` | `-NodeId <ID>` | 按主机名自动规范化 | 节点唯一 ID（全集群唯一） |
-| `--node-name <NAME>` | `-NodeName <NAME>` | 本机主机名 | Web 控制台节点展示名称 |
+| `--node-id <ID>` | `-NodeId <ID>` | 自动生成 `<hostname>[-wsl]-<hash>` | 节点唯一 ID（全集群唯一；留空自动带实例指纹后缀，支持主机名重复；重装自动沿用既有 `agent.toml` 中的 `node_id`） |
+| `--node-name <NAME>` | `-NodeName <NAME>` | 本机主机名（WSL 自动带 `(WSL <Distro>)`） | Web 控制台节点展示名称（允许不同节点展示相同名称） |
 | `--listen-port <PORT>` | `-ListenPort <PORT>` | `8081` | Agent RPC 监听端口 |
 | `--advertise-endpoint <URL>` | `-AdvertiseEndpoint <URL>` | 自动探测连通 Control 的出口 IPv4 | Control 回访本节点的地址（跨 NAT/代理环境可手动覆盖） |
 | `--zone <ZONE>` | `-Zone <ZONE>` | `default` | 节点调度可用区标签 |
@@ -248,6 +248,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-agent.ps1 
 ```
 
 > **私有 Git 仓库凭据复用**：Linux 下通过 `User=<RUN_USER>` 与 `Environment=HOME=<USER_HOME>` 运行 Agent 时，执行任务同步私有 Git 仓库会直接复用对应用户的 `~/.ssh/id_*` 密钥与 `~/.gitconfig`；Windows Service 下可通过 Control `TASKFLOW_GIT_TOKEN` 或系统级 Git Credential 配置认证。
+
+### 3.5 WSL2 部署与主机名重复支持说明
+
+1. **允许主机名重复（同机双开 / 克隆虚机）**：
+   - 未显式指定 `--node-id` / `-NodeId` 时，安装脚本及免配置直启模式会基于规范化主机名与机器指纹/通告地址哈希自动生成 `<= 32` 字符的唯一节点 ID（普通主机为 `<hostname>-<6位指纹>`，WSL 环境为 `<hostname>-wsl-<6位指纹>`），覆盖重装时会自动沿用已存在的 `agent.toml` 中的 `node_id`。
+   - 节点展示名称（`node_name` / `host_info.hostname`）允许完全重复，多台同主机名虚机或同机 Windows 宿主机 + WSL2 可同时在线运行而不冲突。
+2. **WSL2 一键部署适配**：
+   - 在 WSL2（如 Ubuntu 24.04）直接运行 `install-agent.sh` 即可（支持 `--from-control` 内网装机与 GitHub 联网装机）。
+   - **systemd 自动降级**：若当前 WSL 未在 `/etc/wsl.conf` 开启 `[boot] systemd=true`，即使命令携带 `--systemd`，脚本也会自动提示并平滑切换为普通用户后台进程启动。
+   - **端口冲突自动避让**：同机运行 Windows Agent 占用 `8081` 时，未显式传入 `--listen-port` 的 WSL 安装会自动顺延探测 `8082..8099` 中首个空闲端口。
+   - **网络互通提示**：WSL2 默认 NAT 模式下，`127.0.0.1` 指向 WSL 自身而非 Windows 宿主机；若 Control 部署在 Windows 宿主机上，`--control-url` 请填写 **Windows 宿主机局域网 IP**（或当前默认网关 IP，可通过 `ip route show default` 查看）。
+   - **OS 与能力标签识别**：自动为节点追加 `wsl` 标签，并在主机名后缀、系统名称及宿主机磁盘列表中自动过滤 WSL2 只读驱动挂载（如 `9p`、`/usr/lib/wsl/*`）。
 
 ---
 

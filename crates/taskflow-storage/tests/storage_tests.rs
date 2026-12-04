@@ -763,3 +763,96 @@ async fn update_jobs_release_cache_vacuum_backup_and_reconcile() {
     repo.close().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn duplicate_hostnames_coexist_with_distinct_node_ids() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+
+    let win_node = repo
+        .upsert_node(CreateNodeRequest {
+            node_id: Some("workstation-01-a1b2c3".into()),
+            name: "WORKSTATION-01".into(),
+            endpoint: "http://192.168.10.50:8081".into(),
+            zone: "office".into(),
+            capability_tags: vec!["Process".into(), "windows".into()],
+            max_slots: 8,
+            disk_total_mb: 500_000,
+            disk_used_mb: 100_000,
+            host_info: Some(HostInfo {
+                hostname: "WORKSTATION-01".into(),
+                os_family: "windows".into(),
+                agent_version: "0.2.0-rc.4".into(),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+
+    let wsl_node = repo
+        .upsert_node(CreateNodeRequest {
+            node_id: Some("workstation-01-wsl-d4e5f6".into()),
+            name: "WORKSTATION-01".into(),
+            endpoint: "http://192.168.10.50:8082".into(),
+            zone: "office".into(),
+            capability_tags: vec!["Process".into(), "linux".into(), "wsl".into()],
+            max_slots: 8,
+            disk_total_mb: 250_000,
+            disk_used_mb: 40_000,
+            host_info: Some(HostInfo {
+                hostname: "WORKSTATION-01".into(),
+                os_family: "linux".into(),
+                os_name: "Ubuntu 24.04 (WSL Ubuntu-24.04)".into(),
+                agent_version: "0.2.0-rc.4".into(),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+
+    assert_ne!(win_node.node.node_id, wsl_node.node.node_id);
+
+    let nodes = repo.list_nodes().await.unwrap();
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(
+        nodes
+            .iter()
+            .filter(|n| n.node.name == "WORKSTATION-01")
+            .count(),
+        2
+    );
+
+    repo.record_heartbeat(
+        &win_node.node.node_id,
+        NodeHeartbeatRequest {
+            report_seq: 1,
+            cpu_usage_pct: 12.0,
+            mem_usage_pct: 30.0,
+            disk_total_mb: 500_000,
+            disk_used_mb: 101_000,
+            running_tasks: vec![],
+            host_info: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    repo.record_heartbeat(
+        &wsl_node.node.node_id,
+        NodeHeartbeatRequest {
+            report_seq: 1,
+            cpu_usage_pct: 8.0,
+            mem_usage_pct: 20.0,
+            disk_total_mb: 250_000,
+            disk_used_mb: 41_000,
+            running_tasks: vec![],
+            host_info: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let fetched_win = repo.get_node(&win_node.node.node_id).await.unwrap();
+    let fetched_wsl = repo.get_node(&wsl_node.node.node_id).await.unwrap();
+    assert_eq!(fetched_win.node.host_info.os_family, "windows");
+    assert_eq!(fetched_wsl.node.host_info.os_family, "linux");
+}

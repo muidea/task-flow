@@ -35,6 +35,33 @@ function Normalize-NodeId([string]$Raw) {
     return $id
 }
 
+function Get-UniqueNodeId([string]$RawHost, [string]$AdvertiseEp) {
+    $baseId = Normalize-NodeId $RawHost
+    if ($baseId.Length -gt 18) {
+        $baseId = $baseId.Substring(0, 18).TrimEnd('-')
+    }
+    if ([string]::IsNullOrWhiteSpace($baseId)) { $baseId = 'node-01' }
+
+    $machineGuid = ''
+    try {
+        $reg = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name 'MachineGuid' -ErrorAction SilentlyContinue
+        if ($reg -and $reg.MachineGuid) {
+            $machineGuid = [string]$reg.MachineGuid
+        }
+    } catch {}
+
+    $fp = "windows|$machineGuid|$AdvertiseEp"
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($fp)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hashBytes = $sha.ComputeHash($bytes)
+        $hex = ([BitConverter]::ToString($hashBytes) -replace '-', '').ToLowerInvariant()
+        return "$baseId-$($hex.Substring(0, 6))"
+    } finally {
+        $sha.Dispose()
+    }
+}
+
 function Escape-TomlStr([string]$Value) {
     if ($null -eq $Value) { return '' }
     return $Value.Replace('\', '\\').Replace('"', '\"')
@@ -178,16 +205,12 @@ if ([string]::IsNullOrWhiteSpace($DataDir)) {
 $rawHost = $env:COMPUTERNAME
 if ([string]::IsNullOrWhiteSpace($rawHost)) { $rawHost = [System.Net.Dns]::GetHostName() }
 if ([string]::IsNullOrWhiteSpace($NodeName)) { $NodeName = $rawHost }
-if ([string]::IsNullOrWhiteSpace($NodeId)) {
-    $NodeId = Normalize-NodeId $rawHost
-} else {
-    $NodeId = Normalize-NodeId $NodeId
-}
 
 $resolvedInstallDir = [System.IO.Path]::GetFullPath($InstallDir)
 $resolvedDataDir = [System.IO.Path]::GetFullPath($DataDir)
 $binDir = Join-Path $resolvedInstallDir 'bin'
 $cfgDir = Join-Path $resolvedInstallDir 'config'
+$tomlPath = Join-Path $cfgDir 'agent.toml'
 $targetExe = Join-Path $binDir 'taskflow-agent.exe'
 $legacyExe = Join-Path $resolvedInstallDir 'taskflow-agent.exe'
 $cmdPath = Join-Path $resolvedInstallDir 'start-agent.cmd'
@@ -207,8 +230,16 @@ if ($Uninstall) {
         & sc.exe delete $ServiceName | Out-Null
     }
     Stop-TrackedProcess $pidFile @($targetExe, $legacyExe)
-    $taskName = "TaskFlowAgent-$NodeId"
-    try { & schtasks.exe /Delete /F /TN $taskName 2>$null | Out-Null } catch {}
+    if ([string]::IsNullOrWhiteSpace($NodeId) -and (Test-Path $tomlPath)) {
+        $m = Get-Content -Path $tomlPath -ErrorAction SilentlyContinue | Select-String -Pattern '^\s*node_id\s*=\s*"([^"]+)"' | Select-Object -First 1
+        if ($m -and $m.Matches.Count -gt 0) {
+            $NodeId = $m.Matches[0].Groups[1].Value
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($NodeId)) {
+        $taskName = "TaskFlowAgent-$(Normalize-NodeId $NodeId)"
+        try { & schtasks.exe /Delete /F /TN $taskName 2>$null | Out-Null } catch {}
+    }
     if (Test-Path $cmdPath) { Remove-Item -Path $cmdPath -Force -ErrorAction SilentlyContinue }
     if (Test-Path $targetExe) { Remove-Item -Path $targetExe -Force -ErrorAction SilentlyContinue }
     if (Test-Path $legacyExe) { Remove-Item -Path $legacyExe -Force -ErrorAction SilentlyContinue }
@@ -370,6 +401,23 @@ try {
         $AdvertiseEndpoint = $AdvertiseEndpoint.TrimEnd('/')
     }
 
+    if ([string]::IsNullOrWhiteSpace($NodeId)) {
+        $existingNodeId = ''
+        if (Test-Path $tomlPath) {
+            $m = Get-Content -Path $tomlPath -ErrorAction SilentlyContinue | Select-String -Pattern '^\s*node_id\s*=\s*"([^"]+)"' | Select-Object -First 1
+            if ($m -and $m.Matches.Count -gt 0) {
+                $existingNodeId = $m.Matches[0].Groups[1].Value.Trim()
+            }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($existingNodeId)) {
+            $NodeId = $existingNodeId
+        } else {
+            $NodeId = Get-UniqueNodeId $rawHost $AdvertiseEndpoint
+        }
+    } else {
+        $NodeId = Normalize-NodeId $NodeId
+    }
+
     if ($AsService -and -not $isAdmin) {
         throw 'Installing Windows Service requires an elevated Administrator PowerShell prompt. Please re-run as Administrator.'
     }
@@ -461,7 +509,6 @@ grace_period_secs = 30
 "@
 
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    $tomlPath = Join-Path $cfgDir 'agent.toml'
     [System.IO.File]::WriteAllText($tomlPath, $tomlContent, $utf8NoBom)
 
     $cmdBody = "@echo off`r`ncd /d `"$resolvedInstallDir`"`r`n`"$targetExe`" --config `"$tomlPath`"`r`n"

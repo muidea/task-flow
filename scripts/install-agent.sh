@@ -14,13 +14,22 @@ PROXY_URL=""
 NODE_ID=""
 NODE_NAME=""
 LISTEN_PORT="8081"
+LISTEN_PORT_EXPLICIT=0
 ADVERTISE_ENDPOINT=""
 ZONE="default"
 MAX_SLOTS=""
 TAGS="Process,Git-Sync,linux"
+TAGS_EXPLICIT=0
 ENABLE_SYSTEMD=0
 START_NOW=0
 UNINSTALL=0
+IS_WSL=0
+WSL_DISTRO="${WSL_DISTRO_NAME:-}"
+
+if [[ -n "${WSL_DISTRO}" ]] || grep -qiE 'microsoft|wsl' /proc/sys/kernel/osrelease /proc/version 2>/dev/null; then
+  IS_WSL=1
+  TAGS="Process,Git-Sync,linux,wsl"
+fi
 
 usage() {
   cat <<'EOF'
@@ -263,7 +272,93 @@ except Exception:
 PYEOF
     return
   fi
+  if command -v ip >/dev/null 2>&1; then
+    local host
+    host="$(printf '%s' "${ctrl}" | sed -E 's|^https?://||; s|[:/].*$||')"
+    if [[ -n "${host}" && "${host}" != "localhost" && "${host}" != "127.0.0.1" ]]; then
+      local src
+      src="$(ip route get "${host}" 2>/dev/null | sed -nE 's/.*src ([0-9.]+).*/\1/p' | head -n1 || true)"
+      if [[ -n "${src}" ]]; then
+        printf '%s\n' "${src}"
+        return
+      fi
+    fi
+  fi
   echo "127.0.0.1"
+}
+
+has_systemd() {
+  [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1 && systemctl list-units --type=service >/dev/null 2>&1
+}
+
+port_is_free() {
+  local p="$1"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "${p}" <<'PYEOF'
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+try:
+    s.bind(("0.0.0.0", int(sys.argv[1])))
+    sys.exit(0)
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+PYEOF
+    return $?
+  elif command -v ss >/dev/null 2>&1; then
+    if ss -ltn 2>/dev/null | grep -qE "[:.]${p}[[:space:]]"; then
+      return 1
+    fi
+    return 0
+  fi
+  return 0
+}
+
+derive_unique_node_id() {
+  local raw_host="$1"
+  local adv_ep="$2"
+  local base_id
+  base_id="$(normalize_node_id "${raw_host}")"
+  base_id="$(printf '%s' "${base_id}" | cut -c1-18 | sed -E 's/-+$//')"
+  [[ -n "${base_id}" ]] || base_id="node-01"
+
+  local machine_id=""
+  for mid_file in /etc/machine-id /var/lib/dbus/machine-id; do
+    if [[ -r "${mid_file}" ]]; then
+      machine_id="$(tr -d ' \t\r\n' < "${mid_file}" 2>/dev/null || true)"
+      [[ -n "${machine_id}" ]] && break
+    fi
+  done
+
+  local fp="linux|${IS_WSL}|${WSL_DISTRO}|${machine_id}|${adv_ep}"
+  local suffix=""
+  if command -v sha256sum >/dev/null 2>&1; then
+    suffix="$(printf '%s' "${fp}" | sha256sum | awk '{print substr(tolower($1), 1, 6)}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    suffix="$(printf '%s' "${fp}" | shasum -a 256 | awk '{print substr(tolower($1), 1, 6)}')"
+  else
+    suffix="$(printf '%06x' "$((RANDOM % 16777215))")"
+  fi
+
+  if [[ "${IS_WSL}" -eq 1 ]]; then
+    printf '%s-wsl-%s' "${base_id}" "${suffix}"
+  else
+    printf '%s-%s' "${base_id}" "${suffix}"
+  fi
+}
+
+print_wsl_loopback_hint() {
+  if [[ "${IS_WSL}" -eq 1 && "${CONTROL_URL}" =~ ^https?://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?$ ]]; then
+    local gw=""
+    if command -v ip >/dev/null 2>&1; then
+      gw="$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}' || true)"
+    fi
+    if [[ -n "${gw}" ]]; then
+      echo "[install] WSL TIP: Under WSL2 NAT networking, 127.0.0.1 refers to WSL itself rather than the Windows host." >&2
+      echo "[install] WSL TIP: Use the Windows LAN IP or host gateway IP (e.g. http://${gw}:8080)." >&2
+    fi
+  fi
 }
 
 while [[ $# -gt 0 ]]; do
@@ -280,11 +375,11 @@ while [[ $# -gt 0 ]]; do
     --proxy) require_arg "$1" "$#"; PROXY_URL="$2"; shift 2 ;;
     --node-id) require_arg "$1" "$#"; NODE_ID="$2"; shift 2 ;;
     --node-name) require_arg "$1" "$#"; NODE_NAME="$2"; shift 2 ;;
-    --listen-port) require_arg "$1" "$#"; LISTEN_PORT="$2"; shift 2 ;;
+    --listen-port) require_arg "$1" "$#"; LISTEN_PORT="$2"; LISTEN_PORT_EXPLICIT=1; shift 2 ;;
     --advertise-endpoint) require_arg "$1" "$#"; ADVERTISE_ENDPOINT="$2"; shift 2 ;;
     --zone) require_arg "$1" "$#"; ZONE="$2"; shift 2 ;;
     --max-slots) require_arg "$1" "$#"; MAX_SLOTS="$2"; shift 2 ;;
-    --tags) require_arg "$1" "$#"; TAGS="$2"; shift 2 ;;
+    --tags) require_arg "$1" "$#"; TAGS="$2"; TAGS_EXPLICIT=1; shift 2 ;;
     --systemd) ENABLE_SYSTEMD=1; shift ;;
     --start) START_NOW=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
@@ -293,9 +388,18 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ "${ENABLE_SYSTEMD}" -eq 1 && "${EUID}" -ne 0 ]]; then
-  echo "ERROR: --systemd requires root privileges (re-run with sudo)." >&2
-  exit 1
+if [[ "${UNINSTALL}" -ne 1 && "${ENABLE_SYSTEMD}" -eq 1 ]]; then
+  if ! has_systemd; then
+    echo "[install] WARNING: systemd is not active in this environment; falling back to background daemon mode (--start)."
+    if [[ "${IS_WSL}" -eq 1 ]]; then
+      echo "[install] WSL TIP: To enable systemd on WSL2, add '[boot]\\nsystemd=true' to /etc/wsl.conf and run 'wsl --shutdown' on Windows."
+    fi
+    ENABLE_SYSTEMD=0
+    START_NOW=1
+  elif [[ "${EUID}" -ne 0 ]]; then
+    echo "ERROR: --systemd requires root privileges (re-run with sudo)." >&2
+    exit 1
+  fi
 fi
 
 RUN_USER="${TARGET_USER:-${SUDO_USER:-$(id -un)}}"
@@ -381,6 +485,7 @@ if [[ -z "${BINARY_PATH}" ]]; then
   if download_from_control "${CTRL_HDR}" "${CTRL_BIN}"; then
     BINARY_PATH="${CTRL_BIN}"
   elif [[ "${FROM_CONTROL}" -eq 1 ]]; then
+    print_wsl_loopback_hint
     echo "ERROR: --from-control failed: Control could not provide linux-x86_64 agent binary." >&2
     exit 1
   else
@@ -455,12 +560,59 @@ else
   echo "[install] Using local binary: ${BINARY_PATH}"
 fi
 
+EXISTING_CFG="${INSTALL_DIR}/config/agent.toml"
+if [[ "${LISTEN_PORT_EXPLICIT}" -eq 0 && -f "${EXISTING_CFG}" ]]; then
+  EXISTING_PORT="$(grep -E '^[[:space:]]*listen_addr[[:space:]]*=' "${EXISTING_CFG}" | head -n1 | sed -nE 's/.*:([0-9]+)"[[:space:]]*$/\1/p' || true)"
+  if [[ -n "${EXISTING_PORT}" ]]; then
+    LISTEN_PORT="${EXISTING_PORT}"
+  fi
+fi
+
+# Stop any running agent instance before checking port availability so reinstall/upgrade keeps its bound port.
+if [[ "${EUID}" -eq 0 ]] && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet taskflow-agent.service 2>/dev/null; then
+  systemctl stop taskflow-agent.service >/dev/null 2>&1 || true
+fi
+stop_pid_file "${DATA_DIR}/agent.pid"
+
+if [[ "${IS_WSL}" -eq 1 && "${LISTEN_PORT_EXPLICIT}" -eq 0 ]] && ! port_is_free "${LISTEN_PORT}"; then
+  for cand_port in $(seq 8082 8099); do
+    if port_is_free "${cand_port}"; then
+      echo "[install] Port ${LISTEN_PORT} is already in use; selected available port ${cand_port} for WSL agent."
+      LISTEN_PORT="${cand_port}"
+      break
+    fi
+  done
+fi
+
+if [[ -z "${ADVERTISE_ENDPOINT}" ]]; then
+  OUTBOUND_IP="$(probe_ip "${CONTROL_URL}")"
+  ADVERTISE_ENDPOINT="http://${OUTBOUND_IP}:${LISTEN_PORT}"
+else
+  ADVERTISE_ENDPOINT="${ADVERTISE_ENDPOINT%/}"
+fi
+
 RAW_HOST="$(hostname 2>/dev/null || echo 'node-01')"
 if [[ -z "${NODE_NAME}" ]]; then
-  NODE_NAME="${RAW_HOST}"
+  if [[ "${IS_WSL}" -eq 1 ]]; then
+    if [[ -n "${WSL_DISTRO}" ]]; then
+      NODE_NAME="${RAW_HOST} (WSL ${WSL_DISTRO})"
+    else
+      NODE_NAME="${RAW_HOST} (WSL)"
+    fi
+  else
+    NODE_NAME="${RAW_HOST}"
+  fi
 fi
 if [[ -z "${NODE_ID}" ]]; then
-  NODE_ID="$(normalize_node_id "${RAW_HOST}")"
+  EXISTING_NODE_ID=""
+  if [[ -f "${EXISTING_CFG}" ]]; then
+    EXISTING_NODE_ID="$(grep -E '^[[:space:]]*node_id[[:space:]]*=' "${EXISTING_CFG}" | head -n1 | sed -E 's/^[^"]*"([^"]*)".*/\1/' || true)"
+  fi
+  if [[ -n "${EXISTING_NODE_ID}" ]]; then
+    NODE_ID="${EXISTING_NODE_ID}"
+  else
+    NODE_ID="$(derive_unique_node_id "${RAW_HOST}" "${ADVERTISE_ENDPOINT}")"
+  fi
 else
   NODE_ID="$(normalize_node_id "${NODE_ID}")"
 fi
@@ -471,18 +623,6 @@ if [[ -z "${MAX_SLOTS}" ]]; then
   if (( CORES > 64 )); then CORES=64; fi
   MAX_SLOTS="${CORES}"
 fi
-
-if [[ -z "${ADVERTISE_ENDPOINT}" ]]; then
-  OUTBOUND_IP="$(probe_ip "${CONTROL_URL}")"
-  ADVERTISE_ENDPOINT="http://${OUTBOUND_IP}:${LISTEN_PORT}"
-else
-  ADVERTISE_ENDPOINT="${ADVERTISE_ENDPOINT%/}"
-fi
-
-if [[ "${EUID}" -eq 0 ]] && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet taskflow-agent.service 2>/dev/null; then
-  systemctl stop taskflow-agent.service >/dev/null 2>&1 || true
-fi
-stop_pid_file "${DATA_DIR}/agent.pid"
 
 WS_DIR="${DATA_DIR}/workspaces/${NODE_ID}"
 UPDATE_STATE_DIR="${DATA_DIR}/updates/state"
@@ -671,6 +811,7 @@ PYEOF
   if [[ "${confirmed}" -eq 1 ]]; then
     echo "[install] Node '${NODE_ID}' confirmed ONLINE/HEALTHY on Control (${CONTROL_URL})."
   else
+    print_wsl_loopback_hint
     echo "[install] WARNING: Node '${NODE_ID}' not yet ONLINE/HEALTHY on ${CONTROL_URL}/api/v1/nodes (check logs at ${DATA_DIR}/logs/agent.log)."
   fi
 else

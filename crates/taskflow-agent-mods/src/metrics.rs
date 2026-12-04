@@ -144,6 +144,15 @@ async fn populate_platform_host_info(info: &mut HostInfo) {
             }
         }
         info.os_name = pretty_name.or(name).unwrap_or_else(|| "Linux".to_string());
+        if let Some(distro) = crate::bootstrap::detect_wsl_distro()
+            && !info.os_name.to_ascii_lowercase().contains("wsl")
+        {
+            if !distro.eq_ignore_ascii_case("wsl") {
+                info.os_name = format!("{} (WSL {distro})", info.os_name);
+            } else {
+                info.os_name = format!("{} (WSL)", info.os_name);
+            }
+        }
         if let Some(vid) = version_id {
             info.os_version = vid;
         }
@@ -577,6 +586,7 @@ fn is_virtual_fs(fs_type: &str) -> bool {
             | "devpts"
             | "iso9660"
             | "rootfs"
+            | "9p"
     )
 }
 
@@ -608,6 +618,11 @@ fn parse_linux_df_partitions(
             continue;
         }
         let mount_point = cols[6..].join(" ");
+        if mount_point.starts_with("/usr/lib/wsl/")
+            || mount_point.starts_with("/usr/src/linux-headers")
+        {
+            continue;
+        }
         let is_workspace = workspace_mount.is_some_and(|w| w == mount_point);
         let entry = DiskPartitionInfo {
             name: mount_point.clone(),
@@ -729,6 +744,9 @@ tmpfs          tmpfs              3200      4      3196       1% /run
 /dev/nvme1n1   ext4             950000 120000    830000      13% /data
 /dev/nvme0n1p2 ext4             200000  80000    110000      43% /var/lib/docker
 overlay        overlay          200000  80000    110000      43% /var/lib/docker/overlay2/abc
+drivers        9p               373700  82711    290990      23% /usr/lib/wsl/drivers
+/dev/sdb       ext4                 97     97         0     100% /usr/src/linux-headers-6.18.58.1
+C:\\            9p               373700  82711    290990      23% /mnt/c
 ";
         let parts = parse_linux_df_partitions(sample, Some("/data"));
         assert_eq!(parts.len(), 2);
