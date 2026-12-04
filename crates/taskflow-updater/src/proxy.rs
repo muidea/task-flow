@@ -1,10 +1,15 @@
+#[cfg(target_os = "linux")]
+use std::path::Path;
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream},
-    path::Path,
-    process::Command,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
+};
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+use std::{
+    net::{SocketAddr, TcpStream},
+    process::Command,
 };
 
 pub fn normalize_http_proxy_url(raw: &str) -> Option<String> {
@@ -483,10 +488,8 @@ fn read_reg_internet_settings(
     let text = String::from_utf8_lossy(&out.stdout);
     let proxy_url = parse_reg_internet_settings_output(&text, target_scheme, target_host);
     let has_auto_config = text.lines().any(|line| {
-        let parts: Vec<&str> = line.trim().split_whitespace().collect();
-        parts.len() >= 3
-            && parts[0].eq_ignore_ascii_case("AutoConfigURL")
-            && !parts[2..].join(" ").trim().is_empty()
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        parts.len() >= 3 && parts[0].eq_ignore_ascii_case("AutoConfigURL")
     });
     Some(RegInternetSettings {
         proxy_url,
@@ -505,8 +508,7 @@ fn parse_reg_internet_settings_output(
     let mut override_list: Option<String> = None;
 
     for line in text.lines() {
-        let trimmed = line.trim();
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() < 3 {
             continue;
         }
