@@ -1,4 +1,5 @@
 #[cfg(windows)]
+#[allow(non_camel_case_types, clippy::upper_case_acronyms)]
 mod win_impl {
     use std::{
         ffi::c_void,

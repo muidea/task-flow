@@ -357,17 +357,20 @@ fn cleanup_old_exe_beside_current() {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
-                if name_str.starts_with("taskflow-updater-") && name_str.ends_with(".exe") {
-                    if let Ok(meta) = entry.metadata() {
-                        if let Ok(modified) = meta.modified() {
-                            if now
-                                .duration_since(modified)
-                                .is_ok_and(|age| age > Duration::from_secs(60))
-                            {
-                                let _ = std::fs::remove_file(entry.path());
-                            }
-                        }
-                    }
+                if !name_str.starts_with("taskflow-updater-") || !name_str.ends_with(".exe") {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                let Ok(modified) = meta.modified() else {
+                    continue;
+                };
+                if now
+                    .duration_since(modified)
+                    .is_ok_and(|age| age > Duration::from_secs(60))
+                {
+                    let _ = std::fs::remove_file(entry.path());
                 }
             }
         }
