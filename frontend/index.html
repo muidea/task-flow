@@ -147,11 +147,11 @@
                 <thead class="bg-slate-50 text-xs text-slate-600 border-b border-slate-200">
                   <tr>
                     <th class="py-2.5 px-4">工作区 / 目标 / 仓库来源</th>
-                    <th class="py-2.5 px-3">优先级与 Epoch</th>
-                    <th class="py-2.5 px-3">状态与交互模式</th>
-                    <th class="py-2.5 px-3">托管节点</th>
-                    <th class="py-2.5 px-3">检查点摘要</th>
-                    <th class="py-2.5 px-4 text-right">操作</th>
+                    <th class="py-2.5 px-3 whitespace-nowrap">优先级与 Epoch</th>
+                    <th class="py-2.5 px-3 whitespace-nowrap">状态与交互模式</th>
+                    <th class="py-2.5 px-3 whitespace-nowrap">托管节点</th>
+                    <th class="hidden xl:table-cell py-2.5 px-3 whitespace-nowrap">检查点摘要</th>
+                    <th class="py-2.5 px-4 text-right whitespace-nowrap w-[1%]">操作</th>
                   </tr>
                 </thead>
                 <tbody id="workspaces-tbody"></tbody>
@@ -975,6 +975,7 @@
     </div>
   </div>
 
+  <div id="ws-row-menu" role="menu" aria-hidden="true" class="hidden fixed z-50 w-48 max-h-[calc(100vh-16px)] overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-xl py-1.5 text-xs text-slate-700"></div>
   <div id="toast-box" class="fixed bottom-4 right-4 space-y-2 z-50"></div>
   <script type="module" src="./src/app.js"></script>
 </body>

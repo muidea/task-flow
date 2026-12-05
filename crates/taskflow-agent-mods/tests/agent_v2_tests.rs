@@ -425,3 +425,22 @@ fn live_workspace_file_browser_tree_preview_tail_and_symlink_guard() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn remove_runtime_state_file_cleans_primary_and_tmp_markers() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let tf = dir.path().join(".taskflow");
+    std::fs::create_dir_all(&tf).unwrap();
+    let primary = tf.join("runtime_state.json");
+    let tmp = tf.join("runtime_state.json.tmp");
+    let keep = tf.join("context.json");
+    std::fs::write(&primary, b"{}").unwrap();
+    std::fs::write(&tmp, b"{}").unwrap();
+    std::fs::write(&keep, b"{}").unwrap();
+
+    taskflow_agent_mods::session_supervisor::remove_runtime_state_file(dir.path()).await;
+
+    assert!(!primary.exists());
+    assert!(!tmp.exists());
+    assert!(keep.exists());
+}

@@ -461,6 +461,15 @@ impl HostingProxyService {
                 "workspace {workspace_id} is unbound"
             )));
         };
+        if !matches!(
+            ws.status,
+            WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput | WorkspaceStatus::Idle
+        ) {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {workspace_id} is currently {} and has no live hosted session",
+                ws.status.as_str()
+            )));
+        }
 
         let mut created_item_ids = Vec::new();
         let mut restored_interaction: Option<PendingInteraction> = None;
@@ -562,6 +571,12 @@ impl HostingProxyService {
             }
             if status == StatusCode::CONFLICT {
                 return Err(TaskFlowError::EpochFenced(text));
+            }
+            if status == StatusCode::NOT_FOUND {
+                return Err(TaskFlowError::Conflict(format!(
+                    "workspace {workspace_id} is not currently hosted on node {node_id} (status: {})",
+                    ws.status.as_str()
+                )));
             }
             return Err(TaskFlowError::InvalidRequest(format!(
                 "agent input returned {status}: {text}"

@@ -571,7 +571,9 @@ async fn run_migration_workflow(
                         && src_node.node.health_status != NodeHealthStatus::Unreachable;
                     let has_runtime = !matches!(
                         prev_status,
-                        WorkspaceStatus::Unbound | WorkspaceStatus::Completed
+                        WorkspaceStatus::Unbound
+                            | WorkspaceStatus::Completed
+                            | WorkspaceStatus::Paused
                     );
                     if reachable && has_runtime {
                         let (repo_url, _, tok) = resolve_git_access(

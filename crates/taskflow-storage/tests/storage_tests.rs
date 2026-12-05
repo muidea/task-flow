@@ -1457,7 +1457,7 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
         &wal0_ws.workspace_id,
         ReportWorkspaceStatusRequest {
             epoch: ws_active.current_epoch,
-            instance_token: tok,
+            instance_token: tok.clone(),
             status: Some(WorkspaceStatus::Active),
             active_task_id: Some(wal0_item.task_id.clone()),
             active_item_id: Some(wal0_item.item_id.clone()),
@@ -1466,6 +1466,25 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
             pending_interaction: None,
             clear_pending_interaction: false,
             last_error: None,
+            disk_quota_exceeded: false,
+        },
+    )
+    .await
+    .unwrap();
+    // Out-of-order late Paused report after node restart must NOT downgrade Completed -> Paused!
+    repo.report_workspace_status(
+        &wal0_ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws_active.current_epoch,
+            instance_token: tok,
+            status: Some(WorkspaceStatus::Paused),
+            active_task_id: Some(wal0_item.task_id.clone()),
+            active_item_id: Some(wal0_item.item_id.clone()),
+            item_status: Some(TaskItemStatus::Paused),
+            item_progress_pct: None,
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: Some("node restarted; non-resumable item paused for confirmation".into()),
             disk_quota_exceeded: false,
         },
     )
@@ -1482,6 +1501,239 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
         .unwrap();
     assert_eq!(final_item.status, TaskItemStatus::Completed);
     assert_eq!(final_ws.status, WorkspaceStatus::Completed);
+    assert!(final_ws.last_error.is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn pause_resume_reconciles_completed_and_resets_paused_items() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-res".into()),
+        name: "N-Res".into(),
+        endpoint: "http://127.0.0.1:9199".into(),
+        zone: "Z1".into(),
+        capability_tags: vec![],
+        max_slots: 2,
+        disk_total_mb: 10000,
+        disk_used_mb: 1000,
+        host_info: None,
+    })
+    .await
+    .unwrap();
+
+    // Case 1: PAUSED workspace with a PAUSED item resets item to READY and resumes to ACTIVE.
+    let (ws1, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-RES-1".into()),
+                name: "ResumeReset".into(),
+                owner_group: "ops".into(),
+                common_goal: "Resume resets paused items".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let t1 = repo
+        .create_work_task(
+            &ws1.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "T1".into(),
+                goal_description: "G".into(),
+                priority: TaskPriority::P2,
+                task_params: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let it1 = repo
+        .create_task_item(
+            &ws1.workspace_id,
+            &t1.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "I1".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                exec_command: "sleep 1".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: false,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    let o1 = repo
+        .create_migration_order(
+            &ws1.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-res".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "admin".into(),
+                reason: "dispatch".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws1_act, _) = repo
+        .atomic_handover_epoch(
+            &ws1.workspace_id,
+            &o1.order_id,
+            Some("n-res"),
+            WorkspaceStatus::Active,
+        )
+        .await
+        .unwrap();
+    let tok1 = ws1_act.instance_token.clone().unwrap();
+    repo.report_workspace_status(
+        &ws1.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws1_act.current_epoch,
+            instance_token: tok1.clone(),
+            status: Some(WorkspaceStatus::Paused),
+            active_task_id: Some(t1.task_id.clone()),
+            active_item_id: Some(it1.item_id.clone()),
+            item_status: Some(TaskItemStatus::Paused),
+            item_progress_pct: None,
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: Some("paused".into()),
+            disk_quota_exceeded: false,
+        },
+    )
+    .await
+    .unwrap();
+    let resumed1 = repo
+        .apply_workspace_action(&ws1.workspace_id, WorkspaceAction::Resume, None, None)
+        .await
+        .unwrap();
+    assert_eq!(resumed1.status, WorkspaceStatus::Active);
+    assert!(resumed1.last_error.is_none());
+    let items1 = repo.list_workspace_items(&ws1.workspace_id).await.unwrap();
+    assert_eq!(items1[0].status, TaskItemStatus::Ready);
+
+    // Case 2: PAUSED workspace where all items are already COMPLETED reconciles to COMPLETED on Resume.
+    let (ws2, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-RES-2".into()),
+                name: "ResumeReconcile".into(),
+                owner_group: "ops".into(),
+                common_goal: "Reconcile completed".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let t2 = repo
+        .create_work_task(
+            &ws2.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "T2".into(),
+                goal_description: "G".into(),
+                priority: TaskPriority::P2,
+                task_params: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let it2 = repo
+        .create_task_item(
+            &ws2.workspace_id,
+            &t2.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "I2".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                exec_command: "echo ok".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    let o2 = repo
+        .create_migration_order(
+            &ws2.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-res".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "admin".into(),
+                reason: "dispatch".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws2_act, _) = repo
+        .atomic_handover_epoch(
+            &ws2.workspace_id,
+            &o2.order_id,
+            Some("n-res"),
+            WorkspaceStatus::Active,
+        )
+        .await
+        .unwrap();
+    let tok2 = ws2_act.instance_token.clone().unwrap();
+    repo.report_workspace_status(
+        &ws2.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws2_act.current_epoch,
+            instance_token: tok2,
+            status: Some(WorkspaceStatus::Paused),
+            active_task_id: Some(t2.task_id.clone()),
+            active_item_id: Some(it2.item_id.clone()),
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: Some("stale pause".into()),
+            disk_quota_exceeded: false,
+        },
+    )
+    .await
+    .unwrap();
+    let resumed2 = repo
+        .apply_workspace_action(&ws2.workspace_id, WorkspaceAction::Resume, None, None)
+        .await
+        .unwrap();
+    assert_eq!(resumed2.status, WorkspaceStatus::Completed);
+    assert!(resumed2.last_error.is_none());
 }

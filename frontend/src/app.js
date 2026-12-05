@@ -157,8 +157,11 @@ const state = {
   cwLastExtract: '',
   cwSubmitting: false,
   patchWsId: null,
+  openRowMenuWsId: null,
   liveConsole: {
     wsId: null,
+    wsStatus: '',
+    interactive: false,
     epoch: 1,
     activeItemId: null,
     driverMode: 'PTY_CONSOLE',
@@ -1475,35 +1478,146 @@ function renderNodeSelectors() {
   }
 }
 
-function workspaceActionsHtml(w) {
+function resolvePrimaryWsAction(w) {
   const ver = w.version ?? 0;
+  if (w.status === 'AWAITING_INPUT' && w.assigned_node_id) {
+    return {
+      kind: 'console',
+      html: `<button type="button" data-action="open-console" data-id="${esc(w.workspace_id)}" class="ws-act-btn inline-flex bg-violet-600 text-white hover:bg-violet-700 font-semibold">终端响应</button>`,
+    };
+  }
+  if (w.status === 'UNBOUND') {
+    return {
+      kind: 'dispatch',
+      html: `<button type="button" data-action="open-migrate" data-id="${esc(w.workspace_id)}" class="ws-act-btn inline-flex bg-indigo-600 text-white hover:bg-indigo-700 font-semibold">派发</button>`,
+    };
+  }
+  if (w.status === 'PAUSED') {
+    return {
+      kind: 'resume',
+      html: `<button type="button" data-action="ws-action" data-act="RESUME" data-ver="${ver}" data-id="${esc(w.workspace_id)}" class="ws-act-btn inline-flex bg-emerald-600 text-white hover:bg-emerald-700 font-semibold">恢复</button>`,
+    };
+  }
+  if (w.status === 'IDLE' || w.status === 'BLOCKED') {
+    return {
+      kind: 'start',
+      html: `<button type="button" data-action="ws-action" data-act="START" data-ver="${ver}" data-id="${esc(w.workspace_id)}" class="ws-act-btn inline-flex bg-emerald-600 text-white hover:bg-emerald-700 font-semibold">启动</button>`,
+    };
+  }
+  if (w.status === 'ACTIVE' && w.assigned_node_id) {
+    return {
+      kind: 'console',
+      html: `<button type="button" data-action="open-console" data-id="${esc(w.workspace_id)}" class="ws-act-btn inline-flex bg-slate-900 text-white hover:bg-slate-800 font-semibold">终端</button>`,
+    };
+  }
+  return {
+    kind: 'files',
+    html: `<button type="button" data-action="open-files" data-id="${esc(w.workspace_id)}" class="ws-act-btn inline-flex bg-emerald-600 text-white hover:bg-emerald-700 font-semibold">文件</button>`,
+  };
+}
+
+function workspaceActionsHtml(w) {
+  const idAttr = esc(w.workspace_id);
+  const primary = resolvePrimaryWsAction(w);
+  const isMenuOpen = state.openRowMenuWsId === w.workspace_id;
+  const secondary2xl = primary.kind !== 'files'
+    ? `<button type="button" data-action="open-files" data-id="${idAttr}" class="ws-act-btn hidden 2xl:inline-flex border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100">文件</button>`
+    : `<button type="button" data-action="open-migrate" data-id="${idAttr}" class="ws-act-btn hidden 2xl:inline-flex border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100">迁移</button>`;
   const btns = [
-    `<button data-action="open-detail" data-id="${esc(w.workspace_id)}" class="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50">编排</button>`,
+    primary.html,
+    `<button type="button" data-action="open-detail" data-id="${idAttr}" class="ws-act-btn hidden xl:inline-flex border border-slate-200 bg-white text-slate-700 hover:bg-slate-50">编排</button>`,
+    secondary2xl,
+    `<button type="button" data-action="toggle-ws-menu" data-id="${idAttr}" aria-haspopup="menu" aria-expanded="${isMenuOpen ? 'true' : 'false'}" class="ws-act-more-btn" title="更多操作">···</button>`,
+  ];
+  return `<div class="ws-act-bar">${btns.join('')}</div>`;
+}
+
+function closeWsRowMenu() {
+  state.openRowMenuWsId = null;
+  const menu = document.getElementById('ws-row-menu');
+  if (menu) {
+    menu.classList.add('hidden');
+    menu.setAttribute('aria-hidden', 'true');
+    menu.innerHTML = '';
+  }
+  document.querySelectorAll('[data-action="toggle-ws-menu"][aria-expanded="true"]').forEach(el => {
+    el.setAttribute('aria-expanded', 'false');
+  });
+}
+
+function positionWsRowMenu(anchorBtn) {
+  const menu = document.getElementById('ws-row-menu');
+  if (!menu || !anchorBtn) return;
+  const rect = anchorBtn.getBoundingClientRect();
+  const mw = menu.offsetWidth || 192;
+  const mh = Math.min(menu.offsetHeight || 240, window.innerHeight - 16);
+  const left = Math.max(8, Math.min(window.innerWidth - mw - 8, rect.right - mw));
+  const openUp = rect.bottom + mh + 10 > window.innerHeight && rect.top - mh - 6 > 8;
+  const rawTop = openUp ? rect.top - mh - 6 : rect.bottom + 6;
+  const top = Math.max(8, Math.min(window.innerHeight - mh - 8, rawTop));
+  menu.style.left = `${Math.round(left)}px`;
+  menu.style.top = `${Math.round(top)}px`;
+}
+
+function buildWsRowMenuHtml(w) {
+  const idAttr = esc(w.workspace_id);
+  const ver = w.version ?? 0;
+  const items = [
+    '<div class="ws-menu-header">工作区视图</div>',
+    `<button type="button" role="menuitem" data-action="open-files" data-id="${idAttr}" class="ws-menu-item"><span>📂 文件浏览主视图</span></button>`,
+    `<button type="button" role="menuitem" data-action="open-detail" data-id="${idAttr}" class="ws-menu-item"><span>🧩 任务三层编排</span></button>`,
+    `<button type="button" role="menuitem" data-action="open-context" data-id="${idAttr}" class="ws-menu-item"><span>📜 上下文与产物</span></button>`,
+    `<button type="button" role="menuitem" data-action="view-states" data-id="${idAttr}" class="ws-menu-item"><span>🔖 检查点谱系</span></button>`,
   ];
   if (w.assigned_node_id) {
-    const consoleCls = w.status === 'AWAITING_INPUT'
-      ? 'px-2 py-1 rounded bg-violet-600 text-white font-semibold hover:bg-violet-700'
-      : 'px-2 py-1 rounded bg-slate-900 text-white hover:bg-slate-800';
-    btns.push(`<button data-action="open-console" data-id="${esc(w.workspace_id)}" class="${consoleCls}">终端</button>`);
+    const consoleLabel = ['ACTIVE', 'AWAITING_INPUT', 'IDLE'].includes(w.status)
+      ? '⌨ 实时终端接管'
+      : '⌨ 查看终端快照';
+    items.push(`<button type="button" role="menuitem" data-action="open-console" data-id="${idAttr}" class="ws-menu-item"><span>${consoleLabel}</span></button>`);
   }
-  btns.push(`<button data-action="open-files" data-id="${esc(w.workspace_id)}" class="px-2 py-1 rounded border border-emerald-200 bg-emerald-50 text-emerald-700 font-medium hover:bg-emerald-100">文件</button>`);
-  btns.push(`<button data-action="open-context" data-id="${esc(w.workspace_id)}" class="px-2 py-1 rounded border border-indigo-200 bg-indigo-50 text-indigo-700">上下文</button>`);
-
+  items.push('<div class="ws-menu-divider"></div>');
+  items.push('<div class="ws-menu-header">生命周期与调度</div>');
   if (w.status === 'IDLE' || w.status === 'BLOCKED') {
-    btns.push(`<button data-action="ws-action" data-act="START" data-ver="${ver}" data-id="${esc(w.workspace_id)}" class="px-2 py-1 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">启动</button>`);
+    items.push(`<button type="button" role="menuitem" data-action="ws-action" data-act="START" data-ver="${ver}" data-id="${idAttr}" class="ws-menu-item"><span>▶ 启动执行</span></button>`);
   } else if (w.status === 'ACTIVE' || w.status === 'AWAITING_INPUT') {
-    btns.push(`<button data-action="ws-action" data-act="PAUSE" data-ver="${ver}" data-id="${esc(w.workspace_id)}" class="px-2 py-1 rounded bg-slate-100 text-slate-700 border border-slate-200">暂停</button>`);
+    items.push(`<button type="button" role="menuitem" data-action="ws-action" data-act="PAUSE" data-ver="${ver}" data-id="${idAttr}" class="ws-menu-item"><span>⏸ 暂停工作区</span></button>`);
   } else if (w.status === 'PAUSED') {
-    btns.push(`<button data-action="ws-action" data-act="RESUME" data-ver="${ver}" data-id="${esc(w.workspace_id)}" class="px-2 py-1 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">恢复</button>`);
+    items.push(`<button type="button" role="menuitem" data-action="ws-action" data-act="RESUME" data-ver="${ver}" data-id="${idAttr}" class="ws-menu-item"><span>▶ 恢复工作区</span></button>`);
   }
+  const migrateText = w.status === 'UNBOUND' ? '🚀 派发到节点' : '⇄ 迁移 / 解绑';
+  items.push(`<button type="button" role="menuitem" data-action="open-migrate" data-id="${idAttr}" class="ws-menu-item"><span>${migrateText}</span></button>`);
+  items.push('<div class="ws-menu-divider"></div>');
+  items.push(`<button type="button" role="menuitem" data-action="del-workspace" data-id="${idAttr}" class="ws-menu-item ws-menu-item-danger"><span>🗑 删除工作区</span></button>`);
+  return items.join('');
+}
 
-  const migrateLabel = w.status === 'UNBOUND' ? '派发' : '迁移';
-  btns.push(`<button data-action="open-migrate" data-id="${esc(w.workspace_id)}" class="px-2 py-1 rounded bg-indigo-600 text-white">${migrateLabel}</button>`);
-  btns.push(`<button data-action="del-workspace" data-id="${esc(w.workspace_id)}" class="px-2 py-1 rounded border border-rose-200 text-rose-600">删除</button>`);
-  return btns.join(' ');
+function openWsRowMenu(wsId, anchorBtn) {
+  const w = state.workspaces.find(item => item.workspace_id === wsId)
+    || state.allWorkspaces.find(item => item.workspace_id === wsId);
+  const menu = document.getElementById('ws-row-menu');
+  if (!w || !menu) return;
+
+  state.openRowMenuWsId = wsId;
+  document.querySelectorAll('[data-action="toggle-ws-menu"]').forEach(el => {
+    el.setAttribute('aria-expanded', el.dataset.id === wsId ? 'true' : 'false');
+  });
+
+  menu.innerHTML = buildWsRowMenuHtml(w);
+  menu.classList.remove('hidden');
+  menu.setAttribute('aria-hidden', 'false');
+  positionWsRowMenu(anchorBtn);
 }
 
 function renderWorkspaces() {
+  if (state.openRowMenuWsId) {
+    const openWs = state.workspaces.find(w => w.workspace_id === state.openRowMenuWsId);
+    const menu = document.getElementById('ws-row-menu');
+    if (!openWs) {
+      closeWsRowMenu();
+    } else if (menu && !menu.classList.contains('hidden')) {
+      menu.innerHTML = buildWsRowMenuHtml(openWs);
+    }
+  }
   const tbody = document.getElementById('workspaces-tbody');
   if (tbody) {
     tbody.innerHTML = state.workspaces.map(w => {
@@ -1518,33 +1632,33 @@ function renderWorkspaces() {
       const digestShort = w.context_digest_sha256 ? w.context_digest_sha256.slice(0, 8) : '--';
       return `
         <tr class="border-b border-slate-100 text-xs hover:bg-slate-50/70">
-          <td class="py-3 px-4 max-w-md">
-            <button type="button" data-action="open-files" data-id="${esc(w.workspace_id)}" class="group flex flex-wrap items-center gap-2 text-left" title="点击直接进入该工作区文件浏览主视图">
-              <span class="badge-mono font-bold text-indigo-700 group-hover:underline">${esc(w.workspace_id)}</span>
-              <span class="font-semibold text-slate-900 group-hover:text-indigo-700 group-hover:underline">${esc(w.name)}</span>
-              <span class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-semibold">📂 进入浏览</span>
+          <td class="py-3 px-4 max-w-md min-w-[240px]">
+            <button type="button" data-action="open-files" data-id="${esc(w.workspace_id)}" class="group inline-flex flex-wrap items-center gap-1.5 text-left max-w-full" title="点击直接进入该工作区文件浏览主视图">
+              <span class="text-slate-400 group-hover:text-indigo-600 transition-colors shrink-0" aria-hidden="true">📂</span>
+              <span class="badge-mono font-bold text-indigo-700 group-hover:underline shrink-0">${esc(w.workspace_id)}</span>
+              <span class="font-semibold text-slate-900 group-hover:text-indigo-700 group-hover:underline truncate">${esc(w.name)}</span>
             </button>
             <div class="text-[11px] text-slate-600 truncate mt-0.5" title="${esc(w.common_goal)}">${esc(w.common_goal)}</div>
-            <div class="badge-mono text-[10px] text-slate-400 truncate mt-0.5">${esc(gitLabel)} · 目录 workspaces/${esc(w.work_dir || w.workspace_id)} · ${esc(policyLabel)}</div>
+            <div class="badge-mono text-[10px] text-slate-400 truncate mt-0.5">${esc(gitLabel)} · workspaces/${esc(w.work_dir || w.workspace_id)} · ${esc(policyLabel)}</div>
           </td>
-          <td class="py-3 px-3">
+          <td class="py-3 px-3 whitespace-nowrap">
             <span class="px-2 py-0.5 rounded bg-slate-100 font-semibold">${esc(w.priority)}</span>
             <div class="text-[11px] text-slate-500 mt-1">Epoch ${w.current_epoch} · Rev ${w.context_revision}</div>
           </td>
-          <td class="py-3 px-3">
+          <td class="py-3 px-3 whitespace-nowrap">
             <span class="px-2.5 py-0.5 rounded-full border text-[11px] font-semibold ${sm.badge}">${esc(sm.label)}</span>
             ${w.pending_interaction ? '<div class="text-[10px] text-violet-700 font-semibold mt-1">⚡ 等待人工响应</div>' : ''}
-            ${w.active_item_id ? `<div class="badge-mono text-[10px] text-slate-500 mt-0.5">当前项: ${esc(w.active_item_id)}</div>` : ''}
+            ${w.active_item_id ? `<div class="badge-mono text-[10px] text-slate-500 mt-0.5 max-w-[148px] truncate" title="${esc(w.active_item_id)}">当前项: ${esc(w.active_item_id)}</div>` : ''}
           </td>
-          <td class="py-3 px-3 badge-mono">
-            ${w.assigned_node_id ? `<span class="text-slate-900 font-semibold">${esc(w.assigned_node_id)}</span>` : '<span class="text-amber-600">待调度池</span>'}
+          <td class="py-3 px-3 badge-mono whitespace-nowrap">
+            ${w.assigned_node_id ? `<span class="inline-block max-w-[180px] xl:max-w-[230px] truncate align-bottom text-slate-900 font-semibold" title="${esc(w.assigned_node_id)}">${esc(w.assigned_node_id)}</span>` : '<span class="text-amber-600">待调度池</span>'}
           </td>
-          <td class="py-3 px-3 badge-mono text-[11px] text-slate-600">
+          <td class="hidden xl:table-cell py-3 px-3 badge-mono text-[11px] text-slate-600 whitespace-nowrap">
             <div>SHA: ${esc(headShort)}</div>
             <div>Digest: ${esc(digestShort)}</div>
           </td>
-          <td class="py-3 px-4 text-right whitespace-nowrap">
-            <div class="flex justify-end flex-wrap gap-1">${workspaceActionsHtml(w)}</div>
+          <td class="py-3 px-4 text-right whitespace-nowrap w-[1%]">
+            ${workspaceActionsHtml(w)}
           </td>
         </tr>
       `;
@@ -2079,22 +2193,69 @@ function renderConsoleOutput() {
 
   container.innerHTML = html || '<span class="text-slate-500">等待任务输出流...</span>';
 
-  const truncBanner = document.getElementById('lc-truncation-banner');
-  if (truncBanner) {
-    if (lc.truncationMsg) {
-      truncBanner.textContent = lc.truncationMsg;
-      truncBanner.classList.remove('hidden');
-    } else if (lc.oldestBufferedSeq > 1) {
-      truncBanner.textContent = `历史日志已截断：仅保留自 seq #${lc.oldestBufferedSeq} 起的近期缓冲（2MB 环形缓冲窗口）`;
-      truncBanner.classList.remove('hidden');
-    } else {
-      truncBanner.classList.add('hidden');
-    }
-  }
+  renderConsoleBanner();
 
   if (document.getElementById('lc-autoscroll')?.checked) {
     container.scrollTop = container.scrollHeight;
   }
+}
+
+function renderConsoleBanner() {
+  const lc = state.liveConsole;
+  const truncBanner = document.getElementById('lc-truncation-banner');
+  if (!truncBanner) return;
+  if (!lc.interactive && lc.wsStatus) {
+    const stLabel = WS_STATUS_META[lc.wsStatus]?.label || lc.wsStatus;
+    truncBanner.textContent = `当前工作区状态为「${stLabel}」，Agent 无运行中的托管进程，仅展示历史/数据库快照；如需交互请先恢复或启动工作区。`;
+    truncBanner.classList.remove('hidden');
+  } else if (lc.truncationMsg) {
+    truncBanner.textContent = lc.truncationMsg;
+    truncBanner.classList.remove('hidden');
+  } else if (lc.oldestBufferedSeq > 1) {
+    truncBanner.textContent = `历史日志已截断：仅保留自 seq #${lc.oldestBufferedSeq} 起的近期缓冲（2MB 环形缓冲窗口）`;
+    truncBanner.classList.remove('hidden');
+  } else {
+    truncBanner.classList.add('hidden');
+  }
+}
+
+function ensureLiveConsoleInteractive() {
+  if (state.liveConsole.interactive) return true;
+  toast('当前工作区无活跃托管会话，请先恢复或启动后再操作', true);
+  return false;
+}
+
+function syncLiveConsoleInteractiveState() {
+  const lc = state.liveConsole;
+  const nonHostedStates = ['PAUSED', 'COMPLETED', 'UNBOUND', 'MIGRATING'];
+  const st = lc.wsStatus || '';
+  const isHosted = !st || !nonHostedStates.includes(st);
+  lc.interactive = isHosted;
+  const stLabel = WS_STATUS_META[st]?.label || st || '未托管';
+
+  const inp = document.getElementById('lc-stdin-input');
+  const sendBtn = document.querySelector('#lc-stdin-form button[type="submit"]');
+  const intBtn = document.getElementById('lc-interrupt-btn');
+  const ptySel = document.getElementById('lc-pty-size');
+  const reconnBtn = document.getElementById('lc-reconnect-btn');
+  [inp, sendBtn, intBtn, ptySel].forEach(el => {
+    if (!el) return;
+    el.disabled = !isHosted;
+    el.classList.toggle('opacity-50', !isHosted);
+    el.classList.toggle('cursor-not-allowed', !isHosted);
+  });
+  if (reconnBtn) {
+    reconnBtn.textContent = isHosted ? '重连流' : '刷新状态';
+  }
+  if (inp) {
+    inp.placeholder = isHosted
+      ? '输入文本并回车发送至当前活跃任务的标准输入 / PTY...'
+      : `当前工作区处于「${stLabel}」状态，Agent 上无活跃托管会话，已禁用输入`;
+  }
+  if (!isHosted) {
+    setSseBadge(`无活跃会话 (${stLabel})`, 'border-slate-200 bg-slate-100 text-slate-600');
+  }
+  renderConsoleBanner();
 }
 
 function renderConsoleInteraction() {
@@ -2219,6 +2380,11 @@ function scheduleConsoleReconnect(wsId, baseReason) {
 async function connectConsoleSse(isRetry = false) {
   const wsId = state.liveConsole.wsId;
   if (!wsId) return;
+  if (!state.liveConsole.interactive) {
+    disconnectConsoleSse();
+    syncLiveConsoleInteractiveState();
+    return;
+  }
   disconnectConsoleSse();
   if (!isRetry) {
     state.liveConsole.reconnectAttempts = 0;
@@ -2251,9 +2417,14 @@ async function connectConsoleSse(isRetry = false) {
         const data = JSON.parse(ev.data);
         if (typeof data.epoch === 'number') state.liveConsole.epoch = data.epoch;
         if (data.active_item_id) state.liveConsole.activeItemId = data.active_item_id;
+        if (data.workspace_status) state.liveConsole.wsStatus = data.workspace_status;
         if (data.workspace_status !== 'AWAITING_INPUT') {
           state.liveConsole.pendingInteraction = null;
           renderConsoleInteraction();
+        }
+        syncLiveConsoleInteractiveState();
+        if (!state.liveConsole.interactive) {
+          disconnectConsoleSse();
         }
         document.getElementById('lc-ws-badge').textContent = `${wsId} · Epoch ${state.liveConsole.epoch} · ${data.workspace_status || ''}`;
         refreshData();
@@ -2318,6 +2489,8 @@ async function openLiveConsole(wsId) {
   const ws = state.allWorkspaces.find(w => w.workspace_id === wsId) || state.wsDetail?.workspace;
   state.liveConsole = {
     wsId,
+    wsStatus: ws?.status || '',
+    interactive: false,
     epoch: ws?.current_epoch || 1,
     activeItemId: ws?.active_item_id || null,
     driverMode: 'PTY_CONSOLE',
@@ -2334,12 +2507,14 @@ async function openLiveConsole(wsId) {
   document.getElementById('lc-ws-badge').textContent = `${wsId} · Epoch ${state.liveConsole.epoch}`;
   document.getElementById('lc-mode-badge').textContent = '同步快照中...';
   openModal('live-console-modal');
+  syncLiveConsoleInteractiveState();
   renderConsoleOutput();
   renderConsoleInteraction();
 
   try {
     const snap = await api.getWorkspaceRuntime(wsId, 200);
     if (state.liveConsole.wsId !== wsId) return;
+    state.liveConsole.wsStatus = snap.workspace_status || state.liveConsole.wsStatus;
     state.liveConsole.epoch = snap.epoch || state.liveConsole.epoch;
     state.liveConsole.activeItemId = snap.active_item_id || state.liveConsole.activeItemId;
     state.liveConsole.driverMode = snap.driver_mode || 'PTY_CONSOLE';
@@ -2350,11 +2525,17 @@ async function openLiveConsole(wsId) {
 
     document.getElementById('lc-ws-badge').textContent = `${wsId} · Epoch ${state.liveConsole.epoch} · 节点 ${snap.node_id}`;
     document.getElementById('lc-mode-badge').textContent = DRIVER_MODE_META[state.liveConsole.driverMode] || state.liveConsole.driverMode;
+    syncLiveConsoleInteractiveState();
     renderConsoleOutput();
     renderConsoleInteraction();
-    await connectConsoleSse();
+    if (state.liveConsole.interactive) {
+      await connectConsoleSse();
+    }
   } catch (err) {
-    setSseBadge(`运行时未就绪: ${err.message}`, 'border-amber-200 bg-amber-50 text-amber-700');
+    syncLiveConsoleInteractiveState();
+    if (state.liveConsole.interactive) {
+      setSseBadge(`运行时未就绪: ${err.message}`, 'border-amber-200 bg-amber-50 text-amber-700');
+    }
   }
 }
 
@@ -3371,8 +3552,17 @@ document.getElementById('context-drawer-backdrop')?.addEventListener('click', e 
 });
 
 document.getElementById('close-live-console')?.addEventListener('click', closeLiveConsole);
-document.getElementById('lc-reconnect-btn')?.addEventListener('click', () => connectConsoleSse());
+document.getElementById('lc-reconnect-btn')?.addEventListener('click', async () => {
+  if (!state.liveConsole.interactive) {
+    if (state.liveConsole.wsId) {
+      await openLiveConsole(state.liveConsole.wsId);
+    }
+    return;
+  }
+  connectConsoleSse();
+});
 document.getElementById('lc-interrupt-btn')?.addEventListener('click', async () => {
+  if (!ensureLiveConsoleInteractive()) return;
   try {
     await sendConsoleCommand({ action: 'INTERRUPT', item_id: state.liveConsole.activeItemId });
     toast('已发送 Ctrl+C 中断信号');
@@ -3381,6 +3571,7 @@ document.getElementById('lc-interrupt-btn')?.addEventListener('click', async () 
   }
 });
 document.getElementById('lc-pty-size')?.addEventListener('change', async e => {
+  if (!ensureLiveConsoleInteractive()) return;
   const [cols, rows] = String(e.target.value || '120x36').split('x').map(Number);
   try {
     await sendConsoleCommand({ action: 'RESIZE_PTY', cols: cols || 120, rows: rows || 36 });
@@ -3390,6 +3581,7 @@ document.getElementById('lc-pty-size')?.addEventListener('change', async e => {
 });
 document.getElementById('lc-stdin-form')?.addEventListener('submit', async e => {
   e.preventDefault();
+  if (!ensureLiveConsoleInteractive()) return;
   const inp = document.getElementById('lc-stdin-input');
   const txt = inp?.value ?? '';
   if (!state.liveConsole.activeItemId) {
@@ -3506,6 +3698,7 @@ document.addEventListener('submit', async e => {
   const ftForm = e.target.closest('#lc-free-text-form');
   if (ftForm) {
     e.preventDefault();
+    if (!ensureLiveConsoleInteractive()) return;
     const val = document.getElementById('lc-free-text-val')?.value ?? '';
     const inter = state.liveConsole.pendingInteraction;
     if (!inter) return;
@@ -3528,6 +3721,7 @@ document.addEventListener('submit', async e => {
   const spForm = e.target.closest('#lc-struct-params-form');
   if (spForm) {
     e.preventDefault();
+    if (!ensureLiveConsoleInteractive()) return;
     const raw = document.getElementById('lc-struct-params-val')?.value || '{}';
     const inter = state.liveConsole.pendingInteraction;
     if (!inter) return;
@@ -3599,11 +3793,27 @@ document.addEventListener('submit', async e => {
 document.addEventListener('click', async e => {
   const closeBtn = e.target.closest('[data-close-modal]');
   if (closeBtn) {
+    closeWsRowMenu();
     closeModal(closeBtn.dataset.closeModal);
     return;
   }
   const btn = e.target.closest('[data-action]');
+  if (btn?.dataset.action === 'toggle-ws-menu') {
+    const id = btn.dataset.id;
+    if (state.openRowMenuWsId === id) {
+      closeWsRowMenu();
+    } else {
+      openWsRowMenu(id, btn);
+    }
+    return;
+  }
+  if (!e.target.closest('#ws-row-menu')) {
+    closeWsRowMenu();
+  }
   if (!btn) return;
+  if (btn.closest('#ws-row-menu')) {
+    closeWsRowMenu();
+  }
   const action = btn.dataset.action;
   try {
     if (action === 'open-detail') {
@@ -3666,6 +3876,7 @@ document.addEventListener('click', async e => {
       if (state.openWsId) await openWsDetail(state.openWsId);
       await refreshData();
     } else if (action === 'lc-answer-choice') {
+      if (!ensureLiveConsoleInteractive()) return;
       const inter = state.liveConsole.pendingInteraction;
       if (!inter) return;
       await sendConsoleCommand({
@@ -3678,6 +3889,7 @@ document.addEventListener('click', async e => {
       renderConsoleInteraction();
       toast(`已选择: ${btn.dataset.choice}`);
     } else if (action === 'lc-approve-proposals') {
+      if (!ensureLiveConsoleInteractive()) return;
       const inter = state.liveConsole.pendingInteraction;
       if (!inter) return;
       const approved = btn.dataset.approve === '1'
@@ -5065,6 +5277,21 @@ document.getElementById('fe-tree-search')?.addEventListener('input', e => {
   feState.search = e.target.value;
   renderWorkspaceFilesView();
 });
+
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && state.openRowMenuWsId) {
+    closeWsRowMenu();
+  }
+});
+window.addEventListener('resize', () => {
+  if (state.openRowMenuWsId) closeWsRowMenu();
+});
+window.addEventListener('scroll', () => {
+  if (state.openRowMenuWsId) closeWsRowMenu();
+}, { passive: true });
+document.getElementById('workspaces-table-wrap')?.querySelector('.overflow-x-auto')?.addEventListener('scroll', () => {
+  if (state.openRowMenuWsId) closeWsRowMenu();
+}, { passive: true });
 
 document.getElementById('fe-tree-scroll')?.addEventListener('keydown', async e => {
   if (!feState.flatRows.length) return;

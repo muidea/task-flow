@@ -21,8 +21,8 @@ use taskflow_proto::{
     MigrationMode, MigrationOrder, MigrationPhase, NodeAdminStatus, NodeHealthStatus,
     NodeHeartbeatRequest, NodeHeartbeatResponse, StreamTicketResponse, TaskItem, TaskItemStatus,
     TaskPriority, UpsertWorkspaceContextFilesRequest, WorkTask, WorkerNodeView, Workspace,
-    WorkspaceDetailResponse, WorkspaceFileContentResponse, WorkspaceFileSource,
-    WorkspaceFileTreeResponse, WorkspaceInputCommand, WorkspaceInputPayload,
+    WorkspaceAction, WorkspaceActionRequest, WorkspaceDetailResponse, WorkspaceFileContentResponse,
+    WorkspaceFileSource, WorkspaceFileTreeResponse, WorkspaceInputCommand, WorkspaceInputPayload,
     WorkspaceRetentionPolicy, WorkspaceSeedFile, WorkspaceStatus,
 };
 use taskflow_storage::StorageFactory;
@@ -2424,6 +2424,663 @@ async fn e2e_readonly_workspace_file_explorer_live_and_git_snapshot() {
     assert_eq!(bad_trav.status(), reqwest::StatusCode::BAD_REQUEST);
 
     let _ = agent_a.shutdown_checked(ShutdownOptions::default()).await;
+    let _ = ctrl_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_paused_and_completed_workspace_input_and_migration_guards() {
+    let temp = TempDir::new().unwrap();
+    let ctrl_dir = temp.path().join("control");
+    let ws_a = temp.path().join("ws-a");
+    let scratch_a = temp.path().join("scratch-a");
+    let ws_b = temp.path().join("ws-b");
+    let scratch_b = temp.path().join("scratch-b");
+    let client = no_proxy_client();
+    let admin_tok = "e2e-admin-tok";
+
+    let (ctrl_handle, ctrl_url) = start_control(&ctrl_dir, Some(admin_tok), None).await;
+    let (agent_a, url_a) = start_agent("node-a", &ws_a, &scratch_a, &ctrl_url, None).await;
+    let (agent_b, _url_b) = start_agent("node-b", &ws_b, &scratch_b, &ctrl_url, None).await;
+    wait_nodes_healthy(&client, &ctrl_url, Some(admin_tok), &["node-a", "node-b"]).await;
+
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(admin_tok)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "Paused & Completed Input/Migrate Guard E2E".to_string(),
+            owner_group: "qa".to_string(),
+            common_goal:
+                "Verify /input 409 conflict on PAUSED/COMPLETED and PAUSED migrate without 404"
+                    .to_string(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".to_string(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![WorkspaceSeedFile {
+                path: "README.md".to_string(),
+                content: "# guard test\n".to_string(),
+            }],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let task: WorkTask = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&CreateWorkTaskRequest {
+            task_id: None,
+            seq_order: Some(1),
+            name: "Task 1".to_string(),
+            goal_description: "Run quick step".to_string(),
+            priority: TaskPriority::P1,
+            task_params: json!({}),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let item1: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws.workspace_id, task.task_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(1),
+            depends_on: vec![],
+            name: "Quick Step".to_string(),
+            exec_type: "PROCESS".to_string(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            exec_command: "echo done > artifacts/out.txt".to_string(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let disp_order: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-a".to_string()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "qa".to_string(),
+            reason: "dispatch guard test".to_string(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, Some(admin_tok), &disp_order.order_id).await;
+
+    // Wait for COMPLETED and verify /input returns 409 Conflict instead of raw Agent 404.
+    let mut completed_epoch = 1_i64;
+    for _ in 0..80 {
+        let d: Value = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d["workspace"]["status"] == json!("COMPLETED") {
+            completed_epoch = d["workspace"]["current_epoch"].as_i64().unwrap_or(1);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let input_completed = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/input",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&WorkspaceInputCommand {
+            expected_epoch: completed_epoch,
+            idempotency_key: "guard-completed-input".to_string(),
+            payload: WorkspaceInputPayload::Interrupt {
+                item_id: Some(item1.item_id.clone()),
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(input_completed.status(), reqwest::StatusCode::CONFLICT);
+    let body_completed: Value = input_completed.json().await.unwrap();
+    assert_eq!(body_completed["code"], json!("ERR_CONFLICT"));
+
+    // Flow B: create a second workspace, run a sleeping step, pause it, verify PAUSED /input -> 409,
+    // and migrate PAUSED workspace from node-a to node-b without Agent quiesce 404 failure.
+    let ws_paused: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(admin_tok)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "Paused Input/Migrate Guard E2E".to_string(),
+            owner_group: "qa".to_string(),
+            common_goal: "Verify PAUSED /input 409 and PAUSED migrate success".to_string(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".to_string(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![WorkspaceSeedFile {
+                path: "README.md".to_string(),
+                content: "# paused guard test\n".to_string(),
+            }],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let task_p: WorkTask = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks",
+            ws_paused.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&CreateWorkTaskRequest {
+            task_id: None,
+            seq_order: Some(1),
+            name: "Paused Task".to_string(),
+            goal_description: "Run sleeping command".to_string(),
+            priority: TaskPriority::P1,
+            task_params: json!({}),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let item_p: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws_paused.workspace_id, task_p.task_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(1),
+            depends_on: vec![],
+            name: "Pause & Migrate Step".to_string(),
+            exec_type: "PROCESS".to_string(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            exec_command: "sleep 15".to_string(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let disp_p: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws_paused.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-a".to_string()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "qa".to_string(),
+            reason: "dispatch paused guard ws".to_string(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, Some(admin_tok), &disp_p.order_id).await;
+
+    let mut ws_ver = 0_i64;
+    let mut ws_epoch = 1_i64;
+    for _ in 0..80 {
+        let d: Value = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}",
+                ws_paused.workspace_id
+            ))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d["workspace"]["status"] == json!("ACTIVE") {
+            ws_ver = d["workspace"]["version"].as_i64().unwrap_or(0);
+            ws_epoch = d["workspace"]["current_epoch"].as_i64().unwrap_or(1);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ws_ver > 0);
+
+    let pause_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/actions",
+            ws_paused.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&WorkspaceActionRequest {
+            action: WorkspaceAction::Pause,
+            expected_version: Some(ws_ver),
+            reason: Some("pause before testing input & migrate".to_string()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pause_resp.status(), reqwest::StatusCode::OK);
+
+    // Wait briefly so heartbeat fencing removes the PAUSED workspace from node-a memory.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let input_paused = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/input",
+            ws_paused.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&WorkspaceInputCommand {
+            expected_epoch: ws_epoch,
+            idempotency_key: "guard-paused-input".to_string(),
+            payload: WorkspaceInputPayload::RawStdin {
+                item_id: item_p.item_id.clone(),
+                input_text: "hello".to_string(),
+                append_newline: true,
+                close_stdin_eof: false,
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(input_paused.status(), reqwest::StatusCode::CONFLICT);
+    let body_paused: Value = input_paused.json().await.unwrap();
+    assert_eq!(body_paused["code"], json!("ERR_CONFLICT"));
+
+    let mig_order: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws_paused.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-b".to_string()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "qa".to_string(),
+            reason: "migrate paused workspace".to_string(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mut migrated_ok = false;
+    for _ in 0..80 {
+        let ord: MigrationOrder = client
+            .get(format!(
+                "{ctrl_url}/api/v1/migrations/{}",
+                mig_order.order_id
+            ))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if ord.phase == MigrationPhase::Succeeded {
+            migrated_ok = true;
+            break;
+        }
+        assert_ne!(
+            ord.phase,
+            MigrationPhase::RolledBack,
+            "migrating PAUSED workspace must not roll back: {:?}",
+            ord.error_detail
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        migrated_ok,
+        "PAUSED workspace migration should succeed onto node-b"
+    );
+
+    // Flow C: PAUSED workspace (fenced off Agent memory) -> WorkspaceAction::Resume auto re-activates on node-a!
+    let ws_resume: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(admin_tok)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "Paused Resume Reactivate E2E".to_string(),
+            owner_group: "qa".to_string(),
+            common_goal: "Verify fenced PAUSED resume re-activates automatically".to_string(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".to_string(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![WorkspaceSeedFile {
+                path: "README.md".to_string(),
+                content: "# resume test\n".to_string(),
+            }],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let task_r: WorkTask = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks",
+            ws_resume.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&CreateWorkTaskRequest {
+            task_id: None,
+            seq_order: Some(1),
+            name: "Resume Task".to_string(),
+            goal_description: "Run short step after resume".to_string(),
+            priority: TaskPriority::P1,
+            task_params: json!({}),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws_resume.workspace_id, task_r.task_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(1),
+            depends_on: vec![],
+            name: "Resumable Short Step".to_string(),
+            exec_type: "PROCESS".to_string(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            exec_command: "sleep 2 && echo resumed_ok > artifacts/resumed.txt".to_string(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap();
+
+    let disp_r: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws_resume.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-a".to_string()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "qa".to_string(),
+            reason: "dispatch resume test".to_string(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, Some(admin_tok), &disp_r.order_id).await;
+
+    let mut r_ver = 0_i64;
+    for _ in 0..80 {
+        let d: Value = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}",
+                ws_resume.workspace_id
+            ))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d["workspace"]["status"] == json!("ACTIVE") {
+            r_ver = d["workspace"]["version"].as_i64().unwrap_or(0);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(r_ver > 0);
+
+    let pause_r = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/actions",
+            ws_resume.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&WorkspaceActionRequest {
+            action: WorkspaceAction::Pause,
+            expected_version: Some(r_ver),
+            reason: Some("pause then resume".to_string()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pause_r.status(), reqwest::StatusCode::OK);
+
+    // Wait until heartbeat fencing removes ws_resume from node-a memory (runtime returns 404).
+    let mut fenced_off_agent = false;
+    for _ in 0..50 {
+        let rt_probe = client
+            .get(format!(
+                "{url_a}/agent/v1/workspaces/{}/runtime",
+                ws_resume.workspace_id
+            ))
+            .send()
+            .await
+            .unwrap();
+        if rt_probe.status() == reqwest::StatusCode::NOT_FOUND {
+            fenced_off_agent = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        fenced_off_agent,
+        "PAUSED workspace should be fenced off agent memory before testing Resume"
+    );
+
+    let paused_latest: Value = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}",
+            ws_resume.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(paused_latest["workspace"]["status"], json!("PAUSED"));
+    let latest_paused_ver = paused_latest["workspace"]["version"].as_i64().unwrap();
+
+    let resume_r = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/actions",
+            ws_resume.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&WorkspaceActionRequest {
+            action: WorkspaceAction::Resume,
+            expected_version: Some(latest_paused_ver),
+            reason: Some("resume fenced paused workspace".to_string()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resume_r.status(), reqwest::StatusCode::OK);
+
+    let mut resumed_completed = false;
+    for _ in 0..100 {
+        let d: Value = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}",
+                ws_resume.workspace_id
+            ))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d["workspace"]["status"] == json!("COMPLETED") {
+            resumed_completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        resumed_completed,
+        "resuming a fenced PAUSED workspace must auto-reactivate and complete on agent"
+    );
+
+    // Flow D: stale .taskflow/runtime_state.json on agent restart must not regress COMPLETED workspace.
+    let done_detail: Value = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let done_tok = done_detail["workspace"]["instance_token"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let stale_dir = ws_a.join("workspaces").join(&ws.work_dir).join(".taskflow");
+    std::fs::create_dir_all(&stale_dir).unwrap();
+    let stale_state_path = stale_dir.join("runtime_state.json");
+    std::fs::write(
+        &stale_state_path,
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": "2.0",
+            "workspace_id": ws.workspace_id,
+            "node_id": "node-a",
+            "epoch": completed_epoch,
+            "instance_token": done_tok,
+            "active_task_id": task.task_id,
+            "active_item_id": null,
+            "driver_mode": null,
+            "resumable": false,
+            "exec_command": null,
+            "pid": null,
+            "status": "IDLE",
+            "saved_at": "2026-12-05T12:00:00Z"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let _ = agent_a.shutdown_checked(ShutdownOptions::default()).await;
+    let (agent_a2, _url_a2) = start_agent("node-a", &ws_a, &scratch_a, &ctrl_url, None).await;
+    wait_nodes_healthy(&client, &ctrl_url, Some(admin_tok), &["node-a"]).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let after_restart: Value = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_restart["workspace"]["status"], json!("COMPLETED"));
+    assert!(after_restart["workspace"]["last_error"].is_null());
+    assert!(
+        !stale_state_path.exists(),
+        "stale runtime_state.json for COMPLETED workspace must be removed on agent startup"
+    );
+
+    let _ = agent_b.shutdown_checked(ShutdownOptions::default()).await;
+    let _ = agent_a2.shutdown_checked(ShutdownOptions::default()).await;
     let _ = ctrl_handle
         .shutdown_checked(ShutdownOptions::default())
         .await;

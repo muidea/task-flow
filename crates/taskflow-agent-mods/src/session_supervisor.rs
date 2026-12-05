@@ -2081,8 +2081,11 @@ async fn fence_kill_workspace(
                 return;
             }
         }
+        let ws_dir = g.workspace_dir.clone();
         workspaces.write().await.remove(workspace_id);
         stop_active_run(&mut g, StopReason::Fenced).await;
+        drop(g);
+        remove_runtime_state_file(&ws_dir).await;
         tracing::warn!(workspace_id = %workspace_id, "fenced and killed local workspace process tree");
     }
 }
@@ -2388,6 +2391,7 @@ async fn recover_workspace_after_restart(
         builder = builder.header("X-TaskFlow-Cluster-Token", &config.cluster_token);
     }
     let mut confirmed_by_control = false;
+    let mut control_status: Option<WorkspaceStatus> = None;
     let mut recovered_git_url = String::new();
     let mut recovered_git_ref = "main".to_string();
     let mut recovered_git_token: Option<String> = None;
@@ -2398,6 +2402,7 @@ async fn recover_workspace_after_restart(
                 workspace_id = %rec.workspace_id,
                 "discarding recovery: workspace no longer exists on control"
             );
+            remove_runtime_state_file(ws_dir).await;
             return;
         }
         if resp.status().is_success() {
@@ -2412,9 +2417,26 @@ async fn recover_workspace_after_restart(
                         assigned = ?ctx_resp.assigned_node_id,
                         "discarding stale runtime_state.json recovery after fencing/reassignment"
                     );
+                    remove_runtime_state_file(ws_dir).await;
+                    return;
+                }
+                if matches!(
+                    ctx_resp.status,
+                    WorkspaceStatus::Completed
+                        | WorkspaceStatus::Paused
+                        | WorkspaceStatus::Unbound
+                        | WorkspaceStatus::Migrating
+                ) {
+                    tracing::info!(
+                        workspace_id = %rec.workspace_id,
+                        control_status = ?ctx_resp.status,
+                        "discarding recovery: workspace is already in non-active control status"
+                    );
+                    remove_runtime_state_file(ws_dir).await;
                     return;
                 }
                 confirmed_by_control = true;
+                control_status = Some(ctx_resp.status);
                 recovered_git_url = ctx_resp.git_repo_url;
                 recovered_git_ref = ctx_resp.git_base_ref;
                 recovered_git_token = ctx_resp.scoped_git_token;
@@ -2436,9 +2458,15 @@ async fn recover_workspace_after_restart(
             rec.status,
             WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput
         );
+    let keep_idle = !auto_resume
+        && rec.active_item_id.is_none()
+        && rec.status == WorkspaceStatus::Idle
+        && (control_status == Some(WorkspaceStatus::Idle) || !confirmed_by_control);
 
     let initial_status = if auto_resume {
         WorkspaceStatus::Active
+    } else if keep_idle {
+        WorkspaceStatus::Idle
     } else {
         WorkspaceStatus::Paused
     };
@@ -2447,6 +2475,10 @@ async fn recover_workspace_after_restart(
         ring.lock().unwrap().push_system_note(
             "auto-resuming resumable STRUCTURED_IPC workspace item after node restart",
         );
+    } else if keep_idle {
+        ring.lock()
+            .unwrap()
+            .push_system_note("re-attached idle workspace after node restart");
     } else {
         ring.lock().unwrap().push_system_note(
             "recovered non-resumable/PTY workspace to PAUSED after node restart; awaiting operator confirmation",
@@ -2567,7 +2599,14 @@ async fn recover_workspace_after_restart(
             )
             .await;
         }
-    } else {
+    } else if !keep_idle
+        && (confirmed_by_control
+            || rec.active_item_id.is_some()
+            || matches!(
+                rec.status,
+                WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput
+            ))
+    {
         let _ = post_workspace_status_report(
             http,
             config,
@@ -2691,6 +2730,13 @@ async fn write_runtime_state_atomic(
         .await
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     Ok(())
+}
+
+/// Removes stale local runtime state markers after fencing or terminal cleanup.
+pub async fn remove_runtime_state_file(workspace_dir: &Path) {
+    let tf = workspace_dir.join(".taskflow");
+    let _ = tokio::fs::remove_file(tf.join("runtime_state.json")).await;
+    let _ = tokio::fs::remove_file(tf.join("runtime_state.json.tmp")).await;
 }
 
 #[allow(clippy::too_many_arguments)]

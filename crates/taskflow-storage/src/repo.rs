@@ -1443,7 +1443,16 @@ impl TaskFlowRepo {
         expected_version: Option<i64>,
         error_msg: Option<&str>,
     ) -> TaskFlowResult<Workspace> {
-        let ws = self.get_workspace(workspace_id).await?;
+        let mut tx = self.begin_write().await?;
+        let row: Option<WorkspaceRow> =
+            sqlx::query_as(&format!("{WORKSPACE_SELECT} WHERE workspace_id = ?"))
+                .bind(workspace_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let ws = row
+            .ok_or_else(|| TaskFlowError::NotFound(format!("workspace {workspace_id} not found")))?
+            .into_model()?;
         if let Some(v) = expected_version {
             if ws.version != v {
                 return Err(TaskFlowError::Conflict(format!(
@@ -1477,36 +1486,93 @@ impl TaskFlowRepo {
             }
         };
 
+        let now = now_utc_str();
+        let mut final_target_status = target_status;
         if target_status == WorkspaceStatus::Active {
-            if let Some(ref node_id) = ws.assigned_node_id {
-                let node = self.get_node(node_id).await?;
-                if node.node.admin_status != NodeAdminStatus::Online
-                    || node.node.health_status != NodeHealthStatus::Healthy
-                {
-                    return Err(TaskFlowError::NodeNotSchedulable(format!(
-                        "node {node_id} is {:?}/{:?}",
-                        node.node.admin_status, node.node.health_status
-                    )));
+            let item_statuses: Vec<(String,)> =
+                sqlx::query_as("SELECT status FROM task_items WHERE workspace_id = ?")
+                    .bind(workspace_id)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+
+            if !item_statuses.is_empty()
+                && item_statuses
+                    .iter()
+                    .all(|(s,)| matches!(s.as_str(), "COMPLETED" | "SKIPPED"))
+            {
+                final_target_status = WorkspaceStatus::Completed;
+            } else {
+                if let Some(ref node_id) = ws.assigned_node_id {
+                    let node_row: Option<(String, String)> = sqlx::query_as(
+                        "SELECT admin_status, health_status FROM worker_nodes WHERE node_id = ?",
+                    )
+                    .bind(node_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                    let (admin_str, health_str) = node_row.ok_or_else(|| {
+                        TaskFlowError::NotFound(format!("node {node_id} not found"))
+                    })?;
+                    let admin =
+                        NodeAdminStatus::parse(&admin_str).unwrap_or(NodeAdminStatus::Offline);
+                    let health = NodeHealthStatus::parse(&health_str)
+                        .unwrap_or(NodeHealthStatus::Unreachable);
+                    if admin != NodeAdminStatus::Online || health != NodeHealthStatus::Healthy {
+                        return Err(TaskFlowError::NodeNotSchedulable(format!(
+                            "node {node_id} is {:?}/{:?}",
+                            admin, health
+                        )));
+                    }
                 }
+                sqlx::query(
+                    r#"
+                    UPDATE task_items
+                    SET status = 'READY', updated_at = ?
+                    WHERE workspace_id = ? AND status IN ('PAUSED', 'RUNNING', 'SESSION_IDLE', 'AWAITING_INPUT')
+                    "#,
+                )
+                .bind(&now)
+                .bind(workspace_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
             }
         }
 
-        let now = now_utc_str();
-        let res = sqlx::query(
-            r#"
-            UPDATE workspaces
-            SET status = ?, last_error = ?, updated_at = ?, version = version + 1
-            WHERE workspace_id = ? AND version = ?
-            "#,
-        )
-        .bind(target_status.as_str())
-        .bind(error_msg)
-        .bind(&now)
-        .bind(workspace_id)
-        .bind(ws.version)
-        .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
+        let res = if matches!(action, WorkspaceAction::Start | WorkspaceAction::Resume) {
+            sqlx::query(
+                r#"
+                UPDATE workspaces
+                SET status = ?, last_error = ?, pending_interaction_json = NULL, updated_at = ?, version = version + 1
+                WHERE workspace_id = ? AND version = ?
+                "#,
+            )
+            .bind(final_target_status.as_str())
+            .bind(error_msg)
+            .bind(&now)
+            .bind(workspace_id)
+            .bind(ws.version)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?
+        } else {
+            sqlx::query(
+                r#"
+                UPDATE workspaces
+                SET status = ?, last_error = ?, updated_at = ?, version = version + 1
+                WHERE workspace_id = ? AND version = ?
+                "#,
+            )
+            .bind(final_target_status.as_str())
+            .bind(error_msg)
+            .bind(&now)
+            .bind(workspace_id)
+            .bind(ws.version)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?
+        };
 
         if res.rows_affected() == 0 {
             return Err(TaskFlowError::Conflict(format!(
@@ -1514,6 +1580,7 @@ impl TaskFlowRepo {
             )));
         }
 
+        tx.commit().await.map_err(db_err)?;
         self.get_workspace(workspace_id).await
     }
 
@@ -1577,6 +1644,12 @@ impl TaskFlowRepo {
             )));
         }
 
+        if status_str == "COMPLETED" && req.status.is_some_and(|s| s != WorkspaceStatus::Completed)
+        {
+            tx.commit().await.map_err(db_err)?;
+            return self.get_workspace(workspace_id).await;
+        }
+
         let next_status =
             if status_str == "COMPLETED" && req.status == Some(WorkspaceStatus::Active) {
                 status_str
@@ -1605,7 +1678,8 @@ impl TaskFlowRepo {
                 } else {
                     None
                 };
-                if item_status == TaskItemStatus::Running {
+                let mut skip_item_status_overwrite = false;
+                if !item_status.is_terminal() {
                     let cur_item_st: Option<(String,)> = sqlx::query_as(
                         "SELECT status FROM task_items WHERE item_id = ? AND workspace_id = ?",
                     )
@@ -1616,41 +1690,24 @@ impl TaskFlowRepo {
                     .map_err(db_err)?;
                     if let Some((st_str,)) = cur_item_st {
                         if matches!(st_str.as_str(), "COMPLETED" | "FAILED" | "SKIPPED") {
-                            sqlx::query(
-                                "UPDATE task_items SET started_at = COALESCE(started_at, ?) WHERE item_id = ? AND workspace_id = ?",
-                            )
-                            .bind(&started_at_opt)
-                            .bind(item_id)
-                            .bind(workspace_id)
-                            .execute(&mut *tx)
-                            .await
-                            .map_err(db_err)?;
-                            tx.commit().await.map_err(db_err)?;
-                            return self.get_workspace(workspace_id).await;
+                            if item_status == TaskItemStatus::Running {
+                                sqlx::query(
+                                    "UPDATE task_items SET started_at = COALESCE(started_at, ?) WHERE item_id = ? AND workspace_id = ?",
+                                )
+                                .bind(&started_at_opt)
+                                .bind(item_id)
+                                .bind(workspace_id)
+                                .execute(&mut *tx)
+                                .await
+                                .map_err(db_err)?;
+                                tx.commit().await.map_err(db_err)?;
+                                return self.get_workspace(workspace_id).await;
+                            }
+                            skip_item_status_overwrite = true;
                         }
                     }
-                    sqlx::query(
-                        r#"
-                        UPDATE task_items
-                        SET status = ?,
-                            progress_pct = COALESCE(?, progress_pct),
-                            started_at = COALESCE(started_at, ?),
-                            completed_at = COALESCE(?, completed_at),
-                            updated_at = ?
-                        WHERE item_id = ? AND workspace_id = ?
-                        "#,
-                    )
-                    .bind(item_status.as_str())
-                    .bind(req.item_progress_pct.map(|p| p.min(100) as i32))
-                    .bind(&started_at_opt)
-                    .bind(&completed_at)
-                    .bind(&now)
-                    .bind(item_id)
-                    .bind(workspace_id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(db_err)?;
-                } else {
+                }
+                if !skip_item_status_overwrite {
                     sqlx::query(
                         r#"
                         UPDATE task_items
