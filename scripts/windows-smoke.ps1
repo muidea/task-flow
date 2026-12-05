@@ -267,15 +267,30 @@ grace_period_secs = 15
         -Body ([System.Text.Encoding]::UTF8.GetBytes($migBody)) -TimeoutSec 10 | Out-Null
 
     $doneOk = $false
+    $lastDetail = $null
     for ($i = 0; $i -lt 80; $i++) {
         $d = Invoke-RestMethod -Uri "$ctrlUrl/api/v1/workspaces/WS-WIN-SMOKE-001" -TimeoutSec 2
+        $lastDetail = $d
         if ($d.workspace.status -eq 'COMPLETED' -and $d.tasks[0].progress_pct -eq 100) {
             $doneOk = $true
             break
         }
         Start-Sleep -Milliseconds 250
     }
-    if (-not $doneOk) { throw 'Windows smoke workspace did not reach COMPLETED 100%' }
+    if (-not $doneOk) {
+        if ($lastDetail) {
+            Write-Host '=== Last Workspace Detail ==='
+            Write-Host ($lastDetail | ConvertTo-Json -Depth 6)
+        }
+        foreach ($logName in @('control.out.log', 'control.err.log', 'a.out.log', 'a.err.log')) {
+            $logPath = Join-Path $work $logName
+            if (Test-Path $logPath) {
+                Write-Host "=== Tail of $logName ==="
+                Get-Content $logPath -Tail 50 -ErrorAction SilentlyContinue
+            }
+        }
+        throw 'Windows smoke workspace did not reach COMPLETED 100%'
+    }
 
     $ctx = Invoke-RestMethod -Uri "$ctrlUrl/api/v1/workspaces/WS-WIN-SMOKE-001/context?file=artifacts/win.txt" -TimeoutSec 5
     if ($ctx.selected_file_content -notmatch 'win_smoke_ok') {

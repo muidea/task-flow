@@ -11,7 +11,7 @@ use taskflow_proto::{ExecutionDriverMode, OutputStreamChannel, TaskFlowError, Ta
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
-    sync::{Mutex, mpsc, oneshot},
+    sync::{Mutex, mpsc},
 };
 
 #[derive(Debug, Clone)]
@@ -33,8 +33,8 @@ pub struct SpawnProcessSpec {
 
 enum DriverBackend {
     Pty {
-        master: StdMutex<Box<dyn MasterPty + Send>>,
-        writer: StdMutex<Box<dyn Write + Send>>,
+        master: Arc<StdMutex<Option<Box<dyn MasterPty + Send>>>>,
+        writer: Arc<StdMutex<Option<Box<dyn Write + Send>>>>,
         killer: StdMutex<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
     },
     Piped {
@@ -86,9 +86,12 @@ impl ProcessHandle {
         }
         match &self.backend {
             DriverBackend::Pty { writer, .. } => {
-                let mut w = writer
+                let mut guard = writer
                     .lock()
                     .map_err(|_| TaskFlowError::Internal("pty writer lock poisoned".into()))?;
+                let Some(ref mut w) = *guard else {
+                    return Err(TaskFlowError::Conflict("pty stdin already closed".into()));
+                };
                 w.write_all(bytes)
                     .map_err(|e| TaskFlowError::Internal(format!("pty write failed: {e}")))?;
                 if close_eof {
@@ -122,14 +125,16 @@ impl ProcessHandle {
                 let guard = master
                     .lock()
                     .map_err(|_| TaskFlowError::Internal("pty master lock poisoned".into()))?;
-                guard
-                    .resize(PtySize {
-                        rows: rows.max(4),
-                        cols: cols.max(20),
-                        pixel_width: 0,
-                        pixel_height: 0,
-                    })
-                    .map_err(|e| TaskFlowError::Internal(format!("pty resize failed: {e}")))
+                let Some(ref m) = *guard else {
+                    return Ok(());
+                };
+                m.resize(PtySize {
+                    rows: rows.max(4),
+                    cols: cols.max(20),
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(|e| TaskFlowError::Internal(format!("pty resize failed: {e}")))
             }
             DriverBackend::Piped { .. } => Ok(()),
         }
@@ -138,9 +143,11 @@ impl ProcessHandle {
     pub async fn interrupt(&self) {
         match &self.backend {
             DriverBackend::Pty { writer, .. } => {
-                if let Ok(mut w) = writer.lock() {
-                    let _ = w.write_all(&[0x03]);
-                    let _ = w.flush();
+                if let Ok(mut guard) = writer.lock() {
+                    if let Some(ref mut w) = *guard {
+                        let _ = w.write_all(&[0x03]);
+                        let _ = w.flush();
+                    }
                 }
             }
             DriverBackend::Piped { .. } => {
@@ -201,7 +208,7 @@ fn spawn_with_pty(
         .map_err(|e| format!("pty take writer failed: {e}"))?;
     let killer = child.clone_killer();
 
-    let (read_done_tx, read_done_rx) = oneshot::channel::<()>();
+    let (read_done_tx, read_done_rx) = std::sync::mpsc::channel::<()>();
     let tx_read = tx.clone();
     let echo_flag = suppress_echo_until.clone();
     std::thread::spawn(move || {
@@ -239,9 +246,31 @@ fn spawn_with_pty(
         let _ = read_done_tx.send(());
     });
 
+    let master_shared = Arc::new(StdMutex::new(Some(pair.master)));
+    let writer_shared = Arc::new(StdMutex::new(Some(writer)));
+    let master_wait = master_shared.clone();
+    let writer_wait = writer_shared.clone();
     std::thread::spawn(move || {
         let code = child.wait().ok().map(|st| st.exit_code() as i32);
-        let _ = read_done_rx.blocking_recv();
+        // On Windows ConPTY, reader.read() does not observe EOF while the
+        // master/writer handles stay alive in ProcessHandle; close them if the
+        // reader does not naturally finish, then drain any flushed bytes.
+        let initial_wait = if cfg!(windows) {
+            Duration::from_millis(150)
+        } else {
+            Duration::from_secs(2)
+        };
+        if read_done_rx.recv_timeout(initial_wait).is_err() {
+            if let Ok(mut wg) = writer_wait.lock() {
+                let _ = wg.take();
+            }
+            if let Ok(mut mg) = master_wait.lock() {
+                let _ = mg.take();
+            }
+            if cfg!(windows) {
+                let _ = read_done_rx.recv_timeout(Duration::from_secs(2));
+            }
+        }
         let _ = tx.send(RawProcessOutput::Exited(code));
     });
 
@@ -250,8 +279,8 @@ fn spawn_with_pty(
         used_pty: true,
         suppress_echo_until,
         backend: DriverBackend::Pty {
-            master: StdMutex::new(pair.master),
-            writer: StdMutex::new(writer),
+            master: master_shared,
+            writer: writer_shared,
             killer: StdMutex::new(killer),
         },
         #[cfg(windows)]
