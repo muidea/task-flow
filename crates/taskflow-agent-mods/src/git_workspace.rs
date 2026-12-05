@@ -567,6 +567,8 @@ impl GitWorkspaceService {
                     &auth,
                     &[
                         "clone",
+                        "-c",
+                        "core.autocrlf=false",
                         "--reference-if-able",
                         &cache_str,
                         repo_url,
@@ -577,8 +579,12 @@ impl GitWorkspaceService {
         }
         if !dir.join(".git").exists() {
             let parent = dir.parent().unwrap_or(&self.workspace_root);
-            self.run_git(parent, &auth, &["clone", repo_url, &dir_str])
-                .await?;
+            self.run_git(
+                parent,
+                &auth,
+                &["clone", "-c", "core.autocrlf=false", repo_url, &dir_str],
+            )
+            .await?;
         }
 
         // Enforce deterministic line endings across Windows & Linux/WSL.

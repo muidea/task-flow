@@ -106,6 +106,7 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
                 disk_quota_mb: 1024,
                 affinity_tags: vec![],
                 assigned_node_id: None,
+                seed_files: vec![],
             },
             None,
         )
@@ -134,6 +135,7 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
         disk_quota_mb: 2048,
         affinity_tags: vec!["GPU".into()],
         assigned_node_id: None,
+        seed_files: vec![],
     };
     let (ws, created1) = repo
         .create_workspace(ws_req.clone(), Some("req-ws-1"))
@@ -459,6 +461,7 @@ async fn migration_handover_gc_and_slot_checks() {
                 disk_quota_mb: 512,
                 affinity_tags: vec![],
                 assigned_node_id: None,
+                seed_files: vec![],
             },
             None,
         )
@@ -734,6 +737,7 @@ async fn accept_proposed_items_idempotent_compensation_and_skip_from_running() {
                 disk_quota_mb: 512,
                 affinity_tags: vec![],
                 assigned_node_id: None,
+                seed_files: vec![],
             },
             None,
         )
@@ -1000,6 +1004,7 @@ async fn delete_workspace_rejects_active_migration_in_prefetch_phase() {
                 disk_quota_mb: 512,
                 affinity_tags: vec![],
                 assigned_node_id: None,
+                seed_files: vec![],
             },
             None,
         )

@@ -12,6 +12,7 @@ use flate2::{
 use modorch::{prelude::*, *};
 use serde::Deserialize;
 use sha1::{Digest, Sha1};
+use sha2::Sha256;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
@@ -23,7 +24,11 @@ use std::{
         atomic::{AtomicU16, Ordering},
     },
 };
-use taskflow_proto::{ContextFileEntry, TaskFlowError, TaskFlowResult};
+use taskflow_proto::{
+    ContextFileEntry, TaskFlowError, TaskFlowResult, WorkspaceContextFile,
+    WorkspaceRetentionPolicy, WorkspaceSeedFile, normalize_and_validate_seed_path,
+    validate_seed_files_batch,
+};
 use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
@@ -146,6 +151,14 @@ impl Initiator for BuiltinGitInitiator {
         })?;
         publisher.publish("builtin-git", svc.clone())
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct ControlContextCommitOutput {
+    pub git_branch: String,
+    pub commit_sha: String,
+    pub context_digest_sha256: String,
+    pub context_revision: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -748,6 +761,289 @@ impl BuiltinGitService {
         }
         let tree_oid = Self::commit_tree_oid(&repo, commit_oid)?;
         Self::find_blob_in_tree(&repo, &tree_oid, &clean_rel)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commit_workspace_files(
+        &self,
+        workspace_id: &str,
+        branch: &str,
+        parent_commit_oid: Option<&str>,
+        epoch: i64,
+        new_context_revision: i64,
+        common_goal: &str,
+        retention_policy: &WorkspaceRetentionPolicy,
+        upserts: &[WorkspaceSeedFile],
+        deletes: &[String],
+        commit_message: &str,
+    ) -> TaskFlowResult<ControlContextCommitOutput> {
+        let clean_ws = Self::validate_workspace_id(workspace_id)?;
+        let clean_branch = branch.trim().trim_start_matches("refs/heads/");
+        if clean_branch.is_empty()
+            || clean_branch.starts_with('/')
+            || clean_branch.ends_with('/')
+            || clean_branch.contains("..")
+            || clean_branch.contains('\\')
+            || clean_branch.contains('\0')
+        {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "invalid target branch '{branch}'"
+            )));
+        }
+        let validated_upserts = validate_seed_files_batch(upserts)?;
+        let mut validated_deletes = Vec::with_capacity(deletes.len());
+        for d in deletes {
+            validated_deletes.push(normalize_and_validate_seed_path(d)?);
+        }
+
+        let ws_lock = self.workspace_lock(clean_ws).await;
+        let _guard = ws_lock.lock().await;
+        let repo = self.repo_path(clean_ws)?;
+        Self::init_bare_repo_on_disk(&repo)?;
+
+        let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        if let Some(parent_oid) = parent_commit_oid.map(str::trim).filter(|s| !s.is_empty()) {
+            let tree_oid = Self::commit_tree_oid(&repo, parent_oid)?;
+            Self::collect_tree_blobs(&repo, &tree_oid, "", &mut files)?;
+        }
+
+        for del_path in validated_deletes {
+            if files.remove(&del_path).is_none() {
+                return Err(TaskFlowError::NotFound(format!(
+                    "context file '{del_path}' not found in workspace {clean_ws}"
+                )));
+            }
+        }
+        for up in validated_upserts {
+            files.insert(up.path, up.content.into_bytes());
+        }
+
+        // Keep `.gitignore` consistent with `GitWorkspaceService::ensure_workspace_layout`.
+        let mut gitignore = files
+            .get(".gitignore")
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .unwrap_or("")
+            .to_string();
+        let required_lines = [".taskflow/runtime_state.json", ".taskflow/runtime_epoch"];
+        for line in required_lines {
+            if !gitignore.lines().any(|l| l.trim() == line) {
+                if !gitignore.is_empty() && !gitignore.ends_with('\n') {
+                    gitignore.push('\n');
+                }
+                gitignore.push_str(line);
+                gitignore.push('\n');
+            }
+        }
+        files.insert(".gitignore".to_string(), gitignore.into_bytes());
+
+        let existing_ctx = files
+            .get(".taskflow/context.json")
+            .and_then(|b| serde_json::from_slice::<WorkspaceContextFile>(b).ok());
+
+        let mut retained_files_hashes = BTreeMap::new();
+        for (rel, bytes) in &files {
+            if rel != ".gitignore" && !rel.starts_with(".taskflow/") {
+                retained_files_hashes.insert(rel.clone(), sha256_hex_bytes(bytes));
+            }
+        }
+
+        let updated_ctx = WorkspaceContextFile {
+            schema_version: "2.0".to_string(),
+            workspace_id: clean_ws.to_string(),
+            epoch,
+            context_revision: new_context_revision,
+            common_goal: common_goal.to_string(),
+            retention_policy: retention_policy.clone(),
+            shared_facts: existing_ctx
+                .as_ref()
+                .map(|c| c.shared_facts.clone())
+                .unwrap_or_else(|| serde_json::json!({})),
+            completed_task_refs: existing_ctx
+                .as_ref()
+                .map(|c| c.completed_task_refs.clone())
+                .unwrap_or_default(),
+            active_execution: existing_ctx.and_then(|c| c.active_execution),
+            retained_files_hashes,
+            updated_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        };
+        let ctx_bytes = serde_json::to_vec_pretty(&updated_ctx).map_err(|e| {
+            TaskFlowError::Internal(format!("serialize .taskflow/context.json: {e}"))
+        })?;
+        files.insert(".taskflow/context.json".to_string(), ctx_bytes);
+
+        let context_digest_sha256 = compute_in_memory_context_digest(&files);
+        let root_tree_oid = Self::write_tree_map(&repo, &files)?;
+
+        let ts = Utc::now().timestamp();
+        let mut commit_payload = String::new();
+        commit_payload.push_str(&format!("tree {root_tree_oid}\n"));
+        if let Some(parent_oid) = parent_commit_oid.map(str::trim).filter(|s| !s.is_empty()) {
+            commit_payload.push_str(&format!("parent {parent_oid}\n"));
+        }
+        commit_payload.push_str(&format!(
+            "author TaskFlow Control <taskflow-control@localhost> {ts} +0000\n"
+        ));
+        commit_payload.push_str(&format!(
+            "committer TaskFlow Control <taskflow-control@localhost> {ts} +0000\n\n"
+        ));
+        commit_payload.push_str(commit_message.trim());
+        commit_payload.push('\n');
+
+        let commit_sha =
+            Self::write_loose_object(&repo, GitObjKind::Commit, commit_payload.as_bytes())?;
+
+        let refname = format!("refs/heads/{clean_branch}");
+        let ref_path = repo.join(&refname);
+        if let Some(parent_dir) = ref_path.parent() {
+            fs::create_dir_all(parent_dir).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        }
+        let tmp_ref = ref_path.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
+        fs::write(&tmp_ref, format!("{commit_sha}\n"))
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        fs::rename(&tmp_ref, &ref_path).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+
+        let head_file = repo.join("HEAD");
+        if !head_file.exists() || parent_commit_oid.is_none() {
+            let _ = fs::write(&head_file, format!("ref: {refname}\n"));
+        }
+
+        Ok(ControlContextCommitOutput {
+            git_branch: clean_branch.to_string(),
+            commit_sha,
+            context_digest_sha256,
+            context_revision: new_context_revision,
+        })
+    }
+
+    pub async fn rollback_branch_ref(
+        &self,
+        workspace_id: &str,
+        branch: &str,
+        previous_oid: Option<&str>,
+    ) -> TaskFlowResult<()> {
+        let clean_ws = Self::validate_workspace_id(workspace_id)?;
+        let clean_branch = branch.trim().trim_start_matches("refs/heads/");
+        if clean_branch.is_empty()
+            || clean_branch.starts_with('/')
+            || clean_branch.ends_with('/')
+            || clean_branch.contains("..")
+            || clean_branch.contains('\\')
+            || clean_branch.contains('\0')
+        {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "invalid target branch '{branch}'"
+            )));
+        }
+        let ws_lock = self.workspace_lock(clean_ws).await;
+        let _guard = ws_lock.lock().await;
+        let repo = self.repo_path(clean_ws)?;
+        let ref_path = repo.join("refs").join("heads").join(clean_branch);
+        if let Some(prev) = previous_oid.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(parent_dir) = ref_path.parent() {
+                fs::create_dir_all(parent_dir)
+                    .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+            }
+            let tmp_ref = ref_path.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
+            fs::write(&tmp_ref, format!("{prev}\n"))
+                .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+            fs::rename(&tmp_ref, &ref_path).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        } else if ref_path.exists() {
+            fs::remove_file(&ref_path).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn collect_tree_blobs(
+        repo: &Path,
+        tree_oid: &str,
+        prefix: &str,
+        out: &mut BTreeMap<String, Vec<u8>>,
+    ) -> TaskFlowResult<()> {
+        let (kind, data) = Self::read_loose_object(repo, tree_oid)?;
+        if kind != GitObjKind::Tree {
+            return Err(TaskFlowError::GitSyncFailed(format!(
+                "expected tree for {tree_oid}"
+            )));
+        }
+        for (mode, name, oid) in Self::parse_tree_entries(&data)? {
+            let full_path = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if mode == "40000" || mode == "040000" {
+                Self::collect_tree_blobs(repo, &oid, &full_path, out)?;
+            } else {
+                let (bkind, blob) = Self::read_loose_object(repo, &oid)?;
+                if bkind == GitObjKind::Blob {
+                    out.insert(full_path, blob);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write_tree_map(repo: &Path, files: &BTreeMap<String, Vec<u8>>) -> TaskFlowResult<String> {
+        let mut blobs_here: Vec<(&str, &[u8])> = Vec::new();
+        let mut subdirs: BTreeMap<String, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
+
+        for (rel, bytes) in files {
+            if let Some((head, rest)) = rel.split_once('/') {
+                subdirs
+                    .entry(head.to_string())
+                    .or_default()
+                    .insert(rest.to_string(), bytes.clone());
+            } else {
+                blobs_here.push((rel.as_str(), bytes.as_slice()));
+            }
+        }
+
+        // Git canonical tree entry ordering: file entries sort by `name`, dir entries by `name/`.
+        struct RawTreeEntry {
+            sort_key: String,
+            mode: &'static str,
+            name: String,
+            oid_bytes: [u8; 20],
+        }
+
+        let mut entries: Vec<RawTreeEntry> = Vec::with_capacity(blobs_here.len() + subdirs.len());
+        for (name, bytes) in blobs_here {
+            if subdirs.contains_key(name) {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "path collision between file and directory '{name}'"
+                )));
+            }
+            let oid_hex = Self::write_loose_object(repo, GitObjKind::Blob, bytes)?;
+            entries.push(RawTreeEntry {
+                sort_key: name.to_string(),
+                mode: "100644",
+                name: name.to_string(),
+                oid_bytes: hex_decode_oid(&oid_hex)?,
+            });
+        }
+        for (dir_name, sub_files) in subdirs {
+            if sub_files.is_empty() {
+                continue;
+            }
+            let sub_oid_hex = Self::write_tree_map(repo, &sub_files)?;
+            entries.push(RawTreeEntry {
+                sort_key: format!("{dir_name}/"),
+                mode: "40000",
+                name: dir_name,
+                oid_bytes: hex_decode_oid(&sub_oid_hex)?,
+            });
+        }
+        entries.sort_by(|a, b| a.sort_key.as_bytes().cmp(b.sort_key.as_bytes()));
+
+        let mut raw_tree = Vec::new();
+        for e in entries {
+            raw_tree.extend_from_slice(e.mode.as_bytes());
+            raw_tree.push(b' ');
+            raw_tree.extend_from_slice(e.name.as_bytes());
+            raw_tree.push(0);
+            raw_tree.extend_from_slice(&e.oid_bytes);
+        }
+        Self::write_loose_object(repo, GitObjKind::Tree, &raw_tree)
     }
 
     // -------------------------------------------------------------------------
@@ -1714,6 +2010,46 @@ fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
+fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    hex_encode(&h.finalize())
+}
+
+fn hex_decode_oid(oid_hex: &str) -> TaskFlowResult<[u8; 20]> {
+    if oid_hex.len() != 40 {
+        return Err(TaskFlowError::GitSyncFailed(format!(
+            "invalid 40-char oid '{oid_hex}'"
+        )));
+    }
+    let mut out = [0u8; 20];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let pair = &oid_hex[i * 2..i * 2 + 2];
+        *slot = u8::from_str_radix(pair, 16)
+            .map_err(|_| TaskFlowError::GitSyncFailed(format!("non-hex oid '{oid_hex}'")))?;
+    }
+    Ok(out)
+}
+
+fn compute_in_memory_context_digest(files: &BTreeMap<String, Vec<u8>>) -> String {
+    let mut hasher = Sha256::new();
+    for (rel, bytes) in files {
+        if rel == ".git"
+            || rel.starts_with(".git/")
+            || rel == ".taskflow/runtime_state.json"
+            || rel == ".taskflow/runtime_epoch"
+        {
+            continue;
+        }
+        hasher.update(rel.as_bytes());
+        hasher.update([0u8]);
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update([0u8]);
+        hasher.update(bytes);
+    }
+    hex_encode(&hasher.finalize())
+}
+
 fn extract_host_from_url(url: &str) -> String {
     let without_scheme = url
         .trim()
@@ -2096,5 +2432,247 @@ mod tests {
         // keep_recent_epochs = 1, current_epoch = 3 -> prunes epoch-1.
         let pruned = svc.prune_old_epochs("WS-GIT-1", 3).await.unwrap();
         assert_eq!(pruned, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn control_commit_workspace_files_fsck_clone_and_digest_parity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = Arc::new(
+            BuiltinGitService::new(BuiltinGitConfig {
+                repos_dir: tmp.path().join("repos").to_string_lossy().to_string(),
+                keep_recent_epochs: 1,
+                default_token_ttl_secs: 600,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        svc.ensure_repo("WS-SEED-1").await.unwrap();
+
+        // Reserved paths must be rejected.
+        let bad_res = svc
+            .commit_workspace_files(
+                "WS-SEED-1",
+                "main",
+                None,
+                0,
+                1,
+                "Seed Goal",
+                &WorkspaceRetentionPolicy::GoalDeclaredFiles {
+                    allow_globs: vec!["docs/**".into()],
+                    deny_globs: vec![],
+                    max_file_size_bytes: None,
+                    total_max_bytes: None,
+                    max_file_count: None,
+                },
+                &[WorkspaceSeedFile {
+                    path: "../escape.md".into(),
+                    content: "bad".into(),
+                }],
+                &[],
+                "invalid",
+            )
+            .await;
+        assert!(matches!(bad_res, Err(TaskFlowError::InvalidRequest(_))));
+
+        // Initial commit with nested `.md` files & canonical tree ordering test (`doc` vs `doc.md`).
+        let policy = WorkspaceRetentionPolicy::GoalDeclaredFiles {
+            allow_globs: vec!["docs/**".into(), "doc.md".into()],
+            deny_globs: vec![],
+            max_file_size_bytes: None,
+            total_max_bytes: None,
+            max_file_count: None,
+        };
+        let out1 = svc
+            .commit_workspace_files(
+                "WS-SEED-1",
+                "main",
+                None,
+                0,
+                1,
+                "Seed Goal",
+                &policy,
+                &[
+                    WorkspaceSeedFile {
+                        path: "docs/design.md".into(),
+                        content: "# Design\nHello seed\n".into(),
+                    },
+                    WorkspaceSeedFile {
+                        path: "docs/sub/notes.md".into(),
+                        content: "Nested notes\n".into(),
+                    },
+                    WorkspaceSeedFile {
+                        path: "doc.md".into(),
+                        content: "Root doc\n".into(),
+                    },
+                    WorkspaceSeedFile {
+                        path: "doc/inside.md".into(),
+                        content: "Dir sort test\n".into(),
+                    },
+                ],
+                &[],
+                "init seed files",
+            )
+            .await
+            .unwrap();
+        assert_eq!(out1.context_revision, 1);
+
+        // Incremental commit: upsert 1 file, delete `doc/inside.md`.
+        let out2 = svc
+            .commit_workspace_files(
+                "WS-SEED-1",
+                "main",
+                Some(&out1.commit_sha),
+                0,
+                2,
+                "Seed Goal Updated",
+                &policy,
+                &[WorkspaceSeedFile {
+                    path: "docs/addendum.md".into(),
+                    content: "Addendum content\n".into(),
+                }],
+                &["doc/inside.md".into()],
+                "update and remove seed file",
+            )
+            .await
+            .unwrap();
+        assert_eq!(out2.context_revision, 2);
+
+        // Real git fsck --strict on the bare repository.
+        let bare_repo = tmp.path().join("repos").join("WS-SEED-1.git");
+        let fsck = Command::new("git")
+            .args(["fsck", "--strict"])
+            .current_dir(&bare_repo)
+            .output()
+            .unwrap();
+        assert!(
+            fsck.status.success(),
+            "git fsck failed: {}",
+            String::from_utf8_lossy(&fsck.stderr)
+        );
+
+        // Serve over HTTP and verify real `git clone` + digest parity with agent `compute_context_digest`.
+        let app = Router::new()
+            .route("/git/{ws_repo}/info/refs", get(info_refs_ep))
+            .route("/git/{ws_repo}/git-upload-pack", post(upload_pack_ep))
+            .with_state(Arc::clone(&svc));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let tok = svc
+            .issue_scoped_token("WS-SEED-1", "node-test", 1, Some(300))
+            .await;
+        let work_dir = tmp.path().join("cloned-seed");
+        let clone_out = Command::new("git")
+            .stdin(std::process::Stdio::null())
+            .env_remove("http_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("HTTPS_PROXY")
+            .env("NO_PROXY", "*")
+            .env("no_proxy", "*")
+            .args([
+                "-c",
+                &format!("http.extraHeader=Authorization: Bearer {tok}"),
+                "-c",
+                "core.autocrlf=false",
+                "clone",
+                &format!("http://{addr}/git/WS-SEED-1.git"),
+                work_dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            clone_out.status.success(),
+            "clone failed: {}",
+            String::from_utf8_lossy(&clone_out.stderr)
+        );
+        assert!(work_dir.join("docs/design.md").exists());
+        assert!(work_dir.join("docs/addendum.md").exists());
+        assert!(!work_dir.join("doc/inside.md").exists());
+
+        let agent_digest =
+            taskflow_agent_mods::git_workspace::compute_context_digest(&work_dir).unwrap();
+        assert_eq!(agent_digest, out2.context_digest_sha256);
+
+        // Regression test 1: File/directory collision (`docs` file when `docs/design.md` exists).
+        let collision = svc
+            .commit_workspace_files(
+                "WS-SEED-1",
+                "main",
+                Some(&out2.commit_sha),
+                0,
+                3,
+                "Seed Goal",
+                &policy,
+                &[WorkspaceSeedFile {
+                    path: "docs".into(),
+                    content: "colliding file".into(),
+                }],
+                &[],
+                "should fail on tree collision",
+            )
+            .await;
+        assert!(matches!(collision, Err(TaskFlowError::InvalidRequest(_))));
+
+        // Regression test 2: Windows-illegal chars, control chars, and reserved device names.
+        for bad_path in [
+            "docs/bad:name.md",
+            "docs/CON.md",
+            "docs/sub\nline.md",
+            "docs/dir /note.md",
+            "docs/trailing.",
+        ] {
+            let err = svc
+                .commit_workspace_files(
+                    "WS-SEED-1",
+                    "main",
+                    None,
+                    0,
+                    1,
+                    "Seed Goal",
+                    &policy,
+                    &[WorkspaceSeedFile {
+                        path: bad_path.into(),
+                        content: "x".into(),
+                    }],
+                    &[],
+                    "bad path",
+                )
+                .await;
+            assert!(
+                matches!(err, Err(TaskFlowError::InvalidRequest(_))),
+                "expected InvalidRequest for '{bad_path}'"
+            );
+        }
+
+        // Regression test 3: `rollback_branch_ref` restores prior OID and deletes newly created ref.
+        svc.rollback_branch_ref("WS-SEED-1", "main", Some(&out1.commit_sha))
+            .await
+            .unwrap();
+        let rolled_ref = fs::read_to_string(bare_repo.join("refs/heads/main")).unwrap();
+        assert_eq!(rolled_ref.trim(), out1.commit_sha);
+
+        svc.commit_workspace_files(
+            "WS-SEED-1",
+            "ephemeral-branch",
+            None,
+            0,
+            1,
+            "Temp",
+            &policy,
+            &[],
+            &[],
+            "temp branch",
+        )
+        .await
+        .unwrap();
+        assert!(bare_repo.join("refs/heads/ephemeral-branch").exists());
+        svc.rollback_branch_ref("WS-SEED-1", "ephemeral-branch", None)
+            .await
+            .unwrap();
+        assert!(!bare_repo.join("refs/heads/ephemeral-branch").exists());
     }
 }

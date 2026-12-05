@@ -5,7 +5,8 @@ use taskflow_proto::{
     CommitWorkspaceStateRequest, CreateNodeRequest, CreateWorkspaceRequest,
     MigrateWorkspaceRequest, ModorchRuntimeSummary, NodeHealthStatus, NodeHeartbeatRequest,
     PatchNodeRequest, PendingInteraction, ReportWorkspaceStatusRequest, TaskFlowError,
-    TaskFlowResult, TaskItemActionRequest, WorkspaceActionRequest, WorkspaceStatus,
+    TaskFlowResult, TaskItemActionRequest, WorkspaceActionRequest, WorkspaceSeedFile,
+    WorkspaceStatus,
 };
 use taskflow_storage::CompletedMigrationGc;
 
@@ -35,6 +36,14 @@ pub struct NodeHealthChangedEvent {
 pub struct WorkspaceCreateMsg {
     pub req: CreateWorkspaceRequest,
     pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceContextMutateMsg {
+    pub workspace_id: String,
+    pub upserts: Vec<WorkspaceSeedFile>,
+    pub deletes: Vec<String>,
+    pub message: String,
 }
 
 #[derive(Debug, Clone)]

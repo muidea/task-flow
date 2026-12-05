@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
 };
 use taskflow_proto::{
-    AuthoritativeWorkspaceState, CommitWorkspaceStateRequest, CreateNodeRequest,
+    AuthoritativeWorkspaceState, CommitReason, CommitWorkspaceStateRequest, CreateNodeRequest,
     CreateTaskItemRequest, CreateWorkTaskRequest, CreateWorkspaceRequest, ExecutionDriverMode,
     GitRepoSource, HostInfo, HostingMode, InteractionTimeoutPolicy, MigrateWorkspaceRequest,
     MigrationActionType, MigrationMode, MigrationOrder, MigrationPhase, ModorchRuntimeSummary,
@@ -19,7 +19,7 @@ use taskflow_proto::{
     ReleaseManifest, ReportWorkspaceStatusRequest, TaskFlowError, TaskFlowResult, TaskItem,
     TaskItemAction, TaskItemStatus, TaskPriority, TaskStatus, UpdateJob, UpdateJobStatus,
     UpdateRole, WorkTask, WorkerNode, WorkerNodeView, Workspace, WorkspaceAction,
-    WorkspaceListQuery, WorkspaceRetentionPolicy, WorkspaceStatus,
+    WorkspaceListQuery, WorkspaceRetentionPolicy, WorkspaceStatus, validate_seed_files_batch,
 };
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -1147,6 +1147,14 @@ impl TaskFlowRepo {
                     "external git repo_url cannot be empty".into(),
                 ));
             }
+            if !req.seed_files.is_empty() {
+                return Err(TaskFlowError::InvalidRequest(
+                    "seed_files are only supported for BUILTIN_MANAGED workspaces".into(),
+                ));
+            }
+        }
+        if !req.seed_files.is_empty() {
+            validate_seed_files_batch(&req.seed_files)?;
         }
         validate_retention_policy(&req.retention_policy)?;
 
@@ -2884,6 +2892,116 @@ impl TaskFlowRepo {
         self.recompute_rollup_tx(&mut tx, workspace_id).await?;
         tx.commit().await.map_err(db_err)?;
         self.get_state(&state_id).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_control_context_commit(
+        &self,
+        workspace_id: &str,
+        expected_epoch: i64,
+        new_rev: i64,
+        git_branch: &str,
+        git_commit_sha: &str,
+        context_digest_sha256: &str,
+        commit_reason: CommitReason,
+    ) -> TaskFlowResult<Workspace> {
+        if git_commit_sha.len() != 40 {
+            return Err(TaskFlowError::InvalidRequest(
+                "git_commit_sha must be a 40-char hex hash".into(),
+            ));
+        }
+        if context_digest_sha256.len() != 64 {
+            return Err(TaskFlowError::InvalidRequest(
+                "context_digest_sha256 must be a 64-char hex hash".into(),
+            ));
+        }
+
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        type WsGuardRow = (String, Option<String>, i64, Option<String>, i64);
+        let ws_row: Option<WsGuardRow> = sqlx::query_as(
+            r#"
+            SELECT status, assigned_node_id, current_epoch, head_state_id, context_revision
+            FROM workspaces
+            WHERE workspace_id = ?
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let (status, assigned_node_id, current_epoch, head_state_id, current_rev) = ws_row
+            .ok_or_else(|| {
+                TaskFlowError::NotFound(format!("workspace {workspace_id} not found"))
+            })?;
+
+        if assigned_node_id.is_some() || status == WorkspaceStatus::Migrating.as_str() {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {workspace_id} is bound or migrating; unbind before editing supplemental context files"
+            )));
+        }
+        if current_epoch != expected_epoch {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {workspace_id} is at epoch {current_epoch}, expected {expected_epoch}"
+            )));
+        }
+        if new_rev <= current_rev {
+            return Err(TaskFlowError::Conflict(format!(
+                "context_revision {new_rev} must exceed current revision {current_rev}"
+            )));
+        }
+
+        let state_id = Uuid::new_v4().to_string();
+        let now = now_utc_str();
+
+        sqlx::query(
+            r#"
+            INSERT INTO authoritative_workspace_states (
+                state_id, workspace_id, parent_state_id, epoch, context_revision,
+                git_branch, git_commit_sha, context_digest_sha256, trigger_task_id,
+                trigger_item_id, active_item_cursor_json, purged_ephemeral_count,
+                committed_by_node, commit_reason, committed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, '{}', 0, 'control', ?, ?)
+            "#,
+        )
+        .bind(&state_id)
+        .bind(workspace_id)
+        .bind(&head_state_id)
+        .bind(expected_epoch)
+        .bind(new_rev)
+        .bind(git_branch)
+        .bind(git_commit_sha)
+        .bind(context_digest_sha256)
+        .bind(commit_reason.as_str())
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        sqlx::query(
+            r#"
+            UPDATE workspaces
+            SET head_state_id = ?,
+                head_commit_sha = ?,
+                context_digest_sha256 = ?,
+                context_revision = ?,
+                updated_at = ?,
+                version = version + 1
+            WHERE workspace_id = ?
+            "#,
+        )
+        .bind(&state_id)
+        .bind(git_commit_sha)
+        .bind(context_digest_sha256)
+        .bind(new_rev)
+        .bind(&now)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        tx.commit().await.map_err(db_err)?;
+        self.get_workspace(workspace_id).await
     }
 
     fn check_node_capacity(

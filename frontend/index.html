@@ -235,6 +235,7 @@
         <div class="flex flex-wrap items-center gap-1.5 shrink-0 text-xs">
           <button id="ws-detail-console-btn" type="button" class="px-3 py-1 rounded-lg bg-slate-900 text-white font-medium hover:bg-slate-800">终端接管</button>
           <button id="ws-detail-context-btn" type="button" class="px-3 py-1 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 font-medium hover:bg-indigo-100">上下文与产物</button>
+          <button id="ws-detail-patch-btn" type="button" class="px-3 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">设置 (PATCH)</button>
           <button id="ws-detail-states-btn" type="button" class="px-3 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">检查点</button>
           <button id="close-ws-detail" type="button" class="px-3 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">关闭</button>
         </div>
@@ -350,96 +351,216 @@
     </form>
   </div>
 
-  <!-- Create Workspace Modal -->
+  <!-- Create Workspace Modal (Streamlined Default + Supplemental .md + Collapsed Advanced) -->
   <div id="create-workspace-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-40">
-    <form id="new-workspace-form" class="bg-white rounded-2xl max-w-2xl w-full max-h-[90vh] overflow-y-auto p-5 space-y-3 text-xs">
-      <div class="flex items-center justify-between border-b border-slate-200 pb-2.5">
-        <h3 class="text-sm font-bold">创建工作区 (Workspace)</h3>
-        <button type="button" data-close-modal="create-workspace-modal" class="px-2 py-1 rounded border border-slate-200">✕</button>
+    <form id="new-workspace-form" class="bg-white rounded-2xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl text-xs">
+      <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
+        <div>
+          <h3 class="text-sm font-bold text-slate-900">创建工作区 (Workspace)</h3>
+          <p class="text-[11px] text-slate-500 mt-0.5">默认仅需填写工作区名称与目标即可创建；可按需附加 .md 补充文档，高级选项按需展开</p>
+        </div>
+        <button type="button" data-close-modal="create-workspace-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">✕</button>
       </div>
-      <div class="grid grid-cols-2 gap-3">
-        <div class="col-span-2 sm:col-span-1">
-          <label class="block font-medium mb-1">工作区名称 *</label>
-          <input name="name" required placeholder="例如：智能索引重构工程" class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
-        </div>
-        <div class="col-span-2 sm:col-span-1">
-          <label class="block font-medium mb-1">初始任务名称 *</label>
-          <input name="initial_task_title" value="主执行序列" required class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
-        </div>
-        <div class="col-span-2">
-          <label class="block font-medium mb-1">工作区目标 (Goal) *</label>
-          <input name="goal" required placeholder="描述工作区的最终交付目标，用于上下文摘要与净化策略..." class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
-        </div>
-        <div class="col-span-2">
-          <label class="block font-medium mb-1">初始任务项执行命令 (TaskItem exec_command) *</label>
-          <input name="exec_command" required placeholder="例如：python3 agent_runner.py --workspace" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
-        </div>
+
+      <div class="p-5 overflow-y-auto space-y-3.5">
         <div>
-          <label class="block font-medium mb-1">Git 托管模式</label>
-          <select id="ws-git-source-mode" name="git_source_mode" class="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white">
-            <option value="builtin" selected>Control 内置零配置 Git 仓库 (推荐)</option>
-            <option value="external">外部 Git 仓库 URL</option>
-          </select>
+          <label class="block font-semibold text-slate-700 mb-1">工作区名称 <span class="text-rose-600">*</span></label>
+          <input id="cw-name" name="name" required placeholder="例如：智能索引重构工程" class="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-500" />
         </div>
+
         <div>
-          <label class="block font-medium mb-1">交互驱动模式</label>
-          <select name="interaction_mode" class="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white">
-            <option value="PTY_CONSOLE" selected>PTY 实时终端 (PTY_CONSOLE)</option>
-            <option value="STRUCTURED_IPC">结构化 NDJSON 侧信道 (STRUCTURED_IPC)</option>
-          </select>
+          <label class="block font-semibold text-slate-700 mb-1">工作区目标 (Goal) <span class="text-rose-600">*</span></label>
+          <textarea id="cw-goal" name="goal" rows="2" required placeholder="清晰描述终态交付目标，用于写入 .taskflow/context.json 与语义检索..." class="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-500"></textarea>
         </div>
-        <div id="ws-ext-git-fields" class="col-span-2 hidden grid grid-cols-3 gap-2">
-          <div class="col-span-2">
-            <label class="block font-medium mb-1">外部 Git 仓库 URL *</label>
-            <input name="external_repo_url" placeholder="https://git.example.com/team/repo.git 或 本地路径" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
+
+        <div class="space-y-2">
+          <label class="block font-semibold text-slate-700">代码与上下文来源</label>
+          <div class="flex flex-wrap items-center gap-2.5">
+            <div class="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5">
+              <button type="button" data-cw-git="BUILTIN_MANAGED" class="seg-pill active px-3 py-1 rounded-md font-semibold">内置 Git（默认·零配置）</button>
+              <button type="button" data-cw-git="EXTERNAL" class="seg-pill px-3 py-1 rounded-md font-semibold text-slate-600">外部 Git 仓库</button>
+            </div>
+            <span id="cw-git-hint" class="text-[11px] text-slate-500">由 Control Builtin Git 托管上下文与代码（main）</span>
           </div>
-          <div>
-            <label class="block font-medium mb-1">基准分支</label>
-            <input name="git_base_ref" value="main" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
+          <div id="ws-ext-git-fields" class="hidden grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+            <div class="sm:col-span-2">
+              <input id="cw-ext-url" name="external_repo_url" placeholder="外部 Git 仓库 URL *，例如 https://git.example.com/team/repo.git" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
+            </div>
+            <input id="cw-ext-branch" name="git_base_ref" value="main" placeholder="基准分支（默认 main）" class="px-3 py-2 border border-slate-200 rounded-lg font-mono" />
+            <input id="cw-ext-cred" name="credential_ref" placeholder="凭据引用（可选）" class="px-3 py-2 border border-slate-200 rounded-lg font-mono" />
           </div>
         </div>
-        <div>
-          <label class="block font-medium mb-1">优先级</label>
-          <select name="priority" class="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white">
-            <option value="P0">P0 紧急</option>
-            <option value="P1" selected>P1 高优</option>
-            <option value="P2">P2 普通</option>
-            <option value="P3">P3 低优</option>
-          </select>
-        </div>
-        <div>
-          <label class="block font-medium mb-1">所需槽位 / 磁盘配额 (MB)</label>
-          <div class="flex gap-2">
-            <input name="required_slots" type="number" min="1" max="32" value="1" class="w-20 px-2.5 py-2 border border-slate-200 rounded-lg" />
-            <input name="disk_quota_mb" type="number" min="128" value="1024" class="flex-1 px-2.5 py-2 border border-slate-200 rounded-lg" />
+
+        <!-- Optional Supplemental .md Upload -->
+        <div class="space-y-1.5">
+          <label class="block font-semibold text-slate-700">补充说明文档（.md，可选）</label>
+          <div id="cw-md-dropzone" class="md-dropzone p-3 space-y-2">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <input id="cw-md-input" type="file" accept=".md,.markdown,text/markdown" multiple class="hidden" />
+                <button type="button" id="cw-md-pick-btn" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold text-slate-700">+ 附加 .md 补充文档</button>
+                <span class="text-[11px] text-slate-500">可不传；作为背景/规范写入仓库 <code class="font-mono">docs/</code>，不会自动覆盖已填内容</span>
+              </div>
+              <button type="button" id="cw-md-clear-btn" class="hidden text-[11px] text-rose-600 hover:underline">清空附件</button>
+            </div>
+            <div id="cw-md-ext-note" class="hidden text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+              外部 Git 仓库模式不会由 Control 写入 <code class="font-mono">seed_files</code>；上传的 <code class="font-mono">.md</code> 仅可用于手动点「应用到表单」提取文本。
+            </div>
+            <div id="cw-md-loaded-wrap" class="hidden space-y-1.5">
+              <div id="cw-md-summary" class="flex flex-wrap items-center justify-between gap-2"></div>
+              <div id="cw-md-list" class="space-y-1.5"></div>
+            </div>
           </div>
         </div>
-        <div class="col-span-2">
-          <label class="block font-medium mb-1">工作区产物保留白名单（逗号分隔 Glob，支持 Goal 声明文件持久化）</label>
-          <input name="goal_declared_files" value="docs/**,src/**,outcomes/**,*.md" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
-        </div>
+
         <div>
-          <label class="block font-medium mb-1">亲和标签（逗号分隔）</label>
-          <input name="affinity_tags" placeholder="Process,CPU-8" class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+          <label class="block font-semibold text-slate-700 mb-1">初始执行命令（可选，留空先创建空工作区，稍后再编排任务）</label>
+          <input id="cw-cmd" name="exec_command" placeholder="例如：python3 agent_runner.py --workspace  或留空先建立空 Workspace" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono focus:outline-none focus:border-indigo-500" />
+          <div id="cw-cmd-extra" class="hidden flex items-center gap-2 mt-2">
+            <span class="text-[11px] text-slate-500 shrink-0">初始任务项名称：</span>
+            <input id="cw-item-name" name="initial_item_name" value="初始执行步骤" class="flex-1 px-2.5 py-1.5 border border-slate-200 rounded-lg" />
+          </div>
         </div>
-        <div>
-          <label class="block font-medium mb-1">初始托管节点（留空进待调度池）</label>
-          <select id="new-ws-node-select" name="assigned_node_id" class="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"></select>
+
+        <div class="px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-600">
+          <span id="cw-defaults-strip">--</span>
         </div>
-        <div class="col-span-2 flex flex-wrap items-center gap-4 pt-1">
-          <label class="flex items-center gap-1.5 text-slate-700 cursor-pointer">
-            <input name="cross_platform" type="checkbox" class="rounded border-slate-300" />
-            <span>声明初始任务可跨 OS 迁移（允许 Windows / Linux 互迁）</span>
-          </label>
-          <label class="flex items-center gap-1.5 text-slate-700 cursor-pointer">
-            <input name="resumable" type="checkbox" checked class="rounded border-slate-300" />
-            <span>支持断点续跑 (<code class="font-mono">resumable</code>)</span>
-          </label>
+
+        <!-- Collapsed Advanced Options -->
+        <div class="rounded-xl border border-slate-200 overflow-hidden">
+          <button type="button" id="cw-adv-btn" class="w-full px-3.5 py-2.5 bg-slate-50 hover:bg-slate-100 flex items-center justify-between text-left font-semibold text-slate-700">
+            <span id="cw-adv-label">▸ 高级选项（调度节点、产物保留与试算、交互超时与资源配额）</span>
+            <span id="cw-adv-tag" class="text-[11px] text-slate-500 font-normal">已折叠</span>
+          </button>
+          <div id="cw-adv-body" class="hidden p-3.5 space-y-3 border-t border-slate-200 bg-white">
+            <div class="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
+              <div class="font-bold text-slate-700">调度节点与资源配额</div>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label class="block font-medium text-slate-600 mb-1">初始托管节点（默认进入待调度池）</label>
+                  <select id="new-ws-node-select" name="assigned_node_id" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white"></select>
+                </div>
+                <div>
+                  <label class="block font-medium text-slate-600 mb-1">调度优先级</label>
+                  <select id="cw-prio" name="priority" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+                    <option value="P0">P0 · 紧急</option>
+                    <option value="P1" selected>P1 · 高优</option>
+                    <option value="P2">P2 · 普通</option>
+                    <option value="P3">P3 · 低优</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="block font-medium text-slate-600 mb-1">并发槽位 (required_slots)</label>
+                  <input id="cw-slots" name="required_slots" type="number" min="1" max="32" value="1" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
+                </div>
+                <div>
+                  <label class="block font-medium text-slate-600 mb-1">磁盘配额 (MB)</label>
+                  <input id="cw-disk" name="disk_quota_mb" type="number" min="128" step="256" value="2048" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
+                </div>
+                <div>
+                  <label class="block font-medium text-slate-600 mb-1">亲和标签（逗号分隔）</label>
+                  <input id="cw-tags" name="affinity_tags" placeholder="Process,Git-Sync" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+                </div>
+                <div>
+                  <label class="block font-medium text-slate-600 mb-1">分组 / 自定义 ID（可选）</label>
+                  <div class="flex gap-1.5">
+                    <input id="cw-group" name="owner_group" value="default" placeholder="分组" class="w-1/2 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
+                    <input id="cw-id" name="workspace_id" placeholder="WS-..." class="w-1/2 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+                  </div>
+                </div>
+              </div>
+              <div id="cw-node-compat" class="text-[11px]"></div>
+            </div>
+
+            <div class="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
+              <div class="flex items-center justify-between">
+                <span class="font-bold text-slate-700">上下文与产物净化保留策略</span>
+                <button type="button" id="cw-dryrun-btn" class="text-[11px] font-semibold text-indigo-600 hover:underline">试算路径匹配 ▾</button>
+              </div>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label class="block font-medium text-slate-600 mb-1">保留模式</label>
+                  <select id="cw-ret-mode" name="retention_mode" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+                    <option value="GOAL_DECLARED_FILES" selected>按白名单保留产物 (GOAL_DECLARED_FILES)</option>
+                    <option value="CONTEXT_ONLY">仅保留 .taskflow 上下文 (CONTEXT_ONLY)</option>
+                  </select>
+                </div>
+                <div id="cw-allow-wrap">
+                  <label class="block font-medium text-slate-600 mb-1">allow_globs（逗号分隔）</label>
+                  <input id="cw-allow-globs" name="goal_declared_files" value="docs/**,src/**,outcomes/**,*.md" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+                </div>
+              </div>
+              <div id="cw-ret-extra" class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label class="block font-medium text-slate-600 mb-1">deny_globs（排除规则）</label>
+                  <input id="cw-deny-globs" name="deny_globs" value="**/*.tmp,**/target/**" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+                </div>
+                <div>
+                  <label class="block font-medium text-slate-600 mb-1">单文件上限 (MB，留空不限)</label>
+                  <input id="cw-max-mb" name="max_file_size_mb" type="number" min="1" placeholder="不限" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
+                </div>
+              </div>
+              <div id="cw-dryrun-box" class="hidden pt-2 border-t border-dashed border-slate-300 space-y-2">
+                <div class="flex gap-2">
+                  <input id="cw-test-path" placeholder="输入工作区相对路径即时测算，如 docs/plan.md" class="flex-1 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+                  <button type="button" id="cw-test-path-btn" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium">试算</button>
+                </div>
+                <table class="w-full text-left text-[11px] bg-white rounded-lg overflow-hidden border border-slate-200">
+                  <thead class="bg-slate-100 text-slate-600"><tr><th class="py-1.5 px-2.5">工作区相对路径</th><th class="py-1.5 px-2.5">判定</th><th class="py-1.5 px-2.5">命中规则</th></tr></thead>
+                  <tbody id="cw-dryrun-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
+              <div class="font-bold text-slate-700">交互治理与初始任务微调</div>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label class="block font-medium text-slate-600 mb-1">交互超时策略</label>
+                  <select id="cw-timeout-policy" name="timeout_policy" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+                    <option value="KEEP_WAITING" selected>持续等待人工响应 (KEEP_WAITING)</option>
+                    <option value="AUTO_SELECT_DEFAULT">超时自动采用默认选项</option>
+                    <option value="PAUSE_AND_UNBIND">超时暂停并释放节点</option>
+                  </select>
+                </div>
+                <div id="cw-timeout-secs-wrap" class="hidden">
+                  <label class="block font-medium text-slate-600 mb-1">超时秒数 (after_secs)</label>
+                  <input id="cw-timeout-secs" name="timeout_after_secs" type="number" min="10" value="1800" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
+                </div>
+                <div>
+                  <label class="block font-medium text-slate-600 mb-1">初始任务驱动模式</label>
+                  <select id="cw-driver-mode" name="interaction_mode" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+                    <option value="PTY_CONSOLE" selected>PTY 实时终端 (PTY_CONSOLE)</option>
+                    <option value="STRUCTURED_IPC">结构化 NDJSON 侧信道 (STRUCTURED_IPC)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="block font-medium text-slate-600 mb-1">初始阶段名称（有命令时生效）</label>
+                  <input id="cw-task-title" name="initial_task_title" value="主执行序列" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
+                </div>
+              </div>
+              <div class="flex flex-wrap items-center gap-4 pt-1 text-slate-700">
+                <label class="flex items-center gap-1.5 cursor-pointer">
+                  <input id="cw-auto-plan" name="allow_auto_plan_mutation" type="checkbox" class="rounded border-slate-300" />
+                  <span>允许 Agent 运行中提议追加任务 (<code class="font-mono">PROPOSE_ITEMS</code>)</span>
+                </label>
+                <label class="flex items-center gap-1.5 cursor-pointer">
+                  <input id="cw-resumable" name="resumable" type="checkbox" checked class="rounded border-slate-300" />
+                  <span>支持断点续跑 (<code class="font-mono">resumable</code>)</span>
+                </label>
+                <label class="flex items-center gap-1.5 cursor-pointer">
+                  <input id="cw-cross-platform" name="cross_platform" type="checkbox" class="rounded border-slate-300" />
+                  <span>声明可跨 OS 迁移</span>
+                </label>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
-      <div class="flex justify-end gap-2 pt-2 border-t border-slate-200">
-        <button type="button" data-close-modal="create-workspace-modal" class="px-4 py-2 rounded-lg border border-slate-200">取消</button>
-        <button type="submit" class="px-4 py-2 rounded-lg bg-indigo-600 text-white font-medium">创建并编排工作区</button>
+
+      <div class="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2 shrink-0">
+        <button type="button" data-close-modal="create-workspace-modal" class="px-4 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50">取消</button>
+        <button type="submit" id="cw-submit-btn" class="px-4 py-2 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">创建工作区</button>
       </div>
     </form>
   </div>
@@ -666,6 +787,96 @@
         <button type="button" data-close-modal="states-modal" class="px-3 py-1 rounded-lg border border-slate-200">关闭</button>
       </div>
       <div id="states-list" class="overflow-y-auto space-y-2.5 pr-1"></div>
+    </div>
+  </div>
+
+  <!-- Workspace Settings (PATCH) Modal -->
+  <div id="patch-workspace-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-50">
+    <form id="patch-workspace-form" class="bg-white rounded-2xl max-w-xl w-full max-h-[88vh] flex flex-col overflow-hidden shadow-2xl text-xs">
+      <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2">
+        <div>
+          <h3 id="pm-title" class="text-sm font-bold text-slate-900">Workspace 设置</h3>
+          <p class="text-[11px] text-slate-500 mt-0.5">对应 <code class="font-mono">PATCH /api/v1/workspaces/{id}</code></p>
+        </div>
+        <button type="button" data-close-modal="patch-workspace-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">✕</button>
+      </div>
+      <div class="p-5 overflow-y-auto space-y-3">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label class="block font-medium text-slate-700 mb-1">工作区名称</label>
+            <input id="pm-name" type="text" required class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+          </div>
+          <div>
+            <label class="block font-medium text-slate-700 mb-1">优先级</label>
+            <select id="pm-prio" class="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white">
+              <option value="P0">P0</option>
+              <option value="P1">P1</option>
+              <option value="P2">P2</option>
+              <option value="P3">P3</option>
+            </select>
+          </div>
+        </div>
+        <div>
+          <label class="block font-medium text-slate-700 mb-1">工作区目标 (common_goal)</label>
+          <textarea id="pm-goal" rows="2" required class="w-full px-3 py-2 border border-slate-200 rounded-lg"></textarea>
+        </div>
+        <div>
+          <label class="block font-medium text-slate-700 mb-1">亲和标签（逗号分隔）</label>
+          <input id="pm-tags" type="text" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label class="block font-medium text-slate-700 mb-1">产物保留模式</label>
+            <select id="pm-ret-mode" class="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white">
+              <option value="GOAL_DECLARED_FILES">GOAL_DECLARED_FILES</option>
+              <option value="CONTEXT_ONLY">CONTEXT_ONLY</option>
+            </select>
+          </div>
+          <div id="pm-allow-wrap">
+            <label class="block font-medium text-slate-700 mb-1">allow_globs（逗号分隔）</label>
+            <input id="pm-allow" type="text" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
+          </div>
+        </div>
+        <div id="pm-deny-wrap">
+          <label class="block font-medium text-slate-700 mb-1">deny_globs（逗号分隔）</label>
+          <input id="pm-deny" type="text" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label class="block font-medium text-slate-700 mb-1">交互超时策略</label>
+            <select id="pm-timeout" class="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white">
+              <option value="KEEP_WAITING">KEEP_WAITING</option>
+              <option value="AUTO_SELECT_DEFAULT">AUTO_SELECT_DEFAULT</option>
+              <option value="PAUSE_AND_UNBIND">PAUSE_AND_UNBIND</option>
+            </select>
+          </div>
+          <div id="pm-timeout-secs-wrap" class="hidden">
+            <label class="block font-medium text-slate-700 mb-1">超时秒数 (after_secs)</label>
+            <input id="pm-timeout-secs" type="number" min="10" value="1800" class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+          </div>
+        </div>
+        <label class="flex items-center gap-2 text-slate-700 cursor-pointer pt-1">
+          <input id="pm-auto-plan" type="checkbox" class="rounded border-slate-300" />
+          <span>允许 Agent 运行中通过 <code class="font-mono">PROPOSE_ITEMS</code> 提议追加任务</span>
+        </label>
+      </div>
+      <div class="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2">
+        <button type="button" data-close-modal="patch-workspace-modal" class="px-4 py-2 rounded-lg border border-slate-200 bg-white">取消</button>
+        <button type="submit" class="px-4 py-2 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">保存更改 (PATCH)</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Markdown / Supplemental Doc Preview Modal -->
+  <div id="md-preview-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-50">
+    <div class="bg-white rounded-2xl max-w-2xl w-full max-h-[85vh] flex flex-col overflow-hidden shadow-2xl text-xs">
+      <div class="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50">
+        <span id="md-preview-title" class="font-bold font-mono text-slate-800 truncate">--</span>
+        <button type="button" data-close-modal="md-preview-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50">关闭</button>
+      </div>
+      <div class="p-5 overflow-y-auto">
+        <pre id="md-preview-body" class="bg-slate-900 text-slate-100 p-4 rounded-xl font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words"></pre>
+      </div>
     </div>
   </div>
 

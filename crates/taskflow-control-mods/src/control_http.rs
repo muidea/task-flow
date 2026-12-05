@@ -7,12 +7,13 @@ use crate::{
     },
     messages::{
         MigrationExecuteMsg, NodeHeartbeatMsg, NodePatchMsg, NodeRegisterMsg, RuntimeHealthSlot,
-        TaskItemActionMsg, WorkspaceActionMsg, WorkspaceCreateMsg, WorkspaceDeleteMsg,
-        WorkspaceDispatchNextMsg, WorkspaceProposalsMsg, WorkspaceReportMsg,
+        TaskItemActionMsg, WorkspaceActionMsg, WorkspaceContextMutateMsg, WorkspaceCreateMsg,
+        WorkspaceDeleteMsg, WorkspaceDispatchNextMsg, WorkspaceProposalsMsg, WorkspaceReportMsg,
         WorkspaceSchedulableEvent, WorkspaceStateCommitMsg, decode_reply, map_hub_err,
     },
     state_ledger::{
-        CONTROL_WORKSPACES_CREATE, CONTROL_WORKSPACES_DELETE, CONTROL_WORKSPACES_DISPATCH_NEXT,
+        CONTROL_WORKSPACES_CONTEXT_MUTATE, CONTROL_WORKSPACES_CREATE, CONTROL_WORKSPACES_DELETE,
+        CONTROL_WORKSPACES_DISPATCH_NEXT,
     },
     update_coordinator::{UpdateCoordinator, UpdateCoordinatorConfig},
 };
@@ -44,9 +45,10 @@ use taskflow_proto::{
     ReleaseManifest, ReportWorkspaceStatusRequest, RuntimeSnapshotQuery, StreamTicketResponse,
     SubmitProposalsRequest, TaskFlowError, TaskItem, TaskItemActionRequest,
     TriggerControlUpdateRequest, TriggerNodeUpdateRequest, UpdateCheckRequest, UpdateJob,
-    UpdateRole, UpdateStatusResponse, WorkTask, WorkerNodeView, Workspace, WorkspaceActionRequest,
-    WorkspaceContextFile, WorkspaceDetailResponse, WorkspaceInputAck, WorkspaceInputCommand,
-    WorkspaceListQuery, WorkspaceRecoveryContextResponse, WorkspaceStatus,
+    UpdateRole, UpdateStatusResponse, UpsertWorkspaceContextFilesRequest, WorkTask, WorkerNodeView,
+    Workspace, WorkspaceActionRequest, WorkspaceContextFile, WorkspaceDetailResponse,
+    WorkspaceInputAck, WorkspaceInputCommand, WorkspaceListQuery, WorkspaceRecoveryContextResponse,
+    WorkspaceStatus,
     topics::{
         CONTROL_ITEMS_ACTION, CONTROL_NODES_HEARTBEAT, CONTROL_NODES_PATCH, CONTROL_NODES_REGISTER,
         CONTROL_PROPOSALS_SUBMIT, CONTROL_WORKSPACES_ACTION, CONTROL_WORKSPACES_REPORT,
@@ -429,7 +431,9 @@ fn build_router(state: HttpState) -> Router {
         // v2.0 Workspaces (L1 -> L2 -> L3)
         .route(
             "/api/v1/workspaces",
-            get(list_workspaces).post(create_workspace),
+            get(list_workspaces)
+                .post(create_workspace)
+                .layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
         )
         .route(
             "/api/v1/workspaces/{ws_id}",
@@ -444,6 +448,12 @@ fn build_router(state: HttpState) -> Router {
         .route(
             "/api/v1/workspaces/{ws_id}/context",
             get(get_workspace_context),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/context/files",
+            post(post_workspace_context_files)
+                .delete(delete_workspace_context_file)
+                .layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
         )
         .route(
             "/api/v1/workspaces/{ws_id}/actions",
@@ -1209,13 +1219,11 @@ async fn list_workspace_states(
     Ok(Json(lease.list_workspace_states(&ws_id).await?))
 }
 
-async fn get_workspace_context(
-    State(s): State<HttpState>,
-    headers: HeaderMap,
-    Path(ws_id): Path<String>,
-    Query(q): Query<ContextInspectorQuery>,
-) -> Result<Json<ContextInspectorResponse>, AppHttpError> {
-    check_admin_auth(&s, &headers)?;
+async fn build_context_inspector_response(
+    s: &HttpState,
+    ws_id: String,
+    req_file: Option<String>,
+) -> Result<ContextInspectorResponse, AppHttpError> {
     let (ws, states) = {
         let lease = s
             .repo_handle
@@ -1262,26 +1270,122 @@ async fn get_workspace_context(
                     }
                 }
             }
-            if let Some(ref req_file) = q.file {
-                if let Ok(Some(bytes)) = gl.read_file_at_commit(&ws_id, commit_sha, req_file).await
-                {
+            if let Some(ref target) = req_file {
+                if let Ok(Some(bytes)) = gl.read_file_at_commit(&ws_id, commit_sha, target).await {
                     selected_file_content = Some(String::from_utf8_lossy(&bytes).to_string());
                 }
             }
         }
     }
 
-    Ok(Json(ContextInspectorResponse {
+    Ok(ContextInspectorResponse {
         workspace_id: ws_id,
         commit_sha: ws.head_commit_sha,
         context_revision: ws.context_revision,
         context_json,
         outcomes,
         files,
-        selected_file: q.file,
+        selected_file: req_file,
         selected_file_content,
         last_purged_ephemeral_count: last_purged,
-    }))
+    })
+}
+
+async fn get_workspace_context(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Query(q): Query<ContextInspectorQuery>,
+) -> Result<Json<ContextInspectorResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    Ok(Json(
+        build_context_inspector_response(&s, ws_id, q.file).await?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteContextFileQuery {
+    path: String,
+}
+
+async fn post_workspace_context_files(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Json(req): Json<UpsertWorkspaceContextFilesRequest>,
+) -> Result<Json<ContextInspectorResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    if req.files.is_empty() {
+        return Err(TaskFlowError::InvalidRequest("files array cannot be empty".into()).into());
+    }
+    let last_path = req.files.last().map(|f| f.path.clone());
+    let msg_text = format!(
+        "supplement {} context file(s) in {}",
+        req.files.len(),
+        ws_id
+    );
+    let handle = s
+        .external
+        .request::<_, Value>(
+            CONTROL_WORKSPACES_CONTEXT_MUTATE,
+            Destination::Component(ComponentRef::module("state-ledger")),
+            WorkspaceContextMutateMsg {
+                workspace_id: ws_id.clone(),
+                upserts: req.files,
+                deletes: vec![],
+                message: msg_text,
+            },
+            MessageOptions {
+                lane_key: Some(ws_id.clone()),
+                ..Default::default()
+            },
+        )
+        .map_err(map_hub_err)?;
+    let reply = handle
+        .wait(Duration::from_secs(10))
+        .await
+        .map_err(map_hub_err)?;
+    let _ws: Workspace = decode_reply(reply)?;
+    let selected =
+        last_path.and_then(|p| taskflow_proto::normalize_and_validate_seed_path(&p).ok());
+    Ok(Json(
+        build_context_inspector_response(&s, ws_id, selected).await?,
+    ))
+}
+
+async fn delete_workspace_context_file(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Query(q): Query<DeleteContextFileQuery>,
+) -> Result<Json<ContextInspectorResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let msg_text = format!("remove context file {} in {}", q.path, ws_id);
+    let handle = s
+        .external
+        .request::<_, Value>(
+            CONTROL_WORKSPACES_CONTEXT_MUTATE,
+            Destination::Component(ComponentRef::module("state-ledger")),
+            WorkspaceContextMutateMsg {
+                workspace_id: ws_id.clone(),
+                upserts: vec![],
+                deletes: vec![q.path],
+                message: msg_text,
+            },
+            MessageOptions {
+                lane_key: Some(ws_id.clone()),
+                ..Default::default()
+            },
+        )
+        .map_err(map_hub_err)?;
+    let reply = handle
+        .wait(Duration::from_secs(10))
+        .await
+        .map_err(map_hub_err)?;
+    let _ws: Workspace = decode_reply(reply)?;
+    Ok(Json(
+        build_context_inspector_response(&s, ws_id, None).await?,
+    ))
 }
 
 async fn post_workspace_action(

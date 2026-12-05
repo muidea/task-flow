@@ -1,19 +1,19 @@
 use crate::{
     builtin_git::BuiltinGitService,
     messages::{
-        MigrationExecuteMsg, TaskItemActionMsg, WorkspaceActionMsg, WorkspaceCreateMsg,
-        WorkspaceDeleteMsg, WorkspaceDispatchNextMsg, WorkspaceHandoverMsg, WorkspaceProposalsMsg,
-        WorkspaceReportMsg, WorkspaceSchedulableEvent, WorkspaceStateCommitMsg, extract_payload,
-        reply_result,
+        MigrationExecuteMsg, TaskItemActionMsg, WorkspaceActionMsg, WorkspaceContextMutateMsg,
+        WorkspaceCreateMsg, WorkspaceDeleteMsg, WorkspaceDispatchNextMsg, WorkspaceHandoverMsg,
+        WorkspaceProposalsMsg, WorkspaceReportMsg, WorkspaceSchedulableEvent,
+        WorkspaceStateCommitMsg, extract_payload, reply_result,
     },
 };
 use modorch::{prelude::*, *};
 use serde::Deserialize;
 use std::{num::NonZeroUsize, time::Duration};
 use taskflow_proto::{
-    AgentWorkspaceActionRequest, ExecuteWorkspaceItemRequest, GitRepoSource,
-    MigrateWorkspaceRequest, MigrationMode, NodeHealthStatus, TaskItemAction, WorkspaceAction,
-    WorkspaceStatus,
+    AgentWorkspaceActionRequest, CommitReason, ExecuteWorkspaceItemRequest, GitRepoSource,
+    MigrateWorkspaceRequest, MigrationMode, NodeHealthStatus, TaskFlowError, TaskItemAction,
+    WorkspaceAction, WorkspaceStatus,
     topics::{
         CONTROL_ITEMS_ACTION, CONTROL_PROPOSALS_SUBMIT, CONTROL_WORKSPACES_ACTION,
         CONTROL_WORKSPACES_HANDOVER, CONTROL_WORKSPACES_REPORT, CONTROL_WORKSPACES_STATE_COMMIT,
@@ -25,6 +25,7 @@ use taskflow_storage::TaskFlowRepo;
 pub const CONTROL_WORKSPACES_CREATE: &str = "control/workspaces/create/v1";
 pub const CONTROL_WORKSPACES_DELETE: &str = "control/workspaces/delete/v1";
 pub const CONTROL_WORKSPACES_DISPATCH_NEXT: &str = "control/workspaces/dispatch-next/v1";
+pub const CONTROL_WORKSPACES_CONTEXT_MUTATE: &str = "control/workspaces/context-mutate/v1";
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct StateLedgerConfig {
@@ -147,7 +148,8 @@ impl Module for StateLedgerModule {
                 SubscriptionSpec::new(205, target.clone(), CONTROL_WORKSPACES_REPORT),
                 SubscriptionSpec::new(206, target.clone(), CONTROL_ITEMS_ACTION),
                 SubscriptionSpec::new(207, target.clone(), CONTROL_PROPOSALS_SUBMIT),
-                SubscriptionSpec::new(208, target, CONTROL_WORKSPACES_DISPATCH_NEXT),
+                SubscriptionSpec::new(208, target.clone(), CONTROL_WORKSPACES_DISPATCH_NEXT),
+                SubscriptionSpec::new(209, target, CONTROL_WORKSPACES_CONTEXT_MUTATE),
             ],
         }))
     }
@@ -173,16 +175,88 @@ impl SerialHandler for StateLedgerHandler {
             CONTROL_WORKSPACES_CREATE => {
                 let msg = extract_payload::<WorkspaceCreateMsg>(&message)?;
                 let assigned_node = msg.req.assigned_node_id.clone();
+                let seed_files = msg.req.seed_files.clone();
                 let res = lease
                     .create_workspace(msg.req.clone(), msg.idempotency_key.as_deref())
                     .await;
                 match res {
-                    Ok((ws, created)) => {
+                    Ok((mut ws, created)) => {
                         if created {
-                            if matches!(ws.git_source, GitRepoSource::BuiltinManaged { .. }) {
-                                if let Some(ref gh) = self.git_handle {
-                                    if let Ok(gl) = gh.acquire() {
-                                        let _ = gl.ensure_repo(&ws.workspace_id).await;
+                            if let GitRepoSource::BuiltinManaged { ref base_ref } = ws.git_source {
+                                let Some(ref gh) = self.git_handle else {
+                                    let _ = lease.delete_workspace(&ws.workspace_id).await;
+                                    return reply_result::<serde_json::Value>(Err(
+                                        TaskFlowError::Internal(
+                                            "builtin-git service unavailable".into(),
+                                        ),
+                                    ));
+                                };
+                                let gl = match gh.acquire() {
+                                    Ok(g) => g,
+                                    Err(err) => {
+                                        let _ = lease.delete_workspace(&ws.workspace_id).await;
+                                        return reply_result::<serde_json::Value>(Err(
+                                            TaskFlowError::Internal(format!(
+                                                "builtin-git acquire failed: {err}"
+                                            )),
+                                        ));
+                                    }
+                                };
+                                if let Err(err) = gl.ensure_repo(&ws.workspace_id).await {
+                                    let _ = lease.delete_workspace(&ws.workspace_id).await;
+                                    return reply_result::<serde_json::Value>(Err(err));
+                                }
+                                if !seed_files.is_empty() {
+                                    let commit_msg = format!(
+                                        "init workspace {} with {} supplemental file(s)",
+                                        ws.workspace_id,
+                                        seed_files.len()
+                                    );
+                                    match gl
+                                        .commit_workspace_files(
+                                            &ws.workspace_id,
+                                            base_ref,
+                                            None,
+                                            0,
+                                            1,
+                                            &ws.common_goal,
+                                            &ws.retention_policy,
+                                            &seed_files,
+                                            &[],
+                                            &commit_msg,
+                                        )
+                                        .await
+                                    {
+                                        Ok(out) => {
+                                            match lease
+                                                .record_control_context_commit(
+                                                    &ws.workspace_id,
+                                                    0,
+                                                    out.context_revision,
+                                                    &out.git_branch,
+                                                    &out.commit_sha,
+                                                    &out.context_digest_sha256,
+                                                    CommitReason::Init,
+                                                )
+                                                .await
+                                            {
+                                                Ok(updated) => ws = updated,
+                                                Err(err) => {
+                                                    let _ = gl.delete_repo(&ws.workspace_id).await;
+                                                    let _ = lease
+                                                        .delete_workspace(&ws.workspace_id)
+                                                        .await;
+                                                    return reply_result::<serde_json::Value>(Err(
+                                                        err,
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        Err(err) => {
+                                            let _ = gl.delete_repo(&ws.workspace_id).await;
+                                            let _ = lease.delete_workspace(&ws.workspace_id).await;
+                                            return reply_result::<serde_json::Value>(Err(err));
+                                        }
                                     }
                                 }
                             }
@@ -223,6 +297,95 @@ impl SerialHandler for StateLedgerHandler {
                     }
                     Err(e) => reply_result::<serde_json::Value>(Err(e)),
                 }
+            }
+            CONTROL_WORKSPACES_CONTEXT_MUTATE => {
+                let msg = extract_payload::<WorkspaceContextMutateMsg>(&message)?;
+                let ws = match lease.get_workspace(&msg.workspace_id).await {
+                    Ok(w) => w,
+                    Err(e) => return reply_result::<serde_json::Value>(Err(e)),
+                };
+                let base_ref = match &ws.git_source {
+                    GitRepoSource::BuiltinManaged { base_ref } => base_ref.clone(),
+                    GitRepoSource::External { .. } => {
+                        return reply_result::<serde_json::Value>(Err(
+                            TaskFlowError::InvalidRequest(
+                                "supplemental context files can only be managed for BUILTIN_MANAGED workspaces"
+                                    .into(),
+                            ),
+                        ));
+                    }
+                };
+                if ws.assigned_node_id.is_some() || ws.status == WorkspaceStatus::Migrating {
+                    return reply_result::<serde_json::Value>(Err(TaskFlowError::Conflict(
+                        format!(
+                            "workspace {} is bound or migrating; unbind before editing supplemental context files",
+                            ws.workspace_id
+                        ),
+                    )));
+                }
+                let Some(ref gh) = self.git_handle else {
+                    return reply_result::<serde_json::Value>(Err(TaskFlowError::Internal(
+                        "builtin-git service unavailable".into(),
+                    )));
+                };
+                let gl = match gh.acquire() {
+                    Ok(g) => g,
+                    Err(e) => {
+                        return reply_result::<serde_json::Value>(Err(TaskFlowError::Internal(
+                            e.to_string(),
+                        )));
+                    }
+                };
+                let target_branch = lease
+                    .list_workspace_states(&ws.workspace_id)
+                    .await
+                    .ok()
+                    .and_then(|states| states.into_iter().next())
+                    .map(|s| s.git_branch)
+                    .filter(|b| !b.is_empty())
+                    .unwrap_or(base_ref);
+                let new_rev = ws.context_revision + 1;
+                let prev_oid = ws.head_commit_sha.clone();
+                let out = match gl
+                    .commit_workspace_files(
+                        &ws.workspace_id,
+                        &target_branch,
+                        prev_oid.as_deref(),
+                        ws.current_epoch,
+                        new_rev,
+                        &ws.common_goal,
+                        &ws.retention_policy,
+                        &msg.upserts,
+                        &msg.deletes,
+                        &msg.message,
+                    )
+                    .await
+                {
+                    Ok(o) => o,
+                    Err(e) => return reply_result::<serde_json::Value>(Err(e)),
+                };
+                let reason = if ws.head_commit_sha.is_none() {
+                    CommitReason::Init
+                } else {
+                    CommitReason::PeriodicSafepoint
+                };
+                let updated = lease
+                    .record_control_context_commit(
+                        &ws.workspace_id,
+                        ws.current_epoch,
+                        out.context_revision,
+                        &out.git_branch,
+                        &out.commit_sha,
+                        &out.context_digest_sha256,
+                        reason,
+                    )
+                    .await;
+                if updated.is_err() {
+                    let _ = gl
+                        .rollback_branch_ref(&ws.workspace_id, &out.git_branch, prev_oid.as_deref())
+                        .await;
+                }
+                reply_result(updated)
             }
             CONTROL_WORKSPACES_ACTION => {
                 let msg = extract_payload::<WorkspaceActionMsg>(&message)?;

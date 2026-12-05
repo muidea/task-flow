@@ -143,8 +143,20 @@ const state = {
   openHostNodeId: null,
   openWsId: null,
   wsDetail: null,
+  wsDetailCtx: null,
+  wdDocsOpen: false,
+  wdAdvOpen: false,
+  wdDagOpen: false,
   openCtxWsId: null,
   ctxData: null,
+  cwGitSource: 'BUILTIN_MANAGED',
+  cwAdvOpen: false,
+  cwDryRunOpen: false,
+  cwSeedFiles: [],
+  cwSuggestedSteps: [],
+  cwLastExtract: '',
+  cwSubmitting: false,
+  patchWsId: null,
   liveConsole: {
     wsId: null,
     epoch: 1,
@@ -220,6 +232,643 @@ function closeModal(id) {
   if (!el) return;
   el.classList.add('hidden');
   el.classList.remove('flex');
+}
+
+const SAMPLE_DRY_FILES = [
+  { path: '.taskflow/context.json' },
+  { path: 'docs/design.md' },
+  { path: 'src/lib.rs' },
+  { path: 'outcomes/report.json' },
+  { path: 'target/debug/tmp.bin' },
+  { path: 'build/scratch.tmp' },
+];
+
+function splitCsv(str) {
+  return String(str || '')
+    .split(/[,，]/)
+    .map(s => s.trim())
+    .filter(Boolean);
+}
+
+function globToRx(glob) {
+  let rx = '^';
+  for (let i = 0; i < glob.length; i += 1) {
+    const ch = glob[i];
+    if (ch === '*') {
+      if (glob[i + 1] === '*') {
+        rx += glob[i + 2] === '/' ? '(?:.*/)?' : '.*';
+        if (glob[i + 2] === '/') i += 2;
+        else i += 1;
+      } else {
+        rx += '[^/]*';
+      }
+    } else if (ch === '?') {
+      rx += '[^/]';
+    } else if ('\\^$.|+()[]{}'.includes(ch)) {
+      rx += `\\${ch}`;
+    } else {
+      rx += ch;
+    }
+  }
+  return new RegExp(`${rx}$`);
+}
+
+function evalNodeCompat(node, req) {
+  const errs = [];
+  if (node.admin_status !== 'ONLINE' || node.health_status !== 'HEALTHY') {
+    errs.push(`节点不可调度 (${node.admin_status}/${node.health_status})`);
+  }
+  if ((node.available_slots ?? 0) < (req.required_slots || 1)) {
+    errs.push(`空闲槽位不足 (${node.available_slots}/${req.required_slots})`);
+  }
+  if (typeof node.disk_free_mb === 'number' && node.disk_free_mb < (req.disk_quota_mb || 0)) {
+    errs.push(`剩余磁盘不足 (${node.disk_free_mb}MB)`);
+  }
+  const caps = (node.capability_tags || []).map(x => String(x).toLowerCase());
+  const miss = (req.affinity_tags || []).filter(t => !caps.includes(String(t).toLowerCase()));
+  if (miss.length) errs.push(`缺少标签 ${miss.join(', ')}`);
+  return errs;
+}
+
+function parseWorkspaceMarkdown(filename, raw) {
+  const text = String(raw || '').replace(/\r\n/g, '\n');
+  const fm = {};
+  let body = text;
+  const fmM = text.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
+  if (fmM) {
+    body = fmM[2] || '';
+    let arrKey = null;
+    for (const ln of fmM[1].split('\n')) {
+      const im = ln.match(/^\s*-\s+(.+?)\s*$/);
+      if (im && arrKey) {
+        fm[arrKey].push(im[1].replace(/^['"]|['"]$/g, '').trim());
+        continue;
+      }
+      arrKey = null;
+      const kv = ln.match(/^([A-Za-z0-9_]+)\s*:\s*(.*)$/);
+      if (!kv) continue;
+      const k = kv[1].trim();
+      const v = kv[2].trim();
+      if (!v) {
+        fm[k] = [];
+        arrKey = k;
+      } else if (v.startsWith('[') && v.endsWith(']')) {
+        fm[k] = v
+          .slice(1, -1)
+          .split(',')
+          .map(s => s.trim().replace(/^['"]|['"]$/g, ''))
+          .filter(Boolean);
+      } else {
+        fm[k] = v.replace(/^['"]|['"]$/g, '');
+      }
+    }
+  }
+  const lines = body.split('\n');
+  const h1 = lines
+    .find(l => /^#\s+/.test(l))
+    ?.replace(/^#\s+/, '')
+    .trim();
+  const baseName = filename.replace(/\.(md|markdown)$/i, '').replace(/[_-]+/g, ' ').trim();
+  let goalTxt = '';
+  const allowHints = [];
+  let cmd = '';
+  const steps = [];
+  let sec = '';
+  let inCode = false;
+  let lang = '';
+  let codeBuf = [];
+  const para = [];
+  for (const ln of lines) {
+    const fs = ln.match(/^```(\w*)/);
+    if (fs) {
+      if (!inCode) {
+        inCode = true;
+        lang = (fs[1] || '').toLowerCase();
+        codeBuf = [];
+      } else {
+        inCode = false;
+        if (!cmd && ['bash', 'sh', 'shell'].includes(lang)) {
+          cmd = codeBuf
+            .map(x => x.trim())
+            .filter(x => x && !x.startsWith('#'))
+            .join(' && ');
+        }
+      }
+      continue;
+    }
+    if (inCode) {
+      codeBuf.push(ln);
+      continue;
+    }
+    const h2 = ln.match(/^##+\s+(.+)/);
+    if (h2) {
+      sec = h2[1].trim().toLowerCase();
+      continue;
+    }
+    if (/^#\s+/.test(ln)) continue;
+    const tr = ln.trim();
+    if (!tr) continue;
+    if (/目标|goal|objective|背景|概述/.test(sec) && goalTxt.length < 220) {
+      goalTxt += (goalTxt ? ' ' : '') + tr.replace(/^[-*]\s+/, '');
+    } else if (/产物|保留|deliverable|artifact/.test(sec)) {
+      allowHints.push(...[...tr.matchAll(/`([^`]+)`/g)].map(m => m[1].trim()));
+    } else if (/任务|步骤|执行|task|step/.test(sec)) {
+      const sm = tr.match(/^(?:- \[[ xX]?\]|[-*]|\d+\.)\s+(.+)$/);
+      if (sm) steps.push(sm[1].replace(/`/g, '').trim());
+    } else if (!sec && para.length < 3 && !tr.startsWith('>')) {
+      para.push(tr);
+    }
+  }
+  const toList = v => (Array.isArray(v) ? v : splitCsv(v));
+  return {
+    name: fm.name || fm.title || h1 || baseName,
+    workspace_id: fm.workspace_id || '',
+    owner_group: fm.owner_group || '',
+    priority: /^(P0|P1|P2|P3)$/i.test(fm.priority || '') ? fm.priority.toUpperCase() : '',
+    common_goal: fm.common_goal || fm.goal || goalTxt || para.join(' ').slice(0, 220),
+    git_repo_url: fm.git_repo_url || fm.repo_url || '',
+    base_ref: fm.base_ref || '',
+    allow_globs: fm.allow_globs ? toList(fm.allow_globs) : allowHints,
+    deny_globs: fm.deny_globs ? toList(fm.deny_globs) : [],
+    affinity_tags: fm.affinity_tags ? toList(fm.affinity_tags) : [],
+    required_slots: fm.required_slots ? Number(fm.required_slots) : null,
+    disk_quota_mb: fm.disk_quota_mb ? Number(fm.disk_quota_mb) : null,
+    timeout_policy: fm.timeout_policy || fm.default_input_timeout || '',
+    allow_auto_plan_mutation:
+      fm.allow_auto_plan_mutation !== undefined
+        ? String(fm.allow_auto_plan_mutation).toLowerCase() === 'true'
+        : null,
+    initial_command: fm.initial_command || fm.exec_command || cmd,
+    suggested_steps: steps,
+  };
+}
+
+function ensureCwDocsAllowed() {
+  const inp = document.getElementById('cw-allow-globs');
+  if (!inp) return;
+  const cur = splitCsv(inp.value);
+  if (!cur.includes('docs/**')) inp.value = ['docs/**', ...cur].join(',');
+}
+
+function setCwGitSource(mode) {
+  state.cwGitSource = mode === 'EXTERNAL' ? 'EXTERNAL' : 'BUILTIN_MANAGED';
+  const isExt = state.cwGitSource === 'EXTERNAL';
+  document.querySelectorAll('[data-cw-git]').forEach(btn => {
+    const active = btn.dataset.cwGit === state.cwGitSource;
+    btn.classList.toggle('active', active);
+    btn.classList.toggle('text-slate-600', !active);
+  });
+  document.getElementById('ws-ext-git-fields')?.classList.toggle('hidden', !isExt);
+  document.getElementById('cw-md-ext-note')?.classList.toggle('hidden', !isExt);
+  const extInput = document.getElementById('cw-ext-url');
+  if (extInput) extInput.required = isExt;
+  const hint = document.getElementById('cw-git-hint');
+  if (hint) {
+    hint.textContent = isExt
+      ? '节点将从外部 Git 克隆并推送分支'
+      : '由 Control Builtin Git 托管上下文与代码（main）';
+  }
+  updateCreateDefaultsUI();
+}
+
+function attachSupplementalMd(filename, text) {
+  const parsed = parseWorkspaceMarkdown(filename, text);
+  const rec = { filename, targetPath: `docs/${filename}`, content: text, parsed };
+  const idx = state.cwSeedFiles.findIndex(x => x.filename === filename);
+  if (idx >= 0) state.cwSeedFiles[idx] = rec;
+  else state.cwSeedFiles.push(rec);
+  ensureCwDocsAllowed();
+
+  // Non-destructive: only pre-fill Name / Goal when currently blank.
+  const filled = [];
+  const nameEl = document.getElementById('cw-name');
+  const goalEl = document.getElementById('cw-goal');
+  if (nameEl && !nameEl.value.trim() && parsed.name) {
+    nameEl.value = parsed.name;
+    filled.push('名称');
+  }
+  if (goalEl && !goalEl.value.trim() && parsed.common_goal) {
+    goalEl.value = parsed.common_goal;
+    filled.push('目标');
+  }
+
+  const msg = filled.length
+    ? `已附加补充文档 ${filename}，并补全空白的 ${filled.join('、')}（未改动其他配置）`
+    : `已附加补充文档 ${filename}（未覆盖已有输入；可点击「应用到表单」提取文档信息）`;
+  state.cwLastExtract = msg;
+  updateCreateDefaultsUI();
+  renderCwMdList();
+  toast(msg);
+}
+
+function applyMdRecordToForm(idx) {
+  const rec = state.cwSeedFiles[idx];
+  if (!rec) return;
+  const p = rec.parsed || parseWorkspaceMarkdown(rec.filename, rec.content);
+  const got = [];
+  if (p.name) {
+    document.getElementById('cw-name').value = p.name;
+    got.push('名称');
+  }
+  if (p.common_goal) {
+    document.getElementById('cw-goal').value = p.common_goal;
+    got.push('目标');
+  }
+  if (p.workspace_id) {
+    document.getElementById('cw-id').value = p.workspace_id;
+    got.push('ID');
+  }
+  if (p.owner_group) document.getElementById('cw-group').value = p.owner_group;
+  if (p.priority) {
+    document.getElementById('cw-prio').value = p.priority;
+    got.push(p.priority);
+  }
+  if (p.git_repo_url) {
+    setCwGitSource('EXTERNAL');
+    document.getElementById('cw-ext-url').value = p.git_repo_url;
+    if (p.base_ref) document.getElementById('cw-ext-branch').value = p.base_ref;
+    got.push('Git 源');
+  }
+  const mergedAllow = [
+    ...new Set([
+      'docs/**',
+      ...(p.allow_globs.length ? p.allow_globs : splitCsv(document.getElementById('cw-allow-globs').value)),
+    ]),
+  ];
+  document.getElementById('cw-allow-globs').value = mergedAllow.join(',');
+  if (p.allow_globs.length) {
+    document.getElementById('cw-ret-mode').value = 'GOAL_DECLARED_FILES';
+    got.push(`${p.allow_globs.length} 条产物规则`);
+  }
+  if (p.deny_globs.length) document.getElementById('cw-deny-globs').value = p.deny_globs.join(',');
+  if (p.affinity_tags.length) document.getElementById('cw-tags').value = p.affinity_tags.join(',');
+  if (p.required_slots) document.getElementById('cw-slots').value = String(p.required_slots);
+  if (p.disk_quota_mb) document.getElementById('cw-disk').value = String(p.disk_quota_mb);
+  if (/^(KEEP_WAITING|AUTO_SELECT_DEFAULT|PAUSE_AND_UNBIND)$/i.test(p.timeout_policy)) {
+    const tp = p.timeout_policy.toUpperCase();
+    document.getElementById('cw-timeout-policy').value = tp;
+    document.getElementById('cw-timeout-secs-wrap')?.classList.toggle('hidden', tp === 'KEEP_WAITING');
+  }
+  if (p.allow_auto_plan_mutation !== null) {
+    document.getElementById('cw-auto-plan').checked = p.allow_auto_plan_mutation;
+  }
+  if (p.initial_command) {
+    document.getElementById('cw-cmd').value = p.initial_command;
+    got.push('初始命令');
+  }
+  state.cwSuggestedSteps = p.suggested_steps || [];
+  state.cwLastExtract = `已从 ${rec.filename} 应用到表单：${got.join('、') || '补充说明'}`;
+  updateCreateDefaultsUI();
+  renderCwMdList();
+  toast(state.cwLastExtract);
+}
+
+const MAX_MD_FILES_PER_BATCH = 32;
+const MAX_MD_FILE_BYTES = 512 * 1024;
+const MAX_MD_TOTAL_BYTES = 2 * 1024 * 1024;
+
+function validateMdUploadFiles(files) {
+  const valid = [...(files || [])].filter(
+    f => /\.(md|markdown)$/i.test(f.name) || (f.type || '').includes('markdown')
+  );
+  if (!valid.length) {
+    toast('请选择 .md 或 .markdown 文件', true);
+    return null;
+  }
+  if (valid.length > MAX_MD_FILES_PER_BATCH) {
+    toast(`单次最多上传 ${MAX_MD_FILES_PER_BATCH} 份 .md 文档`, true);
+    return null;
+  }
+  let total = 0;
+  for (const f of valid) {
+    if (f.size > MAX_MD_FILE_BYTES) {
+      toast(`文件 ${f.name} 超过单文件 512 KiB 上限`, true);
+      return null;
+    }
+    total += f.size;
+  }
+  if (total > MAX_MD_TOTAL_BYTES) {
+    toast('单次上传的 .md 文件总大小超过 2 MiB 上限', true);
+    return null;
+  }
+  return valid;
+}
+
+function getCwMdRetentionWarning() {
+  if (!state.cwSeedFiles.length || state.cwGitSource !== 'BUILTIN_MANAGED') return '';
+  const retMode = document.getElementById('cw-ret-mode')?.value || 'GOAL_DECLARED_FILES';
+  if (retMode === 'CONTEXT_ONLY') {
+    return '注意：当前保留策略为 CONTEXT_ONLY，首次检查点净化会清除 .md 文档；建议改为白名单保留。';
+  }
+  const allow = splitCsv(document.getElementById('cw-allow-globs')?.value).map(globToRx);
+  const deny = splitCsv(document.getElementById('cw-deny-globs')?.value).map(globToRx);
+  const dropped = state.cwSeedFiles
+    .map(f => f.targetPath)
+    .filter(p => deny.some(r => r.test(p)) || !allow.some(r => r.test(p)));
+  if (dropped.length) {
+    return `注意：${dropped.join(', ')} 未命中保留白名单，将在首次检查点净化时被清除。`;
+  }
+  return '';
+}
+
+function renderCwMdList() {
+  const wrap = document.getElementById('cw-md-loaded-wrap');
+  const clearBtn = document.getElementById('cw-md-clear-btn');
+  if (!wrap) return;
+  if (!state.cwSeedFiles.length) {
+    wrap.classList.add('hidden');
+    clearBtn?.classList.add('hidden');
+    return;
+  }
+  wrap.classList.remove('hidden');
+  clearBtn?.classList.remove('hidden');
+  const warnText = getCwMdRetentionWarning();
+  const sumEl = document.getElementById('cw-md-summary');
+  if (sumEl) {
+    sumEl.innerHTML = `
+      <span class="px-2 py-0.5 rounded-full border border-emerald-200 bg-emerald-50 text-emerald-700 text-[11px] font-semibold">
+        已附加 ${state.cwSeedFiles.length} 份补充 .md${state.cwGitSource === 'BUILTIN_MANAGED' ? '（创建时写入 seed_files）' : ''}
+      </span>
+      ${
+        state.cwSuggestedSteps.length
+          ? `<button type="button" id="cw-apply-step-btn" class="px-2 py-0.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 text-[11px] font-medium hover:bg-indigo-100">识别到 ${state.cwSuggestedSteps.length} 个步骤 · 填入初始任务</button>`
+          : ''
+      }
+      ${
+        warnText
+          ? `<div id="cw-md-ret-warn" class="w-full text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1">${esc(warnText)}</div>`
+          : '<div id="cw-md-ret-warn" class="hidden"></div>'
+      }
+    `;
+    document.getElementById('cw-apply-step-btn')?.addEventListener('click', () => {
+      document.getElementById('cw-item-name').value = state.cwSuggestedSteps[0].slice(0, 40);
+      if (!document.getElementById('cw-cmd').value.trim()) {
+        document.getElementById('cw-cmd').value = `echo "step: ${state.cwSuggestedSteps[0].replace(/"/g, '')}"`;
+      }
+      updateCreateDefaultsUI();
+    });
+  }
+  const listEl = document.getElementById('cw-md-list');
+  if (!listEl) return;
+  listEl.innerHTML = state.cwSeedFiles
+    .map(
+      (f, i) => `
+    <div class="flex flex-wrap items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-[11px]">
+      <span class="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-semibold">MD</span>
+      <span class="font-semibold text-slate-800">${esc(f.filename)}</span>
+      <span class="text-slate-400">→</span>
+      <input type="text" data-md-path="${i}" value="${esc(f.targetPath)}" class="flex-1 min-w-[140px] px-2 py-0.5 border border-slate-200 rounded font-mono text-[11px]" />
+      <button type="button" data-md-apply="${i}" class="px-2 py-0.5 rounded border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-medium" title="从该文档提取名称、目标及可选配置填入当前表单">应用到表单</button>
+      <button type="button" data-md-prev="${i}" class="px-2 py-0.5 rounded border border-slate-200 hover:bg-slate-50">预览</button>
+      <button type="button" data-md-del="${i}" class="px-2 py-0.5 rounded border border-rose-200 text-rose-600 hover:bg-rose-50">移除</button>
+    </div>
+  `
+    )
+    .join('');
+  listEl.querySelectorAll('[data-md-path]').forEach(inp =>
+    inp.addEventListener('input', () => {
+      const idx = Number(inp.dataset.mdPath);
+      if (state.cwSeedFiles[idx]) {
+        state.cwSeedFiles[idx].targetPath = inp.value.trim() || `docs/${state.cwSeedFiles[idx].filename}`;
+        updateCwMdRetentionWarnOnly();
+      }
+    })
+  );
+  listEl.querySelectorAll('[data-md-apply]').forEach(b =>
+    b.addEventListener('click', () => applyMdRecordToForm(Number(b.dataset.mdApply)))
+  );
+  listEl.querySelectorAll('[data-md-prev]').forEach(b =>
+    b.addEventListener('click', () => {
+      const f = state.cwSeedFiles[Number(b.dataset.mdPrev)];
+      if (f) openMdPreview(f.targetPath, f.content);
+    })
+  );
+  listEl.querySelectorAll('[data-md-del]').forEach(b =>
+    b.addEventListener('click', () => {
+      state.cwSeedFiles.splice(Number(b.dataset.mdDel), 1);
+      updateCreateDefaultsUI();
+      renderCwMdList();
+    })
+  );
+}
+
+function updateCwMdRetentionWarnOnly() {
+  const warnEl = document.getElementById('cw-md-ret-warn');
+  if (!warnEl) return;
+  const txt = getCwMdRetentionWarning();
+  if (txt) {
+    warnEl.className =
+      'w-full text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1';
+    warnEl.textContent = txt;
+  } else {
+    warnEl.className = 'hidden';
+    warnEl.textContent = '';
+  }
+}
+
+async function handleCreateMdFiles(files) {
+  const valid = validateMdUploadFiles(files);
+  if (!valid) return;
+  for (const file of valid) {
+    const text = await file.text();
+    attachSupplementalMd(file.name, text);
+  }
+}
+
+function updateCreateDefaultsUI() {
+  const sel = document.getElementById('new-ws-node-select');
+  const prioEl = document.getElementById('cw-prio');
+  const slotsEl = document.getElementById('cw-slots');
+  const diskEl = document.getElementById('cw-disk');
+  const tagsEl = document.getElementById('cw-tags');
+  const retModeEl = document.getElementById('cw-ret-mode');
+  const allowEl = document.getElementById('cw-allow-globs');
+  const timeoutEl = document.getElementById('cw-timeout-policy');
+  const cmdEl = document.getElementById('cw-cmd');
+  const stripEl = document.getElementById('cw-defaults-strip');
+  if (!stripEl || !sel) return;
+
+  const prio = prioEl?.value || 'P1';
+  const slots = Number(slotsEl?.value || 1);
+  const disk = Number(diskEl?.value || 2048);
+  const tags = splitCsv(tagsEl?.value);
+  const retMode = retModeEl?.value || 'GOAL_DECLARED_FILES';
+  const globs = allowEl?.value.trim() || '';
+  const timeoutPol = timeoutEl?.value || 'KEEP_WAITING';
+
+  const msgEl = document.getElementById('cw-node-compat');
+  if (msgEl) {
+    if (sel.value) {
+      const n = state.nodes.find(x => x.node_id === sel.value);
+      const errs = n ? evalNodeCompat(n, { required_slots: slots, disk_quota_mb: disk, affinity_tags: tags }) : [];
+      msgEl.innerHTML = errs.length
+        ? `<span class="text-rose-600 font-semibold">不匹配：${esc(errs.join('；'))}</span>`
+        : `<span class="text-emerald-700 font-semibold">✓ 节点 ${esc(sel.value)} 资源与标签兼容</span>`;
+    } else {
+      msgEl.textContent = '';
+    }
+  }
+
+  const nodeLbl = sel.value ? `初始派发 ${sel.value}` : '自动调度';
+  const retLbl = retMode === 'CONTEXT_ONLY' ? '仅保留 .taskflow' : `保留 ${globs || '白名单产物'}`;
+  const toLbl = timeoutPol === 'KEEP_WAITING' ? '持续等待人工输入' : timeoutPol;
+  const mdSuffix = state.cwSeedFiles.length ? ` · 含 ${state.cwSeedFiles.length} 份补充 .md` : '';
+  stripEl.textContent = `默认策略：${nodeLbl} · ${prio} · ${retLbl} · ${toLbl} · ${slots} 槽位 / ${(
+    disk / 1024
+  ).toFixed(disk >= 1024 ? 0 : 1)}GB${mdSuffix}`;
+
+  const isDecl = retMode === 'GOAL_DECLARED_FILES';
+  document.getElementById('cw-allow-wrap')?.classList.toggle('hidden', !isDecl);
+  document.getElementById('cw-ret-extra')?.classList.toggle('hidden', !isDecl);
+  if (state.cwDryRunOpen) renderCwDryRun();
+
+  const hasCmd = Boolean(cmdEl?.value.trim());
+  document.getElementById('cw-cmd-extra')?.classList.toggle('hidden', !hasCmd);
+  const submitBtn = document.getElementById('cw-submit-btn');
+  if (submitBtn && !state.cwSubmitting) {
+    submitBtn.textContent = hasCmd ? '创建工作区并添加初始任务' : '创建工作区';
+  }
+  updateCwMdRetentionWarnOnly();
+}
+
+function renderCwDryRun() {
+  const tbody = document.getElementById('cw-dryrun-tbody');
+  if (!tbody) return;
+  const retMode = document.getElementById('cw-ret-mode')?.value || 'GOAL_DECLARED_FILES';
+  const allow = splitCsv(document.getElementById('cw-allow-globs')?.value);
+  const deny = splitCsv(document.getElementById('cw-deny-globs')?.value);
+  tbody.innerHTML = SAMPLE_DRY_FILES.map(f => {
+    let keep = false;
+    let rule = '';
+    if (f.path.startsWith('.taskflow/')) {
+      keep = true;
+      rule = '.taskflow 系统保留';
+    } else if (retMode === 'CONTEXT_ONLY') {
+      keep = false;
+      rule = 'CONTEXT_ONLY 清理';
+    } else {
+      const hd = deny.find(d => globToRx(d).test(f.path));
+      if (hd) {
+        keep = false;
+        rule = `deny: ${hd}`;
+      } else {
+        const ha = allow.find(a => globToRx(a).test(f.path));
+        if (ha) {
+          keep = true;
+          rule = `allow: ${ha}`;
+        } else {
+          keep = false;
+          rule = '未命中白名单';
+        }
+      }
+    }
+    return `
+      <tr class="border-t border-slate-100">
+        <td class="py-1.5 px-2.5 font-mono">${esc(f.path)}</td>
+        <td class="py-1.5 px-2.5"><span class="px-1.5 py-0.5 rounded-full border text-[10px] font-semibold ${keep ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-rose-50 text-rose-700 border-rose-200'}">${keep ? '保留' : '清除'}</span></td>
+        <td class="py-1.5 px-2.5 text-slate-500">${esc(rule)}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function openMdPreview(title, content) {
+  const tEl = document.getElementById('md-preview-title');
+  const bEl = document.getElementById('md-preview-body');
+  if (tEl) tEl.textContent = title;
+  if (bEl) bEl.textContent = content ?? '(文件内容为空或非 UTF-8)';
+  openModal('md-preview-modal');
+}
+
+function renderDagSvgInto(boxEl, allItems) {
+  if (!boxEl || !allItems || !allItems.length) return;
+  const cols = [];
+  const placed = new Map();
+  const rem = [...allItems];
+  while (rem.length) {
+    const nxt = rem.filter(it => (it.depends_on || []).every(d => placed.has(d)));
+    const batch = nxt.length ? nxt : [rem[0]];
+    const col = cols.length;
+    batch.forEach((it, row) => placed.set(it.item_id, { col, row, item: it }));
+    cols.push(batch);
+    for (const b of batch) {
+      const ix = rem.indexOf(b);
+      if (ix >= 0) rem.splice(ix, 1);
+    }
+  }
+  const maxR = Math.max(1, ...cols.map(c => c.length));
+  const bw = 148;
+  const bh = 44;
+  const gx = 38;
+  const gy = 14;
+  const W = Math.max(460, cols.length * (bw + gx) + 28);
+  const H = maxR * (bh + gy) + 28;
+  const edges = [];
+  const nodes = [];
+  placed.forEach(({ col, row, item }) => {
+    const x = 14 + col * (bw + gx);
+    const y = 14 + row * (bh + gy);
+    for (const dep of item.depends_on || []) {
+      const p = placed.get(dep);
+      if (!p) continue;
+      const sx = 14 + p.col * (bw + gx) + bw;
+      const sy = 14 + p.row * (bh + gy) + bh / 2;
+      const tx = x;
+      const ty = y + bh / 2;
+      const mx = (sx + tx) / 2;
+      edges.push(
+        `<path d="M ${sx} ${sy} C ${mx} ${sy}, ${mx} ${ty}, ${tx} ${ty}" fill="none" stroke="#94a3b8" stroke-width="1.5" marker-end="url(#dag-arr)" />`
+      );
+    }
+    const fill =
+      item.status === 'COMPLETED'
+        ? '#ecfdf5'
+        : item.status === 'RUNNING'
+          ? '#eef2ff'
+          : item.status === 'AWAITING_INPUT'
+            ? '#f5f3ff'
+            : '#f8fafc';
+    const stroke =
+      item.status === 'COMPLETED'
+        ? '#10b981'
+        : item.status === 'RUNNING'
+          ? '#4f46e5'
+          : item.status === 'AWAITING_INPUT'
+            ? '#7c3aed'
+            : '#cbd5e1';
+    nodes.push(
+      `<g transform="translate(${x},${y})"><rect width="${bw}" height="${bh}" rx="8" fill="${fill}" stroke="${stroke}" stroke-width="1.4" /><text x="8" y="17" font-size="10" font-weight="700" font-family="ui-monospace, monospace" fill="#334155">${esc(item.item_id)}</text><text x="8" y="33" font-size="11" font-weight="600" fill="#0f172a">${esc(String(item.name || '').slice(0, 14))}</text></g>`
+    );
+  });
+  boxEl.innerHTML = `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}"><defs><marker id="dag-arr" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 Z" fill="#94a3b8" /></marker></defs>${edges.join('')}${nodes.join('')}</svg>`;
+}
+
+function openPatchWorkspaceModal(wsId) {
+  const ws =
+    state.wsDetail?.workspace?.workspace_id === wsId
+      ? state.wsDetail.workspace
+      : state.workspaces.find(w => w.workspace_id === wsId) ||
+        state.allWorkspaces.find(w => w.workspace_id === wsId);
+  if (!ws) return;
+  state.patchWsId = wsId;
+  document.getElementById('pm-title').textContent = `Workspace 设置 · ${ws.workspace_id}`;
+  document.getElementById('pm-name').value = ws.name || '';
+  document.getElementById('pm-prio').value = ws.priority || 'P1';
+  document.getElementById('pm-goal').value = ws.common_goal || '';
+  document.getElementById('pm-tags').value = (ws.affinity_tags || []).join(',');
+  const rp = ws.retention_policy || { mode: 'CONTEXT_ONLY' };
+  document.getElementById('pm-ret-mode').value = rp.mode || 'CONTEXT_ONLY';
+  document.getElementById('pm-allow').value = (rp.allow_globs || []).join(',');
+  document.getElementById('pm-deny').value = (rp.deny_globs || []).join(',');
+  const decl = (rp.mode || 'CONTEXT_ONLY') === 'GOAL_DECLARED_FILES';
+  document.getElementById('pm-allow-wrap')?.classList.toggle('hidden', !decl);
+  document.getElementById('pm-deny-wrap')?.classList.toggle('hidden', !decl);
+  const tp = ws.default_input_timeout || { policy: 'KEEP_WAITING' };
+  document.getElementById('pm-timeout').value = tp.policy || 'KEEP_WAITING';
+  document.getElementById('pm-timeout-secs-wrap')?.classList.toggle('hidden', tp.policy === 'KEEP_WAITING');
+  document.getElementById('pm-timeout-secs').value = String(tp.after_secs || 1800);
+  document.getElementById('pm-auto-plan').checked = Boolean(ws.allow_auto_plan_mutation);
+  openModal('patch-workspace-modal');
 }
 
 function formatMemoryMb(mb) {
@@ -617,10 +1266,16 @@ async function refreshData() {
     }
 
     if (state.openWsId) {
-      api.getWorkspaceDetail(state.openWsId)
-        .then(detail => {
+      const targetWsId = state.openWsId;
+      Promise.all([
+        api.getWorkspaceDetail(targetWsId),
+        api.getWorkspaceContext(targetWsId).catch(() => null),
+      ])
+        .then(([detail, ctx]) => {
+          if (state.openWsId !== targetWsId) return;
           state.wsDetail = detail;
-          renderWsDetail();
+          state.wsDetailCtx = ctx;
+          renderWsDetail({ preserveForm: true });
         })
         .catch(() => {});
     }
@@ -788,6 +1443,7 @@ function renderNodeSelectors() {
         return `<option value="${esc(n.node_id)}" ${disabled}>${esc(n.name)} (${esc(n.node_id)}) · 空闲 ${n.available_slots}/${n.max_slots}</option>`;
       }).join('');
     newWsNode.value = prev;
+    updateCreateDefaultsUI();
   }
 }
 
@@ -918,7 +1574,12 @@ async function openWsDetail(wsId) {
     body.innerHTML = '<div class="text-slate-400 text-center py-8">正在加载工作区三层编排详情...</div>';
   }
   try {
-    state.wsDetail = await api.getWorkspaceDetail(wsId);
+    const [detail, ctx] = await Promise.all([
+      api.getWorkspaceDetail(wsId),
+      api.getWorkspaceContext(wsId).catch(() => null),
+    ]);
+    state.wsDetail = detail;
+    state.wsDetailCtx = ctx;
     renderWsDetail();
   } catch (err) {
     toast(err.message, true);
@@ -928,6 +1589,7 @@ async function openWsDetail(wsId) {
 function closeWsDetail() {
   state.openWsId = null;
   state.wsDetail = null;
+  state.wsDetailCtx = null;
   const el = document.getElementById('ws-detail-backdrop');
   if (el) {
     el.classList.add('hidden');
@@ -956,7 +1618,7 @@ function itemActionsHtml(it) {
   return btns.join(' ');
 }
 
-function renderWsDetail() {
+function renderWsDetail(opts = {}) {
   const detail = state.wsDetail;
   if (!detail || !detail.workspace) return;
   const w = detail.workspace;
@@ -967,9 +1629,48 @@ function renderWsDetail() {
   stBadge.className = `px-2 py-0.5 rounded-full border text-[11px] font-semibold ${sm.badge}`;
   stBadge.textContent = sm.label;
   document.getElementById('ws-detail-sub').textContent = `节点 ${w.assigned_node_id || '待调度池'} · Epoch ${w.current_epoch} · Context Rev ${w.context_revision} · Goal: ${w.common_goal}`;
+  document.getElementById('ws-detail-console-btn')?.classList.toggle('hidden', !w.assigned_node_id);
+
+  const body = document.getElementById('ws-detail-body');
+  if (!body) return;
+
+  let savedForm = null;
+  if (opts.preserveForm && body.querySelector('#wd-quick-add-form')) {
+    const activeEl = document.activeElement;
+    const focusInfo =
+      activeEl && body.contains(activeEl) && activeEl.id
+        ? {
+            id: activeEl.id,
+            selStart: typeof activeEl.selectionStart === 'number' ? activeEl.selectionStart : null,
+            selEnd: typeof activeEl.selectionEnd === 'number' ? activeEl.selectionEnd : null,
+          }
+        : null;
+    savedForm = {
+      qtName: body.querySelector('#qt-name')?.value ?? '',
+      qtCmd: body.querySelector('#qt-cmd')?.value ?? '',
+      qtTaskSelect: body.querySelector('#qt-task-select')?.value ?? '',
+      qtDriver: body.querySelector('#qt-driver')?.value ?? 'PTY_CONSOLE',
+      qtHook: body.querySelector('#qt-hook')?.value ?? '',
+      qtResumable: body.querySelector('#qt-resumable')?.checked ?? true,
+      qtCross: body.querySelector('#qt-cross')?.checked ?? false,
+      deps: [...body.querySelectorAll('.qt-dep-cb:checked')].map(c => c.value),
+      newStageOpen: !body.querySelector('#qt-new-stage-box')?.classList.contains('hidden'),
+      nsName: body.querySelector('#qt-ns-name')?.value ?? '',
+      nsPrio: body.querySelector('#qt-ns-prio')?.value ?? 'P1',
+      focusInfo,
+    };
+  }
 
   const tasks = detail.tasks || [];
   const items = detail.items || [];
+  const isBuiltinGit = (w.git_source?.source || 'BUILTIN_MANAGED') === 'BUILTIN_MANAGED';
+  const canEditCtx = isBuiltinGit && !w.assigned_node_id && w.status !== 'MIGRATING';
+  const isContextOnly = (w.retention_policy?.mode || 'CONTEXT_ONLY') === 'CONTEXT_ONLY';
+  const ctxFiles = (state.wsDetailCtx?.files || []).filter(
+    f => f.path !== '.gitignore' && !f.path.startsWith('.taskflow/')
+  );
+  const defaultTask =
+    [...tasks].reverse().find(t => t.status !== 'COMPLETED') || tasks[tasks.length - 1];
 
   const tasksHtml = tasks.map(t => {
     const tm = TASK_STATUS_META[t.status] || { label: t.status, cls: 'bg-slate-100' };
@@ -1013,23 +1714,10 @@ function renderWsDetail() {
         </div>
         ${t.goal_description ? `<div class="text-[11px] text-slate-600">${esc(t.goal_description)}</div>` : ''}
         <div class="space-y-2">${itemsHtml}</div>
-
-        <form data-add-item-form="1" data-ws-id="${esc(w.workspace_id)}" data-task-id="${esc(t.task_id)}" class="pt-2 border-t border-slate-200/80 grid grid-cols-12 gap-1.5 items-center">
-          <input name="name" required placeholder="新增执行项名称 *" class="col-span-3 px-2 py-1.5 border border-slate-200 rounded-lg bg-white" />
-          <input name="exec_command" required placeholder="执行命令 (exec_command) *" class="col-span-4 px-2 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
-          <select name="driver_mode" class="col-span-2 px-1.5 py-1.5 border border-slate-200 rounded-lg bg-white">
-            <option value="PTY_CONSOLE">PTY 终端</option>
-            <option value="STRUCTURED_IPC">结构化 IPC</option>
-          </select>
-          <input name="depends_on" placeholder="依赖 item_id (逗号)" class="col-span-2 px-2 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
-          <button type="submit" class="col-span-1 py-1.5 rounded-lg bg-indigo-600 text-white font-semibold">+ 项</button>
-        </form>
       </div>
     `;
-  }).join('') || '<div class="text-slate-400 text-center py-6 border border-dashed rounded-xl">暂无阶段任务 (WorkTask)</div>';
+  }).join('') || '<div class="text-slate-400 text-center py-6 border border-dashed border-slate-300 rounded-xl">空工作区：暂无任务阶段，在上方输入执行项名称和命令即可自动建段编排。</div>';
 
-  const body = document.getElementById('ws-detail-body');
-  if (!body) return;
   body.innerHTML = `
     <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 grid grid-cols-2 sm:grid-cols-4 gap-3">
       <div><div class="text-[11px] text-slate-500">当前 Head SHA</div><div class="badge-mono font-semibold truncate">${esc(w.head_commit_sha || '--')}</div></div>
@@ -1039,26 +1727,237 @@ function renderWsDetail() {
       ${w.last_error ? `<div class="col-span-full text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5">${esc(w.last_error)}</div>` : ''}
     </div>
 
+    <!-- Supplemental Context Docs Accordion -->
+    <div class="rounded-xl border border-slate-200 overflow-hidden">
+      <button type="button" id="wd-docs-toggle" class="w-full px-3.5 py-2 bg-slate-50 hover:bg-slate-100 flex items-center justify-between text-left font-semibold text-slate-700">
+        <span>${state.wdDocsOpen ? '▾' : '▸'} 补充上下文文档（${ctxFiles.length} 份 · 不替代工作区定义）</span>
+        <span class="text-[11px] text-slate-500 font-normal">${canEditCtx ? '支持待调度工作区上传/移除 .md' : isBuiltinGit ? '已绑定节点，只读查看' : '外部 Git 模式由仓库自带'}</span>
+      </button>
+      <div class="${state.wdDocsOpen ? '' : 'hidden'} p-3 border-t border-slate-200 bg-white space-y-2">
+        <div class="flex flex-wrap items-center gap-1.5">
+          ${
+            canEditCtx
+              ? `<input id="wd-add-md-input" type="file" accept=".md,.markdown,text/markdown" multiple class="hidden" />
+                 <button type="button" id="wd-add-md-btn" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold text-slate-700">+ 上传补充 .md</button>`
+              : `<span class="text-[11px] text-slate-400">${isBuiltinGit ? '提示：工作区解绑（UNBOUND）后可在线补充或移除 .md' : '外部 Git 仓库请在仓库内维护文档'}</span>`
+          }
+          ${ctxFiles
+            .map(
+              f => `
+            <span class="inline-flex items-center rounded-lg border border-indigo-200 bg-indigo-50 overflow-hidden">
+              <button type="button" data-action="preview-ws-md" data-ws-id="${esc(w.workspace_id)}" data-file="${esc(f.path)}" class="px-2.5 py-1 text-indigo-700 font-medium hover:bg-indigo-100">📄 ${esc(f.path)}</button>
+              ${
+                canEditCtx
+                  ? `<button type="button" data-action="del-ws-md" data-ws-id="${esc(w.workspace_id)}" data-file="${esc(f.path)}" class="px-1.5 py-1 border-l border-indigo-200 text-rose-600 hover:bg-rose-50 font-bold" title="移除该补充文档">×</button>`
+                  : ''
+              }
+            </span>
+          `
+            )
+            .join('')}
+          ${!ctxFiles.length && canEditCtx ? '<span class="text-[11px] text-slate-400">暂无补充文档，可按需上传说明或规范</span>' : ''}
+        </div>
+        ${
+          isContextOnly && (ctxFiles.length > 0 || canEditCtx)
+            ? '<div class="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1">当前保留模式为 CONTEXT_ONLY，首次检查点净化会清除非 .taskflow 文件；如需持久保留请先在「设置 (PATCH)」中切换为白名单模式。</div>'
+            : ''
+        }
+      </div>
+    </div>
+
+    <!-- Quick-Add TaskItem Card (Minimal Default + Collapsed Advanced) -->
+    <form id="wd-quick-add-form" data-ws-id="${esc(w.workspace_id)}" class="p-3.5 rounded-2xl border border-slate-200 bg-slate-50/70 space-y-2.5">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="font-bold text-slate-800">快速添加执行项（默认自动归入当前阶段并即时调度）</span>
+        <div class="flex items-center gap-3 text-[11px]">
+          ${items.length >= 2 ? `<button type="button" id="wd-dag-toggle" class="font-semibold text-indigo-600 hover:underline">${state.wdDagOpen ? '隐藏 DAG 依赖图' : '查看 DAG 依赖图'}</button>` : ''}
+          <button type="button" id="wd-adv-toggle" class="font-semibold text-indigo-600 hover:underline">${state.wdAdvOpen ? '▾ 收起高级微调' : '▸ 高级微调（阶段/依赖/驱动/钩子）'}</button>
+        </div>
+      </div>
+      <div class="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+        <input id="qt-name" name="name" required placeholder="执行项名称 *" class="sm:col-span-4 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
+        <input id="qt-cmd" name="exec_command" required placeholder="执行命令 (exec_command) *，如 pytest -q" class="sm:col-span-6 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+        <button type="submit" class="sm:col-span-2 py-1.5 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">+ 添加执行项</button>
+      </div>
+
+      <div id="wd-adv-body" class="${state.wdAdvOpen ? '' : 'hidden'} pt-2.5 border-t border-dashed border-slate-300 space-y-2.5">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <div>
+            <label class="block font-medium text-slate-600 mb-1">归属阶段 (WorkTask)</label>
+            <div class="flex gap-1.5">
+              <select id="qt-task-select" class="flex-1 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+                ${tasks.length ? tasks.map(t => `<option value="${esc(t.task_id)}" ${defaultTask && t.task_id === defaultTask.task_id ? 'selected' : ''}>L2 #${t.seq_order} ${esc(t.name)}</option>`).join('') : '<option value="__auto__">主执行序列 (自动创建)</option>'}
+              </select>
+              <button type="button" id="qt-new-stage-btn" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium shrink-0">+ 新建阶段</button>
+            </div>
+            <div id="qt-new-stage-box" class="hidden flex gap-1.5 mt-1.5">
+              <input id="qt-ns-name" placeholder="新阶段名称 *" class="flex-1 px-2.5 py-1 border border-slate-200 rounded-lg bg-white" />
+              <select id="qt-ns-prio" class="px-2 py-1 border border-slate-200 rounded-lg bg-white">
+                <option value="P0">P0</option>
+                <option value="P1" selected>P1</option>
+                <option value="P2">P2</option>
+              </select>
+              <button type="button" id="qt-ns-save" class="px-2.5 py-1 rounded-lg bg-indigo-600 text-white font-semibold">创建</button>
+            </div>
+          </div>
+          <div>
+            <label class="block font-medium text-slate-600 mb-1">交互驱动模式</label>
+            <select id="qt-driver" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+              <option value="PTY_CONSOLE" selected>PTY 实时终端 (PTY_CONSOLE)</option>
+              <option value="STRUCTURED_IPC">结构化 NDJSON 侧信道 (STRUCTURED_IPC)</option>
+            </select>
+          </div>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <div>
+            <label class="block font-medium text-slate-600 mb-1">前置依赖项 (depends_on)</label>
+            <div id="qt-deps-box" class="flex flex-wrap gap-1.5">
+              ${
+                items.length
+                  ? items
+                      .map(
+                        it => `
+                    <label class="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-200 bg-white cursor-pointer text-[11px]">
+                      <input type="checkbox" class="qt-dep-cb" value="${esc(it.item_id)}" />
+                      <span class="font-mono">${esc(it.item_id)}</span>
+                    </label>
+                  `
+                      )
+                      .join('')
+                  : '<span class="text-slate-400">暂无前序可执行项</span>'
+              }
+            </div>
+          </div>
+          <div>
+            <label class="block font-medium text-slate-600 mb-1">优雅冻结钩子 (quiesce_hook_cmd，可选)</label>
+            <input id="qt-hook" placeholder="例如：./scripts/flush_checkpoint.sh" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+          </div>
+        </div>
+        <div class="flex flex-wrap items-center gap-4 text-slate-700">
+          <label class="flex items-center gap-1.5 cursor-pointer">
+            <input id="qt-resumable" type="checkbox" checked class="rounded border-slate-300" />
+            <span>支持断点续跑 (<code class="font-mono">resumable</code>)</span>
+          </label>
+          <label class="flex items-center gap-1.5 cursor-pointer">
+            <input id="qt-cross" type="checkbox" class="rounded border-slate-300" />
+            <span>声明可跨 OS 迁移</span>
+          </label>
+        </div>
+      </div>
+    </form>
+
+    <div id="wd-dag-box" class="${state.wdDagOpen && items.length >= 2 ? '' : 'hidden'} p-3 rounded-xl border border-slate-200 bg-white overflow-x-auto"></div>
+
     <div class="space-y-3">
       <div class="flex items-center justify-between">
-        <h4 class="font-bold text-slate-800">阶段任务与串行执行项 (WorkTask → TaskItem)</h4>
-        <div class="flex gap-1.5">${workspaceActionsHtml(w)}</div>
+        <h4 class="font-bold text-slate-800">阶段任务与执行项 (WorkTask → TaskItem)</h4>
+        <div class="flex flex-wrap gap-1.5">${workspaceActionsHtml(w)}</div>
       </div>
       ${tasksHtml}
     </div>
-
-    <form data-add-task-form="1" data-ws-id="${esc(w.workspace_id)}" class="p-3.5 rounded-2xl border border-dashed border-indigo-300 bg-indigo-50/40 grid grid-cols-12 gap-2 items-center">
-      <input name="name" required placeholder="新增阶段任务名称 *" class="col-span-4 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
-      <input name="goal_description" placeholder="阶段目标说明..." class="col-span-5 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
-      <select name="priority" class="col-span-1 px-1.5 py-1.5 border border-slate-200 rounded-lg bg-white">
-        <option value="P0">P0</option>
-        <option value="P1" selected>P1</option>
-        <option value="P2">P2</option>
-        <option value="P3">P3</option>
-      </select>
-      <button type="submit" class="col-span-2 py-1.5 rounded-lg bg-indigo-600 text-white font-semibold">+ 新增阶段</button>
-    </form>
   `;
+
+  if (state.wdDagOpen && items.length >= 2) {
+    renderDagSvgInto(document.getElementById('wd-dag-box'), items);
+  }
+
+  if (savedForm) {
+    const qn = body.querySelector('#qt-name');
+    const qc = body.querySelector('#qt-cmd');
+    const qts = body.querySelector('#qt-task-select');
+    const qd = body.querySelector('#qt-driver');
+    const qh = body.querySelector('#qt-hook');
+    const qr = body.querySelector('#qt-resumable');
+    const qcr = body.querySelector('#qt-cross');
+    if (qn) qn.value = savedForm.qtName;
+    if (qc) qc.value = savedForm.qtCmd;
+    if (qts && [...qts.options].some(o => o.value === savedForm.qtTaskSelect)) {
+      qts.value = savedForm.qtTaskSelect;
+    }
+    if (qd) qd.value = savedForm.qtDriver;
+    if (qh) qh.value = savedForm.qtHook;
+    if (qr) qr.checked = savedForm.qtResumable;
+    if (qcr) qcr.checked = savedForm.qtCross;
+    if (savedForm.deps.length) {
+      body.querySelectorAll('.qt-dep-cb').forEach(cb => {
+        cb.checked = savedForm.deps.includes(cb.value);
+      });
+    }
+    if (savedForm.newStageOpen) {
+      body.querySelector('#qt-new-stage-box')?.classList.remove('hidden');
+    }
+    const nsn = body.querySelector('#qt-ns-name');
+    const nsp = body.querySelector('#qt-ns-prio');
+    if (nsn) nsn.value = savedForm.nsName;
+    if (nsp) nsp.value = savedForm.nsPrio;
+    if (savedForm.focusInfo?.id) {
+      const targetEl = body.querySelector(`#${CSS.escape(savedForm.focusInfo.id)}`);
+      if (targetEl) {
+        targetEl.focus({ preventScroll: true });
+        if (
+          savedForm.focusInfo.selStart !== null &&
+          typeof targetEl.setSelectionRange === 'function'
+        ) {
+          try {
+            targetEl.setSelectionRange(savedForm.focusInfo.selStart, savedForm.focusInfo.selEnd);
+          } catch (_) {}
+        }
+      }
+    }
+  }
+
+  body.querySelector('#wd-docs-toggle')?.addEventListener('click', () => {
+    state.wdDocsOpen = !state.wdDocsOpen;
+    renderWsDetail();
+  });
+  body.querySelector('#wd-adv-toggle')?.addEventListener('click', () => {
+    state.wdAdvOpen = !state.wdAdvOpen;
+    renderWsDetail();
+  });
+  body.querySelector('#wd-dag-toggle')?.addEventListener('click', () => {
+    state.wdDagOpen = !state.wdDagOpen;
+    renderWsDetail();
+  });
+  body.querySelector('#qt-new-stage-btn')?.addEventListener('click', () => {
+    body.querySelector('#qt-new-stage-box')?.classList.toggle('hidden');
+  });
+  body.querySelector('#qt-ns-save')?.addEventListener('click', async () => {
+    const sn = body.querySelector('#qt-ns-name')?.value.trim();
+    if (!sn) {
+      toast('请填写新阶段名称', true);
+      return;
+    }
+    const sp = body.querySelector('#qt-ns-prio')?.value || 'P1';
+    try {
+      await api.createWorkTask(w.workspace_id, { name: sn, goal_description: '', priority: sp });
+      toast(`已创建阶段 ${sn}`);
+      await openWsDetail(w.workspace_id);
+      await refreshData();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+  body.querySelector('#wd-add-md-btn')?.addEventListener('click', () => {
+    body.querySelector('#wd-add-md-input')?.click();
+  });
+  body.querySelector('#wd-add-md-input')?.addEventListener('change', async e => {
+    const valid = validateMdUploadFiles(e.target.files);
+    e.target.value = '';
+    if (!valid) return;
+    try {
+      const files = [];
+      for (const f of valid) {
+        files.push({ path: `docs/${f.name}`, content: await f.text() });
+      }
+      state.wdDocsOpen = true;
+      await api.upsertWorkspaceContextFiles(w.workspace_id, files);
+      toast(`已为 ${w.workspace_id} 补充 ${files.length} 份 .md 上下文文档`);
+      await openWsDetail(w.workspace_id);
+      await refreshData();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1487,6 +2386,15 @@ function renderContextDrawer() {
 
   const outcomesEntries = Object.entries(data.outcomes || {});
   const files = data.files || [];
+  const ws =
+    state.workspaces.find(w => w.workspace_id === data.workspace_id) ||
+    state.allWorkspaces.find(w => w.workspace_id === data.workspace_id);
+  const isBuiltinGit = !ws || (ws.git_source?.source || 'BUILTIN_MANAGED') === 'BUILTIN_MANAGED';
+  const canEditCtx = Boolean(
+    isBuiltinGit && (!ws || (!ws.assigned_node_id && ws.status !== 'MIGRATING'))
+  );
+  const selectedIsSystem =
+    data.selected_file === '.gitignore' || (data.selected_file || '').startsWith('.taskflow/');
 
   body.innerHTML = `
     <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
@@ -1505,7 +2413,17 @@ function renderContextDrawer() {
     </div>
 
     <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
-      <div class="font-bold text-slate-800">提交树留存文件清单 (${files.length} 个文件 · 点击预览)</div>
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="font-bold text-slate-800">提交树留存文件清单 (${files.length} 个文件 · 点击预览)</div>
+        ${
+          canEditCtx
+            ? `<div>
+                 <input id="ctx-add-md-input" type="file" accept=".md,.markdown,text/markdown" multiple class="hidden" />
+                 <button type="button" id="ctx-add-md-btn" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 font-semibold hover:bg-indigo-100">+ 补充 .md</button>
+               </div>`
+            : `<span class="text-[11px] text-slate-400">${isBuiltinGit ? '已绑定节点，解绑后可补充 .md' : '外部 Git 模式'}</span>`
+        }
+      </div>
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-52 overflow-y-auto">
         ${files.map(f => `
           <button type="button" data-action="preview-ctx-file" data-ws-id="${esc(data.workspace_id)}" data-file="${esc(f.path)}" class="px-2.5 py-1.5 rounded-lg border text-left flex items-center justify-between gap-2 ${data.selected_file === f.path ? 'border-indigo-400 bg-indigo-50 text-indigo-800' : 'border-slate-200 bg-white hover:bg-slate-50'}">
@@ -1516,12 +2434,41 @@ function renderContextDrawer() {
       </div>
       ${data.selected_file ? `
         <div class="pt-2 space-y-1">
-          <div class="badge-mono font-semibold text-slate-800">文件预览: ${esc(data.selected_file)}</div>
+          <div class="flex items-center justify-between gap-2">
+            <div class="badge-mono font-semibold text-slate-800">文件预览: ${esc(data.selected_file)}</div>
+            ${
+              canEditCtx && !selectedIsSystem
+                ? `<button type="button" data-action="del-ctx-file" data-ws-id="${esc(data.workspace_id)}" data-file="${esc(data.selected_file)}" class="px-2 py-0.5 rounded border border-rose-200 text-rose-600 text-[11px] hover:bg-rose-50">移除此文档</button>`
+                : ''
+            }
+          </div>
           <pre class="bg-slate-900 text-slate-100 p-3 rounded-lg font-mono text-[11px] overflow-x-auto max-h-72">${esc(data.selected_file_content ?? '(无法以 UTF-8 预览或文件为空)')}</pre>
         </div>
       ` : ''}
     </div>
   `;
+
+  body.querySelector('#ctx-add-md-btn')?.addEventListener('click', () => {
+    body.querySelector('#ctx-add-md-input')?.click();
+  });
+  body.querySelector('#ctx-add-md-input')?.addEventListener('change', async e => {
+    const valid = validateMdUploadFiles(e.target.files);
+    e.target.value = '';
+    if (!valid) return;
+    try {
+      const entries = [];
+      for (const f of valid) {
+        entries.push({ path: `docs/${f.name}`, content: await f.text() });
+      }
+      state.ctxData = await api.upsertWorkspaceContextFiles(data.workspace_id, entries);
+      renderContextDrawer();
+      toast(`已补充 ${entries.length} 份 .md 文档到提交树`);
+      if (state.openWsId === data.workspace_id) openWsDetail(data.workspace_id);
+      refreshData();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -2192,7 +3139,11 @@ document.getElementById('view-kanban-btn')?.addEventListener('click', () => {
   document.getElementById('view-table-btn').className = 'px-3 py-1.5 rounded-lg border border-slate-200 bg-white';
 });
 
-document.getElementById('open-create-workspace-btn')?.addEventListener('click', () => openModal('create-workspace-modal'));
+document.getElementById('open-create-workspace-btn')?.addEventListener('click', () => {
+  updateCreateDefaultsUI();
+  renderCwMdList();
+  openModal('create-workspace-modal');
+});
 document.getElementById('open-create-node-btn')?.addEventListener('click', () => {
   initOnboardControlUrlIfEmpty();
   updateOnboardCommandPreview();
@@ -2216,12 +3167,81 @@ document.getElementById('admin-auth-form')?.addEventListener('submit', async e =
   await refreshData();
 });
 
-document.getElementById('ws-git-source-mode')?.addEventListener('change', e => {
-  const isExt = e.target.value === 'external';
-  const extWrap = document.getElementById('ws-ext-git-fields');
-  if (extWrap) extWrap.classList.toggle('hidden', !isExt);
-  const extInput = document.querySelector('#new-workspace-form input[name="external_repo_url"]');
-  if (extInput) extInput.required = isExt;
+document.querySelectorAll('[data-cw-git]').forEach(btn => {
+  btn.addEventListener('click', () => setCwGitSource(btn.dataset.cwGit));
+});
+
+const cwMdDropzone = document.getElementById('cw-md-dropzone');
+const cwMdInput = document.getElementById('cw-md-input');
+document.getElementById('cw-md-pick-btn')?.addEventListener('click', () => cwMdInput?.click());
+cwMdInput?.addEventListener('change', e => {
+  if (e.target.files?.length) handleCreateMdFiles(e.target.files);
+  e.target.value = '';
+});
+cwMdDropzone?.addEventListener('dragover', e => {
+  e.preventDefault();
+  cwMdDropzone.classList.add('dragover');
+});
+cwMdDropzone?.addEventListener('dragleave', () => cwMdDropzone.classList.remove('dragover'));
+cwMdDropzone?.addEventListener('drop', e => {
+  e.preventDefault();
+  cwMdDropzone.classList.remove('dragover');
+  if (e.dataTransfer?.files?.length) handleCreateMdFiles(e.dataTransfer.files);
+});
+document.getElementById('cw-md-clear-btn')?.addEventListener('click', () => {
+  state.cwSeedFiles = [];
+  state.cwSuggestedSteps = [];
+  state.cwLastExtract = '';
+  updateCreateDefaultsUI();
+  renderCwMdList();
+});
+
+document.getElementById('cw-adv-btn')?.addEventListener('click', () => {
+  state.cwAdvOpen = !state.cwAdvOpen;
+  document.getElementById('cw-adv-body')?.classList.toggle('hidden', !state.cwAdvOpen);
+  const lbl = document.getElementById('cw-adv-label');
+  if (lbl) {
+    lbl.textContent = `${state.cwAdvOpen ? '▾' : '▸'} 高级选项（调度节点、产物保留与试算、交互超时与资源配额）`;
+  }
+  const tag = document.getElementById('cw-adv-tag');
+  if (tag) tag.textContent = state.cwAdvOpen ? '已展开' : '已折叠';
+});
+
+document.getElementById('cw-dryrun-btn')?.addEventListener('click', () => {
+  state.cwDryRunOpen = !state.cwDryRunOpen;
+  document.getElementById('cw-dryrun-box')?.classList.toggle('hidden', !state.cwDryRunOpen);
+  if (state.cwDryRunOpen) renderCwDryRun();
+});
+
+document.getElementById('cw-test-path-btn')?.addEventListener('click', () => {
+  const inp = document.getElementById('cw-test-path');
+  const v = (inp?.value || '').trim().replace(/^\/+/, '');
+  if (v && !SAMPLE_DRY_FILES.some(f => f.path === v)) {
+    SAMPLE_DRY_FILES.unshift({ path: v });
+  }
+  if (inp) inp.value = '';
+  renderCwDryRun();
+});
+
+document.getElementById('cw-timeout-policy')?.addEventListener('change', e => {
+  document.getElementById('cw-timeout-secs-wrap')?.classList.toggle('hidden', e.target.value === 'KEEP_WAITING');
+  updateCreateDefaultsUI();
+});
+
+[
+  'new-ws-node-select',
+  'cw-prio',
+  'cw-slots',
+  'cw-disk',
+  'cw-tags',
+  'cw-ret-mode',
+  'cw-allow-globs',
+  'cw-deny-globs',
+  'cw-cmd',
+].forEach(id => {
+  const el = document.getElementById(id);
+  el?.addEventListener('input', updateCreateDefaultsUI);
+  el?.addEventListener('change', updateCreateDefaultsUI);
 });
 
 document.getElementById('close-ws-detail')?.addEventListener('click', closeWsDetail);
@@ -2234,8 +3254,68 @@ document.getElementById('ws-detail-console-btn')?.addEventListener('click', () =
 document.getElementById('ws-detail-context-btn')?.addEventListener('click', () => {
   if (state.openWsId) openContextDrawer(state.openWsId);
 });
+document.getElementById('ws-detail-patch-btn')?.addEventListener('click', () => {
+  if (state.openWsId) openPatchWorkspaceModal(state.openWsId);
+});
 document.getElementById('ws-detail-states-btn')?.addEventListener('click', () => {
   if (state.openWsId) openStatesModal(state.openWsId);
+});
+
+document.getElementById('pm-ret-mode')?.addEventListener('change', e => {
+  const decl = e.target.value === 'GOAL_DECLARED_FILES';
+  document.getElementById('pm-allow-wrap')?.classList.toggle('hidden', !decl);
+  document.getElementById('pm-deny-wrap')?.classList.toggle('hidden', !decl);
+});
+document.getElementById('pm-timeout')?.addEventListener('change', e => {
+  document.getElementById('pm-timeout-secs-wrap')?.classList.toggle('hidden', e.target.value === 'KEEP_WAITING');
+});
+document.getElementById('patch-workspace-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const wsId = state.patchWsId;
+  if (!wsId) return;
+  const existingWs =
+    state.wsDetail?.workspace?.workspace_id === wsId
+      ? state.wsDetail.workspace
+      : state.workspaces.find(w => w.workspace_id === wsId) ||
+        state.allWorkspaces.find(w => w.workspace_id === wsId);
+  const prevRp = existingWs?.retention_policy || {};
+  const retMode = document.getElementById('pm-ret-mode')?.value || 'CONTEXT_ONLY';
+  const retentionPolicy =
+    retMode === 'CONTEXT_ONLY'
+      ? { mode: 'CONTEXT_ONLY' }
+      : {
+          mode: 'GOAL_DECLARED_FILES',
+          allow_globs: splitCsv(document.getElementById('pm-allow')?.value),
+          deny_globs: splitCsv(document.getElementById('pm-deny')?.value),
+          ...(prevRp.max_file_size_bytes != null
+            ? { max_file_size_bytes: prevRp.max_file_size_bytes }
+            : {}),
+          ...(prevRp.total_max_bytes != null ? { total_max_bytes: prevRp.total_max_bytes } : {}),
+          ...(prevRp.max_file_count != null ? { max_file_count: prevRp.max_file_count } : {}),
+        };
+  const tp = document.getElementById('pm-timeout')?.value || 'KEEP_WAITING';
+  const timeoutPolicy =
+    tp === 'KEEP_WAITING'
+      ? { policy: 'KEEP_WAITING' }
+      : { policy: tp, after_secs: Number(document.getElementById('pm-timeout-secs')?.value || 1800) };
+
+  try {
+    await api.patchWorkspace(wsId, {
+      name: document.getElementById('pm-name')?.value.trim(),
+      priority: document.getElementById('pm-prio')?.value,
+      common_goal: document.getElementById('pm-goal')?.value.trim(),
+      affinity_tags: splitCsv(document.getElementById('pm-tags')?.value),
+      retention_policy: retentionPolicy,
+      default_input_timeout: timeoutPolicy,
+      allow_auto_plan_mutation: Boolean(document.getElementById('pm-auto-plan')?.checked),
+    });
+    closeModal('patch-workspace-modal');
+    toast(`已更新 ${wsId} 配置`);
+    if (state.openWsId === wsId) await openWsDetail(wsId);
+    await refreshData();
+  } catch (err) {
+    toast(err.message, true);
+  }
 });
 
 document.getElementById('close-context-drawer')?.addEventListener('click', closeContextDrawer);
@@ -2421,39 +3501,42 @@ document.addEventListener('submit', async e => {
     return;
   }
 
-  const addTaskForm = e.target.closest('form[data-add-task-form]');
-  if (addTaskForm) {
+  const quickAddForm = e.target.closest('#wd-quick-add-form');
+  if (quickAddForm) {
     e.preventDefault();
-    const fd = new FormData(addTaskForm);
-    const wsId = addTaskForm.dataset.wsId;
-    try {
-      await api.createWorkTask(wsId, {
-        name: fd.get('name'),
-        goal_description: fd.get('goal_description') || '',
-        priority: fd.get('priority') || 'P1',
-      });
-      toast('已添加阶段任务 WorkTask');
-      await openWsDetail(wsId);
-      await refreshData();
-    } catch (err) {
-      toast(err.message, true);
+    const wsId = quickAddForm.dataset.wsId;
+    const name = document.getElementById('qt-name')?.value.trim();
+    const cmd = document.getElementById('qt-cmd')?.value.trim();
+    if (!name || !cmd) {
+      toast('请填写执行项名称和执行命令', true);
+      return;
     }
-    return;
-  }
+    const selVal = document.getElementById('qt-task-select')?.value || '__auto__';
+    const driverMode = document.getElementById('qt-driver')?.value || 'PTY_CONSOLE';
+    const hook = document.getElementById('qt-hook')?.value.trim() || null;
+    const resumable = Boolean(document.getElementById('qt-resumable')?.checked);
+    const crossPlatform = Boolean(document.getElementById('qt-cross')?.checked);
+    const deps = [...document.querySelectorAll('.qt-dep-cb:checked')].map(c => c.value);
 
-  const addItemForm = e.target.closest('form[data-add-item-form]');
-  if (addItemForm) {
-    e.preventDefault();
-    const fd = new FormData(addItemForm);
-    const wsId = addItemForm.dataset.wsId;
-    const taskId = addItemForm.dataset.taskId;
-    const deps = String(fd.get('depends_on') || '').split(/[,，]/).map(s => s.trim()).filter(Boolean);
     try {
+      let taskId = selVal;
+      if (taskId === '__auto__') {
+        const w = state.wsDetail?.workspace;
+        const createdTask = await api.createWorkTask(wsId, {
+          name: '主执行序列',
+          goal_description: w?.common_goal || '',
+          priority: w?.priority || 'P1',
+        });
+        taskId = createdTask.task_id;
+      }
       await api.createTaskItem(wsId, taskId, {
-        name: fd.get('name'),
-        exec_command: fd.get('exec_command'),
-        driver_mode: fd.get('driver_mode') || 'PTY_CONSOLE',
+        name,
+        exec_command: cmd,
+        driver_mode: driverMode,
         depends_on: deps,
+        quiesce_hook_cmd: hook,
+        resumable,
+        cross_platform: crossPlatform,
       });
       toast('已添加执行项 TaskItem');
       await openWsDetail(wsId);
@@ -2461,6 +3544,7 @@ document.addEventListener('submit', async e => {
     } catch (err) {
       toast(err.message, true);
     }
+    return;
   }
 });
 
@@ -2483,6 +3567,21 @@ document.addEventListener('click', async e => {
       await openContextDrawer(btn.dataset.id);
     } else if (action === 'preview-ctx-file') {
       await openContextDrawer(btn.dataset.wsId, btn.dataset.file);
+    } else if (action === 'del-ctx-file') {
+      state.ctxData = await api.deleteWorkspaceContextFile(btn.dataset.wsId, btn.dataset.file);
+      renderContextDrawer();
+      toast(`已移除补充文档 ${btn.dataset.file}`);
+      if (state.openWsId === btn.dataset.wsId) openWsDetail(btn.dataset.wsId);
+      refreshData();
+    } else if (action === 'preview-ws-md') {
+      const ctx = await api.getWorkspaceContext(btn.dataset.wsId, btn.dataset.file);
+      openMdPreview(btn.dataset.file, ctx?.selected_file_content || '');
+    } else if (action === 'del-ws-md') {
+      await api.deleteWorkspaceContextFile(btn.dataset.wsId, btn.dataset.file);
+      toast(`已移除补充文档 ${btn.dataset.file}`);
+      await openWsDetail(btn.dataset.wsId);
+      if (state.openCtxWsId === btn.dataset.wsId) openContextDrawer(btn.dataset.wsId);
+      await refreshData();
     } else if (action === 'view-host') {
       openHostDrawer(btn.dataset.id);
     } else if (action === 'open-migrate') {
@@ -2645,77 +3744,153 @@ document.getElementById('mig-submit-btn')?.addEventListener('click', async () =>
 
 document.getElementById('new-workspace-form')?.addEventListener('submit', async e => {
   e.preventDefault();
-  const fd = new FormData(e.target);
+  if (state.cwSubmitting) return;
+  const submitBtn = document.getElementById('cw-submit-btn');
   const reqId = makeKey('req');
-  const gitMode = fd.get('git_source_mode') || 'builtin';
-  const baseRef = String(fd.get('git_base_ref') || 'main').trim() || 'main';
-  const extUrl = String(fd.get('external_repo_url') || '').trim();
-  if (gitMode === 'external' && !extUrl) {
+  const name = document.getElementById('cw-name')?.value.trim() || '';
+  const goal = document.getElementById('cw-goal')?.value.trim() || '';
+  const isExt = state.cwGitSource === 'EXTERNAL';
+  const baseRef = (document.getElementById('cw-ext-branch')?.value || 'main').trim() || 'main';
+  const extUrl = (document.getElementById('cw-ext-url')?.value || '').trim();
+  const extCred = (document.getElementById('cw-ext-cred')?.value || '').trim();
+  if (isExt && !extUrl) {
     toast('请填写外部 Git 仓库 URL', true);
-    e.target.querySelector('input[name="external_repo_url"]')?.focus();
+    document.getElementById('cw-ext-url')?.focus();
     return;
   }
-  const gitSource = gitMode === 'external'
-    ? { source: 'EXTERNAL', repo_url: extUrl, base_ref: baseRef }
-    : { source: 'BUILTIN_MANAGED', base_ref: baseRef };
+  const gitSource = isExt
+    ? {
+        source: 'EXTERNAL',
+        repo_url: extUrl,
+        base_ref: baseRef,
+        ...(extCred ? { credential_ref: extCred } : {}),
+      }
+    : { source: 'BUILTIN_MANAGED', base_ref: 'main' };
 
-  const globs = String(fd.get('goal_declared_files') || '')
-    .split(/[,，]/)
-    .map(s => s.trim())
-    .filter(Boolean);
-  const retentionPolicy = globs.length > 0
-    ? { mode: 'GOAL_DECLARED_FILES', allow_globs: globs, deny_globs: [] }
-    : { mode: 'CONTEXT_ONLY' };
+  const retMode = document.getElementById('cw-ret-mode')?.value || 'GOAL_DECLARED_FILES';
+  const allowGlobs = splitCsv(document.getElementById('cw-allow-globs')?.value);
+  const denyGlobs = splitCsv(document.getElementById('cw-deny-globs')?.value);
+  const maxMbVal = document.getElementById('cw-max-mb')?.value.trim();
+  const maxMbNum = maxMbVal ? Math.floor(Number(maxMbVal)) : 0;
+  const maxFileBytes = Number.isFinite(maxMbNum) && maxMbNum > 0 ? maxMbNum * 1024 * 1024 : null;
+  const retentionPolicy =
+    retMode === 'CONTEXT_ONLY'
+      ? { mode: 'CONTEXT_ONLY' }
+      : {
+          mode: 'GOAL_DECLARED_FILES',
+          allow_globs: allowGlobs,
+          deny_globs: denyGlobs,
+          ...(maxFileBytes ? { max_file_size_bytes: maxFileBytes } : {}),
+        };
 
-  const initialNode = String(fd.get('assigned_node_id') || '').trim() || null;
+  const tp = document.getElementById('cw-timeout-policy')?.value || 'KEEP_WAITING';
+  const timeoutPolicy =
+    tp === 'KEEP_WAITING'
+      ? { policy: 'KEEP_WAITING' }
+      : {
+          policy: tp,
+          after_secs: Number(document.getElementById('cw-timeout-secs')?.value || 1800),
+        };
 
+  const customWsId = (document.getElementById('cw-id')?.value || '').trim();
+  const ownerGroup = (document.getElementById('cw-group')?.value || 'default').trim() || 'default';
+  const priority = document.getElementById('cw-prio')?.value || 'P1';
+  const requiredSlots = Number(document.getElementById('cw-slots')?.value || 1);
+  const diskQuotaMb = Number(document.getElementById('cw-disk')?.value || 2048);
+  const affinityTags = splitCsv(document.getElementById('cw-tags')?.value);
+  const allowAutoPlan = Boolean(document.getElementById('cw-auto-plan')?.checked);
+  const initialNode = (document.getElementById('new-ws-node-select')?.value || '').trim() || null;
+
+  const cmd = (document.getElementById('cw-cmd')?.value || '').trim();
+  const itemName = (document.getElementById('cw-item-name')?.value || '初始执行步骤').trim() || '初始执行步骤';
+  const taskTitle = (document.getElementById('cw-task-title')?.value || '主执行序列').trim() || '主执行序列';
+  const driverMode = document.getElementById('cw-driver-mode')?.value || 'PTY_CONSOLE';
+  const resumable = Boolean(document.getElementById('cw-resumable')?.checked);
+  const crossPlatform = Boolean(document.getElementById('cw-cross-platform')?.checked);
+
+  const seedFiles = !isExt
+    ? state.cwSeedFiles.map(f => ({ path: f.targetPath, content: f.content }))
+    : [];
+
+  state.cwSubmitting = true;
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = '提交中...';
+  }
+
+  let createdWs = null;
+  let followUpErr = null;
   try {
-    const ws = await api.createWorkspace(
+    createdWs = await api.createWorkspace(
       {
-        name: fd.get('name'),
-        common_goal: fd.get('goal'),
+        ...(customWsId ? { workspace_id: customWsId } : {}),
+        name,
+        owner_group: ownerGroup,
+        common_goal: goal,
         retention_policy: retentionPolicy,
         git_source: gitSource,
-        priority: fd.get('priority') || 'P1',
-        required_slots: Number(fd.get('required_slots') || 1),
-        disk_quota_mb: Number(fd.get('disk_quota_mb') || 1024),
-        affinity_tags: String(fd.get('affinity_tags') || '').split(/[,，]/).map(s => s.trim()).filter(Boolean),
+        default_input_timeout: timeoutPolicy,
+        allow_auto_plan_mutation: allowAutoPlan,
+        priority,
+        required_slots: requiredSlots,
+        disk_quota_mb: diskQuotaMb,
+        affinity_tags: affinityTags,
+        ...(seedFiles.length ? { seed_files: seedFiles } : {}),
         assigned_node_id: null,
       },
       reqId
     );
 
-    const task = await api.createWorkTask(ws.workspace_id, {
-      name: fd.get('initial_task_title') || '主执行序列',
-      goal_description: fd.get('goal') || '',
-      priority: fd.get('priority') || 'P1',
-    });
+    try {
+      if (cmd) {
+        const task = await api.createWorkTask(createdWs.workspace_id, {
+          name: taskTitle,
+          goal_description: goal,
+          priority,
+        });
+        await api.createTaskItem(createdWs.workspace_id, task.task_id, {
+          name: itemName,
+          driver_mode: driverMode,
+          exec_command: cmd,
+          resumable,
+          cross_platform: crossPlatform,
+        });
+      }
 
-    await api.createTaskItem(ws.workspace_id, task.task_id, {
-      name: '初始执行步骤',
-      driver_mode: fd.get('interaction_mode') || 'PTY_CONSOLE',
-      exec_command: fd.get('exec_command'),
-      resumable: Boolean(fd.get('resumable')),
-      cross_platform: Boolean(fd.get('cross_platform')),
-    });
-
-    if (initialNode) {
-      await api.migrateWorkspace(ws.workspace_id, {
-        target_node_id: initialNode,
-        mode: 'LIVE_CHECKPOINT',
-        operator: 'workbench-user',
-        reason: '创建时初始派发',
-        force_takeover: false,
-      });
+      if (initialNode) {
+        await api.migrateWorkspace(createdWs.workspace_id, {
+          target_node_id: initialNode,
+          mode: 'LIVE_CHECKPOINT',
+          operator: 'workbench-user',
+          reason: '创建时初始派发',
+          force_takeover: false,
+        });
+      }
+    } catch (subErr) {
+      followUpErr = subErr;
     }
 
     e.target.reset();
-    document.getElementById('ws-ext-git-fields')?.classList.add('hidden');
+    state.cwSeedFiles = [];
+    state.cwSuggestedSteps = [];
+    state.cwLastExtract = '';
+    setCwGitSource('BUILTIN_MANAGED');
+    document.getElementById('cw-timeout-secs-wrap')?.classList.add('hidden');
+    renderCwMdList();
     closeModal('create-workspace-modal');
-    toast(`已创建工作区 ${ws.workspace_id}`);
-    refreshData();
+    if (followUpErr) {
+      toast(`工作区 ${createdWs.workspace_id} 已创建，但后续步骤失败：${followUpErr.message}`, true);
+    } else {
+      toast(`已创建工作区 ${createdWs.workspace_id}`);
+    }
+    await refreshData();
+    await openWsDetail(createdWs.workspace_id);
   } catch (err) {
     toast(err.message, true);
+  } finally {
+    state.cwSubmitting = false;
+    if (submitBtn) submitBtn.disabled = false;
+    updateCreateDefaultsUI();
   }
 });
 

@@ -1,4 +1,4 @@
-use crate::model::*;
+use crate::{TaskFlowError, TaskFlowResult, model::*};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -99,6 +99,139 @@ pub struct PatchNodeRequest {
     pub admin_status: Option<NodeAdminStatus>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceSeedFile {
+    pub path: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpsertWorkspaceContextFilesRequest {
+    pub files: Vec<WorkspaceSeedFile>,
+}
+
+pub const MAX_SEED_FILES_PER_REQUEST: usize = 32;
+pub const MAX_SEED_FILE_BYTES: usize = 512 * 1024;
+pub const MAX_SEED_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+
+/// Normalizes and validates a workspace relative path for supplemental context files.
+/// Rejects empty, absolute, traversal (`..` / `.`), backslash/nul/control chars, Windows-illegal chars/device names,
+/// and reserved `.git*`/`.taskflow*` paths.
+pub fn normalize_and_validate_seed_path(raw: &str) -> TaskFlowResult<String> {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(TaskFlowError::InvalidRequest(
+            "seed file path contains control character".into(),
+        ));
+    }
+    let trimmed = raw.trim().replace('\\', "/");
+    if trimmed.starts_with('/') || trimmed.ends_with('/') {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "invalid seed file path '{raw}': must be relative and non-directory"
+        )));
+    }
+    let mut stripped = trimmed.as_str();
+    while let Some(rest) = stripped.strip_prefix("./") {
+        stripped = rest;
+    }
+    if stripped.is_empty() {
+        return Err(TaskFlowError::InvalidRequest(
+            "seed file path cannot be empty".into(),
+        ));
+    }
+    let mut parts = Vec::new();
+    for seg in stripped.split('/') {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.ends_with(' ')
+            || seg.ends_with('.')
+            || seg
+                .chars()
+                .any(|c| matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "invalid cross-platform path segment '{seg}' in '{raw}'"
+            )));
+        }
+        let stem = seg.split('.').next().unwrap_or(seg).to_ascii_uppercase();
+        if matches!(
+            stem.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        ) {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "reserved device name '{seg}' in seed file path '{raw}'"
+            )));
+        }
+        parts.push(seg);
+    }
+    let clean = parts.join("/");
+    if clean == ".git"
+        || clean.starts_with(".git/")
+        || clean == ".gitignore"
+        || clean == ".taskflow"
+        || clean.starts_with(".taskflow/")
+    {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "reserved path '{clean}' cannot be modified via seed files"
+        )));
+    }
+    Ok(clean)
+}
+
+pub fn validate_seed_files_batch(
+    files: &[WorkspaceSeedFile],
+) -> TaskFlowResult<Vec<WorkspaceSeedFile>> {
+    if files.len() > MAX_SEED_FILES_PER_REQUEST {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "too many supplemental files ({} > max {MAX_SEED_FILES_PER_REQUEST})",
+            files.len()
+        )));
+    }
+    let mut total_bytes: usize = 0;
+    let mut out = Vec::with_capacity(files.len());
+    for f in files {
+        let clean = normalize_and_validate_seed_path(&f.path)?;
+        let len = f.content.len();
+        if len > MAX_SEED_FILE_BYTES {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "file '{clean}' ({len} bytes) exceeds max {MAX_SEED_FILE_BYTES} bytes"
+            )));
+        }
+        total_bytes = total_bytes.saturating_add(len);
+        if total_bytes > MAX_SEED_TOTAL_BYTES {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "total supplemental files size ({total_bytes} bytes) exceeds max {MAX_SEED_TOTAL_BYTES} bytes"
+            )));
+        }
+        out.push(WorkspaceSeedFile {
+            path: clean,
+            content: f.content.clone(),
+        });
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateWorkspaceRequest {
     #[serde(default)]
@@ -125,6 +258,8 @@ pub struct CreateWorkspaceRequest {
     pub affinity_tags: Vec<String>,
     #[serde(default)]
     pub assigned_node_id: Option<String>,
+    #[serde(default)]
+    pub seed_files: Vec<WorkspaceSeedFile>,
 }
 
 fn default_owner_group() -> String {

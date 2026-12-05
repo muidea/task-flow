@@ -176,6 +176,22 @@ export class TaskFlowApiClient {
     return this._request(`/workspaces/${encodeURIComponent(wsId)}/context${suffix}`);
   }
 
+  upsertWorkspaceContextFiles(wsId, files) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/context/files`, {
+      method: 'POST',
+      body: JSON.stringify({ files }),
+    });
+  }
+
+  deleteWorkspaceContextFile(wsId, path) {
+    return this._request(
+      `/workspaces/${encodeURIComponent(wsId)}/context/files?path=${encodeURIComponent(path)}`,
+      {
+        method: 'DELETE',
+      }
+    );
+  }
+
   getWorkspaceRuntime(wsId, tailLines = 200) {
     return this._request(
       `/workspaces/${encodeURIComponent(wsId)}/runtime?tail_lines=${encodeURIComponent(tailLines)}`

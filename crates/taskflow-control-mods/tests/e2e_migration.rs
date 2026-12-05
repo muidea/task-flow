@@ -20,8 +20,9 @@ use taskflow_proto::{
     HostedWorkspaceReport, HostedWorkspaceSnapshot, InteractionPromptKind, MigrateWorkspaceRequest,
     MigrationMode, MigrationOrder, MigrationPhase, NodeAdminStatus, NodeHealthStatus,
     NodeHeartbeatRequest, NodeHeartbeatResponse, StreamTicketResponse, TaskItem, TaskItemStatus,
-    TaskPriority, WorkTask, WorkerNodeView, Workspace, WorkspaceInputCommand,
-    WorkspaceInputPayload, WorkspaceRetentionPolicy, WorkspaceStatus,
+    TaskPriority, UpsertWorkspaceContextFilesRequest, WorkTask, WorkerNodeView, Workspace,
+    WorkspaceDetailResponse, WorkspaceInputCommand, WorkspaceInputPayload,
+    WorkspaceRetentionPolicy, WorkspaceSeedFile, WorkspaceStatus,
 };
 use taskflow_storage::StorageFactory;
 use tempfile::TempDir;
@@ -458,6 +459,7 @@ async fn e2e_v2_workspace_sanitizer_sse_live_migration_and_bounce_back_gc() {
             disk_quota_mb: 256,
             affinity_tags: vec!["Process".to_string()],
             assigned_node_id: None,
+            seed_files: vec![],
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -792,6 +794,7 @@ print("IPC item finished cleanly", flush=True)
             disk_quota_mb: 256,
             affinity_tags: vec![],
             assigned_node_id: None,
+            seed_files: vec![],
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -1085,6 +1088,7 @@ async fn e2e_v2_cold_takeover_fencing_node_busy_and_auth_tokens() {
             disk_quota_mb: 256,
             affinity_tags: vec![],
             assigned_node_id: None,
+            seed_files: vec![],
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -1321,6 +1325,7 @@ time.sleep(30)
             disk_quota_mb: 256,
             affinity_tags: vec![],
             assigned_node_id: None,
+            seed_files: vec![],
         })
         .send()
         .await
@@ -1575,6 +1580,241 @@ time.sleep(30)
 
     let _ = agent_a.shutdown_checked(ShutdownOptions::default()).await;
     let _ = agent_b.shutdown_checked(ShutdownOptions::default()).await;
+    let _ = ctrl_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_supplemental_seed_files_create_mutate_delete_and_dispatch() {
+    let temp = TempDir::new().unwrap();
+    let ctrl_dir = temp.path().join("ctrl");
+    let ws_a = temp.path().join("ws-a");
+    let scratch_a = temp.path().join("scratch-a");
+    let admin_tok = "e2e-seed-admin";
+    let cluster_tok = "e2e-seed-cluster";
+
+    let (ctrl_handle, ctrl_url) =
+        start_control(&ctrl_dir, Some(admin_tok), Some(cluster_tok)).await;
+    let (agent, _agent_ep) =
+        start_agent("node-seed", &ws_a, &scratch_a, &ctrl_url, Some(cluster_tok)).await;
+
+    let client = no_proxy_client();
+    wait_nodes_healthy(&client, &ctrl_url, Some(admin_tok), &["node-seed"]).await;
+
+    // 1) Create empty UNBOUND workspace with optional supplemental `.md` seed_files.
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(admin_tok)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "Supplemental Markdown E2E".to_string(),
+            owner_group: "qa".to_string(),
+            common_goal: "Verify optional .md seed_files creation & execution".to_string(),
+            retention_policy: WorkspaceRetentionPolicy::GoalDeclaredFiles {
+                allow_globs: vec!["docs/**".to_string(), "out/**".to_string()],
+                deny_globs: vec![],
+                max_file_size_bytes: None,
+                total_max_bytes: None,
+                max_file_count: None,
+            },
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".to_string(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            assigned_node_id: None,
+            seed_files: vec![WorkspaceSeedFile {
+                path: "docs/design.md".to_string(),
+                content: "# Design Note\nLine 1\n".to_string(),
+            }],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ws.status, WorkspaceStatus::Unbound);
+    assert_eq!(ws.context_revision, 1);
+    assert!(ws.head_commit_sha.is_some());
+    assert!(ws.context_digest_sha256.is_some());
+
+    // 2) Inspect /context and upload + delete supplemental `.md` files while UNBOUND.
+    let ctx1: ContextInspectorResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/context/files",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&UpsertWorkspaceContextFilesRequest {
+            files: vec![WorkspaceSeedFile {
+                path: "docs/extra.md".to_string(),
+                content: "# Extra Note\nSupplement\n".to_string(),
+            }],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ctx1.context_revision, 2);
+    assert_eq!(
+        ctx1.selected_file_content.as_deref(),
+        Some("# Extra Note\nSupplement\n")
+    );
+
+    let ctx2: ContextInspectorResponse = client
+        .delete(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/context/files?path=docs/extra.md",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ctx2.context_revision, 3);
+    assert!(ctx2.files.iter().any(|f| f.path == "docs/design.md"));
+    assert!(!ctx2.files.iter().any(|f| f.path == "docs/extra.md"));
+
+    // 3) Create task item reading `docs/design.md` and writing `out/verified.txt`.
+    let task: WorkTask = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&CreateWorkTaskRequest {
+            task_id: None,
+            seq_order: Some(1),
+            name: "Verify Seed Files".to_string(),
+            goal_description: String::new(),
+            priority: TaskPriority::P1,
+            task_params: json!({}),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let cmd = if cfg!(windows) {
+        "cmd /C \"mkdir out 2>nul & copy docs\\design.md out\\verified.txt >nul\""
+    } else {
+        "sh -c 'mkdir -p out && cat docs/design.md > out/verified.txt'"
+    };
+    let _item: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws.workspace_id, task.task_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(1),
+            depends_on: vec![],
+            name: "Consume seed md".to_string(),
+            exec_type: "PROCESS".to_string(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            exec_command: cmd.to_string(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 4) Dispatch onto agent (verifying three-digest parity with Control's commit!).
+    let dis_order: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-seed".to_string()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "e2e".to_string(),
+            reason: "dispatch seeded workspace".to_string(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, Some(admin_tok), &dis_order.order_id).await;
+
+    // Attempting to mutate context files while bound must return 409 CONFLICT.
+    let bound_conflict = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/context/files",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&UpsertWorkspaceContextFilesRequest {
+            files: vec![WorkspaceSeedFile {
+                path: "docs/blocked.md".to_string(),
+                content: "nope".to_string(),
+            }],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bound_conflict.status(), reqwest::StatusCode::CONFLICT);
+
+    let mut completed = false;
+    for _ in 0..80 {
+        let detail: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if detail.workspace.status == WorkspaceStatus::Completed {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    assert!(completed, "seeded workspace did not complete");
+
+    let ctx_final: ContextInspectorResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/context?file=out/verified.txt",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        ctx_final.selected_file_content.as_deref(),
+        Some("# Design Note\nLine 1\n")
+    );
+
+    let _ = agent.shutdown_checked(ShutdownOptions::default()).await;
     let _ = ctrl_handle
         .shutdown_checked(ShutdownOptions::default())
         .await;
