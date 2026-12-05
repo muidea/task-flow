@@ -217,6 +217,87 @@
             </div>
           </div>
         </section>
+
+        <!-- TAB 5 (Sub-View): Workspace Read-Only File Explorer Main View -->
+        <section id="tab-workspace-files" class="tab-panel hidden space-y-3">
+          <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-4 space-y-3 text-xs">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+              <div class="flex flex-wrap items-center gap-2 min-w-0">
+                <button id="fe-back-to-list-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 font-semibold shrink-0">← 返回工作区列表</button>
+                <div class="flex items-center gap-1.5 min-w-0">
+                  <span class="text-base shrink-0">📂</span>
+                  <select id="fe-ws-switcher" aria-label="切换工作区" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-bold text-slate-900 max-w-xs sm:max-w-sm truncate focus:outline-none focus:border-indigo-500"></select>
+                </div>
+                <span id="fe-ws-status" class="px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-slate-100 text-slate-700">--</span>
+                <span class="px-2 py-0.5 rounded-full border border-slate-200 bg-slate-100 text-slate-700 text-[11px] font-semibold">🔒 只读 · Read-Only</span>
+                <span id="fe-source-badge" class="px-2 py-0.5 rounded-full border text-[11px] font-semibold bg-emerald-50 text-emerald-700 border-emerald-200">--</span>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+                <span class="text-[11px] text-slate-400 mr-0.5 hidden xl:inline">切换查看其他功能：</span>
+                <button id="fe-act-detail" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">🧩 任务编排</button>
+                <button id="fe-act-console" type="button" class="px-2.5 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800 font-medium">🖥️ 终端接管</button>
+                <button id="fe-act-context" type="button" class="px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-medium">🧬 上下文与产物</button>
+                <button id="fe-act-states" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">🕘 检查点</button>
+                <button id="fe-act-patch" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">⚙️ 设置</button>
+                <button id="fe-act-migrate" type="button" class="px-2.5 py-1.5 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 font-medium">⇄ 派发 / 迁移</button>
+              </div>
+            </div>
+
+            <div class="pt-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+              <div class="flex flex-wrap items-center gap-3 min-w-0">
+                <span>固定目录：<code id="fe-rel-root" class="badge-mono px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-900 font-semibold">--</code></span>
+                <span>映射位置：<code id="fe-abs-root" class="badge-mono px-1.5 py-0.5 rounded bg-slate-50 border border-slate-200 text-slate-700 break-all">--</code></span>
+              </div>
+              <div id="fe-meta-summary" class="flex flex-wrap items-center gap-3 badge-mono text-[11px] text-slate-500"></div>
+            </div>
+          </div>
+
+          <div id="fe-main-card" class="bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col overflow-hidden h-[calc(100vh-275px)] min-h-[540px]">
+            <div class="px-4 py-2.5 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+              <div id="fe-jump-bar" class="flex flex-wrap items-center gap-1.5 text-[11px]"></div>
+              <div class="flex flex-wrap items-center gap-2">
+                <div id="fe-source-switch-wrap" class="inline-flex p-0.5 rounded-lg bg-slate-200/80 border border-slate-200 gap-0.5" title="在线绑定节点时可切换对比实时磁盘与最近 Git 检查点">
+                  <button type="button" data-fe-source="live" class="seg-pill active px-2.5 py-1 rounded-md font-semibold">Agent 实时磁盘</button>
+                  <button type="button" data-fe-source="git" class="seg-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">Git 检查点快照</button>
+                </div>
+                <label class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-white cursor-pointer select-none text-[11px] font-medium">
+                  <input id="fe-hidden-chk" type="checkbox" class="rounded border-slate-300" />
+                  <span>显示隐藏文件</span>
+                </label>
+                <button id="fe-refresh-btn" type="button" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-medium">🔄 刷新</button>
+                <button id="fe-fullscreen-btn" type="button" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-medium">⛶ 沉浸全屏</button>
+              </div>
+            </div>
+
+            <div id="fe-source-banner" class="px-4 py-2 border-b text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0"></div>
+
+            <div id="fe-split-container" class="flex-1 min-h-0 flex overflow-hidden">
+              <aside id="fe-tree-pane" style="width:300px;" class="min-w-[220px] max-w-[540px] shrink-0 bg-slate-50/50 border-r border-slate-200 flex flex-col min-h-0">
+                <div class="p-2.5 border-b border-slate-200 flex items-center gap-1.5 text-xs">
+                  <input id="fe-tree-search" type="search" placeholder="筛选文件名或路径..." class="flex-1 min-w-0 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-500" />
+                  <button id="fe-expand-all" type="button" class="px-2 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-medium">展开</button>
+                  <button id="fe-collapse-all" type="button" class="px-2 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-medium">折叠</button>
+                </div>
+                <div id="fe-tree-scroll" tabindex="0" role="tree" aria-label="工作目录树" class="flex-1 overflow-y-auto p-1.5 text-xs outline-none"></div>
+                <div id="fe-tree-footer" class="px-3 py-2 border-t border-slate-200 bg-slate-50 text-[11px] text-slate-500 flex items-center justify-between gap-2"></div>
+              </aside>
+
+              <div id="fe-pane-resizer" class="fe-resizer" title="左右拖动调整目录树宽度"></div>
+
+              <section class="flex-1 min-w-0 flex flex-col bg-white min-h-0">
+                <div class="px-4 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+                  <div id="fe-breadcrumbs" class="flex flex-wrap items-center gap-1"></div>
+                  <div class="flex items-center gap-2 text-[11px] text-slate-400">
+                    <span class="hidden lg:inline">⌨️ <code class="badge-mono">↑↓←→</code> 浏览 · 始终隐藏 <code class="badge-mono">.git/</code></span>
+                    <button id="fe-copy-path-btn" type="button" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium">📋 复制相对路径</button>
+                  </div>
+                </div>
+                <div id="fe-content-scroll" class="flex-1 overflow-y-auto p-4 space-y-3 text-xs"></div>
+              </section>
+            </div>
+          </div>
+        </section>
       </main>
     </div>
   </div>
@@ -234,6 +315,7 @@
         </div>
         <div class="flex flex-wrap items-center gap-1.5 shrink-0 text-xs">
           <button id="ws-detail-console-btn" type="button" class="px-3 py-1 rounded-lg bg-slate-900 text-white font-medium hover:bg-slate-800">终端接管</button>
+          <button id="ws-detail-files-btn" type="button" class="px-3 py-1 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 font-medium hover:bg-emerald-100">📂 文件主视图</button>
           <button id="ws-detail-context-btn" type="button" class="px-3 py-1 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 font-medium hover:bg-indigo-100">上下文与产物</button>
           <button id="ws-detail-patch-btn" type="button" class="px-3 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">设置 (PATCH)</button>
           <button id="ws-detail-states-btn" type="button" class="px-3 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">检查点</button>
@@ -295,7 +377,10 @@
           <h3 id="ctx-drawer-title" class="text-base font-bold text-slate-900 truncate">上下文与产出浏览器</h3>
           <p id="ctx-drawer-sub" class="text-xs text-slate-500 mt-0.5 truncate">--</p>
         </div>
-        <button id="close-context-drawer" type="button" class="px-3 py-1 rounded-lg border border-slate-200 text-xs hover:bg-slate-50 shrink-0">关闭</button>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button id="ctx-open-files-btn" type="button" class="px-3 py-1 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 text-xs font-medium hover:bg-emerald-100">📂 进入文件主视图</button>
+          <button id="close-context-drawer" type="button" class="px-3 py-1 rounded-lg border border-slate-200 text-xs hover:bg-slate-50">关闭</button>
+        </div>
       </div>
       <div id="ctx-drawer-body" class="flex-1 overflow-y-auto p-5 space-y-4 text-xs"></div>
     </div>
@@ -468,6 +553,11 @@
                     <input id="cw-id" name="workspace_id" placeholder="WS-..." class="w-1/2 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
                   </div>
                 </div>
+                <div class="sm:col-span-2">
+                  <label class="block font-medium text-slate-600 mb-1">固定工作目录名（work_dir，可选，默认使用 Workspace ID）</label>
+                  <input id="cw-work-dir" name="work_dir" placeholder="例如 proj-a（Agent 实际路径 <workspace_root>/workspaces/proj-a）" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+                  <p class="text-[11px] text-slate-500 mt-1">各 Agent 自动准备 <code class="font-mono">tmp/</code>（<code class="font-mono">$TASKFLOW_TMP_DIR</code>，仅节点本地持久保留，不入 Git）与 <code class="font-mono">artifacts/</code>（<code class="font-mono">$TASKFLOW_ARTIFACTS_DIR</code>，默认随 Git 保留并跨节点迁移）。</p>
+                </div>
               </div>
               <div id="cw-node-compat" class="text-[11px]"></div>
             </div>
@@ -482,7 +572,7 @@
                   <label class="block font-medium text-slate-600 mb-1">保留模式</label>
                   <select id="cw-ret-mode" name="retention_mode" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
                     <option value="GOAL_DECLARED_FILES" selected>按白名单保留产物 (GOAL_DECLARED_FILES)</option>
-                    <option value="CONTEXT_ONLY">仅保留 .taskflow 上下文 (CONTEXT_ONLY)</option>
+                    <option value="CONTEXT_ONLY">仅保留 .taskflow 与 artifacts/ (CONTEXT_ONLY)</option>
                   </select>
                 </div>
                 <div id="cw-allow-wrap">
@@ -819,6 +909,11 @@
         <div>
           <label class="block font-medium text-slate-700 mb-1">工作区目标 (common_goal)</label>
           <textarea id="pm-goal" rows="2" required class="w-full px-3 py-2 border border-slate-200 rounded-lg"></textarea>
+        </div>
+        <div>
+          <label class="block font-medium text-slate-700 mb-1">固定工作目录名 (work_dir)</label>
+          <input id="pm-work-dir" type="text" placeholder="相对目录名，如 proj-a" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono disabled:bg-slate-100 disabled:text-slate-500" />
+          <p id="pm-work-dir-hint" class="text-[11px] text-slate-500 mt-0.5">仅未绑定节点前可修改；对应 Agent 目录 <code class="font-mono">&lt;workspace_root&gt;/workspaces/&lt;work_dir&gt;</code>。</p>
         </div>
         <div>
           <label class="block font-medium text-slate-700 mb-1">亲和标签（逗号分隔）</label>

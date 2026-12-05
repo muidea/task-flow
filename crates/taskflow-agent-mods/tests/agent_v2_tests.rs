@@ -5,7 +5,10 @@ use taskflow_agent_mods::{
     },
     session_supervisor::OutputRingBuffer,
 };
-use taskflow_proto::{ConsoleStreamEvent, OutputStreamChannel, WorkspaceRetentionPolicy};
+use taskflow_proto::{
+    ConsoleStreamEvent, OutputStreamChannel, WorkspaceFileSource, WorkspaceFileZone,
+    WorkspaceRetentionPolicy,
+};
 
 #[test]
 fn sanitizer_purges_ephemeral_and_symlinks_and_computes_deterministic_digest() {
@@ -113,13 +116,13 @@ async fn gc_workspace_skips_when_local_epoch_is_newer() {
         .unwrap();
 
     // Old epoch-1 GC arrives after A->B->A bounce-back to epoch 3 -> must NOT delete!
-    let res_old = svc.gc_workspace("WS-BOUNCE", 1).await.unwrap();
+    let res_old = svc.gc_workspace("WS-BOUNCE", None, 1).await.unwrap();
     assert!(res_old.skipped_newer_epoch);
     assert!(!res_old.scheduled);
     assert!(active.exists());
 
     // Matching epoch-3 GC cleanly deletes directory.
-    let res_match = svc.gc_workspace("WS-BOUNCE", 3).await.unwrap();
+    let res_match = svc.gc_workspace("WS-BOUNCE", None, 3).await.unwrap();
     assert!(!res_match.skipped_newer_epoch);
     assert!(res_match.scheduled);
     assert!(!active.exists());
@@ -239,5 +242,186 @@ async fn pty_driver_windows_batch_command_completes_and_exits_cleanly() {
     assert!(
         out_file.contains("win_smoke_ok"),
         "unexpected artifacts/win.txt content: {out_file:?}"
+    );
+}
+
+#[test]
+fn sanitizer_preserves_local_tmp_and_default_artifacts_under_context_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::create_dir_all(dir.join(".taskflow/outcomes")).unwrap();
+    fs::create_dir_all(dir.join("tmp/sub")).unwrap();
+    fs::create_dir_all(dir.join("artifacts")).unwrap();
+
+    fs::write(
+        dir.join(".gitignore"),
+        ".taskflow/runtime_state.json\n.taskflow/runtime_epoch\ntmp/\n",
+    )
+    .unwrap();
+    fs::write(dir.join(".taskflow/context.json"), r#"{"epoch":1}"#).unwrap();
+    fs::write(dir.join("tmp/work.cache"), b"local-tmp-v1").unwrap();
+    fs::write(dir.join("tmp/sub/state.bin"), b"sub-bin").unwrap();
+    fs::write(dir.join("artifacts/result.txt"), b"deliverable-v1").unwrap();
+    fs::write(dir.join("junk.tmp"), b"should-purge").unwrap();
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/etc/hosts", dir.join("tmp/bad_link")).unwrap();
+
+    let stats = WorkspaceSanitizer::enforce(dir, &WorkspaceRetentionPolicy::ContextOnly).unwrap();
+
+    // Agent-local tmp/ regular files survive without being hashed; stray root files are purged.
+    assert!(dir.join("tmp/work.cache").exists());
+    assert!(dir.join("tmp/sub/state.bin").exists());
+    assert!(!dir.join("junk.tmp").exists());
+    #[cfg(unix)]
+    assert!(!dir.join("tmp/bad_link").exists());
+
+    assert!(!stats.retained_files_hashes.contains_key("tmp/work.cache"));
+    assert!(
+        !stats
+            .retained_files_hashes
+            .contains_key("tmp/sub/state.bin")
+    );
+    assert_eq!(stats.retained_files_hashes.len(), 1);
+    assert!(
+        stats
+            .retained_files_hashes
+            .contains_key("artifacts/result.txt")
+    );
+
+    // Updating tmp/ must NOT change compute_context_digest, whereas updating artifacts/ DOES!
+    let d1 = compute_context_digest(dir).unwrap();
+    fs::write(dir.join("tmp/work.cache"), b"local-tmp-v2-changed").unwrap();
+    let d2 = compute_context_digest(dir).unwrap();
+    assert_eq!(d1, d2);
+
+    fs::write(dir.join("artifacts/result.txt"), b"deliverable-v2").unwrap();
+    let d3 = compute_context_digest(dir).unwrap();
+    assert_ne!(d1, d3);
+}
+
+#[test]
+fn live_workspace_file_browser_tree_preview_tail_and_symlink_guard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws_root = tmp.path();
+    let outside_secret = ws_root.join("outside-secret.txt");
+    fs::write(&outside_secret, b"TOP_SECRET_OUTSIDE").unwrap();
+
+    let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+        workspace_root: ws_root.to_string_lossy().to_string(),
+        scratch_root: None,
+        git_user_name: "Test".to_string(),
+        git_user_email: "test@localhost".to_string(),
+    });
+    let ws_id = "WS-FE-UNIT";
+    let work_dir = "team-a/proj-1";
+    let ws_dir = svc.workspace_dir(ws_id, Some(work_dir));
+    fs::create_dir_all(ws_dir.join(".git/objects")).unwrap();
+    fs::create_dir_all(ws_dir.join(".taskflow/outcomes")).unwrap();
+    fs::create_dir_all(ws_dir.join("artifacts")).unwrap();
+    fs::create_dir_all(ws_dir.join("tmp")).unwrap();
+
+    fs::write(ws_dir.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+    fs::write(ws_dir.join(".gitignore"), b"tmp/\n").unwrap();
+    fs::write(ws_dir.join(".taskflow/context.json"), br#"{"epoch":1}"#).unwrap();
+    fs::write(
+        ws_dir.join("artifacts/report.md"),
+        "# Report\nline1\n".as_bytes(),
+    )
+    .unwrap();
+
+    let big_body = format!("HEAD-START\n{}\nTAIL-END-MARKER\n", "A".repeat(4000));
+    fs::write(ws_dir.join("tmp/big.log"), big_body.as_bytes()).unwrap();
+    let bin_bytes: Vec<u8> = vec![0x00, 0x01, 0xfe, 0xff, 0x10, 0x20];
+    fs::write(ws_dir.join("artifacts/data.bin"), &bin_bytes).unwrap();
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_secret, ws_dir.join("artifacts/leak.txt")).unwrap();
+
+    // 1) Hidden off: `.git` and `.taskflow` and `.gitignore` excluded; `leak.txt` symlink skipped.
+    let (_root, visible, truncated) = svc
+        .list_workspace_files_live(ws_id, Some(work_dir), false)
+        .unwrap();
+    assert!(!truncated);
+    let paths: Vec<&str> = visible.iter().map(|e| e.path.as_str()).collect();
+    assert!(paths.contains(&"artifacts/report.md"), "{paths:?}");
+    assert!(paths.contains(&"tmp/big.log"), "{paths:?}");
+    assert!(!paths.iter().any(|p| p.starts_with(".git")), "{paths:?}");
+    assert!(
+        !paths.iter().any(|p| p.starts_with(".taskflow")),
+        "{paths:?}"
+    );
+    assert!(!paths.contains(&".gitignore"), "{paths:?}");
+    assert!(!paths.contains(&"artifacts/leak.txt"), "{paths:?}");
+
+    // 2) Hidden on: `.taskflow/context.json` & `.gitignore` included, `.git` STILL excluded!
+    let (_root2, with_hidden, _) = svc
+        .list_workspace_files_live(ws_id, Some(work_dir), true)
+        .unwrap();
+    let hidden_paths: Vec<&str> = with_hidden.iter().map(|e| e.path.as_str()).collect();
+    assert!(hidden_paths.contains(&".taskflow/context.json"));
+    assert!(hidden_paths.contains(&".gitignore"));
+    assert!(
+        !hidden_paths
+            .iter()
+            .any(|p| p.starts_with(".git/") || *p == ".git")
+    );
+
+    // 3) Head & Tail bounded preview (max_bytes clamped min 1024).
+    let head = svc
+        .read_workspace_file_preview_live(
+            ws_id,
+            Some(work_dir),
+            "tmp/big.log",
+            Some("head"),
+            Some(1024),
+        )
+        .unwrap();
+    assert_eq!(head.source, WorkspaceFileSource::AgentLive);
+    assert_eq!(head.zone, WorkspaceFileZone::Tmp);
+    assert!(head.truncated);
+    assert_eq!(head.preview_bytes, 1024);
+    assert!(head.content.as_deref().unwrap().starts_with("HEAD-START"));
+
+    let tail = svc
+        .read_workspace_file_preview_live(
+            ws_id,
+            Some(work_dir),
+            "tmp/big.log",
+            Some("tail"),
+            Some(1024),
+        )
+        .unwrap();
+    assert!(tail.truncated);
+    assert_eq!(tail.mode, "tail");
+    assert!(tail.content.as_deref().unwrap().contains("TAIL-END-MARKER"));
+
+    // 4) Binary detection + SHA-256.
+    let bin = svc
+        .read_workspace_file_preview_live(ws_id, Some(work_dir), "artifacts/data.bin", None, None)
+        .unwrap();
+    assert!(bin.is_binary);
+    assert!(bin.content.is_none());
+    assert!(bin.sha256.as_deref().is_some_and(|h| h.len() == 64));
+
+    // 5) Guard `.git`, traversal, and symlinks on direct file reads & downloads.
+    assert!(
+        svc.read_workspace_file_preview_live(ws_id, Some(work_dir), ".git/HEAD", None, None)
+            .is_err()
+    );
+    assert!(
+        svc.read_workspace_file_preview_live(
+            ws_id,
+            Some(work_dir),
+            "../outside-secret.txt",
+            None,
+            None
+        )
+        .is_err()
+    );
+    #[cfg(unix)]
+    assert!(
+        svc.open_workspace_file_for_download_live(ws_id, Some(work_dir), "artifacts/leak.txt")
+            .is_err()
     );
 }

@@ -19,7 +19,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
@@ -40,15 +40,20 @@ use taskflow_proto::{
     CommitWorkspaceStateRequest, ContextInspectorQuery, ContextInspectorResponse,
     CreateNodeRequest, CreateTaskItemRequest, CreateWorkTaskRequest, CreateWorkspaceRequest,
     GcWorkspaceRequest, GitRepoSource, HostedWorkspaceSnapshot, HostingMode,
-    MigrateWorkspaceRequest, MigrationOrder, NodeHeartbeatRequest, NodeHeartbeatResponse,
-    PatchNodeRequest, PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest,
-    ReleaseManifest, ReportWorkspaceStatusRequest, RuntimeSnapshotQuery, StreamTicketResponse,
-    SubmitProposalsRequest, TaskFlowError, TaskItem, TaskItemActionRequest,
-    TriggerControlUpdateRequest, TriggerNodeUpdateRequest, UpdateCheckRequest, UpdateJob,
-    UpdateRole, UpdateStatusResponse, UpsertWorkspaceContextFilesRequest, WorkTask, WorkerNodeView,
-    Workspace, WorkspaceActionRequest, WorkspaceContextFile, WorkspaceDetailResponse,
-    WorkspaceInputAck, WorkspaceInputCommand, WorkspaceListQuery, WorkspaceRecoveryContextResponse,
-    WorkspaceStatus,
+    MigrateWorkspaceRequest, MigrationOrder, NodeAdminStatus, NodeHealthStatus,
+    NodeHeartbeatRequest, NodeHeartbeatResponse, PatchNodeRequest, PatchTaskItemRequest,
+    PatchWorkTaskRequest, PatchWorkspaceRequest, ReleaseManifest, ReportWorkspaceStatusRequest,
+    RuntimeSnapshotQuery, StreamTicketResponse, SubmitProposalsRequest, TaskFlowError, TaskItem,
+    TaskItemActionRequest, TriggerControlUpdateRequest, TriggerNodeUpdateRequest,
+    UpdateCheckRequest, UpdateJob, UpdateRole, UpdateStatusResponse,
+    UpsertWorkspaceContextFilesRequest, WorkTask, WorkerNodeView, Workspace,
+    WorkspaceActionRequest, WorkspaceContextFile, WorkspaceDetailResponse,
+    WorkspaceFileContentQuery, WorkspaceFileContentResponse, WorkspaceFileDownloadQuery,
+    WorkspaceFileEntry, WorkspaceFileSource, WorkspaceFileTreeQuery, WorkspaceFileTreeResponse,
+    WorkspaceFileZone, WorkspaceInputAck, WorkspaceInputCommand, WorkspaceListQuery,
+    WorkspaceRecoveryContextResponse, WorkspaceStatus, build_content_disposition_attachment,
+    classify_workspace_file_zone, decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
+    normalize_and_validate_workspace_file_path, resolve_preview_mode_and_limit,
     topics::{
         CONTROL_ITEMS_ACTION, CONTROL_NODES_HEARTBEAT, CONTROL_NODES_PATCH, CONTROL_NODES_REGISTER,
         CONTROL_PROPOSALS_SUBMIT, CONTROL_WORKSPACES_ACTION, CONTROL_WORKSPACES_REPORT,
@@ -326,6 +331,11 @@ impl Module for ControlHttpModule {
                 .timeout(Duration::from_secs(10))
                 .build()
                 .map_err(|e| FrameworkError::InvalidConfig(e.to_string()))?,
+            stream_http: reqwest::Client::builder()
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+                .map_err(|e| FrameworkError::InvalidConfig(e.to_string()))?,
         };
         let mut router = build_router(state);
         let ui_mode = if self.config.enable_ui {
@@ -410,6 +420,7 @@ struct HttpState {
     admin_api_token: String,
     cluster_token: String,
     int_http: reqwest::Client,
+    stream_http: reqwest::Client,
 }
 
 fn build_router(state: HttpState) -> Router {
@@ -454,6 +465,18 @@ fn build_router(state: HttpState) -> Router {
             post(post_workspace_context_files)
                 .delete(delete_workspace_context_file)
                 .layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/files/tree",
+            get(get_workspace_files_tree),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/files/content",
+            get(get_workspace_file_content),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/files/download",
+            get(get_workspace_file_download),
         )
         .route(
             "/api/v1/workspaces/{ws_id}/actions",
@@ -1190,6 +1213,7 @@ async fn delete_workspace(
 
         let gc_req = GcWorkspaceRequest {
             workspace_id: ws_id,
+            work_dir: Some(ws.work_dir.clone()),
             expected_epoch: ws.current_epoch,
             retain_secs: 0,
         };
@@ -1386,6 +1410,582 @@ async fn delete_workspace_context_file(
     Ok(Json(
         build_context_inspector_response(&s, ws_id, None).await?,
     ))
+}
+
+enum FileProxyMode {
+    Auto,
+    LiveOnly,
+    GitOnly,
+}
+
+fn parse_file_source_mode(raw: Option<&str>) -> Result<FileProxyMode, AppHttpError> {
+    match raw.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok(FileProxyMode::Auto),
+        Some(v) if v.eq_ignore_ascii_case("auto") => Ok(FileProxyMode::Auto),
+        Some(v) if v.eq_ignore_ascii_case("live") || v.eq_ignore_ascii_case("agent_live") => {
+            Ok(FileProxyMode::LiveOnly)
+        }
+        Some(v)
+            if v.eq_ignore_ascii_case("git") || v.eq_ignore_ascii_case("control_git_snapshot") =>
+        {
+            Ok(FileProxyMode::GitOnly)
+        }
+        Some(other) => Err(TaskFlowError::InvalidRequest(format!(
+            "unsupported workspace files source '{other}'; expected auto|live|git"
+        ))
+        .into()),
+    }
+}
+
+async fn resolve_workspace_file_target(
+    s: &HttpState,
+    ws_id: &str,
+) -> Result<(Workspace, Option<WorkerNodeView>, bool), AppHttpError> {
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let ws = lease.get_workspace(ws_id).await?;
+    let node = match ws.assigned_node_id.as_deref() {
+        Some(nid) => lease.get_node(nid).await.ok(),
+        None => None,
+    };
+    let can_live = ws.status != WorkspaceStatus::Migrating
+        && node.as_ref().is_some_and(|n| {
+            n.node.admin_status == NodeAdminStatus::Online
+                && n.node.health_status == NodeHealthStatus::Healthy
+        });
+    Ok((ws, node, can_live))
+}
+
+fn format_git_snapshot_notice(
+    ws: &Workspace,
+    can_live: bool,
+    fallback_reason: Option<&str>,
+) -> String {
+    if let Some(reason) = fallback_reason {
+        return format!(
+            "节点实时目录暂不可用（{reason}），已自动回退至 Control Builtin-Git 快照；tmp/ 仅节点在线就绪时可见。"
+        );
+    }
+    if ws.status == WorkspaceStatus::Migrating {
+        return "工作区正处于跨节点迁移冻结期，当前安全展示 Control Builtin-Git 最新检查点快照；tmp/ 仅节点在线时可见。".to_string();
+    }
+    if can_live {
+        return "当前已切换至 Builtin-Git 检查点快照对比视图：仅展示已入库文件，tmp/ 与未提交改动需切回「Agent 实时磁盘」查看。".to_string();
+    }
+    "当前工作区无在线健康绑定节点，已自动展示 Control Builtin-Git 检查点快照；tmp/ 仅节点在线时可见。".to_string()
+}
+
+fn agent_files_request_with(
+    client: &reqwest::Client,
+    cluster_token: &str,
+    endpoint: &str,
+    url_path: &str,
+) -> reqwest::RequestBuilder {
+    let base = endpoint.trim_end_matches('/');
+    let mut b = client.get(format!("{base}{url_path}"));
+    if !cluster_token.trim().is_empty() {
+        b = b.header("X-TaskFlow-Cluster-Token", cluster_token.trim());
+    }
+    b
+}
+
+enum AgentFetchOutcome<T> {
+    Ok(T),
+    Fallback(String),
+    Fatal(AppHttpError),
+}
+
+async fn decode_agent_err(status: reqwest::StatusCode, body_bytes: &[u8]) -> AppHttpError {
+    let msg = serde_json::from_slice::<ApiErrorBody>(body_bytes)
+        .map(|e| e.message)
+        .unwrap_or_else(|_| String::from_utf8_lossy(body_bytes).to_string());
+    let err = match status.as_u16() {
+        400 => TaskFlowError::InvalidRequest(msg),
+        401 | 403 => TaskFlowError::Unauthorized(msg),
+        404 => TaskFlowError::NotFound(msg),
+        409 => TaskFlowError::Conflict(msg),
+        _ => TaskFlowError::Internal(format!("agent files rpc failed ({status}): {msg}")),
+    };
+    AppHttpError(err)
+}
+
+async fn fetch_agent_json_with_fallback<T: serde::de::DeserializeOwned>(
+    s: &HttpState,
+    endpoint: &str,
+    url_path: &str,
+    query: &[(&str, String)],
+    allow_fallback: bool,
+) -> AgentFetchOutcome<T> {
+    let resp = match agent_files_request_with(&s.int_http, &s.cluster_token, endpoint, url_path)
+        .query(query)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            if allow_fallback {
+                return AgentFetchOutcome::Fallback(format!("agent unreachable: {e}"));
+            }
+            return AgentFetchOutcome::Fatal(
+                TaskFlowError::Internal(format!("agent request failed: {e}")).into(),
+            );
+        }
+    };
+    let status = resp.status();
+    let body_bytes = match resp.bytes().await {
+        Ok(b) => b,
+        Err(e) => {
+            return AgentFetchOutcome::Fatal(
+                TaskFlowError::Internal(format!("read agent response failed: {e}")).into(),
+            );
+        }
+    };
+    if status.is_success() {
+        match serde_json::from_slice::<T>(&body_bytes) {
+            Ok(parsed) => AgentFetchOutcome::Ok(parsed),
+            Err(e) => AgentFetchOutcome::Fatal(
+                TaskFlowError::Internal(format!("invalid agent json response: {e}")).into(),
+            ),
+        }
+    } else if allow_fallback
+        && (status == reqwest::StatusCode::NOT_FOUND || status.is_server_error())
+    {
+        AgentFetchOutcome::Fallback(format!("agent returned HTTP {status}"))
+    } else {
+        AgentFetchOutcome::Fatal(decode_agent_err(status, &body_bytes).await)
+    }
+}
+
+async fn build_git_snapshot_tree(
+    s: &HttpState,
+    ws: &Workspace,
+    can_live: bool,
+    fallback_reason: Option<&str>,
+    include_hidden: bool,
+) -> Result<WorkspaceFileTreeResponse, AppHttpError> {
+    let mut entries_map: BTreeMap<String, WorkspaceFileEntry> = BTreeMap::new();
+    let mut truncated = false;
+    let commit_sha = ws.head_commit_sha.clone();
+
+    if let Some(ref sha) = commit_sha {
+        if let Ok(gl) = s.git_handle.acquire() {
+            let files = gl.list_files_at_commit(&ws.workspace_id, sha).await?;
+            for f in files {
+                let first_seg = f.path.split('/').next().unwrap_or("");
+                if first_seg.eq_ignore_ascii_case(".git") {
+                    continue;
+                }
+                let (zone, hidden) = classify_workspace_file_zone(&f.path);
+                if hidden && !include_hidden {
+                    continue;
+                }
+                let parts: Vec<&str> = f.path.split('/').collect();
+                for depth in 1..parts.len() {
+                    let dir_path = parts[..depth].join("/");
+                    let (dir_zone, dir_hidden) = classify_workspace_file_zone(&dir_path);
+                    if dir_hidden && !include_hidden {
+                        continue;
+                    }
+                    entries_map
+                        .entry(dir_path.clone())
+                        .or_insert_with(|| WorkspaceFileEntry {
+                            name: parts[depth - 1].to_string(),
+                            path: dir_path,
+                            is_dir: true,
+                            zone: dir_zone,
+                            size_bytes: 0,
+                            mtime: None,
+                            hidden: dir_hidden,
+                        });
+                }
+                if entries_map.len() >= 5000 {
+                    truncated = true;
+                    break;
+                }
+                entries_map.insert(
+                    f.path.clone(),
+                    WorkspaceFileEntry {
+                        name: parts.last().copied().unwrap_or(&f.path).to_string(),
+                        path: f.path,
+                        is_dir: false,
+                        zone,
+                        size_bytes: f.size_bytes,
+                        mtime: None,
+                        hidden,
+                    },
+                );
+            }
+        }
+    }
+
+    // Materialize default artifacts/ directory in Git view for consistent quick-jump UX.
+    entries_map
+        .entry("artifacts".to_string())
+        .or_insert_with(|| WorkspaceFileEntry {
+            name: "artifacts".to_string(),
+            path: "artifacts".to_string(),
+            is_dir: true,
+            zone: WorkspaceFileZone::Artifacts,
+            size_bytes: 0,
+            mtime: None,
+            hidden: false,
+        });
+
+    let mut entries: Vec<WorkspaceFileEntry> = entries_map.into_values().collect();
+    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.path.cmp(&b.path)));
+
+    let notice = if commit_sha.is_none() {
+        "工作区尚无 Git 检查点提交记录。".to_string()
+    } else {
+        format_git_snapshot_notice(ws, can_live, fallback_reason)
+    };
+
+    let short_sha = commit_sha
+        .as_deref()
+        .map(|v| v.chars().take(8).collect::<String>())
+        .unwrap_or_else(|| "none".to_string());
+
+    Ok(WorkspaceFileTreeResponse {
+        workspace_id: ws.workspace_id.clone(),
+        work_dir: ws.work_dir.clone(),
+        source: WorkspaceFileSource::ControlGitSnapshot,
+        can_live,
+        node_id: ws.assigned_node_id.clone(),
+        epoch: ws.current_epoch,
+        commit_sha,
+        root_display_path: format!(
+            "<Control builtin_git>/ws/{}/epoch-{} @ {}",
+            ws.workspace_id, ws.current_epoch, short_sha
+        ),
+        notice: Some(notice),
+        entries,
+        truncated,
+    })
+}
+
+async fn build_git_snapshot_content(
+    s: &HttpState,
+    ws: &Workspace,
+    q: &WorkspaceFileContentQuery,
+) -> Result<WorkspaceFileContentResponse, AppHttpError> {
+    let clean_rel = normalize_and_validate_workspace_file_path(&q.path)
+        .map_err(TaskFlowError::InvalidRequest)?;
+    let sha = ws.head_commit_sha.as_deref().ok_or_else(|| {
+        TaskFlowError::NotFound(format!(
+            "workspace '{}' has no commit snapshot yet",
+            ws.workspace_id
+        ))
+    })?;
+    let gl = s
+        .git_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let bytes = gl
+        .read_file_at_commit(&ws.workspace_id, sha, &clean_rel)
+        .await?
+        .ok_or_else(|| {
+            TaskFlowError::NotFound(format!(
+                "file '{clean_rel}' not found in Git snapshot {sha}"
+            ))
+        })?;
+
+    let size_bytes = bytes.len() as u64;
+    let (zone, _) = classify_workspace_file_zone(&clean_rel);
+    let mime_type = guess_mime_type(&clean_rel).to_string();
+    let sha256 =
+        (size_bytes <= 32 * 1024 * 1024).then(|| crate::builtin_git::sha256_hex_bytes(&bytes));
+    let (norm_mode, limit) = resolve_preview_mode_and_limit(q.mode.as_deref(), q.max_bytes);
+    let is_binary = detect_is_binary(&clean_rel, &bytes);
+    if is_binary {
+        return Ok(WorkspaceFileContentResponse {
+            workspace_id: ws.workspace_id.clone(),
+            path: clean_rel,
+            zone,
+            source: WorkspaceFileSource::ControlGitSnapshot,
+            size_bytes,
+            mtime: None,
+            mime_type,
+            is_binary: true,
+            sha256,
+            mode: norm_mode.to_string(),
+            truncated: false,
+            preview_bytes: 0,
+            content: None,
+        });
+    }
+
+    let is_tail = norm_mode == "tail";
+    let truncated = bytes.len() > limit;
+    let slice = if !truncated {
+        &bytes[..]
+    } else if is_tail {
+        &bytes[bytes.len() - limit..]
+    } else {
+        &bytes[..limit]
+    };
+    let text = decode_bounded_utf8_preview(slice, is_tail && truncated, !is_tail && truncated);
+
+    Ok(WorkspaceFileContentResponse {
+        workspace_id: ws.workspace_id.clone(),
+        path: clean_rel,
+        zone,
+        source: WorkspaceFileSource::ControlGitSnapshot,
+        size_bytes,
+        mtime: None,
+        mime_type,
+        is_binary: false,
+        sha256,
+        mode: norm_mode.to_string(),
+        truncated,
+        preview_bytes: slice.len(),
+        content: Some(text),
+    })
+}
+
+async fn build_git_snapshot_download(
+    s: &HttpState,
+    ws: &Workspace,
+    rel_path: &str,
+) -> Result<Response, AppHttpError> {
+    let clean_rel = normalize_and_validate_workspace_file_path(rel_path)
+        .map_err(TaskFlowError::InvalidRequest)?;
+    let sha = ws.head_commit_sha.as_deref().ok_or_else(|| {
+        TaskFlowError::NotFound(format!(
+            "workspace '{}' has no commit snapshot yet",
+            ws.workspace_id
+        ))
+    })?;
+    let gl = s
+        .git_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let bytes = gl
+        .read_file_at_commit(&ws.workspace_id, sha, &clean_rel)
+        .await?
+        .ok_or_else(|| {
+            TaskFlowError::NotFound(format!(
+                "file '{clean_rel}' not found in Git snapshot {sha}"
+            ))
+        })?;
+    let content_disposition = build_content_disposition_attachment(&clean_rel);
+    let mime_type = guess_mime_type(&clean_rel);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime_type)
+        .header(header::CONTENT_LENGTH, bytes.len().to_string())
+        .header(header::CONTENT_DISPOSITION, content_disposition)
+        .header("X-Content-Type-Options", "nosniff")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(bytes))
+        .map_err(|e| TaskFlowError::Internal(format!("build git download response: {e}")).into())
+}
+
+async fn get_workspace_files_tree(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Query(q): Query<WorkspaceFileTreeQuery>,
+) -> Result<Json<WorkspaceFileTreeResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let mode = parse_file_source_mode(q.source.as_deref())?;
+    let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
+
+    let mut fallback_reason = None;
+    if !matches!(mode, FileProxyMode::GitOnly) {
+        if !can_live {
+            if matches!(mode, FileProxyMode::LiveOnly) {
+                return Err(TaskFlowError::Conflict(
+                    "workspace is not bound to an online healthy non-migrating node".into(),
+                )
+                .into());
+            }
+        } else if let Some(ref n) = node {
+            let url_path = format!("/agent/v1/workspaces/{}/files/tree", ws.workspace_id);
+            let query = vec![
+                ("include_hidden", q.include_hidden.to_string()),
+                ("work_dir", ws.work_dir.clone()),
+            ];
+            match fetch_agent_json_with_fallback::<WorkspaceFileTreeResponse>(
+                &s,
+                &n.node.endpoint,
+                &url_path,
+                &query,
+                matches!(mode, FileProxyMode::Auto),
+            )
+            .await
+            {
+                AgentFetchOutcome::Ok(mut live) => {
+                    live.work_dir = ws.work_dir.clone();
+                    live.can_live = can_live;
+                    live.node_id = ws.assigned_node_id.clone();
+                    live.epoch = ws.current_epoch;
+                    live.commit_sha = ws.head_commit_sha.clone();
+                    live.notice = Some(format!(
+                        "已连接在线节点 {}：实时读取工作目录磁盘（包含未提交变更及本机 tmp/ 临时文件）。",
+                        n.node.node_id
+                    ));
+                    return Ok(Json(live));
+                }
+                AgentFetchOutcome::Fallback(reason) => fallback_reason = Some(reason),
+                AgentFetchOutcome::Fatal(err) => return Err(err),
+            }
+        }
+    }
+
+    Ok(Json(
+        build_git_snapshot_tree(
+            &s,
+            &ws,
+            can_live,
+            fallback_reason.as_deref(),
+            q.include_hidden,
+        )
+        .await?,
+    ))
+}
+
+async fn get_workspace_file_content(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Query(q): Query<WorkspaceFileContentQuery>,
+) -> Result<Json<WorkspaceFileContentResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let _ = normalize_and_validate_workspace_file_path(&q.path)
+        .map_err(TaskFlowError::InvalidRequest)?;
+    let mode = parse_file_source_mode(q.source.as_deref())?;
+    let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
+
+    if !matches!(mode, FileProxyMode::GitOnly) {
+        if !can_live {
+            if matches!(mode, FileProxyMode::LiveOnly) {
+                return Err(TaskFlowError::Conflict(
+                    "workspace is not bound to an online healthy non-migrating node".into(),
+                )
+                .into());
+            }
+        } else if let Some(ref n) = node {
+            let url_path = format!("/agent/v1/workspaces/{}/files/content", ws.workspace_id);
+            let mut query = vec![("path", q.path.clone()), ("work_dir", ws.work_dir.clone())];
+            if let Some(ref m) = q.mode {
+                query.push(("mode", m.clone()));
+            }
+            if let Some(mb) = q.max_bytes {
+                query.push(("max_bytes", mb.to_string()));
+            }
+            match fetch_agent_json_with_fallback::<WorkspaceFileContentResponse>(
+                &s,
+                &n.node.endpoint,
+                &url_path,
+                &query,
+                matches!(mode, FileProxyMode::Auto),
+            )
+            .await
+            {
+                AgentFetchOutcome::Ok(live) => return Ok(Json(live)),
+                AgentFetchOutcome::Fallback(_) => {}
+                AgentFetchOutcome::Fatal(err) => return Err(err),
+            }
+        }
+    }
+
+    build_git_snapshot_content(&s, &ws, &q).await.map(Json)
+}
+
+async fn get_workspace_file_download(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Query(q): Query<WorkspaceFileDownloadQuery>,
+) -> Result<Response, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let clean_rel = normalize_and_validate_workspace_file_path(&q.path)
+        .map_err(TaskFlowError::InvalidRequest)?;
+    let mode = parse_file_source_mode(q.source.as_deref())?;
+    let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
+
+    if !matches!(mode, FileProxyMode::GitOnly) {
+        if !can_live {
+            if matches!(mode, FileProxyMode::LiveOnly) {
+                return Err(TaskFlowError::Conflict(
+                    "workspace is not bound to an online healthy non-migrating node".into(),
+                )
+                .into());
+            }
+        } else if let Some(ref n) = node {
+            let url_path = format!("/agent/v1/workspaces/{}/files/download", ws.workspace_id);
+            let query = [
+                ("path", clean_rel.clone()),
+                ("work_dir", ws.work_dir.clone()),
+            ];
+            match agent_files_request_with(
+                &s.stream_http,
+                &s.cluster_token,
+                &n.node.endpoint,
+                &url_path,
+            )
+            .query(&query)
+            .send()
+            .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    let content_type = resp
+                        .headers()
+                        .get(header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_else(|| guess_mime_type(&clean_rel))
+                        .to_string();
+                    let content_len = resp
+                        .headers()
+                        .get(header::CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    let content_disp = resp
+                        .headers()
+                        .get(header::CONTENT_DISPOSITION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| build_content_disposition_attachment(&clean_rel));
+
+                    let mut builder = Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, content_type)
+                        .header(header::CONTENT_DISPOSITION, content_disp)
+                        .header("X-Content-Type-Options", "nosniff")
+                        .header(header::CACHE_CONTROL, "no-store");
+                    if let Some(len) = content_len {
+                        builder = builder.header(header::CONTENT_LENGTH, len);
+                    }
+                    return builder
+                        .body(Body::from_stream(resp.bytes_stream()))
+                        .map_err(|e| {
+                            TaskFlowError::Internal(format!("proxy download response: {e}")).into()
+                        });
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    let body_bytes = resp.bytes().await.unwrap_or_default();
+                    let allow_fallback = matches!(mode, FileProxyMode::Auto)
+                        && (status == reqwest::StatusCode::NOT_FOUND || status.is_server_error());
+                    if !allow_fallback {
+                        return Err(decode_agent_err(status, &body_bytes).await);
+                    }
+                }
+                Err(e) => {
+                    if !matches!(mode, FileProxyMode::Auto) {
+                        return Err(TaskFlowError::Internal(format!(
+                            "agent download request failed: {e}"
+                        ))
+                        .into());
+                    }
+                }
+            }
+        }
+    }
+
+    build_git_snapshot_download(&s, &ws, &clean_rel).await
 }
 
 async fn post_workspace_action(

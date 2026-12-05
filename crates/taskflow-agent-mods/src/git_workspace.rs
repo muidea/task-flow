@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
+    io::{Read, Seek, SeekFrom},
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::Arc,
@@ -16,7 +17,11 @@ use std::{
 use taskflow_proto::{
     ActivateWorkspaceRequest, ActiveExecutionContext, CommitReason, GcWorkspaceResponse,
     MigrationMode, PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, TaskFlowError,
-    TaskFlowResult, WorkspaceContextFile, WorkspaceRetentionPolicy,
+    TaskFlowResult, WorkspaceContextFile, WorkspaceFileContentResponse, WorkspaceFileEntry,
+    WorkspaceFileSource, WorkspaceRetentionPolicy, build_content_disposition_attachment,
+    classify_workspace_file_zone, decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
+    normalize_and_validate_work_dir, normalize_and_validate_workspace_file_path,
+    resolve_preview_mode_and_limit,
     topics::{AGENT_WORKSPACE_GC, AGENT_WORKSPACE_PREFETCH},
 };
 use tokio::{process::Command, sync::Mutex};
@@ -175,6 +180,9 @@ impl WorkspaceSanitizer {
                 )?;
                 if rel != ".taskflow"
                     && !rel.starts_with(".taskflow/")
+                    && rel != "tmp"
+                    && !rel.starts_with("tmp/")
+                    && rel != "artifacts"
                     && fs::read_dir(&path).is_ok_and(|mut it| it.next().is_none())
                 {
                     let _ = fs::remove_dir(&path);
@@ -185,6 +193,10 @@ impl WorkspaceSanitizer {
             if rel == ".gitignore" || is_allowed_taskflow_file(&rel) {
                 continue;
             }
+            if rel.starts_with("tmp/") {
+                // Agent-local persistent temporary files: kept untouched on disk, never synced to Git.
+                continue;
+            }
             if rel.starts_with(".taskflow/") {
                 // Unknown stray file under .taskflow/ gets purged.
                 let _ = fs::remove_file(&path);
@@ -192,9 +204,13 @@ impl WorkspaceSanitizer {
                 continue;
             }
 
-            let keep = match allow_set {
-                None => false,
-                Some(allow) => !deny_set.is_match(&rel) && allow.is_match(&rel),
+            let is_default_artifact = rel.starts_with("artifacts/");
+            let keep = if deny_set.is_match(&rel) {
+                false
+            } else if is_default_artifact {
+                true
+            } else {
+                allow_set.is_some_and(|allow| allow.is_match(&rel))
             };
             if !keep {
                 fs::remove_file(&path).map_err(|e| {
@@ -322,6 +338,8 @@ fn collect_digest_files(
             || rel.starts_with(".git/")
             || rel == ".taskflow/runtime_state.json"
             || rel == ".taskflow/runtime_epoch"
+            || rel == "tmp"
+            || rel.starts_with("tmp/")
         {
             continue;
         }
@@ -407,8 +425,23 @@ impl GitWorkspaceService {
         &self.scratch_root
     }
 
+    pub fn workspace_dir(&self, workspace_id: &str, work_dir: Option<&str>) -> PathBuf {
+        let candidate = work_dir.map(str::trim).filter(|s| !s.is_empty());
+        let rel = match candidate {
+            Some(raw) => {
+                normalize_and_validate_work_dir(raw).unwrap_or_else(|_| workspace_id.to_string())
+            }
+            None => workspace_id.to_string(),
+        };
+        let mut out = self.workspace_root.join("workspaces");
+        for seg in rel.split('/') {
+            out.push(seg);
+        }
+        out
+    }
+
     pub fn active_dir(&self, workspace_id: &str) -> PathBuf {
-        self.workspace_root.join("active").join(workspace_id)
+        self.workspace_dir(workspace_id, None)
     }
 
     pub fn cache_dir(&self, workspace_id: &str) -> PathBuf {
@@ -543,7 +576,7 @@ impl GitWorkspaceService {
         let lock = self.lock_for_workspace(&req.workspace_id).await;
         let _guard = lock.lock().await;
 
-        let dir = self.active_dir(&req.workspace_id);
+        let dir = self.workspace_dir(&req.workspace_id, req.runtime_spec.work_dir.as_deref());
         // Clean previous epoch leftovers on this fixed path before fresh checkout.
         if dir.exists() {
             tokio::fs::remove_dir_all(&dir).await.map_err(|e| {
@@ -735,9 +768,19 @@ impl GitWorkspaceService {
         tokio::fs::create_dir_all(dir.join(".taskflow").join("outcomes"))
             .await
             .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
+        tokio::fs::create_dir_all(dir.join("tmp"))
+            .await
+            .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
+        tokio::fs::create_dir_all(dir.join("artifacts"))
+            .await
+            .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
 
         let gitignore_path = dir.join(".gitignore");
-        let required_lines = [".taskflow/runtime_state.json", ".taskflow/runtime_epoch"];
+        let required_lines = [
+            ".taskflow/runtime_state.json",
+            ".taskflow/runtime_epoch",
+            "tmp/",
+        ];
         let mut existing = tokio::fs::read_to_string(&gitignore_path)
             .await
             .unwrap_or_default();
@@ -832,6 +875,7 @@ impl GitWorkspaceService {
     pub async fn checkpoint_push(
         &self,
         workspace_id: &str,
+        workspace_dir: &Path,
         epoch: i64,
         context_revision: i64,
         common_goal: &str,
@@ -846,7 +890,7 @@ impl GitWorkspaceService {
         let lock = self.lock_for_workspace(workspace_id).await;
         let _guard = lock.lock().await;
 
-        let dir = self.active_dir(workspace_id);
+        let dir = workspace_dir.to_path_buf();
         Self::ensure_workspace_layout(&dir).await?;
 
         // 1) Sanitize workspace first (symlink purge + retention whitelist + quota check).
@@ -938,26 +982,39 @@ impl GitWorkspaceService {
     pub async fn gc_workspace(
         &self,
         workspace_id: &str,
+        work_dir: Option<&str>,
         expected_epoch: i64,
     ) -> TaskFlowResult<GcWorkspaceResponse> {
         let lock = self.lock_for_workspace(workspace_id).await;
         let _guard = lock.lock().await;
 
-        let dir = self.active_dir(workspace_id);
-        if dir.exists() {
-            if let Some(local_epoch) = Self::read_local_epoch_marker(&dir).await {
-                if local_epoch > expected_epoch {
-                    return Ok(GcWorkspaceResponse {
-                        scheduled: false,
-                        workspace_id: workspace_id.to_string(),
-                        expected_epoch,
-                        skipped_newer_epoch: true,
-                    });
+        let primary = self.workspace_dir(workspace_id, work_dir);
+        let legacy = self.workspace_root.join("active").join(workspace_id);
+        let mut dirs = vec![primary.clone()];
+        if legacy != primary {
+            dirs.push(legacy);
+        }
+
+        for dir in &dirs {
+            if dir.exists() {
+                if let Some(local_epoch) = Self::read_local_epoch_marker(dir).await {
+                    if local_epoch > expected_epoch {
+                        return Ok(GcWorkspaceResponse {
+                            scheduled: false,
+                            workspace_id: workspace_id.to_string(),
+                            expected_epoch,
+                            skipped_newer_epoch: true,
+                        });
+                    }
                 }
             }
-            tokio::fs::remove_dir_all(&dir)
-                .await
-                .map_err(|e| TaskFlowError::Internal(format!("gc remove {:?} failed: {e}", dir)))?;
+        }
+        for dir in &dirs {
+            if dir.exists() {
+                tokio::fs::remove_dir_all(dir).await.map_err(|e| {
+                    TaskFlowError::Internal(format!("gc remove {:?} failed: {e}", dir))
+                })?;
+            }
         }
         let cache = self.cache_dir(workspace_id);
         if cache.exists() {
@@ -969,6 +1026,283 @@ impl GitWorkspaceService {
             expected_epoch,
             skipped_newer_epoch: false,
         })
+    }
+
+    pub fn resolve_existing_workspace_dir(
+        &self,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+    ) -> TaskFlowResult<PathBuf> {
+        let primary = self.workspace_dir(workspace_id, work_dir);
+        if primary.is_dir() {
+            return Ok(primary);
+        }
+        let legacy = self.workspace_root.join("active").join(workspace_id);
+        if legacy.is_dir() {
+            return Ok(legacy);
+        }
+        Err(TaskFlowError::NotFound(format!(
+            "workspace directory for '{workspace_id}' does not exist on node"
+        )))
+    }
+
+    fn resolve_safe_file_path(
+        &self,
+        ws_dir: &Path,
+        rel_path: &str,
+    ) -> TaskFlowResult<(String, PathBuf)> {
+        let clean = normalize_and_validate_workspace_file_path(rel_path)
+            .map_err(TaskFlowError::InvalidRequest)?;
+        let canon_root = fs::canonicalize(ws_dir).map_err(|e| {
+            TaskFlowError::NotFound(format!("workspace dir {:?} unavailable: {e}", ws_dir))
+        })?;
+        let mut candidate = ws_dir.to_path_buf();
+        for seg in clean.split('/') {
+            candidate.push(seg);
+            let meta = fs::symlink_metadata(&candidate).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    TaskFlowError::NotFound(format!("file '{clean}' not found"))
+                } else {
+                    TaskFlowError::Internal(format!("stat '{clean}' failed: {e}"))
+                }
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "symlink access is not permitted: '{clean}'"
+                )));
+            }
+        }
+        let final_meta = fs::symlink_metadata(&candidate)
+            .map_err(|e| TaskFlowError::NotFound(format!("file '{clean}' not found: {e}")))?;
+        if final_meta.is_dir() {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "path '{clean}' is a directory"
+            )));
+        }
+        let canon_file = fs::canonicalize(&candidate)
+            .map_err(|e| TaskFlowError::NotFound(format!("canonicalize '{clean}' failed: {e}")))?;
+        if !canon_file.starts_with(&canon_root) {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "path '{clean}' escapes workspace root"
+            )));
+        }
+        Ok((clean, canon_file))
+    }
+
+    pub fn list_workspace_files_live(
+        &self,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+        include_hidden: bool,
+    ) -> TaskFlowResult<(PathBuf, Vec<WorkspaceFileEntry>, bool)> {
+        const MAX_TREE_ENTRIES: usize = 5000;
+        let ws_dir = self.resolve_existing_workspace_dir(workspace_id, work_dir)?;
+        let mut entries = Vec::new();
+        let mut truncated = false;
+        let mut stack: Vec<(PathBuf, String)> = vec![(ws_dir.clone(), String::new())];
+
+        while let Some((dir_path, rel_prefix)) = stack.pop() {
+            let mut dir_items = Vec::new();
+            let rd = fs::read_dir(&dir_path).map_err(|e| {
+                TaskFlowError::Internal(format!("read_dir {:?} failed: {e}", dir_path))
+            })?;
+            for item in rd.flatten() {
+                let Ok(ft) = item.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let name = item.file_name().to_string_lossy().to_string();
+                if name.eq_ignore_ascii_case(".git") {
+                    continue;
+                }
+                let rel_path = if rel_prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{rel_prefix}/{name}")
+                };
+                let (zone, hidden) = classify_workspace_file_zone(&rel_path);
+                if hidden && !include_hidden {
+                    continue;
+                }
+                dir_items.push((name, rel_path, item.path(), ft.is_dir(), zone, hidden));
+            }
+            dir_items.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+
+            let mut subdirs_to_push = Vec::new();
+            for (name, rel_path, full_path, is_dir, zone, hidden) in dir_items {
+                if entries.len() >= MAX_TREE_ENTRIES {
+                    truncated = true;
+                    break;
+                }
+                let meta = fs::symlink_metadata(&full_path).ok();
+                let size_bytes = if is_dir {
+                    0
+                } else {
+                    meta.as_ref().map(|m| m.len()).unwrap_or(0)
+                };
+                let mtime = meta.as_ref().and_then(|m| m.modified().ok()).map(|t| {
+                    chrono::DateTime::<Utc>::from(t)
+                        .format("%Y-%m-%d %H:%M:%S UTC")
+                        .to_string()
+                });
+                entries.push(WorkspaceFileEntry {
+                    name,
+                    path: rel_path.clone(),
+                    is_dir,
+                    zone,
+                    size_bytes,
+                    mtime,
+                    hidden,
+                });
+                if is_dir {
+                    subdirs_to_push.push((full_path, rel_path));
+                }
+            }
+            if truncated {
+                break;
+            }
+            for sub in subdirs_to_push.into_iter().rev() {
+                stack.push(sub);
+            }
+        }
+
+        Ok((normalize_workspace_path(ws_dir), entries, truncated))
+    }
+
+    pub fn read_workspace_file_preview_live(
+        &self,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+        rel_path: &str,
+        mode: Option<&str>,
+        max_bytes: Option<u64>,
+    ) -> TaskFlowResult<WorkspaceFileContentResponse> {
+        const MAX_BINARY_HASH_BYTES: u64 = 32 * 1024 * 1024;
+        const MAX_TEXT_HASH_BYTES: u64 = 1024 * 1024;
+        let ws_dir = self.resolve_existing_workspace_dir(workspace_id, work_dir)?;
+        let (clean_rel, safe_path) = self.resolve_safe_file_path(&ws_dir, rel_path)?;
+        let mut file = fs::File::open(&safe_path)
+            .map_err(|e| TaskFlowError::Internal(format!("open '{clean_rel}' failed: {e}")))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| TaskFlowError::Internal(format!("metadata '{clean_rel}' failed: {e}")))?;
+        let size_bytes = meta.len();
+        let mtime = meta.modified().ok().map(|t| {
+            chrono::DateTime::<Utc>::from(t)
+                .format("%Y-%m-%d %H:%M:%S UTC")
+                .to_string()
+        });
+        let (zone, _) = classify_workspace_file_zone(&clean_rel);
+        let mime_type = guess_mime_type(&clean_rel).to_string();
+        let (norm_mode, limit) = resolve_preview_mode_and_limit(mode, max_bytes);
+
+        // Read bounded 8 KB head sample tolerating concurrent truncation by an active process.
+        let mut sniff_buf = Vec::with_capacity((size_bytes as usize).min(8192));
+        file.by_ref()
+            .take(8192)
+            .read_to_end(&mut sniff_buf)
+            .map_err(|e| TaskFlowError::Internal(format!("sniff '{clean_rel}' failed: {e}")))?;
+
+        let is_binary = detect_is_binary(&clean_rel, &sniff_buf);
+        let hash_limit = if is_binary {
+            MAX_BINARY_HASH_BYTES
+        } else {
+            MAX_TEXT_HASH_BYTES
+        };
+        let sha256 = if size_bytes <= hash_limit {
+            file.seek(SeekFrom::Start(0)).map_err(|e| {
+                TaskFlowError::Internal(format!("seek hash '{clean_rel}' failed: {e}"))
+            })?;
+            let mut hasher = Sha256::new();
+            let mut hbuf = [0u8; 64 * 1024];
+            let mut hashed_total = 0u64;
+            loop {
+                let n = file.read(&mut hbuf).map_err(|e| {
+                    TaskFlowError::Internal(format!("hash read '{clean_rel}' failed: {e}"))
+                })?;
+                if n == 0 {
+                    break;
+                }
+                hashed_total += n as u64;
+                if hashed_total > hash_limit {
+                    break;
+                }
+                hasher.update(&hbuf[..n]);
+            }
+            (hashed_total <= hash_limit).then(|| hex_encode_bytes(&hasher.finalize()))
+        } else {
+            None
+        };
+
+        if is_binary {
+            return Ok(WorkspaceFileContentResponse {
+                workspace_id: workspace_id.to_string(),
+                path: clean_rel,
+                zone,
+                source: WorkspaceFileSource::AgentLive,
+                size_bytes,
+                mtime,
+                mime_type,
+                is_binary: true,
+                sha256,
+                mode: norm_mode.to_string(),
+                truncated: false,
+                preview_bytes: 0,
+                content: None,
+            });
+        }
+
+        let is_tail = norm_mode == "tail";
+        let truncated = size_bytes > limit as u64;
+        let start_offset = if is_tail && truncated {
+            size_bytes - limit as u64
+        } else {
+            0
+        };
+        file.seek(SeekFrom::Start(start_offset)).map_err(|e| {
+            TaskFlowError::Internal(format!("seek preview '{clean_rel}' failed: {e}"))
+        })?;
+        let mut preview_buf = Vec::with_capacity((size_bytes.min(limit as u64)) as usize);
+        file.by_ref()
+            .take(limit as u64)
+            .read_to_end(&mut preview_buf)
+            .map_err(|e| {
+                TaskFlowError::Internal(format!("read preview '{clean_rel}' failed: {e}"))
+            })?;
+        let preview_bytes = preview_buf.len();
+        let text =
+            decode_bounded_utf8_preview(&preview_buf, is_tail && truncated, !is_tail && truncated);
+
+        Ok(WorkspaceFileContentResponse {
+            workspace_id: workspace_id.to_string(),
+            path: clean_rel,
+            zone,
+            source: WorkspaceFileSource::AgentLive,
+            size_bytes,
+            mtime,
+            mime_type,
+            is_binary: false,
+            sha256,
+            mode: norm_mode.to_string(),
+            truncated,
+            preview_bytes,
+            content: Some(text),
+        })
+    }
+
+    pub fn open_workspace_file_for_download_live(
+        &self,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+        rel_path: &str,
+    ) -> TaskFlowResult<(PathBuf, String, String)> {
+        let ws_dir = self.resolve_existing_workspace_dir(workspace_id, work_dir)?;
+        let (clean_rel, safe_path) = self.resolve_safe_file_path(&ws_dir, rel_path)?;
+        let content_disposition = build_content_disposition_attachment(&clean_rel);
+        let mime_type = guess_mime_type(&clean_rel).to_string();
+        Ok((safe_path, content_disposition, mime_type))
     }
 }
 
@@ -1053,10 +1387,10 @@ impl Lifecycle for GitWorkspaceInitiator {
             .map_err(|e| {
                 FrameworkError::InvalidConfig(format!("failed creating workspace_root: {e}"))
             })?;
-        tokio::fs::create_dir_all(svc.workspace_root().join("active"))
+        tokio::fs::create_dir_all(svc.workspace_root().join("workspaces"))
             .await
             .map_err(|e| {
-                FrameworkError::InvalidConfig(format!("failed creating active dir: {e}"))
+                FrameworkError::InvalidConfig(format!("failed creating workspaces dir: {e}"))
             })?;
         tokio::fs::create_dir_all(svc.scratch_root())
             .await
@@ -1136,10 +1470,13 @@ impl SerialHandler for GitWorkspaceHandler {
                 let msg = message.payload::<WorkspaceGcMsg>()?;
                 let svc = self.service.clone();
                 let workspace_id = msg.0.workspace_id.clone();
+                let work_dir = msg.0.work_dir.clone();
                 let expected_epoch = msg.0.expected_epoch;
                 let delay = Duration::from_secs(msg.0.retain_secs);
                 if delay.is_zero() {
-                    let res = svc.gc_workspace(&workspace_id, expected_epoch).await;
+                    let res = svc
+                        .gc_workspace(&workspace_id, work_dir.as_deref(), expected_epoch)
+                        .await;
                     reply_result(res)
                 } else {
                     let _ = self.tasks.delay(
@@ -1147,8 +1484,15 @@ impl SerialHandler for GitWorkspaceHandler {
                         Arc::new(move |_cancel| {
                             let svc = svc.clone();
                             let workspace_id = workspace_id.clone();
+                            let work_dir = work_dir.clone();
                             Box::pin(async move {
-                                let _ = svc.gc_workspace(&workspace_id, expected_epoch).await;
+                                let _ = svc
+                                    .gc_workspace(
+                                        &workspace_id,
+                                        work_dir.as_deref(),
+                                        expected_epoch,
+                                    )
+                                    .await;
                                 Ok(())
                             })
                         }),

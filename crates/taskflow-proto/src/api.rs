@@ -114,29 +114,36 @@ pub const MAX_SEED_FILES_PER_REQUEST: usize = 32;
 pub const MAX_SEED_FILE_BYTES: usize = 512 * 1024;
 pub const MAX_SEED_TOTAL_BYTES: usize = 2 * 1024 * 1024;
 
-/// Normalizes and validates a workspace relative path for supplemental context files.
-/// Rejects empty, absolute, traversal (`..` / `.`), backslash/nul/control chars, Windows-illegal chars/device names,
-/// and reserved `.git*`/`.taskflow*` paths.
-pub fn normalize_and_validate_seed_path(raw: &str) -> TaskFlowResult<String> {
+fn validate_cross_platform_rel_path(raw: &str, kind: &str) -> TaskFlowResult<String> {
     if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err(TaskFlowError::InvalidRequest(
-            "seed file path contains control character".into(),
-        ));
-    }
-    let trimmed = raw.trim().replace('\\', "/");
-    if trimmed.starts_with('/') || trimmed.ends_with('/') {
         return Err(TaskFlowError::InvalidRequest(format!(
-            "invalid seed file path '{raw}': must be relative and non-directory"
+            "{kind} contains control character"
         )));
     }
-    let mut stripped = trimmed.as_str();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{kind} cannot be empty"
+        )));
+    }
+    if trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.ends_with('/')
+        || trimmed.ends_with('\\')
+    {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "invalid {kind} '{raw}': must be relative without leading/trailing slash"
+        )));
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let mut stripped = normalized.as_str();
     while let Some(rest) = stripped.strip_prefix("./") {
         stripped = rest;
     }
     if stripped.is_empty() {
-        return Err(TaskFlowError::InvalidRequest(
-            "seed file path cannot be empty".into(),
-        ));
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{kind} cannot be empty"
+        )));
     }
     let mut parts = Vec::new();
     for seg in stripped.split('/') {
@@ -180,20 +187,62 @@ pub fn normalize_and_validate_seed_path(raw: &str) -> TaskFlowResult<String> {
                 | "LPT9"
         ) {
             return Err(TaskFlowError::InvalidRequest(format!(
-                "reserved device name '{seg}' in seed file path '{raw}'"
+                "reserved device name '{seg}' in {kind} '{raw}'"
             )));
         }
         parts.push(seg);
     }
-    let clean = parts.join("/");
+    Ok(parts.join("/"))
+}
+
+/// Normalizes and validates a workspace relative path for supplemental context files.
+/// Rejects empty, absolute, traversal (`..` / `.`), backslash/nul/control chars, Windows-illegal chars/device names,
+/// and reserved `.git*`/`.taskflow*`/`tmp*` paths.
+pub fn normalize_and_validate_seed_path(raw: &str) -> TaskFlowResult<String> {
+    let clean = validate_cross_platform_rel_path(raw, "seed file path")?;
     if clean == ".git"
         || clean.starts_with(".git/")
         || clean == ".gitignore"
         || clean == ".taskflow"
         || clean.starts_with(".taskflow/")
+        || clean == "tmp"
+        || clean.starts_with("tmp/")
     {
         return Err(TaskFlowError::InvalidRequest(format!(
             "reserved path '{clean}' cannot be modified via seed files"
+        )));
+    }
+    Ok(clean)
+}
+
+/// Normalizes and validates a per-Workspace relative `work_dir` placed under Agent `<workspace_root>/workspaces/<work_dir>`.
+pub fn normalize_and_validate_work_dir(raw: &str) -> TaskFlowResult<String> {
+    let clean = validate_cross_platform_rel_path(raw, "work_dir")?;
+    if clean.len() > 128 {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "work_dir '{clean}' exceeds max length 128 characters"
+        )));
+    }
+    let seg_count = clean.split('/').count();
+    if seg_count > 3 {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "work_dir '{clean}' exceeds max depth of 3 segments"
+        )));
+    }
+    let first = clean.split('/').next().unwrap_or("");
+    if matches!(
+        first.to_ascii_lowercase().as_str(),
+        ".git"
+            | ".taskflow"
+            | ".cache"
+            | ".scratch"
+            | "active"
+            | "workspaces"
+            | "tmp"
+            | "artifacts"
+    ) {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "reserved directory name '{first}' cannot be used in work_dir"
         )));
     }
     Ok(clean)
@@ -259,6 +308,8 @@ pub struct CreateWorkspaceRequest {
     #[serde(default)]
     pub assigned_node_id: Option<String>,
     #[serde(default)]
+    pub work_dir: Option<String>,
+    #[serde(default)]
     pub seed_files: Vec<WorkspaceSeedFile>,
 }
 
@@ -277,6 +328,7 @@ fn default_disk_quota() -> u64 {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PatchWorkspaceRequest {
     pub name: Option<String>,
+    pub work_dir: Option<String>,
     pub common_goal: Option<String>,
     pub retention_policy: Option<WorkspaceRetentionPolicy>,
     pub default_input_timeout: Option<InteractionTimeoutPolicy>,
@@ -536,4 +588,464 @@ pub struct WorkspaceInputAck {
     pub epoch: i64,
     #[serde(default)]
     pub created_item_ids: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Workspace Read-Only File Explorer DTOs & Security Helpers
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_FILE_PREVIEW_HEAD_BYTES: usize = 256 * 1024;
+pub const MAX_FILE_PREVIEW_HEAD_BYTES: usize = 512 * 1024;
+pub const DEFAULT_FILE_PREVIEW_TAIL_BYTES: usize = 64 * 1024;
+pub const MAX_FILE_PREVIEW_TAIL_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WorkspaceFileSource {
+    AgentLive,
+    ControlGitSnapshot,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceFileZone {
+    Workspace,
+    Artifacts,
+    Tmp,
+    System,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceFileEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub zone: WorkspaceFileZone,
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub mtime: Option<String>,
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WorkspaceFileTreeQuery {
+    #[serde(default)]
+    pub include_hidden: bool,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub work_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceFileTreeResponse {
+    pub workspace_id: String,
+    pub work_dir: String,
+    pub source: WorkspaceFileSource,
+    pub can_live: bool,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    pub epoch: i64,
+    #[serde(default)]
+    pub commit_sha: Option<String>,
+    pub root_display_path: String,
+    #[serde(default)]
+    pub notice: Option<String>,
+    pub entries: Vec<WorkspaceFileEntry>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WorkspaceFileContentQuery {
+    pub path: String,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub max_bytes: Option<u64>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub work_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceFileContentResponse {
+    pub workspace_id: String,
+    pub path: String,
+    pub zone: WorkspaceFileZone,
+    pub source: WorkspaceFileSource,
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub mtime: Option<String>,
+    pub mime_type: String,
+    pub is_binary: bool,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    pub mode: String,
+    pub truncated: bool,
+    pub preview_bytes: usize,
+    #[serde(default)]
+    pub content: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WorkspaceFileDownloadQuery {
+    pub path: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub work_dir: Option<String>,
+}
+
+/// Normalizes and validates a workspace relative path for read-only browsing/download.
+/// Rejects empty paths, leading `/`, Windows drive prefixes (`C:...`), NUL/control chars,
+/// `.` / `..` / empty segments, and any path under `.git`.
+pub fn normalize_and_validate_workspace_file_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("file path cannot be empty".to_string());
+    }
+    if trimmed.chars().any(|c| (c as u32) < 0x20 || c == '\x7f') {
+        return Err("file path contains illegal control characters".to_string());
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let bytes = normalized.as_bytes();
+    if normalized.starts_with('/')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    {
+        return Err(format!("absolute path '{raw}' is not allowed"));
+    }
+
+    let mut segments = Vec::new();
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!("invalid path segment '{seg}' in '{raw}'"));
+        }
+        segments.push(seg);
+    }
+
+    if let Some(first) = segments.first() {
+        if first.eq_ignore_ascii_case(".git") {
+            return Err("access to '.git' directory is not permitted".to_string());
+        }
+    }
+
+    Ok(segments.join("/"))
+}
+
+/// Classifies a normalized workspace relative path into its zone and default hidden flag.
+pub fn classify_workspace_file_zone(rel_path: &str) -> (WorkspaceFileZone, bool) {
+    let mut segments = rel_path.split('/');
+    let first = segments.next().unwrap_or("");
+    let has_dot_segment = rel_path.split('/').any(|s| s.starts_with('.'));
+
+    if first == "artifacts" {
+        (WorkspaceFileZone::Artifacts, has_dot_segment)
+    } else if first == "tmp" {
+        (WorkspaceFileZone::Tmp, has_dot_segment)
+    } else if first == ".taskflow" || rel_path == ".gitignore" {
+        (WorkspaceFileZone::System, true)
+    } else {
+        (WorkspaceFileZone::Workspace, has_dot_segment)
+    }
+}
+
+pub fn guess_mime_type(rel_path: &str) -> &'static str {
+    let lower = rel_path.to_ascii_lowercase();
+    if lower.ends_with(".md") || lower.ends_with(".markdown") {
+        "text/markdown; charset=utf-8"
+    } else if lower.ends_with(".json") || lower.ends_with(".ndjson") {
+        "application/json; charset=utf-8"
+    } else if lower.ends_with(".svg") {
+        "image/svg+xml"
+    } else if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".ico") {
+        "image/x-icon"
+    } else if lower.ends_with(".csv") {
+        "text/csv; charset=utf-8"
+    } else if lower.ends_with(".html") || lower.ends_with(".htm") {
+        "text/html; charset=utf-8"
+    } else if lower.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if lower.ends_with(".js") || lower.ends_with(".mjs") {
+        "text/javascript; charset=utf-8"
+    } else if lower.ends_with(".xml") {
+        "application/xml; charset=utf-8"
+    } else if lower.ends_with(".gz") || lower.ends_with(".tgz") {
+        "application/gzip"
+    } else if lower.ends_with(".zip") {
+        "application/zip"
+    } else if lower.ends_with(".tar") {
+        "application/x-tar"
+    } else if lower.ends_with(".pdf") {
+        "application/pdf"
+    } else if lower.ends_with(".wasm") {
+        "application/wasm"
+    } else if lower.ends_with(".txt")
+        || lower.ends_with(".log")
+        || lower.ends_with(".rs")
+        || lower.ends_with(".py")
+        || lower.ends_with(".sh")
+        || lower.ends_with(".ps1")
+        || lower.ends_with(".toml")
+        || lower.ends_with(".yaml")
+        || lower.ends_with(".yml")
+        || lower.ends_with(".ts")
+        || lower.ends_with(".tsx")
+        || lower.ends_with(".jsx")
+        || lower.ends_with(".go")
+        || lower.ends_with(".sql")
+        || lower.ends_with(".ini")
+        || lower.ends_with(".conf")
+        || lower.ends_with(".gitignore")
+    {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+pub fn detect_is_binary(rel_path: &str, sample: &[u8]) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    if lower.ends_with(".svg") {
+        return sample.iter().take(8192).any(|&b| b == 0);
+    }
+    if [
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".zip", ".gz", ".tgz", ".tar", ".7z",
+        ".exe", ".dll", ".so", ".dylib", ".pdf", ".wasm", ".bin", ".idx", ".db", ".sqlite",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+    {
+        return true;
+    }
+
+    let check_len = sample.len().min(8192);
+    let prefix = &sample[..check_len];
+    if prefix.contains(&0) {
+        return true;
+    }
+    match std::str::from_utf8(prefix) {
+        Ok(_) => false,
+        Err(err) => {
+            // If we sliced cleanly across a multi-byte character right at the 8 KB boundary,
+            // error_len() is None and valid_up_to() is within 3 bytes of check_len.
+            !(check_len == 8192 && err.error_len().is_none() && check_len - err.valid_up_to() <= 3)
+        }
+    }
+}
+
+/// Resolves normalized preview mode (`"head"` or `"tail"`) and clamped max preview byte budget.
+pub fn resolve_preview_mode_and_limit(
+    mode: Option<&str>,
+    requested_max: Option<u64>,
+) -> (&'static str, usize) {
+    let is_tail = matches!(mode, Some(m) if m.eq_ignore_ascii_case("tail"));
+    if is_tail {
+        let limit = requested_max
+            .map(|v| (v as usize).clamp(1024, MAX_FILE_PREVIEW_TAIL_BYTES))
+            .unwrap_or(DEFAULT_FILE_PREVIEW_TAIL_BYTES);
+        ("tail", limit)
+    } else {
+        let limit = requested_max
+            .map(|v| (v as usize).clamp(1024, MAX_FILE_PREVIEW_HEAD_BYTES))
+            .unwrap_or(DEFAULT_FILE_PREVIEW_HEAD_BYTES);
+        ("head", limit)
+    }
+}
+
+/// Converts a bounded preview slice into valid UTF-8, trimming incomplete UTF-8 sequences at
+/// leading (`tail`) and/or trailing (`head`) cut boundaries.
+pub fn decode_bounded_utf8_preview(raw: &[u8], trim_leading: bool, trim_trailing: bool) -> String {
+    let mut start = 0usize;
+    if trim_leading {
+        while start < raw.len() && start < 3 && (raw[start] & 0xC0) == 0x80 {
+            start += 1;
+        }
+    }
+    let mut end = raw.len();
+    if trim_trailing {
+        for back in 0..=3usize {
+            let candidate = raw.len().saturating_sub(back);
+            if candidate < start {
+                break;
+            }
+            if let Ok(s) = std::str::from_utf8(&raw[start..candidate]) {
+                return s.to_string();
+            }
+            if let Err(e) = std::str::from_utf8(&raw[start..candidate]) {
+                if e.error_len().is_none() {
+                    end = start + e.valid_up_to();
+                    break;
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&raw[start..end]).to_string()
+}
+
+/// Builds a strictly ASCII HTTP `Content-Disposition: attachment` header value.
+/// Includes an ASCII fallback `filename="..."` and adds RFC 5987 `filename*=UTF-8''...`
+/// whenever the basename contains non-ASCII or special characters.
+pub fn build_content_disposition_attachment(rel_path: &str) -> String {
+    let raw_base = rel_path.rsplit('/').next().unwrap_or("download.bin");
+    let cleaned_base: String = raw_base
+        .chars()
+        .filter(|&c| (c as u32) >= 0x20 && c != '\x7f' && c != '\\' && c != '/')
+        .collect();
+    let base = if cleaned_base.is_empty() {
+        "download.bin".to_string()
+    } else {
+        cleaned_base
+    };
+
+    let ascii_raw: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && (c as u32) >= 0x20 && !matches!(c, '"' | '\\' | ';' | '\x7f') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let ascii_stem_ok = ascii_raw
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(&ascii_raw)
+        .chars()
+        .any(|c| c.is_ascii_alphanumeric());
+    let ascii_fallback = if ascii_raw.trim_matches('_').is_empty() || !ascii_stem_ok {
+        let ext = base
+            .rsplit_once('.')
+            .map(|(_, e)| e)
+            .filter(|e| e.is_ascii() && e.chars().all(|c| c.is_ascii_alphanumeric()));
+        match ext {
+            Some(e) => format!("download.{e}"),
+            None => "download.bin".to_string(),
+        }
+    } else {
+        ascii_raw
+    };
+
+    if base.is_ascii() && base == ascii_fallback {
+        format!("attachment; filename=\"{ascii_fallback}\"")
+    } else {
+        let encoded = rfc5987_percent_encode(&base);
+        format!("attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}")
+    }
+}
+
+fn rfc5987_percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 3);
+    for &b in input.as_bytes() {
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            );
+        if keep {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_workspace_file_path_allows_normal_and_blocks_traversal_and_git() {
+        assert_eq!(
+            normalize_and_validate_workspace_file_path("artifacts\\summary.md").unwrap(),
+            "artifacts/summary.md"
+        );
+        assert_eq!(
+            normalize_and_validate_workspace_file_path(".taskflow/context.json").unwrap(),
+            ".taskflow/context.json"
+        );
+        assert!(normalize_and_validate_workspace_file_path("").is_err());
+        assert!(normalize_and_validate_workspace_file_path("/etc/passwd").is_err());
+        assert!(normalize_and_validate_workspace_file_path("C:\\Windows\\win.ini").is_err());
+        assert!(normalize_and_validate_workspace_file_path("../secret.txt").is_err());
+        assert!(normalize_and_validate_workspace_file_path("artifacts/../.git/config").is_err());
+        assert!(normalize_and_validate_workspace_file_path(".git").is_err());
+        assert!(normalize_and_validate_workspace_file_path(".git/HEAD").is_err());
+        assert!(normalize_and_validate_workspace_file_path("foo//bar").is_err());
+    }
+
+    #[test]
+    fn classify_zone_and_binary_detection_work_as_expected() {
+        assert_eq!(
+            classify_workspace_file_zone("artifacts/out.md"),
+            (WorkspaceFileZone::Artifacts, false)
+        );
+        assert_eq!(
+            classify_workspace_file_zone("tmp/run.log"),
+            (WorkspaceFileZone::Tmp, false)
+        );
+        assert_eq!(
+            classify_workspace_file_zone(".taskflow/context.json"),
+            (WorkspaceFileZone::System, true)
+        );
+        assert_eq!(
+            classify_workspace_file_zone(".gitignore"),
+            (WorkspaceFileZone::System, true)
+        );
+        assert_eq!(
+            classify_workspace_file_zone("src/main.rs"),
+            (WorkspaceFileZone::Workspace, false)
+        );
+        assert_eq!(
+            classify_workspace_file_zone(".env.local"),
+            (WorkspaceFileZone::Workspace, true)
+        );
+
+        assert!(!detect_is_binary("artifacts/chart.svg", b"<svg></svg>"));
+        assert!(!detect_is_binary(
+            "artifacts/report.md",
+            "中文报告 🚀".as_bytes()
+        ));
+        assert!(detect_is_binary("artifacts/pkg.tar.gz", b"text-ish"));
+        assert!(detect_is_binary("artifacts/blob.dat", b"abc\x00def"));
+    }
+
+    #[test]
+    fn decode_bounded_utf8_preview_trims_split_multibyte_boundaries() {
+        let s = "hello-中文预览-end";
+        let bytes = s.as_bytes();
+        // Cut right in the middle of '中' (3 bytes: E4 B8 AD)
+        let head = decode_bounded_utf8_preview(&bytes[..8], false, true);
+        assert_eq!(head, "hello-");
+        let tail = decode_bounded_utf8_preview(&bytes[7..], true, false);
+        assert_eq!(tail, "文预览-end");
+    }
+
+    #[test]
+    fn content_disposition_supports_utf8_filenames_with_pure_ascii_header() {
+        let ascii = build_content_disposition_attachment("artifacts/summary.md");
+        assert_eq!(ascii, "attachment; filename=\"summary.md\"");
+
+        let zh = build_content_disposition_attachment("artifacts/对账报告.md");
+        assert!(zh.is_ascii(), "header must stay pure ASCII: {zh}");
+        assert!(zh.contains("filename=\"download.md\""), "{zh}");
+        assert!(zh.contains("filename*=UTF-8''"), "{zh}");
+        assert!(
+            zh.contains("%E5%AF%B9%E8%B4%A6%E6%8A%A5%E5%91%8A.md"),
+            "{zh}"
+        );
+    }
 }

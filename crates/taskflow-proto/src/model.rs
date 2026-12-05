@@ -504,6 +504,8 @@ impl CommitReason {
 pub struct Workspace {
     pub workspace_id: String,
     pub name: String,
+    #[serde(default)]
+    pub work_dir: String,
     pub owner_group: String,
     pub common_goal: String,
     pub retention_policy: WorkspaceRetentionPolicy,

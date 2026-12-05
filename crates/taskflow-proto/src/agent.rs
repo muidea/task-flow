@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrefetchWorkspaceRequest {
     pub workspace_id: String,
+    #[serde(default)]
+    pub work_dir: Option<String>,
     pub git_repo_url: String,
     pub source_branch: String,
     pub target_sha: String,
@@ -53,6 +55,8 @@ pub struct QuiesceWorkspaceResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceRuntimeSpec {
     pub name: String,
+    #[serde(default)]
+    pub work_dir: Option<String>,
     pub common_goal: String,
     pub retention_policy: WorkspaceRetentionPolicy,
     pub git_repo_url: String,
@@ -135,6 +139,8 @@ pub struct AgentWorkspaceActionResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GcWorkspaceRequest {
     pub workspace_id: String,
+    #[serde(default)]
+    pub work_dir: Option<String>,
     pub expected_epoch: i64,
     #[serde(default = "default_retain_secs")]
     pub retain_secs: u64,

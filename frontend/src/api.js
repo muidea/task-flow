@@ -314,4 +314,70 @@ export class TaskFlowApiClient {
       body: JSON.stringify(payload),
     });
   }
+
+  getWorkspaceFileTree(wsId, { includeHidden = false, source = 'auto' } = {}) {
+    const qs = new URLSearchParams();
+    qs.set('include_hidden', includeHidden ? 'true' : 'false');
+    if (source) qs.set('source', source);
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/files/tree?${qs.toString()}`);
+  }
+
+  getWorkspaceFileContent(wsId, path, { mode = 'head', maxBytes = null, source = 'auto' } = {}) {
+    const qs = new URLSearchParams();
+    qs.set('path', path);
+    if (mode) qs.set('mode', mode);
+    if (maxBytes != null) qs.set('max_bytes', String(maxBytes));
+    if (source) qs.set('source', source);
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/files/content?${qs.toString()}`);
+  }
+
+  async downloadWorkspaceFile(wsId, path, { source = 'auto' } = {}) {
+    const qs = new URLSearchParams();
+    qs.set('path', path);
+    if (source) qs.set('source', source);
+    const headers = {};
+    if (this.adminToken) {
+      headers.Authorization = `Bearer ${this.adminToken}`;
+    }
+    const res = await fetch(
+      `${this.baseUrl}/workspaces/${encodeURIComponent(wsId)}/files/download?${qs.toString()}`,
+      { headers }
+    );
+    if (!res.ok) {
+      if (res.status === 401 && typeof this.onAuthRequired === 'function') {
+        this.onAuthRequired();
+      }
+      let msg = `HTTP ${res.status}`;
+      try {
+        const body = await res.json();
+        if (body && body.code && body.message) msg = `[${body.code}] ${body.message}`;
+        else if (body && body.message) msg = body.message;
+      } catch (_) {}
+      throw new Error(msg);
+    }
+    const disp = res.headers.get('Content-Disposition') || '';
+    const starMatch = disp.match(/filename\*\s*=\s*(?:UTF-8|utf-8)''([^;]+)/i);
+    const plainMatch = disp.match(/filename="([^"]+)"/i);
+    const fallbackName = String(path).split('/').pop() || 'download.bin';
+    let filename = fallbackName;
+    if (starMatch && starMatch[1]) {
+      try {
+        filename = decodeURIComponent(starMatch[1].trim());
+      } catch (_) {
+        filename = (plainMatch && plainMatch[1]) || fallbackName;
+      }
+    } else if (plainMatch && plainMatch[1]) {
+      filename = plainMatch[1];
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return { filename, sizeBytes: blob.size };
+  }
 }

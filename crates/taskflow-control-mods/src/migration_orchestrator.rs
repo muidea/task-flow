@@ -256,11 +256,9 @@ impl Module for MigrationOrchestratorModule {
                                 || ws.assigned_node_id.as_deref() != Some(target_id.as_str())
                             {
                                 let has_runnable = lease
-                                    .next_runnable_item(&active_ord.workspace_id)
+                                    .has_runnable_item_for_handover(&active_ord.workspace_id)
                                     .await
-                                    .ok()
-                                    .flatten()
-                                    .is_some();
+                                    .unwrap_or(false);
                                 let target_status =
                                     if active_ord.action_type == MigrationActionType::Unbind {
                                         WorkspaceStatus::Unbound
@@ -511,6 +509,7 @@ async fn run_migration_workflow(
                     .await;
                     let req = PrefetchWorkspaceRequest {
                         workspace_id: ws_before.workspace_id.clone(),
+                        work_dir: Some(ws_before.work_dir.clone()),
                         git_repo_url: repo_url,
                         source_branch: base_state.git_branch.clone(),
                         target_sha: base_state.git_commit_sha.clone(),
@@ -660,11 +659,9 @@ async fn run_migration_workflow(
 
     // Phase 3: Atomic Epoch Handover in StateLedger
     let has_runnable = lease
-        .next_runnable_item(&order.workspace_id)
+        .has_runnable_item_for_handover(&order.workspace_id)
         .await
-        .ok()
-        .flatten()
-        .is_some();
+        .unwrap_or(false);
     let target_status = if order.action_type == MigrationActionType::Unbind {
         WorkspaceStatus::Unbound
     } else if has_runnable {
@@ -888,6 +885,7 @@ async fn activate_on_target(
         mode: updated_order.migration_mode,
         runtime_spec: WorkspaceRuntimeSpec {
             name: ws_after.name.clone(),
+            work_dir: Some(ws_after.work_dir.clone()),
             common_goal: ws_after.common_goal.clone(),
             retention_policy: ws_after.retention_policy.clone(),
             git_repo_url: repo_url,
@@ -1040,6 +1038,11 @@ async fn send_source_gc(
     }
     let req = GcWorkspaceRequest {
         workspace_id: gc.workspace_id.clone(),
+        work_dir: lease
+            .get_workspace(&gc.workspace_id)
+            .await
+            .ok()
+            .map(|w| w.work_dir),
         expected_epoch: gc.from_epoch,
         retain_secs: config.gc_retain_secs,
     };

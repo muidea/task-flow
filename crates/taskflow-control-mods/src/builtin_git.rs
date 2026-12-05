@@ -824,7 +824,11 @@ impl BuiltinGitService {
             .and_then(|b| std::str::from_utf8(b).ok())
             .unwrap_or("")
             .to_string();
-        let required_lines = [".taskflow/runtime_state.json", ".taskflow/runtime_epoch"];
+        let required_lines = [
+            ".taskflow/runtime_state.json",
+            ".taskflow/runtime_epoch",
+            "tmp/",
+        ];
         for line in required_lines {
             if !gitignore.lines().any(|l| l.trim() == line) {
                 if !gitignore.is_empty() && !gitignore.ends_with('\n') {
@@ -2010,7 +2014,7 @@ fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
-fn sha256_hex_bytes(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex_bytes(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(bytes);
     hex_encode(&h.finalize())
@@ -2038,6 +2042,8 @@ fn compute_in_memory_context_digest(files: &BTreeMap<String, Vec<u8>>) -> String
             || rel.starts_with(".git/")
             || rel == ".taskflow/runtime_state.json"
             || rel == ".taskflow/runtime_epoch"
+            || rel == "tmp"
+            || rel.starts_with("tmp/")
         {
             continue;
         }

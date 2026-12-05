@@ -574,24 +574,23 @@ impl Module for SessionSupervisorModule {
         let Ok(git_lease) = git_handle.acquire() else {
             return Ok(());
         };
+        let workspaces_parent = git_lease.workspace_root().join("workspaces");
         let active_parent = git_lease.workspace_root().join("active");
-        if !active_parent.exists() {
-            return Ok(());
-        }
-        let Ok(entries) = std::fs::read_dir(&active_parent) else {
-            return Ok(());
-        };
         let mut recovered_entries = Vec::new();
-        for entry in entries.flatten() {
-            let state_path = entry.path().join(".taskflow/runtime_state.json");
-            if let Ok(bytes) = tokio::fs::read(&state_path).await {
-                if let Ok(st) = serde_json::from_slice::<WorkspaceRuntimeStateFile>(&bytes) {
-                    if st.node_id == self.config.node_id {
-                        recovered_entries.push((entry.path(), st));
-                    }
-                }
-            }
-        }
+        scan_recoverable_workspaces(
+            &workspaces_parent,
+            0,
+            4,
+            &self.config.node_id,
+            &mut recovered_entries,
+        );
+        scan_recoverable_workspaces(
+            &active_parent,
+            0,
+            1,
+            &self.config.node_id,
+            &mut recovered_entries,
+        );
 
         if recovered_entries.is_empty() {
             return Ok(());
@@ -1004,6 +1003,17 @@ async fn spawn_item_into_runtime(
         .map_err(|e| TaskFlowError::Internal(format!("create TASKFLOW_SCRATCH_DIR failed: {e}")))?;
     let outcome_patch_path = scratch_dir.join("outcome_patch.json");
 
+    let ws_tmp_dir = guard.workspace_dir.join("tmp");
+    let ws_artifacts_dir = guard.workspace_dir.join("artifacts");
+    tokio::fs::create_dir_all(&ws_tmp_dir)
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("create TASKFLOW_TMP_DIR failed: {e}")))?;
+    tokio::fs::create_dir_all(&ws_artifacts_dir)
+        .await
+        .map_err(|e| {
+            TaskFlowError::Internal(format!("create TASKFLOW_ARTIFACTS_DIR failed: {e}"))
+        })?;
+
     let mut env = item.env_overrides.clone();
     env.insert("TASKFLOW_WORKSPACE_ID".into(), guard.workspace_id.clone());
     env.insert("TASKFLOW_TASK_ID".into(), task.task_id.clone());
@@ -1012,6 +1022,14 @@ async fn spawn_item_into_runtime(
     env.insert(
         "TASKFLOW_WORKSPACE_DIR".into(),
         guard.workspace_dir.to_string_lossy().to_string(),
+    );
+    env.insert(
+        "TASKFLOW_TMP_DIR".into(),
+        ws_tmp_dir.to_string_lossy().to_string(),
+    );
+    env.insert(
+        "TASKFLOW_ARTIFACTS_DIR".into(),
+        ws_artifacts_dir.to_string_lossy().to_string(),
     );
     env.insert(
         "TASKFLOW_CONTEXT_FILE".into(),
@@ -1029,7 +1047,7 @@ async fn spawn_item_into_runtime(
         "TASKFLOW_OUTCOME_PATCH_FILE".into(),
         outcome_patch_path.to_string_lossy().to_string(),
     );
-    let tmp_str = scratch_tmp.to_string_lossy().to_string();
+    let tmp_str = ws_tmp_dir.to_string_lossy().to_string();
     env.insert("TMPDIR".into(), tmp_str.clone());
     env.insert("TEMP".into(), tmp_str.clone());
     env.insert("TMP".into(), tmp_str);
@@ -1118,6 +1136,39 @@ async fn spawn_item_into_runtime(
     let workspace_dir = guard.workspace_dir.clone();
     let ring = guard.ring.clone();
     drop(guard);
+
+    // Report TaskItemStatus::Running non-blockingly so Control UI & REST reflect active item
+    // immediately without risking a state-ledger lane deadlock.
+    {
+        let report_http = http.clone();
+        let report_cfg = config.clone();
+        let report_ws_id = ws_id.clone();
+        let report_tok = instance_token.clone();
+        let report_tid = task.task_id.clone();
+        let report_iid = item.item_id.clone();
+        let _ = tasks.spawn(move |_app_cancel| async move {
+            let _ = post_workspace_status_report(
+                &report_http,
+                &report_cfg,
+                &report_ws_id,
+                ReportWorkspaceStatusRequest {
+                    epoch,
+                    instance_token: report_tok,
+                    status: Some(WorkspaceStatus::Active),
+                    active_task_id: Some(report_tid),
+                    active_item_id: Some(report_iid),
+                    item_status: Some(TaskItemStatus::Running),
+                    item_progress_pct: Some(0),
+                    pending_interaction: None,
+                    clear_pending_interaction: false,
+                    last_error: None,
+                    disk_quota_exceeded: false,
+                },
+            )
+            .await;
+            Ok(())
+        });
+    }
 
     let rt_clone = rt.clone();
     let ws_map = workspaces.clone();
@@ -1362,8 +1413,9 @@ async fn spawn_item_into_runtime(
                 });
             }
 
+            let ws_dir_for_ckpt = g.workspace_dir.clone();
             let _ = write_runtime_state_atomic(
-                &g.workspace_dir,
+                &ws_dir_for_ckpt,
                 &g.runtime_state_file(&config.node_id),
             )
             .await;
@@ -1373,6 +1425,7 @@ async fn spawn_item_into_runtime(
                 git_lease
                     .checkpoint_push(
                         &ws_id,
+                        &ws_dir_for_ckpt,
                         epoch,
                         rev,
                         &goal,
@@ -1839,6 +1892,7 @@ async fn quiesce_workspace_inner(
         active_item_id,
         item_pct,
         session_cursor,
+        ws_dir_for_ckpt,
     ) = {
         let mut g = rt.lock().await;
         if let Some(ep) = expected_epoch {
@@ -1915,6 +1969,7 @@ async fn quiesce_workspace_inner(
             g.active_item.as_ref().map(|i| i.item_id.clone()),
             g.live_progress_pct,
             g.session_cursor.clone(),
+            g.workspace_dir.clone(),
         )
     };
 
@@ -1944,6 +1999,7 @@ async fn quiesce_workspace_inner(
     let ckpt = git_lease
         .checkpoint_push(
             workspace_id,
+            &ws_dir_for_ckpt,
             epoch,
             next_rev,
             &common_goal,
@@ -2572,6 +2628,40 @@ fn merge_value_inplace(target: &mut Value, patch: &Value) {
         (t, p) => {
             if !p.is_null() {
                 *t = p.clone();
+            }
+        }
+    }
+}
+
+fn scan_recoverable_workspaces(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    node_id: &str,
+    out: &mut Vec<(PathBuf, WorkspaceRuntimeStateFile)>,
+) {
+    if depth > max_depth || !dir.exists() {
+        return;
+    }
+    let state_path = dir.join(".taskflow/runtime_state.json");
+    if state_path.is_file() {
+        if let Ok(bytes) = std::fs::read(&state_path) {
+            if let Ok(st) = serde_json::from_slice::<WorkspaceRuntimeStateFile>(&bytes) {
+                if st.node_id == node_id {
+                    out.push((dir.to_path_buf(), st));
+                }
+            }
+        }
+        return;
+    }
+    if depth == max_depth {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                scan_recoverable_workspaces(&p, depth + 1, max_depth, node_id, out);
             }
         }
     }

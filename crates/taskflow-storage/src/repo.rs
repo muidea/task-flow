@@ -19,7 +19,8 @@ use taskflow_proto::{
     ReleaseManifest, ReportWorkspaceStatusRequest, TaskFlowError, TaskFlowResult, TaskItem,
     TaskItemAction, TaskItemStatus, TaskPriority, TaskStatus, UpdateJob, UpdateJobStatus,
     UpdateRole, WorkTask, WorkerNode, WorkerNodeView, Workspace, WorkspaceAction,
-    WorkspaceListQuery, WorkspaceRetentionPolicy, WorkspaceStatus, validate_seed_files_batch,
+    WorkspaceListQuery, WorkspaceRetentionPolicy, WorkspaceStatus, normalize_and_validate_work_dir,
+    validate_seed_files_batch,
 };
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -75,6 +76,7 @@ struct NodeRow {
 struct WorkspaceRow {
     workspace_id: String,
     name: String,
+    work_dir: String,
     owner_group: String,
     common_goal: String,
     retention_policy_json: String,
@@ -296,9 +298,15 @@ impl WorkspaceRow {
             .pending_interaction_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok());
+        let work_dir = if self.work_dir.trim().is_empty() {
+            self.workspace_id.clone()
+        } else {
+            self.work_dir
+        };
         Ok(Workspace {
             workspace_id: self.workspace_id,
             name: self.name,
+            work_dir,
             owner_group: self.owner_group,
             common_goal: self.common_goal,
             retention_policy,
@@ -449,7 +457,7 @@ impl MigrationRow {
 }
 
 const WORKSPACE_SELECT: &str = r#"
-    SELECT workspace_id, name, owner_group, common_goal, retention_policy_json,
+    SELECT workspace_id, name, work_dir, owner_group, common_goal, retention_policy_json,
            git_source_json, default_input_timeout_json, allow_auto_plan_mutation,
            priority, required_slots, disk_quota_mb, affinity_tags_json, status,
            assigned_node_id, current_epoch, instance_token, context_revision,
@@ -505,6 +513,13 @@ impl TaskFlowRepo {
             pool,
             slot_alloc_lock: Arc::new(Mutex::new(())),
         })
+    }
+
+    async fn begin_write(&self) -> TaskFlowResult<sqlx::Transaction<'_, Sqlite>> {
+        self.pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_err)
     }
 
     pub async fn close(&self) {
@@ -871,7 +886,7 @@ impl TaskFlowRepo {
         node_id: &str,
         req: NodeHeartbeatRequest,
     ) -> TaskFlowResult<HeartbeatOutcome> {
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let mut tx = self.begin_write().await?;
 
         let node_row: Option<NodeRow> = sqlx::query_as(&format!("{NODE_SELECT} WHERE node_id = ?"))
             .bind(node_id)
@@ -1190,6 +1205,15 @@ impl TaskFlowRepo {
                 Uuid::new_v4().simple().to_string()[..6].to_uppercase()
             )
         });
+        let work_dir = match req
+            .work_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => normalize_and_validate_work_dir(raw)?,
+            None => workspace_id.clone(),
+        };
         let retention_json = serde_json::to_string(&req.retention_policy)
             .map_err(|e| TaskFlowError::Internal(format!("serialize retention policy: {e}")))?;
         let git_source_json = serde_json::to_string(&req.git_source)
@@ -1199,20 +1223,34 @@ impl TaskFlowRepo {
         let tags_json = serde_json::to_string(&req.affinity_tags).unwrap_or_else(|_| "[]".into());
         let now = now_utc_str();
 
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let mut tx = self.begin_write().await?;
+        let conflict_ws: Option<(String,)> = sqlx::query_as(
+            "SELECT workspace_id FROM workspaces WHERE LOWER(work_dir) = LOWER(?) LIMIT 1",
+        )
+        .bind(&work_dir)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if let Some((other_ws,)) = conflict_ws {
+            return Err(TaskFlowError::Conflict(format!(
+                "work_dir '{work_dir}' is already used by workspace {other_ws}"
+            )));
+        }
+
         sqlx::query(
             r#"
             INSERT INTO workspaces (
-                workspace_id, name, owner_group, common_goal, retention_policy_json,
+                workspace_id, name, work_dir, owner_group, common_goal, retention_policy_json,
                 git_source_json, default_input_timeout_json, allow_auto_plan_mutation,
                 priority, required_slots, disk_quota_mb, affinity_tags_json,
                 status, assigned_node_id, current_epoch, context_revision,
                 version, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'UNBOUND', NULL, 0, 0, 1, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'UNBOUND', NULL, 0, 0, 1, ?, ?)
             "#,
         )
         .bind(&workspace_id)
         .bind(&req.name)
+        .bind(&work_dir)
         .bind(&req.owner_group)
         .bind(&req.common_goal)
         .bind(&retention_json)
@@ -1251,10 +1289,69 @@ impl TaskFlowRepo {
         workspace_id: &str,
         req: PatchWorkspaceRequest,
     ) -> TaskFlowResult<Workspace> {
-        let ws = self.get_workspace(workspace_id).await?;
         if let Some(ref pol) = req.retention_policy {
             validate_retention_policy(pol)?;
         }
+        let mut tx = self.begin_write().await?;
+        let ws = sqlx::query_as::<_, WorkspaceRow>(&format!(
+            "{WORKSPACE_SELECT} WHERE workspace_id = ?"
+        ))
+        .bind(workspace_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| TaskFlowError::NotFound(format!("workspace {workspace_id} not found")))?
+        .into_model()?;
+
+        let work_dir = match req
+            .work_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                let normalized = normalize_and_validate_work_dir(raw)?;
+                if normalized != ws.work_dir {
+                    if ws.assigned_node_id.is_some() || ws.status == WorkspaceStatus::Migrating {
+                        return Err(TaskFlowError::Conflict(format!(
+                            "cannot change work_dir of hosted or migrating workspace {workspace_id}"
+                        )));
+                    }
+                    let active_order: Option<(String,)> = sqlx::query_as(
+                        r#"
+                        SELECT order_id FROM migration_orders
+                        WHERE workspace_id = ? AND phase IN ('PRE_FETCHING', 'QUIESCING_SOURCE', 'ACTIVATING_TARGET')
+                        LIMIT 1
+                        "#,
+                    )
+                    .bind(workspace_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                    if let Some((order_id,)) = active_order {
+                        return Err(TaskFlowError::Conflict(format!(
+                            "cannot change work_dir during active migration {order_id}"
+                        )));
+                    }
+                    let conflict_ws: Option<(String,)> = sqlx::query_as(
+                        "SELECT workspace_id FROM workspaces WHERE LOWER(work_dir) = LOWER(?) AND workspace_id != ? LIMIT 1",
+                    )
+                    .bind(&normalized)
+                    .bind(workspace_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                    if let Some((other_ws,)) = conflict_ws {
+                        return Err(TaskFlowError::Conflict(format!(
+                            "work_dir '{normalized}' is already used by workspace {other_ws}"
+                        )));
+                    }
+                }
+                normalized
+            }
+            None => ws.work_dir,
+        };
+
         let name = req.name.unwrap_or(ws.name);
         let common_goal = req.common_goal.unwrap_or(ws.common_goal);
         let retention_policy = req.retention_policy.unwrap_or(ws.retention_policy);
@@ -1271,13 +1368,14 @@ impl TaskFlowRepo {
         sqlx::query(
             r#"
             UPDATE workspaces
-            SET name = ?, common_goal = ?, retention_policy_json = ?,
+            SET name = ?, work_dir = ?, common_goal = ?, retention_policy_json = ?,
                 default_input_timeout_json = ?, allow_auto_plan_mutation = ?,
                 priority = ?, affinity_tags_json = ?, updated_at = ?, version = version + 1
             WHERE workspace_id = ?
             "#,
         )
         .bind(&name)
+        .bind(&work_dir)
         .bind(&common_goal)
         .bind(serde_json::to_string(&retention_policy).unwrap_or_default())
         .bind(serde_json::to_string(&default_input_timeout).unwrap_or_default())
@@ -1286,15 +1384,16 @@ impl TaskFlowRepo {
         .bind(serde_json::to_string(&affinity_tags).unwrap_or_else(|_| "[]".into()))
         .bind(&now)
         .bind(workspace_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
 
+        tx.commit().await.map_err(db_err)?;
         self.get_workspace(workspace_id).await
     }
 
     pub async fn delete_workspace(&self, workspace_id: &str) -> TaskFlowResult<()> {
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let mut tx = self.begin_write().await?;
         let ws_row: Option<(String,)> =
             sqlx::query_as("SELECT status FROM workspaces WHERE workspace_id = ?")
                 .bind(workspace_id)
@@ -1453,7 +1552,7 @@ impl TaskFlowRepo {
         workspace_id: &str,
         req: ReportWorkspaceStatusRequest,
     ) -> TaskFlowResult<Workspace> {
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let mut tx = self.begin_write().await?;
         let row: Option<(i64, Option<String>, String)> = sqlx::query_as(
             "SELECT current_epoch, instance_token, status FROM workspaces WHERE workspace_id = ?",
         )
@@ -1478,10 +1577,14 @@ impl TaskFlowRepo {
             )));
         }
 
-        let next_status = req
-            .status
-            .map(|s| s.as_str().to_string())
-            .unwrap_or(status_str);
+        let next_status =
+            if status_str == "COMPLETED" && req.status == Some(WorkspaceStatus::Active) {
+                status_str
+            } else {
+                req.status
+                    .map(|s| s.as_str().to_string())
+                    .unwrap_or(status_str)
+            };
         let err_msg = if req.disk_quota_exceeded && req.last_error.is_none() {
             Some("workspace disk quota exceeded".to_string())
         } else {
@@ -1491,32 +1594,85 @@ impl TaskFlowRepo {
 
         if let Some(ref item_id) = req.active_item_id {
             if let Some(item_status) = req.item_status {
+                let started_at_opt =
+                    if item_status == TaskItemStatus::Running || item_status.is_terminal() {
+                        Some(now.clone())
+                    } else {
+                        None
+                    };
                 let completed_at = if item_status.is_terminal() {
                     Some(now.clone())
                 } else {
                     None
                 };
-                sqlx::query(
-                    r#"
-                    UPDATE task_items
-                    SET status = ?,
-                        progress_pct = COALESCE(?, progress_pct),
-                        started_at = CASE WHEN status = 'RUNNING' AND started_at IS NULL THEN ? ELSE started_at END,
-                        completed_at = COALESCE(?, completed_at),
-                        updated_at = ?
-                    WHERE item_id = ? AND workspace_id = ?
-                    "#,
-                )
-                .bind(item_status.as_str())
-                .bind(req.item_progress_pct.map(|p| p.min(100) as i32))
-                .bind(&now)
-                .bind(&completed_at)
-                .bind(&now)
-                .bind(item_id)
-                .bind(workspace_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(db_err)?;
+                if item_status == TaskItemStatus::Running {
+                    let cur_item_st: Option<(String,)> = sqlx::query_as(
+                        "SELECT status FROM task_items WHERE item_id = ? AND workspace_id = ?",
+                    )
+                    .bind(item_id)
+                    .bind(workspace_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                    if let Some((st_str,)) = cur_item_st {
+                        if matches!(st_str.as_str(), "COMPLETED" | "FAILED" | "SKIPPED") {
+                            sqlx::query(
+                                "UPDATE task_items SET started_at = COALESCE(started_at, ?) WHERE item_id = ? AND workspace_id = ?",
+                            )
+                            .bind(&started_at_opt)
+                            .bind(item_id)
+                            .bind(workspace_id)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(db_err)?;
+                            tx.commit().await.map_err(db_err)?;
+                            return self.get_workspace(workspace_id).await;
+                        }
+                    }
+                    sqlx::query(
+                        r#"
+                        UPDATE task_items
+                        SET status = ?,
+                            progress_pct = COALESCE(?, progress_pct),
+                            started_at = COALESCE(started_at, ?),
+                            completed_at = COALESCE(?, completed_at),
+                            updated_at = ?
+                        WHERE item_id = ? AND workspace_id = ?
+                        "#,
+                    )
+                    .bind(item_status.as_str())
+                    .bind(req.item_progress_pct.map(|p| p.min(100) as i32))
+                    .bind(&started_at_opt)
+                    .bind(&completed_at)
+                    .bind(&now)
+                    .bind(item_id)
+                    .bind(workspace_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                } else {
+                    sqlx::query(
+                        r#"
+                        UPDATE task_items
+                        SET status = ?,
+                            progress_pct = COALESCE(?, progress_pct),
+                            started_at = COALESCE(started_at, ?),
+                            completed_at = COALESCE(?, completed_at),
+                            updated_at = ?
+                        WHERE item_id = ? AND workspace_id = ?
+                        "#,
+                    )
+                    .bind(item_status.as_str())
+                    .bind(req.item_progress_pct.map(|p| p.min(100) as i32))
+                    .bind(&started_at_opt)
+                    .bind(&completed_at)
+                    .bind(&now)
+                    .bind(item_id)
+                    .bind(workspace_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                }
             } else if let Some(pct) = req.item_progress_pct {
                 sqlx::query(
                     "UPDATE task_items SET progress_pct = ?, updated_at = ? WHERE item_id = ? AND workspace_id = ?",
@@ -1599,7 +1755,7 @@ impl TaskFlowRepo {
         instance_token: &str,
         interaction: &PendingInteraction,
     ) -> TaskFlowResult<Workspace> {
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let mut tx = self.begin_write().await?;
         let row: Option<(i64, Option<String>)> = sqlx::query_as(
             "SELECT current_epoch, instance_token FROM workspaces WHERE workspace_id = ?",
         )
@@ -1785,7 +1941,7 @@ impl TaskFlowRepo {
                 "work_task {task_id} has active execution; pause or complete it first"
             )));
         }
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let mut tx = self.begin_write().await?;
         sqlx::query("DELETE FROM work_tasks WHERE task_id = ?")
             .bind(task_id)
             .execute(&mut *tx)
@@ -1869,7 +2025,7 @@ impl TaskFlowRepo {
             ));
         }
 
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let mut tx = self.begin_write().await?;
         let task_ws: Option<(String,)> =
             sqlx::query_as("SELECT workspace_id FROM work_tasks WHERE task_id = ?")
                 .bind(task_id)
@@ -1942,7 +2098,7 @@ impl TaskFlowRepo {
         item_id: &str,
         req: PatchTaskItemRequest,
     ) -> TaskFlowResult<TaskItem> {
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let mut tx = self.begin_write().await?;
         let item = Self::get_item_tx(&mut tx, item_id).await?;
         if matches!(
             item.status,
@@ -1998,7 +2154,7 @@ impl TaskFlowRepo {
     }
 
     pub async fn delete_task_item(&self, item_id: &str) -> TaskFlowResult<()> {
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let mut tx = self.begin_write().await?;
         let item = Self::get_item_tx(&mut tx, item_id).await?;
         if matches!(
             item.status,
@@ -2025,7 +2181,7 @@ impl TaskFlowRepo {
         action: TaskItemAction,
         reason: Option<&str>,
     ) -> TaskFlowResult<TaskItem> {
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let mut tx = self.begin_write().await?;
         let item = Self::get_item_tx(&mut tx, item_id).await?;
 
         let target_status = match (item.status, action) {
@@ -2133,7 +2289,7 @@ impl TaskFlowRepo {
             .map(|k| format!("prop:{workspace_id}:{k}"));
 
         let approved_set: HashSet<&str> = approved_keys.iter().map(String::as_str).collect();
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let mut tx = self.begin_write().await?;
 
         if let Some(ref req_id) = scoped_key {
             let existing: Option<(Option<String>,)> =
@@ -2293,7 +2449,7 @@ impl TaskFlowRepo {
         created_item_ids: &[String],
         restore_interaction: &PendingInteraction,
     ) -> TaskFlowResult<()> {
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let mut tx = self.begin_write().await?;
         let now = now_utc_str();
 
         for item_id in created_item_ids {
@@ -2382,6 +2538,29 @@ impl TaskFlowRepo {
             }
         }
         Ok(None)
+    }
+
+    pub async fn has_runnable_item_for_handover(&self, workspace_id: &str) -> TaskFlowResult<bool> {
+        let items = self.list_workspace_items(workspace_id).await?;
+        let satisfied: HashSet<&str> = items
+            .iter()
+            .filter(|it| it.status.is_satisfied_dependency())
+            .map(|it| it.item_id.as_str())
+            .collect();
+
+        Ok(items.iter().any(|item| {
+            matches!(
+                item.status,
+                TaskItemStatus::Pending
+                    | TaskItemStatus::Ready
+                    | TaskItemStatus::Running
+                    | TaskItemStatus::SessionIdle
+                    | TaskItemStatus::AwaitingInput
+            ) && item
+                .depends_on
+                .iter()
+                .all(|dep| satisfied.contains(dep.as_str()))
+        }))
     }
 
     async fn get_item_tx(
@@ -2746,7 +2925,7 @@ impl TaskFlowRepo {
             ));
         }
 
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let mut tx = self.begin_write().await?;
         type WsGuardRow = (i64, Option<String>, Option<String>, Option<String>, i64);
         let ws_row: Option<WsGuardRow> = sqlx::query_as(
             r#"
@@ -2835,6 +3014,14 @@ impl TaskFlowRepo {
                     .structured_outcome
                     .as_ref()
                     .and_then(|v| serde_json::to_string(v).ok());
+                let started_at_opt = if req
+                    .item_status
+                    .is_some_and(|s| s == TaskItemStatus::Running || s.is_terminal())
+                {
+                    Some(now.clone())
+                } else {
+                    None
+                };
                 let completed_at = if req.item_status.is_some_and(|s| s.is_terminal()) {
                     Some(now.clone())
                 } else {
@@ -2847,6 +3034,7 @@ impl TaskFlowRepo {
                         progress_pct = COALESCE(?, progress_pct),
                         structured_outcome_json = COALESCE(?, structured_outcome_json),
                         last_error = COALESCE(?, last_error),
+                        started_at = COALESCE(started_at, ?),
                         completed_at = COALESCE(?, completed_at),
                         updated_at = ?
                     WHERE item_id = ? AND workspace_id = ?
@@ -2856,6 +3044,7 @@ impl TaskFlowRepo {
                 .bind(req.item_progress_pct.map(|p| p.min(100) as i32))
                 .bind(outcome_json)
                 .bind(&req.item_error)
+                .bind(&started_at_opt)
                 .bind(&completed_at)
                 .bind(&now)
                 .bind(item_id)
@@ -2919,7 +3108,7 @@ impl TaskFlowRepo {
             ));
         }
 
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let mut tx = self.begin_write().await?;
         type WsGuardRow = (String, Option<String>, i64, Option<String>, i64);
         let ws_row: Option<WsGuardRow> = sqlx::query_as(
             r#"
@@ -3056,7 +3245,7 @@ impl TaskFlowRepo {
         req: &MigrateWorkspaceRequest,
     ) -> TaskFlowResult<MigrationOrder> {
         let _slot_guard = self.slot_alloc_lock.lock().await;
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let mut tx = self.begin_write().await?;
 
         let ws_row: Option<WorkspaceRow> =
             sqlx::query_as(&format!("{WORKSPACE_SELECT} WHERE workspace_id = ?"))
@@ -3285,7 +3474,7 @@ impl TaskFlowRepo {
         target_node_id: Option<&str>,
         target_status: WorkspaceStatus,
     ) -> TaskFlowResult<(Workspace, MigrationOrder)> {
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let mut tx = self.begin_write().await?;
         let current: Option<(i64,)> =
             sqlx::query_as("SELECT current_epoch FROM workspaces WHERE workspace_id = ?")
                 .bind(workspace_id)
@@ -3300,10 +3489,19 @@ impl TaskFlowRepo {
         let now = now_utc_str();
 
         sqlx::query(
+            "UPDATE task_items SET status = 'READY', updated_at = ? WHERE workspace_id = ? AND status IN ('RUNNING', 'SESSION_IDLE', 'AWAITING_INPUT')",
+        )
+        .bind(&now)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        sqlx::query(
             r#"
             UPDATE workspaces
             SET current_epoch = ?, instance_token = ?, assigned_node_id = ?,
-                status = ?, last_error = NULL,
+                status = ?, last_error = NULL, pending_interaction_json = NULL,
                 updated_at = ?, version = version + 1
             WHERE workspace_id = ?
             "#,
@@ -3876,7 +4074,7 @@ impl TaskFlowRepo {
         };
 
         let now = now_utc_str();
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let mut tx = self.begin_write().await?;
         sqlx::query(
             "UPDATE update_jobs SET status = ?, error_detail = COALESCE(?, error_detail), finished_at = ? WHERE job_id = ?",
         )

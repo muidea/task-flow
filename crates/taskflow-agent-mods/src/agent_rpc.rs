@@ -1,4 +1,5 @@
 use crate::{
+    git_workspace::GitWorkspaceService,
     messages::{
         WorkspaceActionMsg, WorkspaceActivateMsg, WorkspaceExecuteItemMsg, WorkspaceFencedEvent,
         WorkspaceGcMsg, WorkspaceInputMsg, WorkspacePrefetchMsg, WorkspaceQuiesceMsg,
@@ -11,15 +12,16 @@ use crate::{
 };
 use axum::{
     Json, Router,
+    body::{Body, Bytes},
     extract::{Path as AxumPath, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
     routing::{get, post},
 };
-use futures_util::stream::Stream;
+use futures_util::stream::{Stream, try_unfold};
 use modorch::{prelude::*, *};
 use serde::Deserialize;
 use serde_json::Value;
@@ -41,7 +43,9 @@ use taskflow_proto::{
     GcWorkspaceResponse, HostedWorkspaceReport, HostedWorkspaceSnapshot, HostingMode,
     PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, QuiesceWorkspaceRequest,
     QuiesceWorkspaceResponse, RuntimeSnapshotQuery, TaskFlowError, TaskFlowResult, UpdateRole,
-    WorkspaceInputAck, WorkspaceInputCommand,
+    WorkspaceFileContentQuery, WorkspaceFileContentResponse, WorkspaceFileDownloadQuery,
+    WorkspaceFileSource, WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceInputAck,
+    WorkspaceInputCommand,
     topics::{
         AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE, AGENT_WORKSPACE_FENCED,
         AGENT_WORKSPACE_GC, AGENT_WORKSPACE_ITEM_EXECUTE, AGENT_WORKSPACE_PREFETCH,
@@ -51,7 +55,7 @@ use taskflow_proto::{
 use taskflow_updater::{
     RestartTrigger, build_external_http_client_async, download_and_verify, stage_and_swap_binary,
 };
-use tokio::net::TcpSocket;
+use tokio::{io::AsyncReadExt, net::TcpSocket};
 use tokio_stream::StreamExt;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -161,6 +165,7 @@ impl ModuleFactory for AgentRpcFactory {
             hosting_mode: self.hosting_mode,
             service_name: self.service_name.clone(),
             restart_trigger: self.restart_trigger.clone(),
+            git_handle: None,
             socket: None,
             server_task: None,
         }))
@@ -173,6 +178,7 @@ pub struct AgentRpcModule {
     hosting_mode: HostingMode,
     service_name: Option<String>,
     restart_trigger: Arc<RestartTrigger>,
+    git_handle: Option<ServiceHandle<GitWorkspaceService>>,
     socket: Option<TcpSocket>,
     server_task: Option<TaskHandle>,
 }
@@ -183,7 +189,12 @@ fn io_err(e: std::io::Error) -> FrameworkError {
 
 #[async_trait]
 impl Lifecycle for AgentRpcModule {
-    async fn setup(&mut self, _ctx: &SetupContext) -> FrameworkResult<()> {
+    async fn setup(&mut self, ctx: &SetupContext) -> FrameworkResult<()> {
+        let git = ctx.services.get::<GitWorkspaceService>(
+            &ComponentRef::initiator("git-workspace"),
+            "git-workspace",
+        )?;
+        self.git_handle = Some(git);
         let addr: SocketAddr = self
             .config
             .listen_addr
@@ -258,9 +269,24 @@ impl Module for AgentRpcModule {
             .route("/agent/v1/workspaces/{ws_id}/runtime", get(get_runtime))
             .route("/agent/v1/workspaces/{ws_id}/stream", get(get_stream))
             .route("/agent/v1/workspaces/{ws_id}/input", post(post_input))
+            .route(
+                "/agent/v1/workspaces/{ws_id}/files/tree",
+                get(get_workspace_files_tree),
+            )
+            .route(
+                "/agent/v1/workspaces/{ws_id}/files/content",
+                get(get_workspace_file_content),
+            )
+            .route(
+                "/agent/v1/workspaces/{ws_id}/files/download",
+                get(get_workspace_file_download),
+            )
             .route("/agent/v1/upgrade", post(post_upgrade))
             .with_state(AgentRpcState {
                 external,
+                git_handle: self.git_handle.clone().ok_or_else(|| {
+                    FrameworkError::InvalidConfig("agent-rpc git_handle missing".into())
+                })?,
                 hosting_mode: self.hosting_mode,
                 service_name: self.service_name.clone(),
                 restart_trigger: self.restart_trigger.clone(),
@@ -288,6 +314,7 @@ impl Module for AgentRpcModule {
 #[derive(Clone)]
 struct AgentRpcState {
     external: ExternalEventHub,
+    git_handle: ServiceHandle<GitWorkspaceService>,
     hosting_mode: HostingMode,
     service_name: Option<String>,
     restart_trigger: Arc<RestartTrigger>,
@@ -823,4 +850,106 @@ async fn post_upgrade(
             message: "upgrade staged; restarting agent".to_string(),
         }),
     ))
+}
+
+async fn get_workspace_files_tree(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath(ws_id): AxumPath<String>,
+    Query(q): Query<WorkspaceFileTreeQuery>,
+) -> Result<Json<WorkspaceFileTreeResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    let git_handle = s.git_handle.clone();
+    let ws_id_bg = ws_id.clone();
+    let work_dir_q = q.work_dir.clone();
+    let include_hidden = q.include_hidden;
+    let (ws_dir, entries, truncated) = tokio::task::spawn_blocking(move || {
+        let git = git_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        git.list_workspace_files_live(&ws_id_bg, work_dir_q.as_deref(), include_hidden)
+    })
+    .await
+    .map_err(|e| TaskFlowError::Internal(format!("list files task join error: {e}")))??;
+
+    Ok(Json(WorkspaceFileTreeResponse {
+        workspace_id: ws_id.clone(),
+        work_dir: q.work_dir.unwrap_or(ws_id),
+        source: WorkspaceFileSource::AgentLive,
+        can_live: true,
+        node_id: None,
+        epoch: 0,
+        commit_sha: None,
+        root_display_path: ws_dir.to_string_lossy().to_string(),
+        notice: None,
+        entries,
+        truncated,
+    }))
+}
+
+async fn get_workspace_file_content(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath(ws_id): AxumPath<String>,
+    Query(q): Query<WorkspaceFileContentQuery>,
+) -> Result<Json<WorkspaceFileContentResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    let git_handle = s.git_handle.clone();
+    let resp = tokio::task::spawn_blocking(move || {
+        let git = git_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        git.read_workspace_file_preview_live(
+            &ws_id,
+            q.work_dir.as_deref(),
+            &q.path,
+            q.mode.as_deref(),
+            q.max_bytes,
+        )
+    })
+    .await
+    .map_err(|e| TaskFlowError::Internal(format!("read preview task join error: {e}")))??;
+    Ok(Json(resp))
+}
+
+async fn get_workspace_file_download(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath(ws_id): AxumPath<String>,
+    Query(q): Query<WorkspaceFileDownloadQuery>,
+) -> Result<Response, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    let git_handle = s.git_handle.clone();
+    let (safe_path, content_disposition, mime_type) = tokio::task::spawn_blocking(move || {
+        let git = git_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        git.open_workspace_file_for_download_live(&ws_id, q.work_dir.as_deref(), &q.path)
+    })
+    .await
+    .map_err(|e| TaskFlowError::Internal(format!("open download task join error: {e}")))??;
+
+    let file = tokio::fs::File::open(&safe_path)
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("open download file failed: {e}")))?;
+    let stream = try_unfold(
+        (file, vec![0u8; 64 * 1024]),
+        |(mut file, mut buf)| async move {
+            let n = file.read(&mut buf).await?;
+            if n == 0 {
+                Ok::<_, std::io::Error>(None)
+            } else {
+                Ok(Some((Bytes::copy_from_slice(&buf[..n]), (file, buf))))
+            }
+        },
+    );
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime_type)
+        .header(header::CONTENT_DISPOSITION, content_disposition)
+        .header("X-Content-Type-Options", "nosniff")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from_stream(stream))
+        .map_err(|e| TaskFlowError::Internal(format!("build download response failed: {e}")).into())
 }

@@ -6,10 +6,10 @@ use taskflow_proto::{
     ExecutionDriverMode, GitRepoSource, HostInfo, HostedWorkspaceReport, HostingMode,
     InteractionPromptKind, InteractionTimeoutPolicy, MigrateWorkspaceRequest, MigrationMode,
     MigrationPhase, NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest, PatchNodeRequest,
-    PendingInteraction, PlatformArtifacts, ProposedTaskItem, ReleaseManifest,
-    ReportWorkspaceStatusRequest, TaskFlowError, TaskItemAction, TaskItemStatus, TaskPriority,
-    TaskStatus, UpdateJob, UpdateJobStatus, UpdateRole, WorkspaceAction, WorkspaceRetentionPolicy,
-    WorkspaceStatus,
+    PatchWorkspaceRequest, PendingInteraction, PlatformArtifacts, ProposedTaskItem,
+    ReleaseManifest, ReportWorkspaceStatusRequest, TaskFlowError, TaskItemAction, TaskItemStatus,
+    TaskPriority, TaskStatus, UpdateJob, UpdateJobStatus, UpdateRole, WorkspaceAction,
+    WorkspaceRetentionPolicy, WorkspaceStatus,
 };
 use taskflow_storage::TaskFlowRepo;
 
@@ -106,6 +106,7 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
                 disk_quota_mb: 1024,
                 affinity_tags: vec![],
                 assigned_node_id: None,
+                work_dir: None,
                 seed_files: vec![],
             },
             None,
@@ -135,6 +136,7 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
         disk_quota_mb: 2048,
         affinity_tags: vec!["GPU".into()],
         assigned_node_id: None,
+        work_dir: None,
         seed_files: vec![],
     };
     let (ws, created1) = repo
@@ -461,6 +463,7 @@ async fn migration_handover_gc_and_slot_checks() {
                 disk_quota_mb: 512,
                 affinity_tags: vec![],
                 assigned_node_id: None,
+                work_dir: None,
                 seed_files: vec![],
             },
             None,
@@ -737,6 +740,7 @@ async fn accept_proposed_items_idempotent_compensation_and_skip_from_running() {
                 disk_quota_mb: 512,
                 affinity_tags: vec![],
                 assigned_node_id: None,
+                work_dir: None,
                 seed_files: vec![],
             },
             None,
@@ -1004,6 +1008,7 @@ async fn delete_workspace_rejects_active_migration_in_prefetch_phase() {
                 disk_quota_mb: 512,
                 affinity_tags: vec![],
                 assigned_node_id: None,
+                work_dir: None,
                 seed_files: vec![],
             },
             None,
@@ -1078,6 +1083,7 @@ async fn heartbeat_completes_activating_migration_even_after_fast_workspace_comp
                 disk_quota_mb: 512,
                 affinity_tags: vec![],
                 assigned_node_id: None,
+                work_dir: None,
                 seed_files: vec![],
             },
             None,
@@ -1149,4 +1155,333 @@ async fn heartbeat_completes_activating_migration_even_after_fast_workspace_comp
     );
     let updated_order = repo.get_migration(&order.order_id).await.unwrap();
     assert_eq!(updated_order.phase, MigrationPhase::Succeeded);
+}
+
+#[tokio::test]
+async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
+    let dir = std::env::temp_dir().join(format!("tf-wal-test-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("taskflow_wal_test.db");
+    let db_url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
+    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+
+    // 1. Concurrent WAL writers (BEGIN IMMEDIATE + busy_timeout) must NOT hit SQLITE_BUSY_SNAPSHOT (517).
+    let mut handles = Vec::new();
+    for idx in 0..8usize {
+        let r = repo.clone();
+        handles.push(tokio::spawn(async move {
+            let node_id = format!("wal-node-{idx}");
+            r.upsert_node(CreateNodeRequest {
+                node_id: Some(node_id.clone()),
+                name: format!("Node {idx}"),
+                endpoint: format!("http://127.0.0.1:{}", 19100 + idx),
+                zone: "AZ-WAL".into(),
+                capability_tags: vec!["Process".into()],
+                max_slots: 4,
+                disk_total_mb: 8192,
+                disk_used_mb: 0,
+                host_info: None,
+            })
+            .await
+            .unwrap();
+
+            let (ws, _) = r
+                .create_workspace(
+                    CreateWorkspaceRequest {
+                        workspace_id: Some(format!("WS-WAL-{idx}")),
+                        name: format!("WAL {idx}"),
+                        owner_group: "qa".into(),
+                        common_goal: "Concurrent WAL stress".into(),
+                        retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                        git_source: GitRepoSource::default(),
+                        default_input_timeout: InteractionTimeoutPolicy::default(),
+                        allow_auto_plan_mutation: false,
+                        priority: TaskPriority::P1,
+                        required_slots: 1,
+                        disk_quota_mb: 512,
+                        affinity_tags: vec![],
+                        assigned_node_id: None,
+                        work_dir: None,
+                        seed_files: vec![],
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+
+            let task = r
+                .create_work_task(
+                    &ws.workspace_id,
+                    CreateWorkTaskRequest {
+                        task_id: None,
+                        seq_order: Some(1),
+                        name: "T1".into(),
+                        goal_description: "WAL task".into(),
+                        priority: TaskPriority::P1,
+                        task_params: serde_json::json!({}),
+                    },
+                )
+                .await
+                .unwrap();
+
+            let item = r
+                .create_task_item(
+                    &ws.workspace_id,
+                    &task.task_id,
+                    CreateTaskItemRequest {
+                        item_id: None,
+                        step_index: Some(1),
+                        depends_on: vec![],
+                        name: "I1".into(),
+                        exec_type: "PROCESS".into(),
+                        driver_mode: ExecutionDriverMode::PtyConsole,
+                        exec_command: "echo ok".into(),
+                        quiesce_hook_cmd: None,
+                        env_overrides: BTreeMap::new(),
+                        resumable: false,
+                        cross_platform: false,
+                    },
+                )
+                .await
+                .unwrap();
+
+            let _ = r
+                .record_heartbeat(
+                    &node_id,
+                    NodeHeartbeatRequest {
+                        report_seq: 1,
+                        cpu_usage_pct: 10.0,
+                        mem_usage_pct: 20.0,
+                        disk_total_mb: 8192,
+                        disk_used_mb: 100,
+                        hosted_workspaces: vec![],
+                        host_info: None,
+                    },
+                )
+                .await
+                .unwrap();
+
+            (ws, item)
+        }));
+    }
+    let mut created = Vec::new();
+    for h in handles {
+        created.push(h.await.unwrap());
+    }
+    assert_eq!(created[0].0.work_dir, created[0].0.workspace_id);
+
+    // 2. work_dir validation, case-insensitive uniqueness, and patch lock after assignment.
+    let (custom_ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-CUSTOM-DIR".into()),
+                name: "CustomDir".into(),
+                owner_group: "qa".into(),
+                common_goal: "Custom work_dir".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P1,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                assigned_node_id: None,
+                work_dir: Some("./team-a\\proj-1".into()),
+                seed_files: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(custom_ws.work_dir, "team-a/proj-1");
+
+    let dup_err = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-CUSTOM-DUP".into()),
+                name: "DupDir".into(),
+                owner_group: "qa".into(),
+                common_goal: "Dup".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P1,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                assigned_node_id: None,
+                work_dir: Some("TEAM-A/proj-1".into()),
+                seed_files: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(dup_err, TaskFlowError::Conflict(_)), "{dup_err:?}");
+
+    for bad in ["../escape", "tmp/bad", "CON", "a/b/c/d"] {
+        let bad_err = repo
+            .create_workspace(
+                CreateWorkspaceRequest {
+                    workspace_id: None,
+                    name: "BadDir".into(),
+                    owner_group: "qa".into(),
+                    common_goal: "Bad".into(),
+                    retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                    git_source: GitRepoSource::default(),
+                    default_input_timeout: InteractionTimeoutPolicy::default(),
+                    allow_auto_plan_mutation: false,
+                    priority: TaskPriority::P1,
+                    required_slots: 1,
+                    disk_quota_mb: 512,
+                    affinity_tags: vec![],
+                    assigned_node_id: None,
+                    work_dir: Some(bad.into()),
+                    seed_files: vec![],
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(bad_err, TaskFlowError::InvalidRequest(_)),
+            "bad={bad} -> {bad_err:?}"
+        );
+    }
+
+    let patched_unbound = repo
+        .patch_workspace(
+            &custom_ws.workspace_id,
+            PatchWorkspaceRequest {
+                work_dir: Some("team-a/proj-2".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(patched_unbound.work_dir, "team-a/proj-2");
+
+    // 3. Running status report sets started_at, and late Running report does NOT regress COMPLETED item.
+    let (wal0_ws, wal0_item) = &created[0];
+    let order = repo
+        .create_migration_order(
+            &wal0_ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("wal-node-0".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "admin".into(),
+                reason: "dispatch".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws_active, _) = repo
+        .atomic_handover_epoch(
+            &wal0_ws.workspace_id,
+            &order.order_id,
+            Some("wal-node-0"),
+            WorkspaceStatus::Active,
+        )
+        .await
+        .unwrap();
+    let tok = ws_active.instance_token.clone().unwrap();
+
+    // Once bound, patch_workspace cannot change work_dir.
+    let bound_patch_err = repo
+        .patch_workspace(
+            &wal0_ws.workspace_id,
+            PatchWorkspaceRequest {
+                work_dir: Some("rebound".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(bound_patch_err, TaskFlowError::Conflict(_)),
+        "{bound_patch_err:?}"
+    );
+
+    repo.report_workspace_status(
+        &wal0_ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws_active.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Active),
+            active_task_id: Some(wal0_item.task_id.clone()),
+            active_item_id: Some(wal0_item.item_id.clone()),
+            item_status: Some(TaskItemStatus::Running),
+            item_progress_pct: Some(0),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+        },
+    )
+    .await
+    .unwrap();
+    let mid_items = repo
+        .list_workspace_items(&wal0_ws.workspace_id)
+        .await
+        .unwrap();
+    let mid_item = mid_items
+        .iter()
+        .find(|i| i.item_id == wal0_item.item_id)
+        .unwrap();
+    assert_eq!(mid_item.status, TaskItemStatus::Running);
+    assert!(mid_item.started_at.is_some());
+
+    // Mark Completed, then send an out-of-order late Running report -> must stay Completed!
+    repo.report_workspace_status(
+        &wal0_ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws_active.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Completed),
+            active_task_id: Some(wal0_item.task_id.clone()),
+            active_item_id: Some(wal0_item.item_id.clone()),
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+        },
+    )
+    .await
+    .unwrap();
+    repo.report_workspace_status(
+        &wal0_ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws_active.current_epoch,
+            instance_token: tok,
+            status: Some(WorkspaceStatus::Active),
+            active_task_id: Some(wal0_item.task_id.clone()),
+            active_item_id: Some(wal0_item.item_id.clone()),
+            item_status: Some(TaskItemStatus::Running),
+            item_progress_pct: Some(0),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+        },
+    )
+    .await
+    .unwrap();
+    let final_ws = repo.get_workspace(&wal0_ws.workspace_id).await.unwrap();
+    let final_items = repo
+        .list_workspace_items(&wal0_ws.workspace_id)
+        .await
+        .unwrap();
+    let final_item = final_items
+        .iter()
+        .find(|i| i.item_id == wal0_item.item_id)
+        .unwrap();
+    assert_eq!(final_item.status, TaskItemStatus::Completed);
+    assert_eq!(final_ws.status, WorkspaceStatus::Completed);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

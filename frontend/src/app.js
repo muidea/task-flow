@@ -236,6 +236,8 @@ function closeModal(id) {
 
 const SAMPLE_DRY_FILES = [
   { path: '.taskflow/context.json' },
+  { path: 'artifacts/output.txt' },
+  { path: 'tmp/cache.dat' },
   { path: 'docs/design.md' },
   { path: 'src/lib.rs' },
   { path: 'outcomes/report.json' },
@@ -743,14 +745,20 @@ function renderCwDryRun() {
     if (f.path.startsWith('.taskflow/')) {
       keep = true;
       rule = '.taskflow 系统保留';
-    } else if (retMode === 'CONTEXT_ONLY') {
-      keep = false;
-      rule = 'CONTEXT_ONLY 清理';
+    } else if (f.path === 'tmp' || f.path.startsWith('tmp/')) {
+      keep = true;
+      rule = '节点本地 tmp/ 持久化（不同步 Git）';
     } else {
       const hd = deny.find(d => globToRx(d).test(f.path));
       if (hd) {
         keep = false;
         rule = `deny: ${hd}`;
+      } else if (f.path.startsWith('artifacts/')) {
+        keep = true;
+        rule = 'artifacts/ 成果默认保留并迁移';
+      } else if (retMode === 'CONTEXT_ONLY') {
+        keep = false;
+        rule = 'CONTEXT_ONLY 清理';
       } else {
         const ha = allow.find(a => globToRx(a).test(f.path));
         if (ha) {
@@ -853,6 +861,18 @@ function openPatchWorkspaceModal(wsId) {
   state.patchWsId = wsId;
   document.getElementById('pm-title').textContent = `Workspace 设置 · ${ws.workspace_id}`;
   document.getElementById('pm-name').value = ws.name || '';
+  const pmWorkDir = document.getElementById('pm-work-dir');
+  if (pmWorkDir) {
+    pmWorkDir.value = ws.work_dir || ws.workspace_id || '';
+    const locked = Boolean(ws.assigned_node_id || ws.status === 'MIGRATING');
+    pmWorkDir.disabled = locked;
+    const hintEl = document.getElementById('pm-work-dir-hint');
+    if (hintEl) {
+      hintEl.textContent = locked
+        ? `工作区已绑定或迁移中，固定目录已锁定：workspaces/${ws.work_dir || ws.workspace_id}`
+        : `未绑定前可修改固定目录；Agent 实际路径 <workspace_root>/workspaces/${ws.work_dir || ws.workspace_id}（含 tmp/ 与 artifacts/）。`;
+    }
+  }
   document.getElementById('pm-prio').value = ws.priority || 'P1';
   document.getElementById('pm-goal').value = ws.common_goal || '';
   document.getElementById('pm-tags').value = (ws.affinity_tags || []).join(',');
@@ -929,6 +949,11 @@ function closeMobileSidebar() {
 
 function switchTab(tab) {
   state.activeTab = tab;
+  if (typeof feState !== 'undefined') {
+    feState.open = false;
+    feState.fullscreen = false;
+    feRevokeSvgUrl();
+  }
   document.querySelectorAll('.nav-btn[data-tab]').forEach(b => {
     b.classList.toggle('active', b.dataset.tab === tab);
   });
@@ -1314,6 +1339,9 @@ function render() {
   if (state.updateDrawerOpen) {
     renderUpdateDrawer();
   }
+  if (typeof feState !== 'undefined' && feState.open) {
+    syncWorkspaceFilesHeaderMeta();
+  }
   bindDynamicDragAndDrop();
 }
 
@@ -1458,6 +1486,7 @@ function workspaceActionsHtml(w) {
       : 'px-2 py-1 rounded bg-slate-900 text-white hover:bg-slate-800';
     btns.push(`<button data-action="open-console" data-id="${esc(w.workspace_id)}" class="${consoleCls}">终端</button>`);
   }
+  btns.push(`<button data-action="open-files" data-id="${esc(w.workspace_id)}" class="px-2 py-1 rounded border border-emerald-200 bg-emerald-50 text-emerald-700 font-medium hover:bg-emerald-100">文件</button>`);
   btns.push(`<button data-action="open-context" data-id="${esc(w.workspace_id)}" class="px-2 py-1 rounded border border-indigo-200 bg-indigo-50 text-indigo-700">上下文</button>`);
 
   if (w.status === 'IDLE' || w.status === 'BLOCKED') {
@@ -1490,12 +1519,13 @@ function renderWorkspaces() {
       return `
         <tr class="border-b border-slate-100 text-xs hover:bg-slate-50/70">
           <td class="py-3 px-4 max-w-md">
-            <div class="flex items-center gap-2">
-              <span class="badge-mono font-bold text-slate-900">${esc(w.workspace_id)}</span>
-              <span class="font-semibold text-slate-800">${esc(w.name)}</span>
-            </div>
+            <button type="button" data-action="open-files" data-id="${esc(w.workspace_id)}" class="group flex flex-wrap items-center gap-2 text-left" title="点击直接进入该工作区文件浏览主视图">
+              <span class="badge-mono font-bold text-indigo-700 group-hover:underline">${esc(w.workspace_id)}</span>
+              <span class="font-semibold text-slate-900 group-hover:text-indigo-700 group-hover:underline">${esc(w.name)}</span>
+              <span class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-semibold">📂 进入浏览</span>
+            </button>
             <div class="text-[11px] text-slate-600 truncate mt-0.5" title="${esc(w.common_goal)}">${esc(w.common_goal)}</div>
-            <div class="badge-mono text-[10px] text-slate-400 truncate mt-0.5">${esc(gitLabel)} · ${esc(policyLabel)}</div>
+            <div class="badge-mono text-[10px] text-slate-400 truncate mt-0.5">${esc(gitLabel)} · 目录 workspaces/${esc(w.work_dir || w.workspace_id)} · ${esc(policyLabel)}</div>
           </td>
           <td class="py-3 px-3">
             <span class="px-2 py-0.5 rounded bg-slate-100 font-semibold">${esc(w.priority)}</span>
@@ -1539,13 +1569,14 @@ function renderWorkspaces() {
                   <span class="badge-mono font-bold text-indigo-700">${esc(w.workspace_id)}</span>
                   <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 font-semibold">${esc(w.priority)}</span>
                 </div>
-                <div class="font-semibold text-slate-900 truncate">${esc(w.name)}</div>
+                <button type="button" data-action="open-files" data-id="${esc(w.workspace_id)}" class="font-semibold text-slate-900 hover:text-indigo-700 hover:underline truncate block w-full text-left" title="点击直接进入文件浏览主视图">📂 ${esc(w.name)}</button>
                 <div class="text-[11px] text-slate-500 truncate">${esc(w.common_goal)}</div>
                 <div class="text-[11px] text-slate-500 flex justify-between">
                   <span>Epoch ${w.current_epoch}</span>
                   <span class="badge-mono">${esc(w.assigned_node_id || '待分配')}</span>
                 </div>
                 <div class="flex gap-1 pt-1">
+                  <button data-action="open-files" data-id="${esc(w.workspace_id)}" class="flex-1 py-1 rounded border border-emerald-200 bg-emerald-50 text-emerald-700 text-[11px] font-medium">文件</button>
                   <button data-action="open-detail" data-id="${esc(w.workspace_id)}" class="flex-1 py-1 rounded border border-slate-200 text-[11px]">编排</button>
                   ${w.assigned_node_id ? `<button data-action="open-console" data-id="${esc(w.workspace_id)}" class="flex-1 py-1 rounded bg-slate-900 text-white text-[11px]">终端</button>` : `<button data-action="open-migrate" data-id="${esc(w.workspace_id)}" class="flex-1 py-1 rounded bg-indigo-50 text-indigo-700 text-[11px] font-medium">派发</button>`}
                 </div>
@@ -1628,7 +1659,7 @@ function renderWsDetail(opts = {}) {
   const stBadge = document.getElementById('ws-detail-status');
   stBadge.className = `px-2 py-0.5 rounded-full border text-[11px] font-semibold ${sm.badge}`;
   stBadge.textContent = sm.label;
-  document.getElementById('ws-detail-sub').textContent = `节点 ${w.assigned_node_id || '待调度池'} · Epoch ${w.current_epoch} · Context Rev ${w.context_revision} · Goal: ${w.common_goal}`;
+  document.getElementById('ws-detail-sub').textContent = `节点 ${w.assigned_node_id || '待调度池'} · 目录 workspaces/${w.work_dir || w.workspace_id} · Epoch ${w.current_epoch} · Context Rev ${w.context_revision} · Goal: ${w.common_goal}`;
   document.getElementById('ws-detail-console-btn')?.classList.toggle('hidden', !w.assigned_node_id);
 
   const body = document.getElementById('ws-detail-body');
@@ -3251,6 +3282,18 @@ document.getElementById('ws-detail-backdrop')?.addEventListener('click', e => {
 document.getElementById('ws-detail-console-btn')?.addEventListener('click', () => {
   if (state.openWsId) openLiveConsole(state.openWsId);
 });
+document.getElementById('ws-detail-files-btn')?.addEventListener('click', async () => {
+  const id = state.openWsId;
+  if (!id) return;
+  closeWsDetail();
+  await openWorkspaceFilesView(id);
+});
+document.getElementById('ctx-open-files-btn')?.addEventListener('click', async () => {
+  const id = state.openCtxWsId;
+  if (!id) return;
+  closeContextDrawer();
+  await openWorkspaceFilesView(id);
+});
 document.getElementById('ws-detail-context-btn')?.addEventListener('click', () => {
   if (state.openWsId) openContextDrawer(state.openWsId);
 });
@@ -3299,9 +3342,13 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
       ? { policy: 'KEEP_WAITING' }
       : { policy: tp, after_secs: Number(document.getElementById('pm-timeout-secs')?.value || 1800) };
 
+  const pmWorkDirVal = document.getElementById('pm-work-dir')?.disabled
+    ? undefined
+    : (document.getElementById('pm-work-dir')?.value.trim() || undefined);
   try {
     await api.patchWorkspace(wsId, {
       name: document.getElementById('pm-name')?.value.trim(),
+      ...(pmWorkDirVal ? { work_dir: pmWorkDirVal } : {}),
       priority: document.getElementById('pm-prio')?.value,
       common_goal: document.getElementById('pm-goal')?.value.trim(),
       affinity_tags: splitCsv(document.getElementById('pm-tags')?.value),
@@ -3561,6 +3608,8 @@ document.addEventListener('click', async e => {
   try {
     if (action === 'open-detail') {
       await openWsDetail(btn.dataset.id);
+    } else if (action === 'open-files') {
+      await openWorkspaceFilesView(btn.dataset.id);
     } else if (action === 'open-console') {
       await openLiveConsole(btn.dataset.id);
     } else if (action === 'open-context') {
@@ -3793,6 +3842,7 @@ document.getElementById('new-workspace-form')?.addEventListener('submit', async 
         };
 
   const customWsId = (document.getElementById('cw-id')?.value || '').trim();
+  const customWorkDir = (document.getElementById('cw-work-dir')?.value || '').trim();
   const ownerGroup = (document.getElementById('cw-group')?.value || 'default').trim() || 'default';
   const priority = document.getElementById('cw-prio')?.value || 'P1';
   const requiredSlots = Number(document.getElementById('cw-slots')?.value || 1);
@@ -3824,6 +3874,7 @@ document.getElementById('new-workspace-form')?.addEventListener('submit', async 
     createdWs = await api.createWorkspace(
       {
         ...(customWsId ? { workspace_id: customWsId } : {}),
+        ...(customWorkDir ? { work_dir: customWorkDir } : {}),
         name,
         owner_group: ownerGroup,
         common_goal: goal,
@@ -3942,3 +3993,1138 @@ window.addEventListener('DOMContentLoaded', () => {
   refreshData();
   setInterval(refreshData, 4000);
 });
+
+// ---------------------------------------------------------------------------
+// Workspace Read-Only File Explorer Main View
+// ---------------------------------------------------------------------------
+
+const feState = {
+  open: false,
+  wsId: null,
+  requestedSource: 'auto', // 'auto' | 'live' | 'git'
+  showHidden: false,
+  search: '',
+  expanded: new Set(['', 'artifacts', 'tmp', 'src', 'docs']),
+  selectedPath: '',
+  mdViewMode: 'rendered',
+  jsonViewMode: 'pretty',
+  codeWrap: false,
+  largeMode: 'head',
+  mediaDarkBg: false,
+  mediaZoom: 100,
+  fullscreen: false,
+  treeWidth: 300,
+  treeLoading: false,
+  treeError: null,
+  treeData: null,
+  treeRoot: null,
+  treeSeq: 0,
+  contentLoading: false,
+  contentError: null,
+  contentData: null,
+  contentSeq: 0,
+  svgObjectUrl: null,
+  lastSwitcherSig: '',
+  flatRows: [],
+};
+
+function feEffectiveRequestSource() {
+  if (feState.treeData?.source === 'AGENT_LIVE') return 'live';
+  if (feState.treeData?.source === 'CONTROL_GIT_SNAPSHOT') return 'git';
+  return feState.requestedSource || 'auto';
+}
+
+function feRevokeSvgUrl() {
+  if (feState.svgObjectUrl) {
+    try {
+      URL.revokeObjectURL(feState.svgObjectUrl);
+    } catch (_) {}
+    feState.svgObjectUrl = null;
+  }
+}
+
+function feDetectKind(filePath, contentResp = null) {
+  if (contentResp?.is_binary) return 'binary';
+  const lower = String(filePath || '').toLowerCase();
+  if (lower.endsWith('.md') || lower.endsWith('.markdown')) return 'markdown';
+  if (lower.endsWith('.json') || lower.endsWith('.ndjson')) return 'json';
+  if (lower.endsWith('.svg')) return 'svg';
+  if (contentResp?.truncated || lower.endsWith('.log')) return 'log_or_code';
+  return 'code';
+}
+
+function feFileIcon(node) {
+  if (node.isDir) {
+    if (node.path === 'artifacts') return '📦';
+    if (node.path === 'tmp') return '🧪';
+    if (node.path === '.taskflow') return '⚙️';
+    return feState.expanded.has(node.path) ? '📂' : '📁';
+  }
+  const lower = String(node.path || '').toLowerCase();
+  if (lower.endsWith('.md') || lower.endsWith('.markdown')) return '📝';
+  if (lower.endsWith('.json') || lower.endsWith('.ndjson')) return '🔧';
+  if (
+    lower.endsWith('.svg') ||
+    lower.endsWith('.png') ||
+    lower.endsWith('.jpg') ||
+    lower.endsWith('.jpeg') ||
+    lower.endsWith('.webp') ||
+    lower.endsWith('.gif')
+  ) {
+    return '🖼️';
+  }
+  if (
+    lower.endsWith('.tar.gz') ||
+    lower.endsWith('.tgz') ||
+    lower.endsWith('.zip') ||
+    lower.endsWith('.gz') ||
+    lower.endsWith('.bin') ||
+    lower.endsWith('.exe')
+  ) {
+    return '📦';
+  }
+  if (lower.endsWith('.log')) return '📜';
+  return '📄';
+}
+
+function feZoneBadge(zone) {
+  if (zone === 'artifacts') {
+    return '<span class="px-1.5 py-0.5 rounded-full border border-emerald-200 bg-emerald-50 text-emerald-700 text-[10px] font-semibold">📦 成果 · Git同步</span>';
+  }
+  if (zone === 'tmp') {
+    return '<span class="px-1.5 py-0.5 rounded-full border border-amber-200 bg-amber-50 text-amber-800 text-[10px] font-semibold">🧪 临时 · 仅本机</span>';
+  }
+  if (zone === 'system') {
+    return '<span class="px-1.5 py-0.5 rounded-full border border-violet-200 bg-violet-50 text-violet-700 text-[10px] font-semibold">⚙️ .taskflow 系统</span>';
+  }
+  return '<span class="px-1.5 py-0.5 rounded-full border border-slate-200 bg-slate-100 text-slate-700 text-[10px] font-semibold">📁 工作区文件</span>';
+}
+
+function feBuildTreeFromEntries(entries, isLive) {
+  const root = {
+    name: '',
+    path: '',
+    isDir: true,
+    zone: 'workspace',
+    size: 0,
+    mtime: null,
+    childrenMap: {},
+    children: [],
+    fileCount: 0,
+  };
+
+  function ensureDir(dirPath, zoneHint = 'workspace', mtimeHint = null) {
+    if (!dirPath) return root;
+    const parts = dirPath.split('/');
+    let cur = root;
+    let acc = '';
+    for (let i = 0; i < parts.length; i++) {
+      acc = acc ? `${acc}/${parts[i]}` : parts[i];
+      if (!cur.childrenMap[parts[i]]) {
+        const z =
+          parts[0] === 'artifacts'
+            ? 'artifacts'
+            : parts[0] === 'tmp'
+              ? 'tmp'
+              : parts[0] === '.taskflow'
+                ? 'system'
+                : zoneHint;
+        cur.childrenMap[parts[i]] = {
+          name: parts[i],
+          path: acc,
+          isDir: true,
+          zone: z,
+          size: 0,
+          mtime: mtimeHint,
+          childrenMap: {},
+          children: [],
+          fileCount: 0,
+        };
+      }
+      cur = cur.childrenMap[parts[i]];
+    }
+    return cur;
+  }
+
+  ensureDir('artifacts', 'artifacts');
+  if (isLive) ensureDir('tmp', 'tmp');
+
+  (entries || []).forEach(entry => {
+    const cleanPath = String(entry.path || '').replace(/^\/+/, '');
+    if (!cleanPath) return;
+    if (entry.is_dir) {
+      const dirNode = ensureDir(cleanPath, entry.zone || 'workspace', entry.mtime || null);
+      if (entry.mtime && !dirNode.mtime) dirNode.mtime = entry.mtime;
+      return;
+    }
+    const parts = cleanPath.split('/');
+    const parent = ensureDir(parts.slice(0, -1).join('/'), entry.zone || 'workspace');
+    parent.childrenMap[parts[parts.length - 1]] = {
+      name: entry.name || parts[parts.length - 1],
+      path: cleanPath,
+      isDir: false,
+      zone: entry.zone || 'workspace',
+      size: Number(entry.size_bytes || 0),
+      mtime: entry.mtime || null,
+      hidden: Boolean(entry.hidden),
+      entry,
+    };
+  });
+
+  function finalize(node) {
+    if (!node.isDir) return { size: node.size, files: 1 };
+    const vals = Object.values(node.childrenMap);
+    vals.sort((a, b) => (a.isDir !== b.isDir ? (a.isDir ? -1 : 1) : a.name.localeCompare(b.name)));
+    node.children = vals;
+    let totalSize = 0;
+    let totalFiles = 0;
+    vals.forEach(ch => {
+      const res = finalize(ch);
+      totalSize += res.size;
+      totalFiles += res.files;
+    });
+    node.size = totalSize;
+    node.fileCount = totalFiles;
+    return { size: totalSize, files: totalFiles };
+  }
+  finalize(root);
+  return root;
+}
+
+function feFindNode(tree, targetPath) {
+  if (!tree) return null;
+  if (!targetPath) return tree;
+  const parts = targetPath.split('/');
+  let cur = tree;
+  for (const p of parts) {
+    if (!cur || !cur.isDir) return null;
+    cur = cur.childrenMap[p] || null;
+  }
+  return cur;
+}
+
+function feRenderMarkdownSafe(mdText) {
+  const lines = String(mdText || '').replace(/\r\n/g, '\n').split('\n');
+  const html = [];
+  let inCode = false;
+  let codeLines = [];
+  let listTag = null;
+  let listItems = [];
+  let inTable = false;
+  let tableRows = [];
+  const inlineFmt = s =>
+    esc(s)
+      .replace(/`([^`]+)`/g, '<code>$1</code>')
+      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  const flushList = () => {
+    if (listTag) {
+      html.push(`<${listTag}>${listItems.map(it => `<li>${inlineFmt(it)}</li>`).join('')}</${listTag}>`);
+      listTag = null;
+      listItems = [];
+    }
+  };
+  const flushTable = () => {
+    if (inTable && tableRows.length) {
+      const head = tableRows[0];
+      const body = tableRows.slice(2);
+      html.push(
+        `<table><thead><tr>${head.map(c => `<th>${inlineFmt(c)}</th>`).join('')}</tr></thead>` +
+          `<tbody>${body.map(r => `<tr>${r.map(c => `<td>${inlineFmt(c)}</td>`).join('')}</tr>`).join('')}</tbody></table>`
+      );
+      inTable = false;
+      tableRows = [];
+    }
+  };
+  lines.forEach(line => {
+    if (/^```/.test(line.trim())) {
+      flushList();
+      flushTable();
+      if (!inCode) {
+        inCode = true;
+        codeLines = [];
+      } else {
+        html.push(`<pre><code>${esc(codeLines.join('\n'))}</code></pre>`);
+        inCode = false;
+        codeLines = [];
+      }
+      return;
+    }
+    if (inCode) {
+      codeLines.push(line);
+      return;
+    }
+    if (/^\s*\|.*\|\s*$/.test(line)) {
+      flushList();
+      inTable = true;
+      tableRows.push(line.trim().slice(1, -1).split('|').map(c => c.trim()));
+      return;
+    } else {
+      flushTable();
+    }
+    if (/^\s*[-*]\s+/.test(line)) {
+      if (listTag && listTag !== 'ul') flushList();
+      listTag = 'ul';
+      listItems.push(line.replace(/^\s*[-*]\s+/, ''));
+      return;
+    } else if (/^\s*\d+\.\s+/.test(line)) {
+      if (listTag && listTag !== 'ol') flushList();
+      listTag = 'ol';
+      listItems.push(line.replace(/^\s*\d+\.\s+/, ''));
+      return;
+    } else {
+      flushList();
+    }
+    const t = line.trim();
+    if (!t) return;
+    if (/^###\s+/.test(t)) html.push(`<h3>${inlineFmt(t.slice(4))}</h3>`);
+    else if (/^##\s+/.test(t)) html.push(`<h2>${inlineFmt(t.slice(3))}</h2>`);
+    else if (/^#\s+/.test(t)) html.push(`<h1>${inlineFmt(t.slice(2))}</h1>`);
+    else if (/^>\s+/.test(t)) html.push(`<blockquote>${inlineFmt(t.slice(2))}</blockquote>`);
+    else html.push(`<p>${inlineFmt(t)}</p>`);
+  });
+  flushList();
+  flushTable();
+  return html.join('\n');
+}
+
+function feHighlightLine(rawLine, kind, lang) {
+  const escaped = esc(rawLine);
+  if (kind === 'json') {
+    return escaped
+      .replace(/^(\s*&quot;[^&]+&quot;)(\s*:)/, '<span class="fe-tk-key">$1</span>$2')
+      .replace(/:\s*(&quot;[^&]*&quot;)/g, ': <span class="fe-tk-str">$1</span>')
+      .replace(/:\s*(-?\d+(?:\.\d+)?)/g, ': <span class="fe-tk-num">$1</span>')
+      .replace(/:\s*(true|false|null)\b/g, ': <span class="fe-tk-bool">$1</span>');
+  }
+  if (kind === 'log_or_code' || lang === 'log') {
+    if (/\bERROR\b/.test(rawLine)) return `<span class="fe-log-err">${escaped}</span>`;
+    if (/\bWARN\b/.test(rawLine)) return `<span class="fe-log-warn">${escaped}</span>`;
+    if (/\bINFO\b/.test(rawLine)) return `<span class="fe-log-info">${escaped}</span>`;
+  }
+  if (/^\s*(#|\/\/)/.test(rawLine)) return `<span class="fe-tk-cmt">${escaped}</span>`;
+  return escaped.replace(
+    /\b(pub|fn|let|use|import|from|return|if|else|set|echo|async|await)\b/g,
+    '<span class="fe-tk-kw">$1</span>'
+  );
+}
+
+function feRenderCodeLines(text, kind, lang) {
+  return String(text || '')
+    .split('\n')
+    .map(
+      (line, i) =>
+        `<div class="fe-code-line"><span class="fe-ln">${i + 1}</span><span class="fe-lc">${feHighlightLine(line, kind, lang)}</span></div>`
+    )
+    .join('');
+}
+
+function syncWorkspaceFilesHeaderMeta() {
+  if (!feState.open || !feState.wsId) return;
+  const w =
+    state.allWorkspaces.find(x => x.workspace_id === feState.wsId) ||
+    state.workspaces.find(x => x.workspace_id === feState.wsId);
+  if (!w) return;
+
+  const switcher = document.getElementById('fe-ws-switcher');
+  if (switcher) {
+    const list = state.allWorkspaces.length ? state.allWorkspaces : [w];
+    const sig = list.map(item => `${item.workspace_id}:${item.name}`).join('|');
+    if (sig !== feState.lastSwitcherSig && document.activeElement !== switcher) {
+      switcher.innerHTML = list
+        .map(
+          item =>
+            `<option value="${esc(item.workspace_id)}" ${item.workspace_id === w.workspace_id ? 'selected' : ''}>${esc(item.workspace_id)} · ${esc(item.name)}</option>`
+        )
+        .join('');
+      feState.lastSwitcherSig = sig;
+    } else if (switcher.value !== w.workspace_id && document.activeElement !== switcher) {
+      switcher.value = w.workspace_id;
+    }
+  }
+
+  const titleEl = document.getElementById('page-title');
+  const subEl = document.getElementById('page-subtitle');
+  if (titleEl) titleEl.textContent = `工作区文件浏览 · ${w.name}`;
+  if (subEl) {
+    subEl.textContent = `${w.workspace_id} · workspaces/${w.work_dir || w.workspace_id} · 节点 ${w.assigned_node_id || '待调度'} · Epoch ${w.current_epoch}`;
+  }
+
+  const sm = WS_STATUS_META[w.status] || { label: w.status, badge: 'bg-slate-100 text-slate-700' };
+  const stEl = document.getElementById('fe-ws-status');
+  if (stEl) {
+    stEl.className = `px-2.5 py-0.5 rounded-full border text-[11px] font-semibold ${sm.badge}`;
+    stEl.textContent = sm.label;
+  }
+
+  const consoleBtn = document.getElementById('fe-act-console');
+  if (consoleBtn) {
+    consoleBtn.classList.toggle('hidden', !w.assigned_node_id);
+    if (w.status === 'AWAITING_INPUT') {
+      consoleBtn.className =
+        'px-2.5 py-1.5 rounded-lg bg-violet-600 text-white hover:bg-violet-700 font-semibold';
+      consoleBtn.textContent = '⚡ 终端接管 (待确认)';
+    } else {
+      consoleBtn.className =
+        'px-2.5 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800 font-medium';
+      consoleBtn.textContent = '🖥️ 终端接管';
+    }
+  }
+  const migrateBtn = document.getElementById('fe-act-migrate');
+  if (migrateBtn) {
+    migrateBtn.textContent = w.status === 'UNBOUND' ? '🚀 派发节点' : '⇄ 跨节点迁移';
+  }
+
+  document.getElementById('fe-rel-root').textContent = `workspaces/${w.work_dir || w.workspace_id}`;
+  const metaSumEl = document.getElementById('fe-meta-summary');
+  if (metaSumEl) {
+    metaSumEl.innerHTML =
+      `<span>节点: <b class="text-slate-800">${esc(w.assigned_node_id || '待调度')}</b></span>` +
+      `<span>Epoch ${w.current_epoch} · Rev ${w.context_revision}</span>` +
+      `<span>SHA ${esc((w.head_commit_sha || '--').slice(0, 8))}</span>` +
+      (w.active_item_id ? `<span class="text-indigo-700">当前项: ${esc(w.active_item_id)}</span>` : '');
+  }
+}
+
+async function openWorkspaceFilesView(wsId) {
+  closeWsDetail();
+  closeContextDrawer();
+  feRevokeSvgUrl();
+  feState.open = true;
+  feState.wsId = wsId;
+  feState.requestedSource = 'auto';
+  feState.search = '';
+  feState.selectedPath = '';
+  feState.largeMode = 'head';
+  feState.treeData = null;
+  feState.treeRoot = null;
+  feState.contentData = null;
+  feState.contentError = null;
+  feState.expanded = new Set(['', 'artifacts', 'tmp', 'src', 'docs']);
+  const searchEl = document.getElementById('fe-tree-search');
+  if (searchEl) searchEl.value = '';
+
+  state.activeTab = 'workspace-files';
+  document.querySelectorAll('.nav-btn[data-tab]').forEach(b => {
+    b.classList.toggle('active', b.dataset.tab === 'workspaces');
+  });
+  document.querySelectorAll('.tab-panel').forEach(p => {
+    p.classList.toggle('hidden', p.id !== 'tab-workspace-files');
+  });
+  closeMobileSidebar();
+
+  syncWorkspaceFilesHeaderMeta();
+  await loadWorkspaceFilesTree({ preservePath: false });
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+async function loadWorkspaceFilesTree({ preservePath = true } = {}) {
+  if (!feState.open || !feState.wsId) return;
+  const seq = ++feState.treeSeq;
+  feState.treeLoading = true;
+  feState.treeError = null;
+  renderWorkspaceFilesView();
+
+  try {
+    const resp = await api.getWorkspaceFileTree(feState.wsId, {
+      includeHidden: feState.showHidden,
+      source: feState.requestedSource,
+    });
+    if (seq !== feState.treeSeq || !feState.open) return;
+
+    feState.treeLoading = false;
+    feState.treeData = resp;
+    const isLive = resp.source === 'AGENT_LIVE';
+    feState.treeRoot = feBuildTreeFromEntries(resp.entries || [], isLive);
+
+    if (!preservePath || !feState.selectedPath) {
+      const filesOnly = (resp.entries || []).filter(e => !e.is_dir);
+      const preferred =
+        filesOnly.find(e => e.path === 'README.md') ||
+        filesOnly.find(e => e.path.startsWith('artifacts/')) ||
+        filesOnly[0];
+      feState.selectedPath = preferred ? preferred.path : '';
+    } else if (feState.selectedPath === 'tmp' && resp.source === 'CONTROL_GIT_SNAPSHOT') {
+      // Keep virtual tmp explanation card
+    } else if (!feFindNode(feState.treeRoot, feState.selectedPath)) {
+      feState.selectedPath = '';
+    }
+
+    const selNode = feFindNode(feState.treeRoot, feState.selectedPath);
+    if (selNode && !selNode.isDir) {
+      await loadWorkspaceFilePreview(selNode.path, { resetLargeMode: !preservePath });
+    } else {
+      feState.contentData = null;
+      feState.contentError = null;
+      renderWorkspaceFilesView();
+    }
+  } catch (err) {
+    if (seq !== feState.treeSeq || !feState.open) return;
+    feState.treeLoading = false;
+    feState.treeError = err.message;
+    renderWorkspaceFilesView();
+    toast(err.message, true);
+  }
+}
+
+async function loadWorkspaceFilePreview(filePath, { resetLargeMode = false } = {}) {
+  if (!feState.open || !feState.wsId || !filePath) return;
+  if (resetLargeMode) feState.largeMode = 'head';
+  const seq = ++feState.contentSeq;
+  feState.contentLoading = true;
+  feState.contentError = null;
+  feState.contentData = null;
+  feRevokeSvgUrl();
+  renderWorkspaceFilesView();
+
+  try {
+    const data = await api.getWorkspaceFileContent(feState.wsId, filePath, {
+      mode: feState.largeMode,
+      source: feEffectiveRequestSource(),
+    });
+    if (seq !== feState.contentSeq || feState.selectedPath !== filePath || !feState.open) return;
+    feState.contentLoading = false;
+    feState.contentData = data;
+    if (data && !data.is_binary && data.mime_type === 'image/svg+xml' && typeof data.content === 'string') {
+      const blob = new Blob([data.content], { type: 'image/svg+xml' });
+      feState.svgObjectUrl = URL.createObjectURL(blob);
+    }
+    renderWorkspaceFilesView();
+  } catch (err) {
+    if (seq !== feState.contentSeq || feState.selectedPath !== filePath || !feState.open) return;
+    feState.contentLoading = false;
+    feState.contentError = err.message;
+    renderWorkspaceFilesView();
+  }
+}
+
+function renderWorkspaceFilesView() {
+  if (!feState.open || !feState.wsId) return;
+  syncWorkspaceFilesHeaderMeta();
+
+  const w =
+    state.allWorkspaces.find(x => x.workspace_id === feState.wsId) ||
+    state.workspaces.find(x => x.workspace_id === feState.wsId) || {
+      workspace_id: feState.wsId,
+      work_dir: feState.wsId,
+    };
+
+  const card = document.getElementById('fe-main-card');
+  if (card) {
+    card.className = feState.fullscreen
+      ? 'fixed inset-0 z-50 bg-white flex flex-col overflow-hidden h-screen rounded-none border-none'
+      : 'bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col overflow-hidden h-[calc(100vh-275px)] min-h-[540px]';
+  }
+  const treePane = document.getElementById('fe-tree-pane');
+  if (treePane) treePane.style.width = `${feState.treeWidth}px`;
+  const fsBtn = document.getElementById('fe-fullscreen-btn');
+  if (fsBtn) fsBtn.textContent = feState.fullscreen ? '🗗 退出全屏' : '⛶ 沉浸全屏';
+
+  const treeResp = feState.treeData;
+  const isLive = treeResp?.source === 'AGENT_LIVE';
+  const canLive = Boolean(treeResp?.can_live);
+
+  const sbEl = document.getElementById('fe-source-badge');
+  if (sbEl) {
+    if (!treeResp) {
+      sbEl.className = 'px-2 py-0.5 rounded-full border border-slate-200 bg-slate-50 text-slate-600 text-[11px] font-semibold';
+      sbEl.textContent = '加载数据源...';
+    } else if (isLive) {
+      sbEl.className = 'px-2 py-0.5 rounded-full border border-emerald-200 bg-emerald-50 text-emerald-700 text-[11px] font-semibold';
+      sbEl.textContent = '🟢 Agent 实时磁盘 (Live)';
+    } else {
+      const shaShort = (treeResp.commit_sha || '--').slice(0, 8);
+      sbEl.className = 'px-2 py-0.5 rounded-full border border-amber-200 bg-amber-50 text-amber-800 text-[11px] font-semibold';
+      sbEl.textContent = `🟠 Git 检查点快照 (${shaShort})`;
+    }
+  }
+
+  document.getElementById('fe-abs-root').textContent = treeResp?.root_display_path || '--';
+
+  const swWrap = document.getElementById('fe-source-switch-wrap');
+  if (swWrap) {
+    swWrap.classList.toggle('hidden', !canLive);
+    swWrap.querySelectorAll('[data-fe-source]').forEach(btn => {
+      const m = btn.getAttribute('data-fe-source');
+      const active = (m === 'live' && isLive) || (m === 'git' && !isLive);
+      btn.classList.toggle('active', active);
+      btn.classList.toggle('text-slate-600', !active);
+    });
+  }
+  const hiddenChk = document.getElementById('fe-hidden-chk');
+  if (hiddenChk) hiddenChk.checked = feState.showHidden;
+
+  const banner = document.getElementById('fe-source-banner');
+  if (banner) {
+    if (feState.treeLoading && !treeResp) {
+      banner.className = 'px-4 py-2 border-b border-slate-200 bg-slate-50 text-slate-600 text-[11px] flex items-center justify-between gap-2 shrink-0';
+      banner.innerHTML = '<span>正在加载工作区目录树...</span>';
+    } else if (isLive) {
+      banner.className = 'px-4 py-2 border-b border-emerald-200 bg-emerald-50/70 text-emerald-900 text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0';
+      banner.innerHTML = `<span>✅ ${esc(treeResp.notice || '实时读取节点工作目录')}</span><span class="badge-mono">Agent Live · /api/v1/workspaces/${esc(feState.wsId)}/files/*</span>`;
+    } else if (treeResp) {
+      const shaShort = (treeResp.commit_sha || '--').slice(0, 8);
+      banner.className = 'px-4 py-2 border-b border-amber-200 bg-amber-50 text-amber-900 text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0';
+      banner.innerHTML = `<span>⚠️ ${esc(treeResp.notice || 'Builtin-Git 检查点快照')}</span><span class="badge-mono">Git Commit: ${esc(shaShort)}</span>`;
+    }
+  }
+
+  const entries = treeResp?.entries || [];
+  const artCnt = entries.filter(e => !e.is_dir && e.zone === 'artifacts').length;
+  const tmpCnt = entries.filter(e => !e.is_dir && e.zone === 'tmp').length;
+  const sysCnt = entries.filter(e => !e.is_dir && e.zone === 'system').length;
+  const jumpItems = [
+    { path: '', label: '📁 根目录' },
+    { path: 'artifacts', label: `📦 artifacts/ 成果文件 (${artCnt})` },
+    {
+      path: 'tmp',
+      label: `🧪 tmp/ 临时文件 (${isLive ? tmpCnt : '仅在线'})`,
+      dashed: !isLive,
+    },
+    {
+      path: '.taskflow',
+      label: `⚙️ .taskflow/ 上下文 (${feState.showHidden ? sysCnt : '点击显示'})`,
+    },
+  ];
+  document.getElementById('fe-jump-bar').innerHTML = jumpItems
+    .map(j => {
+      const active =
+        feState.selectedPath === j.path ||
+        (j.path && feState.selectedPath.startsWith(`${j.path}/`));
+      const cls = active
+        ? 'border-indigo-300 bg-indigo-50 text-indigo-700'
+        : j.dashed
+          ? 'border-dashed border-slate-300 bg-slate-100 text-slate-500'
+          : 'border-slate-200 bg-white text-slate-700 hover:border-indigo-300';
+      return `<button type="button" data-fe-jump="${esc(j.path)}" class="px-2.5 py-1 rounded-full border font-semibold ${cls}">${esc(j.label)}</button>`;
+    })
+    .join('');
+
+  const treeScroll = document.getElementById('fe-tree-scroll');
+  const treeFooter = document.getElementById('fe-tree-footer');
+  const contentEl = document.getElementById('fe-content-scroll');
+
+  if (feState.treeError) {
+    treeScroll.innerHTML = `<div class="p-4 text-rose-700 bg-rose-50 border border-rose-200 rounded-xl m-1">${esc(feState.treeError)}</div>`;
+    treeFooter.innerHTML = '<span>加载失败</span>';
+    contentEl.innerHTML = `<div class="p-6 rounded-2xl border border-rose-200 bg-rose-50 text-rose-800 space-y-2"><div class="font-bold">无法加载工作区目录树</div><div>${esc(feState.treeError)}</div><button type="button" id="fe-retry-tree-btn" class="px-3 py-1 rounded-lg bg-rose-600 text-white font-semibold">重试</button></div>`;
+    return;
+  }
+  if (!feState.treeRoot) {
+    treeScroll.innerHTML = '<div class="py-8 text-center text-slate-400">正在加载目录树...</div>';
+    contentEl.innerHTML = '<div class="py-10 text-center text-slate-400">正在同步工作区目录结构...</div>';
+    return;
+  }
+
+  let selectedNode = feFindNode(feState.treeRoot, feState.selectedPath);
+  if (!selectedNode && feState.selectedPath === 'tmp' && !isLive) {
+    selectedNode = { name: 'tmp', path: 'tmp', isDir: true, virtualUnavailableTmp: true, children: [] };
+  } else if (!selectedNode) {
+    feState.selectedPath = '';
+    selectedNode = feState.treeRoot;
+  }
+
+  const q = feState.search.trim().toLowerCase();
+  feState.flatRows = [];
+  const matchesFilter = n => {
+    if (!q) return true;
+    if (n.name.toLowerCase().includes(q) || n.path.toLowerCase().includes(q)) return true;
+    return n.isDir && n.children.some(matchesFilter);
+  };
+  const hl = text => {
+    if (!q) return esc(text);
+    const idx = text.toLowerCase().indexOf(q);
+    if (idx < 0) return esc(text);
+    return `${esc(text.slice(0, idx))}<mark class="fe-hl">${esc(text.slice(idx, idx + q.length))}</mark>${esc(text.slice(idx + q.length))}`;
+  };
+
+  const rowsHtml = [];
+  function walk(node, depth) {
+    if (node.path !== '' && !matchesFilter(node)) return;
+    if (node.path !== '') {
+      feState.flatRows.push(node);
+      const isExp = q ? true : feState.expanded.has(node.path);
+      const isSel = feState.selectedPath === node.path;
+      let tag = '';
+      if (node.isDir && depth === 0) {
+        if (node.path === 'artifacts') tag = '<span class="px-1 rounded text-[9px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">Git</span>';
+        else if (node.path === 'tmp') tag = '<span class="px-1 rounded text-[9px] font-bold bg-amber-50 text-amber-800 border border-amber-200">本地</span>';
+        else if (node.path === '.taskflow') tag = '<span class="px-1 rounded text-[9px] font-bold bg-violet-50 text-violet-700 border border-violet-200">系统</span>';
+      }
+      rowsHtml.push(
+        `<div class="fe-tree-row${isSel ? ' selected' : ''}" role="treeitem" data-fe-tree="${esc(node.path)}" data-fe-dir="${node.isDir ? '1' : '0'}" style="padding-left:${8 + depth * 15}px;">` +
+          `<span class="w-3.5 text-center text-[10px] text-slate-400 shrink-0" data-fe-caret="${esc(node.path)}">${node.isDir ? (isExp ? '▾' : '▸') : ''}</span>` +
+          `<span class="w-4 text-center shrink-0">${feFileIcon(node)}</span>` +
+          `<span class="flex-1 min-w-0 truncate" title="${esc(node.path)}">${hl(node.name)}</span>` +
+          tag +
+          `<span class="badge-mono text-[10px] text-slate-400 shrink-0">${node.isDir ? `${node.fileCount}项` : formatBytes(node.size)}</span>` +
+          '</div>'
+      );
+    }
+    if (node.isDir && (node.path === '' || q || feState.expanded.has(node.path))) {
+      node.children.forEach(ch => walk(ch, node.path === '' ? 0 : depth + 1));
+    }
+  }
+  walk(feState.treeRoot, 0);
+  treeScroll.innerHTML = rowsHtml.length
+    ? rowsHtml.join('')
+    : `<div class="py-8 text-center text-slate-400">没有匹配 “${esc(feState.search)}” 的文件</div>`;
+
+  let dirTotal = 0;
+  let fileTotal = 0;
+  (function cnt(n) {
+    if (n.isDir) {
+      if (n.path) dirTotal++;
+      n.children.forEach(cnt);
+    } else {
+      fileTotal++;
+    }
+  })(feState.treeRoot);
+  treeFooter.innerHTML =
+    `<span>${fileTotal} 文件 / ${dirTotal} 目录${treeResp?.truncated ? ' (已截断)' : ''}</span>` +
+    `<span class="badge-mono">${formatBytes(feState.treeRoot.size)}</span>`;
+
+  const parts = feState.selectedPath ? feState.selectedPath.split('/') : [];
+  let crumbs = `<button type="button" data-fe-select="" class="badge-mono px-1.5 py-0.5 rounded text-indigo-700 font-semibold hover:bg-indigo-50">workspaces/${esc(w.work_dir || w.workspace_id)}</button>`;
+  let acc = '';
+  parts.forEach((p, i) => {
+    acc = acc ? `${acc}/${p}` : p;
+    crumbs += '<span class="text-slate-400">/</span>';
+    crumbs +=
+      i === parts.length - 1
+        ? `<span class="badge-mono px-1.5 py-0.5 font-bold text-slate-900">${esc(p)}</span>`
+        : `<button type="button" data-fe-select="${esc(acc)}" class="badge-mono px-1.5 py-0.5 rounded text-indigo-700 font-semibold hover:bg-indigo-50">${esc(p)}</button>`;
+  });
+  document.getElementById('fe-breadcrumbs').innerHTML = crumbs;
+
+  if (selectedNode.virtualUnavailableTmp) {
+    contentEl.innerHTML =
+      '<div class="p-8 rounded-2xl border border-slate-200 bg-slate-50 text-center space-y-2.5">' +
+      '<div class="text-3xl">🧪</div>' +
+      '<div class="font-bold text-sm text-slate-900">tmp/ 目录在 Git 检查点快照模式下不可用</div>' +
+      `<div class="text-slate-600 max-w-lg mx-auto"><code>tmp/</code> 仅保存在计算节点本机磁盘（用于临时日志与缓存），默认不入 Git 仓库。${canLive ? '点击上方「Agent 实时磁盘」即可查看节点本机 tmp/ 内容。' : '当前工作区未绑定在线健康节点，无法连接本机磁盘。'}</div>` +
+      (canLive ? '<button type="button" id="fe-inline-to-live" class="px-3.5 py-1.5 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">切换为 Agent 实时磁盘</button>' : '') +
+      '</div>';
+    return;
+  }
+
+  if (selectedNode.isDir) {
+    let info = '';
+    if (selectedNode.path === 'artifacts') {
+      info = '<div class="px-3.5 py-2.5 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-900">📦 <b>artifacts/（默认成果目录）</b>：写入 <code class="badge-mono">$TASKFLOW_ARTIFACTS_DIR</code> 的产出默认随 Git 检查点自动同步，离线亦可浏览下载。</div>';
+    } else if (selectedNode.path === 'tmp') {
+      info = '<div class="px-3.5 py-2.5 rounded-xl border border-amber-200 bg-amber-50 text-amber-900">🧪 <b>tmp/（节点本机临时目录）</b>：写入 <code class="badge-mono">$TASKFLOW_TMP_DIR</code>，仅保留于本机磁盘、不入 Git，迁移到其他节点后会重建空目录。</div>';
+    }
+    if (!selectedNode.children.length) {
+      contentEl.innerHTML = `${info}<div class="p-8 rounded-2xl border border-dashed border-slate-300 text-center text-slate-500">目录 <code class="badge-mono">${esc(selectedNode.path || '/')}</code> 当前为空</div>`;
+      return;
+    }
+    const rows = selectedNode.children
+      .map(ch => {
+        const z =
+          ch.zone === 'artifacts'
+            ? '<span class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px]">成果</span>'
+            : ch.zone === 'tmp'
+              ? '<span class="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[10px]">仅本机临时</span>'
+              : ch.zone === 'system'
+                ? '<span class="px-1.5 py-0.5 rounded bg-violet-50 text-violet-700 border border-violet-200 text-[10px]">系统</span>'
+                : '<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 text-[10px]">工作区</span>';
+        const acts = ch.isDir
+          ? `<button type="button" data-fe-select="${esc(ch.path)}" class="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-[11px]">打开</button>`
+          : `<button type="button" data-fe-select="${esc(ch.path)}" class="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-[11px]">预览</button> <button type="button" data-fe-download="${esc(ch.path)}" class="px-2 py-1 rounded border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 text-[11px]">⬇ 下载</button>`;
+        return (
+          '<tr class="border-b border-slate-100 hover:bg-slate-50">' +
+          `<td class="py-2 px-3"><button type="button" data-fe-select="${esc(ch.path)}" class="inline-flex items-center gap-1.5 font-semibold text-slate-900 hover:text-indigo-700 hover:underline"><span>${feFileIcon(ch)}</span><span class="badge-mono">${esc(ch.name)}${ch.isDir ? '/' : ''}</span></button></td>` +
+          `<td class="py-2 px-3">${z}</td>` +
+          `<td class="py-2 px-3 badge-mono text-slate-600">${ch.isDir ? `${ch.fileCount} 项 (${formatBytes(ch.size)})` : formatBytes(ch.size)}</td>` +
+          `<td class="py-2 px-3 badge-mono text-slate-400">${esc(ch.mtime || '-')}</td>` +
+          `<td class="py-2 px-3 text-right whitespace-nowrap">${acts}</td>` +
+          '</tr>'
+        );
+      })
+      .join('');
+    contentEl.innerHTML =
+      info +
+      '<div class="rounded-xl border border-slate-200 overflow-hidden"><table class="w-full text-left"><thead class="bg-slate-50 text-[11px] text-slate-600 border-b border-slate-200"><tr><th class="py-2 px-3">名称</th><th class="py-2 px-3">分区</th><th class="py-2 px-3">大小</th><th class="py-2 px-3">修改时间</th><th class="py-2 px-3 text-right">只读操作</th></tr></thead><tbody>' +
+      rows +
+      '</tbody></table></div>';
+    return;
+  }
+
+  // File Preview View
+  const fData = feState.contentData;
+  const fSize = fData ? fData.size_bytes : selectedNode.size;
+  const fMtime = fData?.mtime || selectedNode.mtime || '-';
+  const fZone = fData?.zone || selectedNode.zone;
+  const hasText = Boolean(fData && !fData.is_binary && typeof fData.content === 'string');
+
+  const metaCard =
+    '<div class="p-3 rounded-xl border border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">' +
+    '<div class="min-w-0">' +
+    `<div class="flex flex-wrap items-center gap-2"><span class="text-base">${feFileIcon(selectedNode)}</span><span class="badge-mono font-bold text-slate-900">${esc(selectedNode.path)}</span>${feZoneBadge(fZone)}</div>` +
+    `<div class="text-[11px] text-slate-500 mt-1">大小：<span class="badge-mono">${formatBytes(fSize)}</span> · 修改时间：<span class="badge-mono">${esc(fMtime)}</span>${fData?.mime_type ? ` · MIME：<span class="badge-mono">${esc(fData.mime_type)}</span>` : ''} · 权限：只读</div>` +
+    '</div>' +
+    '<div class="flex flex-wrap gap-1.5">' +
+    (hasText ? '<button type="button" id="fe-copy-content-btn" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium">📋 复制内容</button>' : '') +
+    `<button type="button" data-fe-download="${esc(selectedNode.path)}" class="px-3 py-1 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">⬇ 下载原文件</button>` +
+    '</div></div>';
+
+  if (feState.contentLoading) {
+    contentEl.innerHTML = `${metaCard}<div class="p-10 rounded-xl border border-slate-200 text-center text-slate-400">正在加载文件内容预览...</div>`;
+    return;
+  }
+  if (feState.contentError) {
+    contentEl.innerHTML = `${metaCard}<div class="p-6 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 space-y-2"><div class="font-bold">读取文件失败</div><div>${esc(feState.contentError)}</div><button type="button" id="fe-retry-content-btn" class="px-3 py-1 rounded-lg bg-rose-600 text-white font-semibold">重试</button></div>`;
+    return;
+  }
+  if (!fData) {
+    contentEl.innerHTML = metaCard;
+    return;
+  }
+
+  let bodyHtml = '';
+  const kind = feDetectKind(selectedNode.path, fData);
+  const truncBanner = fData.truncated
+    ? '<div class="px-3.5 py-2.5 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 flex flex-wrap items-center justify-between gap-2">' +
+      `<span>⚠️ 文件体积 <b class="badge-mono">${formatBytes(fData.size_bytes)}</b> 超过在线预览上限，当前仅截取<b>${fData.mode === 'tail' ? '尾部 64 KB (Tail)' : '头部 256 KB'}</b>（实际返回 ${formatBytes(fData.preview_bytes)}）；完整文件请点击「下载原文件」。</span>` +
+      '<div class="inline-flex p-0.5 rounded-lg bg-amber-100 gap-0.5">' +
+      `<button type="button" data-fe-large="head" class="px-2.5 py-1 rounded font-semibold ${fData.mode !== 'tail' ? 'bg-white text-amber-900 shadow-sm' : 'text-amber-800'}">头部 256 KB</button>` +
+      `<button type="button" data-fe-large="tail" class="px-2.5 py-1 rounded font-semibold ${fData.mode === 'tail' ? 'bg-white text-amber-900 shadow-sm' : 'text-amber-800'}">尾部 64 KB (Tail)</button>` +
+      '</div></div>'
+    : '';
+
+  if (kind === 'binary') {
+    bodyHtml =
+      '<div class="p-8 rounded-2xl border border-slate-200 bg-slate-50 text-center space-y-2">' +
+      '<div class="text-4xl">📦</div>' +
+      '<div class="font-bold text-sm text-slate-900">二进制 / 非文本文件不支持在线文本预览</div>' +
+      `<div class="text-slate-600">MIME：<code class="badge-mono">${esc(fData.mime_type)}</code> · 大小：<code class="badge-mono">${formatBytes(fData.size_bytes)}</code></div>` +
+      (fData.sha256 ? `<div class="text-[11px] text-slate-500 break-all">SHA-256：<code class="badge-mono">${esc(fData.sha256)}</code></div>` : '') +
+      `<button type="button" data-fe-download="${esc(selectedNode.path)}" class="px-4 py-1.5 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">⬇ 下载原文件 (${formatBytes(fData.size_bytes)})</button>` +
+      '</div>';
+  } else if (kind === 'svg' && feState.svgObjectUrl) {
+    bodyHtml =
+      truncBanner +
+      '<div class="rounded-xl border border-slate-200 overflow-hidden">' +
+      '<div class="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-[11px]">' +
+      `<span>🖼️ SVG 安全隔离预览 (${formatBytes(fData.size_bytes)})</span>` +
+      '<div class="flex items-center gap-1.5">' +
+      `<button type="button" id="fe-media-bg-btn" class="px-2 py-0.5 rounded border border-slate-200 bg-white">${feState.mediaDarkBg ? '☀️ 浅色棋盘' : '🌙 深色背景'}</button>` +
+      '<button type="button" data-fe-zoom="-20" class="px-2 py-0.5 rounded border border-slate-200 bg-white">－</button>' +
+      `<span class="badge-mono">${feState.mediaZoom}%</span>` +
+      '<button type="button" data-fe-zoom="20" class="px-2 py-0.5 rounded border border-slate-200 bg-white">＋</button>' +
+      '</div></div>' +
+      `<div class="fe-media-canvas${feState.mediaDarkBg ? ' dark-bg' : ''} p-6 min-h-[260px] flex items-center justify-center overflow-auto">` +
+      `<img src="${feState.svgObjectUrl}" alt="${esc(selectedNode.name)}" style="transform:scale(${feState.mediaZoom / 100});transform-origin:center;transition:transform 150ms ease;max-width:100%;" />` +
+      '</div></div>';
+  } else if (kind === 'markdown' && !fData.truncated) {
+    const rawText = fData.content || '';
+    bodyHtml =
+      '<div class="flex items-center justify-between gap-2">' +
+      '<div class="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5">' +
+      `<button type="button" data-fe-md="rendered" class="seg-pill${feState.mdViewMode === 'rendered' ? ' active' : ''} px-2.5 py-1 rounded-md font-semibold">渲染预览</button>` +
+      `<button type="button" data-fe-md="raw" class="seg-pill${feState.mdViewMode === 'raw' ? ' active' : ''} px-2.5 py-1 rounded-md font-semibold">Markdown 源码</button>` +
+      '</div><span class="text-[11px] text-slate-400">安全 HTML 转义渲染（只读）</span></div>';
+    bodyHtml +=
+      feState.mdViewMode === 'rendered'
+        ? `<div class="fe-md-view p-5 rounded-xl border border-slate-200 bg-white">${feRenderMarkdownSafe(rawText)}</div>`
+        : `<div class="rounded-xl border border-slate-200 overflow-hidden"><div class="fe-code-lines max-h-[520px] overflow-auto py-2.5">${feRenderCodeLines(rawText, 'code', 'md')}</div></div>`;
+  } else if (kind === 'json' && !fData.truncated) {
+    const rawJson = fData.content || '';
+    let pretty = rawJson;
+    try {
+      pretty = JSON.stringify(JSON.parse(rawJson), null, 2);
+    } catch (_) {}
+    const txt = feState.jsonViewMode === 'pretty' ? pretty : rawJson.replace(/\s+/g, ' ');
+    bodyHtml =
+      '<div class="rounded-xl border border-slate-200 overflow-hidden">' +
+      '<div class="px-3 py-1.5 bg-slate-800 text-slate-200 flex items-center justify-between text-[11px]">' +
+      '<div class="inline-flex p-0.5 rounded bg-slate-700 gap-0.5">' +
+      `<button type="button" data-fe-json="pretty" class="px-2 py-0.5 rounded font-semibold ${feState.jsonViewMode === 'pretty' ? 'bg-white text-indigo-700' : 'text-slate-300'}">格式化高亮</button>` +
+      `<button type="button" data-fe-json="raw" class="px-2 py-0.5 rounded font-semibold ${feState.jsonViewMode === 'raw' ? 'bg-white text-indigo-700' : 'text-slate-300'}">紧凑原始文本</button>` +
+      `</div><span>JSON · ${txt.split('\n').length} 行</span></div>` +
+      `<div class="fe-code-lines max-h-[520px] overflow-auto py-2.5">${feRenderCodeLines(txt, 'json', 'json')}</div></div>`;
+  } else {
+    const txt = fData.content || '';
+    const ext = selectedNode.path.includes('.') ? selectedNode.path.split('.').pop().toUpperCase() : 'TEXT';
+    bodyHtml =
+      truncBanner +
+      '<div class="rounded-xl border border-slate-200 overflow-hidden">' +
+      '<div class="px-3 py-1.5 bg-slate-800 text-slate-200 flex items-center justify-between text-[11px]">' +
+      `<span>文本 / 源码只读视图 (${esc(ext)}) · ${txt.split('\n').length} 行</span>` +
+      `<label class="inline-flex items-center gap-1 cursor-pointer"><input type="checkbox" id="fe-code-wrap-chk" ${feState.codeWrap ? 'checked' : ''} /> 自动换行</label>` +
+      `</div><div class="fe-code-lines${feState.codeWrap ? ' wrap' : ''} max-h-[520px] overflow-auto py-2.5">${feRenderCodeLines(txt, kind, ext.toLowerCase())}</div></div>`;
+  }
+
+  contentEl.innerHTML = metaCard + bodyHtml;
+}
+
+async function feSelectPath(path, openDir = true) {
+  let needTreeReload = false;
+  if ((path === '.taskflow' || path.startsWith('.taskflow/')) && !feState.showHidden) {
+    feState.showHidden = true;
+    needTreeReload = true;
+  }
+  feState.selectedPath = path;
+  const parts = path ? path.split('/') : [];
+  let acc = '';
+  for (let i = 0; i < parts.length - 1; i++) {
+    acc = acc ? `${acc}/${parts[i]}` : parts[i];
+    feState.expanded.add(acc);
+  }
+  if (openDir && path) feState.expanded.add(path);
+
+  if (needTreeReload) {
+    await loadWorkspaceFilesTree({ preservePath: true });
+    return;
+  }
+  const node = feFindNode(feState.treeRoot, path);
+  if (node && !node.isDir) {
+    await loadWorkspaceFilePreview(node.path, { resetLargeMode: true });
+  } else {
+    feState.contentData = null;
+    feState.contentError = null;
+    renderWorkspaceFilesView();
+  }
+}
+
+document.getElementById('fe-ws-switcher')?.addEventListener('change', e => {
+  if (e.target.value) openWorkspaceFilesView(e.target.value);
+});
+document.getElementById('fe-back-to-list-btn')?.addEventListener('click', () => switchTab('workspaces'));
+document.getElementById('fe-act-detail')?.addEventListener('click', () => {
+  if (feState.wsId) openWsDetail(feState.wsId);
+});
+document.getElementById('fe-act-console')?.addEventListener('click', () => {
+  if (feState.wsId) openLiveConsole(feState.wsId);
+});
+document.getElementById('fe-act-context')?.addEventListener('click', () => {
+  if (feState.wsId) openContextDrawer(feState.wsId);
+});
+document.getElementById('fe-act-states')?.addEventListener('click', () => {
+  if (feState.wsId) openStatesModal(feState.wsId);
+});
+document.getElementById('fe-act-patch')?.addEventListener('click', () => {
+  if (feState.wsId) openPatchWorkspaceModal(feState.wsId);
+});
+document.getElementById('fe-act-migrate')?.addEventListener('click', () => {
+  if (feState.wsId) openMigrateDialog(feState.wsId);
+});
+
+document.addEventListener('click', async e => {
+  if (!feState.open) return;
+
+  const srcBtn = e.target.closest('[data-fe-source]');
+  if (srcBtn) {
+    feState.requestedSource = srcBtn.getAttribute('data-fe-source');
+    await loadWorkspaceFilesTree({ preservePath: true });
+    return;
+  }
+  const jumpBtn = e.target.closest('[data-fe-jump]');
+  if (jumpBtn) {
+    await feSelectPath(jumpBtn.getAttribute('data-fe-jump'), true);
+    return;
+  }
+  const caret = e.target.closest('[data-fe-caret]');
+  if (caret) {
+    const cp = caret.getAttribute('data-fe-caret');
+    if (feState.expanded.has(cp)) feState.expanded.delete(cp);
+    else feState.expanded.add(cp);
+    renderWorkspaceFilesView();
+    return;
+  }
+  const treeRow = e.target.closest('[data-fe-tree]');
+  if (treeRow) {
+    const tp = treeRow.getAttribute('data-fe-tree');
+    const isDir = treeRow.getAttribute('data-fe-dir') === '1';
+    if (isDir) {
+      if (feState.selectedPath === tp) {
+        if (feState.expanded.has(tp)) feState.expanded.delete(tp);
+        else feState.expanded.add(tp);
+      } else {
+        feState.expanded.add(tp);
+      }
+    }
+    await feSelectPath(tp, false);
+    return;
+  }
+  const selBtn = e.target.closest('[data-fe-select]');
+  if (selBtn) {
+    await feSelectPath(selBtn.getAttribute('data-fe-select'), true);
+    return;
+  }
+  const dlBtn = e.target.closest('[data-fe-download]');
+  if (dlBtn) {
+    const path = dlBtn.getAttribute('data-fe-download');
+    try {
+      const info = await api.downloadWorkspaceFile(feState.wsId, path, {
+        source: feEffectiveRequestSource(),
+      });
+      toast(`已下载原文件：${info.filename} (${formatBytes(info.sizeBytes)})`);
+    } catch (err) {
+      toast(err.message, true);
+    }
+    return;
+  }
+  const mdBtn = e.target.closest('[data-fe-md]');
+  if (mdBtn) {
+    feState.mdViewMode = mdBtn.getAttribute('data-fe-md');
+    renderWorkspaceFilesView();
+    return;
+  }
+  const jsBtn = e.target.closest('[data-fe-json]');
+  if (jsBtn) {
+    feState.jsonViewMode = jsBtn.getAttribute('data-fe-json');
+    renderWorkspaceFilesView();
+    return;
+  }
+  const lgBtn = e.target.closest('[data-fe-large]');
+  if (lgBtn) {
+    feState.largeMode = lgBtn.getAttribute('data-fe-large');
+    await loadWorkspaceFilePreview(feState.selectedPath, { resetLargeMode: false });
+    return;
+  }
+  const zmBtn = e.target.closest('[data-fe-zoom]');
+  if (zmBtn) {
+    feState.mediaZoom = Math.max(60, Math.min(180, feState.mediaZoom + Number(zmBtn.getAttribute('data-fe-zoom'))));
+    renderWorkspaceFilesView();
+    return;
+  }
+  if (e.target.id === 'fe-media-bg-btn') {
+    feState.mediaDarkBg = !feState.mediaDarkBg;
+    renderWorkspaceFilesView();
+    return;
+  }
+  if (e.target.id === 'fe-inline-to-live') {
+    feState.requestedSource = 'live';
+    await loadWorkspaceFilesTree({ preservePath: true });
+    return;
+  }
+  if (e.target.id === 'fe-retry-tree-btn') {
+    await loadWorkspaceFilesTree({ preservePath: true });
+    return;
+  }
+  if (e.target.id === 'fe-retry-content-btn') {
+    await loadWorkspaceFilePreview(feState.selectedPath, { resetLargeMode: false });
+    return;
+  }
+  if (e.target.id === 'fe-copy-content-btn') {
+    const txt = feState.contentData?.content || '';
+    if (navigator.clipboard && txt) navigator.clipboard.writeText(txt).catch(() => {});
+    toast('已复制文件内容到剪贴板');
+    return;
+  }
+  if (e.target.id === 'fe-copy-path-btn') {
+    const w =
+      state.allWorkspaces.find(x => x.workspace_id === feState.wsId) ||
+      state.workspaces.find(x => x.workspace_id === feState.wsId);
+    const rel = `workspaces/${w?.work_dir || feState.wsId}${feState.selectedPath ? `/${feState.selectedPath}` : ''}`;
+    if (navigator.clipboard) navigator.clipboard.writeText(rel).catch(() => {});
+    toast(`已复制相对路径：${rel}`);
+    return;
+  }
+  if (e.target.id === 'fe-refresh-btn') {
+    await loadWorkspaceFilesTree({ preservePath: true });
+    toast('已刷新工作目录');
+    return;
+  }
+  if (e.target.id === 'fe-fullscreen-btn') {
+    feState.fullscreen = !feState.fullscreen;
+    renderWorkspaceFilesView();
+    return;
+  }
+  if (e.target.id === 'fe-expand-all' && feState.treeRoot) {
+    (function exp(n) {
+      if (n.isDir) {
+        feState.expanded.add(n.path);
+        n.children.forEach(exp);
+      }
+    })(feState.treeRoot);
+    renderWorkspaceFilesView();
+    return;
+  }
+  if (e.target.id === 'fe-collapse-all') {
+    feState.expanded = new Set(['']);
+    renderWorkspaceFilesView();
+    return;
+  }
+});
+
+document.addEventListener('change', async e => {
+  if (!feState.open) return;
+  if (e.target.id === 'fe-hidden-chk') {
+    feState.showHidden = e.target.checked;
+    if (feState.showHidden) feState.expanded.add('.taskflow');
+    await loadWorkspaceFilesTree({ preservePath: true });
+  } else if (e.target.id === 'fe-code-wrap-chk') {
+    feState.codeWrap = e.target.checked;
+    renderWorkspaceFilesView();
+  }
+});
+
+document.getElementById('fe-tree-search')?.addEventListener('input', e => {
+  feState.search = e.target.value;
+  renderWorkspaceFilesView();
+});
+
+document.getElementById('fe-tree-scroll')?.addEventListener('keydown', async e => {
+  if (!feState.flatRows.length) return;
+  const idx = feState.flatRows.findIndex(n => n.path === feState.selectedPath);
+  if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    const next = feState.flatRows[Math.min(feState.flatRows.length - 1, idx + 1)];
+    if (next) await feSelectPath(next.path, false);
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    const prev = feState.flatRows[Math.max(0, idx <= 0 ? 0 : idx - 1)];
+    if (prev) await feSelectPath(prev.path, false);
+  } else if (e.key === 'ArrowRight') {
+    e.preventDefault();
+    const cur = feState.flatRows[idx];
+    if (cur && cur.isDir) {
+      feState.expanded.add(cur.path);
+      renderWorkspaceFilesView();
+    }
+  } else if (e.key === 'ArrowLeft') {
+    e.preventDefault();
+    const curL = feState.flatRows[idx];
+    if (curL && curL.isDir && feState.expanded.has(curL.path)) {
+      feState.expanded.delete(curL.path);
+      renderWorkspaceFilesView();
+    } else if (curL && curL.path.includes('/')) {
+      await feSelectPath(curL.path.split('/').slice(0, -1).join('/'), false);
+    }
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    const curE = feState.flatRows[idx];
+    if (curE && curE.isDir) {
+      if (feState.expanded.has(curE.path)) feState.expanded.delete(curE.path);
+      else feState.expanded.add(curE.path);
+      renderWorkspaceFilesView();
+    }
+  }
+});
+
+(() => {
+  const resizer = document.getElementById('fe-pane-resizer');
+  const box = document.getElementById('fe-split-container');
+  if (!resizer || !box) return;
+  let dragging = false;
+  resizer.addEventListener('mousedown', e => {
+    e.preventDefault();
+    dragging = true;
+    resizer.classList.add('dragging');
+  });
+  window.addEventListener('mousemove', e => {
+    if (!dragging) return;
+    const rect = box.getBoundingClientRect();
+    feState.treeWidth = Math.max(220, Math.min(540, Math.round(e.clientX - rect.left)));
+    const tp = document.getElementById('fe-tree-pane');
+    if (tp) tp.style.width = `${feState.treeWidth}px`;
+  });
+  window.addEventListener('mouseup', () => {
+    if (dragging) {
+      dragging = false;
+      resizer.classList.remove('dragging');
+    }
+  });
+})();
