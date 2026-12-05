@@ -344,7 +344,7 @@ mod win_conpty {
     };
     use std::{
         collections::BTreeMap,
-        ffi::{OsString, c_void},
+        ffi::{OsString, c_char, c_void},
         io::Read,
         os::windows::ffi::OsStrExt,
         os::windows::io::FromRawHandle,
@@ -415,7 +415,7 @@ mod win_conpty {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
-        fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *const c_void;
+        fn GetProcAddress(h_module: isize, lp_proc_name: *const c_char) -> *const c_void;
         fn CreatePipe(
             h_read_pipe: *mut isize,
             h_write_pipe: *mut isize,
@@ -468,9 +468,9 @@ mod win_conpty {
             return Err("kernel32.dll handle unavailable".into());
         }
 
-        let create_ptr = unsafe { GetProcAddress(module, b"CreatePseudoConsole\0".as_ptr()) };
-        let resize_ptr = unsafe { GetProcAddress(module, b"ResizePseudoConsole\0".as_ptr()) };
-        let close_ptr = unsafe { GetProcAddress(module, b"ClosePseudoConsole\0".as_ptr()) };
+        let create_ptr = unsafe { GetProcAddress(module, c"CreatePseudoConsole".as_ptr()) };
+        let resize_ptr = unsafe { GetProcAddress(module, c"ResizePseudoConsole".as_ptr()) };
+        let close_ptr = unsafe { GetProcAddress(module, c"ClosePseudoConsole".as_ptr()) };
         if create_ptr.is_null() || resize_ptr.is_null() || close_ptr.is_null() {
             return Err("ConPTY APIs not exported by kernel32.dll".into());
         }

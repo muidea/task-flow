@@ -1854,13 +1854,15 @@ mod tests {
 
         let git_no_proxy = || {
             let mut c = Command::new("git");
-            c.env_remove("http_proxy")
+            c.stdin(std::process::Stdio::null())
+                .env_remove("http_proxy")
                 .env_remove("HTTP_PROXY")
                 .env_remove("https_proxy")
                 .env_remove("HTTPS_PROXY")
                 .env("NO_PROXY", "*")
                 .env("no_proxy", "*")
                 .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GCM_INTERACTIVE", "never")
                 .env("GIT_ASKPASS", "");
             c
         };
