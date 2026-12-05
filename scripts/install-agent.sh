@@ -378,25 +378,75 @@ json_extract_manifest_url() {
 import json, sys
 data = json.load(open(sys.argv[1], encoding="utf-8"))
 def find_manifest(rel):
-    if rel.get("draft"):
+    if not isinstance(rel, dict) or rel.get("draft"):
         return ""
     for a in rel.get("assets") or []:
         if a.get("name") == "release-manifest.json":
-            return a.get("browser_download_url") or ""
+            u = (a.get("browser_download_url") or "").strip()
+            if u:
+                return u
     return ""
+def semver_key(rel):
+    tag = str(rel.get("tag_name") or "")
+    s = tag.strip().lstrip("vV").split("+", 1)[0]
+    core, sep, pre = s.partition("-")
+    parts = core.split(".")
+    valid = (1 <= len(parts) <= 3) and all(p.isascii() and p.isdigit() for p in parts)
+    pub = str(rel.get("published_at") or "")
+    if not valid:
+        return (0, (0, 0, 0), 0, (), pub, tag)
+    nums = [int(p) for p in parts] + [0] * (3 - len(parts))
+    if not sep:
+        return (1, tuple(nums), 1, (), pub, tag)
+    pre_key = tuple(
+        (0, int(seg), "") if (seg.isascii() and seg.isdigit()) else (1, 0, seg)
+        for seg in pre.split(".")
+    )
+    return (1, tuple(nums), 0, pre_key, pub, tag)
 if isinstance(data, list):
+    best = None
     for rel in data:
         u = find_manifest(rel)
-        if u:
-            print(u)
-            break
+        if not u:
+            continue
+        k = semver_key(rel)
+        if best is None or k > best[0]:
+            best = (k, u)
+    if best is not None:
+        print(best[1])
 elif isinstance(data, dict):
     u = find_manifest(data)
     if u:
         print(u)
 PYEOF
   elif command -v jq >/dev/null 2>&1; then
-    jq -r 'if type=="array" then [.[] | select(.draft != true) | (.assets[]? | select(.name=="release-manifest.json") | .browser_download_url)][0] // "" else (select(.draft != true) | .assets[]? | select(.name=="release-manifest.json") | .browser_download_url) // "" end' "${json_file}"
+    jq -r '
+      def semver_key:
+        (.tag_name // "") as $tag |
+        ($tag | gsub("^\\s+|\\s+$"; "") | sub("^[vV]+"; "") | (split("+")[0] // "")) as $s |
+        ($s | index("-")) as $di |
+        (if $di == null then [$s, null] else [$s[:$di], $s[$di+1:]] end) as [$core, $pre] |
+        ($core | split(".")) as $parts |
+        (if ($parts | length) >= 1 and ($parts | length) <= 3 and ([$parts[] | test("^[0-9]+$")] | all) then
+          (([$parts[] | tonumber] + [0, 0, 0])[:3]) as $nums |
+          (if $pre == null then
+            [1, $nums, 1, [], (.published_at // ""), $tag]
+          else
+            [1, $nums, 0, [($pre | split("."))[] | if test("^[0-9]+$") then [0, tonumber, ""] else [1, 0, .] end], (.published_at // ""), $tag]
+          end)
+        else
+          [0, [0, 0, 0], 0, [], (.published_at // ""), $tag]
+        end);
+      def manifest_url:
+        if .draft == true then "" else ([.assets[]? | select(.name == "release-manifest.json") | (.browser_download_url // "") | select(. != "")][0] // "") end;
+      if type == "array" then
+        ([.[] | manifest_url as $u | select($u != "") | {k: semver_key, u: $u}] | sort_by(.k) | last | .u) // ""
+      elif type == "object" then
+        manifest_url
+      else
+        ""
+      end
+    ' "${json_file}"
   else
     echo "ERROR: python3 or jq is required to parse GitHub release metadata." >&2
     return 1
@@ -870,7 +920,7 @@ if [[ -z "${BINARY_PATH}" ]]; then
       fi
     fi
     if [[ -z "${MANIFEST_URL}" ]]; then
-      code="$(curl_github_status "https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=15" "${REL_JSON}")"
+      code="$(curl_github_status "https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=30" "${REL_JSON}")"
       if [[ "${code}" != "200" ]]; then
         echo "ERROR: Failed to query GitHub Releases for ${GITHUB_REPO} (HTTP ${code})." >&2
         exit 1

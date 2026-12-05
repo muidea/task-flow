@@ -410,6 +410,111 @@ function Get-ManifestAssetUrl($ReleaseObj) {
     return ''
 }
 
+function ConvertTo-SemVerInfo([string]$Tag) {
+    $invalid = @{ Valid = $false; Major = [int64]0; Minor = [int64]0; Patch = [int64]0; Pre = '' }
+    if ([string]::IsNullOrWhiteSpace($Tag)) { return $invalid }
+    $clean = $Tag.Trim().TrimStart('v', 'V')
+    $plusIdx = $clean.IndexOf('+')
+    if ($plusIdx -ge 0) {
+        $clean = $clean.Substring(0, $plusIdx)
+    }
+    $dashIdx = $clean.IndexOf('-')
+    if ($dashIdx -ge 0) {
+        $core = $clean.Substring(0, $dashIdx)
+        $pre = $clean.Substring($dashIdx + 1)
+    } else {
+        $core = $clean
+        $pre = ''
+    }
+    $parts = $core.Split('.')
+    if ($parts.Length -lt 1 -or $parts.Length -gt 3) { return $invalid }
+    $nums = @([int64]0, [int64]0, [int64]0)
+    for ($i = 0; $i -lt $parts.Length; $i++) {
+        $p = $parts[$i]
+        if ($p -notmatch '^[0-9]+$') { return $invalid }
+        $parsed = [int64]0
+        $ok = [int64]::TryParse($p, [ref]$parsed)
+        if (-not $ok) { return $invalid }
+        $nums[$i] = $parsed
+    }
+    return @{ Valid = $true; Major = $nums[0]; Minor = $nums[1]; Patch = $nums[2]; Pre = $pre }
+}
+
+function Compare-SemVerTag([string]$A, [string]$B) {
+    $va = ConvertTo-SemVerInfo $A
+    $vb = ConvertTo-SemVerInfo $B
+    if ($va.Valid -and -not $vb.Valid) { return 1 }
+    if (-not $va.Valid -and $vb.Valid) { return -1 }
+    if (-not $va.Valid -and -not $vb.Valid) {
+        return [string]::CompareOrdinal($A, $B)
+    }
+    if ($va.Major -ne $vb.Major) {
+        if ($va.Major -gt $vb.Major) { return 1 } else { return -1 }
+    }
+    if ($va.Minor -ne $vb.Minor) {
+        if ($va.Minor -gt $vb.Minor) { return 1 } else { return -1 }
+    }
+    if ($va.Patch -ne $vb.Patch) {
+        if ($va.Patch -gt $vb.Patch) { return 1 } else { return -1 }
+    }
+    if ([string]::IsNullOrEmpty($va.Pre) -and [string]::IsNullOrEmpty($vb.Pre)) { return 0 }
+    if ([string]::IsNullOrEmpty($va.Pre)) { return 1 }
+    if ([string]::IsNullOrEmpty($vb.Pre)) { return -1 }
+
+    $pa = $va.Pre.Split('.')
+    $pb = $vb.Pre.Split('.')
+    $minLen = [Math]::Min($pa.Length, $pb.Length)
+    for ($i = 0; $i -lt $minLen; $i++) {
+        $sa = $pa[$i]
+        $sb = $pb[$i]
+        $na = [uint64]0
+        $nb = [uint64]0
+        $isNumA = ($sa -match '^[0-9]+$') -and [uint64]::TryParse($sa, [ref]$na)
+        $isNumB = ($sb -match '^[0-9]+$') -and [uint64]::TryParse($sb, [ref]$nb)
+        if ($isNumA -and $isNumB) {
+            if ($na -ne $nb) {
+                if ($na -gt $nb) { return 1 } else { return -1 }
+            }
+        } elseif ($isNumA -and -not $isNumB) {
+            return -1
+        } elseif (-not $isNumA -and $isNumB) {
+            return 1
+        } else {
+            $cmp = [string]::CompareOrdinal($sa, $sb)
+            if ($cmp -ne 0) {
+                if ($cmp -gt 0) { return 1 } else { return -1 }
+            }
+        }
+    }
+    if ($pa.Length -ne $pb.Length) {
+        if ($pa.Length -gt $pb.Length) { return 1 } else { return -1 }
+    }
+    return 0
+}
+
+function Select-LatestManifestUrl($Releases) {
+    $bestRel = $null
+    $bestUrl = ''
+    foreach ($rel in @($Releases)) {
+        $u = Get-ManifestAssetUrl $rel
+        if ([string]::IsNullOrWhiteSpace($u)) { continue }
+        if ($null -eq $bestRel) {
+            $bestRel = $rel
+            $bestUrl = $u
+            continue
+        }
+        $cmp = Compare-SemVerTag ([string]$rel.tag_name) ([string]$bestRel.tag_name)
+        if ($cmp -eq 0) {
+            $cmp = [string]::CompareOrdinal([string]$rel.published_at, [string]$bestRel.published_at)
+        }
+        if ($cmp -gt 0) {
+            $bestRel = $rel
+            $bestUrl = $u
+        }
+    }
+    return $bestUrl
+}
+
 $isAdmin = Test-IsAdmin
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     if ($isAdmin -or $AsService) {
@@ -562,11 +667,8 @@ try {
                     }
                 }
                 if ([string]::IsNullOrWhiteSpace($manifestUrl)) {
-                    $rels = Invoke-GitHubJson "https://api.github.com/repos/$GitHubRepo/releases?per_page=15"
-                    foreach ($rel in @($rels)) {
-                        $manifestUrl = Get-ManifestAssetUrl $rel
-                        if (-not [string]::IsNullOrWhiteSpace($manifestUrl)) { break }
-                    }
+                    $rels = Invoke-GitHubJson "https://api.github.com/repos/$GitHubRepo/releases?per_page=30"
+                    $manifestUrl = Select-LatestManifestUrl $rels
                 }
                 if ([string]::IsNullOrWhiteSpace($manifestUrl)) {
                     throw "No release with release-manifest.json found in $GitHubRepo."

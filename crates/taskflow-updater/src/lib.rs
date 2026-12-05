@@ -75,6 +75,9 @@ fn parse_semver(raw: &str) -> Option<ParsedSemver> {
     let major = parts.next()?.parse::<u64>().ok()?;
     let minor = parts.next()?.parse::<u64>().ok()?;
     let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
     Some(ParsedSemver {
         major,
         minor,
@@ -121,7 +124,9 @@ pub fn compare_semver(a: &str, b: &str) -> Ordering {
                 other => other,
             }
         }
-        _ => a.trim().cmp(b.trim()),
+        (Some(_), None) => Ordering::Greater,
+        (None, Some(_)) => Ordering::Less,
+        (None, None) => a.trim().cmp(b.trim()),
     }
 }
 
@@ -860,6 +865,34 @@ mod tests {
         ));
         assert!(!is_newer_version("0.2.0", "0.2.0"));
         assert!(!is_newer_version("0.2.0", "0.1.9"));
+    }
+
+    #[test]
+    fn semver_comparison_provides_strict_total_order_over_non_semver_tags() {
+        assert_eq!(compare_semver("v0.2.0-rc.11", "nightly"), Ordering::Greater);
+        assert_eq!(compare_semver("nightly", "v0.2.0-rc.11"), Ordering::Less);
+        assert_eq!(compare_semver("1.2.3.4", "v0.2.0-rc.11"), Ordering::Less);
+        assert_eq!(compare_semver("v0.2.0-rc.11", "1.2.3.4"), Ordering::Greater);
+        assert!(parse_semver("1.2.3.4").is_none());
+
+        let mut tags = vec![
+            "z-nightly",
+            "1.2.3.4",
+            "v0.2.0-rc.9",
+            "v0.2.0-rc.11",
+            "v0.2.0-rc.10",
+        ];
+        tags.sort_by(|a, b| compare_semver(a, b));
+        assert_eq!(
+            tags,
+            vec![
+                "1.2.3.4",
+                "z-nightly",
+                "v0.2.0-rc.9",
+                "v0.2.0-rc.10",
+                "v0.2.0-rc.11"
+            ]
+        );
     }
 
     #[test]

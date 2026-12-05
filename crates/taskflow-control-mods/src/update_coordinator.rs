@@ -15,9 +15,9 @@ use taskflow_proto::{
 };
 use taskflow_storage::TaskFlowRepo;
 use taskflow_updater::{
-    RestartTrigger, build_external_http_client_async, current_platform, download_and_verify,
-    is_newer_version, proxy::normalize_http_proxy_url, sha256_bytes, sha256_file,
-    stage_and_swap_binary,
+    RestartTrigger, build_external_http_client_async, compare_semver, current_platform,
+    download_and_verify, is_newer_version, proxy::normalize_http_proxy_url, sha256_bytes,
+    sha256_file, stage_and_swap_binary,
 };
 use uuid::Uuid;
 
@@ -254,7 +254,7 @@ impl UpdateCoordinator {
         let api_base = self.config.github_api_base.trim_end_matches('/');
         let gh_url = if pre {
             format!(
-                "{api_base}/repos/{}/releases?per_page=5",
+                "{api_base}/repos/{}/releases?per_page=30",
                 self.config.github_repo
             )
         } else {
@@ -284,10 +284,7 @@ impl UpdateCoordinator {
         })?;
         let release_obj = if pre {
             body.as_array()
-                .and_then(|arr| {
-                    arr.iter()
-                        .find(|r| !r.get("draft").and_then(|d| d.as_bool()).unwrap_or(false))
-                })
+                .and_then(|arr| select_latest_github_release(arr))
                 .cloned()
                 .ok_or_else(|| {
                     TaskFlowError::NotFound("no releases found on GitHub repository".into())
@@ -1182,6 +1179,57 @@ pub fn extract_database_url(comp_cfg: &modorch::config::CompositionConfig) -> St
     "sqlite://./data/taskflow.db".to_string()
 }
 
+fn release_has_manifest_asset(rel: &serde_json::Value) -> bool {
+    rel.get("assets")
+        .and_then(|v| v.as_array())
+        .map(|assets| {
+            assets.iter().any(|a| {
+                a.get("name").and_then(|n| n.as_str()) == Some("release-manifest.json")
+                    && a.get("browser_download_url")
+                        .and_then(|u| u.as_str())
+                        .is_some_and(|u| !u.trim().is_empty())
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn select_latest_github_release(releases: &[serde_json::Value]) -> Option<&serde_json::Value> {
+    let non_draft: Vec<&serde_json::Value> = releases
+        .iter()
+        .filter(|r| !r.get("draft").and_then(|d| d.as_bool()).unwrap_or(false))
+        .collect();
+    if non_draft.is_empty() {
+        return None;
+    }
+
+    let with_manifest: Vec<&serde_json::Value> = non_draft
+        .iter()
+        .copied()
+        .filter(|r| release_has_manifest_asset(r))
+        .collect();
+    let candidates = if with_manifest.is_empty() {
+        non_draft
+    } else {
+        with_manifest
+    };
+
+    candidates.into_iter().max_by(|a, b| {
+        let tag_a = a.get("tag_name").and_then(|v| v.as_str()).unwrap_or("");
+        let tag_b = b.get("tag_name").and_then(|v| v.as_str()).unwrap_or("");
+        compare_semver(tag_a, tag_b)
+            .then_with(|| {
+                let pub_a = a.get("published_at").and_then(|v| v.as_str()).unwrap_or("");
+                let pub_b = b.get("published_at").and_then(|v| v.as_str()).unwrap_or("");
+                pub_a.cmp(pub_b)
+            })
+            .then_with(|| {
+                let cre_a = a.get("created_at").and_then(|v| v.as_str()).unwrap_or("");
+                let cre_b = b.get("created_at").and_then(|v| v.as_str()).unwrap_or("");
+                cre_a.cmp(cre_b)
+            })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1361,5 +1409,80 @@ mod tests {
         assert!(seen[0].starts_with("http://github-api.invalid/repos/muidea/task-flow/releases"));
         assert_eq!(seen[1], "http://github-dl.invalid/release-manifest.json");
         assert!(seen[2].ends_with(target_filename));
+    }
+
+    #[test]
+    fn select_latest_github_release_picks_highest_semver_regardless_of_api_order() {
+        let mk_rel = |tag: &str, draft: bool, has_manifest: bool, published: &str| {
+            let assets = if has_manifest {
+                serde_json::json!([{
+                    "name": "release-manifest.json",
+                    "browser_download_url": format!("https://example.invalid/{tag}/release-manifest.json")
+                }])
+            } else {
+                serde_json::json!([{
+                    "name": "taskflow-control-linux-x86_64",
+                    "browser_download_url": format!("https://example.invalid/{tag}/taskflow-control-linux-x86_64")
+                }])
+            };
+            serde_json::json!({
+                "tag_name": tag,
+                "draft": draft,
+                "published_at": published,
+                "created_at": published,
+                "assets": assets
+            })
+        };
+
+        let live_order = vec![
+            mk_rel("v0.2.0-rc.9", false, true, "2026-12-05T08:12:07Z"),
+            mk_rel("v0.2.0-rc.8", false, true, "2026-12-05T02:58:56Z"),
+            mk_rel("v0.2.0-rc.11", false, true, "2026-12-05T11:00:54Z"),
+            mk_rel("v0.2.0-rc.10", false, true, "2026-12-05T09:17:04Z"),
+            mk_rel("v0.2.0-rc.7", false, true, "2026-12-04T16:09:42Z"),
+        ];
+        assert_eq!(
+            select_latest_github_release(&live_order)
+                .and_then(|r| r.get("tag_name"))
+                .and_then(|v| v.as_str()),
+            Some("v0.2.0-rc.11")
+        );
+
+        let mut with_draft_and_unmanifested = live_order.clone();
+        with_draft_and_unmanifested.insert(
+            0,
+            mk_rel("v0.2.0-rc.12", true, true, "2026-12-05T12:00:00Z"),
+        );
+        with_draft_and_unmanifested.insert(
+            1,
+            mk_rel("v0.2.0-rc.12", false, false, "2026-12-05T12:01:00Z"),
+        );
+        assert_eq!(
+            select_latest_github_release(&with_draft_and_unmanifested)
+                .and_then(|r| r.get("tag_name"))
+                .and_then(|v| v.as_str()),
+            Some("v0.2.0-rc.11")
+        );
+
+        let fallback_only = vec![
+            mk_rel("v0.2.0-rc.9", false, false, "2026-12-05T08:12:07Z"),
+            mk_rel("v0.2.0-rc.12", false, false, "2026-12-05T12:01:00Z"),
+            mk_rel("v0.2.0-rc.10", false, false, "2026-12-05T09:17:04Z"),
+        ];
+        assert_eq!(
+            select_latest_github_release(&fallback_only)
+                .and_then(|r| r.get("tag_name"))
+                .and_then(|v| v.as_str()),
+            Some("v0.2.0-rc.12")
+        );
+
+        let mut with_stable = live_order;
+        with_stable.push(mk_rel("v0.2.0", false, true, "2026-12-05T13:00:00Z"));
+        assert_eq!(
+            select_latest_github_release(&with_stable)
+                .and_then(|r| r.get("tag_name"))
+                .and_then(|v| v.as_str()),
+            Some("v0.2.0")
+        );
     }
 }
