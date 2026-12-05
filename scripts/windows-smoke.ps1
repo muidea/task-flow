@@ -32,22 +32,8 @@ try {
     $nodeBPort = Get-FreePort
     $ctrlUrl = "http://127.0.0.1:$ctrlPort"
 
-    $repoDir = Join-Path $work 'remote.git'
-    $seedDir = Join-Path $work 'seed'
-    New-Item -ItemType Directory -Path $repoDir -Force | Out-Null
-    New-Item -ItemType Directory -Path $seedDir -Force | Out-Null
-
-    & git init --bare -b main $repoDir | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'git init --bare failed' }
-    & git -C $seedDir init -b main | Out-Null
-    & git -C $seedDir config user.name 'SmokeSeed'
-    & git -C $seedDir config user.email 'seed@localhost'
-    Set-Content -Path (Join-Path $seedDir 'README.md') -Value '# TaskFlow Windows Smoke' -Encoding UTF8
-    & git -C $seedDir add .
-    & git -C $seedDir commit -m 'init' | Out-Null
-    & git -C $seedDir remote add origin $repoDir
-    & git -C $seedDir push -u origin main | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'git push seed failed' }
+    $gitReposDir = Join-Path $work 'git-repos'
+    New-Item -ItemType Directory -Path $gitReposDir -Force | Out-Null
 
     $workFwd = $work.Replace('\', '/')
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -61,6 +47,13 @@ enabled = true
 [initiators.storage.config]
 database_url = "sqlite://$workFwd/control.db"
 
+[initiators.builtin-git]
+enabled = true
+[initiators.builtin-git.config]
+repos_dir = "$workFwd/git-repos"
+keep_recent_epochs = 2
+default_token_ttl_secs = 3600
+
 [modules.node-registry]
 enabled = true
 [modules.node-registry.config]
@@ -69,6 +62,9 @@ suspect_after_secs = 15
 unreachable_after_secs = 45
 
 [modules.state-ledger]
+enabled = true
+
+[modules.hosting-proxy]
 enabled = true
 
 [modules.migration-orchestrator]
@@ -214,44 +210,84 @@ grace_period_secs = 15
     if (-not $nodesOk) { throw 'Nodes did not register ONLINE/HEALTHY on Windows' }
     Write-Host '[PASS] Windows node-a & node-b registered ONLINE/HEALTHY'
 
-    # 3. Dispatch a Windows-native cmd task that finishes cleanly and commits to Git epoch-1
-    $taskBody = @{
-        task_id          = 'TSK-WIN-SMOKE-001'
+    # 3. Create v2.0 Workspace -> WorkTask -> TaskItem -> dispatch to node-a, verify completion & Builtin Git epoch-1
+    $wsBody = @{
+        workspace_id     = 'WS-WIN-SMOKE-001'
         name             = 'Windows Batch Smoke'
         owner_group      = 'win-smoke'
-        session_mode     = 'SHORT_BATCH'
+        common_goal      = 'Verify Windows v2.0 workspace execution and builtin git'
+        retention_policy = @{
+            mode        = 'GOAL_DECLARED_FILES'
+            allow_globs = @('artifacts/**')
+        }
+        git_source       = @{
+            source   = 'BUILTIN_MANAGED'
+            base_ref = 'main'
+        }
         priority         = 'P1'
-        exec_type        = 'PROCESS'
-        exec_command     = 'mkdir artifacts 2>nul & echo win_smoke_ok > artifacts\win.txt & exit /b 0'
-        env_config       = @{}
-        git_repo_url     = $repoDir
-        git_base_ref     = 'main'
         required_slots   = 1
         disk_quota_mb    = 256
         affinity_tags    = @('Process')
-        assigned_node_id = 'node-a'
-    } | ConvertTo-Json -Depth 5
+    } | ConvertTo-Json -Depth 6
 
-    $created = Invoke-RestMethod -Method Post -Uri "$ctrlUrl/api/v1/tasks" `
+    $createdWs = Invoke-RestMethod -Method Post -Uri "$ctrlUrl/api/v1/workspaces" `
         -ContentType 'application/json; charset=utf-8' -Headers @{ 'X-Request-Id' = 'win-smoke-001' } `
+        -Body ([System.Text.Encoding]::UTF8.GetBytes($wsBody)) -TimeoutSec 10
+    if ($createdWs.workspace_id -ne 'WS-WIN-SMOKE-001') { throw 'Unexpected workspace_id' }
+
+    $taskBody = @{
+        name             = 'Windows Smoke Stage'
+        goal_description = 'Run Windows batch command'
+        priority         = 'P1'
+    } | ConvertTo-Json -Depth 4
+    $createdTask = Invoke-RestMethod -Method Post -Uri "$ctrlUrl/api/v1/workspaces/WS-WIN-SMOKE-001/tasks" `
+        -ContentType 'application/json; charset=utf-8' `
         -Body ([System.Text.Encoding]::UTF8.GetBytes($taskBody)) -TimeoutSec 10
-    if ($created.task_id -ne 'TSK-WIN-SMOKE-001') { throw 'Unexpected task_id' }
+
+    $itemBody = @{
+        name           = 'Windows Batch Item'
+        driver_mode    = 'PTY_CONSOLE'
+        exec_command   = 'mkdir artifacts 2>nul & echo win_smoke_ok>artifacts\win.txt & exit /b 0'
+        resumable      = $false
+        cross_platform = $true
+    } | ConvertTo-Json -Depth 4
+    Invoke-RestMethod -Method Post -Uri "$ctrlUrl/api/v1/workspaces/WS-WIN-SMOKE-001/tasks/$($createdTask.task_id)/items" `
+        -ContentType 'application/json; charset=utf-8' `
+        -Body ([System.Text.Encoding]::UTF8.GetBytes($itemBody)) -TimeoutSec 10 | Out-Null
+
+    $migBody = @{
+        target_node_id = 'node-a'
+        mode           = 'LIVE_CHECKPOINT'
+        operator       = 'win-smoke'
+        reason         = 'initial dispatch'
+        force_takeover = $false
+    } | ConvertTo-Json -Depth 4
+    Invoke-RestMethod -Method Post -Uri "$ctrlUrl/api/v1/workspaces/WS-WIN-SMOKE-001/migrate" `
+        -ContentType 'application/json; charset=utf-8' `
+        -Body ([System.Text.Encoding]::UTF8.GetBytes($migBody)) -TimeoutSec 10 | Out-Null
 
     $doneOk = $false
     for ($i = 0; $i -lt 80; $i++) {
-        $t = Invoke-RestMethod -Uri "$ctrlUrl/api/v1/tasks/TSK-WIN-SMOKE-001" -TimeoutSec 2
-        if ($t.status -eq 'COMPLETED' -and $t.progress_pct -eq 100) {
+        $d = Invoke-RestMethod -Uri "$ctrlUrl/api/v1/workspaces/WS-WIN-SMOKE-001" -TimeoutSec 2
+        if ($d.workspace.status -eq 'COMPLETED' -and $d.tasks[0].progress_pct -eq 100) {
             $doneOk = $true
             break
         }
         Start-Sleep -Milliseconds 250
     }
-    if (-not $doneOk) { throw 'Windows smoke task did not reach COMPLETED 100%' }
-    $refs = (& git --git-dir=$repoDir show-ref) | Out-String
-    if ($refs -notmatch 'refs/heads/task/TSK-WIN-SMOKE-001/epoch-1') {
-        throw 'Missing Git epoch-1 branch after Windows task completion'
+    if (-not $doneOk) { throw 'Windows smoke workspace did not reach COMPLETED 100%' }
+
+    $ctx = Invoke-RestMethod -Uri "$ctrlUrl/api/v1/workspaces/WS-WIN-SMOKE-001/context?file=artifacts/win.txt" -TimeoutSec 5
+    if ($ctx.selected_file_content -notmatch 'win_smoke_ok') {
+        throw "Unexpected context file content: $($ctx.selected_file_content)"
     }
-    Write-Host '[PASS] Windows task dispatch, Git epoch-1 push & COMPLETED 100%'
+
+    $wsBareRepo = Join-Path $gitReposDir 'WS-WIN-SMOKE-001.git'
+    $refs = (& git --git-dir=$wsBareRepo show-ref) | Out-String
+    if ($refs -notmatch 'refs/heads/ws/WS-WIN-SMOKE-001/epoch-1') {
+        throw 'Missing Builtin Git epoch-1 branch after Windows workspace completion'
+    }
+    Write-Host '[PASS] Windows v2.0 workspace dispatch, Builtin Git epoch-1 commit & COMPLETED 100%'
     Write-Host 'ALL WINDOWS SMOKE CHECKS PASSED!'
 } finally {
     foreach ($p in $procs) {

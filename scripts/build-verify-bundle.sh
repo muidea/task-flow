@@ -46,6 +46,14 @@ enabled = true
 [initiators.storage.config]
 database_url = "sqlite://./data/taskflow.db"
 
+[initiators.builtin-git]
+enabled = true
+
+[initiators.builtin-git.config]
+repos_dir = "./data/git-repos"
+keep_recent_epochs = 2
+default_token_ttl_secs = 3600
+
 [modules.node-registry]
 enabled = true
 
@@ -55,6 +63,9 @@ suspect_after_secs = 10
 unreachable_after_secs = 30
 
 [modules.state-ledger]
+enabled = true
+
+[modules.hosting-proxy]
 enabled = true
 
 [modules.migration-orchestrator]
@@ -237,6 +248,7 @@ cd "${ROOT_DIR}"
 mkdir -p \
   "${ROOT_DIR}/data/logs" \
   "${ROOT_DIR}/data/pids" \
+  "${ROOT_DIR}/data/git-repos" \
   "${ROOT_DIR}/data/workspaces/node-a" \
   "${ROOT_DIR}/data/workspaces/node-b"
 
@@ -353,7 +365,7 @@ fi
 
 echo ""
 echo "================================================================="
-echo " TaskFlow v1.1 Verification Cluster Started"
+echo " TaskFlow v2.0 Verification Cluster Started"
 echo "================================================================="
 echo " Web Console   : http://127.0.0.1:19080/"
 echo " Control API   : http://127.0.0.1:19080/api/v1/overview"
@@ -423,13 +435,8 @@ unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy || true
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONTROL_URL="${TASKFLOW_CONTROL_URL:-http://127.0.0.1:19080}"
-REPO_DIR="${ROOT_DIR}/data/demo-repo.git"
+GIT_REPOS_DIR="${ROOT_DIR}/data/git-repos"
 RUN_TAG="$(date +%s)-$$"
-
-if [[ ! -d "${REPO_DIR}/objects" ]]; then
-  echo "[FAIL] Demo repo missing at ${REPO_DIR}. Start cluster with ./scripts/start-cluster.sh first." >&2
-  exit 1
-fi
 
 pass() {
   echo "[PASS] $1"
@@ -505,49 +512,71 @@ assert ov["schedulable_nodes"] >= 2, ov
 PYEOF
 pass "2. Nodes node-a/node-b ONLINE+HEALTHY & schedulable_nodes >= 2"
 
-# 3. Idempotent POST /api/v1/tasks & initial dispatch to node-a (epoch=1, progress=40)
-DEMO_ID="TSK-VERIFY-${RUN_TAG}"
-CREATE_PAYLOAD="$(python3 - "${DEMO_ID}" "${REPO_DIR}" "${ROOT_DIR}/scripts/demo-worker.sh" <<'PYEOF'
+# 3. Idempotent POST /api/v1/workspaces -> WorkTask -> TaskItem -> dispatch to node-a (epoch=1)
+DEMO_ID="WS-VERIFY-${RUN_TAG}"
+CREATE_PAYLOAD="$(python3 - "${DEMO_ID}" <<'PYEOF'
 import json, sys
 print(json.dumps({
-    "task_id": sys.argv[1],
-    "name": "Verify Lifecycle Session",
+    "workspace_id": sys.argv[1],
+    "name": "Verify v2.0 Workspace",
     "owner_group": "verify",
-    "session_mode": "LONG_SESSION",
+    "common_goal": "Verify v2.0 workspace lifecycle, builtin git & live migration",
+    "retention_policy": {"mode": "GOAL_DECLARED_FILES", "allow_globs": ["artifacts/**"]},
+    "git_source": {"source": "BUILTIN_MANAGED", "base_ref": "main"},
     "priority": "P0",
-    "exec_type": "PROCESS",
-    "exec_command": f"exec \"{sys.argv[3]}\"",
-    "env_config": {"DEMO_PROGRESS": "40"},
-    "git_repo_url": sys.argv[2],
-    "git_base_ref": "main",
     "required_slots": 1,
     "disk_quota_mb": 256,
     "affinity_tags": ["Process"],
-    "assigned_node_id": "node-a",
 }))
 PYEOF
 )"
 
-split_status "$(http_req POST "/api/v1/tasks" "${CREATE_PAYLOAD}" -H "X-Request-Id: verify-req-${RUN_TAG}")"
-[[ "${HTTP_CODE}" == "200" || "${HTTP_CODE}" == "201" ]] || fail "3. create task returned ${HTTP_CODE}: ${HTTP_BODY}"
+split_status "$(http_req POST "/api/v1/workspaces" "${CREATE_PAYLOAD}" -H "X-Request-Id: verify-req-${RUN_TAG}")"
+[[ "${HTTP_CODE}" == "200" || "${HTTP_CODE}" == "201" ]] || fail "3. create workspace returned ${HTTP_CODE}: ${HTTP_BODY}"
 CREATE_FIRST="${HTTP_BODY}"
 
-split_status "$(http_req POST "/api/v1/tasks" "${CREATE_PAYLOAD}" -H "X-Request-Id: verify-req-${RUN_TAG}")"
+split_status "$(http_req POST "/api/v1/workspaces" "${CREATE_PAYLOAD}" -H "X-Request-Id: verify-req-${RUN_TAG}")"
 [[ "${HTTP_CODE}" == "200" || "${HTTP_CODE}" == "201" ]] || fail "3. idempotent replay returned ${HTTP_CODE}: ${HTTP_BODY}"
 python3 - "${CREATE_FIRST}" "${HTTP_BODY}" "${DEMO_ID}" <<'PYEOF' || fail "3. idempotency replay mismatch"
 import json, sys
 a, b = json.loads(sys.argv[1]), json.loads(sys.argv[2])
-assert a["task_id"] == b["task_id"] == sys.argv[3], (a, b)
+assert a["workspace_id"] == b["workspace_id"] == sys.argv[3], (a, b)
 PYEOF
+
+split_status "$(http_req POST "/api/v1/workspaces/${DEMO_ID}/tasks" '{"name":"Verify Stage 1","goal_description":"Long session smoke","priority":"P0"}')"
+[[ "${HTTP_CODE}" == "200" || "${HTTP_CODE}" == "201" ]] || fail "3. create work_task returned ${HTTP_CODE}: ${HTTP_BODY}"
+STAGE_ID="$(python3 - "${HTTP_BODY}" <<'PYEOF'
+import json, sys
+print(json.loads(sys.argv[1])["task_id"])
+PYEOF
+)"
+
+ITEM_PAYLOAD="$(python3 - "${ROOT_DIR}/scripts/demo-worker.sh" <<'PYEOF'
+import json, sys
+print(json.dumps({
+    "name": "Demo Long Worker",
+    "driver_mode": "PTY_CONSOLE",
+    "exec_command": f"exec \"{sys.argv[1]}\"",
+    "env_overrides": {"DEMO_PROGRESS": "40"},
+    "resumable": True,
+    "cross_platform": True,
+}))
+PYEOF
+)"
+split_status "$(http_req POST "/api/v1/workspaces/${DEMO_ID}/tasks/${STAGE_ID}/items" "${ITEM_PAYLOAD}")"
+[[ "${HTTP_CODE}" == "200" || "${HTTP_CODE}" == "201" ]] || fail "3. create task_item returned ${HTTP_CODE}: ${HTTP_BODY}"
+
+split_status "$(http_req POST "/api/v1/workspaces/${DEMO_ID}/migrate" '{"target_node_id":"node-a","mode":"LIVE_CHECKPOINT","operator":"verify","reason":"initial dispatch","force_takeover":false}')"
+[[ "${HTTP_CODE}" == "200" || "${HTTP_CODE}" == "201" || "${HTTP_CODE}" == "202" ]] || fail "3. initial migrate returned ${HTTP_CODE}: ${HTTP_BODY}"
 
 TOKEN_E1=""
 for _ in $(seq 1 60); do
-  t_json="$(http_get "/api/v1/tasks/${DEMO_ID}")"
-  TOKEN_E1="$(python3 - "${t_json}" <<'PYEOF' || true
+  d_json="$(http_get "/api/v1/workspaces/${DEMO_ID}")"
+  TOKEN_E1="$(python3 - "${d_json}" <<'PYEOF' || true
 import json, sys
-t = json.loads(sys.argv[1])
-if t["status"] == "RUNNING" and t["current_epoch"] == 1 and t["progress_pct"] == 40 and t.get("instance_token"):
-    print(t["instance_token"])
+w = json.loads(sys.argv[1])["workspace"]
+if w["status"] == "ACTIVE" and w["current_epoch"] == 1 and w.get("instance_token"):
+    print(w["instance_token"])
 PYEOF
 )"
   if [[ -n "${TOKEN_E1}" ]]; then
@@ -555,33 +584,32 @@ PYEOF
   fi
   sleep 0.25
 done
-[[ -n "${TOKEN_E1}" ]] || fail "3. ${DEMO_ID} did not reach RUNNING at epoch=1 progress=40"
-git --git-dir="${REPO_DIR}" show-ref | grep -q "refs/heads/task/${DEMO_ID}/epoch-1" \
-  || fail "3. Git ref refs/heads/task/${DEMO_ID}/epoch-1 missing"
-pass "3. Idempotent task creation & initial dispatch to node-a (epoch=1, progress=40, git ref created)"
+[[ -n "${TOKEN_E1}" ]] || fail "3. ${DEMO_ID} did not reach ACTIVE at epoch=1"
+git --git-dir="${GIT_REPOS_DIR}/${DEMO_ID}.git" show-ref | grep -q "refs/heads/ws/${DEMO_ID}/epoch-1" \
+  || fail "3. Builtin Git ref refs/heads/ws/${DEMO_ID}/epoch-1 missing"
+pass "3. Idempotent workspace creation & initial dispatch to node-a (epoch=1, builtin git ref created)"
 
-# 4. PAUSE -> wait async quiesce version bump -> RESUME
-PAUSE_VER="$(python3 - "$(http_get "/api/v1/tasks/${DEMO_ID}")" <<'PYEOF'
+# 4. PAUSE -> wait async quiesce -> RESUME (optimistic lock)
+PAUSE_VER="$(python3 - "$(http_get "/api/v1/workspaces/${DEMO_ID}")" <<'PYEOF'
 import json, sys
-print(json.loads(sys.argv[1])["version"])
+print(json.loads(sys.argv[1])["workspace"]["version"])
 PYEOF
 )"
-split_status "$(http_req POST "/api/v1/tasks/${DEMO_ID}/actions" "{\"action\":\"PAUSE\",\"expected_version\":${PAUSE_VER},\"reason\":\"verify pause\"}")"
+split_status "$(http_req POST "/api/v1/workspaces/${DEMO_ID}/actions" "{\"action\":\"PAUSE\",\"expected_version\":${PAUSE_VER},\"reason\":\"verify pause\"}")"
 [[ "${HTTP_CODE}" == "200" ]] || fail "4. PAUSE failed (${HTTP_CODE}): ${HTTP_BODY}"
 PAUSED_VER="$(python3 - "${HTTP_BODY}" <<'PYEOF' || fail "4. PAUSE status not PAUSED"
 import json, sys
-t = json.loads(sys.argv[1])
-assert t["status"] == "PAUSED", t
-print(t["version"])
+w = json.loads(sys.argv[1])
+assert w["status"] == "PAUSED", w
+print(w["version"])
 PYEOF
 )"
 
 LATEST_VER="${PAUSED_VER}"
 for _ in $(seq 1 40); do
-  cur_json="$(http_get "/api/v1/tasks/${DEMO_ID}")"
-  cur_ver="$(python3 - "${cur_json}" <<'PYEOF'
+  cur_ver="$(python3 - "$(http_get "/api/v1/workspaces/${DEMO_ID}")" <<'PYEOF'
 import json, sys
-print(json.loads(sys.argv[1])["version"])
+print(json.loads(sys.argv[1])["workspace"]["version"])
 PYEOF
 )"
   if (( cur_ver > PAUSED_VER )); then
@@ -591,18 +619,18 @@ PYEOF
   sleep 0.15
 done
 
-split_status "$(http_req POST "/api/v1/tasks/${DEMO_ID}/actions" "{\"action\":\"RESUME\",\"expected_version\":${LATEST_VER},\"reason\":\"verify resume\"}")"
+split_status "$(http_req POST "/api/v1/workspaces/${DEMO_ID}/actions" "{\"action\":\"RESUME\",\"expected_version\":${LATEST_VER},\"reason\":\"verify resume\"}")"
 [[ "${HTTP_CODE}" == "200" ]] || fail "4. RESUME failed (${HTTP_CODE}): ${HTTP_BODY}"
-python3 - "${HTTP_BODY}" <<'PYEOF' || fail "4. RESUME status not RUNNING"
+python3 - "${HTTP_BODY}" <<'PYEOF' || fail "4. RESUME status not ACTIVE"
 import json, sys
-t = json.loads(sys.argv[1])
-assert t["status"] == "RUNNING", t
+w = json.loads(sys.argv[1])
+assert w["status"] == "ACTIVE", w
 PYEOF
 sleep 1.2
-pass "4. PAUSE (non-deadlock) -> async quiesce -> RESUME (optimistic lock OK)"
+pass "4. PAUSE -> async quiesce -> RESUME (optimistic lock OK)"
 
-# 5. LIVE_CHECKPOINT migration node-a -> node-b
-split_status "$(http_req POST "/api/v1/tasks/${DEMO_ID}/migrate" '{"target_node_id":"node-b","mode":"LIVE_CHECKPOINT","operator":"verify","reason":"verify live migration","force_takeover":false}')"
+# 5. LIVE_CHECKPOINT migration node-a -> node-b (epoch=2, context retained)
+split_status "$(http_req POST "/api/v1/workspaces/${DEMO_ID}/migrate" '{"target_node_id":"node-b","mode":"LIVE_CHECKPOINT","operator":"verify","reason":"verify live migration","force_takeover":false}')"
 [[ "${HTTP_CODE}" == "200" || "${HTTP_CODE}" == "201" || "${HTTP_CODE}" == "202" ]] || fail "5. migrate POST failed (${HTTP_CODE}): ${HTTP_BODY}"
 ORDER_LIVE="$(python3 - "${HTTP_BODY}" <<'PYEOF'
 import json, sys
@@ -630,101 +658,96 @@ PYEOF
 done
 [[ -n "${FINAL_SHA}" ]] || fail "5. LIVE_CHECKPOINT migration ${ORDER_LIVE} did not reach SUCCEEDED with 40-char SHAs"
 
-t_after_live="$(http_get "/api/v1/tasks/${DEMO_ID}")"
-python3 - "${t_after_live}" <<'PYEOF' || fail "5. task after LIVE_CHECKPOINT not RUNNING on node-b epoch=2"
+ws_after_live="$(http_get "/api/v1/workspaces/${DEMO_ID}")"
+python3 - "${ws_after_live}" <<'PYEOF' || fail "5. workspace after LIVE_CHECKPOINT not ACTIVE on node-b epoch=2"
 import json, sys
-t = json.loads(sys.argv[1])
-assert t["status"] == "RUNNING", t
-assert t["assigned_node_id"] == "node-b", t
-assert t["current_epoch"] == 2, t
+w = json.loads(sys.argv[1])["workspace"]
+assert w["status"] == "ACTIVE", w
+assert w["assigned_node_id"] == "node-b", w
+assert w["current_epoch"] == 2, w
 PYEOF
-git --git-dir="${REPO_DIR}" show-ref | grep -q "refs/heads/task/${DEMO_ID}/epoch-2" \
-  || fail "5. Git ref refs/heads/task/${DEMO_ID}/epoch-2 missing"
-lineage_final="$(git --git-dir="${REPO_DIR}" show "${FINAL_SHA}:artifacts/lineage.txt")"
-grep -q "epoch=1" <<< "${lineage_final}" || fail "5. S_final lineage.txt missing epoch=1"
-lineage_e2_ok=0
-for _ in $(seq 1 40); do
-  lineage_e2="$(git --git-dir="${REPO_DIR}" show "refs/heads/task/${DEMO_ID}/epoch-2:artifacts/lineage.txt" 2>/dev/null || true)"
-  if grep -q "epoch=1" <<< "${lineage_e2}" && grep -q "epoch=2" <<< "${lineage_e2}"; then
-    lineage_e2_ok=1
-    break
-  fi
-  sleep 0.25
-done
-[[ "${lineage_e2_ok}" -eq 1 ]] || fail "5. epoch-2 branch lineage.txt missing epoch=1/epoch=2"
-pass "5. LIVE_CHECKPOINT migration node-a -> node-b SUCCEEDED (epoch=2, lineage preserved)"
+git --git-dir="${GIT_REPOS_DIR}/${DEMO_ID}.git" show-ref | grep -q "refs/heads/ws/${DEMO_ID}/epoch-2" \
+  || fail "5. Builtin Git ref refs/heads/ws/${DEMO_ID}/epoch-2 missing"
+
+ctx_json="$(http_get "/api/v1/workspaces/${DEMO_ID}/context?file=artifacts/lineage.txt")"
+python3 - "${ctx_json}" <<'PYEOF' || fail "5. context artifacts/lineage.txt missing epoch=1"
+import json, sys
+c = json.loads(sys.argv[1])
+assert "epoch=1" in (c.get("selected_file_content") or ""), c
+PYEOF
+pass "5. LIVE_CHECKPOINT migration node-a -> node-b SUCCEEDED (epoch=2, context artifacts/lineage.txt preserved)"
 
 # 6. Stale epoch=1 fencing (409 ERR_EPOCH_FENCED)
 DUMMY_SHA="0123456789abcdef0123456789abcdef01234567"
-split_status "$(http_req POST "/internal/v1/tasks/${DEMO_ID}/states" "{\"epoch\":1,\"state_seq\":999,\"instance_token\":\"${TOKEN_E1}\",\"git_branch\":\"task/${DEMO_ID}/epoch-1\",\"git_commit_sha\":\"${DUMMY_SHA}\",\"stage_name\":\"stale\",\"progress_pct\":10,\"session_cursor\":{},\"workspace_stats\":{},\"committed_by_node\":\"node-a\",\"commit_reason\":\"PERIODIC_SAFEPOINT\"}")"
+DUMMY_DIGEST="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+split_status "$(http_req POST "/internal/v1/workspaces/${DEMO_ID}/states" "{\"epoch\":1,\"context_revision\":999,\"instance_token\":\"${TOKEN_E1}\",\"git_branch\":\"ws/${DEMO_ID}/epoch-1\",\"git_commit_sha\":\"${DUMMY_SHA}\",\"context_digest_sha256\":\"${DUMMY_DIGEST}\",\"committed_by_node\":\"node-a\",\"commit_reason\":\"PERIODIC_SAFEPOINT\"}")"
 [[ "${HTTP_CODE}" == "409" ]] || fail "6. stale epoch state commit expected 409, got ${HTTP_CODE}: ${HTTP_BODY}"
 grep -q "ERR_EPOCH_FENCED" <<< "${HTTP_BODY}" || fail "6. 409 response missing ERR_EPOCH_FENCED: ${HTTP_BODY}"
 pass "6. Stale epoch=1 state commit rejected with HTTP 409 ERR_EPOCH_FENCED"
 
-# 7. WARM_PAUSE migration node-b -> node-a (epoch=3, PAUSED)
-split_status "$(http_req POST "/api/v1/tasks/${DEMO_ID}/migrate" '{"target_node_id":"node-a","mode":"WARM_PAUSE","operator":"verify","reason":"verify warm pause","force_takeover":false}')"
-[[ "${HTTP_CODE}" == "200" || "${HTTP_CODE}" == "201" || "${HTTP_CODE}" == "202" ]] || fail "7. WARM_PAUSE migrate POST failed (${HTTP_CODE}): ${HTTP_BODY}"
-ORDER_WARM="$(python3 - "${HTTP_BODY}" <<'PYEOF'
+# 7. Unbind to pool -> re-dispatch to node-a (epoch >= 3)
+split_status "$(http_req POST "/api/v1/workspaces/${DEMO_ID}/migrate" '{"target_node_id":null,"mode":"LIVE_CHECKPOINT","operator":"verify","reason":"verify unbind","force_takeover":false}')"
+[[ "${HTTP_CODE}" == "200" || "${HTTP_CODE}" == "201" || "${HTTP_CODE}" == "202" ]] || fail "7. unbind migrate POST failed (${HTTP_CODE}): ${HTTP_BODY}"
+ORDER_UNBIND="$(python3 - "${HTTP_BODY}" <<'PYEOF'
 import json, sys
 print(json.loads(sys.argv[1])["order_id"])
 PYEOF
 )"
-
-warm_ok=0
 for _ in $(seq 1 80); do
-  ord_json="$(http_get "/api/v1/migrations/${ORDER_WARM}")"
-  if python3 - "${ord_json}" <<'PYEOF' >/dev/null 2>&1
+  if python3 - "$(http_get "/api/v1/migrations/${ORDER_UNBIND}")" <<'PYEOF' >/dev/null 2>&1; then break; fi
 import json, sys
 assert json.loads(sys.argv[1])["phase"] == "SUCCEEDED"
 PYEOF
-  then
-    warm_ok=1
-    break
-  fi
   sleep 0.25
 done
-[[ "${warm_ok}" -eq 1 ]] || fail "7. WARM_PAUSE order ${ORDER_WARM} did not reach SUCCEEDED"
-t_warm="$(http_get "/api/v1/tasks/${DEMO_ID}")"
-python3 - "${t_warm}" <<'PYEOF' || fail "7. task after WARM_PAUSE not PAUSED on node-a epoch=3"
+python3 - "$(http_get "/api/v1/workspaces/${DEMO_ID}")" <<'PYEOF' || fail "7. workspace after unbind not UNBOUND"
 import json, sys
-t = json.loads(sys.argv[1])
-assert t["status"] == "PAUSED", t
-assert t["assigned_node_id"] == "node-a", t
-assert t["current_epoch"] == 3, t
+assert json.loads(sys.argv[1])["workspace"]["status"] == "UNBOUND"
 PYEOF
-pass "7. WARM_PAUSE migration node-b -> node-a SUCCEEDED (PAUSED at epoch=3)"
 
-# 8. Large stdout (>128KB) + exit 0 -> COMPLETED 100%
-STDOUT_ID="TSK-STDOUT-${RUN_TAG}"
-STDOUT_PAYLOAD="$(python3 - "${STDOUT_ID}" "${REPO_DIR}" <<'PYEOF'
+split_status "$(http_req POST "/api/v1/workspaces/${DEMO_ID}/migrate" '{"target_node_id":"node-a","mode":"LIVE_CHECKPOINT","operator":"verify","reason":"rebind to node-a","force_takeover":false}')"
+[[ "${HTTP_CODE}" == "200" || "${HTTP_CODE}" == "201" || "${HTTP_CODE}" == "202" ]] || fail "7. rebind migrate POST failed (${HTTP_CODE}): ${HTTP_BODY}"
+ORDER_REBIND="$(python3 - "${HTTP_BODY}" <<'PYEOF'
 import json, sys
-cmd = 'i=0; while [ $i -lt 2500 ]; do echo "verify-stdout-line-0123456789abcdef0123456789abcdef-$i"; i=$((i+1)); done; exit 0'
-print(json.dumps({
-    "task_id": sys.argv[1],
-    "name": "Verify Large Stdout",
-    "owner_group": "verify",
-    "session_mode": "LONG_SESSION",
-    "priority": "P1",
-    "exec_type": "PROCESS",
-    "exec_command": cmd,
-    "env_config": {},
-    "git_repo_url": sys.argv[2],
-    "git_base_ref": "main",
-    "required_slots": 1,
-    "disk_quota_mb": 256,
-    "affinity_tags": [],
-    "assigned_node_id": "node-b",
-}))
+print(json.loads(sys.argv[1])["order_id"])
 PYEOF
 )"
-split_status "$(http_req POST "/api/v1/tasks" "${STDOUT_PAYLOAD}")"
-[[ "${HTTP_CODE}" == "200" || "${HTTP_CODE}" == "201" ]] || fail "8. create stdout task failed (${HTTP_CODE}): ${HTTP_BODY}"
+for _ in $(seq 1 80); do
+  if python3 - "$(http_get "/api/v1/migrations/${ORDER_REBIND}")" <<'PYEOF' >/dev/null 2>&1; then break; fi
+import json, sys
+assert json.loads(sys.argv[1])["phase"] == "SUCCEEDED"
+PYEOF
+  sleep 0.25
+done
+python3 - "$(http_get "/api/v1/workspaces/${DEMO_ID}")" <<'PYEOF' || fail "7. workspace after rebind not ACTIVE on node-a"
+import json, sys
+w = json.loads(sys.argv[1])["workspace"]
+assert w["status"] == "ACTIVE" and w["assigned_node_id"] == "node-a" and w["current_epoch"] >= 3, w
+PYEOF
+pass "7. UNBIND to pool -> rebind to node-a SUCCEEDED"
+
+# 8. Large stdout (>128KB) + exit 0 -> COMPLETED 100%
+STDOUT_ID="WS-STDOUT-${RUN_TAG}"
+split_status "$(http_req POST "/api/v1/workspaces" "{\"workspace_id\":\"${STDOUT_ID}\",\"name\":\"Verify Large Stdout\",\"common_goal\":\"stdout test\",\"git_source\":{\"source\":\"BUILTIN_MANAGED\",\"base_ref\":\"main\"}}")"
+[[ "${HTTP_CODE}" == "200" || "${HTTP_CODE}" == "201" ]] || fail "8. create stdout workspace failed (${HTTP_CODE}): ${HTTP_BODY}"
+split_status "$(http_req POST "/api/v1/workspaces/${STDOUT_ID}/tasks" '{"name":"Stdout Stage","priority":"P1"}')"
+ST_STDOUT="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["task_id"])' "${HTTP_BODY}")"
+STDOUT_ITEM="$(python3 - <<'PYEOF'
+import json
+cmd = 'i=0; while [ $i -lt 2500 ]; do echo "verify-stdout-line-0123456789abcdef0123456789abcdef-$i"; i=$((i+1)); done; exit 0'
+print(json.dumps({"name":"Large Stdout Item","driver_mode":"PTY_CONSOLE","exec_command":cmd,"resumable":False,"cross_platform":True}))
+PYEOF
+)"
+split_status "$(http_req POST "/api/v1/workspaces/${STDOUT_ID}/tasks/${ST_STDOUT}/items" "${STDOUT_ITEM}")"
+[[ "${HTTP_CODE}" == "200" || "${HTTP_CODE}" == "201" ]] || fail "8. create stdout item failed"
+http_req POST "/api/v1/workspaces/${STDOUT_ID}/migrate" '{"target_node_id":"node-b","mode":"LIVE_CHECKPOINT","operator":"verify","reason":"stdout","force_takeover":false}' >/dev/null
+
 stdout_done=0
 for _ in $(seq 1 80); do
-  if python3 - "$(http_get "/api/v1/tasks/${STDOUT_ID}")" <<'PYEOF' >/dev/null 2>&1
+  if python3 - "$(http_get "/api/v1/workspaces/${STDOUT_ID}")" <<'PYEOF' >/dev/null 2>&1
 import json, sys
-t = json.loads(sys.argv[1])
-assert t["status"] == "COMPLETED" and t["progress_pct"] == 100
+d = json.loads(sys.argv[1])
+assert d["workspace"]["status"] == "COMPLETED" and d["tasks"][0]["progress_pct"] == 100
 PYEOF
   then
     stdout_done=1
@@ -732,63 +755,23 @@ PYEOF
   fi
   sleep 0.25
 done
-[[ "${stdout_done}" -eq 1 ]] || fail "8. large stdout task did not reach COMPLETED 100%"
+[[ "${stdout_done}" -eq 1 ]] || fail "8. large stdout workspace did not reach COMPLETED 100%"
 pass "8. Large stdout (>128KB) + exit 0 completed without pipe deadlock (COMPLETED 100%)"
 
-# 9. Failing task -> FAILED & CONTAINER -> PAUSED
-FAIL_ID="TSK-FAIL-${RUN_TAG}"
-CONT_ID="TSK-CONT-${RUN_TAG}"
-FAIL_PAYLOAD="$(python3 - "${FAIL_ID}" "${REPO_DIR}" <<'PYEOF'
-import json, sys
-print(json.dumps({
-    "task_id": sys.argv[1],
-    "name": "Verify Exit 2 Fail",
-    "owner_group": "verify",
-    "session_mode": "LONG_SESSION",
-    "priority": "P2",
-    "exec_type": "PROCESS",
-    "exec_command": "echo verify_fail >&2; exit 2",
-    "env_config": {},
-    "git_repo_url": sys.argv[2],
-    "git_base_ref": "main",
-    "required_slots": 1,
-    "disk_quota_mb": 256,
-    "affinity_tags": [],
-    "assigned_node_id": "node-b",
-}))
-PYEOF
-)"
-CONT_PAYLOAD="$(python3 - "${CONT_ID}" "${REPO_DIR}" <<'PYEOF'
-import json, sys
-print(json.dumps({
-    "task_id": sys.argv[1],
-    "name": "Verify Container Reject",
-    "owner_group": "verify",
-    "session_mode": "LONG_SESSION",
-    "priority": "P2",
-    "exec_type": "CONTAINER",
-    "exec_command": "alpine:latest",
-    "env_config": {},
-    "git_repo_url": sys.argv[2],
-    "git_base_ref": "main",
-    "required_slots": 1,
-    "disk_quota_mb": 256,
-    "affinity_tags": [],
-    "assigned_node_id": "node-b",
-}))
-PYEOF
-)"
-split_status "$(http_req POST "/api/v1/tasks" "${FAIL_PAYLOAD}")"
-[[ "${HTTP_CODE}" == "200" || "${HTTP_CODE}" == "201" ]] || fail "9. create fail task failed"
-split_status "$(http_req POST "/api/v1/tasks" "${CONT_PAYLOAD}")"
-[[ "${HTTP_CODE}" == "200" || "${HTTP_CODE}" == "201" ]] || fail "9. create container task failed"
+# 9. Exit 2 failing item -> BLOCKED/FAILED & node-a OFFLINE -> graceful PAUSED, then restore ONLINE
+FAIL_ID="WS-FAIL-${RUN_TAG}"
+split_status "$(http_req POST "/api/v1/workspaces" "{\"workspace_id\":\"${FAIL_ID}\",\"name\":\"Verify Exit 2 Fail\",\"common_goal\":\"fail test\",\"git_source\":{\"source\":\"BUILTIN_MANAGED\",\"base_ref\":\"main\"}}")"
+split_status "$(http_req POST "/api/v1/workspaces/${FAIL_ID}/tasks" '{"name":"Fail Stage","priority":"P2"}')"
+ST_FAIL="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["task_id"])' "${HTTP_BODY}")"
+http_req POST "/api/v1/workspaces/${FAIL_ID}/tasks/${ST_FAIL}/items" '{"name":"Exit 2","driver_mode":"PTY_CONSOLE","exec_command":"echo verify_fail >&2; exit 2","resumable":false,"cross_platform":true}' >/dev/null
+http_req POST "/api/v1/workspaces/${FAIL_ID}/migrate" '{"target_node_id":"node-b","mode":"LIVE_CHECKPOINT","operator":"verify","reason":"fail check","force_takeover":false}' >/dev/null
 
 fail_ok=0
 for _ in $(seq 1 80); do
-  if python3 - "$(http_get "/api/v1/tasks/${FAIL_ID}")" <<'PYEOF' >/dev/null 2>&1
+  if python3 - "$(http_get "/api/v1/workspaces/${FAIL_ID}")" <<'PYEOF' >/dev/null 2>&1
 import json, sys
-t = json.loads(sys.argv[1])
-assert t["status"] == "FAILED" and t.get("last_error")
+d = json.loads(sys.argv[1])
+assert d["workspace"]["status"] == "BLOCKED" and d["items"][0]["status"] == "FAILED"
 PYEOF
   then
     fail_ok=1
@@ -796,42 +779,17 @@ PYEOF
   fi
   sleep 0.25
 done
-[[ "${fail_ok}" -eq 1 ]] || fail "9. failing task did not transition to FAILED"
+[[ "${fail_ok}" -eq 1 ]] || fail "9. failing workspace item did not transition to BLOCKED/FAILED"
 
-cont_ok=0
-for _ in $(seq 1 60); do
-  if python3 - "$(http_get "/api/v1/tasks/${CONT_ID}")" <<'PYEOF' >/dev/null 2>&1
-import json, sys
-t = json.loads(sys.argv[1])
-assert t["status"] == "PAUSED" and "CONTAINER" in (t.get("last_error") or "")
-PYEOF
-  then
-    cont_ok=1
-    break
-  fi
-  sleep 0.2
-done
-[[ "${cont_ok}" -eq 1 ]] || fail "9. CONTAINER exec_type was not rejected with PAUSED + CONTAINER error"
-pass "9. Exit-2 task reported FAILED + CONTAINER exec_type rejected cleanly"
-
-# 10. Resume DEMO_ID on node-a, set node-a OFFLINE -> graceful PAUSED, then restore ONLINE
-CUR_VER="$(python3 - "$(http_get "/api/v1/tasks/${DEMO_ID}")" <<'PYEOF'
-import json, sys
-print(json.loads(sys.argv[1])["version"])
-PYEOF
-)"
-split_status "$(http_req POST "/api/v1/tasks/${DEMO_ID}/actions" "{\"action\":\"RESUME\",\"expected_version\":${CUR_VER},\"reason\":\"resume before offline test\"}")"
-[[ "${HTTP_CODE}" == "200" ]] || fail "10. resume before offline failed (${HTTP_CODE}): ${HTTP_BODY}"
-sleep 1.2
-
+sleep 1.0
 split_status "$(http_req PATCH "/api/v1/nodes/node-a" '{"admin_status":"OFFLINE"}')"
-[[ "${HTTP_CODE}" == "200" ]] || fail "10. PATCH node-a OFFLINE failed (${HTTP_CODE}): ${HTTP_BODY}"
+[[ "${HTTP_CODE}" == "200" ]] || fail "9. PATCH node-a OFFLINE failed (${HTTP_CODE}): ${HTTP_BODY}"
 
 offline_paused=0
 for _ in $(seq 1 80); do
-  if python3 - "$(http_get "/api/v1/tasks/${DEMO_ID}")" <<'PYEOF' >/dev/null 2>&1
+  if python3 - "$(http_get "/api/v1/workspaces/${DEMO_ID}")" <<'PYEOF' >/dev/null 2>&1
 import json, sys
-assert json.loads(sys.argv[1])["status"] == "PAUSED"
+assert json.loads(sys.argv[1])["workspace"]["status"] == "PAUSED"
 PYEOF
   then
     offline_paused=1
@@ -839,14 +797,14 @@ PYEOF
   fi
   sleep 0.2
 done
-[[ "${offline_paused}" -eq 1 ]] || fail "10. ${DEMO_ID} was not gracefully PAUSED on node-a OFFLINE"
+[[ "${offline_paused}" -eq 1 ]] || fail "9. ${DEMO_ID} was not gracefully PAUSED on node-a OFFLINE"
 
 split_status "$(http_req PATCH "/api/v1/nodes/node-a" '{"admin_status":"ONLINE"}')"
-[[ "${HTTP_CODE}" == "200" ]] || fail "10. restore node-a ONLINE failed (${HTTP_CODE}): ${HTTP_BODY}"
-pass "10. Node OFFLINE gracefully quiesced running task to PAUSED, node-a restored ONLINE"
+[[ "${HTTP_CODE}" == "200" ]] || fail "9. restore node-a ONLINE failed (${HTTP_CODE}): ${HTTP_BODY}"
+pass "9. Exit-2 failing item -> BLOCKED/FAILED & Node OFFLINE gracefully quiesced workspace to PAUSED"
 
 echo ""
-echo "ALL 10 VERIFICATION CHECKS PASSED SUCCESSFULLY!"
+echo "ALL 9 VERIFICATION CHECKS PASSED SUCCESSFULLY!"
 EOF
 
 chmod +x \
@@ -877,7 +835,7 @@ __PKG_NAME__/
 │   ├── install-control.sh        # 控制面一键部署脚本（支持 systemd/手动与 ~/.taskflow/control 数据分离）
 │   ├── install-agent.sh          # 计算节点一键部署脚本（支持内网从 Control 拉取与 systemd 托管）
 │   ├── start-cluster.sh          # 初始化 demo-repo.git 并启动控制面 + 双 Agent
-│   ├── smoke-verify.sh           # 执行 10 项自动化 API / 迁移 / 围栏 / 异常处理验收
+│   ├── smoke-verify.sh           # 执行 9 项自动化 v2.0 Workspace API / 迁移 / 围栏 / 异常处理验收
 │   ├── stop-cluster.sh           # 发送 SIGTERM 触发 modorch 受检优雅停机
 │   └── demo-worker.sh            # 支持 SIGUSR1 safepoint 刷新与谱系文件追加的示例任务脚本
 ├── MANIFEST.txt                  # 构建信息与包内文件 SHA256 校验清单
@@ -909,7 +867,7 @@ cd __PKG_NAME__
 
 脚本会自动创建 `data/demo-repo.git` 裸仓库，启动 `taskflow-control` 与 `node-a` / `node-b` 两个代理并等待节点进入 `ONLINE` + `HEALTHY`。
 
-### 3. 运行 10 项全自动冒烟验证
+### 3. 运行 9 项全自动冒烟验证
 
 ```bash
 ./scripts/smoke-verify.sh
@@ -918,14 +876,13 @@ cd __PKG_NAME__
 验证覆盖：
 1. 控制面 `/healthz` 与全局运行态就绪（`runtime.ready=true`），以及 Web UI HTML 托管
 2. 双节点自动注册上线与 `/api/v1/overview` `schedulable_nodes >= 2`
-3. `X-Request-Id` 幂等创建与 `node-a` `epoch-1` 初始派发
+3. `X-Request-Id` 幂等创建 v2.0 Workspace/WorkTask/TaskItem 与 `node-a` `epoch-1` 初始派发
 4. `PAUSE` 无死锁返回 → 异步 Quiesce 版本推进 → `RESUME` 乐观锁恢复
-5. `LIVE_CHECKPOINT` 跨节点热迁移（`node-a -> node-b`，`epoch-2`，保留迁移前/后提交 SHA 与 `artifacts/lineage.txt`）
+5. `LIVE_CHECKPOINT` 跨节点热迁移（`node-a -> node-b`，`epoch-2`，通过 `/context` 验证 `artifacts/lineage.txt`）
 6. 过期 `epoch=1` 状态提交返回 `409 ERR_EPOCH_FENCED` 双层围栏校验
-7. `WARM_PAUSE` 跨节点温迁移（`node-b -> node-a`，`epoch-3` 停靠 `PAUSED`）
+7. `UNBIND` 释放回调度池并重新绑定回 `node-a`
 8. 超大标准输出（>128KB）防管道死锁正常收口 `COMPLETED 100%`
-9. 异常退出（`exit 2`）重试耗尽上报 `FAILED`，以及 `CONTAINER` 类型显式拒绝
-10. 节点 `OFFLINE` 优雅冻结运行中任务为 `PAUSED`，随后恢复节点 `ONLINE`
+9. 异常退出（`exit 2`）上报 `BLOCKED`/`FAILED`，以及节点 `OFFLINE` 优雅冻结运行中工作区为 `PAUSED`
 
 ### 4. Web 工作台人工巡检
 

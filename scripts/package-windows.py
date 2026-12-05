@@ -21,6 +21,14 @@ enabled = true
 [initiators.storage.config]
 database_url = "sqlite://./data/taskflow.db"
 
+[initiators.builtin-git]
+enabled = true
+
+[initiators.builtin-git.config]
+repos_dir = "./data/git-repos"
+keep_recent_epochs = 2
+default_token_ttl_secs = 3600
+
 [modules.node-registry]
 enabled = true
 
@@ -30,6 +38,9 @@ suspect_after_secs = 10
 unreachable_after_secs = 30
 
 [modules.state-ledger]
+enabled = true
+
+[modules.hosting-proxy]
 enabled = true
 
 [modules.migration-orchestrator]
