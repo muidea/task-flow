@@ -65,10 +65,11 @@ struct ParsedSemver {
 }
 
 fn parse_semver(raw: &str) -> Option<ParsedSemver> {
-    let clean = raw.trim().trim_start_matches('v').trim_start_matches('V');
-    let (core, pre) = match clean.split_once('-') {
+    let clean = raw.trim().trim_start_matches(['v', 'V']);
+    let without_build = clean.split('+').next().unwrap_or(clean);
+    let (core, pre) = match without_build.split_once('-') {
         Some((c, p)) => (c, Some(p.to_string())),
-        None => (clean, None),
+        None => (without_build, None),
     };
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
@@ -82,6 +83,31 @@ fn parse_semver(raw: &str) -> Option<ParsedSemver> {
     })
 }
 
+fn parse_numeric_ident(seg: &str) -> Option<u64> {
+    if !seg.is_empty() && seg.bytes().all(|c| c.is_ascii_digit()) {
+        seg.parse::<u64>().ok()
+    } else {
+        None
+    }
+}
+
+fn compare_prerelease(a: &str, b: &str) -> Ordering {
+    let a_parts: Vec<&str> = a.split('.').collect();
+    let b_parts: Vec<&str> = b.split('.').collect();
+    for (pa, pb) in a_parts.iter().zip(b_parts.iter()) {
+        let ord = match (parse_numeric_ident(pa), parse_numeric_ident(pb)) {
+            (Some(na), Some(nb)) => na.cmp(&nb),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => pa.cmp(pb),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a_parts.len().cmp(&b_parts.len())
+}
+
 pub fn compare_semver(a: &str, b: &str) -> Ordering {
     match (parse_semver(a), parse_semver(b)) {
         (Some(pa), Some(pb)) => {
@@ -90,7 +116,7 @@ pub fn compare_semver(a: &str, b: &str) -> Ordering {
                     (None, None) => Ordering::Equal,
                     (None, Some(_)) => Ordering::Greater,
                     (Some(_), None) => Ordering::Less,
-                    (Some(x), Some(y)) => x.cmp(y),
+                    (Some(x), Some(y)) => compare_prerelease(x, y),
                 },
                 other => other,
             }
@@ -823,6 +849,15 @@ mod tests {
         assert!(is_newer_version("0.1.0", "0.2.0"));
         assert!(is_newer_version("v0.1.0", "v0.1.1"));
         assert!(is_newer_version("0.2.0-rc.1", "0.2.0"));
+        assert!(is_newer_version("0.2.0-rc.9", "0.2.0-rc.10"));
+        assert!(is_newer_version("v0.2.0-rc.9", "v0.2.0-rc.11"));
+        assert!(!is_newer_version("0.2.0-rc.10", "0.2.0-rc.9"));
+        assert!(is_newer_version("0.2.0-alpha.1", "0.2.0-alpha.beta"));
+        assert!(is_newer_version("0.2.0-rc.10", "0.2.0-rc.10.1"));
+        assert!(!is_newer_version(
+            "0.2.0-rc.10+build.1",
+            "0.2.0-rc.10+build.2"
+        ));
         assert!(!is_newer_version("0.2.0", "0.2.0"));
         assert!(!is_newer_version("0.2.0", "0.1.9"));
     }
