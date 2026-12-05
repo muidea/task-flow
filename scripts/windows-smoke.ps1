@@ -279,6 +279,17 @@ grace_period_secs = 15
     }
     if (-not $doneOk) {
         if ($lastDetail) {
+            $firstItem = if ($lastDetail.items -and $lastDetail.items.Count -gt 0) { $lastDetail.items[0] } else { $null }
+            Write-Host ("=== Smoke Failure Summary: ws_status={0} ws_err={1} item_status={2} item_err={3} ===" -f `
+                $lastDetail.workspace.status, $lastDetail.workspace.last_error, `
+                $firstItem.status, $firstItem.last_error)
+            try {
+                $rtSnap = Invoke-RestMethod -Uri "$ctrlUrl/api/v1/workspaces/WS-WIN-SMOKE-001/runtime" -TimeoutSec 2
+                Write-Host '=== Last Workspace Runtime ==='
+                Write-Host ($rtSnap | ConvertTo-Json -Depth 6)
+            } catch {
+                Write-Host "=== Workspace Runtime Unavailable: $($_.Exception.Message) ==="
+            }
             Write-Host '=== Last Workspace Detail ==='
             Write-Host ($lastDetail | ConvertTo-Json -Depth 6)
         }

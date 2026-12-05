@@ -199,3 +199,45 @@ async fn pty_driver_echo_suppression_window_expires_without_starving_output() {
         "expected PTY stdout after echo window expiry, got: {collected:?}"
     );
 }
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pty_driver_windows_batch_command_completes_and_exits_cleanly() {
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+    use taskflow_agent_mods::pty_driver::{ProcessHandle, RawProcessOutput, SpawnProcessSpec};
+    use taskflow_proto::ExecutionDriverMode;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (handle, mut rx) = ProcessHandle::spawn(SpawnProcessSpec {
+        command_line: r"mkdir artifacts 2>nul & echo win_smoke_ok>artifacts\win.txt & exit /b 0"
+            .into(),
+        cwd: tmp.path().to_path_buf(),
+        env: BTreeMap::new(),
+        driver_mode: ExecutionDriverMode::PtyConsole,
+        cols: 120,
+        rows: 36,
+    })
+    .await
+    .unwrap();
+
+    assert!(handle.used_pty, "expected Windows ConPTY backend");
+
+    let exit_code = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(ev) = rx.recv().await {
+            if let RawProcessOutput::Exited(code) = ev {
+                return code;
+            }
+        }
+        None
+    })
+    .await
+    .expect("timed out waiting for Windows ConPTY process exit");
+
+    assert_eq!(exit_code, Some(0));
+    let out_file = std::fs::read_to_string(tmp.path().join("artifacts/win.txt")).unwrap();
+    assert!(
+        out_file.contains("win_smoke_ok"),
+        "unexpected artifacts/win.txt content: {out_file:?}"
+    );
+}

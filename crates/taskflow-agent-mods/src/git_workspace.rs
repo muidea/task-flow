@@ -462,7 +462,9 @@ impl GitWorkspaceService {
     ) -> TaskFlowResult<String> {
         let mut cmd = Command::new("git");
         cmd.current_dir(cwd)
+            .stdin(std::process::Stdio::null())
             .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "")
             .env("GCM_INTERACTIVE", "never");
         for (k, v) in extra_env {
             cmd.env(k, v);

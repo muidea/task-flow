@@ -981,6 +981,13 @@ async fn activate_on_target(
             Ok(())
         }
         Err(err) => {
+            tracing::warn!(
+                order_id = %updated_order.order_id,
+                workspace_id = %ws_after.workspace_id,
+                target_node_id = %target_id,
+                error = %err,
+                "activate_on_target failed"
+            );
             let _ = lease
                 .update_migration_phase(
                     &updated_order.order_id,

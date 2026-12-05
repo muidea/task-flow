@@ -1,7 +1,10 @@
+#[cfg(not(windows))]
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+#[cfg(not(windows))]
+use std::io::Read;
 use std::{
     collections::BTreeMap,
-    io::{Read, Write},
+    io::Write,
     path::Path,
     process::Stdio,
     sync::{Arc, Mutex as StdMutex},
@@ -32,10 +35,16 @@ pub struct SpawnProcessSpec {
 }
 
 enum DriverBackend {
+    #[cfg(not(windows))]
     Pty {
         master: Arc<StdMutex<Option<Box<dyn MasterPty + Send>>>>,
         writer: Arc<StdMutex<Option<Box<dyn Write + Send>>>>,
         killer: StdMutex<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
+    },
+    #[cfg(windows)]
+    WinConPty {
+        con: Arc<StdMutex<Option<win_conpty::WinPseudoConsole>>>,
+        writer: Arc<StdMutex<Option<std::fs::File>>>,
     },
     Piped {
         stdin: Mutex<Option<tokio::process::ChildStdin>>,
@@ -59,9 +68,20 @@ impl ProcessHandle {
         let (tx, rx) = mpsc::unbounded_channel();
 
         if spec.driver_mode == ExecutionDriverMode::PtyConsole {
-            match spawn_with_pty(&spec, tx.clone(), suppress_echo_until.clone()) {
+            #[cfg(not(windows))]
+            let pty_res = spawn_with_pty(&spec, tx.clone(), suppress_echo_until.clone());
+            #[cfg(windows)]
+            let pty_res =
+                win_conpty::spawn_with_pty(&spec, tx.clone(), suppress_echo_until.clone());
+
+            match pty_res {
                 Ok(handle) => return Ok((handle, rx)),
                 Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        command = %spec.command_line,
+                        "PTY/ConPTY unavailable; downgrading to Stdio::piped()"
+                    );
                     let _ = tx.send(RawProcessOutput::SystemNote(format!(
                         "PTY/ConPTY unavailable ({err}); downgraded to Stdio::piped()"
                     )));
@@ -85,10 +105,27 @@ impl ProcessHandle {
             }
         }
         match &self.backend {
+            #[cfg(not(windows))]
             DriverBackend::Pty { writer, .. } => {
                 let mut guard = writer
                     .lock()
                     .map_err(|_| TaskFlowError::Internal("pty writer lock poisoned".into()))?;
+                let Some(ref mut w) = *guard else {
+                    return Err(TaskFlowError::Conflict("pty stdin already closed".into()));
+                };
+                w.write_all(bytes)
+                    .map_err(|e| TaskFlowError::Internal(format!("pty write failed: {e}")))?;
+                if close_eof {
+                    let _ = w.write_all(&[0x04]);
+                }
+                let _ = w.flush();
+                Ok(())
+            }
+            #[cfg(windows)]
+            DriverBackend::WinConPty { writer, .. } => {
+                let mut guard = writer
+                    .lock()
+                    .map_err(|_| TaskFlowError::Internal("conpty writer lock poisoned".into()))?;
                 let Some(ref mut w) = *guard else {
                     return Err(TaskFlowError::Conflict("pty stdin already closed".into()));
                 };
@@ -121,6 +158,7 @@ impl ProcessHandle {
 
     pub fn resize(&self, cols: u16, rows: u16) -> TaskFlowResult<()> {
         match &self.backend {
+            #[cfg(not(windows))]
             DriverBackend::Pty { master, .. } => {
                 let guard = master
                     .lock()
@@ -136,13 +174,33 @@ impl ProcessHandle {
                 })
                 .map_err(|e| TaskFlowError::Internal(format!("pty resize failed: {e}")))
             }
+            #[cfg(windows)]
+            DriverBackend::WinConPty { con, .. } => {
+                let guard = con
+                    .lock()
+                    .map_err(|_| TaskFlowError::Internal("conpty lock poisoned".into()))?;
+                let Some(ref c) = *guard else {
+                    return Ok(());
+                };
+                c.resize(cols, rows)
+            }
             DriverBackend::Piped { .. } => Ok(()),
         }
     }
 
     pub async fn interrupt(&self) {
         match &self.backend {
+            #[cfg(not(windows))]
             DriverBackend::Pty { writer, .. } => {
+                if let Ok(mut guard) = writer.lock() {
+                    if let Some(ref mut w) = *guard {
+                        let _ = w.write_all(&[0x03]);
+                        let _ = w.flush();
+                    }
+                }
+            }
+            #[cfg(windows)]
+            DriverBackend::WinConPty { writer, .. } => {
                 if let Ok(mut guard) = writer.lock() {
                     if let Some(ref mut w) = *guard {
                         let _ = w.write_all(&[0x03]);
@@ -159,6 +217,7 @@ impl ProcessHandle {
     }
 
     pub async fn terminate_tree(&self) {
+        #[cfg(not(windows))]
         if let DriverBackend::Pty { killer, .. } = &self.backend {
             if let Ok(mut k) = killer.lock() {
                 let _ = k.kill();
@@ -172,6 +231,26 @@ impl ProcessHandle {
     }
 }
 
+fn should_suppress_echo(echo_flag: &StdMutex<Option<Instant>>, chunk: &[u8]) -> bool {
+    echo_flag
+        .lock()
+        .ok()
+        .and_then(|mut g| {
+            if let Some(deadline) = *g {
+                if Instant::now() <= deadline {
+                    if chunk.contains(&b'\n') || chunk.contains(&b'\r') {
+                        *g = None;
+                    }
+                    return Some(true);
+                }
+                *g = None;
+            }
+            None
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
 fn spawn_with_pty(
     spec: &SpawnProcessSpec,
     tx: mpsc::UnboundedSender<RawProcessOutput>,
@@ -195,8 +274,6 @@ fn spawn_with_pty(
     drop(pair.slave);
 
     let pid = child.process_id();
-    #[cfg(windows)]
-    let job_guard = pid.and_then(JobObjectGuard::attach_pid);
 
     let mut reader = pair
         .master
@@ -217,23 +294,7 @@ fn spawn_with_pty(
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let suppressing = echo_flag
-                        .lock()
-                        .ok()
-                        .and_then(|mut g| {
-                            if let Some(deadline) = *g {
-                                if Instant::now() <= deadline {
-                                    if buf[..n].contains(&b'\n') || buf[..n].contains(&b'\r') {
-                                        *g = None;
-                                    }
-                                    return Some(true);
-                                }
-                                *g = None;
-                            }
-                            None
-                        })
-                        .unwrap_or(false);
-                    if !suppressing {
+                    if !should_suppress_echo(&echo_flag, &buf[..n]) {
                         let _ = tx_read.send(RawProcessOutput::Chunk(
                             OutputStreamChannel::Stdout,
                             buf[..n].to_vec(),
@@ -252,23 +313,12 @@ fn spawn_with_pty(
     let writer_wait = writer_shared.clone();
     std::thread::spawn(move || {
         let code = child.wait().ok().map(|st| st.exit_code() as i32);
-        // On Windows ConPTY, reader.read() does not observe EOF while the
-        // master/writer handles stay alive in ProcessHandle; close them if the
-        // reader does not naturally finish, then drain any flushed bytes.
-        let initial_wait = if cfg!(windows) {
-            Duration::from_millis(150)
-        } else {
-            Duration::from_secs(2)
-        };
-        if read_done_rx.recv_timeout(initial_wait).is_err() {
+        if read_done_rx.recv_timeout(Duration::from_secs(2)).is_err() {
             if let Ok(mut wg) = writer_wait.lock() {
                 let _ = wg.take();
             }
             if let Ok(mut mg) = master_wait.lock() {
                 let _ = mg.take();
-            }
-            if cfg!(windows) {
-                let _ = read_done_rx.recv_timeout(Duration::from_secs(2));
             }
         }
         let _ = tx.send(RawProcessOutput::Exited(code));
@@ -283,9 +333,483 @@ fn spawn_with_pty(
             writer: writer_shared,
             killer: StdMutex::new(killer),
         },
-        #[cfg(windows)]
-        _job_guard: job_guard,
     })
+}
+
+#[cfg(windows)]
+mod win_conpty {
+    use super::{
+        DriverBackend, JobObjectGuard, ProcessHandle, RawProcessOutput, SpawnProcessSpec,
+        should_suppress_echo,
+    };
+    use std::{
+        collections::BTreeMap,
+        ffi::{OsString, c_void},
+        io::Read,
+        os::windows::ffi::OsStrExt,
+        os::windows::io::FromRawHandle,
+        ptr::{null, null_mut},
+        sync::{Arc, Mutex as StdMutex},
+        time::{Duration, Instant},
+    };
+    use taskflow_proto::{OutputStreamChannel, TaskFlowError, TaskFlowResult};
+    use tokio::sync::mpsc;
+
+    type Hpcon = isize;
+    type CreatePseudoConsoleFn =
+        unsafe extern "system" fn(Coord, isize, isize, u32, *mut Hpcon) -> i32;
+    type ResizePseudoConsoleFn = unsafe extern "system" fn(Hpcon, Coord) -> i32;
+    type ClosePseudoConsoleFn = unsafe extern "system" fn(Hpcon);
+
+    const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
+    const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+    const INVALID_HANDLE_VALUE: isize = -1;
+    const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+    const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    const STILL_ACTIVE: u32 = 259;
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct Coord {
+        x: i16,
+        y: i16,
+    }
+
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: u32,
+        dw_y: u32,
+        dw_x_size: u32,
+        dw_y_size: u32,
+        dw_x_count_chars: u32,
+        dw_y_count_chars: u32,
+        dw_fill_attribute: u32,
+        dw_flags: u32,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: isize,
+        h_std_output: isize,
+        h_std_error: isize,
+    }
+
+    #[repr(C)]
+    struct StartupInfoExW {
+        startup_info: StartupInfoW,
+        lp_attribute_list: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct ProcessInformation {
+        h_process: isize,
+        h_thread: isize,
+        dw_process_id: u32,
+        dw_thread_id: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
+        fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *const c_void;
+        fn CreatePipe(
+            h_read_pipe: *mut isize,
+            h_write_pipe: *mut isize,
+            lp_pipe_attributes: *const c_void,
+            n_size: u32,
+        ) -> i32;
+        fn InitializeProcThreadAttributeList(
+            lp_attribute_list: *mut c_void,
+            dw_attribute_count: u32,
+            dw_flags: u32,
+            lp_size: *mut usize,
+        ) -> i32;
+        fn UpdateProcThreadAttribute(
+            lp_attribute_list: *mut c_void,
+            dw_flags: u32,
+            attribute: usize,
+            lp_value: *mut c_void,
+            cb_size: usize,
+            lp_previous_value: *mut c_void,
+            lp_return_size: *mut usize,
+        ) -> i32;
+        fn DeleteProcThreadAttributeList(lp_attribute_list: *mut c_void);
+        fn CreateProcessW(
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *const c_void,
+            lp_thread_attributes: *const c_void,
+            b_inherit_handles: i32,
+            dw_creation_flags: u32,
+            lp_environment: *const c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *mut StartupInfoW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> i32;
+        fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+        fn GetExitCodeProcess(h_process: isize, lp_exit_code: *mut u32) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    struct ConPtyApis {
+        create: CreatePseudoConsoleFn,
+        resize: ResizePseudoConsoleFn,
+        close: ClosePseudoConsoleFn,
+    }
+
+    fn load_conpty_apis() -> Result<ConPtyApis, String> {
+        let kernel32_w: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
+        let module = unsafe { GetModuleHandleW(kernel32_w.as_ptr()) };
+        if module == 0 {
+            return Err("kernel32.dll handle unavailable".into());
+        }
+
+        let create_ptr = unsafe { GetProcAddress(module, b"CreatePseudoConsole\0".as_ptr()) };
+        let resize_ptr = unsafe { GetProcAddress(module, b"ResizePseudoConsole\0".as_ptr()) };
+        let close_ptr = unsafe { GetProcAddress(module, b"ClosePseudoConsole\0".as_ptr()) };
+        if create_ptr.is_null() || resize_ptr.is_null() || close_ptr.is_null() {
+            return Err("ConPTY APIs not exported by kernel32.dll".into());
+        }
+
+        unsafe {
+            Ok(ConPtyApis {
+                create: std::mem::transmute::<*const c_void, CreatePseudoConsoleFn>(create_ptr),
+                resize: std::mem::transmute::<*const c_void, ResizePseudoConsoleFn>(resize_ptr),
+                close: std::mem::transmute::<*const c_void, ClosePseudoConsoleFn>(close_ptr),
+            })
+        }
+    }
+
+    pub(super) struct WinPseudoConsole {
+        hpc: Hpcon,
+        resize_fn: ResizePseudoConsoleFn,
+        close_fn: ClosePseudoConsoleFn,
+    }
+
+    impl WinPseudoConsole {
+        pub(super) fn resize(&self, cols: u16, rows: u16) -> TaskFlowResult<()> {
+            let size = Coord {
+                x: cols.clamp(20, i16::MAX as u16) as i16,
+                y: rows.clamp(4, i16::MAX as u16) as i16,
+            };
+            let hr = unsafe { (self.resize_fn)(self.hpc, size) };
+            if hr != 0 {
+                return Err(TaskFlowError::Internal(format!(
+                    "ResizePseudoConsole failed: HRESULT 0x{:08x}",
+                    hr as u32
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for WinPseudoConsole {
+        fn drop(&mut self) {
+            if self.hpc != 0 {
+                unsafe { (self.close_fn)(self.hpc) };
+                self.hpc = 0;
+            }
+        }
+    }
+
+    struct OwnedWinHandle(isize);
+
+    impl OwnedWinHandle {
+        fn raw(&self) -> isize {
+            self.0
+        }
+
+        fn into_raw(mut self) -> isize {
+            let raw = self.0;
+            self.0 = 0;
+            raw
+        }
+    }
+
+    impl Drop for OwnedWinHandle {
+        fn drop(&mut self) {
+            if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE {
+                unsafe { CloseHandle(self.0) };
+                self.0 = 0;
+            }
+        }
+    }
+
+    struct ProcThreadAttrList {
+        buf: Vec<usize>,
+        initialized: bool,
+    }
+
+    impl ProcThreadAttrList {
+        fn with_pseudoconsole(hpc: Hpcon) -> Result<Self, String> {
+            let mut bytes_required: usize = 0;
+            unsafe {
+                InitializeProcThreadAttributeList(null_mut(), 1, 0, &raw mut bytes_required);
+            }
+            if bytes_required == 0 {
+                return Err(format!(
+                    "InitializeProcThreadAttributeList size query failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let words = bytes_required.div_ceil(std::mem::size_of::<usize>());
+            let mut buf = vec![0usize; words];
+            let list_ptr = buf.as_mut_ptr().cast::<c_void>();
+            let ok_init = unsafe {
+                InitializeProcThreadAttributeList(list_ptr, 1, 0, &raw mut bytes_required)
+            };
+            if ok_init == 0 {
+                return Err(format!(
+                    "InitializeProcThreadAttributeList failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let mut list = Self {
+                buf,
+                initialized: true,
+            };
+            let ok_upd = unsafe {
+                UpdateProcThreadAttribute(
+                    list.as_mut_ptr(),
+                    0,
+                    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                    hpc as *mut c_void,
+                    std::mem::size_of::<Hpcon>(),
+                    null_mut(),
+                    null_mut(),
+                )
+            };
+            if ok_upd == 0 {
+                return Err(format!(
+                    "UpdateProcThreadAttribute failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(list)
+        }
+
+        fn as_mut_ptr(&mut self) -> *mut c_void {
+            self.buf.as_mut_ptr().cast::<c_void>()
+        }
+    }
+
+    impl Drop for ProcThreadAttrList {
+        fn drop(&mut self) {
+            if self.initialized {
+                unsafe { DeleteProcThreadAttributeList(self.as_mut_ptr()) };
+                self.initialized = false;
+            }
+        }
+    }
+
+    fn create_pipe_pair() -> Result<(OwnedWinHandle, OwnedWinHandle), String> {
+        let mut read_h: isize = 0;
+        let mut write_h: isize = 0;
+        let ok = unsafe { CreatePipe(&raw mut read_h, &raw mut write_h, null(), 0) };
+        if ok == 0 {
+            return Err(format!(
+                "CreatePipe failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok((OwnedWinHandle(read_h), OwnedWinHandle(write_h)))
+    }
+
+    fn build_cmd_cmdline(command_line: &str) -> Vec<u16> {
+        let comspec = std::env::var_os("COMSPEC")
+            .or_else(|| std::env::var_os("ComSpec"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| OsString::from("cmd.exe"));
+        let comspec_str = comspec.to_string_lossy();
+        let trimmed = comspec_str.trim();
+        let quoted_comspec =
+            if trimmed.contains(' ') && !(trimmed.starts_with('"') && trimmed.ends_with('"')) {
+                format!("\"{trimmed}\"")
+            } else {
+                trimmed.to_string()
+            };
+        let full = format!("{quoted_comspec} /S /C \"{command_line}\"");
+        let mut wide: Vec<u16> = full.encode_utf16().collect();
+        wide.push(0);
+        wide
+    }
+
+    fn build_unicode_env_block(extra: &BTreeMap<String, String>) -> Vec<u16> {
+        let mut merged: BTreeMap<String, (OsString, OsString)> = BTreeMap::new();
+        for (k, v) in std::env::vars_os() {
+            let fold = k.to_string_lossy().to_ascii_uppercase();
+            merged.insert(fold, (k, v));
+        }
+        for (k, v) in extra {
+            let fold = k.to_ascii_uppercase();
+            merged.insert(fold, (OsString::from(k), OsString::from(v)));
+        }
+
+        let mut block = Vec::new();
+        for (k, v) in merged.into_values() {
+            block.extend(k.encode_wide());
+            block.push(b'=' as u16);
+            block.extend(v.encode_wide());
+            block.push(0);
+        }
+        if block.is_empty() {
+            block.push(0);
+        }
+        block.push(0);
+        block
+    }
+
+    pub(super) fn spawn_with_pty(
+        spec: &SpawnProcessSpec,
+        tx: mpsc::UnboundedSender<RawProcessOutput>,
+        suppress_echo_until: Arc<StdMutex<Option<Instant>>>,
+    ) -> Result<ProcessHandle, String> {
+        let apis = load_conpty_apis()?;
+        let (in_read, in_write) = create_pipe_pair()?;
+        let (out_read, out_write) = create_pipe_pair()?;
+
+        let size = Coord {
+            x: spec.cols.clamp(80, i16::MAX as u16) as i16,
+            y: spec.rows.clamp(24, i16::MAX as u16) as i16,
+        };
+        let mut hpc: Hpcon = 0;
+        // dwFlags = 0 avoids PSEUDOCONSOLE_INHERIT_CURSOR (ESC[6n] DSR stall in headless services).
+        let hr = unsafe { (apis.create)(size, in_read.raw(), out_write.raw(), 0, &raw mut hpc) };
+        if hr != 0 || hpc == 0 {
+            return Err(format!(
+                "CreatePseudoConsole failed: HRESULT 0x{:08x}",
+                hr as u32
+            ));
+        }
+
+        let con = WinPseudoConsole {
+            hpc,
+            resize_fn: apis.resize,
+            close_fn: apis.close,
+        };
+        // Close parent copies of the ConPTY-side pipe ends immediately.
+        drop(in_read);
+        drop(out_write);
+
+        let mut attr_list = ProcThreadAttrList::with_pseudoconsole(con.hpc)?;
+        let mut si: StartupInfoExW = unsafe { std::mem::zeroed() };
+        si.startup_info.cb = std::mem::size_of::<StartupInfoExW>() as u32;
+        si.startup_info.dw_flags = STARTF_USESTDHANDLES;
+        si.startup_info.h_std_input = INVALID_HANDLE_VALUE;
+        si.startup_info.h_std_output = INVALID_HANDLE_VALUE;
+        si.startup_info.h_std_error = INVALID_HANDLE_VALUE;
+        si.lp_attribute_list = attr_list.as_mut_ptr();
+
+        let mut cmdline = build_cmd_cmdline(&spec.command_line);
+        let env_block = build_unicode_env_block(&spec.env);
+        let cwd_norm = spec.cwd.to_string_lossy().replace('/', "\\");
+        let mut cwd_wide: Vec<u16> = cwd_norm.encode_utf16().collect();
+        cwd_wide.push(0);
+
+        let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
+        let ok_spawn = unsafe {
+            CreateProcessW(
+                null(),
+                cmdline.as_mut_ptr(),
+                null(),
+                null(),
+                0,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                env_block.as_ptr().cast::<c_void>(),
+                cwd_wide.as_ptr(),
+                &raw mut si.startup_info,
+                &raw mut pi,
+            )
+        };
+        if ok_spawn == 0 {
+            return Err(format!(
+                "CreateProcessW in {:?} failed: {}",
+                spec.cwd,
+                std::io::Error::last_os_error()
+            ));
+        }
+
+        if pi.h_thread != 0 {
+            unsafe { CloseHandle(pi.h_thread) };
+        }
+        let proc_handle = pi.h_process;
+        let pid = (pi.dw_process_id != 0).then_some(pi.dw_process_id);
+        let job_guard = pid.and_then(JobObjectGuard::attach_pid);
+
+        let mut reader =
+            unsafe { std::fs::File::from_raw_handle(out_read.into_raw() as *mut c_void) };
+        let writer = unsafe { std::fs::File::from_raw_handle(in_write.into_raw() as *mut c_void) };
+
+        let (read_done_tx, read_done_rx) = std::sync::mpsc::channel::<()>();
+        let tx_read = tx.clone();
+        let echo_flag = suppress_echo_until.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if !should_suppress_echo(&echo_flag, &buf[..n]) {
+                            let _ = tx_read.send(RawProcessOutput::Chunk(
+                                OutputStreamChannel::Stdout,
+                                buf[..n].to_vec(),
+                            ));
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = read_done_tx.send(());
+        });
+
+        let con_shared = Arc::new(StdMutex::new(Some(con)));
+        let writer_shared = Arc::new(StdMutex::new(Some(writer)));
+        let con_wait = con_shared.clone();
+        let writer_wait = writer_shared.clone();
+        std::thread::spawn(move || {
+            let exit_code = unsafe {
+                WaitForSingleObject(proc_handle, INFINITE);
+                let mut status: u32 = 0;
+                let ok_exit = GetExitCodeProcess(proc_handle, &raw mut status);
+                let _ = CloseHandle(proc_handle);
+                if ok_exit != 0 && status != STILL_ACTIVE {
+                    Some(status as i32)
+                } else {
+                    None
+                }
+            };
+            if read_done_rx
+                .recv_timeout(Duration::from_millis(150))
+                .is_err()
+            {
+                if let Ok(mut wg) = writer_wait.lock() {
+                    let _ = wg.take();
+                }
+                if let Ok(mut cg) = con_wait.lock() {
+                    if let Some(con) = cg.take() {
+                        std::thread::spawn(move || drop(con));
+                    }
+                }
+                let _ = read_done_rx.recv_timeout(Duration::from_secs(1));
+            }
+            let _ = tx.send(RawProcessOutput::Exited(exit_code));
+        });
+
+        Ok(ProcessHandle {
+            pid,
+            used_pty: true,
+            suppress_echo_until,
+            backend: DriverBackend::WinConPty {
+                con: con_shared,
+                writer: writer_shared,
+            },
+            _job_guard: job_guard,
+        })
+    }
 }
 
 fn spawn_piped(
@@ -382,23 +906,14 @@ fn spawn_piped(
     })
 }
 
+#[cfg(not(windows))]
 fn build_pty_command(
     command_line: &str,
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> CommandBuilder {
-    #[cfg(windows)]
-    let mut cmd = {
-        let mut c = CommandBuilder::new("cmd");
-        c.args(["/C", command_line]);
-        c
-    };
-    #[cfg(not(windows))]
-    let mut cmd = {
-        let mut c = CommandBuilder::new("sh");
-        c.args(["-c", command_line]);
-        c
-    };
+    let mut cmd = CommandBuilder::new("sh");
+    cmd.args(["-c", command_line]);
     cmd.cwd(cwd);
     for (k, v) in env {
         cmd.env(k, v);

@@ -1053,6 +1053,16 @@ async fn spawn_item_into_runtime(
     })
     .await?;
     let pid = process.pid;
+    let used_pty = process.used_pty;
+    tracing::info!(
+        workspace_id = %guard.workspace_id,
+        epoch = guard.epoch,
+        item_id = %item.item_id,
+        driver_mode = ?item.driver_mode,
+        used_pty,
+        pid = ?pid,
+        "spawned workspace item process"
+    );
     let process = Arc::new(process);
 
     let (stop_tx, mut stop_rx) = oneshot::channel::<StopReason>();
@@ -1289,6 +1299,14 @@ async fn spawn_item_into_runtime(
                 Some(format!("item process exited with code {:?}", exit_code)),
             )
         };
+        tracing::info!(
+            workspace_id = %ws_id,
+            epoch,
+            item_id = %item.item_id,
+            exit_code = ?exit_code,
+            item_status = ?item_status,
+            "workspace item process exited"
+        );
 
         let completed_outcome_ref = if let Some(ref outcome_doc) = outcome_val {
             GitWorkspaceService::write_task_outcome_atomic(
@@ -1380,7 +1398,7 @@ async fn spawn_item_into_runtime(
             let cursor = g.session_cursor.clone();
             drop(g);
 
-            let _ = post_workspace_state_commit(
+            if let Err(err) = post_workspace_state_commit(
                 &http,
                 &config,
                 &ws_id,
@@ -1397,12 +1415,28 @@ async fn spawn_item_into_runtime(
                 outcome_val,
                 item_err,
             )
-            .await;
+            .await
+            {
+                tracing::warn!(
+                    workspace_id = %ws_id,
+                    epoch,
+                    item_id = %item.item_id,
+                    error = %err,
+                    "post_workspace_state_commit failed after item exit"
+                );
+            }
         } else if let Err(e) = checkpoint_res {
+            tracing::warn!(
+                workspace_id = %ws_id,
+                epoch,
+                item_id = %item.item_id,
+                error = %e,
+                "checkpoint_push failed after item exit"
+            );
             ring.lock()
                 .unwrap()
                 .push_system_note(format!("checkpoint_push failed: {e}"));
-            let _ = post_workspace_status_report(
+            if let Err(report_err) = post_workspace_status_report(
                 &http,
                 &config,
                 &ws_id,
@@ -1420,7 +1454,16 @@ async fn spawn_item_into_runtime(
                     disk_quota_exceeded: matches!(e, TaskFlowError::InsufficientDisk(_)),
                 },
             )
-            .await;
+            .await
+            {
+                tracing::warn!(
+                    workspace_id = %ws_id,
+                    epoch,
+                    item_id = %item.item_id,
+                    error = %report_err,
+                    "post_workspace_status_report failed after checkpoint_push error"
+                );
+            }
         }
 
         let _ = hub.publish(
