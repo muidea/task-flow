@@ -1044,3 +1044,109 @@ async fn delete_workspace_rejects_active_migration_in_prefetch_phase() {
     .unwrap();
     repo.delete_workspace(&ws.workspace_id).await.unwrap();
 }
+
+#[tokio::test]
+async fn heartbeat_completes_activating_migration_even_after_fast_workspace_completion() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-fast".into()),
+        name: "Fast Node".into(),
+        endpoint: "http://127.0.0.1:8081".into(),
+        zone: "AZ-A".into(),
+        capability_tags: vec!["Process".into()],
+        max_slots: 4,
+        disk_total_mb: 8192,
+        disk_used_mb: 0,
+        host_info: None,
+    })
+    .await
+    .unwrap();
+
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-FAST-DONE".into()),
+                name: "FastDone".into(),
+                owner_group: "ops".into(),
+                common_goal: "Finish before heartbeat".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P1,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                assigned_node_id: None,
+                seed_files: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let order = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-fast".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "admin".into(),
+                reason: "dispatch".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    let (ws_after, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &order.order_id,
+            Some("n-fast"),
+            WorkspaceStatus::Active,
+        )
+        .await
+        .unwrap();
+    let tok = ws_after.instance_token.clone().unwrap();
+
+    // Fast item finishes and marks workspace COMPLETED before target heartbeat arrives.
+    repo.set_workspace_status(&ws.workspace_id, WorkspaceStatus::Completed, None)
+        .await
+        .unwrap();
+
+    let hb = repo
+        .record_heartbeat(
+            "n-fast",
+            NodeHeartbeatRequest {
+                report_seq: 1,
+                cpu_usage_pct: 5.0,
+                mem_usage_pct: 10.0,
+                disk_total_mb: 8192,
+                disk_used_mb: 100,
+                hosted_workspaces: vec![HostedWorkspaceReport {
+                    workspace_id: ws.workspace_id.clone(),
+                    epoch: ws_after.current_epoch,
+                    instance_token: tok,
+                    status: WorkspaceStatus::Completed,
+                    active_item_id: None,
+                    local_context_revision: 1,
+                    local_head_sha: None,
+                }],
+                host_info: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        hb.response.completed_migrations,
+        vec![order.order_id.clone()]
+    );
+    assert_eq!(
+        hb.response.fenced_workspace_ids,
+        vec![ws.workspace_id.clone()]
+    );
+    let updated_order = repo.get_migration(&order.order_id).await.unwrap();
+    assert_eq!(updated_order.phase, MigrationPhase::Succeeded);
+}

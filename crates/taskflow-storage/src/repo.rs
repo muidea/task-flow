@@ -958,47 +958,50 @@ impl TaskFlowRepo {
                 continue;
             };
 
-            let valid_owner = assigned_node.as_deref() == Some(node_id)
+            let owner_match = assigned_node.as_deref() == Some(node_id)
                 && current_epoch == report.epoch
-                && instance_token.as_deref() == Some(report.instance_token.as_str())
-                && !matches!(status.as_str(), "UNBOUND" | "PAUSED" | "COMPLETED");
+                && instance_token.as_deref() == Some(report.instance_token.as_str());
 
-            if !valid_owner {
-                fenced_workspace_ids.push(report.workspace_id.clone());
-                continue;
-            }
-
-            let active_order: Option<(String, Option<String>, i64)> = sqlx::query_as(
-                r#"
-                SELECT order_id, source_node_id, from_epoch
-                FROM migration_orders
-                WHERE workspace_id = ? AND target_node_id = ? AND to_epoch = ? AND phase = 'ACTIVATING_TARGET'
-                "#,
-            )
-            .bind(&report.workspace_id)
-            .bind(node_id)
-            .bind(report.epoch)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db_err)?;
-
-            if let Some((order_id, source_node_id, from_epoch)) = active_order {
-                sqlx::query(
-                    "UPDATE migration_orders SET phase = 'SUCCEEDED', finished_at = ? WHERE order_id = ?",
+            if owner_match {
+                let active_order: Option<(String, Option<String>, i64)> = sqlx::query_as(
+                    r#"
+                    SELECT order_id, source_node_id, from_epoch
+                    FROM migration_orders
+                    WHERE workspace_id = ? AND target_node_id = ? AND to_epoch = ? AND phase = 'ACTIVATING_TARGET'
+                    "#,
                 )
-                .bind(&now)
-                .bind(&order_id)
-                .execute(&mut *tx)
+                .bind(&report.workspace_id)
+                .bind(node_id)
+                .bind(report.epoch)
+                .fetch_optional(&mut *tx)
                 .await
                 .map_err(db_err)?;
 
-                completed_migrations.push(order_id.clone());
-                gc_targets.push(CompletedMigrationGc {
-                    order_id,
-                    workspace_id: report.workspace_id.clone(),
-                    source_node_id,
-                    from_epoch,
-                });
+                if let Some((order_id, source_node_id, from_epoch)) = active_order {
+                    sqlx::query(
+                        "UPDATE migration_orders SET phase = 'SUCCEEDED', finished_at = ? WHERE order_id = ?",
+                    )
+                    .bind(&now)
+                    .bind(&order_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+
+                    completed_migrations.push(order_id.clone());
+                    gc_targets.push(CompletedMigrationGc {
+                        order_id,
+                        workspace_id: report.workspace_id.clone(),
+                        source_node_id,
+                        from_epoch,
+                    });
+                }
+            }
+
+            let valid_owner =
+                owner_match && !matches!(status.as_str(), "UNBOUND" | "PAUSED" | "COMPLETED");
+            if !valid_owner {
+                fenced_workspace_ids.push(report.workspace_id.clone());
+                continue;
             }
         }
 

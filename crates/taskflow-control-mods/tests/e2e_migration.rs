@@ -303,6 +303,8 @@ async fn wait_migration_succeeded(
     bearer: Option<&str>,
     order_id: &str,
 ) -> MigrationOrder {
+    let mut last_phase: Option<MigrationPhase> = None;
+    let mut last_err: Option<String> = None;
     for _ in 0..80 {
         let mut req = client.get(format!("{control_url}/api/v1/migrations/{order_id}"));
         if let Some(tok) = bearer {
@@ -311,6 +313,8 @@ async fn wait_migration_succeeded(
         if let Ok(resp) = req.send().await {
             if resp.status().is_success() {
                 if let Ok(order) = resp.json::<MigrationOrder>().await {
+                    last_phase = Some(order.phase);
+                    last_err = order.error_detail.clone();
                     match order.phase {
                         MigrationPhase::Succeeded => return order,
                         MigrationPhase::Failed | MigrationPhase::RolledBack => {
@@ -326,7 +330,9 @@ async fn wait_migration_succeeded(
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
-    panic!("migration {order_id} did not reach SUCCEEDED in time");
+    panic!(
+        "migration {order_id} did not reach SUCCEEDED in time (last_phase={last_phase:?}, last_error={last_err:?})"
+    );
 }
 
 async fn create_ws_with_single_item(
