@@ -204,6 +204,7 @@ function Invoke-DirectDownloadWithSha([string]$Uri, [string]$OutFile, [int]$Time
     $req = [System.Net.HttpWebRequest]::Create($Uri)
     $req.Method = 'GET'
     $req.Timeout = $TimeoutMs
+    $req.ReadWriteTimeout = $TimeoutMs
     $req.Proxy = (Get-ControlRequestProxy $Uri)
     $resp = $req.GetResponse()
     try {
@@ -514,7 +515,7 @@ try {
                 }
             }
             Write-Host "[install] Fetching taskflow-agent from Control: $ctrlPkgUrl"
-            $hdrSha = Invoke-DirectDownloadWithSha $ctrlPkgUrl $ctrlExe 120000
+            $hdrSha = Invoke-DirectDownloadWithSha $ctrlPkgUrl $ctrlExe 300000
             if ([string]::IsNullOrWhiteSpace($hdrSha)) {
                 throw 'Control package response missing X-TaskFlow-Sha256 header.'
             }

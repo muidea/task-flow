@@ -191,6 +191,7 @@ parse_win_proxy_server() {
 }
 
 detect_system_proxy() {
+  local target_url="${1:-https://api.github.com/}"
   local k v norm
   for k in HTTPS_PROXY https_proxy HTTP_PROXY http_proxy ALL_PROXY all_proxy; do
     v="${!k:-}"
@@ -258,33 +259,52 @@ detect_system_proxy() {
   fi
 
   if [[ "${IS_WSL:-0}" -eq 1 && -x /mnt/c/Windows/System32/reg.exe ]]; then
-    local reg_out penable pserver
+    local reg_out penable pserver pac_url ps_raw wsl_norm=""
     reg_out="$(/mnt/c/Windows/System32/reg.exe query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings' 2>/dev/null | tr -d '\r' || true)"
     penable="$(printf '%s\n' "${reg_out}" | awk '$1=="ProxyEnable"{print tolower($3); exit}' || true)"
     if [[ "${penable}" == "0x1" || "${penable}" == "1" ]]; then
       pserver="$(printf '%s\n' "${reg_out}" | awk '$1=="ProxyServer"{ $1=""; $2=""; sub(/^[[:space:]]+/, ""); print; exit }' || true)"
-      if norm="$(parse_win_proxy_server "${pserver}" 2>/dev/null)"; then
-        local hp host port gw
-        hp="${norm#*://}"
-        hp="${hp##*@}"
-        hp="${hp%%/*}"
+      wsl_norm="$(parse_win_proxy_server "${pserver}" 2>/dev/null || true)"
+    fi
+    if [[ -z "${wsl_norm}" ]]; then
+      pac_url="$(printf '%s\n' "${reg_out}" | awk '$1=="AutoConfigURL"{ $1=""; $2=""; sub(/^[[:space:]]+/, ""); print; exit }' || true)"
+      if [[ -n "${pac_url}" && -x /mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe ]]; then
+        ps_raw="$(WSLENV="${WSLENV:+${WSLENV}:}TF_TARGET_URL" TF_TARGET_URL="${target_url}" /mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -NonInteractive -Command 'try { $u=[Uri]$env:TF_TARGET_URL; $p=[System.Net.WebRequest]::GetSystemWebProxy(); if ($p -and -not $p.IsBypassed($u)) { $pu=$p.GetProxy($u); if ($pu -and $pu.AbsoluteUri -ne $u.AbsoluteUri) { Write-Output $pu.AbsoluteUri } } } catch {}' 2>/dev/null | tr -d '\r' | head -n1 || true)"
+        wsl_norm="$(normalize_http_proxy "${ps_raw}" 2>/dev/null || true)"
+      fi
+    fi
+    if [[ -n "${wsl_norm}" ]]; then
+      local hp host port gw
+      hp="${wsl_norm#*://}"
+      hp="${hp##*@}"
+      hp="${hp%%/*}"
+      if [[ "${hp}" == \[*\]* ]]; then
+        host="${hp#\[}"
+        host="${host%%\]*}"
+        port="${hp#*\]:}"
+        [[ "${port}" != "${hp}" && -n "${port}" ]] || port="8080"
+      else
         host="${hp%%:*}"
         port="${hp##*:}"
         if [[ "${port}" == "${hp}" || -z "${port}" ]]; then port="8080"; fi
-        if [[ "${host}" == "127.0.0.1" || "${host}" == "localhost" ]]; then
-          if tcp_port_reachable "127.0.0.1" "${port}"; then
-            printf 'http://127.0.0.1:%s' "${port}"
-            return 0
-          fi
-          gw="$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}' || true)"
-          if [[ -n "${gw}" ]] && tcp_port_reachable "${gw}" "${port}"; then
-            printf 'http://%s:%s' "${gw}" "${port}"
-            return 0
-          fi
-        else
-          printf '%s' "${norm}"
+      fi
+      if [[ "${host}" == "127.0.0.1" || "${host}" == "localhost" || "${host}" == "::1" ]]; then
+        if tcp_port_reachable "127.0.0.1" "${port}"; then
+          printf 'http://127.0.0.1:%s' "${port}"
           return 0
         fi
+        if tcp_port_reachable "::1" "${port}"; then
+          printf 'http://[::1]:%s' "${port}"
+          return 0
+        fi
+        gw="$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}' || true)"
+        if [[ -n "${gw}" ]] && tcp_port_reachable "${gw}" "${port}"; then
+          printf 'http://%s:%s' "${gw}" "${port}"
+          return 0
+        fi
+      else
+        printf '%s' "${wsl_norm}"
+        return 0
       fi
     fi
   fi
@@ -344,8 +364,8 @@ is_local_or_private_url() {
 curl_control() {
   if is_local_or_private_url "${CONTROL_URL}"; then
     curl --noproxy '*' "$@"
-  elif [[ -n "${EFFECTIVE_PROXY:-}" ]]; then
-    curl --proxy "${EFFECTIVE_PROXY}" "$@"
+  elif [[ -n "${CONTROL_PROXY:-}" ]]; then
+    curl --proxy "${CONTROL_PROXY}" "$@"
   else
     curl "$@"
   fi
@@ -747,7 +767,7 @@ CONTROL_URL="${CONTROL_URL%/}"
 PROXY_RESOLVED=0
 EFFECTIVE_PROXY=""
 AUTO_DETECTED_PROXY=0
-PROXY_LOGGED=0
+CONTROL_PROXY=""
 
 ensure_effective_proxy() {
   if [[ "${PROXY_RESOLVED}" -eq 1 ]]; then
@@ -757,7 +777,7 @@ ensure_effective_proxy() {
   if [[ -n "${PROXY_URL}" ]]; then
     EFFECTIVE_PROXY="$(normalize_http_proxy "${PROXY_URL}" || printf '%s' "${PROXY_URL}")"
   else
-    EFFECTIVE_PROXY="$(detect_system_proxy || true)"
+    EFFECTIVE_PROXY="$(detect_system_proxy "https://api.github.com/" || true)"
     if [[ -n "${EFFECTIVE_PROXY}" ]]; then
       AUTO_DETECTED_PROXY=1
     fi
@@ -765,10 +785,13 @@ ensure_effective_proxy() {
 }
 
 if ! is_local_or_private_url "${CONTROL_URL}"; then
-  ensure_effective_proxy
-  if [[ "${AUTO_DETECTED_PROXY}" -eq 1 && -n "${EFFECTIVE_PROXY}" ]]; then
-    echo "[install] Auto-detected host system proxy for external Control: ${EFFECTIVE_PROXY}"
-    PROXY_LOGGED=1
+  if [[ -n "${PROXY_URL}" ]]; then
+    CONTROL_PROXY="$(normalize_http_proxy "${PROXY_URL}" || printf '%s' "${PROXY_URL}")"
+  else
+    CONTROL_PROXY="$(detect_system_proxy "${CONTROL_URL}" || true)"
+    if [[ -n "${CONTROL_PROXY}" ]]; then
+      echo "[install] Auto-detected host system proxy for external Control: ${CONTROL_PROXY}"
+    fi
   fi
 fi
 
@@ -813,9 +836,8 @@ fi
 
 if [[ -z "${BINARY_PATH}" ]]; then
   ensure_effective_proxy
-  if [[ "${AUTO_DETECTED_PROXY}" -eq 1 && -n "${EFFECTIVE_PROXY}" && "${PROXY_LOGGED}" -eq 0 ]]; then
+  if [[ "${AUTO_DETECTED_PROXY}" -eq 1 && -n "${EFFECTIVE_PROXY}" ]]; then
     echo "[install] Auto-detected host system proxy for GitHub downloads: ${EFFECTIVE_PROXY}"
-    PROXY_LOGGED=1
   fi
   REL_JSON="${TMP_DIR}/release.json"
   MANIFEST_JSON="${TMP_DIR}/release-manifest.json"

@@ -2,15 +2,13 @@
 use std::path::Path;
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    io::{Read, Write},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream, ToSocketAddrs},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 #[cfg(any(target_os = "windows", target_os = "linux"))]
-use std::{
-    net::{SocketAddr, TcpStream},
-    process::Command,
-};
+use std::{net::SocketAddr, process::Command};
 
 pub fn normalize_http_proxy_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
@@ -462,10 +460,327 @@ pub fn parse_winhttp_proxy_output(
     parse_windows_proxy_server(&server, target_scheme)
 }
 
+fn is_valid_proxy_authority(raw: &str, require_port: bool) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let after_scheme = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let low = scheme.to_ascii_lowercase();
+        if low != "http" && low != "https" {
+            return false;
+        }
+        rest
+    } else {
+        trimmed
+    };
+    let authority = after_scheme.split('/').next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    if host_port.is_empty() {
+        return false;
+    }
+    if let Some(bracketed) = host_port.strip_prefix('[') {
+        let Some((h, rest)) = bracketed.split_once(']') else {
+            return false;
+        };
+        if h.trim().is_empty() {
+            return false;
+        }
+        if let Some(port_str) = rest.strip_prefix(':') {
+            return port_str.parse::<u16>().is_ok();
+        }
+        return !require_port && rest.is_empty();
+    }
+    if let Some((h, port_str)) = host_port.rsplit_once(':') {
+        return !h.is_empty()
+            && port_str.parse::<u16>().is_ok()
+            && h.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    }
+    !require_port
+        && host_port
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+pub fn parse_winhttp_resolved_proxy(raw: &str, target_scheme: &str) -> Option<String> {
+    let mut http_entry = None;
+    let mut https_entry = None;
+    let mut plain_entry = None;
+
+    for part in raw.split([';', ',']) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("direct") {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if key == "https" && https_entry.is_none() && is_valid_proxy_authority(val, false) {
+                https_entry = normalize_http_proxy_url(val);
+            } else if key == "http" && http_entry.is_none() && is_valid_proxy_authority(val, false)
+            {
+                http_entry = normalize_http_proxy_url(val);
+            }
+            continue;
+        }
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.starts_with("SOCKS") {
+            continue;
+        }
+        let cand = if upper.starts_with("HTTPS ") {
+            let host_port = trimmed[6..].trim();
+            if is_valid_proxy_authority(host_port, true) {
+                normalize_http_proxy_url(&format!("https://{host_port}"))
+            } else {
+                None
+            }
+        } else if upper.starts_with("PROXY ") {
+            let host_port = trimmed[6..].trim();
+            if is_valid_proxy_authority(host_port, true) {
+                normalize_http_proxy_url(host_port)
+            } else {
+                None
+            }
+        } else if upper.starts_with("HTTP ") {
+            let host_port = trimmed[5..].trim();
+            if is_valid_proxy_authority(host_port, true) {
+                normalize_http_proxy_url(host_port)
+            } else {
+                None
+            }
+        } else if is_valid_proxy_authority(trimmed, true) {
+            normalize_http_proxy_url(trimmed)
+        } else {
+            None
+        };
+        if plain_entry.is_none() {
+            plain_entry = cand;
+        }
+    }
+
+    if target_scheme.eq_ignore_ascii_case("https") {
+        https_entry.or(http_entry).or(plain_entry)
+    } else {
+        http_entry.or(plain_entry).or(https_entry)
+    }
+}
+
+pub fn parse_pac_script_proxy(pac_js: &str) -> Option<String> {
+    let bytes = pac_js.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b != b'"' && b != b'\'' {
+            i += 1;
+            continue;
+        }
+        let quote = b;
+        let start = i + 1;
+        let mut j = start;
+        while j < bytes.len() {
+            if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                j += 2;
+                continue;
+            }
+            if bytes[j] == quote {
+                break;
+            }
+            j += 1;
+        }
+        if j < bytes.len() {
+            if let Ok(lit) = std::str::from_utf8(&bytes[start..j]) {
+                if lit.contains(' ') {
+                    for clause in lit.split(';') {
+                        let c = clause.trim();
+                        let upper = c.to_ascii_uppercase();
+                        if upper.starts_with("HTTPS ") {
+                            let hp = c[6..].trim();
+                            if is_valid_proxy_authority(hp, true) {
+                                if let Some(p) = normalize_http_proxy_url(&format!("https://{hp}"))
+                                {
+                                    return Some(p);
+                                }
+                            }
+                        } else if upper.starts_with("PROXY ") {
+                            let hp = c[6..].trim();
+                            if is_valid_proxy_authority(hp, true) {
+                                if let Some(p) = normalize_http_proxy_url(hp) {
+                                    return Some(p);
+                                }
+                            }
+                        } else if upper.starts_with("HTTP ") {
+                            let hp = c[5..].trim();
+                            if is_valid_proxy_authority(hp, true) {
+                                if let Some(p) = normalize_http_proxy_url(hp) {
+                                    return Some(p);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i = j + 1;
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+fn decode_chunked_http_body(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut rest = raw;
+    loop {
+        let line_end = rest.windows(2).position(|w| w == b"\r\n")?;
+        let size_line = std::str::from_utf8(&rest[..line_end]).ok()?;
+        let size_hex = size_line.split(';').next()?.trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16).ok()?;
+        rest = &rest[line_end + 2..];
+        if chunk_len == 0 {
+            break;
+        }
+        if rest.len() < chunk_len + 2 {
+            return None;
+        }
+        out.extend_from_slice(&rest[..chunk_len]);
+        rest = &rest[chunk_len + 2..];
+    }
+    Some(out)
+}
+
+fn fetch_http_text_direct(url: &str, timeout: Duration) -> Option<String> {
+    const MAX_PAC_BYTES: usize = 4 * 1024 * 1024;
+
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("HTTP://"))?;
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let authority = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    if authority.is_empty() {
+        return None;
+    }
+
+    let addr_target = if authority.starts_with('[') {
+        if authority.contains("]:") {
+            authority.to_string()
+        } else {
+            format!("{authority}:80")
+        }
+    } else if authority.contains(':') {
+        authority.to_string()
+    } else {
+        format!("{authority}:80")
+    };
+
+    let addrs: Vec<_> = addr_target.to_socket_addrs().ok()?.collect();
+    let mut stream = None;
+    for addr in addrs {
+        if let Ok(s) = TcpStream::connect_timeout(&addr, timeout) {
+            stream = Some(s);
+            break;
+        }
+    }
+    let mut stream = stream?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: taskflow-proxy-probe\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    let started = Instant::now();
+    let mut expected_content_len: Option<usize> = None;
+    let mut parsed_hdr_end: Option<usize> = None;
+
+    loop {
+        if started.elapsed() >= timeout {
+            break;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = n.min(MAX_PAC_BYTES.saturating_sub(raw.len()));
+                raw.extend_from_slice(&buf[..take]);
+                if parsed_hdr_end.is_none() {
+                    if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        parsed_hdr_end = Some(end);
+                        if let Ok(h) = std::str::from_utf8(&raw[..end]) {
+                            expected_content_len = h.lines().find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            });
+                        }
+                    }
+                }
+                if let (Some(end), Some(clen)) = (parsed_hdr_end, expected_content_len) {
+                    if raw.len() >= end.saturating_add(4).saturating_add(clen) {
+                        break;
+                    }
+                }
+                if raw.len() >= MAX_PAC_BYTES {
+                    break;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if raw.is_empty() {
+                    return None;
+                }
+                break;
+            }
+            Err(_) => return None,
+        }
+    }
+
+    let hdr_end = parsed_hdr_end.or_else(|| raw.windows(4).position(|w| w == b"\r\n\r\n"))?;
+    let hdr_text = std::str::from_utf8(&raw[..hdr_end]).ok()?;
+    let status_line = hdr_text.lines().next()?;
+    let code = status_line.split_whitespace().nth(1)?;
+    if !code.starts_with('2') {
+        return None;
+    }
+
+    let body_raw = &raw[hdr_end + 4..];
+    let is_chunked = hdr_text.lines().any(|l| {
+        l.to_ascii_lowercase().contains("transfer-encoding")
+            && l.to_ascii_lowercase().contains("chunked")
+    });
+    let body = if is_chunked {
+        decode_chunked_http_body(body_raw)?
+    } else if let Some(clen) = expected_content_len {
+        body_raw[..body_raw.len().min(clen)].to_vec()
+    } else {
+        body_raw.to_vec()
+    };
+    Some(String::from_utf8_lossy(&body).into_owned())
+}
+
 #[cfg(target_os = "windows")]
 struct RegInternetSettings {
     proxy_url: Option<String>,
-    has_auto_config: bool,
+    auto_config_url: Option<String>,
 }
 
 #[cfg(target_os = "windows")]
@@ -486,26 +801,23 @@ fn read_reg_internet_settings(
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let proxy_url = parse_reg_internet_settings_output(&text, target_scheme, target_host);
-    let has_auto_config = text.lines().any(|line| {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        parts.len() >= 3 && parts[0].eq_ignore_ascii_case("AutoConfigURL")
-    });
+    let (proxy_url, auto_config_url) =
+        parse_reg_internet_settings(&text, target_scheme, target_host);
     Some(RegInternetSettings {
         proxy_url,
-        has_auto_config,
+        auto_config_url,
     })
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
-fn parse_reg_internet_settings_output(
+pub fn parse_reg_internet_settings(
     text: &str,
     target_scheme: &str,
     target_host: &str,
-) -> Option<String> {
+) -> (Option<String>, Option<String>) {
     let mut enabled = false;
     let mut server: Option<String> = None;
     let mut override_list: Option<String> = None;
+    let mut auto_config_url: Option<String> = None;
 
     for line in text.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
@@ -521,37 +833,196 @@ fn parse_reg_internet_settings_output(
             server = Some(val);
         } else if name.eq_ignore_ascii_case("ProxyOverride") {
             override_list = Some(val);
+        } else if name.eq_ignore_ascii_case("AutoConfigURL") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                auto_config_url = Some(trimmed.to_string());
+            }
         }
     }
 
-    if !enabled {
-        return None;
-    }
-    if let Some(ref ov) = override_list {
-        if host_matches_bypass_list(target_host, ov) {
-            return None;
-        }
-    }
-    server.and_then(|s| parse_windows_proxy_server(&s, target_scheme))
+    let bypassed = override_list
+        .as_deref()
+        .is_some_and(|ov| host_matches_bypass_list(target_host, ov));
+    let static_proxy = if enabled && !bypassed {
+        server.and_then(|s| parse_windows_proxy_server(&s, target_scheme))
+    } else {
+        None
+    };
+    (static_proxy, auto_config_url)
 }
 
 #[cfg(target_os = "windows")]
-fn detect_pac_proxy_via_dotnet(target_url: &str) -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+mod winhttp_ffi {
+    use std::ffi::c_void;
 
-    let script = "try { $u=[Uri]$env:TF_TARGET_URL; $p=[System.Net.WebRequest]::GetSystemWebProxy(); if ($p -and -not $p.IsBypassed($u)) { $pu=$p.GetProxy($u); if ($pu -and $pu.AbsoluteUri -ne $u.AbsoluteUri) { Write-Output $pu.AbsoluteUri } } } catch {}";
-    let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("TF_TARGET_URL", target_url)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+    pub const WINHTTP_ACCESS_TYPE_NO_PROXY: u32 = 1;
+    pub const WINHTTP_ACCESS_TYPE_NAMED_PROXY: u32 = 3;
+    pub const WINHTTP_AUTOPROXY_CONFIG_URL: u32 = 0x0000_0002;
+    pub const WINHTTP_AUTOPROXY_RUN_INPROCESS: u32 = 0x0001_0000;
+
+    #[repr(C)]
+    pub struct WinHttpAutoProxyOptions {
+        pub dw_flags: u32,
+        pub dw_auto_detect_flags: u32,
+        pub lpsz_auto_config_url: *const u16,
+        pub lpv_reserved: *mut c_void,
+        pub dw_reserved: u32,
+        pub f_auto_logon_if_challenged: i32,
     }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    normalize_http_proxy_url(raw.lines().next().unwrap_or(""))
+
+    #[repr(C)]
+    pub struct WinHttpProxyInfo {
+        pub dw_access_type: u32,
+        pub lpsz_proxy: *mut u16,
+        pub lpsz_proxy_bypass: *mut u16,
+    }
+
+    #[link(name = "winhttp")]
+    unsafe extern "system" {
+        pub fn WinHttpOpen(
+            psz_agent_w: *const u16,
+            dw_access_type: u32,
+            psz_proxy_w: *const u16,
+            psz_proxy_bypass_w: *const u16,
+            dw_flags: u32,
+        ) -> *mut c_void;
+        pub fn WinHttpGetProxyForUrl(
+            h_session: *mut c_void,
+            lpcwsz_url: *const u16,
+            p_auto_proxy_options: *const WinHttpAutoProxyOptions,
+            p_proxy_info: *mut WinHttpProxyInfo,
+        ) -> i32;
+        pub fn WinHttpCloseHandle(h_internet: *mut c_void) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn GlobalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn read_wide_ptr(ptr: *const u16) -> String {
+    const MAX_WIDE_LEN: usize = 8192;
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    // SAFETY: WinHTTP returns null-terminated UTF-16 buffers valid until GlobalFree.
+    unsafe {
+        while len < MAX_WIDE_LEN && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_pac_via_winhttp(pac_url: &str, target_url: &str) -> Result<Option<String>, ()> {
+    use std::{ffi::c_void, ptr};
+
+    let ua_w: Vec<u16> = "TaskFlow\0".encode_utf16().collect();
+    let pac_w: Vec<u16> = pac_url.encode_utf16().chain(std::iter::once(0)).collect();
+    let target_w: Vec<u16> = target_url
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY: WinHttpOpen receives null-terminated UTF-16 user-agent and null optional pointers.
+    let session = unsafe {
+        winhttp_ffi::WinHttpOpen(
+            ua_w.as_ptr(),
+            winhttp_ffi::WINHTTP_ACCESS_TYPE_NO_PROXY,
+            ptr::null(),
+            ptr::null(),
+            0,
+        )
+    };
+    if session.is_null() {
+        return Err(());
+    }
+
+    let mut opts = winhttp_ffi::WinHttpAutoProxyOptions {
+        dw_flags: winhttp_ffi::WINHTTP_AUTOPROXY_CONFIG_URL,
+        dw_auto_detect_flags: 0,
+        lpsz_auto_config_url: pac_w.as_ptr(),
+        lpv_reserved: ptr::null_mut(),
+        dw_reserved: 0,
+        f_auto_logon_if_challenged: 1,
+    };
+    let mut info = winhttp_ffi::WinHttpProxyInfo {
+        dw_access_type: 0,
+        lpsz_proxy: ptr::null_mut(),
+        lpsz_proxy_bypass: ptr::null_mut(),
+    };
+
+    // SAFETY: session is a valid WinHTTP handle and opts/info point to stack-owned structs.
+    let mut ok =
+        unsafe { winhttp_ffi::WinHttpGetProxyForUrl(session, target_w.as_ptr(), &opts, &mut info) };
+    if ok == 0 {
+        opts.dw_flags |= winhttp_ffi::WINHTTP_AUTOPROXY_RUN_INPROCESS;
+        // SAFETY: Retries in-process PAC evaluation when WinHttpAutoProxySvc is disabled.
+        ok = unsafe {
+            winhttp_ffi::WinHttpGetProxyForUrl(session, target_w.as_ptr(), &opts, &mut info)
+        };
+    }
+    let proxy_str = if ok != 0 {
+        read_wide_ptr(info.lpsz_proxy)
+    } else {
+        String::new()
+    };
+
+    // SAFETY: Frees WinHTTP-allocated strings (if any) and closes session handle.
+    unsafe {
+        if !info.lpsz_proxy.is_null() {
+            winhttp_ffi::GlobalFree(info.lpsz_proxy.cast::<c_void>());
+        }
+        if !info.lpsz_proxy_bypass.is_null() {
+            winhttp_ffi::GlobalFree(info.lpsz_proxy_bypass.cast::<c_void>());
+        }
+        winhttp_ffi::WinHttpCloseHandle(session);
+    }
+
+    if ok == 0 {
+        return Err(());
+    }
+    if info.dw_access_type == winhttp_ffi::WINHTTP_ACCESS_TYPE_NAMED_PROXY
+        && !proxy_str.trim().is_empty()
+    {
+        Ok(Some(proxy_str))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_single_windows_pac(
+    pac_url: &str,
+    probe_url: &str,
+    target_scheme: &str,
+) -> Result<Option<String>, ()> {
+    match resolve_pac_via_winhttp(pac_url, probe_url) {
+        Ok(Some(raw)) => {
+            if let Some(proxy) = parse_winhttp_resolved_proxy(&raw, target_scheme) {
+                if is_proxy_reachable_if_loopback(&proxy) {
+                    return Ok(Some(proxy));
+                }
+            }
+            Ok(None)
+        }
+        Ok(None) => Ok(None),
+        Err(()) => {
+            if let Some(pac_js) = fetch_http_text_direct(pac_url, Duration::from_secs(3)) {
+                if let Some(proxy) = parse_pac_script_proxy(&pac_js) {
+                    if is_proxy_reachable_if_loopback(&proxy) {
+                        return Ok(Some(proxy));
+                    }
+                }
+            }
+            Err(())
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -559,7 +1030,8 @@ fn detect_platform_system_proxy(target_scheme: &str, target_host: &str) -> Optio
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    let mut has_pac = false;
+    let mut hkcu_pac: Option<String> = None;
+    let mut hku_pacs: Vec<String> = Vec::new();
 
     if let Some(settings) = read_reg_internet_settings(
         r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
@@ -571,7 +1043,7 @@ fn detect_platform_system_proxy(target_scheme: &str, target_host: &str) -> Optio
                 return Some(proxy);
             }
         }
-        has_pac |= settings.has_auto_config;
+        hkcu_pac = settings.auto_config_url;
     }
 
     // Services running under LocalSystem do not see the logged-in user's HKCU directly.
@@ -595,7 +1067,13 @@ fn detect_platform_system_proxy(target_scheme: &str, target_host: &str) -> Optio
                                 return Some(proxy);
                             }
                         }
-                        has_pac |= settings.has_auto_config;
+                        if let Some(u) = settings.auto_config_url {
+                            if hkcu_pac.as_deref() != Some(u.as_str())
+                                && !hku_pacs.iter().any(|existing| existing == &u)
+                            {
+                                hku_pacs.push(u);
+                            }
+                        }
                     }
                 }
             }
@@ -617,12 +1095,15 @@ fn detect_platform_system_proxy(target_scheme: &str, target_host: &str) -> Optio
         }
     }
 
-    if has_pac {
-        let probe_url = format!("{target_scheme}://{target_host}/");
-        if let Some(proxy) = detect_pac_proxy_via_dotnet(&probe_url) {
-            if is_proxy_reachable_if_loopback(&proxy) {
-                return Some(proxy);
-            }
+    let probe_url = format!("{target_scheme}://{target_host}/");
+    if let Some(ref pac_url) = hkcu_pac {
+        if let Ok(res) = resolve_single_windows_pac(pac_url, &probe_url, target_scheme) {
+            return res;
+        }
+    }
+    for pac_url in hku_pacs {
+        if let Ok(Some(proxy)) = resolve_single_windows_pac(&pac_url, &probe_url, target_scheme) {
+            return Some(proxy);
         }
     }
 
@@ -662,6 +1143,54 @@ fn wsl_default_gateway_ipv4() -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
+fn wsl_resolve_proxy_reachability(raw_proxy: &str) -> Option<String> {
+    let (p_scheme, p_host, p_port) = parse_port_from_proxy_url(raw_proxy);
+    if is_loopback_host(&p_host) {
+        if tcp_reachable("127.0.0.1", p_port) {
+            return Some(format!("{p_scheme}://127.0.0.1:{p_port}"));
+        }
+        if tcp_reachable("::1", p_port) {
+            return Some(format!("{p_scheme}://[::1]:{p_port}"));
+        }
+        if let Some(gw) = wsl_default_gateway_ipv4() {
+            if tcp_reachable(&gw, p_port) {
+                return Some(format!("{p_scheme}://{gw}:{p_port}"));
+            }
+        }
+        return None;
+    }
+    Some(raw_proxy.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn detect_wsl_pac_via_powershell(target_url: &str) -> Option<Option<String>> {
+    let ps_exe = Path::new("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe");
+    if !ps_exe.is_file() {
+        return None;
+    }
+    let wslenv = match std::env::var("WSLENV") {
+        Ok(v) if !v.trim().is_empty() => format!("{v}:TF_TARGET_URL"),
+        _ => "TF_TARGET_URL".to_string(),
+    };
+    let script = "try { $u=[Uri]$env:TF_TARGET_URL; $p=[System.Net.WebRequest]::GetSystemWebProxy(); if (-not $p) { exit 2 }; if ($p.IsBypassed($u)) { Write-Output 'DIRECT'; exit 0 }; $pu=$p.GetProxy($u); if ($pu -and $pu.AbsoluteUri -ne $u.AbsoluteUri) { Write-Output $pu.AbsoluteUri } else { Write-Output 'DIRECT' } } catch { exit 2 }";
+    let out = Command::new(ps_exe)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("TF_TARGET_URL", target_url)
+        .env("WSLENV", wslenv)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let line = raw.lines().next().unwrap_or("").trim();
+    if line.is_empty() || line.eq_ignore_ascii_case("DIRECT") {
+        return Some(None);
+    }
+    Some(normalize_http_proxy_url(line))
+}
+
+#[cfg(target_os = "linux")]
 fn detect_wsl_windows_host_proxy(target_scheme: &str, target_host: &str) -> Option<String> {
     if !is_wsl_env() {
         return None;
@@ -680,25 +1209,48 @@ fn detect_wsl_windows_host_proxy(target_scheme: &str, target_host: &str) -> Opti
     if !out.status.success() {
         return None;
     }
-    let raw_proxy = parse_reg_internet_settings_output(
+    let (static_proxy, pac_opt) = parse_reg_internet_settings(
         &String::from_utf8_lossy(&out.stdout),
         target_scheme,
         target_host,
-    )?;
-
-    let (p_scheme, p_host, p_port) = parse_port_from_proxy_url(&raw_proxy);
-    if is_loopback_host(&p_host) {
-        if tcp_reachable("127.0.0.1", p_port) {
-            return Some(format!("{p_scheme}://127.0.0.1:{p_port}"));
+    );
+    if let Some(raw_proxy) = static_proxy {
+        if let Some(p) = wsl_resolve_proxy_reachability(&raw_proxy) {
+            return Some(p);
         }
-        if let Some(gw) = wsl_default_gateway_ipv4() {
-            if tcp_reachable(&gw, p_port) {
-                return Some(format!("{p_scheme}://{gw}:{p_port}"));
+    }
+    if let Some(pac_url) = pac_opt {
+        let probe_url = format!("{target_scheme}://{target_host}/");
+        match detect_wsl_pac_via_powershell(&probe_url) {
+            Some(Some(raw_proxy)) => return wsl_resolve_proxy_reachability(&raw_proxy),
+            Some(None) => return None,
+            None => {
+                let mut pac_js = fetch_http_text_direct(&pac_url, Duration::from_secs(3));
+                if pac_js.is_none() {
+                    let (_pac_scheme, pac_host, pac_port) = parse_port_from_proxy_url(&pac_url);
+                    if is_loopback_host(&pac_host) {
+                        if let Some(gw) = wsl_default_gateway_ipv4() {
+                            if let Some(rest) = pac_url
+                                .strip_prefix("http://")
+                                .or_else(|| pac_url.strip_prefix("HTTP://"))
+                            {
+                                let path_part =
+                                    rest.find('/').map(|idx| &rest[idx..]).unwrap_or("/");
+                                let rewritten = format!("http://{gw}:{pac_port}{path_part}");
+                                pac_js = fetch_http_text_direct(&rewritten, Duration::from_secs(3));
+                            }
+                        }
+                    }
+                }
+                if let Some(pac_js) = pac_js {
+                    if let Some(raw_proxy) = parse_pac_script_proxy(&pac_js) {
+                        return wsl_resolve_proxy_reachability(&raw_proxy);
+                    }
+                }
             }
         }
-        return None;
     }
-    Some(raw_proxy)
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -896,6 +1448,7 @@ fn build_client_with_resolved_proxy(
 ) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .user_agent(user_agent)
+        .connect_timeout(timeout.min(Duration::from_secs(20)))
         .timeout(timeout)
         .no_proxy();
     if let Some((proxy_url, source)) = resolved {
@@ -1236,5 +1789,114 @@ Current WinHTTP proxy settings:\n\
             .unwrap();
         assert_eq!(body, "async-ok");
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn parse_reg_internet_settings_extracts_static_and_pac_url() {
+        let pac_sample = "\
+HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\n\
+    ProxyEnable    REG_DWORD    0x0\n\
+    AutoConfigURL    REG_SZ    http://127.0.0.1:18080/pac/abc/proxy.pac\n";
+        let (static_p, pac_u) = parse_reg_internet_settings(pac_sample, "https", "api.github.com");
+        assert_eq!(static_p, None);
+        assert_eq!(
+            pac_u.as_deref(),
+            Some("http://127.0.0.1:18080/pac/abc/proxy.pac")
+        );
+
+        let static_sample = "\
+    ProxyEnable    REG_DWORD    0x1\n\
+    ProxyServer    REG_SZ    127.0.0.1:7897\n\
+    ProxyOverride    REG_SZ    localhost;192.168.*\n";
+        let (static_p, pac_u) =
+            parse_reg_internet_settings(static_sample, "https", "api.github.com");
+        assert_eq!(static_p.as_deref(), Some("http://127.0.0.1:7897"));
+        assert_eq!(pac_u, None);
+    }
+
+    #[test]
+    fn parse_winhttp_resolved_proxy_handles_direct_and_multi_entries() {
+        assert_eq!(parse_winhttp_resolved_proxy("DIRECT", "https"), None);
+        assert_eq!(
+            parse_winhttp_resolved_proxy("127.0.0.1:10809", "https"),
+            Some("http://127.0.0.1:10809".to_string())
+        );
+        assert_eq!(
+            parse_winhttp_resolved_proxy("127.0.0.1:10809;DIRECT", "https"),
+            Some("http://127.0.0.1:10809".to_string())
+        );
+        assert_eq!(
+            parse_winhttp_resolved_proxy("http=127.0.0.1:8080;https=127.0.0.1:10809", "https"),
+            Some("http://127.0.0.1:10809".to_string())
+        );
+        assert_eq!(
+            parse_winhttp_resolved_proxy("PROXY 127.0.0.1:10809; DIRECT", "https"),
+            Some("http://127.0.0.1:10809".to_string())
+        );
+        assert_eq!(
+            parse_winhttp_resolved_proxy(
+                "SOCKS5 127.0.0.1:10808; PROXY 127.0.0.1:10809; DIRECT",
+                "https"
+            ),
+            Some("http://127.0.0.1:10809".to_string())
+        );
+        assert_eq!(
+            parse_winhttp_resolved_proxy("SOCKS5 127.0.0.1:10808", "https"),
+            None
+        );
+        assert_eq!(
+            parse_winhttp_resolved_proxy("HTTP proxy error", "https"),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_pac_script_proxy_extracts_http_proxy_from_js() {
+        let pac_js = r#"
+var __note = "HTTP proxy failed";
+var __socks = "SOCKS5 127.0.0.1:10808";
+var __PAC_EXACT = {"github.com":1,"api.github.com":1};
+function FindProxyForURL(url, host) {
+    if (isPlainHostName(host)) return "DIRECT";
+    if (__PAC_EXACT[host]) {
+        return "SOCKS5 127.0.0.1:10808; PROXY 127.0.0.1:10809";
+    }
+    return "DIRECT";
+}
+"#;
+        assert_eq!(
+            parse_pac_script_proxy(pac_js),
+            Some("http://127.0.0.1:10809".to_string())
+        );
+    }
+
+    #[test]
+    fn fetch_http_text_direct_reads_local_pac_server() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = r#"function FindProxyForURL(url, host) { return "PROXY 127.0.0.1:10809"; }"#;
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+            sock.flush().unwrap();
+            let _ = done_rx.recv_timeout(Duration::from_secs(2));
+        });
+
+        let pac_url = format!("http://{addr}/proxy.pac");
+        let fetched = fetch_http_text_direct(&pac_url, Duration::from_secs(3)).unwrap();
+        assert_eq!(
+            parse_pac_script_proxy(&fetched),
+            Some("http://127.0.0.1:10809".to_string())
+        );
+        let _ = done_tx.send(());
+        srv.join().unwrap();
     }
 }
