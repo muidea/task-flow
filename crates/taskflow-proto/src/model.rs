@@ -1,73 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum TaskLifecycleStatus {
-    Pending,
-    Running,
-    SessionIdle,
-    Migrating,
-    Paused,
-    Completed,
-    Failed,
-}
-
-impl TaskLifecycleStatus {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Pending => "PENDING",
-            Self::Running => "RUNNING",
-            Self::SessionIdle => "SESSION_IDLE",
-            Self::Migrating => "MIGRATING",
-            Self::Paused => "PAUSED",
-            Self::Completed => "COMPLETED",
-            Self::Failed => "FAILED",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "PENDING" => Some(Self::Pending),
-            "RUNNING" => Some(Self::Running),
-            "SESSION_IDLE" => Some(Self::SessionIdle),
-            "MIGRATING" => Some(Self::Migrating),
-            "PAUSED" => Some(Self::Paused),
-            "COMPLETED" => Some(Self::Completed),
-            "FAILED" => Some(Self::Failed),
-            _ => None,
-        }
-    }
-
-    pub fn is_terminal(&self) -> bool {
-        matches!(self, Self::Completed)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum SessionMode {
-    #[default]
-    LongSession,
-    ShortBatch,
-}
-
-impl SessionMode {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::LongSession => "LONG_SESSION",
-            Self::ShortBatch => "SHORT_BATCH",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "LONG_SESSION" => Some(Self::LongSession),
-            "SHORT_BATCH" => Some(Self::ShortBatch),
-            _ => None,
-        }
-    }
-}
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -213,24 +146,21 @@ impl MigrationActionType {
 pub enum MigrationMode {
     #[default]
     LiveCheckpoint,
-    WarmPause,
-    ColdRestart,
+    ColdTakeover,
 }
 
 impl MigrationMode {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::LiveCheckpoint => "LIVE_CHECKPOINT",
-            Self::WarmPause => "WARM_PAUSE",
-            Self::ColdRestart => "COLD_RESTART",
+            Self::ColdTakeover => "COLD_TAKEOVER",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "LIVE_CHECKPOINT" => Some(Self::LiveCheckpoint),
-            "WARM_PAUSE" => Some(Self::WarmPause),
-            "COLD_RESTART" => Some(Self::ColdRestart),
+            "COLD_TAKEOVER" | "COLD_RESTART" => Some(Self::ColdTakeover),
             _ => None,
         }
     }
@@ -279,13 +209,251 @@ impl MigrationPhase {
     }
 }
 
+/// Goal-driven Workspace file retention policy (never hardcodes keeping source code).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "mode", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WorkspaceRetentionPolicy {
+    /// Context-only mode: only persist `.taskflow/` authoritative context; purge all other files.
+    #[default]
+    ContextOnly,
+    /// Goal-declared whitelist mode: keep only files matching `allow_globs` (excluding `deny_globs`) within quotas.
+    GoalDeclaredFiles {
+        #[serde(default)]
+        allow_globs: Vec<String>,
+        #[serde(default)]
+        deny_globs: Vec<String>,
+        #[serde(default)]
+        max_file_size_bytes: Option<u64>,
+        #[serde(default)]
+        total_max_bytes: Option<u64>,
+        #[serde(default)]
+        max_file_count: Option<u32>,
+    },
+}
+
+/// Authoritative Git repository source (Control builtin pure-Rust Git by default, optional external repo).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum GitRepoSource {
+    BuiltinManaged {
+        #[serde(default = "default_base_ref")]
+        base_ref: String,
+    },
+    External {
+        repo_url: String,
+        #[serde(default = "default_base_ref")]
+        base_ref: String,
+        #[serde(default)]
+        credential_ref: Option<String>,
+    },
+}
+
+impl Default for GitRepoSource {
+    fn default() -> Self {
+        Self::BuiltinManaged {
+            base_ref: default_base_ref(),
+        }
+    }
+}
+
+fn default_base_ref() -> String {
+    "main".to_string()
+}
+
+/// Cross-platform execution driver mode (Linux systemd + Windows Session 0 Service compatible).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ExecutionDriverMode {
+    #[default]
+    PtyConsole,
+    StructuredIpc,
+}
+
+impl ExecutionDriverMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::PtyConsole => "PTY_CONSOLE",
+            Self::StructuredIpc => "STRUCTURED_IPC",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "PTY_CONSOLE" => Some(Self::PtyConsole),
+            "STRUCTURED_IPC" => Some(Self::StructuredIpc),
+            _ => None,
+        }
+    }
+}
+
+/// Interaction timeout governance policy when a TaskItem awaits input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "policy", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum InteractionTimeoutPolicy {
+    #[default]
+    KeepWaiting,
+    AutoSelectDefault {
+        after_secs: u64,
+    },
+    PauseAndUnbind {
+        after_secs: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WorkspaceStatus {
+    #[default]
+    Unbound,
+    Active,
+    AwaitingInput,
+    Idle,
+    Migrating,
+    Paused,
+    Blocked,
+    Completed,
+}
+
+impl WorkspaceStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unbound => "UNBOUND",
+            Self::Active => "ACTIVE",
+            Self::AwaitingInput => "AWAITING_INPUT",
+            Self::Idle => "IDLE",
+            Self::Migrating => "MIGRATING",
+            Self::Paused => "PAUSED",
+            Self::Blocked => "BLOCKED",
+            Self::Completed => "COMPLETED",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "UNBOUND" => Some(Self::Unbound),
+            "ACTIVE" => Some(Self::Active),
+            "AWAITING_INPUT" => Some(Self::AwaitingInput),
+            "IDLE" => Some(Self::Idle),
+            "MIGRATING" => Some(Self::Migrating),
+            "PAUSED" => Some(Self::Paused),
+            "BLOCKED" => Some(Self::Blocked),
+            "COMPLETED" => Some(Self::Completed),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TaskStatus {
+    #[default]
+    Pending,
+    InProgress,
+    AwaitingInput,
+    Paused,
+    Completed,
+    Failed,
+}
+
+impl TaskStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "PENDING",
+            Self::InProgress => "IN_PROGRESS",
+            Self::AwaitingInput => "AWAITING_INPUT",
+            Self::Paused => "PAUSED",
+            Self::Completed => "COMPLETED",
+            Self::Failed => "FAILED",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "PENDING" => Some(Self::Pending),
+            "IN_PROGRESS" => Some(Self::InProgress),
+            "AWAITING_INPUT" => Some(Self::AwaitingInput),
+            "PAUSED" => Some(Self::Paused),
+            "COMPLETED" => Some(Self::Completed),
+            "FAILED" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Completed | Self::Failed)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TaskItemStatus {
+    #[default]
+    Pending,
+    Ready,
+    Running,
+    AwaitingInput,
+    SessionIdle,
+    Paused,
+    Completed,
+    Failed,
+    Skipped,
+}
+
+impl TaskItemStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "PENDING",
+            Self::Ready => "READY",
+            Self::Running => "RUNNING",
+            Self::AwaitingInput => "AWAITING_INPUT",
+            Self::SessionIdle => "SESSION_IDLE",
+            Self::Paused => "PAUSED",
+            Self::Completed => "COMPLETED",
+            Self::Failed => "FAILED",
+            Self::Skipped => "SKIPPED",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "PENDING" => Some(Self::Pending),
+            "READY" => Some(Self::Ready),
+            "RUNNING" => Some(Self::Running),
+            "AWAITING_INPUT" => Some(Self::AwaitingInput),
+            "SESSION_IDLE" => Some(Self::SessionIdle),
+            "PAUSED" => Some(Self::Paused),
+            "COMPLETED" => Some(Self::Completed),
+            "FAILED" => Some(Self::Failed),
+            "SKIPPED" => Some(Self::Skipped),
+            _ => None,
+        }
+    }
+
+    pub fn is_satisfied_dependency(&self) -> bool {
+        matches!(self, Self::Completed | Self::Skipped)
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Skipped)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum TaskAction {
+pub enum WorkspaceAction {
+    Start,
+    Pause,
+    Resume,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TaskItemAction {
     Start,
     Pause,
     Resume,
     Retry,
+    Skip,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -295,8 +463,10 @@ pub enum CommitReason {
     #[default]
     PeriodicSafepoint,
     IdleSuspend,
+    InteractionTimeout,
     NodeQuiesce,
     PreMigrateFinal,
+    TaskOutcome,
     FinalComplete,
 }
 
@@ -306,45 +476,385 @@ impl CommitReason {
             Self::Init => "INIT",
             Self::PeriodicSafepoint => "PERIODIC_SAFEPOINT",
             Self::IdleSuspend => "IDLE_SUSPEND",
+            Self::InteractionTimeout => "INTERACTION_TIMEOUT",
             Self::NodeQuiesce => "NODE_QUIESCE",
             Self::PreMigrateFinal => "PRE_MIGRATE_FINAL",
+            Self::TaskOutcome => "TASK_OUTCOME",
             Self::FinalComplete => "FINAL_COMPLETE",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "INIT" => Some(Self::Init),
+            "PERIODIC_SAFEPOINT" => Some(Self::PeriodicSafepoint),
+            "IDLE_SUSPEND" => Some(Self::IdleSuspend),
+            "INTERACTION_TIMEOUT" => Some(Self::InteractionTimeout),
+            "NODE_QUIESCE" => Some(Self::NodeQuiesce),
+            "PRE_MIGRATE_FINAL" => Some(Self::PreMigrateFinal),
+            "TASK_OUTCOME" => Some(Self::TaskOutcome),
+            "FINAL_COMPLETE" => Some(Self::FinalComplete),
+            _ => None,
         }
     }
 }
 
+/// L1: Fixed Workspace (exclusive single-node binding & atomic migration unit).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkTask {
-    pub task_id: String,
+pub struct Workspace {
+    pub workspace_id: String,
     pub name: String,
     pub owner_group: String,
-    pub session_mode: SessionMode,
+    pub common_goal: String,
+    pub retention_policy: WorkspaceRetentionPolicy,
+    pub git_source: GitRepoSource,
+    pub default_input_timeout: InteractionTimeoutPolicy,
+    pub allow_auto_plan_mutation: bool,
     pub priority: TaskPriority,
-    pub exec_type: ExecType,
-    pub exec_command: String,
-    pub env_config: Value,
-    pub git_repo_url: String,
-    pub git_base_ref: String,
-    pub required_slots: i32,
-    pub disk_quota_mb: i32,
+    pub required_slots: u32,
+    pub disk_quota_mb: u64,
     pub affinity_tags: Vec<String>,
-    pub status: TaskLifecycleStatus,
-    pub progress_pct: u8,
+    pub status: WorkspaceStatus,
     pub assigned_node_id: Option<String>,
     pub current_epoch: i64,
     pub instance_token: Option<String>,
+    pub context_revision: i64,
     pub head_state_id: Option<String>,
+    pub head_commit_sha: Option<String>,
+    pub context_digest_sha256: Option<String>,
+    pub active_task_id: Option<String>,
+    pub active_item_id: Option<String>,
+    pub pending_interaction: Option<PendingInteraction>,
     pub last_error: Option<String>,
     pub version: i64,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// L2: Stage Goal Task (belongs to a single Workspace).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkTask {
+    pub task_id: String,
+    pub workspace_id: String,
+    pub seq_order: u32,
+    pub name: String,
+    pub goal_description: String,
+    pub priority: TaskPriority,
+    pub status: TaskStatus,
+    pub progress_pct: u8,
+    pub task_params: Value,
+    pub created_at: String,
+    pub updated_at: String,
     pub completed_at: Option<String>,
-    /// Convenience view of latest authoritative commit SHA when available.
+}
+
+/// L3: Concrete Execution Item (strictly serial within a Workspace, evolving shared context).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskItem {
+    pub item_id: String,
+    pub task_id: String,
+    pub workspace_id: String,
+    pub step_index: u32,
+    pub depends_on: Vec<String>,
+    pub name: String,
+    pub exec_type: String,
+    pub driver_mode: ExecutionDriverMode,
+    pub exec_command: String,
+    pub quiesce_hook_cmd: Option<String>,
+    pub env_overrides: BTreeMap<String, String>,
+    pub resumable: bool,
+    pub cross_platform: bool,
+    pub status: TaskItemStatus,
+    pub progress_pct: u8,
+    pub structured_outcome: Option<Value>,
+    pub last_error: Option<String>,
+    pub started_at: Option<String>,
+    pub updated_at: String,
+    pub completed_at: Option<String>,
+}
+
+/// Dynamic follow-up TaskItem proposal (shown & approved in `ApproveProposedItems` UI).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposedTaskItem {
+    pub proposal_key: String,
     #[serde(default)]
-    pub head_commit_sha: Option<String>,
-    /// Convenience view of latest stage name when available.
+    pub target_task_id: Option<String>,
+    pub name: String,
+    pub exec_command: String,
     #[serde(default)]
-    pub head_stage_name: Option<String>,
+    pub driver_mode: ExecutionDriverMode,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub resumable: bool,
+    #[serde(default)]
+    pub cross_platform: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum InteractionPromptKind {
+    FreeText {
+        #[serde(default)]
+        placeholder: Option<String>,
+        #[serde(default)]
+        secret: bool,
+    },
+    ConfirmChoice {
+        options: Vec<String>,
+        #[serde(default)]
+        default_option: Option<String>,
+    },
+    StructuredParams {
+        json_schema: Value,
+    },
+    ApproveProposedItems {
+        proposed_items: Vec<ProposedTaskItem>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingInteraction {
+    pub interaction_id: String,
+    pub workspace_id: String,
+    pub task_id: String,
+    pub item_id: String,
+    pub prompt_message: String,
+    pub prompt_kind: InteractionPromptKind,
+    #[serde(default)]
+    pub timeout_policy: InteractionTimeoutPolicy,
+    pub requested_at: String,
+    #[serde(default)]
+    pub deadline_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum OutputStreamChannel {
+    Stdout,
+    Stderr,
+    SystemEvent,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutputChunk {
+    pub seq: u64,
+    pub workspace_id: String,
+    pub task_id: String,
+    pub item_id: String,
+    pub channel: OutputStreamChannel,
+    pub timestamp: String,
+    pub text: String,
+}
+
+/// SSE stream event emitted by Agent `/stream` and proxied by Control `HostingProxyModule`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ConsoleStreamEvent {
+    Output {
+        chunk: OutputChunk,
+    },
+    StateChanged {
+        workspace_id: String,
+        epoch: i64,
+        workspace_status: WorkspaceStatus,
+        active_task_id: Option<String>,
+        active_item_id: Option<String>,
+        item_status: Option<TaskItemStatus>,
+        progress_pct: u8,
+        timestamp: String,
+    },
+    AwaitingInput {
+        interaction: PendingInteraction,
+    },
+    ProposedItems {
+        workspace_id: String,
+        interaction: PendingInteraction,
+    },
+    SystemEvent {
+        seq: u64,
+        workspace_id: String,
+        message: String,
+        timestamp: String,
+    },
+}
+
+/// Agent-maintained live snapshot for an active hosted Workspace (attach-ready).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostedWorkspaceSnapshot {
+    pub workspace_id: String,
+    pub node_id: String,
+    pub epoch: i64,
+    pub workspace_status: WorkspaceStatus,
+    pub local_context_revision: i64,
+    pub active_task_id: Option<String>,
+    pub active_item_id: Option<String>,
+    pub active_stage_name: Option<String>,
+    pub live_progress_pct: u8,
+    pub driver_mode: Option<ExecutionDriverMode>,
+    pub child_pid: Option<u32>,
+    pub oldest_buffered_seq: u64,
+    pub latest_output_seq: u64,
+    pub recent_output_tail: Vec<OutputChunk>,
+    pub pending_interaction: Option<PendingInteraction>,
+    pub items_runtime_summary: BTreeMap<String, (TaskItemStatus, u8)>,
+    pub last_activity_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceInputCommand {
+    pub expected_epoch: i64,
+    pub idempotency_key: String,
+    pub payload: WorkspaceInputPayload,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WorkspaceInputPayload {
+    RawStdin {
+        item_id: String,
+        input_text: String,
+        #[serde(default = "default_true")]
+        append_newline: bool,
+        #[serde(default)]
+        close_stdin_eof: bool,
+    },
+    AnswerInteraction {
+        item_id: String,
+        interaction_id: String,
+        response: Value,
+    },
+    ApproveProposal {
+        interaction_id: String,
+        approved_proposal_keys: Vec<String>,
+    },
+    ResizePty {
+        cols: u16,
+        rows: u16,
+    },
+    Interrupt {
+        #[serde(default)]
+        item_id: Option<String>,
+    },
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// NDJSON messages sent from child -> agent over Loopback `STRUCTURED_IPC`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum IpcInboundMessage {
+    Auth {
+        token: String,
+    },
+    Progress {
+        pct: u8,
+        #[serde(default)]
+        stage: Option<String>,
+        #[serde(default)]
+        cursor: Value,
+    },
+    OutcomePatch {
+        #[serde(default)]
+        shared_facts: Value,
+        #[serde(default)]
+        outcome: Value,
+    },
+    AskInput {
+        interaction_id: String,
+        prompt_message: String,
+        prompt_kind: InteractionPromptKind,
+        #[serde(default)]
+        timeout_policy: Option<InteractionTimeoutPolicy>,
+    },
+    ProposeItems {
+        interaction_id: String,
+        #[serde(default)]
+        prompt_message: String,
+        proposed_items: Vec<ProposedTaskItem>,
+    },
+    IdleCheckpoint {
+        #[serde(default)]
+        stage: Option<String>,
+        #[serde(default)]
+        cursor: Value,
+    },
+}
+
+/// NDJSON messages sent from agent -> child over Loopback `STRUCTURED_IPC`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum IpcOutboundMessage {
+    InputReply {
+        interaction_id: String,
+        response: Value,
+    },
+    ProposalDecision {
+        interaction_id: String,
+        approved_keys: Vec<String>,
+    },
+    Quiesce {
+        reason: String,
+        timeout_sec: u64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ActiveExecutionContext {
+    pub task_id: String,
+    pub item_id: String,
+    #[serde(default)]
+    pub stage_name: String,
+    #[serde(default)]
+    pub progress_pct: u8,
+    #[serde(default)]
+    pub session_cursor: Value,
+    #[serde(default)]
+    pub pending_interaction: Option<PendingInteraction>,
+}
+
+/// On-disk `.taskflow/context.json` structure (Section 4.2).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceContextFile {
+    pub schema_version: String,
+    pub workspace_id: String,
+    pub epoch: i64,
+    pub context_revision: i64,
+    pub common_goal: String,
+    pub retention_policy: WorkspaceRetentionPolicy,
+    #[serde(default)]
+    pub shared_facts: Value,
+    #[serde(default)]
+    pub completed_task_refs: BTreeMap<String, String>,
+    #[serde(default)]
+    pub active_execution: Option<ActiveExecutionContext>,
+    #[serde(default)]
+    pub retained_files_hashes: BTreeMap<String, String>,
+    pub updated_at: String,
+}
+
+/// Gitignored `.taskflow/runtime_state.json` for unexpected crash/reboot recovery.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceRuntimeStateFile {
+    pub schema_version: String,
+    pub workspace_id: String,
+    pub node_id: String,
+    pub epoch: i64,
+    pub instance_token: String,
+    pub active_task_id: Option<String>,
+    pub active_item_id: Option<String>,
+    pub driver_mode: Option<ExecutionDriverMode>,
+    pub resumable: bool,
+    #[serde(default)]
+    pub exec_command: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    pub status: WorkspaceStatus,
+    pub saved_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -424,22 +934,23 @@ pub struct WorkerNodeView {
     pub reserved_slots: i32,
     pub available_slots: i32,
     pub disk_free_mb: i64,
-    pub hosted_task_count: i64,
+    pub hosted_workspace_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AuthoritativeTaskState {
+pub struct AuthoritativeWorkspaceState {
     pub state_id: String,
-    pub task_id: String,
+    pub workspace_id: String,
     pub parent_state_id: Option<String>,
     pub epoch: i64,
-    pub state_seq: i64,
+    pub context_revision: i64,
     pub git_branch: String,
     pub git_commit_sha: String,
-    pub stage_name: String,
-    pub progress_pct: u8,
-    pub session_cursor: Value,
-    pub workspace_stats: Value,
+    pub context_digest_sha256: String,
+    pub trigger_task_id: Option<String>,
+    pub trigger_item_id: Option<String>,
+    pub active_item_cursor: Value,
+    pub purged_ephemeral_count: i64,
     pub committed_by_node: Option<String>,
     pub commit_reason: String,
     pub committed_at: String,
@@ -448,56 +959,32 @@ pub struct AuthoritativeTaskState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MigrationOrder {
     pub order_id: String,
-    pub task_id: String,
+    pub workspace_id: String,
     pub action_type: MigrationActionType,
     pub migration_mode: MigrationMode,
     pub source_node_id: Option<String>,
     pub target_node_id: Option<String>,
     pub from_epoch: i64,
     pub to_epoch: i64,
-    pub base_state_id: Option<String>,
-    pub final_state_id: Option<String>,
+    pub base_context_revision: i64,
+    pub sealed_context_revision: Option<i64>,
+    pub sealed_commit_sha: Option<String>,
+    pub sealed_context_digest: Option<String>,
     pub phase: MigrationPhase,
     pub operator: String,
     pub reason: String,
     pub error_detail: Option<String>,
     pub started_at: String,
     pub finished_at: Option<String>,
-    #[serde(default)]
-    pub base_commit_sha: Option<String>,
-    #[serde(default)]
-    pub final_commit_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SchedulingPolicy {
-    pub policy_id: String,
-    pub name: String,
-    pub strategy: String,
-    pub enabled: bool,
-    pub config: Value,
-    pub created_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkspaceStateFile {
-    pub schema_version: String,
-    pub task_id: String,
-    pub epoch: i64,
-    pub state_seq: i64,
-    pub stage_name: String,
-    pub progress_pct: u8,
-    pub session_cursor: Value,
-    #[serde(default)]
-    pub context_variables: Value,
-    pub saved_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RuntimeLockFile {
-    pub task_id: String,
+pub struct HostedWorkspaceReport {
+    pub workspace_id: String,
     pub epoch: i64,
     pub instance_token: String,
-    pub pid: Option<u32>,
-    pub started_at: String,
+    pub status: WorkspaceStatus,
+    pub active_item_id: Option<String>,
+    pub local_context_revision: i64,
+    pub local_head_sha: Option<String>,
 }

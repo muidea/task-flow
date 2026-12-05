@@ -60,6 +60,14 @@ struct Cli {
     #[arg(long)]
     interval_secs: Option<u64>,
 
+    /// Cluster shared token (env: TASKFLOW_CLUSTER_TOKEN)
+    #[arg(long)]
+    cluster_token: Option<String>,
+
+    /// Scratch directory root (env: TASKFLOW_SCRATCH_ROOT)
+    #[arg(long)]
+    scratch_root: Option<String>,
+
     /// Hosting mode: auto | systemd | win-service | manual
     #[arg(long, default_value = "auto")]
     hosting_mode: String,
@@ -108,10 +116,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         zone: cli.zone,
         max_slots: cli.max_slots,
         workspace_root: cli.workspace_root,
+        scratch_root: cli.scratch_root,
         capability_tags: cli.tags,
         interval_secs: cli.interval_secs,
         auto_register: None,
         hosting_mode: Some(hosting_mode.as_str().to_string()),
+        cluster_token: cli.cluster_token,
     }
     .with_env_fallback();
 

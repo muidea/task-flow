@@ -1,6 +1,6 @@
 use crate::{
     git_workspace::GitWorkspaceService,
-    messages::{HeartbeatTriggerMsg, TaskFencedEvent},
+    messages::{HeartbeatTriggerMsg, WorkspaceFencedEvent},
     metrics::{CpuSample, HostInfoCollector, collect_host_metrics},
 };
 use modorch::{prelude::*, *};
@@ -14,8 +14,8 @@ use std::{
     time::Duration,
 };
 use taskflow_proto::{
-    CreateNodeRequest, NodeHeartbeatRequest, NodeHeartbeatResponse, RunningTaskReport,
-    topics::{AGENT_HEARTBEAT_TRIGGER, AGENT_TASK_FENCED, AGENT_TASKS_SNAPSHOT},
+    CreateNodeRequest, HostedWorkspaceReport, NodeHeartbeatRequest, NodeHeartbeatResponse,
+    topics::{AGENT_HEARTBEAT_TRIGGER, AGENT_WORKSPACE_FENCED, AGENT_WORKSPACES_SNAPSHOT},
 };
 use tokio::sync::Mutex;
 
@@ -43,6 +43,8 @@ pub struct HeartbeatReporterConfig {
     pub workspace_root: String,
     #[serde(default)]
     pub hosting_mode: Option<String>,
+    #[serde(default)]
+    pub cluster_token: String,
 }
 
 fn default_node_id() -> String {
@@ -87,6 +89,7 @@ impl Default for HeartbeatReporterConfig {
             auto_register: default_auto_register(),
             workspace_root: default_workspace_root(),
             hosting_mode: None,
+            cluster_token: String::new(),
         }
     }
 }
@@ -248,7 +251,6 @@ impl Module for HeartbeatReporterModule {
             registered.store(true, Ordering::SeqCst);
         }
 
-        // Send an initial heartbeat immediately on startup.
         let _ = send_heartbeat_once(
             &http,
             &hub,
@@ -353,7 +355,10 @@ async fn register_self(
         }
     }
 
-    let url = format!("{}/api/v1/nodes", cfg.control_url.trim_end_matches('/'));
+    let url = format!(
+        "{}/internal/v1/nodes",
+        cfg.control_url.trim_end_matches('/')
+    );
     let req = CreateNodeRequest {
         node_id: Some(cfg.node_id.clone()),
         name: cfg.node_name.clone(),
@@ -365,12 +370,11 @@ async fn register_self(
         disk_used_mb: metrics.disk_used_mb,
         host_info: Some(host_info),
     };
-    let resp = http
-        .post(&url)
-        .json(&req)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut builder = http.post(&url).json(&req);
+    if !cfg.cluster_token.is_empty() {
+        builder = builder.header("X-TaskFlow-Cluster-Token", &cfg.cluster_token);
+    }
+    let resp = builder.send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
@@ -430,15 +434,16 @@ async fn send_heartbeat_once(
         }
     }
 
-    let running_tasks: Vec<RunningTaskReport> = match hub.request::<_, Vec<RunningTaskReport>>(
-        AGENT_TASKS_SNAPSHOT,
-        Destination::Component(ComponentRef::module("session-supervisor")),
-        crate::messages::TasksSnapshotMsg,
-        MessageOptions {
-            lane_key: Some("__snapshot__".into()),
-            ..Default::default()
-        },
-    ) {
+    let hosted_workspaces: Vec<HostedWorkspaceReport> = match hub
+        .request::<_, Vec<HostedWorkspaceReport>>(
+            AGENT_WORKSPACES_SNAPSHOT,
+            Destination::Component(ComponentRef::module("session-supervisor")),
+            crate::messages::WorkspacesSnapshotMsg,
+            MessageOptions {
+                lane_key: Some("__snapshot__".into()),
+                ..Default::default()
+            },
+        ) {
         Ok(h) => h
             .wait(Duration::from_secs(3))
             .await
@@ -454,7 +459,7 @@ async fn send_heartbeat_once(
         mem_usage_pct: metrics.mem_usage_pct,
         disk_total_mb: metrics.disk_total_mb,
         disk_used_mb: metrics.disk_used_mb,
-        running_tasks,
+        hosted_workspaces,
         host_info: Some(host_info),
     };
 
@@ -463,38 +468,37 @@ async fn send_heartbeat_once(
         cfg.control_url.trim_end_matches('/'),
         cfg.node_id
     );
-    let mut resp = http
-        .post(&url)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut builder = http.post(&url).json(&payload);
+    if !cfg.cluster_token.is_empty() {
+        builder = builder.header("X-TaskFlow-Cluster-Token", &cfg.cluster_token);
+    }
+    let mut resp = builder.send().await.map_err(|e| e.to_string())?;
 
     if resp.status().as_u16() == 404 && cfg.auto_register {
         registered.store(false, Ordering::SeqCst);
         tracing::warn!(node_id = %cfg.node_id, "heartbeat returned 404; attempting self-healing re-registration");
         register_self(http, cfg, registered, host_info_collector, git_handle).await?;
-        resp = http
-            .post(&url)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut retry_builder = http.post(&url).json(&payload);
+        if !cfg.cluster_token.is_empty() {
+            retry_builder = retry_builder.header("X-TaskFlow-Cluster-Token", &cfg.cluster_token);
+        }
+        resp = retry_builder.send().await.map_err(|e| e.to_string())?;
     }
     if !resp.status().is_success() {
         return Err(format!("heartbeat HTTP {}", resp.status()));
     }
     if let Ok(body) = resp.json::<NodeHeartbeatResponse>().await {
-        for fenced_task_id in body.fencing_kill_list {
-            tracing::warn!(task_id = %fenced_task_id, "received fencing_kill_list entry; terminating stale local process");
+        for fenced_ws_id in body.fenced_workspace_ids {
+            tracing::warn!(workspace_id = %fenced_ws_id, "received fenced_workspace_ids entry; terminating stale local workspace");
             let _ = hub.publish(
-                AGENT_TASK_FENCED,
+                AGENT_WORKSPACE_FENCED,
                 Destination::Component(ComponentRef::module("session-supervisor")),
-                TaskFencedEvent {
-                    task_id: fenced_task_id.clone(),
+                WorkspaceFencedEvent {
+                    workspace_id: fenced_ws_id.clone(),
+                    expected_epoch: None,
                 },
                 MessageOptions {
-                    lane_key: Some(fenced_task_id),
+                    lane_key: Some(fenced_ws_id),
                     ..Default::default()
                 },
                 PublishPolicy::DropNewest,

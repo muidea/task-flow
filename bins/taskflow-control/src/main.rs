@@ -4,8 +4,9 @@ use modorch::{
 };
 use std::{path::PathBuf, sync::Arc};
 use taskflow_control_mods::{
-    AutoSchedulerFactory, ControlHttpFactory, MigrationOrchestratorFactory, NodeRegistryFactory,
-    RuntimeHealthSlot, StateLedgerFactory, update_coordinator,
+    AutoSchedulerFactory, BuiltinGitFactory, ControlHttpFactory, HostingProxyFactory,
+    MigrationOrchestratorFactory, NodeRegistryFactory, RuntimeHealthSlot, StateLedgerFactory,
+    update_coordinator,
 };
 use taskflow_storage::{StorageFactory, TaskFlowRepo};
 use taskflow_updater::{
@@ -106,7 +107,8 @@ async fn run_control(
     svc_mark_running: Option<ServiceReadyCallback>,
 ) -> Result<Option<taskflow_updater::PendingRestartPlan>, Box<dyn std::error::Error>> {
     let toml_text = std::fs::read_to_string(&config_path)?;
-    let comp_cfg = CompositionConfig::parse(&toml_text)?;
+    let mut comp_cfg = CompositionConfig::parse(&toml_text)?;
+    taskflow_control_mods::propagate_shared_control_config(&mut comp_cfg);
     let selection = comp_cfg.selection()?;
     let runtime_health = RuntimeHealthSlot::new(&comp_cfg.application.name);
     let restart_trigger = Arc::new(RestartTrigger::new());
@@ -117,8 +119,10 @@ async fn run_control(
     let mut builder = ApplicationBuilder::new(&comp_cfg.application.name);
     builder
         .register_initiator(StorageFactory)?
+        .register_initiator(BuiltinGitFactory)?
         .register_module(NodeRegistryFactory)?
         .register_module(StateLedgerFactory)?
+        .register_module(HostingProxyFactory)?
         .register_module(MigrationOrchestratorFactory)?
         .register_module(AutoSchedulerFactory)?
         .register_module(

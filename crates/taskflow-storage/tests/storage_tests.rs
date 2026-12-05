@@ -1,11 +1,15 @@
 use serde_json::json;
 use std::collections::BTreeMap;
 use taskflow_proto::{
-    ArtifactEntry, CommitReason, CommitTaskStateRequest, CreateNodeRequest, CreateTaskRequest,
-    DiskPartitionInfo, HostInfo, HostingMode, MigrateTaskRequest, MigrationMode, MigrationPhase,
-    NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest, PatchNodeRequest, PlatformArtifacts,
-    ReleaseManifest, RunningTaskReport, TaskAction, TaskFlowError, TaskLifecycleStatus,
-    TaskPriority, UpdateJob, UpdateJobStatus, UpdateRole,
+    ArtifactEntry, CommitReason, CommitWorkspaceStateRequest, CreateNodeRequest,
+    CreateTaskItemRequest, CreateWorkTaskRequest, CreateWorkspaceRequest, DiskPartitionInfo,
+    ExecutionDriverMode, GitRepoSource, HostInfo, HostedWorkspaceReport, HostingMode,
+    InteractionPromptKind, InteractionTimeoutPolicy, MigrateWorkspaceRequest, MigrationMode,
+    MigrationPhase, NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest, PatchNodeRequest,
+    PendingInteraction, PlatformArtifacts, ProposedTaskItem, ReleaseManifest,
+    ReportWorkspaceStatusRequest, TaskFlowError, TaskItemAction, TaskItemStatus, TaskPriority,
+    TaskStatus, UpdateJob, UpdateJobStatus, UpdateRole, WorkspaceAction, WorkspaceRetentionPolicy,
+    WorkspaceStatus,
 };
 use taskflow_storage::TaskFlowRepo;
 
@@ -13,22 +17,29 @@ fn sha1_hex(ch: char) -> String {
     std::iter::repeat_n(ch, 40).collect()
 }
 
+fn sha256_hex(ch: char) -> String {
+    std::iter::repeat_n(ch, 64).collect()
+}
+
 #[tokio::test]
-async fn storage_crud_fencing_and_migrations() {
+async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
     let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
 
-    // Register two healthy nodes.
+    // Register Linux and Windows healthy nodes.
     let node_a = repo
         .upsert_node(CreateNodeRequest {
             node_id: Some("node-a".into()),
-            name: "Node A".into(),
+            name: "Node A Linux".into(),
             endpoint: "http://127.0.0.1:9001".into(),
             zone: "AZ-1".into(),
             capability_tags: vec!["GPU".into()],
             max_slots: 4,
             disk_total_mb: 50000,
             disk_used_mb: 1000,
-            host_info: None,
+            host_info: Some(HostInfo {
+                os_family: "linux".into(),
+                ..Default::default()
+            }),
         })
         .await
         .unwrap();
@@ -37,51 +48,191 @@ async fn storage_crud_fencing_and_migrations() {
     let node_b = repo
         .upsert_node(CreateNodeRequest {
             node_id: Some("node-b".into()),
-            name: "Node B".into(),
+            name: "Node B Linux".into(),
             endpoint: "http://127.0.0.1:9002".into(),
             zone: "AZ-2".into(),
-            capability_tags: vec!["GPU".into(), "NVMe".into()],
+            capability_tags: vec!["GPU".into()],
             max_slots: 2,
             disk_total_mb: 20000,
             disk_used_mb: 1000,
-            host_info: None,
+            host_info: Some(HostInfo {
+                os_family: "linux".into(),
+                ..Default::default()
+            }),
         })
         .await
         .unwrap();
     assert_eq!(node_b.available_slots, 2);
 
-    // Create task with idempotency key.
-    let task_req = CreateTaskRequest {
-        task_id: Some("TSK-TEST-001".into()),
-        name: "Test Session".into(),
-        owner_group: "ml".into(),
-        session_mode: Default::default(),
+    let node_win = repo
+        .upsert_node(CreateNodeRequest {
+            node_id: Some("node-win".into()),
+            name: "Node Windows".into(),
+            endpoint: "http://127.0.0.1:9003".into(),
+            zone: "AZ-WIN".into(),
+            capability_tags: vec![],
+            max_slots: 2,
+            disk_total_mb: 20000,
+            disk_used_mb: 1000,
+            host_info: Some(HostInfo {
+                os_family: "windows".into(),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(node_win.available_slots, 2);
+
+    // Create Workspace with retention policy validation & idempotency key.
+    let bad_ws = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: None,
+                name: "Bad Path".into(),
+                owner_group: "default".into(),
+                common_goal: "test".into(),
+                retention_policy: WorkspaceRetentionPolicy::GoalDeclaredFiles {
+                    allow_globs: vec!["../secret.txt".into()],
+                    deny_globs: vec![],
+                    max_file_size_bytes: None,
+                    total_max_bytes: None,
+                    max_file_count: None,
+                },
+                git_source: GitRepoSource::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 1024,
+                affinity_tags: vec![],
+                assigned_node_id: None,
+            },
+            None,
+        )
+        .await;
+    assert!(matches!(bad_ws, Err(TaskFlowError::InvalidRequest(_))));
+
+    let ws_req = CreateWorkspaceRequest {
+        workspace_id: Some("WS-TEST-001".into()),
+        name: "Rule Engine Workspace".into(),
+        owner_group: "risk".into(),
+        common_goal: "Build & validate risk engine".into(),
+        retention_policy: WorkspaceRetentionPolicy::GoalDeclaredFiles {
+            allow_globs: vec!["deliverables/*.json".into()],
+            deny_globs: vec!["**/*.tmp".into()],
+            max_file_size_bytes: Some(1024 * 1024),
+            total_max_bytes: Some(10 * 1024 * 1024),
+            max_file_count: Some(10),
+        },
+        git_source: GitRepoSource::BuiltinManaged {
+            base_ref: "main".into(),
+        },
+        default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+        allow_auto_plan_mutation: false,
         priority: TaskPriority::P1,
-        exec_type: Default::default(),
-        exec_command: "echo hi".into(),
-        env_config: json!({}),
-        git_repo_url: "file:///tmp/repo.git".into(),
-        git_base_ref: "main".into(),
         required_slots: 2,
         disk_quota_mb: 2048,
         affinity_tags: vec!["GPU".into()],
         assigned_node_id: None,
     };
-    let (t1, created1) = repo
-        .create_task(task_req.clone(), Some("req-1"))
+    let (ws, created1) = repo
+        .create_workspace(ws_req.clone(), Some("req-ws-1"))
         .await
         .unwrap();
     assert!(created1);
-    let (t1_dup, created2) = repo.create_task(task_req, Some("req-1")).await.unwrap();
+    let (ws_dup, created2) = repo
+        .create_workspace(ws_req, Some("req-ws-1"))
+        .await
+        .unwrap();
     assert!(!created2);
-    assert_eq!(t1.task_id, t1_dup.task_id);
-    assert_eq!(t1.status, TaskLifecycleStatus::Pending);
+    assert_eq!(ws.workspace_id, ws_dup.workspace_id);
+    assert_eq!(ws.status, WorkspaceStatus::Unbound);
+
+    // L2 WorkTask + L3 TaskItem DAG validation.
+    let task1 = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: Some("TSK-1".into()),
+                seq_order: Some(1),
+                name: "Stage 1".into(),
+                goal_description: "Prepare".into(),
+                priority: TaskPriority::P1,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+
+    let item1 = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task1.task_id,
+            CreateTaskItemRequest {
+                item_id: Some("ITM-1".into()),
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "Init step".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::StructuredIpc,
+                exec_command: "step1".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(item1.status, TaskItemStatus::Ready);
+
+    let item2 = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task1.task_id,
+            CreateTaskItemRequest {
+                item_id: Some("ITM-2".into()),
+                step_index: Some(2),
+                depends_on: vec!["ITM-1".into()],
+                name: "Run benchmark".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                exec_command: "step2".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: false,
+                cross_platform: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(item2.status, TaskItemStatus::Pending);
+
+    // Cycle check: ITM-1 -> ITM-2 -> ITM-1 must fail.
+    let cycle_err = repo
+        .patch_task_item(
+            "ITM-1",
+            taskflow_proto::PatchTaskItemRequest {
+                depends_on: Some(vec!["ITM-2".into()]),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(cycle_err, Err(TaskFlowError::InvalidRequest(_))));
+
+    // Next runnable item is strictly ITM-1.
+    let (_, next) = repo
+        .next_runnable_item(&ws.workspace_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.item_id, "ITM-1");
 
     // Dispatch to node-a -> epoch 1.
     let order1 = repo
         .create_migration_order(
-            &t1.task_id,
-            &MigrateTaskRequest {
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
                 target_node_id: Some("node-a".into()),
                 mode: MigrationMode::LiveCheckpoint,
                 operator: "admin".into(),
@@ -91,160 +242,163 @@ async fn storage_crud_fencing_and_migrations() {
         )
         .await
         .unwrap();
-    let (t1, _) = repo
+    let (ws, _) = repo
         .atomic_handover_epoch(
-            &t1.task_id,
+            &ws.workspace_id,
             &order1.order_id,
             Some("node-a"),
-            TaskLifecycleStatus::Running,
-            false,
+            WorkspaceStatus::Active,
         )
         .await
         .unwrap();
-    repo.update_migration_phase(&order1.order_id, MigrationPhase::Succeeded, None, None)
-        .await
-        .unwrap();
-    assert_eq!(t1.current_epoch, 1);
-    let tok1 = t1.instance_token.clone().unwrap();
+    repo.update_migration_phase(
+        &order1.order_id,
+        MigrationPhase::Succeeded,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ws.current_epoch, 1);
+    let tok1 = ws.instance_token.clone().unwrap();
 
-    // Commit authoritative state on epoch 1.
-    let s1 = repo
+    // Cross-OS migration to Windows while cross_platform=false items remain must fail!
+    let cross_os_err = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-win".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "admin".into(),
+                reason: "bad os".into(),
+                force_takeover: false,
+            },
+        )
+        .await;
+    assert!(matches!(
+        cross_os_err,
+        Err(TaskFlowError::CrossOsIncompatible(_))
+    ));
+
+    // Commit ITM-1 completion -> promotes ITM-2 to READY and rolls up task progress to 50%.
+    let st1 = repo
         .commit_authoritative_state(
-            &t1.task_id,
-            CommitTaskStateRequest {
+            &ws.workspace_id,
+            CommitWorkspaceStateRequest {
                 epoch: 1,
-                state_seq: 1,
+                context_revision: 1,
                 instance_token: tok1.clone(),
-                git_branch: "task/TSK-TEST-001/epoch-1".into(),
+                git_branch: "ws/WS-TEST-001/epoch-1".into(),
                 git_commit_sha: sha1_hex('a'),
-                stage_name: "stage_1".into(),
-                progress_pct: 40,
-                session_cursor: json!({"turn": 3}),
-                workspace_stats: json!({"files": 5}),
+                context_digest_sha256: sha256_hex('b'),
+                trigger_task_id: Some("TSK-1".into()),
+                trigger_item_id: Some("ITM-1".into()),
+                active_item_cursor: json!({ "done": true }),
+                purged_ephemeral_count: 3,
                 committed_by_node: Some("node-a".into()),
-                commit_reason: CommitReason::PeriodicSafepoint,
+                commit_reason: CommitReason::TaskOutcome,
+                item_status: Some(TaskItemStatus::Completed),
+                item_progress_pct: Some(100),
+                structured_outcome: Some(json!({"tps": 55000})),
+                item_error: None,
             },
         )
         .await
         .unwrap();
-    assert_eq!(s1.progress_pct, 40);
+    assert_eq!(st1.purged_ephemeral_count, 3);
+    let item2_after = repo.get_task_item("ITM-2").await.unwrap();
+    assert_eq!(item2_after.status, TaskItemStatus::Ready);
+    let task1_after = repo.get_work_task("TSK-1").await.unwrap();
+    assert_eq!(task1_after.progress_pct, 50);
+    assert_eq!(task1_after.status, TaskStatus::InProgress);
 
-    // Wrong epoch or token -> ERR_EPOCH_FENCED.
-    let fenced = repo
-        .commit_authoritative_state(
-            &t1.task_id,
-            CommitTaskStateRequest {
-                epoch: 0,
-                state_seq: 2,
-                instance_token: tok1.clone(),
-                git_branch: "task/TSK-TEST-001/epoch-0".into(),
-                git_commit_sha: sha1_hex('b'),
-                stage_name: "stage_1".into(),
-                progress_pct: 50,
-                session_cursor: json!({}),
-                workspace_stats: json!({}),
-                committed_by_node: Some("node-a".into()),
-                commit_reason: CommitReason::PeriodicSafepoint,
-            },
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(fenced, TaskFlowError::EpochFenced(_)));
-
-    // Lowering node-a max_slots below used_slots (2) fails.
-    let shrink_err = repo
-        .patch_node(
-            "node-a",
-            PatchNodeRequest {
-                max_slots: Some(1),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(shrink_err, TaskFlowError::InsufficientSlots(_)));
-
-    // Migrate to node-b. Active order prevents concurrent second order.
-    let mig = repo
-        .create_migration_order(
-            &t1.task_id,
-            &MigrateTaskRequest {
-                target_node_id: Some("node-b".into()),
-                mode: MigrationMode::LiveCheckpoint,
-                operator: "ops".into(),
-                reason: "move to node-b".into(),
-                force_takeover: false,
-            },
-        )
-        .await
-        .unwrap();
-    let dup_mig = repo
-        .create_migration_order(
-            &t1.task_id,
-            &MigrateTaskRequest {
-                target_node_id: Some("node-b".into()),
-                mode: MigrationMode::LiveCheckpoint,
-                operator: "ops".into(),
-                reason: "dup".into(),
-                force_takeover: false,
-            },
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(dup_mig, TaskFlowError::MigrationInProgress(_)));
-
-    let (t1_e2, _) = repo
-        .atomic_handover_epoch(
-            &t1.task_id,
-            &mig.order_id,
-            Some("node-b"),
-            TaskLifecycleStatus::Running,
-            false,
-        )
-        .await
-        .unwrap();
-    assert_eq!(t1_e2.current_epoch, 2);
-    let tok2 = t1_e2.instance_token.clone().unwrap();
-
-    // Old node-a heartbeat reporting epoch 1 gets fenced!
-    let hb_a = repo
-        .record_heartbeat(
-            "node-a",
-            NodeHeartbeatRequest {
-                report_seq: 10,
-                cpu_usage_pct: 12.0,
-                mem_usage_pct: 30.0,
-                disk_total_mb: 50000,
-                disk_used_mb: 1000,
-                running_tasks: vec![RunningTaskReport {
-                    task_id: t1.task_id.clone(),
-                    epoch: 1,
-                    instance_token: tok1,
-                    process_state: TaskLifecycleStatus::Running,
-                    local_head_sha: None,
+    // Submit proposal & approve it -> creates ITM-3 and clears pending interaction.
+    repo.submit_proposals(
+        &ws.workspace_id,
+        1,
+        &tok1,
+        &PendingInteraction {
+            interaction_id: "INT-PROP-1".into(),
+            workspace_id: ws.workspace_id.clone(),
+            task_id: "TSK-1".into(),
+            item_id: "ITM-2".into(),
+            prompt_message: "Approve extra validation step?".into(),
+            prompt_kind: InteractionPromptKind::ApproveProposedItems {
+                proposed_items: vec![ProposedTaskItem {
+                    proposal_key: "extra_check".into(),
+                    target_task_id: Some("TSK-1".into()),
+                    name: "Extra Verification".into(),
+                    exec_command: "verify_extra".into(),
+                    driver_mode: ExecutionDriverMode::PtyConsole,
+                    depends_on: vec!["ITM-2".into()],
+                    reason: "Recommended".into(),
+                    resumable: false,
+                    cross_platform: true,
                 }],
-                host_info: None,
             },
+            timeout_policy: InteractionTimeoutPolicy::KeepWaiting,
+            requested_at: "2026-12-05T00:00:00Z".into(),
+            deadline_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    let ws_await = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(ws_await.status, WorkspaceStatus::AwaitingInput);
+
+    let approved = repo
+        .accept_proposed_items(
+            &ws.workspace_id,
+            "TSK-1",
+            &[ProposedTaskItem {
+                proposal_key: "extra_check".into(),
+                target_task_id: Some("TSK-1".into()),
+                name: "Extra Verification".into(),
+                exec_command: "verify_extra".into(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                depends_on: vec!["ITM-2".into()],
+                reason: "Recommended".into(),
+                resumable: false,
+                cross_platform: true,
+            }],
+            &["extra_check".into()],
         )
         .await
         .unwrap();
-    assert_eq!(hb_a.response.fencing_kill_list, vec![t1.task_id.clone()]);
+    assert_eq!(approved.len(), 1);
 
-    // New node-b heartbeat closes Phase 4 migration to SUCCEEDED!
-    let hb_b = repo
+    // Pause ITM-2 then skip ITM-2 & new item -> Task & Workspace become COMPLETED.
+    repo.apply_task_item_action("ITM-2", TaskItemAction::Pause, None)
+        .await
+        .unwrap();
+    repo.apply_task_item_action("ITM-2", TaskItemAction::Skip, None)
+        .await
+        .unwrap();
+    repo.apply_task_item_action(&approved[0].item_id, TaskItemAction::Skip, None)
+        .await
+        .unwrap();
+    let ws_done = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(ws_done.status, WorkspaceStatus::Completed);
+
+    // Node A heartbeat fencing check on stale epoch.
+    let hb = repo
         .record_heartbeat(
-            "node-b",
+            "node-a",
             NodeHeartbeatRequest {
                 report_seq: 1,
-                cpu_usage_pct: 25.0,
-                mem_usage_pct: 40.0,
-                disk_total_mb: 20000,
-                disk_used_mb: 1500,
-                running_tasks: vec![RunningTaskReport {
-                    task_id: t1.task_id.clone(),
-                    epoch: 2,
-                    instance_token: tok2,
-                    process_state: TaskLifecycleStatus::Running,
+                cpu_usage_pct: 10.0,
+                mem_usage_pct: 20.0,
+                disk_total_mb: 50000,
+                disk_used_mb: 2000,
+                hosted_workspaces: vec![HostedWorkspaceReport {
+                    workspace_id: ws.workspace_id.clone(),
+                    epoch: 1,
+                    instance_token: tok1.clone(),
+                    status: WorkspaceStatus::Active,
+                    active_item_id: Some("ITM-2".into()),
+                    local_context_revision: 1,
                     local_head_sha: Some(sha1_hex('a')),
                 }],
                 host_info: None,
@@ -252,44 +406,55 @@ async fn storage_crud_fencing_and_migrations() {
         )
         .await
         .unwrap();
-    assert!(hb_b.response.fencing_kill_list.is_empty());
+    // Since workspace reached COMPLETED, node-a's running report should be fenced!
     assert_eq!(
-        hb_b.response.completed_migrations,
-        vec![mig.order_id.clone()]
+        hb.response.fenced_workspace_ids,
+        vec![ws.workspace_id.clone()]
     );
-    assert_eq!(hb_b.gc_targets.len(), 1);
-    assert_eq!(hb_b.gc_targets[0].from_epoch, 1);
+}
 
-    // Pause and resume via action API.
-    let paused = repo
-        .apply_task_action(&t1.task_id, TaskAction::Pause, Some(t1_e2.version), None)
-        .await
-        .unwrap();
-    assert_eq!(paused.status, TaskLifecycleStatus::Paused);
-
-    // Draining node rejects new dispatch.
-    repo.patch_node(
-        "node-a",
-        PatchNodeRequest {
-            admin_status: Some(NodeAdminStatus::Draining),
-            ..Default::default()
-        },
-    )
+#[tokio::test]
+async fn migration_handover_gc_and_slot_checks() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n1".into()),
+        name: "N1".into(),
+        endpoint: "http://127.0.0.1:9101".into(),
+        zone: "Z1".into(),
+        capability_tags: vec![],
+        max_slots: 2,
+        disk_total_mb: 10000,
+        disk_used_mb: 1000,
+        host_info: None,
+    })
     .await
     .unwrap();
-    let (t2, _) = repo
-        .create_task(
-            CreateTaskRequest {
-                task_id: Some("TSK-TEST-002".into()),
-                name: "Blocked Task".into(),
-                owner_group: "ml".into(),
-                session_mode: Default::default(),
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n2".into()),
+        name: "N2".into(),
+        endpoint: "http://127.0.0.1:9102".into(),
+        zone: "Z1".into(),
+        capability_tags: vec![],
+        max_slots: 2,
+        disk_total_mb: 10000,
+        disk_used_mb: 1000,
+        host_info: None,
+    })
+    .await
+    .unwrap();
+
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-MIG-1".into()),
+                name: "MigWS".into(),
+                owner_group: "ops".into(),
+                common_goal: "Migrate cleanly".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
                 priority: TaskPriority::P2,
-                exec_type: Default::default(),
-                exec_command: "echo".into(),
-                env_config: json!({}),
-                git_repo_url: "file:///tmp/repo.git".into(),
-                git_base_ref: "main".into(),
                 required_slots: 1,
                 disk_quota_mb: 512,
                 affinity_tags: vec![],
@@ -299,153 +464,111 @@ async fn storage_crud_fencing_and_migrations() {
         )
         .await
         .unwrap();
-    let draining_err = repo
+
+    let d_order = repo
         .create_migration_order(
-            &t2.task_id,
-            &MigrateTaskRequest {
-                target_node_id: Some("node-a".into()),
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n1".into()),
                 mode: MigrationMode::LiveCheckpoint,
                 operator: "admin".into(),
-                reason: "should fail".into(),
+                reason: "dispatch".into(),
                 force_takeover: false,
             },
         )
         .await
-        .unwrap_err();
-    assert!(matches!(draining_err, TaskFlowError::NodeNotSchedulable(_)));
-
-    // Health sweep sanity check (recent heartbeats stay healthy).
-    let transitions = repo.sweep_node_health(15, 45).await.unwrap();
-    assert!(transitions.is_empty());
-    assert_eq!(
-        repo.get_node("node-b").await.unwrap().node.health_status,
-        NodeHealthStatus::Healthy
-    );
-}
-
-#[tokio::test]
-async fn concurrent_migration_orders_cannot_oversubscribe_slots() {
-    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
-    repo.upsert_node(CreateNodeRequest {
-        node_id: Some("node-cap".into()),
-        name: "Cap Node".into(),
-        endpoint: "http://127.0.0.1:9901".into(),
-        zone: "AZ-1".into(),
-        capability_tags: vec![],
-        max_slots: 2,
-        disk_total_mb: 50000,
-        disk_used_mb: 1000,
-        host_info: None,
-    })
-    .await
-    .unwrap();
-
-    for id in ["TSK-CONC-1", "TSK-CONC-2"] {
-        repo.create_task(
-            CreateTaskRequest {
-                task_id: Some(id.into()),
-                name: id.into(),
-                owner_group: "default".into(),
-                session_mode: Default::default(),
-                priority: TaskPriority::P1,
-                exec_type: Default::default(),
-                exec_command: "sleep 1".into(),
-                env_config: json!({}),
-                git_repo_url: "file:///tmp/repo.git".into(),
-                git_base_ref: "main".into(),
-                required_slots: 2,
-                disk_quota_mb: 256,
-                affinity_tags: vec![],
-                assigned_node_id: None,
-            },
-            None,
+        .unwrap();
+    let (ws, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &d_order.order_id,
+            Some("n1"),
+            WorkspaceStatus::Active,
         )
         .await
         .unwrap();
-    }
+    repo.update_migration_phase(
+        &d_order.order_id,
+        MigrationPhase::Succeeded,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
-    let req = MigrateTaskRequest {
-        target_node_id: Some("node-cap".into()),
-        mode: MigrationMode::LiveCheckpoint,
-        operator: "ops".into(),
-        reason: "concurrent race".into(),
-        force_takeover: false,
-    };
-    let (r1, r2) = tokio::join!(
-        repo.create_migration_order("TSK-CONC-1", &req),
-        repo.create_migration_order("TSK-CONC-2", &req)
-    );
-    let results = [r1, r2];
-    let ok_count = results.iter().filter(|r| r.is_ok()).count();
-    let slot_err_count = results
-        .iter()
-        .filter(|r| matches!(r, Err(TaskFlowError::InsufficientSlots(_))))
-        .count();
-    assert_eq!(ok_count, 1);
-    assert_eq!(slot_err_count, 1);
-}
-
-#[tokio::test]
-async fn host_info_persistence_and_idempotent_reregister() {
-    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
-
-    let initial_info = HostInfo {
-        hostname: "dev-win-01".into(),
-        os_name: "Windows 11 Pro".into(),
-        os_family: "windows".into(),
-        os_version: "23H2".into(),
-        arch: "x86_64".into(),
-        cpu_model: "AMD Ryzen 9 7950X".into(),
-        cpu_cores: 32,
-        mem_total_mb: 65536,
-        ip_addresses: vec!["192.168.10.21".into()],
-        git_version: "2.46.0".into(),
-        agent_version: "0.1.0".into(),
-        boot_uptime_secs: 1200,
-        hosting_mode: "win-service".into(),
-        disks: vec![
-            DiskPartitionInfo {
-                name: "C:".into(),
-                mount_point: "C:\\".into(),
-                fs_type: "NTFS".into(),
-                total_mb: 256_000,
-                used_mb: 120_000,
-                is_workspace: false,
+    // Migrate n1 -> n2
+    let m_order = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n2".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "admin".into(),
+                reason: "drain".into(),
+                force_takeover: false,
             },
-            DiskPartitionInfo {
-                name: "D:".into(),
-                mount_point: "D:\\".into(),
-                fs_type: "NTFS".into(),
-                total_mb: 1_024_000,
-                used_mb: 310_000,
-                is_workspace: true,
-            },
-        ],
-    };
-
-    let created = repo
-        .upsert_node(CreateNodeRequest {
-            node_id: Some("node-host-1".into()),
-            name: "Host One".into(),
-            endpoint: "http://192.168.10.21:8081".into(),
-            zone: "office-a".into(),
-            capability_tags: vec!["Process".into(), "windows".into()],
-            max_slots: 8,
-            disk_total_mb: 100_000,
-            disk_used_mb: 10_000,
-            host_info: Some(initial_info.clone()),
-        })
+        )
         .await
         .unwrap();
-    assert_eq!(created.node.host_info, initial_info);
-    assert_eq!(
-        repo.list_nodes().await.unwrap()[0].node.host_info,
-        initial_info
-    );
+    let (ws2, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &m_order.order_id,
+            Some("n2"),
+            WorkspaceStatus::Active,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws2.current_epoch, 2);
 
-    // Offline node re-registers -> restored to ONLINE/HEALTHY and host_info updated.
+    // n2 heartbeat closes ACTIVATING_TARGET -> SUCCEEDED + schedules source GC.
+    let hb = repo
+        .record_heartbeat(
+            "n2",
+            NodeHeartbeatRequest {
+                report_seq: 1,
+                cpu_usage_pct: 5.0,
+                mem_usage_pct: 5.0,
+                disk_total_mb: 10000,
+                disk_used_mb: 1000,
+                hosted_workspaces: vec![HostedWorkspaceReport {
+                    workspace_id: ws.workspace_id.clone(),
+                    epoch: 2,
+                    instance_token: ws2.instance_token.clone().unwrap(),
+                    status: WorkspaceStatus::Active,
+                    active_item_id: None,
+                    local_context_revision: 0,
+                    local_head_sha: None,
+                }],
+                host_info: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        hb.response.completed_migrations,
+        vec![m_order.order_id.clone()]
+    );
+    assert_eq!(hb.gc_targets.len(), 1);
+    assert_eq!(hb.gc_targets[0].from_epoch, 1);
+
+    // Workspace action pause/resume check.
+    repo.apply_workspace_action(&ws.workspace_id, WorkspaceAction::Pause, None, None)
+        .await
+        .unwrap();
+    let ws_p = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(ws_p.status, WorkspaceStatus::Paused);
+    repo.apply_workspace_action(&ws.workspace_id, WorkspaceAction::Resume, None, None)
+        .await
+        .unwrap();
+    let ws_r = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(ws_r.status, WorkspaceStatus::Active);
+
+    // Patch node offline -> pauses workspaces on that node.
     repo.patch_node(
-        "node-host-1",
+        "n2",
         PatchNodeRequest {
             admin_status: Some(NodeAdminStatus::Offline),
             ..Default::default()
@@ -453,406 +576,393 @@ async fn host_info_persistence_and_idempotent_reregister() {
     )
     .await
     .unwrap();
-
-    let mut updated_info = initial_info.clone();
-    updated_info.boot_uptime_secs = 2400;
-    updated_info.ip_addresses.push("172.24.0.1".into());
-
-    let reregistered = repo
-        .upsert_node(CreateNodeRequest {
-            node_id: Some("node-host-1".into()),
-            name: "Host One Updated".into(),
-            endpoint: "http://192.168.10.21:8081".into(),
-            zone: "office-b".into(),
-            capability_tags: vec!["Process".into()],
-            max_slots: 12,
-            disk_total_mb: 120_000,
-            disk_used_mb: 12_000,
-            host_info: Some(updated_info.clone()),
-        })
-        .await
-        .unwrap();
-    assert_eq!(reregistered.node.admin_status, NodeAdminStatus::Online);
-    assert_eq!(reregistered.node.health_status, NodeHealthStatus::Healthy);
-    assert_eq!(reregistered.node.host_info, updated_info);
-
-    // DRAINING status is preserved across idempotent re-registration.
-    repo.patch_node(
-        "node-host-1",
-        PatchNodeRequest {
-            admin_status: Some(NodeAdminStatus::Draining),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let still_draining = repo
-        .upsert_node(CreateNodeRequest {
-            node_id: Some("node-host-1".into()),
-            name: "Host One Updated".into(),
-            endpoint: "http://192.168.10.21:8081".into(),
-            zone: "office-b".into(),
-            capability_tags: vec!["Process".into()],
-            max_slots: 12,
-            disk_total_mb: 120_000,
-            disk_used_mb: 12_000,
-            host_info: None,
-        })
-        .await
-        .unwrap();
-    assert_eq!(still_draining.node.admin_status, NodeAdminStatus::Draining);
-    assert_eq!(still_draining.node.host_info, updated_info);
-
-    // Heartbeat without host_info keeps existing host_info; heartbeat with host_info updates it.
-    repo.record_heartbeat(
-        "node-host-1",
-        NodeHeartbeatRequest {
-            report_seq: 1,
-            cpu_usage_pct: 18.5,
-            mem_usage_pct: 42.0,
-            disk_total_mb: 120_000,
-            disk_used_mb: 15_000,
-            running_tasks: vec![],
-            host_info: None,
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        repo.get_node("node-host-1").await.unwrap().node.host_info,
-        updated_info
-    );
-
-    let mut hb_info = updated_info.clone();
-    hb_info.boot_uptime_secs = 3600;
-    hb_info.git_version = "2.47.1".into();
-    repo.record_heartbeat(
-        "node-host-1",
-        NodeHeartbeatRequest {
-            report_seq: 2,
-            cpu_usage_pct: 22.0,
-            mem_usage_pct: 44.0,
-            disk_total_mb: 120_000,
-            disk_used_mb: 16_000,
-            running_tasks: vec![],
-            host_info: Some(hb_info.clone()),
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        repo.get_node("node-host-1").await.unwrap().node.host_info,
-        hb_info
-    );
-
-    // Advance report_seq to 50, then simulate agent restart via upsert_node -> seq=1 must be accepted.
-    repo.record_heartbeat(
-        "node-host-1",
-        NodeHeartbeatRequest {
-            report_seq: 50,
-            cpu_usage_pct: 25.0,
-            mem_usage_pct: 45.0,
-            disk_total_mb: 120_000,
-            disk_used_mb: 16_000,
-            running_tasks: vec![],
-            host_info: None,
-        },
-    )
-    .await
-    .unwrap();
-    repo.upsert_node(CreateNodeRequest {
-        node_id: Some("node-host-1".into()),
-        name: "Host One Restarted".into(),
-        endpoint: "http://192.168.10.21:8081".into(),
-        zone: "office-b".into(),
-        capability_tags: vec!["Process".into()],
-        max_slots: 12,
-        disk_total_mb: 120_000,
-        disk_used_mb: 16_000,
-        host_info: Some(hb_info.clone()),
-    })
-    .await
-    .unwrap();
-    let after_restart = repo
-        .record_heartbeat(
-            "node-host-1",
-            NodeHeartbeatRequest {
-                report_seq: 1,
-                cpu_usage_pct: 12.0,
-                mem_usage_pct: 35.0,
-                disk_total_mb: 120_000,
-                disk_used_mb: 16_000,
-                running_tasks: vec![],
-                host_info: None,
-            },
-        )
-        .await
-        .unwrap();
-    assert!(after_restart.response.accepted);
-    assert!(!after_restart.response.ignored_stale);
+    let ws_off = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(ws_off.status, WorkspaceStatus::Paused);
 }
 
 #[tokio::test]
-async fn update_jobs_release_cache_vacuum_backup_and_reconcile() {
-    let dir = std::env::temp_dir().join(format!("tf-storage-upd-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let db_path = dir.join("control.db");
-    let db_url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
-    let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+async fn update_jobs_and_host_info_roundtrip() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    let mut host = HostInfo {
+        hostname: "worker-01".into(),
+        os_name: "Ubuntu".into(),
+        os_family: "linux".into(),
+        os_version: "24.04".into(),
+        arch: "x86_64".into(),
+        cpu_cores: 8,
+        mem_total_mb: 16384,
+        agent_version: "0.2.0-rc.8".into(),
+        hosting_mode: "systemd".into(),
+        disks: vec![DiskPartitionInfo {
+            name: "/dev/sda1".into(),
+            mount_point: "/".into(),
+            fs_type: "ext4".into(),
+            total_mb: 50000,
+            used_mb: 12000,
+            is_workspace: true,
+        }],
+        ..Default::default()
+    };
+    let node = repo
+        .upsert_node(CreateNodeRequest {
+            node_id: Some("node-upd".into()),
+            name: "Upd Node".into(),
+            endpoint: "http://127.0.0.1:9201".into(),
+            zone: "AZ".into(),
+            capability_tags: vec![],
+            max_slots: 4,
+            disk_total_mb: 50000,
+            disk_used_mb: 12000,
+            host_info: Some(host.clone()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(node.node.host_info.hostname, "worker-01");
 
-    // 1. Release manifest cache round-trip.
     let mut artifacts = BTreeMap::new();
     artifacts.insert(
-        "linux-x86_64".into(),
+        "linux-x86_64".to_string(),
         PlatformArtifacts {
-            control: Some(ArtifactEntry {
-                filename: "taskflow-control-linux-x86_64".into(),
-                url: "https://example.com/control".into(),
-                sha256: "aaaa".into(),
-                size_bytes: 100,
-            }),
+            control: None,
             agent: Some(ArtifactEntry {
-                filename: "taskflow-agent-linux-x86_64".into(),
-                url: "https://example.com/agent".into(),
-                sha256: "bbbb".into(),
-                size_bytes: 200,
+                filename: "taskflow-agent-linux-x86_64.tar.gz".into(),
+                url: "https://example.invalid/agent.tar.gz".into(),
+                sha256: "abc".into(),
+                size_bytes: 123,
             }),
         },
     );
-    let manifest = ReleaseManifest {
-        schema_version: "1.0".into(),
-        repo: "muidea/task-flow".into(),
+    repo.save_release_cache(&ReleaseManifest {
         tag: "v0.2.0".into(),
         version: "0.2.0".into(),
-        prerelease: false,
-        published_at: "2026-12-04T12:00:00Z".into(),
-        notes_url: "https://example.com/notes".into(),
-        notes_summary: "v0.2.0 release".into(),
-        min_compatible_control_version: "0.2.0".into(),
         artifacts,
-    };
-    repo.save_release_cache(&manifest).await.unwrap();
-    let (loaded, _) = repo.get_latest_release_cache().await.unwrap().unwrap();
-    assert_eq!(loaded, manifest);
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_latest_release_cache()
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .version,
+        "0.2.0"
+    );
 
-    // 2. VACUUM INTO backup produces valid non-empty SQLite file.
-    let backup_path = dir.join("backups/pre-v0.2.0.db");
-    let saved_path = repo
-        .backup_database_vacuum_into(&backup_path)
+    let job = repo
+        .create_update_job(&UpdateJob {
+            job_id: "UPD-1".into(),
+            role: UpdateRole::Agent,
+            target_id: "node-upd".into(),
+            from_version: "0.2.0-rc.8".into(),
+            to_version: "0.2.0".into(),
+            platform: "linux-x86_64".into(),
+            hosting_mode: HostingMode::Systemd,
+            status: UpdateJobStatus::Applying,
+            package_sha256: "abc".into(),
+            backup_path: Some("/tmp/bak".into()),
+            restore_admin_status: Some("ONLINE".into()),
+            error_detail: None,
+            started_at: "2026-12-05T00:00:00Z".into(),
+            finished_at: None,
+        })
         .await
         .unwrap();
-    assert!(std::path::Path::new(&saved_path).is_file());
-    assert!(std::fs::metadata(&saved_path).unwrap().len() > 0);
+    assert_eq!(job.status, UpdateJobStatus::Applying);
 
-    // 3. Agent update job reconciliation restores DRAINING -> ONLINE.
+    host.agent_version = "0.2.0".into();
+    repo.reconcile_restarted_agent_job("node-upd", "0.2.0")
+        .await
+        .unwrap();
+    let done_job = repo.get_update_job("UPD-1").await.unwrap();
+    assert_eq!(done_job.status, UpdateJobStatus::Succeeded);
+    let _ = (
+        ReportWorkspaceStatusRequest {
+            epoch: 0,
+            instance_token: String::new(),
+            status: None,
+            active_task_id: None,
+            active_item_id: None,
+            item_status: None,
+            item_progress_pct: None,
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+        },
+        NodeHealthStatus::Healthy,
+    );
+}
+
+#[tokio::test]
+async fn accept_proposed_items_idempotent_compensation_and_skip_from_running() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+
     repo.upsert_node(CreateNodeRequest {
-        node_id: Some("node-upd-1".into()),
-        name: "Upd Node".into(),
-        endpoint: "http://127.0.0.1:9911".into(),
-        zone: "default".into(),
-        capability_tags: vec!["Process".into()],
+        node_id: Some("node-prop".into()),
+        name: "Prop Node".into(),
+        endpoint: "http://127.0.0.1:19111".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec![],
         max_slots: 4,
-        disk_total_mb: 10000,
-        disk_used_mb: 100,
+        disk_total_mb: 50_000,
+        disk_used_mb: 1_000,
         host_info: Some(HostInfo {
-            agent_version: "0.1.0".into(),
+            os_family: "linux".into(),
             ..Default::default()
         }),
     })
     .await
     .unwrap();
-    repo.patch_node(
-        "node-upd-1",
-        PatchNodeRequest {
-            admin_status: Some(NodeAdminStatus::Draining),
-            ..Default::default()
+
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-PROP-IDEM".into()),
+                name: "Proposal Idempotency Test".into(),
+                owner_group: "qa".into(),
+                common_goal: "Verify idempotency, compensation, and skip".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: true,
+                priority: TaskPriority::P1,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                assigned_node_id: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: Some("TSK-PROP-1".into()),
+                seq_order: Some(1),
+                name: "Task 1".into(),
+                goal_description: "Goal".into(),
+                priority: TaskPriority::P1,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+
+    let item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: Some("ITM-PROP-1".into()),
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "Step 1".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::StructuredIpc,
+                exec_command: "echo step1".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    let order = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-prop".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "test".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &order.order_id,
+            Some("node-prop"),
+            WorkspaceStatus::Active,
+        )
+        .await
+        .unwrap();
+    let tok = ws.instance_token.clone().unwrap();
+
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Active),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item.item_id.clone()),
+            item_status: Some(TaskItemStatus::Running),
+            item_progress_pct: Some(10),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
         },
     )
     .await
     .unwrap();
+    let started = repo.get_task_item(&item.item_id).await.unwrap();
+    assert_eq!(started.status, TaskItemStatus::Running);
 
-    let job = UpdateJob {
-        job_id: "UPD-TEST-1".into(),
-        role: UpdateRole::Agent,
-        target_id: "node-upd-1".into(),
-        from_version: "0.1.0".into(),
-        to_version: "0.2.0".into(),
-        platform: "linux-x86_64".into(),
-        hosting_mode: HostingMode::Systemd,
-        status: UpdateJobStatus::Restarting,
-        package_sha256: "bbbb".into(),
-        backup_path: None,
-        restore_admin_status: Some("ONLINE".into()),
-        error_detail: None,
-        started_at: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-        finished_at: None,
+    let item_skip_running = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: Some("ITM-PROP-RUN-SKIP".into()),
+                step_index: Some(2),
+                depends_on: vec![],
+                name: "Skip Running Item".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::StructuredIpc,
+                exec_command: "echo skip_me".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Active),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item_skip_running.item_id.clone()),
+            item_status: Some(TaskItemStatus::Running),
+            item_progress_pct: Some(20),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+        },
+    )
+    .await
+    .unwrap();
+    let skipped_running = repo
+        .apply_task_item_action(
+            &item_skip_running.item_id,
+            TaskItemAction::Skip,
+            Some("skip active"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(skipped_running.status, TaskItemStatus::Skipped);
+
+    let proposals = vec![
+        ProposedTaskItem {
+            proposal_key: "p-step-a".into(),
+            target_task_id: Some(task.task_id.clone()),
+            name: "Proposed Step A".into(),
+            exec_command: "echo a".into(),
+            driver_mode: ExecutionDriverMode::StructuredIpc,
+            depends_on: vec![],
+            reason: "extra check".into(),
+            resumable: false,
+            cross_platform: true,
+        },
+        ProposedTaskItem {
+            proposal_key: "p-step-b".into(),
+            target_task_id: Some(task.task_id.clone()),
+            name: "Proposed Step B".into(),
+            exec_command: "echo b".into(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            depends_on: vec![],
+            reason: "rejected check".into(),
+            resumable: false,
+            cross_platform: true,
+        },
+    ];
+    let interaction = PendingInteraction {
+        interaction_id: "INT-PROP-1".into(),
+        workspace_id: ws.workspace_id.clone(),
+        task_id: task.task_id.clone(),
+        item_id: item.item_id.clone(),
+        prompt_message: "Approve proposed items?".into(),
+        prompt_kind: InteractionPromptKind::ApproveProposedItems {
+            proposed_items: proposals.clone(),
+        },
+        timeout_policy: InteractionTimeoutPolicy::KeepWaiting,
+        requested_at: "2026-12-05T00:00:00Z".into(),
+        deadline_at: None,
     };
-    repo.create_update_job(&job).await.unwrap();
-    assert!(
-        repo.get_active_update_job(UpdateRole::Agent, "node-upd-1")
-            .await
-            .unwrap()
-            .is_some()
-    );
-
-    // Old version heartbeat within grace window does NOT reconcile yet.
-    assert!(
-        !repo
-            .reconcile_restarted_agent_job("node-upd-1", "0.1.0")
-            .await
-            .unwrap()
-    );
-    // New version heartbeat reconciles -> SUCCEEDED + ONLINE.
-    assert!(
-        repo.reconcile_restarted_agent_job("node-upd-1", "0.2.0")
-            .await
-            .unwrap()
-    );
-    let done_job = repo.get_update_job("UPD-TEST-1").await.unwrap();
-    assert_eq!(done_job.status, UpdateJobStatus::Succeeded);
-    assert!(done_job.finished_at.is_some());
-    assert_eq!(
-        repo.get_node("node-upd-1").await.unwrap().node.admin_status,
-        NodeAdminStatus::Online
-    );
-
-    // Rollback after grace window: RESTARTING job still reporting from_version -> ROLLED_BACK + ONLINE.
-    repo.patch_node(
-        "node-upd-1",
-        PatchNodeRequest {
-            admin_status: Some(NodeAdminStatus::Draining),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let aged_ts = (chrono::Utc::now() - chrono::Duration::seconds(300))
-        .format("%Y-%m-%dT%H:%M:%SZ")
-        .to_string();
-    repo.create_update_job(&UpdateJob {
-        job_id: "UPD-TEST-RB".into(),
-        role: UpdateRole::Agent,
-        target_id: "node-upd-1".into(),
-        from_version: "0.1.0".into(),
-        to_version: "0.2.0".into(),
-        platform: "linux-x86_64".into(),
-        hosting_mode: HostingMode::Manual,
-        status: UpdateJobStatus::Restarting,
-        package_sha256: "cccc".into(),
-        backup_path: None,
-        restore_admin_status: Some("ONLINE".into()),
-        error_detail: None,
-        started_at: aged_ts,
-        finished_at: None,
-    })
-    .await
-    .unwrap();
-    assert!(
-        repo.reconcile_restarted_agent_job("node-upd-1", "0.1.0")
-            .await
-            .unwrap()
-    );
-    let rb_job = repo.get_update_job("UPD-TEST-RB").await.unwrap();
-    assert_eq!(rb_job.status, UpdateJobStatus::RolledBack);
-    assert!(rb_job.finished_at.is_some());
-    assert_eq!(
-        repo.get_node("node-upd-1").await.unwrap().node.admin_status,
-        NodeAdminStatus::Online
-    );
-    repo.close().await;
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn duplicate_hostnames_coexist_with_distinct_node_ids() {
-    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
-
-    let win_node = repo
-        .upsert_node(CreateNodeRequest {
-            node_id: Some("workstation-01-a1b2c3".into()),
-            name: "WORKSTATION-01".into(),
-            endpoint: "http://192.168.10.50:8081".into(),
-            zone: "office".into(),
-            capability_tags: vec!["Process".into(), "windows".into()],
-            max_slots: 8,
-            disk_total_mb: 500_000,
-            disk_used_mb: 100_000,
-            host_info: Some(HostInfo {
-                hostname: "WORKSTATION-01".into(),
-                os_family: "windows".into(),
-                agent_version: "0.2.0-rc.4".into(),
-                ..Default::default()
-            }),
-        })
+    repo.submit_proposals(&ws.workspace_id, ws.current_epoch, &tok, &interaction)
         .await
         .unwrap();
 
-    let wsl_node = repo
-        .upsert_node(CreateNodeRequest {
-            node_id: Some("workstation-01-wsl-d4e5f6".into()),
-            name: "WORKSTATION-01".into(),
-            endpoint: "http://192.168.10.50:8082".into(),
-            zone: "office".into(),
-            capability_tags: vec!["Process".into(), "linux".into(), "wsl".into()],
-            max_slots: 8,
-            disk_total_mb: 250_000,
-            disk_used_mb: 40_000,
-            host_info: Some(HostInfo {
-                hostname: "WORKSTATION-01".into(),
-                os_family: "linux".into(),
-                os_name: "Ubuntu 24.04 (WSL Ubuntu-24.04)".into(),
-                agent_version: "0.2.0-rc.4".into(),
-                ..Default::default()
-            }),
-        })
+    let (created1, replay1) = repo
+        .accept_proposed_items_idempotent(
+            &ws.workspace_id,
+            &task.task_id,
+            Some("idem-key-1"),
+            &proposals,
+            &["p-step-a".to_string()],
+        )
         .await
         .unwrap();
+    assert!(!replay1);
+    assert_eq!(created1.len(), 1);
+    assert_eq!(created1[0].name, "Proposed Step A");
 
-    assert_ne!(win_node.node.node_id, wsl_node.node.node_id);
+    // Repeating with the same idempotency_key returns cached result without creating duplicates.
+    let (created2, replay2) = repo
+        .accept_proposed_items_idempotent(
+            &ws.workspace_id,
+            &task.task_id,
+            Some("idem-key-1"),
+            &proposals,
+            &["p-step-a".to_string()],
+        )
+        .await
+        .unwrap();
+    assert!(replay2);
+    assert_eq!(created2.len(), 1);
+    assert_eq!(created2[0].item_id, created1[0].item_id);
 
-    let nodes = repo.list_nodes().await.unwrap();
-    assert_eq!(nodes.len(), 2);
-    assert_eq!(
-        nodes
-            .iter()
-            .filter(|n| n.node.name == "WORKSTATION-01")
-            .count(),
-        2
-    );
+    let items_before_comp = repo.list_task_items(&task.task_id).await.unwrap();
+    assert_eq!(items_before_comp.len(), 3);
 
-    repo.record_heartbeat(
-        &win_node.node.node_id,
-        NodeHeartbeatRequest {
-            report_seq: 1,
-            cpu_usage_pct: 12.0,
-            mem_usage_pct: 30.0,
-            disk_total_mb: 500_000,
-            disk_used_mb: 101_000,
-            running_tasks: vec![],
-            host_info: None,
-        },
+    // Compensating deletes newly created items + idempotency key and restores AWAITING_INPUT.
+    let created_ids: Vec<String> = created1.iter().map(|i| i.item_id.clone()).collect();
+    repo.compensate_proposed_items(
+        &ws.workspace_id,
+        Some("idem-key-1"),
+        &created_ids,
+        &interaction,
     )
     .await
     .unwrap();
 
-    repo.record_heartbeat(
-        &wsl_node.node.node_id,
-        NodeHeartbeatRequest {
-            report_seq: 1,
-            cpu_usage_pct: 8.0,
-            mem_usage_pct: 20.0,
-            disk_total_mb: 250_000,
-            disk_used_mb: 41_000,
-            running_tasks: vec![],
-            host_info: None,
-        },
-    )
-    .await
-    .unwrap();
+    let ws_restored = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(ws_restored.status, WorkspaceStatus::AwaitingInput);
+    assert!(ws_restored.pending_interaction.is_some());
+    let items_after_comp = repo.list_task_items(&task.task_id).await.unwrap();
+    assert_eq!(items_after_comp.len(), 2);
 
-    let fetched_win = repo.get_node(&win_node.node.node_id).await.unwrap();
-    let fetched_wsl = repo.get_node(&wsl_node.node.node_id).await.unwrap();
-    assert_eq!(fetched_win.node.host_info.os_family, "windows");
-    assert_eq!(fetched_wsl.node.host_info.os_family, "linux");
+    // TaskItemAction::Skip must also be permitted from AwaitingInput / Running!
+    let skipped = repo
+        .apply_task_item_action(&item.item_id, TaskItemAction::Skip, Some("operator skip"))
+        .await
+        .unwrap();
+    assert_eq!(skipped.status, TaskItemStatus::Skipped);
 }

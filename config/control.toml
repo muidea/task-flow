@@ -7,6 +7,14 @@ enabled = true
 [initiators.storage.config]
 database_url = "sqlite://./data/taskflow.db"
 
+[initiators.builtin-git]
+enabled = true
+
+[initiators.builtin-git.config]
+repos_dir = "./data/git-repos"
+keep_recent_epochs = 2
+default_token_ttl_secs = 3600
+
 [modules.node-registry]
 enabled = true
 
@@ -26,15 +34,25 @@ quiesce_timeout_secs = 30
 gc_retain_secs = 1800
 wait_for_heartbeat = true
 
-# Phase 2 automated scheduler module (disabled by default in v1.1)
 [modules.auto-scheduler]
-enabled = false
+enabled = true
+
+[modules.hosting-proxy]
+enabled = true
+
+# [modules.hosting-proxy.config]
+# cluster_token = ""
 
 [modules.control-http]
 enabled = true
 
 [modules.control-http.config]
 listen_addr = "0.0.0.0:8080"
+# 下列三项也可通过环境变量 TASKFLOW_ADMIN_API_TOKEN / TASKFLOW_CLUSTER_TOKEN / TASKFLOW_CONTROL_ADVERTISE_URL
+# 或在 control-http.config 统一配置，控制面启动时会自动注入到所有内部 Control 模块：
+# admin_api_token = ""
+# cluster_token = ""
+# control_advertise_url = ""
 # 启用 Web 工作台：默认直接提供编译内嵌的离线版静态资源，实现单文件部署。
 enable_ui = true
 # 仅前端开发调试时可取消注释，改用外部磁盘目录实时热重载：

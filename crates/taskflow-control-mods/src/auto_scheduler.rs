@@ -1,13 +1,46 @@
 use crate::messages::{
-    MigrationExecuteMsg, NodeHealthChangedEvent, TaskPendingEvent, extract_payload,
+    MigrationExecuteMsg, NodeHealthChangedEvent, WorkspaceSchedulableEvent, extract_payload,
 };
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use modorch::{prelude::*, *};
-use std::sync::Arc;
+use serde::Deserialize;
+use std::{collections::HashMap, sync::Arc};
 use taskflow_proto::{
-    MigrateTaskRequest, MigrationMode, NodeAdminStatus, NodeHealthStatus, TaskListQuery,
-    topics::{MIGRATION_EXECUTE, NODE_HEALTH_CHANGED, TASK_PENDING},
+    MigrateWorkspaceRequest, MigrationMode, NodeAdminStatus, NodeHealthStatus, WorkspaceListQuery,
+    WorkspaceStatus,
+    topics::{MIGRATION_EXECUTE, NODE_HEALTH_CHANGED, WORKSPACE_SCHEDULABLE},
 };
 use taskflow_storage::TaskFlowRepo;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AutoSchedulerConfig {
+    #[serde(default = "default_scan_interval")]
+    pub scan_interval_secs: u64,
+    #[serde(default = "default_auto_rebalance")]
+    pub auto_rebalance_on_unreachable: bool,
+    #[serde(default = "default_timeout_cooldown")]
+    pub timeout_cooldown_secs: i64,
+}
+
+fn default_scan_interval() -> u64 {
+    5
+}
+fn default_auto_rebalance() -> bool {
+    true
+}
+fn default_timeout_cooldown() -> i64 {
+    300
+}
+
+impl Default for AutoSchedulerConfig {
+    fn default() -> Self {
+        Self {
+            scan_interval_secs: default_scan_interval(),
+            auto_rebalance_on_unreachable: default_auto_rebalance(),
+            timeout_cooldown_secs: default_timeout_cooldown(),
+        }
+    }
+}
 
 pub fn auto_scheduler_descriptor() -> ComponentDescriptor {
     let mut desc = ComponentDescriptor::new(ComponentRef::module("auto-scheduler"));
@@ -27,13 +60,24 @@ impl ModuleFactory for AutoSchedulerFactory {
         auto_scheduler_descriptor()
     }
 
-    fn create(&self, _config: &ComponentConfig) -> FrameworkResult<Box<dyn Module>> {
-        Ok(Box::new(AutoSchedulerModule { repo_handle: None }))
+    fn create(&self, config: &ComponentConfig) -> FrameworkResult<Box<dyn Module>> {
+        let cfg = if config.is_null() {
+            AutoSchedulerConfig::default()
+        } else {
+            serde_json::from_value(config.clone()).unwrap_or_default()
+        };
+        Ok(Box::new(AutoSchedulerModule {
+            config: cfg,
+            repo_handle: None,
+            scan_timer: None,
+        }))
     }
 }
 
 pub struct AutoSchedulerModule {
+    config: AutoSchedulerConfig,
     repo_handle: Option<ServiceHandle<TaskFlowRepo>>,
+    scan_timer: Option<TimerHandle>,
 }
 
 #[async_trait]
@@ -43,6 +87,14 @@ impl Lifecycle for AutoSchedulerModule {
             .services
             .get::<TaskFlowRepo>(&ComponentRef::initiator("storage"), "repo")?;
         self.repo_handle = Some(repo);
+        Ok(())
+    }
+
+    async fn quiesce(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
+        if let Some(timer) = self.scan_timer.take() {
+            timer.cancel();
+            timer.wait().await;
+        }
         Ok(())
     }
 
@@ -64,17 +116,70 @@ impl Module for AutoSchedulerModule {
         })?;
         let target = ComponentRef::module("auto-scheduler");
         Ok(Some(HandlerRegistration::Serial {
-            handler: Box::new(AutoSchedulerHandler { repo_handle }),
+            handler: Box::new(AutoSchedulerHandler {
+                config: self.config.clone(),
+                repo_handle,
+                timeout_cooldowns: HashMap::new(),
+            }),
             subscriptions: vec![
-                SubscriptionSpec::new(400, target.clone(), TASK_PENDING),
+                SubscriptionSpec::new(400, target.clone(), WORKSPACE_SCHEDULABLE),
                 SubscriptionSpec::new(401, target, NODE_HEALTH_CHANGED),
             ],
         }))
     }
+
+    async fn activate_ingress(&mut self, ctx: &RuntimeContext) -> FrameworkResult<()> {
+        let Some(repo_handle) = self.repo_handle.clone() else {
+            return Ok(());
+        };
+        if self.config.scan_interval_secs == 0 {
+            return Ok(());
+        }
+        let hub = ctx.event_hub.clone();
+        let period = std::time::Duration::from_secs(self.config.scan_interval_secs.max(2));
+        self.scan_timer = Some(ctx.tasks.interval(
+            IntervalSpec {
+                period,
+                policy: TickPolicy::SkipIfRunning,
+            },
+            Arc::new(move |_cancel| {
+                let repo_handle = repo_handle.clone();
+                let hub = hub.clone();
+                Box::pin(async move {
+                    let Ok(lease) = repo_handle.acquire() else {
+                        return Ok(());
+                    };
+                    if let Ok(unbound) = lease
+                        .list_workspaces(&WorkspaceListQuery {
+                            status: Some("UNBOUND".to_string()),
+                            ..Default::default()
+                        })
+                        .await
+                    {
+                        for ws in unbound {
+                            let _ = hub.publish(
+                                WORKSPACE_SCHEDULABLE,
+                                Destination::Broadcast,
+                                WorkspaceSchedulableEvent {
+                                    workspace_id: ws.workspace_id,
+                                },
+                                MessageOptions::default(),
+                                PublishPolicy::DropNewest,
+                            );
+                        }
+                    }
+                    Ok(())
+                })
+            }),
+        )?);
+        Ok(())
+    }
 }
 
 struct AutoSchedulerHandler {
+    config: AutoSchedulerConfig,
     repo_handle: ServiceHandle<TaskFlowRepo>,
+    timeout_cooldowns: HashMap<String, DateTime<Utc>>,
 }
 
 #[async_trait]
@@ -85,20 +190,42 @@ impl SerialHandler for AutoSchedulerHandler {
         message: MessageEnvelope,
     ) -> FrameworkResult<HandlerReply> {
         let lease = self.repo_handle.acquire()?;
+        self.timeout_cooldowns
+            .retain(|_, until| *until > Utc::now());
+
         match message.topic.as_str() {
-            TASK_PENDING => {
-                let ev = extract_payload::<TaskPendingEvent>(&message)?;
+            WORKSPACE_SCHEDULABLE => {
+                let ev = extract_payload::<WorkspaceSchedulableEvent>(&message)?;
+                let Ok(ws) = lease.get_workspace(&ev.workspace_id).await else {
+                    return Ok(Arc::new(()));
+                };
+                if ws.last_error.as_deref() == Some("INTERACTION_TIMEOUT_PAUSED") {
+                    self.timeout_cooldowns.insert(
+                        ws.workspace_id.clone(),
+                        Utc::now() + ChronoDuration::seconds(self.config.timeout_cooldown_secs),
+                    );
+                    return Ok(Arc::new(()));
+                }
+                if self.timeout_cooldowns.contains_key(&ws.workspace_id)
+                    || ws.status != WorkspaceStatus::Unbound
+                {
+                    return Ok(Arc::new(()));
+                }
+                let Ok(Some(_)) = lease.next_runnable_item(&ws.workspace_id).await else {
+                    return Ok(Arc::new(()));
+                };
+
                 if let Ok(nodes) = lease.list_nodes().await {
                     let best = nodes
                         .into_iter()
                         .filter(|n| {
                             n.node.admin_status == NodeAdminStatus::Online
                                 && n.node.health_status == NodeHealthStatus::Healthy
-                                && n.available_slots >= ev.required_slots
-                                && n.disk_free_mb >= ev.disk_quota_mb as i64
+                                && n.available_slots >= ws.required_slots as i32
+                                && n.disk_free_mb >= ws.disk_quota_mb as i64
                         })
                         .max_by_key(|n| {
-                            let tag_hits = ev
+                            let tag_hits = ws
                                 .affinity_tags
                                 .iter()
                                 .filter(|t| n.node.capability_tags.contains(t))
@@ -110,17 +237,17 @@ impl SerialHandler for AutoSchedulerHandler {
                             MIGRATION_EXECUTE,
                             Destination::Component(ComponentRef::module("migration-orchestrator")),
                             MigrationExecuteMsg {
-                                task_id: ev.task_id.clone(),
-                                req: MigrateTaskRequest {
+                                workspace_id: ws.workspace_id.clone(),
+                                req: MigrateWorkspaceRequest {
                                     target_node_id: Some(target.node.node_id),
                                     mode: MigrationMode::LiveCheckpoint,
                                     operator: "auto-scheduler".into(),
-                                    reason: "Phase-2 automated initial dispatch".into(),
+                                    reason: "initial workspace scheduling".into(),
                                     force_takeover: false,
                                 },
                             },
                             MessageOptions {
-                                lane_key: Some(ev.task_id.clone()),
+                                lane_key: Some(ws.workspace_id),
                                 ..Default::default()
                             },
                         );
@@ -128,26 +255,58 @@ impl SerialHandler for AutoSchedulerHandler {
                 }
             }
             NODE_HEALTH_CHANGED => {
+                if !self.config.auto_rebalance_on_unreachable {
+                    return Ok(Arc::new(()));
+                }
                 let ev = extract_payload::<NodeHealthChangedEvent>(&message)?;
                 if ev.new_health == NodeHealthStatus::Unreachable {
+                    let Ok(src_node) = lease.get_node(&ev.node_id).await else {
+                        return Ok(Arc::new(()));
+                    };
+                    let src_os = TaskFlowRepo::normalize_os_family(&src_node.node.host_info);
                     if let Ok(hosted) = lease
-                        .list_tasks(&TaskListQuery {
+                        .list_workspaces(&WorkspaceListQuery {
                             node_id: Some(ev.node_id.clone()),
                             ..Default::default()
                         })
                         .await
                     {
                         if let Ok(nodes) = lease.list_nodes().await {
-                            for task in hosted {
-                                if task.status.is_terminal() {
+                            for ws in hosted {
+                                if matches!(
+                                    ws.status,
+                                    WorkspaceStatus::Completed
+                                        | WorkspaceStatus::Paused
+                                        | WorkspaceStatus::Unbound
+                                        | WorkspaceStatus::Migrating
+                                ) {
                                     continue;
                                 }
+                                let items = lease
+                                    .list_workspace_items(&ws.workspace_id)
+                                    .await
+                                    .unwrap_or_default();
+                                let needs_same_os = items.iter().any(|i| {
+                                    !i.status.is_satisfied_dependency() && !i.cross_platform
+                                });
+
                                 if let Some(target) = nodes.iter().find(|n| {
-                                    n.node.node_id != ev.node_id
+                                    let dst_os =
+                                        TaskFlowRepo::normalize_os_family(&n.node.host_info);
+                                    let os_ok = if needs_same_os {
+                                        match (&src_os, &dst_os) {
+                                            (Some(s), Some(d)) => s == d,
+                                            _ => true,
+                                        }
+                                    } else {
+                                        true
+                                    };
+                                    os_ok
+                                        && n.node.node_id != ev.node_id
                                         && n.node.admin_status == NodeAdminStatus::Online
                                         && n.node.health_status == NodeHealthStatus::Healthy
-                                        && n.available_slots >= task.required_slots
-                                        && n.disk_free_mb >= task.disk_quota_mb as i64
+                                        && n.available_slots >= ws.required_slots as i32
+                                        && n.disk_free_mb >= ws.disk_quota_mb as i64
                                 }) {
                                     let _ = ctx.event_hub.command(
                                         MIGRATION_EXECUTE,
@@ -155,10 +314,10 @@ impl SerialHandler for AutoSchedulerHandler {
                                             "migration-orchestrator",
                                         )),
                                         MigrationExecuteMsg {
-                                            task_id: task.task_id.clone(),
-                                            req: MigrateTaskRequest {
+                                            workspace_id: ws.workspace_id.clone(),
+                                            req: MigrateWorkspaceRequest {
                                                 target_node_id: Some(target.node.node_id.clone()),
-                                                mode: MigrationMode::LiveCheckpoint,
+                                                mode: MigrationMode::ColdTakeover,
                                                 operator: "auto-scheduler".into(),
                                                 reason: format!(
                                                     "Failover from unreachable node {}",
@@ -168,7 +327,7 @@ impl SerialHandler for AutoSchedulerHandler {
                                             },
                                         },
                                         MessageOptions {
-                                            lane_key: Some(task.task_id.clone()),
+                                            lane_key: Some(ws.workspace_id.clone()),
                                             ..Default::default()
                                         },
                                     );

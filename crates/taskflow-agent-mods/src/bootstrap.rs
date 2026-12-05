@@ -17,6 +17,8 @@ pub struct AgentBootstrapOptions {
     pub interval_secs: Option<u64>,
     pub auto_register: Option<bool>,
     pub hosting_mode: Option<String>,
+    pub cluster_token: Option<String>,
+    pub scratch_root: Option<String>,
 }
 
 impl AgentBootstrapOptions {
@@ -77,6 +79,12 @@ impl AgentBootstrapOptions {
         }
         if self.hosting_mode.is_none() {
             self.hosting_mode = env_opt("TASKFLOW_HOSTING_MODE");
+        }
+        if self.cluster_token.is_none() {
+            self.cluster_token = env_opt("TASKFLOW_CLUSTER_TOKEN");
+        }
+        if self.scratch_root.is_none() {
+            self.scratch_root = env_opt("TASKFLOW_SCRATCH_ROOT");
         }
         self
     }
@@ -460,6 +468,14 @@ fn resolve_config_file_maps(
     if let Some(ref mode) = opts.hosting_mode {
         hb_cfg.insert("hosting_mode".into(), Value::String(mode.clone()));
     }
+    if let Some(ref sr) = opts.scratch_root {
+        git_cfg.insert("scratch_root".into(), Value::String(sr.clone()));
+    }
+    if let Some(ref tok) = opts.cluster_token {
+        sup_cfg.insert("cluster_token".into(), Value::String(tok.clone()));
+        hb_cfg.insert("cluster_token".into(), Value::String(tok.clone()));
+        rpc_cfg.insert("cluster_token".into(), Value::String(tok.clone()));
+    }
 
     Ok(ResolvedConfigMaps {
         resolved_node_id,
@@ -589,13 +605,16 @@ pub fn build_agent_runtime_spec(opts: AgentBootstrapOptions) -> Result<AgentRunt
 
     let git_val = serde_json::json!({
         "workspace_root": workspace_root,
+        "scratch_root": opts.scratch_root,
         "git_user_name": format!("TaskFlow {node_name}"),
         "git_user_email": format!("{node_id}@localhost"),
     });
+    let cluster_tok = opts.cluster_token.unwrap_or_default();
     let sup_val = serde_json::json!({
         "node_id": node_id,
         "control_url": control_url,
         "safepoint_interval_secs": 10,
+        "cluster_token": cluster_tok,
     });
     let hb_val = serde_json::json!({
         "node_id": node_id,
@@ -609,9 +628,11 @@ pub fn build_agent_runtime_spec(opts: AgentBootstrapOptions) -> Result<AgentRunt
         "auto_register": auto_register,
         "workspace_root": workspace_root,
         "hosting_mode": opts.hosting_mode,
+        "cluster_token": cluster_tok,
     });
     let rpc_val = serde_json::json!({
         "listen_addr": listen_addr,
+        "cluster_token": cluster_tok,
     });
 
     let mut selection = ComponentSelection::new();

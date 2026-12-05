@@ -1,0 +1,2098 @@
+use axum::{
+    body::Bytes,
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::Response,
+};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use flate2::{
+    Compression, Decompress, FlushDecompress, Status as FlateStatus,
+    read::{GzDecoder, ZlibDecoder},
+    write::ZlibEncoder,
+};
+use modorch::{prelude::*, *};
+use serde::Deserialize;
+use sha1::{Digest, Sha1};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    fs,
+    io::{Read, Write},
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU16, Ordering},
+    },
+};
+use taskflow_proto::{ContextFileEntry, TaskFlowError, TaskFlowResult};
+use tokio::sync::{Mutex, RwLock};
+use uuid::Uuid;
+
+const ZERO_OID: &str = "0000000000000000000000000000000000000000";
+const MAX_SCOPED_GIT_TOKENS: usize = 4096;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BuiltinGitConfig {
+    #[serde(default = "default_repos_dir")]
+    pub repos_dir: String,
+    #[serde(default = "default_keep_recent_epochs")]
+    pub keep_recent_epochs: usize,
+    #[serde(default = "default_token_ttl_secs")]
+    pub default_token_ttl_secs: u64,
+    #[serde(default = "default_max_pack_size_bytes")]
+    pub max_pack_size_bytes: usize,
+}
+
+fn default_repos_dir() -> String {
+    "./data/git-repos".to_string()
+}
+
+fn default_keep_recent_epochs() -> usize {
+    2
+}
+
+fn default_token_ttl_secs() -> u64 {
+    3600
+}
+
+fn default_max_pack_size_bytes() -> usize {
+    256 * 1024 * 1024
+}
+
+impl Default for BuiltinGitConfig {
+    fn default() -> Self {
+        Self {
+            repos_dir: default_repos_dir(),
+            keep_recent_epochs: default_keep_recent_epochs(),
+            default_token_ttl_secs: default_token_ttl_secs(),
+            max_pack_size_bytes: default_max_pack_size_bytes(),
+        }
+    }
+}
+
+pub fn builtin_git_descriptor() -> ComponentDescriptor {
+    let mut desc = ComponentDescriptor::new(ComponentRef::initiator("builtin-git"));
+    desc.execution = ExecutionPolicy::Concurrent {
+        max_in_flight: NonZeroUsize::new(64).expect("non-zero"),
+    };
+    desc.failure = FailurePolicy::FailFast;
+    desc
+}
+
+pub struct BuiltinGitFactory;
+
+impl InitiatorFactory for BuiltinGitFactory {
+    fn descriptor(&self) -> ComponentDescriptor {
+        builtin_git_descriptor()
+    }
+
+    fn validate_config(&self, config: &ComponentConfig) -> FrameworkResult<()> {
+        if config.is_null() {
+            return Ok(());
+        }
+        let parsed: BuiltinGitConfig = serde_json::from_value(config.clone()).map_err(|e| {
+            FrameworkError::InvalidConfig(format!("invalid builtin-git config: {e}"))
+        })?;
+        if parsed.repos_dir.trim().is_empty() {
+            return Err(FrameworkError::InvalidConfig(
+                "repos_dir cannot be empty".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn create(&self, config: &ComponentConfig) -> FrameworkResult<Box<dyn Initiator>> {
+        let cfg = if config.is_null() {
+            BuiltinGitConfig::default()
+        } else {
+            serde_json::from_value(config.clone()).map_err(|e| {
+                FrameworkError::InvalidConfig(format!("invalid builtin-git config: {e}"))
+            })?
+        };
+        Ok(Box::new(BuiltinGitInitiator {
+            config: cfg,
+            service: None,
+        }))
+    }
+}
+
+pub struct BuiltinGitInitiator {
+    config: BuiltinGitConfig,
+    service: Option<Arc<BuiltinGitService>>,
+}
+
+#[async_trait]
+impl Lifecycle for BuiltinGitInitiator {
+    async fn setup(&mut self, _ctx: &SetupContext) -> FrameworkResult<()> {
+        let svc = BuiltinGitService::new(self.config.clone())
+            .map_err(|e| FrameworkError::InvalidConfig(e.to_string()))?;
+        self.service = Some(Arc::new(svc));
+        Ok(())
+    }
+
+    async fn teardown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
+        self.service.take();
+        Ok(())
+    }
+}
+
+impl Initiator for BuiltinGitInitiator {
+    fn descriptor(&self) -> ComponentDescriptor {
+        builtin_git_descriptor()
+    }
+
+    fn export_services(&self, publisher: &mut ServicePublisher) -> FrameworkResult<()> {
+        let svc = self.service.as_ref().ok_or_else(|| {
+            FrameworkError::ServiceUnavailable("builtin-git service not initialized".into())
+        })?;
+        publisher.publish("builtin-git", svc.clone())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ScopedGitToken {
+    pub token: String,
+    pub workspace_id: String,
+    pub node_id: String,
+    pub epoch: i64,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitObjKind {
+    Commit,
+    Tree,
+    Blob,
+    Tag,
+}
+
+impl GitObjKind {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Commit => "commit",
+            Self::Tree => "tree",
+            Self::Blob => "blob",
+            Self::Tag => "tag",
+        }
+    }
+
+    fn pack_type_id(&self) -> u8 {
+        match self {
+            Self::Commit => 1,
+            Self::Tree => 2,
+            Self::Blob => 3,
+            Self::Tag => 4,
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "commit" => Some(Self::Commit),
+            "tree" => Some(Self::Tree),
+            "blob" => Some(Self::Blob),
+            "tag" => Some(Self::Tag),
+            _ => None,
+        }
+    }
+}
+
+pub struct BuiltinGitService {
+    config: BuiltinGitConfig,
+    repos_dir: PathBuf,
+    locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    tokens: RwLock<HashMap<String, ScopedGitToken>>,
+    default_http_port: AtomicU16,
+}
+
+impl BuiltinGitService {
+    pub fn new(config: BuiltinGitConfig) -> TaskFlowResult<Self> {
+        let repos_dir = PathBuf::from(&config.repos_dir);
+        fs::create_dir_all(&repos_dir).map_err(|e| {
+            TaskFlowError::Internal(format!("create builtin-git repos dir failed: {e}"))
+        })?;
+        Ok(Self {
+            config,
+            repos_dir,
+            locks: Mutex::new(HashMap::new()),
+            tokens: RwLock::new(HashMap::new()),
+            default_http_port: AtomicU16::new(8080),
+        })
+    }
+
+    pub fn set_default_http_port(&self, port: u16) {
+        if port > 0 {
+            self.default_http_port.store(port, Ordering::SeqCst);
+        }
+    }
+
+    pub fn resolve_git_repo_url(
+        &self,
+        workspace_id: &str,
+        configured_advertise_url: Option<&str>,
+        agent_endpoint: &str,
+    ) -> String {
+        let clean_ws = Self::validate_workspace_id(workspace_id).unwrap_or(workspace_id);
+        let base = if let Some(url) = configured_advertise_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            url.trim_end_matches('/').to_string()
+        } else {
+            let port = self.default_http_port.load(Ordering::SeqCst);
+            let ag_host = extract_host_from_url(agent_endpoint);
+            let ip = if ag_host.is_empty()
+                || ag_host == "127.0.0.1"
+                || ag_host.eq_ignore_ascii_case("localhost")
+            {
+                "127.0.0.1".to_string()
+            } else {
+                probe_local_ip_toward(&ag_host).unwrap_or_else(|| "127.0.0.1".to_string())
+            };
+            format!("http://{ip}:{port}")
+        };
+        format!("{base}/git/{clean_ws}.git")
+    }
+
+    async fn workspace_lock(&self, workspace_id: &str) -> Arc<Mutex<()>> {
+        let mut map = self.locks.lock().await;
+        Arc::clone(
+            map.entry(workspace_id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    fn validate_workspace_id(workspace_id: &str) -> TaskFlowResult<&str> {
+        let clean = workspace_id.strip_suffix(".git").unwrap_or(workspace_id);
+        if clean.is_empty() || clean.contains('/') || clean.contains('\\') || clean.contains("..") {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "invalid workspace git repository id '{workspace_id}'"
+            )));
+        }
+        Ok(clean)
+    }
+
+    fn repo_path(&self, workspace_id: &str) -> TaskFlowResult<PathBuf> {
+        let clean = Self::validate_workspace_id(workspace_id)?;
+        Ok(self.repos_dir.join(format!("{clean}.git")))
+    }
+
+    pub async fn ensure_repo(&self, workspace_id: &str) -> TaskFlowResult<PathBuf> {
+        let clean = Self::validate_workspace_id(workspace_id)?;
+        let ws_lock = self.workspace_lock(clean).await;
+        let _guard = ws_lock.lock().await;
+        let repo = self.repo_path(clean)?;
+        Self::init_bare_repo_on_disk(&repo)?;
+        Ok(repo)
+    }
+
+    pub async fn delete_repo(&self, workspace_id: &str) -> TaskFlowResult<()> {
+        let clean = Self::validate_workspace_id(workspace_id)?;
+        self.revoke_workspace_tokens(clean).await;
+        let ws_lock = self.workspace_lock(clean).await;
+        let _guard = ws_lock.lock().await;
+        let repo = self.repo_path(clean)?;
+        if repo.exists() {
+            fs::remove_dir_all(&repo).map_err(|e| {
+                TaskFlowError::Internal(format!("remove bare repo {clean} failed: {e}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn init_bare_repo_on_disk(repo: &Path) -> TaskFlowResult<()> {
+        fs::create_dir_all(repo.join("objects"))
+            .map_err(|e| TaskFlowError::Internal(format!("create objects dir: {e}")))?;
+        fs::create_dir_all(repo.join("refs").join("heads"))
+            .map_err(|e| TaskFlowError::Internal(format!("create refs/heads dir: {e}")))?;
+        fs::create_dir_all(repo.join("refs").join("tags"))
+            .map_err(|e| TaskFlowError::Internal(format!("create refs/tags dir: {e}")))?;
+        let head = repo.join("HEAD");
+        if !head.exists() {
+            fs::write(&head, b"ref: refs/heads/main\n")
+                .map_err(|e| TaskFlowError::Internal(format!("write HEAD: {e}")))?;
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Scoped Git Token Management
+    // -------------------------------------------------------------------------
+
+    pub async fn issue_scoped_token(
+        &self,
+        workspace_id: &str,
+        node_id: &str,
+        epoch: i64,
+        ttl_secs: Option<u64>,
+    ) -> String {
+        let clean_ws = Self::validate_workspace_id(workspace_id)
+            .unwrap_or(workspace_id)
+            .to_string();
+        let token = format!("gitok_{}", Uuid::new_v4().simple());
+        let ttl = ttl_secs
+            .unwrap_or(self.config.default_token_ttl_secs)
+            .max(30);
+        let expires_at = Utc::now() + ChronoDuration::seconds(ttl as i64);
+
+        let mut guard = self.tokens.write().await;
+        let now = Utc::now();
+        guard.retain(|_, v| v.expires_at > now);
+        while guard.len() >= MAX_SCOPED_GIT_TOKENS {
+            let oldest_key = guard
+                .iter()
+                .min_by_key(|(_, v)| v.expires_at)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest_key {
+                guard.remove(&k);
+            } else {
+                break;
+            }
+        }
+        guard.insert(
+            token.clone(),
+            ScopedGitToken {
+                token: token.clone(),
+                workspace_id: clean_ws,
+                node_id: node_id.to_string(),
+                epoch,
+                expires_at,
+            },
+        );
+        token
+    }
+
+    pub async fn verify_token(
+        &self,
+        workspace_id: &str,
+        headers: &HeaderMap,
+    ) -> TaskFlowResult<ScopedGitToken> {
+        let clean_ws = Self::validate_workspace_id(workspace_id)?;
+        let raw_auth = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                TaskFlowError::Unauthorized("missing Authorization header for builtin-git".into())
+            })?;
+
+        let candidate = extract_auth_token(raw_auth).ok_or_else(|| {
+            TaskFlowError::Unauthorized("invalid Authorization scheme for builtin-git".into())
+        })?;
+
+        let guard = self.tokens.read().await;
+        let matched = guard
+            .values()
+            .find(|entry| crate::constant_time_eq(entry.token.as_bytes(), candidate.as_bytes()));
+        let entry = matched.ok_or_else(|| {
+            TaskFlowError::Unauthorized("unknown or revoked builtin-git token".into())
+        })?;
+
+        if entry.workspace_id != clean_ws {
+            return Err(TaskFlowError::Unauthorized(format!(
+                "git token scoped to {} cannot access {}",
+                entry.workspace_id, clean_ws
+            )));
+        }
+        if entry.expires_at <= Utc::now() {
+            return Err(TaskFlowError::Unauthorized(
+                "expired builtin-git token".into(),
+            ));
+        }
+        Ok(entry.clone())
+    }
+
+    pub async fn revoke_workspace_tokens(&self, workspace_id: &str) {
+        let clean_ws = Self::validate_workspace_id(workspace_id).unwrap_or(workspace_id);
+        let mut guard = self.tokens.write().await;
+        guard.retain(|_, v| v.workspace_id != clean_ws);
+    }
+
+    pub async fn revoke_epoch_below(&self, workspace_id: &str, min_epoch: i64) {
+        let clean_ws = Self::validate_workspace_id(workspace_id).unwrap_or(workspace_id);
+        let mut guard = self.tokens.write().await;
+        guard.retain(|_, v| !(v.workspace_id == clean_ws && v.epoch < min_epoch));
+    }
+
+    pub async fn prune_old_epochs(
+        &self,
+        workspace_id: &str,
+        current_epoch: i64,
+    ) -> TaskFlowResult<usize> {
+        let clean_ws = Self::validate_workspace_id(workspace_id)?;
+        let ws_lock = self.workspace_lock(clean_ws).await;
+        let _guard = ws_lock.lock().await;
+        let repo = self.repo_path(clean_ws)?;
+        let epoch_dir = repo.join("refs").join("heads").join("ws").join(clean_ws);
+        if !epoch_dir.exists() {
+            return Ok(0);
+        }
+        let keep = self.config.keep_recent_epochs as i64;
+        let mut removed = 0usize;
+        if let Ok(entries) = fs::read_dir(&epoch_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if let Some(num_str) = name.strip_prefix("epoch-") {
+                    if let Ok(ep) = num_str.parse::<i64>() {
+                        if ep + keep < current_epoch && fs::remove_file(entry.path()).is_ok() {
+                            removed += 1;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(removed)
+    }
+
+    // -------------------------------------------------------------------------
+    // Smart HTTP v1 Handlers
+    // -------------------------------------------------------------------------
+
+    pub async fn handle_info_refs(
+        &self,
+        workspace_id: &str,
+        service: Option<&str>,
+        headers: &HeaderMap,
+    ) -> Response {
+        if let Err(err) = self.verify_token(workspace_id, headers).await {
+            return unauthorized_git_response(&err.to_string());
+        }
+        let Some(svc) = service else {
+            return plain_err(StatusCode::BAD_REQUEST, "missing service query parameter");
+        };
+        if svc != "git-upload-pack" && svc != "git-receive-pack" {
+            return plain_err(StatusCode::FORBIDDEN, "unsupported git service");
+        }
+
+        let clean_ws = match Self::validate_workspace_id(workspace_id) {
+            Ok(c) => c.to_string(),
+            Err(e) => return plain_err(StatusCode::BAD_REQUEST, &e.to_string()),
+        };
+
+        let ws_lock = self.workspace_lock(&clean_ws).await;
+        let _guard = ws_lock.lock().await;
+        let repo = match self.repo_path(&clean_ws) {
+            Ok(r) => r,
+            Err(e) => return plain_err(StatusCode::BAD_REQUEST, &e.to_string()),
+        };
+        if let Err(e) = Self::init_bare_repo_on_disk(&repo) {
+            return plain_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+
+        let refs = match Self::collect_refs(&repo) {
+            Ok(r) => r,
+            Err(e) => return plain_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        };
+
+        let mut out = Vec::new();
+        write_pkt_line(&mut out, format!("# service={svc}\n").as_bytes());
+        out.extend_from_slice(b"0000");
+
+        let caps = if svc == "git-upload-pack" {
+            "side-band-64k ofs-delta symref=HEAD:refs/heads/main agent=taskflow-builtin-git/2.0"
+        } else {
+            "report-status delete-refs ofs-delta agent=taskflow-builtin-git/2.0"
+        };
+
+        if refs.is_empty() {
+            let mut line = Vec::new();
+            line.extend_from_slice(format!("{ZERO_OID} capabilities^{{}}\0{caps}\n").as_bytes());
+            write_pkt_line(&mut out, &line);
+        } else {
+            let mut ordered: Vec<(String, String)> = Vec::new();
+            let head_target = Self::resolve_head_ref(&repo)
+                .ok()
+                .flatten()
+                .and_then(|target| refs.get(&target).cloned());
+            if let Some(head_oid) = head_target {
+                ordered.push(("HEAD".to_string(), head_oid));
+            }
+            for (name, oid) in refs {
+                ordered.push((name, oid));
+            }
+            for (idx, (name, oid)) in ordered.into_iter().enumerate() {
+                let mut line = format!("{oid} {name}").into_bytes();
+                if idx == 0 {
+                    line.push(0);
+                    line.extend_from_slice(caps.as_bytes());
+                }
+                line.push(b'\n');
+                write_pkt_line(&mut out, &line);
+            }
+        }
+        out.extend_from_slice(b"0000");
+
+        let mut resp = Response::new(axum::body::Body::from(out));
+        *resp.status_mut() = StatusCode::OK;
+        if let Ok(hv) = HeaderValue::from_str(&format!("application/x-{svc}-advertisement")) {
+            resp.headers_mut().insert(header::CONTENT_TYPE, hv);
+        }
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        resp
+    }
+
+    pub async fn handle_upload_pack(
+        &self,
+        workspace_id: &str,
+        headers: &HeaderMap,
+        body: Bytes,
+    ) -> Response {
+        if let Err(err) = self.verify_token(workspace_id, headers).await {
+            return unauthorized_git_response(&err.to_string());
+        }
+        let clean_ws = match Self::validate_workspace_id(workspace_id) {
+            Ok(c) => c.to_string(),
+            Err(e) => return plain_err(StatusCode::BAD_REQUEST, &e.to_string()),
+        };
+        let payload = match maybe_gunzip(headers, &body) {
+            Ok(p) => p,
+            Err(e) => return plain_err(StatusCode::BAD_REQUEST, &e.to_string()),
+        };
+        if self.config.max_pack_size_bytes > 0 && payload.len() > self.config.max_pack_size_bytes {
+            return plain_err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "pack payload exceeds max_pack_size_bytes",
+            );
+        }
+
+        let ws_lock = self.workspace_lock(&clean_ws).await;
+        let _guard = ws_lock.lock().await;
+        let repo = match self.repo_path(&clean_ws) {
+            Ok(r) => r,
+            Err(e) => return plain_err(StatusCode::BAD_REQUEST, &e.to_string()),
+        };
+        if let Err(e) = Self::init_bare_repo_on_disk(&repo) {
+            return plain_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+
+        let (wants, haves, caps, saw_done) = match parse_upload_pack_request(&payload) {
+            Ok(v) => v,
+            Err(e) => return plain_err(StatusCode::BAD_REQUEST, &e.to_string()),
+        };
+
+        let mut resp_bytes = Vec::new();
+        if !saw_done || wants.is_empty() {
+            write_pkt_line(&mut resp_bytes, b"NAK\n");
+            return ok_git_response("application/x-git-upload-pack-result", resp_bytes);
+        }
+
+        let pack = match Self::build_pack_for_wants(&repo, &wants, &haves) {
+            Ok(p) => p,
+            Err(e) => return plain_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        };
+
+        write_pkt_line(&mut resp_bytes, b"NAK\n");
+        let use_sideband = caps.contains("side-band-64k") || caps.contains("side-band");
+        if use_sideband {
+            for chunk in pack.chunks(65500) {
+                let mut pkt = Vec::with_capacity(1 + chunk.len());
+                pkt.push(1);
+                pkt.extend_from_slice(chunk);
+                write_pkt_line(&mut resp_bytes, &pkt);
+            }
+            resp_bytes.extend_from_slice(b"0000");
+        } else {
+            resp_bytes.extend_from_slice(&pack);
+        }
+
+        ok_git_response("application/x-git-upload-pack-result", resp_bytes)
+    }
+
+    pub async fn handle_receive_pack(
+        &self,
+        workspace_id: &str,
+        headers: &HeaderMap,
+        body: Bytes,
+    ) -> Response {
+        if let Err(err) = self.verify_token(workspace_id, headers).await {
+            return unauthorized_git_response(&err.to_string());
+        }
+        let clean_ws = match Self::validate_workspace_id(workspace_id) {
+            Ok(c) => c.to_string(),
+            Err(e) => return plain_err(StatusCode::BAD_REQUEST, &e.to_string()),
+        };
+        let payload = match maybe_gunzip(headers, &body) {
+            Ok(p) => p,
+            Err(e) => return plain_err(StatusCode::BAD_REQUEST, &e.to_string()),
+        };
+        if self.config.max_pack_size_bytes > 0 && payload.len() > self.config.max_pack_size_bytes {
+            return plain_err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "pack payload exceeds max_pack_size_bytes",
+            );
+        }
+
+        let ws_lock = self.workspace_lock(&clean_ws).await;
+        let _guard = ws_lock.lock().await;
+        let repo = match self.repo_path(&clean_ws) {
+            Ok(r) => r,
+            Err(e) => return plain_err(StatusCode::BAD_REQUEST, &e.to_string()),
+        };
+        if let Err(e) = Self::init_bare_repo_on_disk(&repo) {
+            return plain_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+
+        let (commands, caps, pack_slice) = match parse_receive_pack_request(&payload) {
+            Ok(v) => v,
+            Err(e) => return plain_err(StatusCode::BAD_REQUEST, &e.to_string()),
+        };
+
+        let unpack_res = if pack_slice.starts_with(b"PACK") {
+            Self::unpack_packfile_into_repo(&repo, pack_slice)
+        } else {
+            Ok(0)
+        };
+
+        let mut report = Vec::new();
+        let report_status = caps.contains("report-status");
+
+        match unpack_res {
+            Ok(_) => {
+                if report_status {
+                    write_pkt_line(&mut report, b"unpack ok\n");
+                }
+                for cmd in &commands {
+                    match Self::apply_ref_command(&repo, cmd) {
+                        Ok(()) => {
+                            if report_status {
+                                write_pkt_line(
+                                    &mut report,
+                                    format!("ok {}\n", cmd.refname).as_bytes(),
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            if report_status {
+                                write_pkt_line(
+                                    &mut report,
+                                    format!("ng {} {}\n", cmd.refname, e).as_bytes(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if report_status {
+                    write_pkt_line(&mut report, format!("unpack {}\n", e).as_bytes());
+                    for cmd in &commands {
+                        write_pkt_line(
+                            &mut report,
+                            format!("ng {} unpack failed\n", cmd.refname).as_bytes(),
+                        );
+                    }
+                } else {
+                    return plain_err(StatusCode::BAD_REQUEST, &e.to_string());
+                }
+            }
+        }
+
+        if report_status {
+            report.extend_from_slice(b"0000");
+        }
+
+        if caps.contains("side-band-64k") || caps.contains("side-band") {
+            let mut muxed = Vec::new();
+            if !report.is_empty() {
+                let mut pkt = Vec::with_capacity(1 + report.len());
+                pkt.push(1);
+                pkt.extend_from_slice(&report);
+                write_pkt_line(&mut muxed, &pkt);
+            }
+            muxed.extend_from_slice(b"0000");
+            return ok_git_response("application/x-git-receive-pack-result", muxed);
+        }
+
+        ok_git_response("application/x-git-receive-pack-result", report)
+    }
+
+    // -------------------------------------------------------------------------
+    // Control-side Context Inspection Helpers (pure Rust object reads)
+    // -------------------------------------------------------------------------
+
+    pub async fn list_files_at_commit(
+        &self,
+        workspace_id: &str,
+        commit_oid: &str,
+    ) -> TaskFlowResult<Vec<ContextFileEntry>> {
+        let clean_ws = Self::validate_workspace_id(workspace_id)?;
+        let ws_lock = self.workspace_lock(clean_ws).await;
+        let _guard = ws_lock.lock().await;
+        let repo = self.repo_path(clean_ws)?;
+        if !repo.exists() {
+            return Ok(Vec::new());
+        }
+        let tree_oid = Self::commit_tree_oid(&repo, commit_oid)?;
+        let mut files = Vec::new();
+        Self::walk_tree_entries(&repo, &tree_oid, "", &mut files)?;
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(files)
+    }
+
+    pub async fn read_file_at_commit(
+        &self,
+        workspace_id: &str,
+        commit_oid: &str,
+        rel_path: &str,
+    ) -> TaskFlowResult<Option<Vec<u8>>> {
+        let clean_rel = rel_path.trim_start_matches('/').replace('\\', "/");
+        if clean_rel.is_empty() || clean_rel.contains("..") {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "invalid relative context path '{rel_path}'"
+            )));
+        }
+        let clean_ws = Self::validate_workspace_id(workspace_id)?;
+        let ws_lock = self.workspace_lock(clean_ws).await;
+        let _guard = ws_lock.lock().await;
+        let repo = self.repo_path(clean_ws)?;
+        if !repo.exists() {
+            return Ok(None);
+        }
+        let tree_oid = Self::commit_tree_oid(&repo, commit_oid)?;
+        Self::find_blob_in_tree(&repo, &tree_oid, &clean_rel)
+    }
+
+    // -------------------------------------------------------------------------
+    // Loose Object, Tree, Ref & PACK v2 Engine
+    // -------------------------------------------------------------------------
+
+    fn collect_refs(repo: &Path) -> TaskFlowResult<BTreeMap<String, String>> {
+        let mut refs = BTreeMap::new();
+        let refs_root = repo.join("refs");
+        if refs_root.exists() {
+            Self::walk_ref_dir(repo, &refs_root, &mut refs)?;
+        }
+        Ok(refs)
+    }
+
+    fn walk_ref_dir(
+        repo: &Path,
+        dir: &Path,
+        out: &mut BTreeMap<String, String>,
+    ) -> TaskFlowResult<()> {
+        for entry in fs::read_dir(dir).map_err(|e| TaskFlowError::Internal(e.to_string()))? {
+            let entry = entry.map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+            let path = entry.path();
+            if path.is_dir() {
+                Self::walk_ref_dir(repo, &path, out)?;
+            } else if path.is_file() {
+                let rel = path
+                    .strip_prefix(repo)
+                    .map_err(|e| TaskFlowError::Internal(e.to_string()))?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let content = fs::read_to_string(&path)
+                    .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+                let oid = content.trim().to_string();
+                if oid.len() == 40 && oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    out.insert(rel, oid);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_head_ref(repo: &Path) -> TaskFlowResult<Option<String>> {
+        let head_path = repo.join("HEAD");
+        if !head_path.exists() {
+            return Ok(None);
+        }
+        let text =
+            fs::read_to_string(head_path).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let trimmed = text.trim();
+        if let Some(target) = trimmed.strip_prefix("ref: ") {
+            return Ok(Some(target.trim().to_string()));
+        }
+        Ok(None)
+    }
+
+    fn apply_ref_command(repo: &Path, cmd: &RefUpdateCommand) -> TaskFlowResult<()> {
+        if !cmd.refname.starts_with("refs/")
+            || cmd.refname.contains("..")
+            || cmd.refname.contains('\\')
+            || cmd.refname.contains('\0')
+        {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "invalid refname {}",
+                cmd.refname
+            )));
+        }
+
+        let ref_path = repo.join(&cmd.refname);
+        let current = if ref_path.exists() {
+            fs::read_to_string(&ref_path)
+                .map_err(|e| TaskFlowError::Internal(e.to_string()))?
+                .trim()
+                .to_string()
+        } else {
+            ZERO_OID.to_string()
+        };
+
+        if cmd.old_oid != current {
+            return Err(TaskFlowError::Conflict(format!(
+                "stale old_oid for {} (expected {current}, got {})",
+                cmd.refname, cmd.old_oid
+            )));
+        }
+
+        if cmd.new_oid == ZERO_OID {
+            if ref_path.exists() {
+                fs::remove_file(&ref_path).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+            }
+            return Ok(());
+        }
+
+        if Self::read_loose_object(repo, &cmd.new_oid).is_err() {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "missing target object {}",
+                cmd.new_oid
+            )));
+        }
+
+        if let Some(parent) = ref_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        }
+        let tmp_path = ref_path.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
+        fs::write(&tmp_path, format!("{}\n", cmd.new_oid))
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        fs::rename(&tmp_path, &ref_path).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        Ok(())
+    }
+
+    fn object_path(repo: &Path, oid_hex: &str) -> TaskFlowResult<PathBuf> {
+        if oid_hex.len() != 40 || !oid_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "invalid object oid '{oid_hex}'"
+            )));
+        }
+        Ok(repo.join("objects").join(&oid_hex[..2]).join(&oid_hex[2..]))
+    }
+
+    fn write_loose_object(repo: &Path, kind: GitObjKind, data: &[u8]) -> TaskFlowResult<String> {
+        let header = format!("{} {}\0", kind.as_str(), data.len());
+        let mut hasher = Sha1::new();
+        hasher.update(header.as_bytes());
+        hasher.update(data);
+        let digest = hasher.finalize();
+        let oid_hex = hex_encode(&digest);
+
+        let path = Self::object_path(repo, &oid_hex)?;
+        if path.exists() {
+            return Ok(oid_hex);
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        }
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(header.as_bytes())
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        encoder
+            .write_all(data)
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let compressed = encoder
+            .finish()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+
+        let tmp = path.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
+        fs::write(&tmp, compressed).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        fs::rename(&tmp, &path).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        Ok(oid_hex)
+    }
+
+    fn read_loose_object(repo: &Path, oid_hex: &str) -> TaskFlowResult<(GitObjKind, Vec<u8>)> {
+        let path = Self::object_path(repo, oid_hex)?;
+        if !path.exists() {
+            return Err(TaskFlowError::NotFound(format!(
+                "git object {oid_hex} not found"
+            )));
+        }
+        let compressed = fs::read(&path).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let mut decoder = ZlibDecoder::new(&compressed[..]);
+        let mut raw = Vec::new();
+        decoder.read_to_end(&mut raw).map_err(|e| {
+            TaskFlowError::GitSyncFailed(format!("corrupt loose object {oid_hex}: {e}"))
+        })?;
+
+        let nul_pos = raw
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| TaskFlowError::GitSyncFailed("invalid loose object header".into()))?;
+        let header_str = std::str::from_utf8(&raw[..nul_pos])
+            .map_err(|_| TaskFlowError::GitSyncFailed("non-utf8 git object header".into()))?;
+        let (kind_str, size_str) = header_str
+            .split_once(' ')
+            .ok_or_else(|| TaskFlowError::GitSyncFailed("malformed git object header".into()))?;
+        let kind = GitObjKind::parse(kind_str).ok_or_else(|| {
+            TaskFlowError::GitSyncFailed(format!("unknown git object kind '{kind_str}'"))
+        })?;
+        let expected_size: usize = size_str
+            .parse()
+            .map_err(|_| TaskFlowError::GitSyncFailed("invalid git object size".into()))?;
+        let content = raw[nul_pos + 1..].to_vec();
+        if content.len() != expected_size {
+            return Err(TaskFlowError::GitSyncFailed(format!(
+                "git object {oid_hex} size mismatch"
+            )));
+        }
+        Ok((kind, content))
+    }
+
+    fn commit_tree_oid(repo: &Path, commit_oid: &str) -> TaskFlowResult<String> {
+        let (kind, data) = Self::read_loose_object(repo, commit_oid)?;
+        if kind != GitObjKind::Commit {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "object {commit_oid} is not a commit"
+            )));
+        }
+        let text = String::from_utf8_lossy(&data);
+        for line in text.lines() {
+            if let Some(tree) = line.strip_prefix("tree ") {
+                return Ok(tree.trim().to_string());
+            }
+            if line.is_empty() {
+                break;
+            }
+        }
+        Err(TaskFlowError::GitSyncFailed(format!(
+            "commit {commit_oid} missing tree header"
+        )))
+    }
+
+    fn parse_tree_entries(data: &[u8]) -> TaskFlowResult<Vec<(String, String, String)>> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let space_pos = data[pos..]
+                .iter()
+                .position(|&b| b == b' ')
+                .ok_or_else(|| TaskFlowError::GitSyncFailed("malformed git tree mode".into()))?;
+            let mode = std::str::from_utf8(&data[pos..pos + space_pos])
+                .map_err(|_| TaskFlowError::GitSyncFailed("non-utf8 tree mode".into()))?
+                .to_string();
+            pos += space_pos + 1;
+
+            let nul_pos = data[pos..]
+                .iter()
+                .position(|&b| b == 0)
+                .ok_or_else(|| TaskFlowError::GitSyncFailed("malformed git tree name".into()))?;
+            let name = std::str::from_utf8(&data[pos..pos + nul_pos])
+                .map_err(|_| TaskFlowError::GitSyncFailed("non-utf8 tree entry name".into()))?
+                .to_string();
+            pos += nul_pos + 1;
+
+            if pos + 20 > data.len() {
+                return Err(TaskFlowError::GitSyncFailed(
+                    "truncated git tree sha1".into(),
+                ));
+            }
+            let oid = hex_encode(&data[pos..pos + 20]);
+            pos += 20;
+            out.push((mode, name, oid));
+        }
+        Ok(out)
+    }
+
+    fn walk_tree_entries(
+        repo: &Path,
+        tree_oid: &str,
+        prefix: &str,
+        out: &mut Vec<ContextFileEntry>,
+    ) -> TaskFlowResult<()> {
+        let (kind, data) = Self::read_loose_object(repo, tree_oid)?;
+        if kind != GitObjKind::Tree {
+            return Err(TaskFlowError::GitSyncFailed(format!(
+                "expected tree for {tree_oid}"
+            )));
+        }
+        for (mode, name, oid) in Self::parse_tree_entries(&data)? {
+            let full_path = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if mode == "40000" || mode == "040000" {
+                Self::walk_tree_entries(repo, &oid, &full_path, out)?;
+            } else if let Ok((GitObjKind::Blob, blob)) = Self::read_loose_object(repo, &oid) {
+                out.push(ContextFileEntry {
+                    path: full_path,
+                    size_bytes: blob.len() as u64,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn find_blob_in_tree(
+        repo: &Path,
+        tree_oid: &str,
+        rel_path: &str,
+    ) -> TaskFlowResult<Option<Vec<u8>>> {
+        let mut parts = rel_path.splitn(2, '/');
+        let head = parts.next().unwrap_or("");
+        let rest = parts.next();
+        let (kind, data) = Self::read_loose_object(repo, tree_oid)?;
+        if kind != GitObjKind::Tree {
+            return Ok(None);
+        }
+        for (mode, name, oid) in Self::parse_tree_entries(&data)? {
+            if name == head {
+                match rest {
+                    Some(sub) => {
+                        if mode == "40000" || mode == "040000" {
+                            return Self::find_blob_in_tree(repo, &oid, sub);
+                        }
+                        return Ok(None);
+                    }
+                    None => {
+                        if mode != "40000" && mode != "040000" {
+                            let (bkind, bytes) = Self::read_loose_object(repo, &oid)?;
+                            if bkind == GitObjKind::Blob {
+                                return Ok(Some(bytes));
+                            }
+                        }
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn collect_reachable_objects(
+        repo: &Path,
+        roots: &[String],
+        stop_at: &HashSet<String>,
+    ) -> TaskFlowResult<Vec<(String, GitObjKind, Vec<u8>)>> {
+        let mut excluded = HashSet::new();
+        let mut stop_queue: VecDeque<String> = stop_at.iter().cloned().collect();
+        while let Some(oid) = stop_queue.pop_front() {
+            if !excluded.insert(oid.clone()) {
+                continue;
+            }
+            if let Ok((kind, data)) = Self::read_loose_object(repo, &oid) {
+                match kind {
+                    GitObjKind::Commit => {
+                        let text = String::from_utf8_lossy(&data);
+                        for line in text.lines() {
+                            if let Some(t) = line.strip_prefix("tree ") {
+                                stop_queue.push_back(t.trim().to_string());
+                            } else if let Some(p) = line.strip_prefix("parent ") {
+                                stop_queue.push_back(p.trim().to_string());
+                            } else if line.is_empty() {
+                                break;
+                            }
+                        }
+                    }
+                    GitObjKind::Tree => {
+                        if let Ok(entries) = Self::parse_tree_entries(&data) {
+                            for (_, _, child_oid) in entries {
+                                stop_queue.push_back(child_oid);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut seen = HashSet::new();
+        let mut queue: VecDeque<String> = roots.iter().cloned().collect();
+        let mut result = Vec::new();
+
+        while let Some(oid) = queue.pop_front() {
+            if excluded.contains(&oid) || !seen.insert(oid.clone()) {
+                continue;
+            }
+            let (kind, data) = Self::read_loose_object(repo, &oid)?;
+            match kind {
+                GitObjKind::Commit => {
+                    let text = String::from_utf8_lossy(&data);
+                    for line in text.lines() {
+                        if let Some(t) = line.strip_prefix("tree ") {
+                            queue.push_back(t.trim().to_string());
+                        } else if let Some(p) = line.strip_prefix("parent ") {
+                            queue.push_back(p.trim().to_string());
+                        } else if line.is_empty() {
+                            break;
+                        }
+                    }
+                }
+                GitObjKind::Tree => {
+                    for (_, _, child_oid) in Self::parse_tree_entries(&data)? {
+                        queue.push_back(child_oid);
+                    }
+                }
+                GitObjKind::Tag => {
+                    let text = String::from_utf8_lossy(&data);
+                    for line in text.lines() {
+                        if let Some(obj) = line.strip_prefix("object ") {
+                            queue.push_back(obj.trim().to_string());
+                            break;
+                        }
+                    }
+                }
+                GitObjKind::Blob => {}
+            }
+            result.push((oid, kind, data));
+        }
+
+        Ok(result)
+    }
+
+    fn build_pack_for_wants(
+        repo: &Path,
+        wants: &[String],
+        haves: &HashSet<String>,
+    ) -> TaskFlowResult<Vec<u8>> {
+        let objects = Self::collect_reachable_objects(repo, wants, haves)?;
+        let mut pack = Vec::new();
+        pack.extend_from_slice(b"PACK");
+        pack.extend_from_slice(&2u32.to_be_bytes());
+        pack.extend_from_slice(&(objects.len() as u32).to_be_bytes());
+
+        for (_oid, kind, data) in &objects {
+            encode_pack_obj_header(&mut pack, kind.pack_type_id(), data.len());
+            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+            encoder
+                .write_all(data)
+                .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+            let compressed = encoder
+                .finish()
+                .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+            pack.extend_from_slice(&compressed);
+        }
+
+        let mut hasher = Sha1::new();
+        hasher.update(&pack);
+        let trailer = hasher.finalize();
+        pack.extend_from_slice(&trailer);
+        Ok(pack)
+    }
+
+    fn unpack_packfile_into_repo(repo: &Path, pack: &[u8]) -> TaskFlowResult<usize> {
+        if pack.len() < 32 || &pack[..4] != b"PACK" {
+            return Err(TaskFlowError::GitSyncFailed("invalid PACK header".into()));
+        }
+        let version = u32::from_be_bytes(pack[4..8].try_into().unwrap());
+        if version != 2 {
+            return Err(TaskFlowError::GitSyncFailed(format!(
+                "unsupported PACK version {version}"
+            )));
+        }
+        let count = u32::from_be_bytes(pack[8..12].try_into().unwrap()) as usize;
+
+        let body_end = pack.len() - 20;
+        let expected_sha = &pack[body_end..];
+        let mut hasher = Sha1::new();
+        hasher.update(&pack[..body_end]);
+        let actual_sha = hasher.finalize();
+        if actual_sha.as_slice() != expected_sha {
+            return Err(TaskFlowError::GitSyncFailed(
+                "PACK trailing SHA-1 checksum mismatch".into(),
+            ));
+        }
+
+        enum PendingDelta {
+            Ofs { base_offset: usize, delta: Vec<u8> },
+            Ref { base_oid: String, delta: Vec<u8> },
+        }
+
+        let mut resolved_by_offset: HashMap<usize, (GitObjKind, String, Vec<u8>)> =
+            HashMap::with_capacity(count);
+        let mut resolved_by_oid: HashMap<String, (GitObjKind, Vec<u8>)> =
+            HashMap::with_capacity(count);
+        let mut pending: Vec<(usize, PendingDelta)> = Vec::new();
+
+        let mut pos = 12usize;
+        for _ in 0..count {
+            if pos >= body_end {
+                return Err(TaskFlowError::GitSyncFailed(
+                    "unexpected EOF inside PACK".into(),
+                ));
+            }
+            let entry_offset = pos;
+            let first = pack[pos];
+            pos += 1;
+            let obj_type = (first >> 4) & 0x07;
+            let mut size = (first & 0x0f) as usize;
+            let mut shift = 4usize;
+            let mut cont = (first & 0x80) != 0;
+            while cont {
+                if pos >= body_end {
+                    return Err(TaskFlowError::GitSyncFailed(
+                        "truncated object header".into(),
+                    ));
+                }
+                let b = pack[pos];
+                pos += 1;
+                size |= ((b & 0x7f) as usize) << shift;
+                shift += 7;
+                cont = (b & 0x80) != 0;
+            }
+
+            match obj_type {
+                1..=4 => {
+                    let kind = match obj_type {
+                        1 => GitObjKind::Commit,
+                        2 => GitObjKind::Tree,
+                        3 => GitObjKind::Blob,
+                        4 => GitObjKind::Tag,
+                        _ => unreachable!(),
+                    };
+                    let (consumed, data) = inflate_pack_entry(&pack[pos..body_end], size)?;
+                    pos += consumed;
+                    let oid = Self::write_loose_object(repo, kind, &data)?;
+                    resolved_by_offset.insert(entry_offset, (kind, oid.clone(), data.clone()));
+                    resolved_by_oid.insert(oid, (kind, data));
+                }
+                6 => {
+                    // OFS_DELTA negative offset encoding
+                    if pos >= body_end {
+                        return Err(TaskFlowError::GitSyncFailed("truncated OFS_DELTA".into()));
+                    }
+                    let mut b = pack[pos];
+                    pos += 1;
+                    let mut back_off = (b & 0x7f) as usize;
+                    while (b & 0x80) != 0 {
+                        if pos >= body_end {
+                            return Err(TaskFlowError::GitSyncFailed("truncated OFS_DELTA".into()));
+                        }
+                        b = pack[pos];
+                        pos += 1;
+                        back_off = ((back_off + 1) << 7) | ((b & 0x7f) as usize);
+                    }
+                    let base_offset = entry_offset.checked_sub(back_off).ok_or_else(|| {
+                        TaskFlowError::GitSyncFailed("invalid OFS_DELTA back offset".into())
+                    })?;
+                    let (consumed, delta) = inflate_pack_entry(&pack[pos..body_end], size)?;
+                    pos += consumed;
+                    pending.push((entry_offset, PendingDelta::Ofs { base_offset, delta }));
+                }
+                7 => {
+                    // REF_DELTA 20-byte base oid
+                    if pos + 20 > body_end {
+                        return Err(TaskFlowError::GitSyncFailed("truncated REF_DELTA".into()));
+                    }
+                    let base_oid = hex_encode(&pack[pos..pos + 20]);
+                    pos += 20;
+                    let (consumed, delta) = inflate_pack_entry(&pack[pos..body_end], size)?;
+                    pos += consumed;
+                    pending.push((entry_offset, PendingDelta::Ref { base_oid, delta }));
+                }
+                other => {
+                    return Err(TaskFlowError::GitSyncFailed(format!(
+                        "unsupported PACK object type {other}"
+                    )));
+                }
+            }
+        }
+
+        while !pending.is_empty() {
+            let mut next_pending = Vec::new();
+            let mut progressed = false;
+            for (entry_offset, item) in pending {
+                match &item {
+                    PendingDelta::Ofs { base_offset, delta } => {
+                        if let Some((kind, _base_oid, base_bytes)) =
+                            resolved_by_offset.get(base_offset).cloned()
+                        {
+                            let data = apply_git_delta(&base_bytes, delta)?;
+                            let oid = Self::write_loose_object(repo, kind, &data)?;
+                            resolved_by_offset
+                                .insert(entry_offset, (kind, oid.clone(), data.clone()));
+                            resolved_by_oid.insert(oid, (kind, data));
+                            progressed = true;
+                        } else {
+                            next_pending.push((entry_offset, item));
+                        }
+                    }
+                    PendingDelta::Ref { base_oid, delta } => {
+                        let base_resolved = if let Some(hit) = resolved_by_oid.get(base_oid) {
+                            Some(hit.clone())
+                        } else {
+                            Self::read_loose_object(repo, base_oid).ok()
+                        };
+                        if let Some((kind, base_bytes)) = base_resolved {
+                            let data = apply_git_delta(&base_bytes, delta)?;
+                            let oid = Self::write_loose_object(repo, kind, &data)?;
+                            resolved_by_offset
+                                .insert(entry_offset, (kind, oid.clone(), data.clone()));
+                            resolved_by_oid.insert(oid, (kind, data));
+                            progressed = true;
+                        } else {
+                            next_pending.push((entry_offset, item));
+                        }
+                    }
+                }
+            }
+            if !progressed {
+                return Err(TaskFlowError::GitSyncFailed(
+                    "unresolvable delta chain in PACK".into(),
+                ));
+            }
+            pending = next_pending;
+        }
+
+        Ok(count)
+    }
+}
+
+struct RefUpdateCommand {
+    old_oid: String,
+    new_oid: String,
+    refname: String,
+}
+
+fn encode_pack_obj_header(out: &mut Vec<u8>, type_id: u8, mut size: usize) {
+    let mut b = ((type_id & 0x07) << 4) | ((size & 0x0f) as u8);
+    size >>= 4;
+    if size > 0 {
+        b |= 0x80;
+    }
+    out.push(b);
+    while size > 0 {
+        let mut next = (size & 0x7f) as u8;
+        size >>= 7;
+        if size > 0 {
+            next |= 0x80;
+        }
+        out.push(next);
+    }
+}
+
+fn inflate_pack_entry(input: &[u8], expected_size: usize) -> TaskFlowResult<(usize, Vec<u8>)> {
+    let mut decomp = Decompress::new(true);
+    let mut out = vec![0u8; expected_size.max(64)];
+    let mut total_out = 0usize;
+    let mut total_in = 0usize;
+
+    loop {
+        if total_out == out.len() {
+            out.resize(out.len().saturating_mul(2).max(1024), 0);
+        }
+        let before_in = decomp.total_in();
+        let before_out = decomp.total_out();
+        let status = decomp
+            .decompress(
+                &input[total_in..],
+                &mut out[total_out..],
+                FlushDecompress::None,
+            )
+            .map_err(|e| {
+                TaskFlowError::GitSyncFailed(format!("zlib pack decompress error: {e}"))
+            })?;
+        total_in += (decomp.total_in() - before_in) as usize;
+        total_out += (decomp.total_out() - before_out) as usize;
+        match status {
+            FlateStatus::StreamEnd => {
+                out.truncate(total_out);
+                if total_out != expected_size {
+                    return Err(TaskFlowError::GitSyncFailed(format!(
+                        "PACK entry size mismatch: expected {expected_size}, got {total_out}"
+                    )));
+                }
+                return Ok((total_in, out));
+            }
+            FlateStatus::Ok | FlateStatus::BufError => {
+                if total_in >= input.len() && total_out != expected_size {
+                    return Err(TaskFlowError::GitSyncFailed(
+                        "unexpected EOF while inflating PACK entry".into(),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn apply_git_delta(base: &[u8], delta: &[u8]) -> TaskFlowResult<Vec<u8>> {
+    let (src_size, mut pos) = read_delta_varint(delta, 0)?;
+    if src_size != base.len() {
+        return Err(TaskFlowError::GitSyncFailed(format!(
+            "delta base size mismatch: expected {src_size}, got {}",
+            base.len()
+        )));
+    }
+    let (dst_size, next_pos) = read_delta_varint(delta, pos)?;
+    pos = next_pos;
+
+    let mut out = Vec::with_capacity(dst_size);
+    while pos < delta.len() {
+        let cmd = delta[pos];
+        pos += 1;
+        if (cmd & 0x80) != 0 {
+            let mut copy_off = 0usize;
+            let mut copy_len = 0usize;
+            if (cmd & 0x01) != 0 {
+                copy_off |= *delta.get(pos).ok_or_else(delta_eof)? as usize;
+                pos += 1;
+            }
+            if (cmd & 0x02) != 0 {
+                copy_off |= (*delta.get(pos).ok_or_else(delta_eof)? as usize) << 8;
+                pos += 1;
+            }
+            if (cmd & 0x04) != 0 {
+                copy_off |= (*delta.get(pos).ok_or_else(delta_eof)? as usize) << 16;
+                pos += 1;
+            }
+            if (cmd & 0x08) != 0 {
+                copy_off |= (*delta.get(pos).ok_or_else(delta_eof)? as usize) << 24;
+                pos += 1;
+            }
+            if (cmd & 0x10) != 0 {
+                copy_len |= *delta.get(pos).ok_or_else(delta_eof)? as usize;
+                pos += 1;
+            }
+            if (cmd & 0x20) != 0 {
+                copy_len |= (*delta.get(pos).ok_or_else(delta_eof)? as usize) << 8;
+                pos += 1;
+            }
+            if (cmd & 0x40) != 0 {
+                copy_len |= (*delta.get(pos).ok_or_else(delta_eof)? as usize) << 16;
+                pos += 1;
+            }
+            if copy_len == 0 {
+                copy_len = 0x10000;
+            }
+            let end = copy_off.saturating_add(copy_len);
+            if end > base.len() {
+                return Err(TaskFlowError::GitSyncFailed(
+                    "delta copy out of base bounds".into(),
+                ));
+            }
+            out.extend_from_slice(&base[copy_off..end]);
+        } else if cmd != 0 {
+            let lit_len = cmd as usize;
+            if pos + lit_len > delta.len() {
+                return Err(delta_eof());
+            }
+            out.extend_from_slice(&delta[pos..pos + lit_len]);
+            pos += lit_len;
+        } else {
+            return Err(TaskFlowError::GitSyncFailed(
+                "invalid 0x00 delta opcode".into(),
+            ));
+        }
+    }
+
+    if out.len() != dst_size {
+        return Err(TaskFlowError::GitSyncFailed(format!(
+            "delta result size mismatch: expected {dst_size}, got {}",
+            out.len()
+        )));
+    }
+    Ok(out)
+}
+
+fn delta_eof() -> TaskFlowError {
+    TaskFlowError::GitSyncFailed("truncated git delta instruction".into())
+}
+
+fn read_delta_varint(buf: &[u8], mut pos: usize) -> TaskFlowResult<(usize, usize)> {
+    let mut val = 0usize;
+    let mut shift = 0usize;
+    loop {
+        let b = *buf.get(pos).ok_or_else(delta_eof)?;
+        pos += 1;
+        val |= ((b & 0x7f) as usize) << shift;
+        if (b & 0x80) == 0 {
+            return Ok((val, pos));
+        }
+        shift += 7;
+    }
+}
+
+fn write_pkt_line(out: &mut Vec<u8>, payload: &[u8]) {
+    let total = payload.len() + 4;
+    out.extend_from_slice(format!("{total:04x}").as_bytes());
+    out.extend_from_slice(payload);
+}
+
+enum Pkt<'a> {
+    Flush,
+    Data(&'a [u8]),
+}
+
+fn read_pkt_lines(mut input: &[u8]) -> TaskFlowResult<(Vec<Pkt<'_>>, &[u8])> {
+    let mut lines = Vec::new();
+    while input.len() >= 4 {
+        if input.starts_with(b"PACK") {
+            break;
+        }
+        let len_str = std::str::from_utf8(&input[..4])
+            .map_err(|_| TaskFlowError::GitSyncFailed("non-ascii pkt-line length".into()))?;
+        let len = u16::from_str_radix(len_str, 16)
+            .map_err(|_| TaskFlowError::GitSyncFailed(format!("bad pkt-line len '{len_str}'")))?;
+        if len == 0 {
+            input = &input[4..];
+            lines.push(Pkt::Flush);
+            continue;
+        }
+        if len < 4 || input.len() < len as usize {
+            return Err(TaskFlowError::GitSyncFailed("truncated pkt-line".into()));
+        }
+        let payload = &input[4..len as usize];
+        input = &input[len as usize..];
+        lines.push(Pkt::Data(payload));
+    }
+    Ok((lines, input))
+}
+
+type ParsedUploadPack = (Vec<String>, HashSet<String>, HashSet<String>, bool);
+
+fn parse_upload_pack_request(payload: &[u8]) -> TaskFlowResult<ParsedUploadPack> {
+    let (pkts, _) = read_pkt_lines(payload)?;
+    let mut wants = Vec::new();
+    let mut haves = HashSet::new();
+    let mut caps = HashSet::new();
+    let mut saw_done = false;
+
+    for pkt in pkts {
+        let Pkt::Data(raw) = pkt else { continue };
+        let line = std::str::from_utf8(raw)
+            .map_err(|_| TaskFlowError::GitSyncFailed("non-utf8 upload-pack pkt".into()))?
+            .trim_end_matches(&['\r', '\n'][..]);
+        if let Some(rest) = line.strip_prefix("want ") {
+            let mut parts = rest.split_whitespace();
+            if let Some(oid) = parts.next() {
+                wants.push(oid.to_string());
+                if caps.is_empty() {
+                    for c in parts {
+                        caps.insert(c.to_string());
+                    }
+                }
+            }
+        } else if let Some(oid) = line.strip_prefix("have ") {
+            haves.insert(oid.trim().to_string());
+        } else if line == "done" {
+            saw_done = true;
+        }
+    }
+
+    Ok((wants, haves, caps, saw_done))
+}
+
+fn parse_receive_pack_request(
+    payload: &[u8],
+) -> TaskFlowResult<(Vec<RefUpdateCommand>, HashSet<String>, &[u8])> {
+    let mut pos = 0usize;
+    let mut commands = Vec::new();
+    let mut caps = HashSet::new();
+
+    while pos + 4 <= payload.len() {
+        let len_str = std::str::from_utf8(&payload[pos..pos + 4])
+            .map_err(|_| TaskFlowError::GitSyncFailed("non-ascii receive-pack len".into()))?;
+        let len = u16::from_str_radix(len_str, 16)
+            .map_err(|_| TaskFlowError::GitSyncFailed("bad receive-pack len".into()))?;
+        if len == 0 {
+            pos += 4;
+            break;
+        }
+        if len < 4 || pos + len as usize > payload.len() {
+            return Err(TaskFlowError::GitSyncFailed(
+                "truncated receive-pack pkt".into(),
+            ));
+        }
+        let raw = &payload[pos + 4..pos + len as usize];
+        pos += len as usize;
+
+        let (cmd_bytes, cap_bytes) = if let Some(nul) = raw.iter().position(|&b| b == 0) {
+            (&raw[..nul], Some(&raw[nul + 1..]))
+        } else {
+            (raw, None)
+        };
+        if let Some(cb) = cap_bytes {
+            if let Ok(cap_str) = std::str::from_utf8(cb) {
+                for c in cap_str.split_whitespace() {
+                    caps.insert(c.to_string());
+                }
+            }
+        }
+        let line = std::str::from_utf8(cmd_bytes)
+            .map_err(|_| TaskFlowError::GitSyncFailed("non-utf8 ref cmd".into()))?
+            .trim_end_matches(&['\r', '\n'][..]);
+        let mut parts = line.split_whitespace();
+        let old_oid = parts
+            .next()
+            .ok_or_else(|| TaskFlowError::GitSyncFailed("missing old_oid".into()))?
+            .to_string();
+        let new_oid = parts
+            .next()
+            .ok_or_else(|| TaskFlowError::GitSyncFailed("missing new_oid".into()))?
+            .to_string();
+        let refname = parts
+            .next()
+            .ok_or_else(|| TaskFlowError::GitSyncFailed("missing refname".into()))?
+            .to_string();
+        commands.push(RefUpdateCommand {
+            old_oid,
+            new_oid,
+            refname,
+        });
+    }
+
+    Ok((commands, caps, &payload[pos..]))
+}
+
+fn maybe_gunzip(headers: &HeaderMap, body: &[u8]) -> TaskFlowResult<Vec<u8>> {
+    let is_gzip = headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.eq_ignore_ascii_case("gzip"));
+    if !is_gzip {
+        return Ok(body.to_vec());
+    }
+    let mut dec = GzDecoder::new(body);
+    let mut out = Vec::new();
+    dec.read_to_end(&mut out)
+        .map_err(|e| TaskFlowError::InvalidRequest(format!("gzip decode error: {e}")))?;
+    Ok(out)
+}
+
+fn extract_auth_token(raw_header: &str) -> Option<String> {
+    let trimmed = raw_header.trim();
+    if let Some(bearer) = trimmed
+        .strip_prefix("Bearer ")
+        .or_else(|| trimmed.strip_prefix("bearer "))
+    {
+        let tok = bearer.trim();
+        if !tok.is_empty() {
+            return Some(tok.to_string());
+        }
+    }
+    if let Some(basic_b64) = trimmed
+        .strip_prefix("Basic ")
+        .or_else(|| trimmed.strip_prefix("basic "))
+    {
+        let decoded = decode_base64(basic_b64.trim())?;
+        let text = String::from_utf8(decoded).ok()?;
+        if let Some((user, pass)) = text.split_once(':') {
+            if !pass.is_empty() {
+                return Some(pass.to_string());
+            }
+            if !user.is_empty() {
+                return Some(user.to_string());
+            }
+        } else if !text.is_empty() {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for b in input.bytes() {
+        if b == b'=' || b.is_ascii_whitespace() {
+            continue;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+fn extract_host_from_url(url: &str) -> String {
+    let without_scheme = url
+        .trim()
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or_else(|| url.trim());
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        if let Some((host, _)) = bracketed.split_once(']') {
+            return host.to_string();
+        }
+    }
+    authority
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(authority)
+        .to_string()
+}
+
+fn probe_local_ip_toward(target_host: &str) -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect((target_host, 8081)).ok()?;
+    if let Ok(std::net::SocketAddr::V4(v4)) = sock.local_addr() {
+        let ip = v4.ip();
+        if !ip.is_unspecified() {
+            return Some(ip.to_string());
+        }
+    }
+    None
+}
+
+fn ok_git_response(content_type: &str, body: Vec<u8>) -> Response {
+    let mut resp = Response::new(axum::body::Body::from(body));
+    *resp.status_mut() = StatusCode::OK;
+    if let Ok(hv) = HeaderValue::from_str(content_type) {
+        resp.headers_mut().insert(header::CONTENT_TYPE, hv);
+    }
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    resp
+}
+
+fn unauthorized_git_response(msg: &str) -> Response {
+    let mut resp = Response::new(axum::body::Body::from(msg.to_string()));
+    *resp.status_mut() = StatusCode::UNAUTHORIZED;
+    resp.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static("Bearer realm=\"taskflow-builtin-git\""),
+    );
+    resp
+}
+
+fn plain_err(status: StatusCode, msg: &str) -> Response {
+    let mut resp = Response::new(axum::body::Body::from(msg.to_string()));
+    *resp.status_mut() = status;
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        Router,
+        extract::{Path as AxumPath, Query, State},
+        routing::{get, post},
+    };
+    use std::process::Command;
+
+    #[derive(Deserialize)]
+    struct InfoRefsQ {
+        service: Option<String>,
+    }
+
+    async fn info_refs_ep(
+        State(git): State<Arc<BuiltinGitService>>,
+        AxumPath(ws_repo): AxumPath<String>,
+        Query(q): Query<InfoRefsQ>,
+        headers: HeaderMap,
+    ) -> Response {
+        git.handle_info_refs(&ws_repo, q.service.as_deref(), &headers)
+            .await
+    }
+
+    async fn upload_pack_ep(
+        State(git): State<Arc<BuiltinGitService>>,
+        AxumPath(ws_repo): AxumPath<String>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Response {
+        git.handle_upload_pack(&ws_repo, &headers, body).await
+    }
+
+    async fn receive_pack_ep(
+        State(git): State<Arc<BuiltinGitService>>,
+        AxumPath(ws_repo): AxumPath<String>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Response {
+        git.handle_receive_pack(&ws_repo, &headers, body).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_git_cli_clone_commit_push_fetch_and_token_scoping() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = Arc::new(
+            BuiltinGitService::new(BuiltinGitConfig {
+                repos_dir: tmp.path().join("repos").to_string_lossy().to_string(),
+                keep_recent_epochs: 1,
+                default_token_ttl_secs: 600,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        svc.ensure_repo("WS-GIT-1").await.unwrap();
+        svc.ensure_repo("WS-GIT-2").await.unwrap();
+
+        let app = Router::new()
+            .route("/git/{ws_repo}/info/refs", get(info_refs_ep))
+            .route("/git/{ws_repo}/git-upload-pack", post(upload_pack_ep))
+            .route("/git/{ws_repo}/git-receive-pack", post(receive_pack_ep))
+            .with_state(Arc::clone(&svc));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let tok_ep1 = svc
+            .issue_scoped_token("WS-GIT-1", "node-a", 1, Some(300))
+            .await;
+        let url_ws1 = format!("http://{addr}/git/WS-GIT-1.git");
+        let auth_hdr = format!("http.extraHeader=Authorization: Bearer {tok_ep1}");
+
+        let git_no_proxy = || {
+            let mut c = Command::new("git");
+            c.env_remove("http_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("https_proxy")
+                .env_remove("HTTPS_PROXY")
+                .env("NO_PROXY", "*")
+                .env("no_proxy", "*")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_ASKPASS", "");
+            c
+        };
+
+        // Unauthorized clone must fail when no token is sent.
+        let unauth_out = git_no_proxy()
+            .args([
+                "clone",
+                &url_ws1,
+                tmp.path().join("unauth").to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!unauth_out.status.success());
+
+        // Cross-workspace token must fail!
+        let url_ws2 = format!("http://{addr}/git/WS-GIT-2.git");
+        let cross_out = git_no_proxy()
+            .args([
+                "-c",
+                &auth_hdr,
+                "clone",
+                &url_ws2,
+                tmp.path().join("cross").to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!cross_out.status.success());
+
+        // Authorized clone of empty repo WS-GIT-1 -> create commits -> push epoch-1 & main.
+        let work_a = tmp.path().join("work-a");
+        let clone_a = git_no_proxy()
+            .args(["-c", &auth_hdr, "clone", &url_ws1, work_a.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            clone_a.status.success(),
+            "clone_a stderr: {}",
+            String::from_utf8_lossy(&clone_a.stderr)
+        );
+
+        for args in [
+            vec!["config", "user.name", "TaskFlow"],
+            vec!["config", "user.email", "tf@example.local"],
+            vec!["config", "core.autocrlf", "false"],
+            vec!["checkout", "-b", "ws/WS-GIT-1/epoch-1"],
+        ] {
+            let st = Command::new("git")
+                .args(&args)
+                .current_dir(&work_a)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+
+        fs::create_dir_all(work_a.join(".taskflow/outcomes")).unwrap();
+        fs::write(
+            work_a.join(".taskflow/context.json"),
+            r#"{"workspace_id":"WS-GIT-1","epoch":1}"#,
+        )
+        .unwrap();
+        fs::write(
+            work_a.join(".taskflow/outcomes/TSK-1.json"),
+            r#"{"result":"ok"}"#,
+        )
+        .unwrap();
+        let big_text: String = (0..200).map(|i| format!("line-{i:04}-payload\n")).collect();
+        fs::write(work_a.join("deliverable.txt"), &big_text).unwrap();
+
+        assert!(
+            Command::new("git")
+                .args(["add", "-A"])
+                .current_dir(&work_a)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-m", "epoch 1"])
+                .current_dir(&work_a)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let push_a = git_no_proxy()
+            .args(["-c", &auth_hdr, "push", "origin", "ws/WS-GIT-1/epoch-1"])
+            .current_dir(&work_a)
+            .output()
+            .unwrap();
+        assert!(
+            push_a.status.success(),
+            "push_a stderr: {}",
+            String::from_utf8_lossy(&push_a.stderr)
+        );
+
+        // Second commit producing OFS_DELTA pack -> push epoch-2.
+        fs::write(
+            work_a.join("deliverable.txt"),
+            format!("{big_text}line-0200-delta-update\n"),
+        )
+        .unwrap();
+        assert!(
+            Command::new("git")
+                .args(["checkout", "-b", "ws/WS-GIT-1/epoch-2"])
+                .current_dir(&work_a)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["add", "-A"])
+                .current_dir(&work_a)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-m", "epoch 2 delta"])
+                .current_dir(&work_a)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let push_delta = git_no_proxy()
+            .args(["-c", &auth_hdr, "push", "origin", "ws/WS-GIT-1/epoch-2"])
+            .current_dir(&work_a)
+            .output()
+            .unwrap();
+        assert!(
+            push_delta.status.success(),
+            "push_delta stderr: {}",
+            String::from_utf8_lossy(&push_delta.stderr)
+        );
+
+        let commit2 = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&work_a)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        // Inspect committed files directly via pure-Rust builtin-git reader!
+        let files = svc
+            .list_files_at_commit("WS-GIT-1", &commit2)
+            .await
+            .unwrap();
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&".taskflow/context.json"));
+        assert!(paths.contains(&".taskflow/outcomes/TSK-1.json"));
+        assert!(paths.contains(&"deliverable.txt"));
+
+        let deliv = svc
+            .read_file_at_commit("WS-GIT-1", &commit2, "deliverable.txt")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&deliv).contains("line-0200-delta-update"));
+
+        // Node B fetches epoch-1 then incremental fetches epoch-2 using a new token!
+        let tok_ep2 = svc
+            .issue_scoped_token("WS-GIT-1", "node-b", 2, Some(300))
+            .await;
+        let auth_hdr_b = format!("http.extraHeader=Authorization: Bearer {tok_ep2}");
+        let work_b = tmp.path().join("work-b");
+        fs::create_dir_all(&work_b).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init"])
+                .current_dir(&work_b)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["remote", "add", "origin", &url_ws1])
+                .current_dir(&work_b)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let fetch_1 = git_no_proxy()
+            .args(["-c", &auth_hdr_b, "fetch", "origin", "ws/WS-GIT-1/epoch-1"])
+            .current_dir(&work_b)
+            .output()
+            .unwrap();
+        assert!(
+            fetch_1.status.success(),
+            "fetch_1 stderr: {}",
+            String::from_utf8_lossy(&fetch_1.stderr)
+        );
+        let fetch_2 = git_no_proxy()
+            .args(["-c", &auth_hdr_b, "fetch", "origin", "ws/WS-GIT-1/epoch-2"])
+            .current_dir(&work_b)
+            .output()
+            .unwrap();
+        assert!(
+            fetch_2.status.success(),
+            "fetch_2 stderr: {}",
+            String::from_utf8_lossy(&fetch_2.stderr)
+        );
+        assert!(
+            Command::new("git")
+                .args(["checkout", "FETCH_HEAD"])
+                .current_dir(&work_b)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let b_content = fs::read_to_string(work_b.join("deliverable.txt")).unwrap();
+        assert!(b_content.contains("line-0200-delta-update"));
+
+        // Epoch-1 token revocation + old branch pruning.
+        svc.revoke_epoch_below("WS-GIT-1", 2).await;
+        let revoked_fetch = git_no_proxy()
+            .args(["-c", &auth_hdr, "fetch", "origin", "ws/WS-GIT-1/epoch-2"])
+            .current_dir(&work_b)
+            .output()
+            .unwrap();
+        assert!(!revoked_fetch.status.success());
+
+        // keep_recent_epochs = 1, current_epoch = 3 -> prunes epoch-1.
+        let pruned = svc.prune_old_epochs("WS-GIT-1", 3).await.unwrap();
+        assert_eq!(pruned, 1);
+    }
+}

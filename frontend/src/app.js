@@ -2,24 +2,52 @@ import { TaskFlowApiClient } from './api.js';
 
 const api = new TaskFlowApiClient();
 
-const SEVEN_STATES = [
-  'PENDING',
-  'RUNNING',
-  'SESSION_IDLE',
+const WORKSPACE_STATES = [
+  'UNBOUND',
+  'ACTIVE',
+  'AWAITING_INPUT',
+  'IDLE',
   'MIGRATING',
   'PAUSED',
   'COMPLETED',
-  'FAILED',
+  'BLOCKED',
 ];
 
-const STATUS_META = {
-  PENDING: { label: '待调度', badge: 'bg-amber-50 text-amber-700 border-amber-200' },
-  RUNNING: { label: '运行中', badge: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
-  SESSION_IDLE: { label: '空闲挂起', badge: 'bg-cyan-50 text-cyan-700 border-cyan-200' },
+const WS_STATUS_META = {
+  UNBOUND: { label: '待调度', badge: 'bg-amber-50 text-amber-700 border-amber-200' },
+  ACTIVE: { label: '运行中', badge: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+  AWAITING_INPUT: { label: '等待输入', badge: 'bg-violet-50 text-violet-700 border-violet-200' },
+  IDLE: { label: '空闲常驻', badge: 'bg-cyan-50 text-cyan-700 border-cyan-200' },
   MIGRATING: { label: '迁移中', badge: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
   PAUSED: { label: '已暂停', badge: 'bg-slate-100 text-slate-700 border-slate-200' },
   COMPLETED: { label: '已完成', badge: 'bg-teal-50 text-teal-700 border-teal-200' },
-  FAILED: { label: '异常阻塞', badge: 'bg-rose-50 text-rose-700 border-rose-200' },
+  BLOCKED: { label: '异常阻塞', badge: 'bg-rose-50 text-rose-700 border-rose-200' },
+};
+
+const TASK_STATUS_META = {
+  PENDING: { label: '待执行', cls: 'bg-slate-100 text-slate-700 border-slate-200' },
+  IN_PROGRESS: { label: '执行中', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+  AWAITING_INPUT: { label: '等待输入', cls: 'bg-violet-50 text-violet-700 border-violet-200' },
+  PAUSED: { label: '已暂停', cls: 'bg-slate-100 text-slate-700 border-slate-200' },
+  COMPLETED: { label: '已完成', cls: 'bg-teal-50 text-teal-700 border-teal-200' },
+  FAILED: { label: '失败', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
+};
+
+const ITEM_STATUS_META = {
+  PENDING: { label: '排队中', cls: 'bg-slate-100 text-slate-600 border-slate-200' },
+  READY: { label: '就绪', cls: 'bg-sky-50 text-sky-700 border-sky-200' },
+  RUNNING: { label: '运行中', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+  AWAITING_INPUT: { label: '等待输入', cls: 'bg-violet-50 text-violet-700 border-violet-200' },
+  SESSION_IDLE: { label: '空闲挂起', cls: 'bg-cyan-50 text-cyan-700 border-cyan-200' },
+  PAUSED: { label: '已暂停', cls: 'bg-slate-100 text-slate-700 border-slate-200' },
+  COMPLETED: { label: '已完成', cls: 'bg-teal-50 text-teal-700 border-teal-200' },
+  FAILED: { label: '失败', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
+  SKIPPED: { label: '已跳过', cls: 'bg-slate-100 text-slate-500 border-slate-200' },
+};
+
+const DRIVER_MODE_META = {
+  PTY_CONSOLE: 'PTY 终端',
+  STRUCTURED_IPC: '结构化 IPC',
 };
 
 const ADMIN_META = {
@@ -37,7 +65,7 @@ const HEALTH_META = {
 const PHASE_META = {
   PRE_FETCHING: { label: '预拉取中', cls: 'bg-sky-50 text-sky-700 border-sky-200' },
   QUIESCING_SOURCE: { label: '冻结源节点', cls: 'bg-amber-50 text-amber-700 border-amber-200' },
-  ACTIVATING_TARGET: { label: '启动目标节点', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+  ACTIVATING_TARGET: { label: '激活目标节点', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
   SUCCEEDED: { label: '已完成', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
   ROLLED_BACK: { label: '已回滚', cls: 'bg-orange-50 text-orange-700 border-orange-200' },
   FAILED: { label: '失败', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
@@ -50,24 +78,19 @@ const ACTION_META = {
 };
 
 const MODE_META = {
-  LIVE_CHECKPOINT: '热迁移',
-  WARM_PAUSE: '温迁移',
-  COLD_RESTART: '冷重启',
-  UNBIND: '解绑',
-};
-
-const SESSION_MODE_META = {
-  LONG_SESSION: '长会话',
-  SHORT_BATCH: '批处理',
+  LIVE_CHECKPOINT: '检查点热迁移',
+  COLD_TAKEOVER: '强制冷接管',
 };
 
 const REASON_META = {
   INIT: '初始化',
   PERIODIC_SAFEPOINT: '定期检查点',
   IDLE_SUSPEND: '空闲挂起',
+  INTERACTION_TIMEOUT: '交互超时',
   NODE_QUIESCE: '节点冻结',
   PRE_MIGRATE_FINAL: '迁移前同步',
-  FINAL_COMPLETE: '执行完成',
+  TASK_OUTCOME: '执行项完成',
+  FINAL_COMPLETE: '工作区完成',
 };
 
 const HOSTING_META = {
@@ -88,55 +111,78 @@ const UPDATE_JOB_META = {
   FAILED: { label: '升级失败', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
 };
 
-function hostingBadgeHtml(mode) {
-  const key = String(mode || 'manual')
-    .trim()
-    .toUpperCase()
-    .replace(/-/g, '_');
-  const hm = HOSTING_META[key] || { label: mode || '手动启动', cls: 'bg-slate-100 text-slate-700 border-slate-200' };
-  return `<span class="px-2 py-0.5 rounded border text-[10px] font-medium ${hm.cls}">${esc(hm.label)}</span>`;
-}
-
 const TAB_HEADERS = {
   overview: {
     title: '监控总览',
-    subtitle: '全局任务分布、计算节点槽位磁盘负载与主机资源状态一览',
+    subtitle: '全局工作区分布、计算节点槽位磁盘负载与主机资源状态一览',
   },
-  tasks: {
-    title: '任务管理',
-    subtitle: '工作任务列表与七态看板双视图，支持筛选、暂停/唤醒与迁移追踪',
+  workspaces: {
+    title: '工作区与任务',
+    subtitle: 'Workspace → WorkTask → TaskItem 三层编排、实时终端接管与上下文产物审查',
   },
   topology: {
     title: '节点与迁移',
-    subtitle: '全宽计算节点拓扑视图，支持拖拽跨主机迁移与主机硬件档案查看',
+    subtitle: '全宽计算节点拓扑视图，支持拖拽工作区跨节点迁移与主机硬件档案查看',
   },
   audit: {
     title: '迁移记录',
-    subtitle: '任务派发与跨节点迁移工单审计日志，支持 JSON/CSV 导出',
+    subtitle: '工作区派发与跨节点三摘要迁移工单审计日志，支持 JSON/CSV 导出',
   },
 };
 
 const state = {
   activeTab: 'overview',
-  taskViewMode: 'table',
+  workspaceViewMode: 'table',
   sidebarCollapsed: false,
+  adminAuthRequired: false,
+  authModalShownOnce: false,
   onboardTab: 'auto',
   osCmdMode: 'windows',
   unOsMode: 'windows',
   hostUninstallPurge: false,
   openHostNodeId: null,
+  openWsId: null,
+  wsDetail: null,
+  openCtxWsId: null,
+  ctxData: null,
+  liveConsole: {
+    wsId: null,
+    epoch: 1,
+    activeItemId: null,
+    driverMode: 'PTY_CONSOLE',
+    pendingInteraction: null,
+    chunks: [],
+    lastSeq: 0,
+    oldestBufferedSeq: 0,
+    truncationMsg: '',
+    sse: null,
+    reconnectTimer: null,
+    reconnectAttempts: 0,
+  },
   updateStatus: null,
   updateDrawerOpen: false,
   checkingUpdates: false,
   includePrereleases: null,
   overview: null,
   nodes: [],
-  tasks: [],
-  allTasks: [],
+  workspaces: [],
+  allWorkspaces: [],
   migrations: [],
-  draggedTaskId: null,
+  draggedWorkspaceId: null,
   charts: { nodes: null, status: null },
 };
+
+function hostingBadgeHtml(mode) {
+  const key = String(mode || 'manual')
+    .trim()
+    .toUpperCase()
+    .replace(/-/g, '_');
+  const hm = HOSTING_META[key] || {
+    label: mode || '手动启动',
+    cls: 'bg-slate-100 text-slate-700 border-slate-200',
+  };
+  return `<span class="px-2 py-0.5 rounded border text-[10px] font-medium ${hm.cls}">${esc(hm.label)}</span>`;
+}
 
 function esc(s) {
   return String(s ?? '')
@@ -144,6 +190,10 @@ function esc(s) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+function makeKey(prefix = 'id') {
+  return `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
 }
 
 function toast(msg, isError = false) {
@@ -155,7 +205,7 @@ function toast(msg, isError = false) {
   }`;
   el.textContent = msg;
   box.appendChild(el);
-  setTimeout(() => el.remove(), 3600);
+  setTimeout(() => el.remove(), 3800);
 }
 
 function openModal(id) {
@@ -185,6 +235,13 @@ function formatDiskMb(mb) {
   return `${mb} MB`;
 }
 
+function formatBytes(bytes) {
+  if (bytes === null || bytes === undefined) return '--';
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
+
 function diskBarColor(pct) {
   if (pct >= 90) return 'bg-rose-500';
   if (pct >= 80) return 'bg-amber-500';
@@ -208,11 +265,17 @@ function osIcon(family) {
   return '💻';
 }
 
+function formatDuration(startedAt, finishedAt) {
+  if (!startedAt || !finishedAt) return '进行中';
+  const ms = Date.parse(finishedAt) - Date.parse(startedAt);
+  if (!Number.isFinite(ms) || ms < 0) return '--';
+  if (ms < 1000) return `${ms}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
 function closeMobileSidebar() {
-  const sb = document.getElementById('sidebar');
-  const backdrop = document.getElementById('sidebar-backdrop');
-  sb?.classList.add('-translate-x-full');
-  backdrop?.classList.add('hidden');
+  document.getElementById('sidebar')?.classList.add('-translate-x-full');
+  document.getElementById('sidebar-backdrop')?.classList.add('hidden');
 }
 
 function switchTab(tab) {
@@ -236,6 +299,35 @@ function switchTab(tab) {
     }, 30);
   }
 }
+
+function updateAdminAuthBadge() {
+  const btn = document.getElementById('admin-auth-btn');
+  if (!btn) return;
+  const hasToken = Boolean(api.getAdminToken());
+  if (!state.adminAuthRequired) {
+    btn.textContent = hasToken ? '免密模式 (已存Token)' : '免密模式';
+    btn.className = 'px-2 py-0.5 text-[11px] font-medium rounded border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100';
+  } else if (hasToken) {
+    btn.textContent = '🔒 Bearer 已配置';
+    btn.className = 'px-2 py-0.5 text-[11px] font-semibold rounded border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100';
+  } else {
+    btn.textContent = '🔑 需配置 Admin Token';
+    btn.className = 'px-2 py-0.5 text-[11px] font-semibold rounded border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100';
+  }
+}
+
+api.onAuthRequired = () => {
+  state.adminAuthRequired = true;
+  updateAdminAuthBadge();
+  if (!state.authModalShownOnce) {
+    state.authModalShownOnce = true;
+    openModal('admin-auth-modal');
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Preserved Node Onboarding & One-Click Uninstall Command Builders
+// ---------------------------------------------------------------------------
 
 function defaultControlOrigin() {
   return typeof window !== 'undefined' && window.location && window.location.origin.startsWith('http')
@@ -487,6 +579,18 @@ function updateUninstallCommandPreview() {
   if (pre) pre.textContent = cmd;
 }
 
+// ---------------------------------------------------------------------------
+// Data Refresh & Root Render
+// ---------------------------------------------------------------------------
+
+async function refreshAuthStatus() {
+  try {
+    const st = await api.getAuthStatus();
+    state.adminAuthRequired = Boolean(st?.admin_auth_required);
+    updateAdminAuthBadge();
+  } catch (_) {}
+}
+
 async function refreshData() {
   try {
     const status = document.getElementById('filter-status')?.value || 'all';
@@ -494,22 +598,31 @@ async function refreshData() {
     const nodeId = document.getElementById('filter-node')?.value || 'all';
     const q = document.getElementById('filter-q')?.value || '';
 
-    const [overview, nodes, tasks, allTasks, migrations, updateStatus] = await Promise.all([
+    const [overview, nodes, workspaces, allWorkspaces, migrations, updateStatus] = await Promise.all([
       api.getOverview(),
       api.getNodes(),
-      api.getTasks({ status, priority, node_id: nodeId, q }),
-      api.getTasks(),
+      api.getWorkspaces({ status, priority, node_id: nodeId, q }),
+      api.getWorkspaces(),
       api.getMigrations(),
       api.getUpdateStatus().catch(() => null),
     ]);
 
     state.overview = overview;
     state.nodes = nodes;
-    state.tasks = tasks;
-    state.allTasks = allTasks;
+    state.workspaces = workspaces;
+    state.allWorkspaces = allWorkspaces;
     state.migrations = migrations;
     if (updateStatus) {
       state.updateStatus = updateStatus;
+    }
+
+    if (state.openWsId) {
+      api.getWorkspaceDetail(state.openWsId)
+        .then(detail => {
+          state.wsDetail = detail;
+          renderWsDetail();
+        })
+        .catch(() => {});
     }
 
     const conn = document.getElementById('conn-badge');
@@ -529,14 +642,14 @@ async function refreshData() {
 }
 
 function render() {
-  const tasksCount = document.getElementById('nav-tasks-count');
+  const wsCount = document.getElementById('nav-workspaces-count');
   const nodesCount = document.getElementById('nav-nodes-count');
-  if (tasksCount) tasksCount.textContent = String(state.allTasks.length);
+  if (wsCount) wsCount.textContent = String(state.allWorkspaces.length);
   if (nodesCount) nodesCount.textContent = String(state.nodes.length);
 
   renderOverview();
   renderNodeSelectors();
-  renderTasks();
+  renderWorkspaces();
   renderUpdateStrip();
   renderTopology();
   renderMigrations();
@@ -553,41 +666,41 @@ function renderOverview() {
   const ov = state.overview;
   if (!ov) return;
   const sb = ov.status_breakdown || {};
-  document.getElementById('kpi-total').textContent = ov.total_tasks;
-  document.getElementById('kpi-running').textContent = `${sb.RUNNING || 0} / ${sb.SESSION_IDLE || 0}`;
+  document.getElementById('kpi-total').textContent = ov.total_workspaces ?? 0;
+  document.getElementById('kpi-running').textContent = `${sb.ACTIVE || 0} / ${sb.AWAITING_INPUT || 0}`;
   document.getElementById('kpi-migrating').textContent = sb.MIGRATING || 0;
-  document.getElementById('kpi-pending').textContent = `${sb.PENDING || 0} / ${sb.FAILED || 0}`;
+  document.getElementById('kpi-pending').textContent = `${sb.UNBOUND || 0} / ${sb.BLOCKED || 0}`;
   document.getElementById('kpi-nodes').textContent = `${ov.schedulable_nodes ?? ov.online_nodes} / ${ov.total_nodes}`;
   document.getElementById('kpi-slots').textContent = `${ov.used_slots} / ${ov.total_slots}`;
 
   const alertsEl = document.getElementById('overview-alerts');
-  const drainingTasks = ov.draining_node_tasks || [];
-  const idleTasks = ov.session_idle_tasks || [];
+  const drainingList = ov.draining_node_workspaces || [];
+  const awaitingList = ov.awaiting_input_workspaces || [];
   alertsEl.innerHTML = `
-    <div class="p-4 rounded-2xl border shadow-sm ${drainingTasks.length ? 'bg-amber-50 border-amber-200' : 'bg-white border-slate-200'}">
-      <div class="text-xs font-semibold ${drainingTasks.length ? 'text-amber-800' : 'text-slate-600'}">
-        待维护节点存量任务 (${drainingTasks.length})
+    <div class="p-4 rounded-2xl border shadow-sm ${drainingList.length ? 'bg-amber-50 border-amber-200' : 'bg-white border-slate-200'}">
+      <div class="text-xs font-semibold ${drainingList.length ? 'text-amber-800' : 'text-slate-600'}">
+        待维护节点存量工作区 (${drainingList.length})
       </div>
       <div class="mt-2 space-y-1.5 text-xs">
-        ${drainingTasks.map(t => `
-          <div class="flex items-center justify-between bg-white/80 px-2.5 py-1.5 rounded-lg border border-amber-200">
-            <span><strong class="badge-mono">${esc(t.task_id)}</strong> ${esc(t.name)} (节点 ${esc(t.assigned_node_id)})</span>
-            <button data-action="open-migrate" data-id="${esc(t.task_id)}" class="px-2 py-0.5 rounded bg-amber-600 text-white">立即迁出</button>
+        ${drainingList.map(w => `
+          <div class="flex items-center justify-between bg-white/80 px-2.5 py-1.5 rounded-lg border border-amber-200 gap-2">
+            <span class="truncate"><strong class="badge-mono">${esc(w.workspace_id)}</strong> ${esc(w.name)} (节点 ${esc(w.assigned_node_id || '-')})</span>
+            <button data-action="open-migrate" data-id="${esc(w.workspace_id)}" class="px-2 py-0.5 rounded bg-amber-600 text-white shrink-0">立即迁出</button>
           </div>
-        `).join('') || '<div class="text-slate-400">暂无待迁出的存量任务</div>'}
+        `).join('') || '<div class="text-slate-400">暂无待迁出的存量工作区</div>'}
       </div>
     </div>
-    <div class="p-4 rounded-2xl border shadow-sm ${idleTasks.length ? 'bg-cyan-50 border-cyan-200' : 'bg-white border-slate-200'}">
-      <div class="text-xs font-semibold ${idleTasks.length ? 'text-cyan-800' : 'text-slate-600'}">
-        空闲挂起任务（建议迁移） (${idleTasks.length})
+    <div class="p-4 rounded-2xl border shadow-sm ${awaitingList.length ? 'bg-violet-50 border-violet-200' : 'bg-white border-slate-200'}">
+      <div class="text-xs font-semibold ${awaitingList.length ? 'text-violet-800' : 'text-slate-600'}">
+        等待交互输入 / 审批工作区 (${awaitingList.length})
       </div>
       <div class="mt-2 space-y-1.5 text-xs">
-        ${idleTasks.map(t => `
-          <div class="flex items-center justify-between bg-white/80 px-2.5 py-1.5 rounded-lg border border-cyan-200">
-            <span><strong class="badge-mono">${esc(t.task_id)}</strong> ${esc(t.name)} (${t.progress_pct}% · 第 ${t.current_epoch} 轮)</span>
-            <button data-action="open-migrate" data-id="${esc(t.task_id)}" class="px-2 py-0.5 rounded bg-cyan-700 text-white">择机迁移</button>
+        ${awaitingList.map(w => `
+          <div class="flex items-center justify-between bg-white/80 px-2.5 py-1.5 rounded-lg border border-violet-200 gap-2">
+            <span class="truncate"><strong class="badge-mono">${esc(w.workspace_id)}</strong> ${esc(w.name)} (Epoch ${w.current_epoch} · rev ${w.context_revision})</span>
+            <button data-action="open-console" data-id="${esc(w.workspace_id)}" class="px-2 py-0.5 rounded bg-violet-700 text-white shrink-0">终端响应</button>
           </div>
-        `).join('') || '<div class="text-slate-400">暂无空闲挂起任务</div>'}
+        `).join('') || '<div class="text-slate-400">暂无等待交互输入的工作区</div>'}
       </div>
     </div>
   `;
@@ -633,8 +746,9 @@ function renderCharts(ov) {
   }
 
   const sb = ov.status_breakdown || {};
-  const counts = SEVEN_STATES.map(s => sb[s] || 0);
-  const statusLabels = SEVEN_STATES.map(s => (STATUS_META[s] ? STATUS_META[s].label : s));
+  const counts = WORKSPACE_STATES.map(s => sb[s] || 0);
+  const statusLabels = WORKSPACE_STATES.map(s => (WS_STATUS_META[s] ? WS_STATUS_META[s].label : s));
+  const colors = ['#f59e0b', '#10b981', '#8b5cf6', '#06b6d4', '#4f46e5', '#64748b', '#14b8a6', '#e11d48'];
   if (state.charts.status) {
     state.charts.status.data.labels = statusLabels;
     state.charts.status.data.datasets[0].data = counts;
@@ -644,16 +758,13 @@ function renderCharts(ov) {
       type: 'doughnut',
       data: {
         labels: statusLabels,
-        datasets: [{
-          data: counts,
-          backgroundColor: ['#f59e0b', '#10b981', '#06b6d4', '#6366f1', '#64748b', '#14b8a6', '#f43f5e'],
-        }],
+        datasets: [{ data: counts, backgroundColor: colors }],
       },
       options: {
         responsive: true,
         maintainAspectRatio: false,
         animation: false,
-        plugins: { legend: { position: 'bottom', labels: { boxWidth: 10, font: { size: 10 } } } },
+        plugins: { legend: { position: 'bottom', labels: { boxWidth: 10, font: { size: 11 } } } },
       },
     });
   }
@@ -663,117 +774,759 @@ function renderNodeSelectors() {
   const filterNode = document.getElementById('filter-node');
   if (filterNode) {
     const prev = filterNode.value || 'all';
-    filterNode.innerHTML = `<option value="all">全部节点</option><option value="__POOL__">待调度池</option>` +
+    filterNode.innerHTML = '<option value="all">全部节点</option>' +
       state.nodes.map(n => `<option value="${esc(n.node_id)}">${esc(n.name)} (${esc(n.node_id)})</option>`).join('');
     filterNode.value = prev;
   }
 
-  const taskNodeSel = document.getElementById('new-task-node-select');
-  if (taskNodeSel) {
-    const prev = taskNodeSel.value || '';
-    taskNodeSel.innerHTML = `<option value="">放入待调度任务池</option>` +
+  const newWsNode = document.getElementById('new-ws-node-select');
+  if (newWsNode) {
+    const prev = newWsNode.value || '';
+    newWsNode.innerHTML = '<option value="">留空，进入待调度池</option>' +
       state.nodes.map(n => {
-        const schedulable = n.admin_status === 'ONLINE' && n.health_status === 'HEALTHY';
-        const adm = (ADMIN_META[n.admin_status] || { label: n.admin_status }).label;
-        const hlth = (HEALTH_META[n.health_status] || { label: n.health_status }).label;
-        return `<option value="${esc(n.node_id)}" ${schedulable ? '' : 'disabled'}>${esc(n.name)} · 空闲槽位 ${n.available_slots}/${n.max_slots} [${adm}/${hlth}]</option>`;
+        const disabled = n.admin_status !== 'ONLINE' || n.health_status !== 'HEALTHY' ? 'disabled' : '';
+        return `<option value="${esc(n.node_id)}" ${disabled}>${esc(n.name)} (${esc(n.node_id)}) · 空闲 ${n.available_slots}/${n.max_slots}</option>`;
       }).join('');
-    taskNodeSel.value = prev;
+    newWsNode.value = prev;
   }
 }
 
-function taskActionsHtml(t) {
-  const btns = [];
-  if (t.status !== 'COMPLETED') {
-    btns.push(`<button data-action="open-migrate" data-id="${esc(t.task_id)}" class="px-2 py-1 rounded bg-indigo-600 text-white text-xs">迁移</button>`);
+function workspaceActionsHtml(w) {
+  const ver = w.version ?? 0;
+  const btns = [
+    `<button data-action="open-detail" data-id="${esc(w.workspace_id)}" class="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50">编排</button>`,
+  ];
+  if (w.assigned_node_id) {
+    const consoleCls = w.status === 'AWAITING_INPUT'
+      ? 'px-2 py-1 rounded bg-violet-600 text-white font-semibold hover:bg-violet-700'
+      : 'px-2 py-1 rounded bg-slate-900 text-white hover:bg-slate-800';
+    btns.push(`<button data-action="open-console" data-id="${esc(w.workspace_id)}" class="${consoleCls}">终端</button>`);
   }
-  if (t.status === 'RUNNING') {
-    btns.push(`<button data-action="task-action" data-id="${esc(t.task_id)}" data-act="PAUSE" data-ver="${t.version}" class="px-2 py-1 rounded border border-slate-200 text-xs">暂停</button>`);
-  } else if (t.status === 'SESSION_IDLE' && t.assigned_node_id) {
-    btns.push(`<button data-action="task-action" data-id="${esc(t.task_id)}" data-act="RESUME" data-ver="${t.version}" class="px-2 py-1 rounded border border-emerald-200 text-emerald-700 text-xs">唤醒</button>`);
-  } else if (t.status === 'PAUSED' && t.assigned_node_id) {
-    btns.push(`<button data-action="task-action" data-id="${esc(t.task_id)}" data-act="RESUME" data-ver="${t.version}" class="px-2 py-1 rounded border border-emerald-200 text-emerald-700 text-xs">恢复</button>`);
-  } else if (t.status === 'FAILED' && t.assigned_node_id) {
-    btns.push(`<button data-action="task-action" data-id="${esc(t.task_id)}" data-act="RETRY" data-ver="${t.version}" class="px-2 py-1 rounded border border-amber-200 text-amber-700 text-xs">重试</button>`);
+  btns.push(`<button data-action="open-context" data-id="${esc(w.workspace_id)}" class="px-2 py-1 rounded border border-indigo-200 bg-indigo-50 text-indigo-700">上下文</button>`);
+
+  if (w.status === 'IDLE' || w.status === 'BLOCKED') {
+    btns.push(`<button data-action="ws-action" data-act="START" data-ver="${ver}" data-id="${esc(w.workspace_id)}" class="px-2 py-1 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">启动</button>`);
+  } else if (w.status === 'ACTIVE' || w.status === 'AWAITING_INPUT') {
+    btns.push(`<button data-action="ws-action" data-act="PAUSE" data-ver="${ver}" data-id="${esc(w.workspace_id)}" class="px-2 py-1 rounded bg-slate-100 text-slate-700 border border-slate-200">暂停</button>`);
+  } else if (w.status === 'PAUSED') {
+    btns.push(`<button data-action="ws-action" data-act="RESUME" data-ver="${ver}" data-id="${esc(w.workspace_id)}" class="px-2 py-1 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">恢复</button>`);
   }
-  btns.push(`<button data-action="view-states" data-id="${esc(t.task_id)}" class="px-2 py-1 rounded border border-slate-200 text-xs">检查点</button>`);
-  if (t.status !== 'MIGRATING') {
-    btns.push(`<button data-action="del-task" data-id="${esc(t.task_id)}" class="px-2 py-1 rounded border border-rose-200 text-rose-600 text-xs">删除</button>`);
-  }
+
+  const migrateLabel = w.status === 'UNBOUND' ? '派发' : '迁移';
+  btns.push(`<button data-action="open-migrate" data-id="${esc(w.workspace_id)}" class="px-2 py-1 rounded bg-indigo-600 text-white">${migrateLabel}</button>`);
+  btns.push(`<button data-action="del-workspace" data-id="${esc(w.workspace_id)}" class="px-2 py-1 rounded border border-rose-200 text-rose-600">删除</button>`);
   return btns.join(' ');
 }
 
-function renderTasks() {
-  const tbody = document.getElementById('tasks-tbody');
+function renderWorkspaces() {
+  const tbody = document.getElementById('workspaces-tbody');
   if (tbody) {
-    tbody.innerHTML = state.tasks.map(t => {
-      const meta = STATUS_META[t.status] || { label: t.status, badge: 'bg-slate-100 text-slate-700' };
-      const modeLabel = SESSION_MODE_META[t.session_mode] || t.session_mode;
-      const shaShort = t.head_commit_sha ? t.head_commit_sha.slice(0, 8) : '未提交';
+    tbody.innerHTML = state.workspaces.map(w => {
+      const sm = WS_STATUS_META[w.status] || { label: w.status, badge: 'bg-slate-100 text-slate-700' };
+      const gitLabel = w.git_source?.source === 'EXTERNAL'
+        ? `外部 Git: ${w.git_source.repo_url || '-'}`
+        : `内置 Git (${w.git_source?.base_ref || 'main'})`;
+      const policyLabel = w.retention_policy?.mode === 'GOAL_DECLARED_FILES'
+        ? `白名单保留 (${(w.retention_policy.allow_globs || []).length} 规则)`
+        : '仅上下文';
+      const headShort = w.head_commit_sha ? w.head_commit_sha.slice(0, 8) : '--';
+      const digestShort = w.context_digest_sha256 ? w.context_digest_sha256.slice(0, 8) : '--';
       return `
-        <tr class="border-b border-slate-100 hover:bg-slate-50">
-          <td class="py-3 px-4">
-            <div class="badge-mono text-xs text-indigo-600 font-semibold">${esc(t.task_id)} · ${esc(modeLabel)}</div>
-            <div class="font-semibold text-slate-900 text-xs">${esc(t.name)}</div>
-            <div class="badge-mono text-[11px] text-slate-400 truncate max-w-md">${esc(t.exec_command)}</div>
-          </td>
-          <td class="py-3 px-3 text-xs">
-            <span class="px-2 py-0.5 rounded bg-slate-100 font-semibold">${esc(t.priority)}</span>
-            <span class="ml-1 badge-mono px-2 py-0.5 rounded bg-indigo-50 text-indigo-700">第 ${t.current_epoch} 轮</span>
+        <tr class="border-b border-slate-100 text-xs hover:bg-slate-50/70">
+          <td class="py-3 px-4 max-w-md">
+            <div class="flex items-center gap-2">
+              <span class="badge-mono font-bold text-slate-900">${esc(w.workspace_id)}</span>
+              <span class="font-semibold text-slate-800">${esc(w.name)}</span>
+            </div>
+            <div class="text-[11px] text-slate-600 truncate mt-0.5" title="${esc(w.common_goal)}">${esc(w.common_goal)}</div>
+            <div class="badge-mono text-[10px] text-slate-400 truncate mt-0.5">${esc(gitLabel)} · ${esc(policyLabel)}</div>
           </td>
           <td class="py-3 px-3">
-            <span class="px-2 py-0.5 rounded-full border text-[11px] font-semibold ${meta.badge}">${esc(meta.label)}</span>
-            ${t.last_error ? `<div class="text-[11px] text-rose-600 mt-1 truncate max-w-[180px]" title="${esc(t.last_error)}">${esc(t.last_error)}</div>` : ''}
+            <span class="px-2 py-0.5 rounded bg-slate-100 font-semibold">${esc(w.priority)}</span>
+            <div class="text-[11px] text-slate-500 mt-1">Epoch ${w.current_epoch} · Rev ${w.context_revision}</div>
           </td>
-          <td class="py-3 px-3 text-xs">
-            <div class="font-medium">${esc(t.assigned_node_id || '待调度池')}</div>
-            <div class="text-[11px] text-slate-400">${t.required_slots} 槽位 · ${t.disk_quota_mb} MB</div>
+          <td class="py-3 px-3">
+            <span class="px-2.5 py-0.5 rounded-full border text-[11px] font-semibold ${sm.badge}">${esc(sm.label)}</span>
+            ${w.pending_interaction ? '<div class="text-[10px] text-violet-700 font-semibold mt-1">⚡ 等待人工响应</div>' : ''}
+            ${w.active_item_id ? `<div class="badge-mono text-[10px] text-slate-500 mt-0.5">当前项: ${esc(w.active_item_id)}</div>` : ''}
           </td>
-          <td class="py-3 px-3 text-xs">
-            <div class="flex items-center gap-1.5">
-              <span class="font-semibold">${t.progress_pct}%</span>
-              <span class="text-slate-500">${esc(t.head_stage_name || 'init')}</span>
-              <span class="badge-mono px-1.5 py-0.5 rounded bg-slate-100 text-[10px]">${esc(shaShort)}</span>
-            </div>
-            <div class="w-36 h-1.5 bg-slate-200 rounded-full overflow-hidden mt-1">
-              <div class="h-full bg-indigo-600" style="width:${t.progress_pct}%"></div>
-            </div>
+          <td class="py-3 px-3 badge-mono">
+            ${w.assigned_node_id ? `<span class="text-slate-900 font-semibold">${esc(w.assigned_node_id)}</span>` : '<span class="text-amber-600">待调度池</span>'}
           </td>
-          <td class="py-3 px-4 text-right space-x-1 whitespace-nowrap">${taskActionsHtml(t)}</td>
+          <td class="py-3 px-3 badge-mono text-[11px] text-slate-600">
+            <div>SHA: ${esc(headShort)}</div>
+            <div>Digest: ${esc(digestShort)}</div>
+          </td>
+          <td class="py-3 px-4 text-right whitespace-nowrap">
+            <div class="flex justify-end flex-wrap gap-1">${workspaceActionsHtml(w)}</div>
+          </td>
         </tr>
       `;
-    }).join('') || `<tr><td colspan="6" class="py-8 text-center text-xs text-slate-400">暂无匹配的工作任务</td></tr>`;
+    }).join('') || `<tr><td colspan="6" class="py-8 text-center text-xs text-slate-400">暂无匹配的工作区</td></tr>`;
   }
 
-  const kanban = document.getElementById('tasks-kanban-wrap');
+  const kanban = document.getElementById('workspaces-kanban-wrap');
   if (kanban) {
-    kanban.innerHTML = SEVEN_STATES.map(st => {
-      const items = state.tasks.filter(t => t.status === st);
-      const meta = STATUS_META[st];
+    kanban.innerHTML = WORKSPACE_STATES.map(st => {
+      const sm = WS_STATUS_META[st];
+      const list = state.workspaces.filter(w => w.status === st);
       return `
-        <div class="kanban-col bg-white rounded-2xl border border-slate-200 p-3 flex flex-col gap-2">
-          <div class="flex items-center justify-between pb-2 border-b border-slate-100">
-            <span class="text-xs font-bold">${esc(meta.label)}</span>
-            <span class="px-2 py-0.5 rounded-full text-[11px] border ${meta.badge}">${items.length}</span>
+        <div class="kanban-col bg-slate-100/70 border border-slate-200 rounded-2xl p-2.5 flex flex-col gap-2">
+          <div class="flex items-center justify-between px-1 py-1">
+            <span class="px-2 py-0.5 rounded-full border text-[11px] font-semibold ${sm.badge}">${esc(sm.label)}</span>
+            <span class="text-xs font-bold text-slate-500">${list.length}</span>
           </div>
-          <div class="space-y-2">
-            ${items.map(t => `
-              <div class="p-2.5 rounded-xl border border-slate-200 bg-slate-50 space-y-1.5 text-xs">
+          <div class="space-y-2 flex-1">
+            ${list.map(w => `
+              <div class="bg-white p-2.5 rounded-xl border border-slate-200 shadow-sm space-y-1.5 text-xs">
                 <div class="flex items-center justify-between">
-                  <span class="badge-mono font-semibold text-indigo-700">${esc(t.task_id)}</span>
-                  <span class="badge-mono text-[10px] px-1.5 py-0.5 rounded bg-white border">第 ${t.current_epoch} 轮</span>
+                  <span class="badge-mono font-bold text-indigo-700">${esc(w.workspace_id)}</span>
+                  <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 font-semibold">${esc(w.priority)}</span>
                 </div>
-                <div class="font-semibold text-slate-800">${esc(t.name)}</div>
-                <div class="text-[11px] text-slate-500">${esc(t.assigned_node_id || '待调度池')} · ${t.progress_pct}%</div>
-                <div class="flex flex-wrap gap-1 pt-1">${taskActionsHtml(t)}</div>
+                <div class="font-semibold text-slate-900 truncate">${esc(w.name)}</div>
+                <div class="text-[11px] text-slate-500 truncate">${esc(w.common_goal)}</div>
+                <div class="text-[11px] text-slate-500 flex justify-between">
+                  <span>Epoch ${w.current_epoch}</span>
+                  <span class="badge-mono">${esc(w.assigned_node_id || '待分配')}</span>
+                </div>
+                <div class="flex gap-1 pt-1">
+                  <button data-action="open-detail" data-id="${esc(w.workspace_id)}" class="flex-1 py-1 rounded border border-slate-200 text-[11px]">编排</button>
+                  ${w.assigned_node_id ? `<button data-action="open-console" data-id="${esc(w.workspace_id)}" class="flex-1 py-1 rounded bg-slate-900 text-white text-[11px]">终端</button>` : `<button data-action="open-migrate" data-id="${esc(w.workspace_id)}" class="flex-1 py-1 rounded bg-indigo-50 text-indigo-700 text-[11px] font-medium">派发</button>`}
+                </div>
               </div>
-            `).join('') || '<div class="text-[11px] text-slate-400 text-center py-6">空</div>'}
+            `).join('') || '<div class="text-[11px] text-slate-400 text-center py-4">空</div>'}
           </div>
         </div>
       `;
     }).join('');
   }
 }
+
+// ---------------------------------------------------------------------------
+// 3-Tier Workspace Detail Slide-Over (WorkTask & TaskItem Orchestrator)
+// ---------------------------------------------------------------------------
+
+async function openWsDetail(wsId) {
+  state.openWsId = wsId;
+  const el = document.getElementById('ws-detail-backdrop');
+  if (el) {
+    el.classList.remove('hidden');
+    el.classList.add('flex');
+  }
+  const body = document.getElementById('ws-detail-body');
+  if (body && (!state.wsDetail || state.wsDetail.workspace?.workspace_id !== wsId)) {
+    body.innerHTML = '<div class="text-slate-400 text-center py-8">正在加载工作区三层编排详情...</div>';
+  }
+  try {
+    state.wsDetail = await api.getWorkspaceDetail(wsId);
+    renderWsDetail();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function closeWsDetail() {
+  state.openWsId = null;
+  state.wsDetail = null;
+  const el = document.getElementById('ws-detail-backdrop');
+  if (el) {
+    el.classList.add('hidden');
+    el.classList.remove('flex');
+  }
+}
+
+function itemActionsHtml(it) {
+  const btns = [];
+  if (it.status === 'PENDING' || it.status === 'READY') {
+    btns.push(`<button data-action="item-act" data-act="START" data-id="${esc(it.item_id)}" class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">启动</button>`);
+  }
+  if (it.status === 'RUNNING' || it.status === 'AWAITING_INPUT') {
+    btns.push(`<button data-action="item-act" data-act="PAUSE" data-id="${esc(it.item_id)}" class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">暂停</button>`);
+  }
+  if (it.status === 'PAUSED' || it.status === 'SESSION_IDLE') {
+    btns.push(`<button data-action="item-act" data-act="RESUME" data-id="${esc(it.item_id)}" class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">恢复</button>`);
+  }
+  if (it.status === 'FAILED' || it.status === 'COMPLETED' || it.status === 'SKIPPED') {
+    btns.push(`<button data-action="item-act" data-act="RETRY" data-id="${esc(it.item_id)}" class="px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200">重试</button>`);
+  }
+  if (!['COMPLETED', 'SKIPPED'].includes(it.status)) {
+    btns.push(`<button data-action="item-act" data-act="SKIP" data-id="${esc(it.item_id)}" class="px-1.5 py-0.5 rounded border border-slate-200 text-slate-600">跳过</button>`);
+  }
+  btns.push(`<button data-action="del-item" data-id="${esc(it.item_id)}" class="px-1.5 py-0.5 rounded border border-rose-200 text-rose-600">删除</button>`);
+  return btns.join(' ');
+}
+
+function renderWsDetail() {
+  const detail = state.wsDetail;
+  if (!detail || !detail.workspace) return;
+  const w = detail.workspace;
+  const sm = WS_STATUS_META[w.status] || { label: w.status, badge: 'bg-slate-100' };
+
+  document.getElementById('ws-detail-title').textContent = `${w.name} (${w.workspace_id})`;
+  const stBadge = document.getElementById('ws-detail-status');
+  stBadge.className = `px-2 py-0.5 rounded-full border text-[11px] font-semibold ${sm.badge}`;
+  stBadge.textContent = sm.label;
+  document.getElementById('ws-detail-sub').textContent = `节点 ${w.assigned_node_id || '待调度池'} · Epoch ${w.current_epoch} · Context Rev ${w.context_revision} · Goal: ${w.common_goal}`;
+
+  const tasks = detail.tasks || [];
+  const items = detail.items || [];
+
+  const tasksHtml = tasks.map(t => {
+    const tm = TASK_STATUS_META[t.status] || { label: t.status, cls: 'bg-slate-100' };
+    const tItems = items.filter(it => it.task_id === t.task_id);
+    const itemsHtml = tItems.map(it => {
+      const im = ITEM_STATUS_META[it.status] || { label: it.status, cls: 'bg-slate-100' };
+      const driver = DRIVER_MODE_META[it.driver_mode] || it.driver_mode;
+      const outcomeStr = it.structured_outcome ? JSON.stringify(it.structured_outcome) : '';
+      return `
+        <div class="p-2.5 rounded-xl border border-slate-200 bg-white space-y-1.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+              <span class="badge-mono text-[11px] font-bold text-indigo-700">#${it.step_index} ${esc(it.item_id)}</span>
+              <span class="font-semibold text-slate-900">${esc(it.name)}</span>
+              <span class="px-1.5 py-0.5 rounded-full border text-[10px] font-semibold ${im.cls}">${esc(im.label)} (${it.progress_pct}%)</span>
+              <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px]">${esc(driver)}</span>
+              ${it.cross_platform ? '<span class="px-1.5 py-0.5 rounded bg-cyan-50 text-cyan-700 border border-cyan-200 text-[10px]">跨平台</span>' : ''}
+              ${it.resumable ? '<span class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px]">可续跑</span>' : ''}
+            </div>
+            <div class="flex flex-wrap gap-1 text-[11px]">${itemActionsHtml(it)}</div>
+          </div>
+          <div class="badge-mono text-[11px] text-slate-600 bg-slate-50 px-2 py-1 rounded border border-slate-100 break-all">$ ${esc(it.exec_command)}</div>
+          ${it.depends_on?.length ? `<div class="text-[10px] text-slate-500">前置依赖: <span class="badge-mono">${esc(it.depends_on.join(', '))}</span></div>` : ''}
+          ${outcomeStr ? `<div class="badge-mono text-[10px] text-emerald-800 bg-emerald-50/60 border border-emerald-200 rounded px-2 py-1 break-all">Outcome: ${esc(outcomeStr)}</div>` : ''}
+          ${it.last_error ? `<div class="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded px-2 py-1">${esc(it.last_error)}</div>` : ''}
+        </div>
+      `;
+    }).join('') || '<div class="text-slate-400 text-center py-3 border border-dashed rounded-xl">该阶段暂无 TaskItem 执行项</div>';
+
+    return `
+      <div class="p-3.5 rounded-2xl border border-slate-200 bg-slate-50 space-y-2.5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="badge-mono font-bold text-slate-900">L2 #${t.seq_order} ${esc(t.task_id)}</span>
+            <span class="font-bold text-slate-800">${esc(t.name)}</span>
+            <span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${tm.cls}">${esc(tm.label)} · ${t.progress_pct}%</span>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button data-action="del-work-task" data-id="${esc(t.task_id)}" class="px-2 py-0.5 rounded border border-rose-200 bg-white text-rose-600 text-[11px]">删除阶段</button>
+          </div>
+        </div>
+        ${t.goal_description ? `<div class="text-[11px] text-slate-600">${esc(t.goal_description)}</div>` : ''}
+        <div class="space-y-2">${itemsHtml}</div>
+
+        <form data-add-item-form="1" data-ws-id="${esc(w.workspace_id)}" data-task-id="${esc(t.task_id)}" class="pt-2 border-t border-slate-200/80 grid grid-cols-12 gap-1.5 items-center">
+          <input name="name" required placeholder="新增执行项名称 *" class="col-span-3 px-2 py-1.5 border border-slate-200 rounded-lg bg-white" />
+          <input name="exec_command" required placeholder="执行命令 (exec_command) *" class="col-span-4 px-2 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+          <select name="driver_mode" class="col-span-2 px-1.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+            <option value="PTY_CONSOLE">PTY 终端</option>
+            <option value="STRUCTURED_IPC">结构化 IPC</option>
+          </select>
+          <input name="depends_on" placeholder="依赖 item_id (逗号)" class="col-span-2 px-2 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+          <button type="submit" class="col-span-1 py-1.5 rounded-lg bg-indigo-600 text-white font-semibold">+ 项</button>
+        </form>
+      </div>
+    `;
+  }).join('') || '<div class="text-slate-400 text-center py-6 border border-dashed rounded-xl">暂无阶段任务 (WorkTask)</div>';
+
+  const body = document.getElementById('ws-detail-body');
+  if (!body) return;
+  body.innerHTML = `
+    <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 grid grid-cols-2 sm:grid-cols-4 gap-3">
+      <div><div class="text-[11px] text-slate-500">当前 Head SHA</div><div class="badge-mono font-semibold truncate">${esc(w.head_commit_sha || '--')}</div></div>
+      <div><div class="text-[11px] text-slate-500">上下文三摘要</div><div class="badge-mono font-semibold truncate">${esc(w.context_digest_sha256 || '--')}</div></div>
+      <div><div class="text-[11px] text-slate-500">资源配额</div><div class="font-semibold">${w.required_slots} 槽位 · ${w.disk_quota_mb} MB</div></div>
+      <div><div class="text-[11px] text-slate-500">当前活跃执行项</div><div class="badge-mono font-semibold">${esc(w.active_item_id || '--')}</div></div>
+      ${w.last_error ? `<div class="col-span-full text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5">${esc(w.last_error)}</div>` : ''}
+    </div>
+
+    <div class="space-y-3">
+      <div class="flex items-center justify-between">
+        <h4 class="font-bold text-slate-800">阶段任务与串行执行项 (WorkTask → TaskItem)</h4>
+        <div class="flex gap-1.5">${workspaceActionsHtml(w)}</div>
+      </div>
+      ${tasksHtml}
+    </div>
+
+    <form data-add-task-form="1" data-ws-id="${esc(w.workspace_id)}" class="p-3.5 rounded-2xl border border-dashed border-indigo-300 bg-indigo-50/40 grid grid-cols-12 gap-2 items-center">
+      <input name="name" required placeholder="新增阶段任务名称 *" class="col-span-4 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
+      <input name="goal_description" placeholder="阶段目标说明..." class="col-span-5 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
+      <select name="priority" class="col-span-1 px-1.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+        <option value="P0">P0</option>
+        <option value="P1" selected>P1</option>
+        <option value="P2">P2</option>
+        <option value="P3">P3</option>
+      </select>
+      <button type="submit" class="col-span-2 py-1.5 rounded-lg bg-indigo-600 text-white font-semibold">+ 新增阶段</button>
+    </form>
+  `;
+}
+
+// ---------------------------------------------------------------------------
+// Pure-JS ANSI SGR Renderer (XSS-safe) & Live Attach Console
+// ---------------------------------------------------------------------------
+
+function sgrClassList(ansiState) {
+  const cls = [];
+  if (ansiState.bold) cls.push('ansi-bold');
+  if (ansiState.dim) cls.push('ansi-dim');
+  if (ansiState.fg) cls.push(`ansi-fg-${ansiState.fg}`);
+  if (ansiState.bg) cls.push(`ansi-bg-${ansiState.bg}`);
+  return cls;
+}
+
+function renderAnsiHtml(rawText) {
+  const normalized = String(rawText ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const sgrRe = /\x1b\[([0-9;]*)m|\x1b\[[0-9;?]*[A-Za-z]/g;
+  const ansiState = { bold: false, dim: false, fg: null, bg: null };
+  let out = '';
+  let lastIdx = 0;
+  let m;
+
+  while ((m = sgrRe.exec(normalized)) !== null) {
+    if (m.index > lastIdx) {
+      const seg = normalized.slice(lastIdx, m.index);
+      const cls = sgrClassList(ansiState);
+      out += cls.length ? `<span class="${cls.join(' ')}">${esc(seg)}</span>` : esc(seg);
+    }
+    if (m[1] !== undefined) {
+      const codes = m[1] === '' ? [0] : m[1].split(';').map(n => Number(n || 0));
+      for (const code of codes) {
+        if (code === 0) {
+          ansiState.bold = false;
+          ansiState.dim = false;
+          ansiState.fg = null;
+          ansiState.bg = null;
+        } else if (code === 1) {
+          ansiState.bold = true;
+        } else if (code === 2) {
+          ansiState.dim = true;
+        } else if (code === 22) {
+          ansiState.bold = false;
+          ansiState.dim = false;
+        } else if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) {
+          ansiState.fg = code;
+        } else if (code === 39) {
+          ansiState.fg = null;
+        } else if ((code >= 40 && code <= 47)) {
+          ansiState.bg = code;
+        } else if (code === 49) {
+          ansiState.bg = null;
+        }
+      }
+    }
+    lastIdx = sgrRe.lastIndex;
+  }
+
+  if (lastIdx < normalized.length) {
+    const seg = normalized.slice(lastIdx);
+    const cls = sgrClassList(ansiState);
+    out += cls.length ? `<span class="${cls.join(' ')}">${esc(seg)}</span>` : esc(seg);
+  }
+  return out;
+}
+
+function setSseBadge(label, cls) {
+  const el = document.getElementById('lc-sse-badge');
+  if (!el) return;
+  el.textContent = label;
+  el.className = `px-2 py-0.5 rounded-full border text-[11px] font-semibold ${cls}`;
+}
+
+function renderConsoleOutput() {
+  const lc = state.liveConsole;
+  const container = document.getElementById('lc-output');
+  if (!container) return;
+
+  const html = lc.chunks.map(c => {
+    if (c.channel === 'SYSTEM_EVENT') {
+      return `<div class="text-amber-300 text-[11px] my-1">[系统] ${esc(c.text)}</div>`;
+    }
+    if (c.channel === 'STDERR') {
+      return `<span class="text-rose-300">${renderAnsiHtml(c.text)}</span>`;
+    }
+    return `<span>${renderAnsiHtml(c.text)}</span>`;
+  }).join('');
+
+  container.innerHTML = html || '<span class="text-slate-500">等待任务输出流...</span>';
+
+  const truncBanner = document.getElementById('lc-truncation-banner');
+  if (truncBanner) {
+    if (lc.truncationMsg) {
+      truncBanner.textContent = lc.truncationMsg;
+      truncBanner.classList.remove('hidden');
+    } else if (lc.oldestBufferedSeq > 1) {
+      truncBanner.textContent = `历史日志已截断：仅保留自 seq #${lc.oldestBufferedSeq} 起的近期缓冲（2MB 环形缓冲窗口）`;
+      truncBanner.classList.remove('hidden');
+    } else {
+      truncBanner.classList.add('hidden');
+    }
+  }
+
+  if (document.getElementById('lc-autoscroll')?.checked) {
+    container.scrollTop = container.scrollHeight;
+  }
+}
+
+function renderConsoleInteraction() {
+  const bar = document.getElementById('lc-interaction-bar');
+  if (!bar) return;
+  const inter = state.liveConsole.pendingInteraction;
+  if (!inter) {
+    bar.classList.add('hidden');
+    bar.innerHTML = '';
+    return;
+  }
+
+  bar.classList.remove('hidden');
+  const pk = inter.prompt_kind || {};
+  const kind = pk.kind || '';
+  let controlsHtml = '';
+
+  if (kind === 'CONFIRM_CHOICE') {
+    const opts = pk.options || [];
+    controlsHtml = `
+      <div class="flex flex-wrap gap-2">
+        ${opts.map(opt => `
+          <button type="button" data-action="lc-answer-choice" data-choice="${esc(opt)}" class="px-3 py-1.5 rounded-lg bg-violet-700 text-white hover:bg-violet-800 font-medium">
+            ${esc(opt)}${pk.default_option === opt ? ' (默认)' : ''}
+          </button>
+        `).join('')}
+      </div>
+    `;
+  } else if (kind === 'FREE_TEXT') {
+    const isSecret = Boolean(pk.secret);
+    controlsHtml = `
+      <form id="lc-free-text-form" class="flex flex-wrap items-center gap-2">
+        <input id="lc-free-text-val" type="${isSecret ? 'password' : 'text'}" placeholder="${esc(pk.placeholder || (isSecret ? '请输入敏感凭据 (不会回显于终端日志)...' : '请输入文本响应...'))}" required class="flex-1 min-w-[220px] px-3 py-1.5 border border-violet-300 rounded-lg bg-white font-mono" />
+        <button type="submit" class="px-3 py-1.5 rounded-lg bg-violet-700 text-white font-semibold hover:bg-violet-800">提交响应</button>
+      </form>
+      ${isSecret ? '<div class="text-[11px] text-violet-700">🔒 已启用 secret 模式：输入内容遮罩显示且不会写入终端输出环或检查点日志。</div>' : ''}
+    `;
+  } else if (kind === 'STRUCTURED_PARAMS') {
+    controlsHtml = `
+      <form id="lc-struct-params-form" class="space-y-2">
+        <textarea id="lc-struct-params-val" rows="3" placeholder='{"key":"value"}' class="w-full px-3 py-1.5 border border-violet-300 rounded-lg bg-white font-mono"></textarea>
+        <button type="submit" class="px-3 py-1.5 rounded-lg bg-violet-700 text-white font-semibold">提交 JSON 参数</button>
+      </form>
+    `;
+  } else if (kind === 'APPROVE_PROPOSED_ITEMS') {
+    const proposed = pk.proposed_items || [];
+    controlsHtml = `
+      <div class="space-y-2">
+        <div class="space-y-1.5 max-h-40 overflow-y-auto">
+          ${proposed.map(p => `
+            <label class="flex items-start gap-2 p-2 rounded-lg bg-white border border-violet-200 cursor-pointer">
+              <input type="checkbox" name="lc-proposal-key" value="${esc(p.proposal_key)}" checked class="mt-0.5 rounded border-violet-300" />
+              <div class="min-w-0 flex-1">
+                <div class="font-semibold text-slate-900">${esc(p.name)} <span class="badge-mono text-[10px] text-slate-500">(${esc(p.proposal_key)} · ${esc(p.driver_mode || 'PTY_CONSOLE')})</span></div>
+                <div class="badge-mono text-[11px] text-slate-600 truncate">$ ${esc(p.exec_command)}</div>
+                ${p.reason ? `<div class="text-[10px] text-slate-500">${esc(p.reason)}</div>` : ''}
+              </div>
+            </label>
+          `).join('')}
+        </div>
+        <div class="flex gap-2">
+          <button type="button" data-action="lc-approve-proposals" data-approve="1" class="px-3 py-1.5 rounded-lg bg-violet-700 text-white font-semibold hover:bg-violet-800">批准选定项并继续</button>
+          <button type="button" data-action="lc-approve-proposals" data-approve="0" class="px-3 py-1.5 rounded-lg border border-rose-300 bg-white text-rose-700 font-semibold">全部驳回</button>
+        </div>
+      </div>
+    `;
+  }
+
+  bar.innerHTML = `
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div class="font-bold text-violet-900">⚡ 等待交互响应 (${esc(inter.item_id)})</div>
+      <span class="badge-mono text-[10px] text-violet-600">interaction: ${esc(inter.interaction_id)}</span>
+    </div>
+    <div class="text-slate-800 font-medium">${esc(inter.prompt_message)}</div>
+    ${controlsHtml}
+  `;
+}
+
+function appendConsoleChunk(chunk) {
+  const lc = state.liveConsole;
+  if (!chunk || typeof chunk.seq !== 'number') return;
+  if (lc.chunks.some(c => c.seq === chunk.seq)) return;
+  lc.chunks.push(chunk);
+  if (lc.chunks.length > 1500) {
+    lc.chunks.splice(0, lc.chunks.length - 1500);
+  }
+  if (chunk.seq > lc.lastSeq) lc.lastSeq = chunk.seq;
+  renderConsoleOutput();
+}
+
+function disconnectConsoleSse() {
+  if (state.liveConsole.reconnectTimer) {
+    clearTimeout(state.liveConsole.reconnectTimer);
+    state.liveConsole.reconnectTimer = null;
+  }
+  if (state.liveConsole.sse) {
+    try {
+      state.liveConsole.sse.close();
+    } catch (_) {}
+    state.liveConsole.sse = null;
+  }
+}
+
+function scheduleConsoleReconnect(wsId, baseReason) {
+  if (state.liveConsole.wsId !== wsId) return;
+  if (state.liveConsole.reconnectAttempts >= 5) {
+    setSseBadge(`${baseReason} (请点击重连)`, 'border-rose-200 bg-rose-50 text-rose-700');
+    return;
+  }
+  state.liveConsole.reconnectAttempts += 1;
+  const attempt = state.liveConsole.reconnectAttempts;
+  const delayMs = 1500 * attempt;
+  setSseBadge(`${baseReason}，${(delayMs / 1000).toFixed(1)}s 后重连 (${attempt}/5)...`, 'border-amber-200 bg-amber-50 text-amber-700');
+  state.liveConsole.reconnectTimer = setTimeout(() => {
+    state.liveConsole.reconnectTimer = null;
+    if (state.liveConsole.wsId === wsId) {
+      connectConsoleSse(true);
+    }
+  }, delayMs);
+}
+
+async function connectConsoleSse(isRetry = false) {
+  const wsId = state.liveConsole.wsId;
+  if (!wsId) return;
+  disconnectConsoleSse();
+  if (!isRetry) {
+    state.liveConsole.reconnectAttempts = 0;
+  }
+  setSseBadge('签发 Ticket...', 'border-amber-200 bg-amber-50 text-amber-700');
+
+  try {
+    const { ticket } = await api.issueStreamTicket(wsId);
+    if (state.liveConsole.wsId !== wsId) return;
+
+    const url = api.buildStreamUrl(wsId, ticket, state.liveConsole.lastSeq);
+    const es = new EventSource(url);
+    state.liveConsole.sse = es;
+    setSseBadge('SSE 实时连接中', 'border-emerald-200 bg-emerald-50 text-emerald-700');
+
+    es.onopen = () => {
+      state.liveConsole.reconnectAttempts = 0;
+      setSseBadge('SSE 实时连接中', 'border-emerald-200 bg-emerald-50 text-emerald-700');
+    };
+
+    es.addEventListener('output', ev => {
+      try {
+        const data = JSON.parse(ev.data);
+        if (data?.chunk) appendConsoleChunk(data.chunk);
+      } catch (_) {}
+    });
+
+    es.addEventListener('state_changed', ev => {
+      try {
+        const data = JSON.parse(ev.data);
+        if (typeof data.epoch === 'number') state.liveConsole.epoch = data.epoch;
+        if (data.active_item_id) state.liveConsole.activeItemId = data.active_item_id;
+        if (data.workspace_status !== 'AWAITING_INPUT') {
+          state.liveConsole.pendingInteraction = null;
+          renderConsoleInteraction();
+        }
+        document.getElementById('lc-ws-badge').textContent = `${wsId} · Epoch ${state.liveConsole.epoch} · ${data.workspace_status || ''}`;
+        refreshData();
+      } catch (_) {}
+    });
+
+    es.addEventListener('awaiting_input', ev => {
+      try {
+        const data = JSON.parse(ev.data);
+        if (data?.interaction) {
+          state.liveConsole.pendingInteraction = data.interaction;
+          renderConsoleInteraction();
+        }
+      } catch (_) {}
+    });
+
+    es.addEventListener('proposed_items', ev => {
+      try {
+        const data = JSON.parse(ev.data);
+        if (data?.interaction) {
+          state.liveConsole.pendingInteraction = data.interaction;
+          renderConsoleInteraction();
+        }
+      } catch (_) {}
+    });
+
+    es.addEventListener('system_event', ev => {
+      try {
+        const data = JSON.parse(ev.data);
+        if (data?.message) {
+          if (data.message.includes('truncated') || data.message.includes('截断')) {
+            state.liveConsole.truncationMsg = data.message;
+          }
+          appendConsoleChunk({
+            seq: data.seq || (state.liveConsole.lastSeq + 1),
+            workspace_id: wsId,
+            task_id: '',
+            item_id: '',
+            channel: 'SYSTEM_EVENT',
+            timestamp: data.timestamp || '',
+            text: data.message,
+          });
+        }
+      } catch (_) {}
+    });
+
+    es.onerror = () => {
+      try {
+        es.close();
+      } catch (_) {}
+      if (state.liveConsole.sse === es) {
+        state.liveConsole.sse = null;
+      }
+      scheduleConsoleReconnect(wsId, '流连接中断');
+    };
+  } catch (err) {
+    scheduleConsoleReconnect(wsId, `连接失败: ${err.message}`);
+  }
+}
+
+async function openLiveConsole(wsId) {
+  const ws = state.allWorkspaces.find(w => w.workspace_id === wsId) || state.wsDetail?.workspace;
+  state.liveConsole = {
+    wsId,
+    epoch: ws?.current_epoch || 1,
+    activeItemId: ws?.active_item_id || null,
+    driverMode: 'PTY_CONSOLE',
+    pendingInteraction: ws?.pending_interaction || null,
+    chunks: [],
+    lastSeq: 0,
+    oldestBufferedSeq: 0,
+    truncationMsg: '',
+    sse: null,
+    reconnectTimer: null,
+    reconnectAttempts: 0,
+  };
+  document.getElementById('lc-title').textContent = `Live Attach Console · ${ws?.name || wsId}`;
+  document.getElementById('lc-ws-badge').textContent = `${wsId} · Epoch ${state.liveConsole.epoch}`;
+  document.getElementById('lc-mode-badge').textContent = '同步快照中...';
+  openModal('live-console-modal');
+  renderConsoleOutput();
+  renderConsoleInteraction();
+
+  try {
+    const snap = await api.getWorkspaceRuntime(wsId, 200);
+    if (state.liveConsole.wsId !== wsId) return;
+    state.liveConsole.epoch = snap.epoch || state.liveConsole.epoch;
+    state.liveConsole.activeItemId = snap.active_item_id || state.liveConsole.activeItemId;
+    state.liveConsole.driverMode = snap.driver_mode || 'PTY_CONSOLE';
+    state.liveConsole.oldestBufferedSeq = snap.oldest_buffered_seq || 0;
+    state.liveConsole.chunks = Array.isArray(snap.recent_output_tail) ? [...snap.recent_output_tail] : [];
+    state.liveConsole.lastSeq = snap.latest_output_seq || (state.liveConsole.chunks.at(-1)?.seq || 0);
+    state.liveConsole.pendingInteraction = snap.pending_interaction || state.liveConsole.pendingInteraction;
+
+    document.getElementById('lc-ws-badge').textContent = `${wsId} · Epoch ${state.liveConsole.epoch} · 节点 ${snap.node_id}`;
+    document.getElementById('lc-mode-badge').textContent = DRIVER_MODE_META[state.liveConsole.driverMode] || state.liveConsole.driverMode;
+    renderConsoleOutput();
+    renderConsoleInteraction();
+    await connectConsoleSse();
+  } catch (err) {
+    setSseBadge(`运行时未就绪: ${err.message}`, 'border-amber-200 bg-amber-50 text-amber-700');
+  }
+}
+
+function closeLiveConsole() {
+  disconnectConsoleSse();
+  state.liveConsole.wsId = null;
+  closeModal('live-console-modal');
+}
+
+async function sendConsoleCommand(payload) {
+  const lc = state.liveConsole;
+  if (!lc.wsId) return;
+  await api.sendWorkspaceInput(lc.wsId, {
+    expected_epoch: lc.epoch,
+    idempotency_key: makeKey('inp'),
+    payload,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Context & Artifacts Inspector Drawer
+// ---------------------------------------------------------------------------
+
+async function openContextDrawer(wsId, selectedFile = null) {
+  state.openCtxWsId = wsId;
+  const el = document.getElementById('context-drawer-backdrop');
+  if (el) {
+    el.classList.remove('hidden');
+    el.classList.add('flex');
+  }
+  document.getElementById('ctx-drawer-title').textContent = `上下文与产物浏览器 · ${wsId}`;
+  document.getElementById('ctx-drawer-sub').textContent = '正在读取控制面 Builtin-Git 权威提交...';
+  const body = document.getElementById('ctx-drawer-body');
+  if (body) body.innerHTML = '<div class="text-slate-400 text-center py-8">加载中...</div>';
+
+  try {
+    const data = await api.getWorkspaceContext(wsId, selectedFile);
+    state.ctxData = data;
+    renderContextDrawer();
+  } catch (err) {
+    if (body) body.innerHTML = `<div class="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-700">${esc(err.message)}</div>`;
+  }
+}
+
+function closeContextDrawer() {
+  state.openCtxWsId = null;
+  state.ctxData = null;
+  const el = document.getElementById('context-drawer-backdrop');
+  if (el) {
+    el.classList.add('hidden');
+    el.classList.remove('flex');
+  }
+}
+
+function renderContextDrawer() {
+  const data = state.ctxData;
+  const body = document.getElementById('ctx-drawer-body');
+  if (!data || !body) return;
+  document.getElementById('ctx-drawer-sub').textContent = `Commit ${data.commit_sha || '--'} · Context Rev ${data.context_revision}`;
+
+  const outcomesEntries = Object.entries(data.outcomes || {});
+  const files = data.files || [];
+
+  body.innerHTML = `
+    <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
+      <div class="font-bold text-slate-800">.taskflow/context.json 权威上下文</div>
+      <pre class="bg-slate-900 text-slate-100 p-3 rounded-lg font-mono text-[11px] overflow-x-auto max-h-60">${esc(data.context_json ? JSON.stringify(data.context_json, null, 2) : '尚无提交的 context.json')}</pre>
+    </div>
+
+    <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
+      <div class="font-bold text-slate-800">结构化产物摘要 (.taskflow/outcomes/*.json · ${outcomesEntries.length} 份)</div>
+      ${outcomesEntries.map(([name, val]) => `
+        <div class="p-2.5 rounded-lg bg-white border border-slate-200 space-y-1">
+          <div class="badge-mono font-semibold text-indigo-700">${esc(name)}</div>
+          <pre class="text-[11px] font-mono text-slate-700 overflow-x-auto">${esc(JSON.stringify(val, null, 2))}</pre>
+        </div>
+      `).join('') || '<div class="text-slate-400">暂无结构化 outcome 文件</div>'}
+    </div>
+
+    <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
+      <div class="font-bold text-slate-800">提交树留存文件清单 (${files.length} 个文件 · 点击预览)</div>
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-52 overflow-y-auto">
+        ${files.map(f => `
+          <button type="button" data-action="preview-ctx-file" data-ws-id="${esc(data.workspace_id)}" data-file="${esc(f.path)}" class="px-2.5 py-1.5 rounded-lg border text-left flex items-center justify-between gap-2 ${data.selected_file === f.path ? 'border-indigo-400 bg-indigo-50 text-indigo-800' : 'border-slate-200 bg-white hover:bg-slate-50'}">
+            <span class="badge-mono truncate">${esc(f.path)}</span>
+            <span class="text-[10px] text-slate-400 shrink-0">${esc(formatBytes(f.size_bytes))}</span>
+          </button>
+        `).join('') || '<div class="text-slate-400 col-span-full">该提交树为空</div>'}
+      </div>
+      ${data.selected_file ? `
+        <div class="pt-2 space-y-1">
+          <div class="badge-mono font-semibold text-slate-800">文件预览: ${esc(data.selected_file)}</div>
+          <pre class="bg-slate-900 text-slate-100 p-3 rounded-lg font-mono text-[11px] overflow-x-auto max-h-72">${esc(data.selected_file_content ?? '(无法以 UTF-8 预览或文件为空)')}</pre>
+        </div>
+      ` : ''}
+    </div>
+  `;
+}
+
+// ---------------------------------------------------------------------------
+// Preserved Cluster Update Strip, Node Topology, Host Drawer, Update Drawer
+// ---------------------------------------------------------------------------
 
 function resolveIncludePrereleases() {
   if (typeof state.includePrereleases === 'boolean') {
@@ -821,7 +1574,7 @@ function renderUpdateStrip() {
   const ctrlBtnTitle = !us.control_update_available
     ? 'Control 已是最新版本'
     : us.control_active_migrations > 0
-      ? `仍有 ${us.control_active_migrations} 个进行中的迁移订单，请稍后升级`
+      ? `仍有 ${us.control_active_migrations} 个进行中的迁移工单，请稍后升级`
       : ctrlActive
         ? `升级任务 ${ctrlActive.job_id} 进行中`
         : '执行 SQLite 备份并重启升级 Control';
@@ -872,27 +1625,27 @@ function renderUpdateStrip() {
 }
 
 function renderTopology() {
-  const poolTasks = state.allTasks.filter(t => !t.assigned_node_id && !['COMPLETED'].includes(t.status));
-  document.getElementById('pool-count').textContent = `${poolTasks.length} 个待派发任务`;
-  document.getElementById('pending-pool-grid').innerHTML = poolTasks.map(t => `
-    <div draggable="true" data-drag-task="${esc(t.task_id)}" class="p-3 rounded-xl border border-amber-200 bg-amber-50/50 cursor-grab space-y-1 text-xs">
+  const poolWorkspaces = state.allWorkspaces.filter(w => !w.assigned_node_id && w.status !== 'COMPLETED');
+  document.getElementById('pool-count').textContent = `${poolWorkspaces.length} 个待派发工作区`;
+  document.getElementById('pending-pool-grid').innerHTML = poolWorkspaces.map(w => `
+    <div draggable="true" data-drag-workspace="${esc(w.workspace_id)}" class="p-3 rounded-xl border border-amber-200 bg-amber-50/50 cursor-grab space-y-1 text-xs">
       <div class="flex items-center justify-between">
-        <span class="badge-mono font-bold text-amber-800">${esc(t.task_id)}</span>
-        <span class="px-1.5 py-0.5 rounded bg-white border border-amber-200">${esc(t.priority)} · ${t.required_slots} 槽位</span>
+        <span class="badge-mono font-bold text-amber-800">${esc(w.workspace_id)}</span>
+        <span class="px-1.5 py-0.5 rounded bg-white border border-amber-200">${esc(w.priority)} · ${w.required_slots} 槽位</span>
       </div>
-      <div class="font-semibold text-slate-900">${esc(t.name)}</div>
+      <div class="font-semibold text-slate-900">${esc(w.name)}</div>
       <div class="flex items-center justify-between pt-1">
-        <span class="text-[11px] text-slate-500">${esc(t.affinity_tags.join(', ') || '通用标签')}</span>
-        <button data-action="open-migrate" data-id="${esc(t.task_id)}" class="px-2 py-0.5 rounded bg-indigo-600 text-white">派发</button>
+        <span class="text-[11px] text-slate-500">${esc((w.affinity_tags || []).join(', ') || '通用标签')}</span>
+        <button data-action="open-migrate" data-id="${esc(w.workspace_id)}" class="px-2 py-0.5 rounded bg-indigo-600 text-white">派发</button>
       </div>
     </div>
-  `).join('') || '<div class="col-span-full text-xs text-slate-400 py-3 text-center border border-dashed rounded-xl">待调度任务池为空</div>';
+  `).join('') || '<div class="col-span-full text-xs text-slate-400 py-3 text-center border border-dashed rounded-xl">待调度工作区池为空</div>';
 
   const updateNodeMap = new Map((state.updateStatus?.nodes || []).map(u => [u.node_id, u]));
   const latestVersion = state.updateStatus?.latest_release?.version || null;
 
   document.getElementById('nodes-grid').innerHTML = state.nodes.map(n => {
-    const hosted = state.allTasks.filter(t => t.assigned_node_id === n.node_id);
+    const hosted = state.allWorkspaces.filter(w => w.assigned_node_id === n.node_id);
     const slotPct = Math.min(100, Math.round((n.used_slots / Math.max(1, n.max_slots)) * 100));
     const diskPct = Math.min(100, Math.round((n.disk_used_mb / Math.max(1, n.disk_total_mb)) * 100));
     const adm = ADMIN_META[n.admin_status] || { label: n.admin_status, cls: 'bg-slate-100' };
@@ -915,6 +1668,7 @@ function renderTopology() {
     const updJobMeta = updJob
       ? (UPDATE_JOB_META[updJob.status] || { label: updJob.status, cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' })
       : null;
+    const hostedCnt = upd ? (upd.hosted_workspace_count ?? upd.hosted_task_count ?? hosted.length) : hosted.length;
 
     let upgradeControlHtml = '';
     if (updJobMeta) {
@@ -923,18 +1677,18 @@ function renderTopology() {
       if (upd.can_upgrade) {
         upgradeControlHtml = `<button data-action="upgrade-node" data-id="${esc(n.node_id)}" type="button" class="px-2.5 py-1 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 text-[11px] font-medium">升级 Agent -> v${esc(latestVersion)}</button>`;
       } else {
-        const reason = upd.block_reason || `节点仍在托管 ${upd.hosted_task_count} 个任务，请先排空`;
+        const reason = upd.block_reason || `节点仍在托管 ${hostedCnt} 个工作区，请先排空`;
         upgradeControlHtml = `
           <button disabled type="button" title="${esc(reason)}" class="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-400 border border-slate-200 text-[11px] cursor-not-allowed">
-            需先排空 (${upd.hosted_task_count})
+            需先排空 (${hostedCnt})
           </button>
-          ${n.admin_status !== 'DRAINING' && upd.hosted_task_count > 0 ? `<button data-action="drain-node" data-id="${esc(n.node_id)}" type="button" class="px-2 py-1 rounded-lg border border-amber-300 bg-amber-50 text-amber-700 hover:bg-amber-100 text-[11px] font-medium">置为排空</button>` : ''}
+          ${n.admin_status !== 'DRAINING' && hostedCnt > 0 ? `<button data-action="drain-node" data-id="${esc(n.node_id)}" type="button" class="px-2 py-1 rounded-lg border border-amber-300 bg-amber-50 text-amber-700 hover:bg-amber-100 text-[11px] font-medium">置为排空</button>` : ''}
         `;
       }
     } else if (latestVersion && currentVer) {
       upgradeControlHtml = '<span class="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px]">版本已最新</span>';
     } else if (!currentVer) {
-      upgradeControlHtml = '<span class="px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 text-[10px]">旧版 Agent（未上报版本，需手动升级至 v0.2.0+）</span>';
+      upgradeControlHtml = '<span class="px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 text-[10px]">旧版 Agent（未上报版本）</span>';
     }
 
     return `
@@ -1014,19 +1768,20 @@ function renderTopology() {
         ` : ''}
 
         <div class="space-y-1.5 flex-1">
-          ${hosted.map(t => `
-            <div draggable="true" data-drag-task="${esc(t.task_id)}" class="p-2.5 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-between text-xs cursor-grab">
+          ${hosted.map(w => `
+            <div draggable="true" data-drag-workspace="${esc(w.workspace_id)}" class="p-2.5 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-between text-xs cursor-grab">
               <div class="truncate pr-2">
-                <span class="badge-mono font-semibold text-indigo-700">${esc(t.task_id)}</span>
-                <span class="font-medium ml-1">${esc(t.name)}</span>
-                <span class="text-slate-400 ml-1">(${t.progress_pct}% · 第 ${t.current_epoch} 轮)</span>
+                <span class="badge-mono font-semibold text-indigo-700">${esc(w.workspace_id)}</span>
+                <span class="font-medium ml-1">${esc(w.name)}</span>
+                <span class="text-slate-400 ml-1">(Epoch ${w.current_epoch} · rev ${w.context_revision})</span>
               </div>
               <div class="flex gap-1 shrink-0">
-                <button data-action="view-states" data-id="${esc(t.task_id)}" class="px-2 py-0.5 rounded border border-slate-200 bg-white">记录</button>
-                <button data-action="open-migrate" data-id="${esc(t.task_id)}" class="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 font-medium">迁移</button>
+                <button data-action="open-console" data-id="${esc(w.workspace_id)}" class="px-2 py-0.5 rounded bg-slate-900 text-white">终端</button>
+                <button data-action="view-states" data-id="${esc(w.workspace_id)}" class="px-2 py-0.5 rounded border border-slate-200 bg-white">快照</button>
+                <button data-action="open-migrate" data-id="${esc(w.workspace_id)}" class="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 font-medium">迁移</button>
               </div>
             </div>
-          `).join('') || '<div class="text-xs text-slate-400 py-4 text-center border border-dashed rounded-xl">拖拽任务卡片至此节点执行</div>'}
+          `).join('') || '<div class="text-xs text-slate-400 py-4 text-center border border-dashed rounded-xl">拖拽工作区卡片至此节点执行</div>'}
         </div>
       </div>
     `;
@@ -1249,14 +2004,6 @@ function renderUpdateDrawer() {
   body.innerHTML = `${releaseCard}<div class="space-y-2"><div class="font-bold text-slate-800">升级审计工单 (${jobs.length})</div>${jobsHtml}</div>`;
 }
 
-function formatDuration(startedAt, finishedAt) {
-  if (!startedAt || !finishedAt) return '进行中';
-  const ms = Date.parse(finishedAt) - Date.parse(startedAt);
-  if (!Number.isFinite(ms) || ms < 0) return '--';
-  if (ms < 1000) return `${ms}ms`;
-  return `${(ms / 1000).toFixed(1)}s`;
-}
-
 function renderMigrations() {
   const tbody = document.getElementById('migrations-tbody');
   if (!tbody) return;
@@ -1264,8 +2011,8 @@ function renderMigrations() {
     const pm = PHASE_META[m.phase] || { label: m.phase, cls: 'bg-slate-100' };
     const actionLabel = ACTION_META[m.action_type] || m.action_type;
     const modeLabel = MODE_META[m.migration_mode] || m.migration_mode;
-    const baseRef = m.base_commit_sha ? m.base_commit_sha.slice(0, 8) : (m.base_state_id ? m.base_state_id.slice(0, 8) : '--');
-    const finalRef = m.final_commit_sha ? m.final_commit_sha.slice(0, 8) : (m.final_state_id ? m.final_state_id.slice(0, 8) : '--');
+    const shaShort = m.sealed_commit_sha ? m.sealed_commit_sha.slice(0, 8) : '--';
+    const digestShort = m.sealed_context_digest ? m.sealed_context_digest.slice(0, 8) : '--';
     const dur = formatDuration(m.started_at, m.finished_at);
     return `
       <tr class="border-b border-slate-100 text-xs hover:bg-slate-50">
@@ -1278,14 +2025,14 @@ function renderMigrations() {
           <div class="text-[11px] text-slate-500">${esc(modeLabel)}</div>
         </td>
         <td class="py-2.5 px-3">
-          <div class="badge-mono font-semibold">${esc(m.task_id)}</div>
-          <div class="text-[11px] text-slate-500">轮次 ${m.from_epoch} → ${m.to_epoch}</div>
+          <div class="badge-mono font-semibold">${esc(m.workspace_id)}</div>
+          <div class="text-[11px] text-slate-500">Epoch ${m.from_epoch} → ${m.to_epoch} (Rev ${m.base_context_revision} → ${m.sealed_context_revision ?? '-'})</div>
         </td>
         <td class="py-2.5 px-3 badge-mono">${esc(m.source_node_id || '待调度池')} → <strong>${esc(m.target_node_id || '待调度池')}</strong></td>
         <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded-full border text-[11px] font-semibold ${pm.cls}">${esc(pm.label)}</span></td>
         <td class="py-2.5 px-3 badge-mono text-[11px] text-slate-500">
           <div class="text-slate-700 font-semibold">${esc(dur)}</div>
-          <div>${esc(baseRef)} → ${esc(finalRef)}</div>
+          <div>SHA ${esc(shaShort)} · ${esc(digestShort)}</div>
         </td>
         <td class="py-2.5 px-4 text-slate-600">
           <div>${esc(m.reason || '-')}</div>
@@ -1297,10 +2044,10 @@ function renderMigrations() {
 }
 
 function bindDynamicDragAndDrop() {
-  document.querySelectorAll('[data-drag-task]').forEach(el => {
+  document.querySelectorAll('[data-drag-workspace]').forEach(el => {
     el.addEventListener('dragstart', e => {
-      state.draggedTaskId = el.dataset.dragTask;
-      e.dataTransfer.setData('text/plain', state.draggedTaskId);
+      state.draggedWorkspaceId = el.dataset.dragWorkspace;
+      e.dataTransfer.setData('text/plain', state.draggedWorkspaceId);
     });
   });
 
@@ -1313,17 +2060,18 @@ function bindDynamicDragAndDrop() {
     zone.addEventListener('drop', async e => {
       e.preventDefault();
       zone.classList.remove('drop-zone-active');
-      const taskId = state.draggedTaskId || e.dataTransfer.getData('text/plain');
+      const wsId = state.draggedWorkspaceId || e.dataTransfer.getData('text/plain');
       const targetNodeId = zone.dataset.dropNode;
-      if (!taskId || !targetNodeId) return;
+      if (!wsId || !targetNodeId) return;
       try {
-        await api.migrateTask(taskId, {
+        await api.migrateWorkspace(wsId, {
           target_node_id: targetNodeId,
           mode: 'LIVE_CHECKPOINT',
           operator: 'workbench-user',
           reason: '节点拓扑拖拽迁移',
+          force_takeover: false,
         });
-        toast(`已下发迁移：${taskId} → ${targetNodeId}`);
+        toast(`已下发迁移：${wsId} → ${targetNodeId}`);
         refreshData();
       } catch (err) {
         toast(err.message, true);
@@ -1332,14 +2080,14 @@ function bindDynamicDragAndDrop() {
   });
 }
 
-function openMigrateDialog(taskId) {
-  const task = state.allTasks.find(t => t.task_id === taskId) || state.tasks.find(t => t.task_id === taskId);
-  document.getElementById('mig-task-id').value = taskId;
-  document.getElementById('mig-task-badge').textContent = task ? `${task.task_id} (第 ${task.current_epoch} 轮)` : taskId;
+function openMigrateDialog(wsId) {
+  const ws = state.allWorkspaces.find(w => w.workspace_id === wsId) || state.workspaces.find(w => w.workspace_id === wsId);
+  document.getElementById('mig-ws-id').value = wsId;
+  document.getElementById('mig-ws-badge').textContent = ws ? `${ws.workspace_id} (Epoch ${ws.current_epoch})` : wsId;
   const sel = document.getElementById('mig-target-node');
-  const affinity = new Set((task && task.affinity_tags) || []);
-  const reqSlots = task ? task.required_slots : 1;
-  const reqDisk = task ? task.disk_quota_mb : 128;
+  const affinity = new Set((ws && ws.affinity_tags) || []);
+  const reqSlots = ws ? ws.required_slots : 1;
+  const reqDisk = ws ? ws.disk_quota_mb : 128;
 
   const nodeOptions = state.nodes.map(n => {
     const ok = n.admin_status === 'ONLINE' && n.health_status === 'HEALTHY' && n.available_slots >= reqSlots && n.disk_free_mb >= reqDisk;
@@ -1347,37 +2095,38 @@ function openMigrateDialog(taskId) {
     const matchInfo = affinity.size > 0 ? ` · 标签匹配 ${hits}/${affinity.size}` : '';
     const adm = (ADMIN_META[n.admin_status] || { label: n.admin_status }).label;
     const hlth = (HEALTH_META[n.health_status] || { label: n.health_status }).label;
-    const disabled = !ok || (task && task.assigned_node_id === n.node_id);
+    const disabled = !ok || (ws && ws.assigned_node_id === n.node_id);
     return `<option value="${esc(n.node_id)}" ${disabled ? 'disabled' : ''}>${esc(n.name)} (${esc(n.node_id)}) · 空闲槽位 ${n.available_slots}/${n.max_slots} · 磁盘 ${n.disk_free_mb}MB${matchInfo} [${adm}/${hlth}]</option>`;
   }).join('');
 
-  sel.innerHTML = `<option value="">退回待调度任务池（解绑）</option>${nodeOptions}`;
+  sel.innerHTML = `<option value="">退回待调度池（解绑）</option>${nodeOptions}`;
   openModal('migrate-modal');
 }
 
-async function openStatesModal(taskId) {
+async function openStatesModal(wsId) {
   try {
-    const states = await api.getTaskStates(taskId);
-    document.getElementById('states-modal-sub').textContent = `任务 ${taskId} 共 ${states.length} 条检查点快照`;
+    const states = await api.getWorkspaceStates(wsId);
+    document.getElementById('states-modal-sub').textContent = `工作区 ${wsId} 共 ${states.length} 条权威检查点快照`;
     document.getElementById('states-list').innerHTML = states.map(s => {
       const reasonLabel = REASON_META[s.commit_reason] || s.commit_reason;
       return `
         <div class="p-3 rounded-xl border border-slate-200 bg-slate-50 space-y-1.5">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-2">
-              <span class="badge-mono font-bold text-indigo-700">第 ${s.epoch} 轮 · #${s.state_seq}</span>
+              <span class="badge-mono font-bold text-indigo-700">Epoch ${s.epoch} · Rev ${s.context_revision}</span>
               <span class="px-2 py-0.5 rounded bg-white border text-[11px]">${esc(reasonLabel)}</span>
-              <span class="font-semibold">${s.progress_pct}% · ${esc(s.stage_name)}</span>
+              <span class="text-[11px] text-slate-600">清理临时文件: ${s.purged_ephemeral_count ?? 0}</span>
             </div>
             <span class="badge-mono text-[11px] text-slate-400">${esc(s.committed_at)}</span>
           </div>
-          <div class="badge-mono text-[11px] text-slate-600">
-            分支: ${esc(s.git_branch)} · 提交: <span class="text-slate-900 font-semibold">${esc(s.git_commit_sha)}</span> · 节点: ${esc(s.committed_by_node || '-')}
+          <div class="badge-mono text-[11px] text-slate-600 break-all">
+            分支: ${esc(s.git_branch)} · Commit: <span class="text-slate-900 font-semibold">${esc(s.git_commit_sha)}</span> · 节点: ${esc(s.committed_by_node || '-')}
           </div>
-          <div class="badge-mono text-[11px] text-slate-500">游标: ${esc(JSON.stringify(s.session_cursor))}</div>
+          <div class="badge-mono text-[11px] text-slate-500 break-all">Digest: ${esc(s.context_digest_sha256)}</div>
+          <div class="badge-mono text-[11px] text-slate-500 break-all">游标: ${esc(JSON.stringify(s.active_item_cursor))}</div>
         </div>
       `;
-    }).join('') || '<div class="py-6 text-center text-slate-400">暂无检查点记录</div>';
+    }).join('') || '<div class="py-6 text-center text-slate-400">暂无权威检查点记录</div>';
     openModal('states-modal');
   } catch (err) {
     toast(err.message, true);
@@ -1394,7 +2143,10 @@ function downloadFile(filename, content, mime) {
   URL.revokeObjectURL(url);
 }
 
-// Sidebar & Navigation Event Bindings
+// ---------------------------------------------------------------------------
+// Event Bindings
+// ---------------------------------------------------------------------------
+
 document.querySelectorAll('.nav-btn[data-tab]').forEach(btn => {
   btn.addEventListener('click', () => switchTab(btn.dataset.tab));
 });
@@ -1416,7 +2168,6 @@ document.getElementById('collapse-sidebar-btn')?.addEventListener('click', () =>
   }, 220);
 });
 
-// ResizeObserver so Chart.js adapts cleanly across sidebar collapse & viewport changes
 const mainWorkspaceEl = document.getElementById('main-workspace');
 if (typeof ResizeObserver !== 'undefined' && mainWorkspaceEl) {
   new ResizeObserver(() => {
@@ -1425,25 +2176,23 @@ if (typeof ResizeObserver !== 'undefined' && mainWorkspaceEl) {
   }).observe(mainWorkspaceEl);
 }
 
-// Task view toggle
 document.getElementById('view-table-btn')?.addEventListener('click', () => {
-  state.taskViewMode = 'table';
-  document.getElementById('tasks-table-wrap').classList.remove('hidden');
-  document.getElementById('tasks-kanban-wrap').classList.add('hidden');
+  state.workspaceViewMode = 'table';
+  document.getElementById('workspaces-table-wrap').classList.remove('hidden');
+  document.getElementById('workspaces-kanban-wrap').classList.add('hidden');
   document.getElementById('view-table-btn').className = 'px-3 py-1.5 rounded-lg bg-slate-900 text-white font-medium';
   document.getElementById('view-kanban-btn').className = 'px-3 py-1.5 rounded-lg border border-slate-200 bg-white';
 });
 
 document.getElementById('view-kanban-btn')?.addEventListener('click', () => {
-  state.taskViewMode = 'kanban';
-  document.getElementById('tasks-table-wrap').classList.add('hidden');
-  document.getElementById('tasks-kanban-wrap').classList.remove('hidden');
+  state.workspaceViewMode = 'kanban';
+  document.getElementById('workspaces-table-wrap').classList.add('hidden');
+  document.getElementById('workspaces-kanban-wrap').classList.remove('hidden');
   document.getElementById('view-kanban-btn').className = 'px-3 py-1.5 rounded-lg bg-slate-900 text-white font-medium';
   document.getElementById('view-table-btn').className = 'px-3 py-1.5 rounded-lg border border-slate-200 bg-white';
 });
 
-// Modal & Drawer Triggers
-document.getElementById('open-create-task-btn')?.addEventListener('click', () => openModal('create-task-modal'));
+document.getElementById('open-create-workspace-btn')?.addEventListener('click', () => openModal('create-workspace-modal'));
 document.getElementById('open-create-node-btn')?.addEventListener('click', () => {
   initOnboardControlUrlIfEmpty();
   updateOnboardCommandPreview();
@@ -1451,18 +2200,97 @@ document.getElementById('open-create-node-btn')?.addEventListener('click', () =>
   openModal('create-node-modal');
 });
 
+document.getElementById('admin-auth-btn')?.addEventListener('click', () => {
+  const inp = document.getElementById('admin-token-input');
+  if (inp) inp.value = api.getAdminToken();
+  openModal('admin-auth-modal');
+});
+
+document.getElementById('admin-auth-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const tok = document.getElementById('admin-token-input')?.value || '';
+  api.setAdminToken(tok);
+  updateAdminAuthBadge();
+  closeModal('admin-auth-modal');
+  toast(tok.trim() ? '已保存 Admin Bearer Token' : '已清除本地 Token');
+  await refreshData();
+});
+
+document.getElementById('ws-git-source-mode')?.addEventListener('change', e => {
+  const isExt = e.target.value === 'external';
+  const extWrap = document.getElementById('ws-ext-git-fields');
+  if (extWrap) extWrap.classList.toggle('hidden', !isExt);
+  const extInput = document.querySelector('#new-workspace-form input[name="external_repo_url"]');
+  if (extInput) extInput.required = isExt;
+});
+
+document.getElementById('close-ws-detail')?.addEventListener('click', closeWsDetail);
+document.getElementById('ws-detail-backdrop')?.addEventListener('click', e => {
+  if (e.target === document.getElementById('ws-detail-backdrop')) closeWsDetail();
+});
+document.getElementById('ws-detail-console-btn')?.addEventListener('click', () => {
+  if (state.openWsId) openLiveConsole(state.openWsId);
+});
+document.getElementById('ws-detail-context-btn')?.addEventListener('click', () => {
+  if (state.openWsId) openContextDrawer(state.openWsId);
+});
+document.getElementById('ws-detail-states-btn')?.addEventListener('click', () => {
+  if (state.openWsId) openStatesModal(state.openWsId);
+});
+
+document.getElementById('close-context-drawer')?.addEventListener('click', closeContextDrawer);
+document.getElementById('context-drawer-backdrop')?.addEventListener('click', e => {
+  if (e.target === document.getElementById('context-drawer-backdrop')) closeContextDrawer();
+});
+
+document.getElementById('close-live-console')?.addEventListener('click', closeLiveConsole);
+document.getElementById('lc-reconnect-btn')?.addEventListener('click', () => connectConsoleSse());
+document.getElementById('lc-interrupt-btn')?.addEventListener('click', async () => {
+  try {
+    await sendConsoleCommand({ action: 'INTERRUPT', item_id: state.liveConsole.activeItemId });
+    toast('已发送 Ctrl+C 中断信号');
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+document.getElementById('lc-pty-size')?.addEventListener('change', async e => {
+  const [cols, rows] = String(e.target.value || '120x36').split('x').map(Number);
+  try {
+    await sendConsoleCommand({ action: 'RESIZE_PTY', cols: cols || 120, rows: rows || 36 });
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+document.getElementById('lc-stdin-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const inp = document.getElementById('lc-stdin-input');
+  const txt = inp?.value ?? '';
+  if (!state.liveConsole.activeItemId) {
+    toast('当前没有运行中的执行项', true);
+    return;
+  }
+  try {
+    await sendConsoleCommand({
+      action: 'RAW_STDIN',
+      item_id: state.liveConsole.activeItemId,
+      input_text: txt,
+      append_newline: true,
+      close_stdin_eof: false,
+    });
+    if (inp) inp.value = '';
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
 document.getElementById('close-host-drawer')?.addEventListener('click', closeHostDrawer);
 document.getElementById('host-drawer-backdrop')?.addEventListener('click', e => {
-  if (e.target === document.getElementById('host-drawer-backdrop')) {
-    closeHostDrawer();
-  }
+  if (e.target === document.getElementById('host-drawer-backdrop')) closeHostDrawer();
 });
 
 document.getElementById('close-update-drawer')?.addEventListener('click', closeUpdateDrawer);
 document.getElementById('update-jobs-drawer-backdrop')?.addEventListener('click', e => {
-  if (e.target === document.getElementById('update-jobs-drawer-backdrop')) {
-    closeUpdateDrawer();
-  }
+  if (e.target === document.getElementById('update-jobs-drawer-backdrop')) closeUpdateDrawer();
 });
 
 // Onboard Modal Tabs & Live Command Preview
@@ -1546,6 +2374,96 @@ document.getElementById('ob-copy-btn')?.addEventListener('click', () => {
   );
 });
 
+// Delegated Submit Handlers for Dynamic Console & Workspace Detail Forms
+document.addEventListener('submit', async e => {
+  const ftForm = e.target.closest('#lc-free-text-form');
+  if (ftForm) {
+    e.preventDefault();
+    const val = document.getElementById('lc-free-text-val')?.value ?? '';
+    const inter = state.liveConsole.pendingInteraction;
+    if (!inter) return;
+    try {
+      await sendConsoleCommand({
+        action: 'ANSWER_INTERACTION',
+        item_id: inter.item_id,
+        interaction_id: inter.interaction_id,
+        response: { text: val },
+      });
+      state.liveConsole.pendingInteraction = null;
+      renderConsoleInteraction();
+      toast('已提交交互输入');
+    } catch (err) {
+      toast(err.message, true);
+    }
+    return;
+  }
+
+  const spForm = e.target.closest('#lc-struct-params-form');
+  if (spForm) {
+    e.preventDefault();
+    const raw = document.getElementById('lc-struct-params-val')?.value || '{}';
+    const inter = state.liveConsole.pendingInteraction;
+    if (!inter) return;
+    try {
+      const parsed = JSON.parse(raw);
+      await sendConsoleCommand({
+        action: 'ANSWER_INTERACTION',
+        item_id: inter.item_id,
+        interaction_id: inter.interaction_id,
+        response: parsed,
+      });
+      state.liveConsole.pendingInteraction = null;
+      renderConsoleInteraction();
+      toast('已提交结构化参数');
+    } catch (err) {
+      toast(err.message, true);
+    }
+    return;
+  }
+
+  const addTaskForm = e.target.closest('form[data-add-task-form]');
+  if (addTaskForm) {
+    e.preventDefault();
+    const fd = new FormData(addTaskForm);
+    const wsId = addTaskForm.dataset.wsId;
+    try {
+      await api.createWorkTask(wsId, {
+        name: fd.get('name'),
+        goal_description: fd.get('goal_description') || '',
+        priority: fd.get('priority') || 'P1',
+      });
+      toast('已添加阶段任务 WorkTask');
+      await openWsDetail(wsId);
+      await refreshData();
+    } catch (err) {
+      toast(err.message, true);
+    }
+    return;
+  }
+
+  const addItemForm = e.target.closest('form[data-add-item-form]');
+  if (addItemForm) {
+    e.preventDefault();
+    const fd = new FormData(addItemForm);
+    const wsId = addItemForm.dataset.wsId;
+    const taskId = addItemForm.dataset.taskId;
+    const deps = String(fd.get('depends_on') || '').split(/[,，]/).map(s => s.trim()).filter(Boolean);
+    try {
+      await api.createTaskItem(wsId, taskId, {
+        name: fd.get('name'),
+        exec_command: fd.get('exec_command'),
+        driver_mode: fd.get('driver_mode') || 'PTY_CONSOLE',
+        depends_on: deps,
+      });
+      toast('已添加执行项 TaskItem');
+      await openWsDetail(wsId);
+      await refreshData();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+});
+
 // Delegated Click Actions
 document.addEventListener('click', async e => {
   const closeBtn = e.target.closest('[data-close-modal]');
@@ -1557,30 +2475,82 @@ document.addEventListener('click', async e => {
   if (!btn) return;
   const action = btn.dataset.action;
   try {
-    if (action === 'view-host') {
+    if (action === 'open-detail') {
+      await openWsDetail(btn.dataset.id);
+    } else if (action === 'open-console') {
+      await openLiveConsole(btn.dataset.id);
+    } else if (action === 'open-context') {
+      await openContextDrawer(btn.dataset.id);
+    } else if (action === 'preview-ctx-file') {
+      await openContextDrawer(btn.dataset.wsId, btn.dataset.file);
+    } else if (action === 'view-host') {
       openHostDrawer(btn.dataset.id);
     } else if (action === 'open-migrate') {
       openMigrateDialog(btn.dataset.id);
     } else if (action === 'view-states') {
       await openStatesModal(btn.dataset.id);
-    } else if (action === 'task-action') {
-      await api.postTaskAction(btn.dataset.id, {
+    } else if (action === 'ws-action') {
+      await api.postWorkspaceAction(btn.dataset.id, {
         action: btn.dataset.act,
         expected_version: Number(btn.dataset.ver),
       });
-      toast('任务操作已提交');
-      refreshData();
-    } else if (action === 'del-task') {
-      await api.deleteTask(btn.dataset.id);
-      toast(`已删除任务 ${btn.dataset.id}`);
-      refreshData();
+      toast('工作区操作已提交');
+      await refreshData();
+    } else if (action === 'del-workspace') {
+      await api.deleteWorkspace(btn.dataset.id);
+      if (state.openWsId === btn.dataset.id) closeWsDetail();
+      if (state.openCtxWsId === btn.dataset.id) closeContextDrawer();
+      toast(`已删除工作区 ${btn.dataset.id}`);
+      await refreshData();
+    } else if (action === 'del-work-task') {
+      await api.deleteWorkTask(btn.dataset.id);
+      toast(`已删除阶段任务 ${btn.dataset.id}`);
+      if (state.openWsId) await openWsDetail(state.openWsId);
+      await refreshData();
+    } else if (action === 'item-act') {
+      await api.postTaskItemAction(btn.dataset.id, { action: btn.dataset.act });
+      toast('执行项操作已提交');
+      if (state.openWsId) await openWsDetail(state.openWsId);
+      await refreshData();
+    } else if (action === 'del-item') {
+      await api.deleteTaskItem(btn.dataset.id);
+      toast(`已删除执行项 ${btn.dataset.id}`);
+      if (state.openWsId) await openWsDetail(state.openWsId);
+      await refreshData();
+    } else if (action === 'lc-answer-choice') {
+      const inter = state.liveConsole.pendingInteraction;
+      if (!inter) return;
+      await sendConsoleCommand({
+        action: 'ANSWER_INTERACTION',
+        item_id: inter.item_id,
+        interaction_id: inter.interaction_id,
+        response: { choice: btn.dataset.choice },
+      });
+      state.liveConsole.pendingInteraction = null;
+      renderConsoleInteraction();
+      toast(`已选择: ${btn.dataset.choice}`);
+    } else if (action === 'lc-approve-proposals') {
+      const inter = state.liveConsole.pendingInteraction;
+      if (!inter) return;
+      const approved = btn.dataset.approve === '1'
+        ? Array.from(document.querySelectorAll('input[name="lc-proposal-key"]:checked')).map(el => el.value)
+        : [];
+      await sendConsoleCommand({
+        action: 'APPROVE_PROPOSAL',
+        interaction_id: inter.interaction_id,
+        approved_proposal_keys: approved,
+      });
+      state.liveConsole.pendingInteraction = null;
+      renderConsoleInteraction();
+      toast(approved.length ? `已批准 ${approved.length} 项后续步骤` : '已驳回建议步骤');
+      await refreshData();
     } else if (action === 'del-node') {
       await api.deleteNode(btn.dataset.id);
       if (state.openHostNodeId === btn.dataset.id) {
         closeHostDrawer();
       }
       toast(`已注销节点 ${btn.dataset.id}`);
-      refreshData();
+      await refreshData();
     } else if (action === 'check-updates') {
       state.checkingUpdates = true;
       renderUpdateStrip();
@@ -1608,7 +2578,7 @@ document.addEventListener('click', async e => {
       await refreshData();
     } else if (action === 'drain-node') {
       await api.patchNode(btn.dataset.id, { admin_status: 'DRAINING' });
-      toast(`已将节点 ${btn.dataset.id} 置为排空中，请迁移存量任务后升级`);
+      toast(`已将节点 ${btn.dataset.id} 置为排空中，请迁移存量工作区后升级`);
       await refreshData();
     } else if (action === 'open-update-drawer') {
       openUpdateDrawer();
@@ -1652,13 +2622,13 @@ document.addEventListener('change', async e => {
 });
 
 document.getElementById('mig-submit-btn')?.addEventListener('click', async () => {
-  const taskId = document.getElementById('mig-task-id').value;
+  const wsId = document.getElementById('mig-ws-id').value;
   const targetVal = document.getElementById('mig-target-node').value;
   const mode = document.getElementById('mig-mode').value;
   const forceTakeover = document.getElementById('mig-force-takeover').checked;
   const reason = document.getElementById('mig-reason').value || '人工定向跨节点迁移';
   try {
-    const order = await api.migrateTask(taskId, {
+    const order = await api.migrateWorkspace(wsId, {
       target_node_id: targetVal || null,
       mode,
       operator: 'workbench-user',
@@ -1673,29 +2643,76 @@ document.getElementById('mig-submit-btn')?.addEventListener('click', async () =>
   }
 });
 
-document.getElementById('new-task-form')?.addEventListener('submit', async e => {
+document.getElementById('new-workspace-form')?.addEventListener('submit', async e => {
   e.preventDefault();
   const fd = new FormData(e.target);
-  const reqId = `req-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+  const reqId = makeKey('req');
+  const gitMode = fd.get('git_source_mode') || 'builtin';
+  const baseRef = String(fd.get('git_base_ref') || 'main').trim() || 'main';
+  const extUrl = String(fd.get('external_repo_url') || '').trim();
+  if (gitMode === 'external' && !extUrl) {
+    toast('请填写外部 Git 仓库 URL', true);
+    e.target.querySelector('input[name="external_repo_url"]')?.focus();
+    return;
+  }
+  const gitSource = gitMode === 'external'
+    ? { source: 'EXTERNAL', repo_url: extUrl, base_ref: baseRef }
+    : { source: 'BUILTIN_MANAGED', base_ref: baseRef };
+
+  const globs = String(fd.get('goal_declared_files') || '')
+    .split(/[,，]/)
+    .map(s => s.trim())
+    .filter(Boolean);
+  const retentionPolicy = globs.length > 0
+    ? { mode: 'GOAL_DECLARED_FILES', allow_globs: globs, deny_globs: [] }
+    : { mode: 'CONTEXT_ONLY' };
+
+  const initialNode = String(fd.get('assigned_node_id') || '').trim() || null;
+
   try {
-    await api.createTask(
+    const ws = await api.createWorkspace(
       {
         name: fd.get('name'),
-        exec_command: fd.get('exec_command'),
-        git_repo_url: fd.get('git_repo_url'),
-        git_base_ref: fd.get('git_base_ref') || 'main',
-        session_mode: fd.get('session_mode') || 'LONG_SESSION',
-        priority: fd.get('priority') || 'P2',
+        common_goal: fd.get('goal'),
+        retention_policy: retentionPolicy,
+        git_source: gitSource,
+        priority: fd.get('priority') || 'P1',
         required_slots: Number(fd.get('required_slots') || 1),
         disk_quota_mb: Number(fd.get('disk_quota_mb') || 1024),
         affinity_tags: String(fd.get('affinity_tags') || '').split(/[,，]/).map(s => s.trim()).filter(Boolean),
-        assigned_node_id: fd.get('assigned_node_id') || null,
+        assigned_node_id: null,
       },
       reqId
     );
+
+    const task = await api.createWorkTask(ws.workspace_id, {
+      name: fd.get('initial_task_title') || '主执行序列',
+      goal_description: fd.get('goal') || '',
+      priority: fd.get('priority') || 'P1',
+    });
+
+    await api.createTaskItem(ws.workspace_id, task.task_id, {
+      name: '初始执行步骤',
+      driver_mode: fd.get('interaction_mode') || 'PTY_CONSOLE',
+      exec_command: fd.get('exec_command'),
+      resumable: Boolean(fd.get('resumable')),
+      cross_platform: Boolean(fd.get('cross_platform')),
+    });
+
+    if (initialNode) {
+      await api.migrateWorkspace(ws.workspace_id, {
+        target_node_id: initialNode,
+        mode: 'LIVE_CHECKPOINT',
+        operator: 'workbench-user',
+        reason: '创建时初始派发',
+        force_takeover: false,
+      });
+    }
+
     e.target.reset();
-    closeModal('create-task-modal');
-    toast('已创建新任务');
+    document.getElementById('ws-ext-git-fields')?.classList.add('hidden');
+    closeModal('create-workspace-modal');
+    toast(`已创建工作区 ${ws.workspace_id}`);
     refreshData();
   } catch (err) {
     toast(err.message, true);
@@ -1729,7 +2746,7 @@ document.getElementById('export-json-btn')?.addEventListener('click', () => {
 });
 
 document.getElementById('export-csv-btn')?.addEventListener('click', () => {
-  const header = ['order_id', 'task_id', 'action_type', 'migration_mode', 'source_node_id', 'target_node_id', 'from_epoch', 'to_epoch', 'phase', 'started_at', 'finished_at', 'reason'];
+  const header = ['order_id', 'workspace_id', 'action_type', 'migration_mode', 'source_node_id', 'target_node_id', 'from_epoch', 'to_epoch', 'phase', 'started_at', 'finished_at', 'reason'];
   const rows = state.migrations.map(m =>
     header.map(k => `"${String(m[k] ?? '').replace(/"/g, '""')}"`).join(',')
   );
@@ -1745,6 +2762,8 @@ window.addEventListener('DOMContentLoaded', () => {
   initOnboardControlUrlIfEmpty();
   updateOnboardCommandPreview();
   updateUninstallCommandPreview();
+  updateAdminAuthBadge();
+  refreshAuthStatus();
   refreshData();
   setInterval(refreshData, 4000);
 });

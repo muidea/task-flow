@@ -572,6 +572,7 @@ mkdir -p \
   "${INSTALL_DIR}/bin" \
   "${INSTALL_DIR}/config" \
   "${DATA_DIR}/logs" \
+  "${DATA_DIR}/git-repos" \
   "${DATA_DIR}/updates/cache" \
   "${DATA_DIR}/updates/backup" \
   "${DATA_DIR}/updates/state"
@@ -586,6 +587,7 @@ else
 fi
 
 DB_TOML="$(escape_toml "sqlite://${DATA_DIR}/taskflow.db")"
+GIT_REPOS_TOML="$(escape_toml "${DATA_DIR}/git-repos")"
 REPO_TOML="$(escape_toml "${GITHUB_REPO}")"
 CACHE_TOML="$(escape_toml "${DATA_DIR}/updates/cache")"
 BACKUP_TOML="$(escape_toml "${DATA_DIR}/updates/backup")"
@@ -612,6 +614,14 @@ enabled = true
 database_url = "${DB_TOML}"
 max_connections = 8
 
+[initiators.builtin-git]
+enabled = true
+
+[initiators.builtin-git.config]
+repos_dir = "${GIT_REPOS_TOML}"
+keep_recent_epochs = 2
+default_token_ttl_secs = 3600
+
 [modules.node-registry]
 enabled = true
 
@@ -631,6 +641,9 @@ enabled = true
 [modules.auto-scheduler.config]
 scan_interval_secs = 5
 auto_rebalance_on_unreachable = true
+
+[modules.hosting-proxy]
+enabled = true
 
 [modules.control-http]
 enabled = true

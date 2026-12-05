@@ -1,22 +1,43 @@
-use crate::messages::{
-    MigrationExecuteMsg, TaskActionMsg, TaskCreateMsg, TaskDeleteMsg, TaskHandoverMsg,
-    TaskPendingEvent, TaskReportMsg, TaskStateCommitMsg, extract_payload, reply_result,
+use crate::{
+    builtin_git::BuiltinGitService,
+    messages::{
+        MigrationExecuteMsg, TaskItemActionMsg, WorkspaceActionMsg, WorkspaceCreateMsg,
+        WorkspaceDeleteMsg, WorkspaceDispatchNextMsg, WorkspaceHandoverMsg, WorkspaceProposalsMsg,
+        WorkspaceReportMsg, WorkspaceSchedulableEvent, WorkspaceStateCommitMsg, extract_payload,
+        reply_result,
+    },
 };
 use modorch::{prelude::*, *};
+use serde::Deserialize;
 use std::{num::NonZeroUsize, time::Duration};
 use taskflow_proto::{
-    AgentTaskActionRequest, MigrateTaskRequest, MigrationMode, NodeHealthStatus, TaskAction,
-    TaskLifecycleStatus, TaskRuntimeSpec,
+    AgentWorkspaceActionRequest, ExecuteWorkspaceItemRequest, GitRepoSource,
+    MigrateWorkspaceRequest, MigrationMode, NodeHealthStatus, TaskItemAction, WorkspaceAction,
+    WorkspaceStatus,
     topics::{
-        CONTROL_TASKS_ACTION, CONTROL_TASKS_CREATE, CONTROL_TASKS_DELETE, CONTROL_TASKS_HANDOVER,
-        CONTROL_TASKS_REPORT, CONTROL_TASKS_STATE_COMMIT, MIGRATION_EXECUTE, TASK_PENDING,
+        CONTROL_ITEMS_ACTION, CONTROL_PROPOSALS_SUBMIT, CONTROL_WORKSPACES_ACTION,
+        CONTROL_WORKSPACES_HANDOVER, CONTROL_WORKSPACES_REPORT, CONTROL_WORKSPACES_STATE_COMMIT,
+        MIGRATION_EXECUTE, WORKSPACE_SCHEDULABLE,
     },
 };
 use taskflow_storage::TaskFlowRepo;
 
+pub const CONTROL_WORKSPACES_CREATE: &str = "control/workspaces/create/v1";
+pub const CONTROL_WORKSPACES_DELETE: &str = "control/workspaces/delete/v1";
+pub const CONTROL_WORKSPACES_DISPATCH_NEXT: &str = "control/workspaces/dispatch-next/v1";
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct StateLedgerConfig {
+    #[serde(default)]
+    pub cluster_token: String,
+    #[serde(default)]
+    pub control_advertise_url: Option<String>,
+}
+
 pub fn state_ledger_descriptor() -> ComponentDescriptor {
     let mut desc = ComponentDescriptor::new(ComponentRef::module("state-ledger"));
     desc.requires = vec![ComponentRef::initiator("storage")];
+    desc.optional = vec![ComponentRef::initiator("builtin-git")];
     desc.execution = ExecutionPolicy::Dynamic {
         max_lanes: NonZeroUsize::new(2048).expect("non-zero"),
         idle_timeout: Duration::from_secs(300),
@@ -32,9 +53,16 @@ impl ModuleFactory for StateLedgerFactory {
         state_ledger_descriptor()
     }
 
-    fn create(&self, _config: &ComponentConfig) -> FrameworkResult<Box<dyn Module>> {
+    fn create(&self, config: &ComponentConfig) -> FrameworkResult<Box<dyn Module>> {
+        let cfg = if config.is_null() {
+            StateLedgerConfig::default()
+        } else {
+            serde_json::from_value(config.clone()).unwrap_or_default()
+        };
         Ok(Box::new(StateLedgerModule {
+            config: cfg,
             repo_handle: None,
+            git_handle: None,
             tasks: None,
             http: reqwest::Client::builder()
                 .no_proxy()
@@ -46,7 +74,9 @@ impl ModuleFactory for StateLedgerFactory {
 }
 
 pub struct StateLedgerModule {
+    config: StateLedgerConfig,
     repo_handle: Option<ServiceHandle<TaskFlowRepo>>,
+    git_handle: Option<ServiceHandle<BuiltinGitService>>,
     tasks: Option<TaskScheduler>,
     http: reqwest::Client,
 }
@@ -58,17 +88,21 @@ impl Lifecycle for StateLedgerModule {
             .services
             .get::<TaskFlowRepo>(&ComponentRef::initiator("storage"), "repo")?;
         self.repo_handle = Some(repo);
+        self.git_handle = ctx
+            .services
+            .get::<BuiltinGitService>(&ComponentRef::initiator("builtin-git"), "builtin-git")
+            .ok();
         self.tasks = Some(ctx.tasks.clone());
         Ok(())
     }
 
     async fn quiesce(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
-        // Dynamic lanes drain through EventHub before teardown.
         Ok(())
     }
 
     async fn teardown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
         self.repo_handle.take();
+        self.git_handle.take();
         self.tasks.take();
         Ok(())
     }
@@ -89,6 +123,8 @@ impl Module for StateLedgerModule {
             .clone()
             .ok_or_else(|| FrameworkError::ServiceUnavailable("scheduler missing".into()))?;
         let http = self.http.clone();
+        let git_handle = self.git_handle.clone();
+        let cfg = self.config.clone();
         let target = ComponentRef::module("state-ledger");
         Ok(Some(HandlerRegistration::Dynamic {
             max_lanes: NonZeroUsize::new(2048).expect("non-zero"),
@@ -96,17 +132,22 @@ impl Module for StateLedgerModule {
             factory: Box::new(move |_lane| {
                 Ok(Box::new(StateLedgerHandler {
                     repo_handle: repo_handle.clone(),
+                    git_handle: git_handle.clone(),
                     tasks: tasks.clone(),
                     http: http.clone(),
+                    config: cfg.clone(),
                 }) as Box<dyn SerialHandler>)
             }),
             subscriptions: vec![
-                SubscriptionSpec::new(200, target.clone(), CONTROL_TASKS_CREATE),
-                SubscriptionSpec::new(201, target.clone(), CONTROL_TASKS_ACTION),
-                SubscriptionSpec::new(202, target.clone(), CONTROL_TASKS_STATE_COMMIT),
-                SubscriptionSpec::new(203, target.clone(), CONTROL_TASKS_HANDOVER),
-                SubscriptionSpec::new(204, target.clone(), CONTROL_TASKS_DELETE),
-                SubscriptionSpec::new(205, target, CONTROL_TASKS_REPORT),
+                SubscriptionSpec::new(200, target.clone(), CONTROL_WORKSPACES_CREATE),
+                SubscriptionSpec::new(201, target.clone(), CONTROL_WORKSPACES_ACTION),
+                SubscriptionSpec::new(202, target.clone(), CONTROL_WORKSPACES_STATE_COMMIT),
+                SubscriptionSpec::new(203, target.clone(), CONTROL_WORKSPACES_HANDOVER),
+                SubscriptionSpec::new(204, target.clone(), CONTROL_WORKSPACES_DELETE),
+                SubscriptionSpec::new(205, target.clone(), CONTROL_WORKSPACES_REPORT),
+                SubscriptionSpec::new(206, target.clone(), CONTROL_ITEMS_ACTION),
+                SubscriptionSpec::new(207, target.clone(), CONTROL_PROPOSALS_SUBMIT),
+                SubscriptionSpec::new(208, target, CONTROL_WORKSPACES_DISPATCH_NEXT),
             ],
         }))
     }
@@ -114,8 +155,10 @@ impl Module for StateLedgerModule {
 
 struct StateLedgerHandler {
     repo_handle: ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<ServiceHandle<BuiltinGitService>>,
     tasks: TaskScheduler,
     http: reqwest::Client,
+    config: StateLedgerConfig,
 }
 
 #[async_trait]
@@ -127,25 +170,31 @@ impl SerialHandler for StateLedgerHandler {
     ) -> FrameworkResult<HandlerReply> {
         let lease = self.repo_handle.acquire()?;
         match message.topic.as_str() {
-            CONTROL_TASKS_CREATE => {
-                let msg = extract_payload::<TaskCreateMsg>(&message)?;
+            CONTROL_WORKSPACES_CREATE => {
+                let msg = extract_payload::<WorkspaceCreateMsg>(&message)?;
                 let assigned_node = msg.req.assigned_node_id.clone();
                 let res = lease
-                    .create_task(msg.req.clone(), msg.idempotency_key.as_deref())
+                    .create_workspace(msg.req.clone(), msg.idempotency_key.as_deref())
                     .await;
                 match res {
-                    Ok((task, created)) => {
+                    Ok((ws, created)) => {
                         if created {
+                            if matches!(ws.git_source, GitRepoSource::BuiltinManaged { .. }) {
+                                if let Some(ref gh) = self.git_handle {
+                                    if let Ok(gl) = gh.acquire() {
+                                        let _ = gl.ensure_repo(&ws.workspace_id).await;
+                                    }
+                                }
+                            }
                             if let Some(target_node) = assigned_node {
-                                // Dispatch immediately through migration-orchestrator.
                                 let _ = ctx.event_hub.command(
                                     MIGRATION_EXECUTE,
                                     Destination::Component(ComponentRef::module(
                                         "migration-orchestrator",
                                     )),
                                     MigrationExecuteMsg {
-                                        task_id: task.task_id.clone(),
-                                        req: MigrateTaskRequest {
+                                        workspace_id: ws.workspace_id.clone(),
+                                        req: MigrateWorkspaceRequest {
                                             target_node_id: Some(target_node),
                                             mode: MigrationMode::LiveCheckpoint,
                                             operator: "system".into(),
@@ -154,112 +203,118 @@ impl SerialHandler for StateLedgerHandler {
                                         },
                                     },
                                     MessageOptions {
-                                        lane_key: Some(task.task_id.clone()),
+                                        lane_key: Some(ws.workspace_id.clone()),
                                         ..Default::default()
                                     },
                                 );
                             } else {
-                                // Publish pending event for optional Phase 2 auto-scheduler.
                                 let _ = ctx.event_hub.publish(
-                                    TASK_PENDING,
+                                    WORKSPACE_SCHEDULABLE,
                                     Destination::Broadcast,
-                                    TaskPendingEvent {
-                                        task_id: task.task_id.clone(),
-                                        required_slots: task.required_slots,
-                                        disk_quota_mb: task.disk_quota_mb,
-                                        affinity_tags: task.affinity_tags.clone(),
+                                    WorkspaceSchedulableEvent {
+                                        workspace_id: ws.workspace_id.clone(),
                                     },
                                     MessageOptions::default(),
                                     PublishPolicy::DropNewest,
                                 );
                             }
                         }
-                        reply_result(Ok(task))
+                        reply_result(Ok(ws))
                     }
                     Err(e) => reply_result::<serde_json::Value>(Err(e)),
                 }
             }
-            CONTROL_TASKS_ACTION => {
-                let msg = extract_payload::<TaskActionMsg>(&message)?;
-                let task_before = match lease.get_task(&msg.task_id).await {
-                    Ok(t) => t,
+            CONTROL_WORKSPACES_ACTION => {
+                let msg = extract_payload::<WorkspaceActionMsg>(&message)?;
+                let ws_before = match lease.get_workspace(&msg.workspace_id).await {
+                    Ok(w) => w,
                     Err(e) => return reply_result::<serde_json::Value>(Err(e)),
                 };
-                // Validate state transition synchronously in LaneKey(task_id), then invoke Agent RPC
-                // asynchronously via ctx.tasks so the agent's callback to /states never self-deadlocks!
                 let updated = match lease
-                    .apply_task_action(&msg.task_id, msg.req.action, msg.req.expected_version, None)
+                    .apply_workspace_action(
+                        &msg.workspace_id,
+                        msg.req.action,
+                        msg.req.expected_version,
+                        None,
+                    )
                     .await
                 {
-                    Ok(t) => t,
+                    Ok(w) => w,
                     Err(e) => return reply_result::<serde_json::Value>(Err(e)),
                 };
 
-                if let Some(ref node_id) = task_before.assigned_node_id {
+                if let Some(ref node_id) = ws_before.assigned_node_id {
                     if let Ok(node_view) = lease.get_node(node_id).await {
                         let ep = node_view.node.endpoint.trim_end_matches('/').to_string();
                         if !ep.starts_with("sim://")
                             && node_view.node.health_status != NodeHealthStatus::Unreachable
                         {
-                            let head_sha = match task_before.head_state_id.as_deref() {
-                                Some(sid) => {
-                                    lease.get_state(sid).await.ok().map(|s| s.git_commit_sha)
+                            let (repo_url, scoped_tok) = match &updated.git_source {
+                                GitRepoSource::BuiltinManaged { .. } => {
+                                    if let Some(ref gh) = self.git_handle {
+                                        if let Ok(gl) = gh.acquire() {
+                                            let url = gl.resolve_git_repo_url(
+                                                &updated.workspace_id,
+                                                self.config.control_advertise_url.as_deref(),
+                                                &ep,
+                                            );
+                                            let tok = gl
+                                                .issue_scoped_token(
+                                                    &updated.workspace_id,
+                                                    node_id,
+                                                    updated.current_epoch,
+                                                    Some(600),
+                                                )
+                                                .await;
+                                            (Some(url), Some(tok))
+                                        } else {
+                                            (None, None)
+                                        }
+                                    } else {
+                                        (None, None)
+                                    }
                                 }
-                                None => None,
+                                GitRepoSource::External { repo_url, .. } => {
+                                    (Some(repo_url.clone()), None)
+                                }
                             };
-                            let rpc_req = AgentTaskActionRequest {
-                                task_id: updated.task_id.clone(),
+                            let rpc_req = AgentWorkspaceActionRequest {
                                 epoch: updated.current_epoch,
                                 instance_token: updated.instance_token.clone().unwrap_or_default(),
                                 action: msg.req.action,
-                                head_commit_sha: head_sha,
-                                runtime_spec: Some(TaskRuntimeSpec {
-                                    name: updated.name.clone(),
-                                    exec_type: updated.exec_type.as_str().to_string(),
-                                    exec_command: updated.exec_command.clone(),
-                                    env_config: updated.env_config.clone(),
-                                    git_repo_url: updated.git_repo_url.clone(),
-                                    git_base_ref: updated.git_base_ref.clone(),
-                                    disk_quota_mb: updated.disk_quota_mb,
-                                }),
-                                scoped_git_token: None,
+                                retention_policy: Some(updated.retention_policy.clone()),
+                                git_repo_url: repo_url,
+                                scoped_git_token: scoped_tok,
                             };
                             let http = self.http.clone();
                             let repo_handle = self.repo_handle.clone();
-                            let task_id = updated.task_id.clone();
+                            let cluster_token = self.config.cluster_token.clone();
+                            let ws_id = updated.workspace_id.clone();
                             let action = msg.req.action;
                             let _ = self.tasks.spawn(move |_cancel| async move {
-                                let url = format!("{ep}/agent/v1/tasks/action");
-                                let err_detail = match http.post(&url).json(&rpc_req).send().await {
-                                    Ok(resp) if resp.status().is_success() => None,
-                                    Ok(resp) => {
-                                        let st = resp.status();
-                                        let body = resp.text().await.unwrap_or_default();
-                                        Some(format!("agent action returned {st}: {body}"))
-                                    }
-                                    Err(err) => Some(format!("agent action RPC failed: {err}")),
-                                };
-                                if let Some(msg) = err_detail {
+                                let url = format!("{ep}/agent/v1/workspaces/{ws_id}/action");
+                                let mut b = http.post(&url).json(&rpc_req);
+                                if !cluster_token.trim().is_empty() {
+                                    b = b.header("X-TaskFlow-Cluster-Token", cluster_token.trim());
+                                }
+                                if let Err(err) = send_ok(b, &url).await {
                                     tracing::warn!(
-                                        task_id = %task_id,
+                                        workspace_id = %ws_id,
                                         action = ?action,
-                                        error = %msg,
-                                        "async agent task action failed"
+                                        error = %err,
+                                        "async agent workspace action failed"
                                     );
-                                    if matches!(
-                                        action,
-                                        TaskAction::Start | TaskAction::Resume | TaskAction::Retry
-                                    ) {
-                                        if let Ok(lease) = repo_handle.acquire() {
-                                            let _ = lease
-                                                .set_task_status(
-                                                    &task_id,
-                                                    TaskLifecycleStatus::Failed,
-                                                    Some(&msg),
-                                                )
-                                                .await;
-                                        }
-                                    }
+                                } else if matches!(
+                                    action,
+                                    WorkspaceAction::Start | WorkspaceAction::Resume
+                                ) {
+                                    dispatch_next_runnable_item(
+                                        &repo_handle,
+                                        &http,
+                                        &cluster_token,
+                                        &ws_id,
+                                    )
+                                    .await;
                                 }
                                 Ok(())
                             });
@@ -268,39 +323,270 @@ impl SerialHandler for StateLedgerHandler {
                 }
                 reply_result(Ok(updated))
             }
-            CONTROL_TASKS_REPORT => {
-                let msg = extract_payload::<TaskReportMsg>(&message)?;
+            CONTROL_ITEMS_ACTION => {
+                let msg = extract_payload::<TaskItemActionMsg>(&message)?;
+                let item_before = lease.get_task_item(&msg.item_id).await.ok();
+                let ws_before = if let Some(ref it) = item_before {
+                    lease.get_workspace(&it.workspace_id).await.ok()
+                } else {
+                    None
+                };
+                let was_active_item = ws_before.as_ref().and_then(|w| w.active_item_id.as_deref())
+                    == Some(msg.item_id.as_str());
+
                 let res = lease
-                    .report_task_status(&msg.task_id, msg.req.clone())
+                    .apply_task_item_action(&msg.item_id, msg.req.action, msg.req.reason.as_deref())
                     .await;
+                if let Ok(ref item) = res {
+                    if let Ok(ws) = lease.get_workspace(&item.workspace_id).await {
+                        if was_active_item
+                            && matches!(
+                                msg.req.action,
+                                TaskItemAction::Pause | TaskItemAction::Skip
+                            )
+                        {
+                            if let Some(ref node_id) = ws.assigned_node_id {
+                                if let Ok(node_view) = lease.get_node(node_id).await {
+                                    let ep =
+                                        node_view.node.endpoint.trim_end_matches('/').to_string();
+                                    if !ep.starts_with("sim://")
+                                        && node_view.node.health_status
+                                            != NodeHealthStatus::Unreachable
+                                    {
+                                        let rpc_req = AgentWorkspaceActionRequest {
+                                            epoch: ws.current_epoch,
+                                            instance_token: ws
+                                                .instance_token
+                                                .clone()
+                                                .unwrap_or_default(),
+                                            action: WorkspaceAction::Pause,
+                                            retention_policy: Some(ws.retention_policy.clone()),
+                                            git_repo_url: None,
+                                            scoped_git_token: None,
+                                        };
+                                        let http = self.http.clone();
+                                        let repo_handle = self.repo_handle.clone();
+                                        let cluster_token = self.config.cluster_token.clone();
+                                        let ws_id = ws.workspace_id.clone();
+                                        let is_skip = msg.req.action == TaskItemAction::Skip;
+                                        let _ = self.tasks.spawn(move |_cancel| async move {
+                                            let url =
+                                                format!("{ep}/agent/v1/workspaces/{ws_id}/action");
+                                            let mut b = http.post(&url).json(&rpc_req);
+                                            if !cluster_token.trim().is_empty() {
+                                                b = b.header(
+                                                    "X-TaskFlow-Cluster-Token",
+                                                    cluster_token.trim(),
+                                                );
+                                            }
+                                            let _ = send_ok(b, &url).await;
+                                            if is_skip {
+                                                dispatch_next_runnable_item(
+                                                    &repo_handle,
+                                                    &http,
+                                                    &cluster_token,
+                                                    &ws_id,
+                                                )
+                                                .await;
+                                            }
+                                            Ok(())
+                                        });
+                                    }
+                                }
+                            }
+                        } else if ws.status == WorkspaceStatus::Active
+                            || ws.status == WorkspaceStatus::Idle
+                        {
+                            let repo_handle = self.repo_handle.clone();
+                            let http = self.http.clone();
+                            let cluster_token = self.config.cluster_token.clone();
+                            let ws_id = ws.workspace_id.clone();
+                            let _ = self.tasks.spawn(move |_cancel| async move {
+                                dispatch_next_runnable_item(
+                                    &repo_handle,
+                                    &http,
+                                    &cluster_token,
+                                    &ws_id,
+                                )
+                                .await;
+                                Ok(())
+                            });
+                        } else if ws.status == WorkspaceStatus::Unbound {
+                            let _ = ctx.event_hub.publish(
+                                WORKSPACE_SCHEDULABLE,
+                                Destination::Broadcast,
+                                WorkspaceSchedulableEvent {
+                                    workspace_id: ws.workspace_id,
+                                },
+                                MessageOptions::default(),
+                                PublishPolicy::DropNewest,
+                            );
+                        }
+                    }
+                }
                 reply_result(res)
             }
-            CONTROL_TASKS_STATE_COMMIT => {
-                let msg = extract_payload::<TaskStateCommitMsg>(&message)?;
+            CONTROL_WORKSPACES_STATE_COMMIT => {
+                let msg = extract_payload::<WorkspaceStateCommitMsg>(&message)?;
+                let item_done = msg
+                    .req
+                    .item_status
+                    .is_some_and(|s| s.is_satisfied_dependency());
                 let res = lease
-                    .commit_authoritative_state(&msg.task_id, msg.req.clone())
+                    .commit_authoritative_state(&msg.workspace_id, msg.req.clone())
                     .await;
+                if res.is_ok() && item_done {
+                    let repo_handle = self.repo_handle.clone();
+                    let http = self.http.clone();
+                    let cluster_token = self.config.cluster_token.clone();
+                    let ws_id = msg.workspace_id.clone();
+                    let _ = self.tasks.spawn(move |_cancel| async move {
+                        dispatch_next_runnable_item(&repo_handle, &http, &cluster_token, &ws_id)
+                            .await;
+                        Ok(())
+                    });
+                }
                 reply_result(res)
             }
-            CONTROL_TASKS_HANDOVER => {
-                let msg = extract_payload::<TaskHandoverMsg>(&message)?;
+            CONTROL_WORKSPACES_HANDOVER => {
+                let msg = extract_payload::<WorkspaceHandoverMsg>(&message)?;
                 let res = lease
                     .atomic_handover_epoch(
-                        &msg.task_id,
+                        &msg.workspace_id,
                         &msg.order_id,
                         msg.target_node_id.as_deref(),
                         msg.target_status,
-                        msg.reset_progress,
                     )
                     .await;
                 reply_result(res)
             }
-            CONTROL_TASKS_DELETE => {
-                let msg = extract_payload::<TaskDeleteMsg>(&message)?;
-                let res = lease.delete_task(&msg.task_id).await;
-                reply_result(res.map(|_| serde_json::json!({ "deleted": msg.task_id })))
+            CONTROL_WORKSPACES_DELETE => {
+                let msg = extract_payload::<WorkspaceDeleteMsg>(&message)?;
+                let res = lease.delete_workspace(&msg.workspace_id).await;
+                if res.is_ok() {
+                    if let Some(ref gh) = self.git_handle {
+                        if let Ok(gl) = gh.acquire() {
+                            let _ = gl.delete_repo(&msg.workspace_id).await;
+                        }
+                    }
+                    return reply_result(Ok(serde_json::json!({ "deleted": true })));
+                }
+                reply_result::<serde_json::Value>(Err(res.unwrap_err()))
+            }
+            CONTROL_WORKSPACES_REPORT => {
+                let msg = extract_payload::<WorkspaceReportMsg>(&message)?;
+                let timeout_unbind =
+                    msg.req.last_error.as_deref() == Some("INTERACTION_TIMEOUT_PAUSED");
+                let res = lease
+                    .report_workspace_status(&msg.workspace_id, msg.req.clone())
+                    .await;
+                if let Ok(ref ws) = res {
+                    if timeout_unbind && ws.assigned_node_id.is_some() {
+                        let _ = ctx.event_hub.command(
+                            MIGRATION_EXECUTE,
+                            Destination::Component(ComponentRef::module("migration-orchestrator")),
+                            MigrationExecuteMsg {
+                                workspace_id: ws.workspace_id.clone(),
+                                req: MigrateWorkspaceRequest {
+                                    target_node_id: None,
+                                    mode: MigrationMode::LiveCheckpoint,
+                                    operator: "system".into(),
+                                    reason: "interaction timeout unbind".into(),
+                                    force_takeover: false,
+                                },
+                            },
+                            MessageOptions {
+                                lane_key: Some(ws.workspace_id.clone()),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+                reply_result(res)
+            }
+            CONTROL_WORKSPACES_DISPATCH_NEXT => {
+                let msg = extract_payload::<WorkspaceDispatchNextMsg>(&message)?;
+                let repo_handle = self.repo_handle.clone();
+                let http = self.http.clone();
+                let cluster_token = self.config.cluster_token.clone();
+                let ws_id = msg.workspace_id.clone();
+                let _ = self.tasks.spawn(move |_cancel| async move {
+                    dispatch_next_runnable_item(&repo_handle, &http, &cluster_token, &ws_id).await;
+                    Ok(())
+                });
+                reply_result(Ok(serde_json::json!({ "dispatched": true })))
+            }
+            CONTROL_PROPOSALS_SUBMIT => {
+                let msg = extract_payload::<WorkspaceProposalsMsg>(&message)?;
+                let res = lease
+                    .submit_proposals(
+                        &msg.workspace_id,
+                        msg.epoch,
+                        &msg.instance_token,
+                        &msg.interaction,
+                    )
+                    .await;
+                reply_result(res)
             }
             other => Err(FrameworkError::Unroutable(other.to_string())),
         }
     }
+}
+
+async fn dispatch_next_runnable_item(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    http: &reqwest::Client,
+    cluster_token: &str,
+    workspace_id: &str,
+) {
+    let Ok(lease) = repo_handle.acquire() else {
+        return;
+    };
+    let Ok(ws) = lease.get_workspace(workspace_id).await else {
+        return;
+    };
+    if !matches!(ws.status, WorkspaceStatus::Active | WorkspaceStatus::Idle) {
+        return;
+    }
+    let Some(ref node_id) = ws.assigned_node_id else {
+        return;
+    };
+    let Ok(Some((task, item))) = lease.next_runnable_item(workspace_id).await else {
+        return;
+    };
+    let Ok(node) = lease.get_node(node_id).await else {
+        return;
+    };
+    let ep = node.node.endpoint.trim_end_matches('/');
+    if ep.starts_with("sim://") || node.node.health_status != NodeHealthStatus::Healthy {
+        return;
+    }
+    let req = ExecuteWorkspaceItemRequest {
+        epoch: ws.current_epoch,
+        instance_token: ws.instance_token.clone().unwrap_or_default(),
+        task,
+        item,
+    };
+    let url = format!("{ep}/agent/v1/workspaces/{workspace_id}/items/execute");
+    let mut builder = http.post(&url).json(&req);
+    if !cluster_token.trim().is_empty() {
+        builder = builder.header("X-TaskFlow-Cluster-Token", cluster_token.trim());
+    }
+    if let Err(err) = send_ok(builder, &url).await {
+        tracing::warn!(
+            workspace_id = %workspace_id,
+            error = %err,
+            "failed dispatching next runnable TaskItem to agent"
+        );
+    }
+}
+
+async fn send_ok(builder: reqwest::RequestBuilder, url: &str) -> Result<(), String> {
+    let resp = builder.send().await.map_err(|e| format!("{url}: {e}"))?;
+    if !resp.status().is_success() {
+        let st = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("{url} returned {st}: {body}"));
+    }
+    Ok(())
 }

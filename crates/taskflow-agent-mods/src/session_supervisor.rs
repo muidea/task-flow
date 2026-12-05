@@ -1,39 +1,48 @@
 use crate::{
-    git_workspace::GitWorkspaceService,
+    git_workspace::{CheckpointPushOutput, GitWorkspaceService},
+    ipc_sidecar::IpcSidecarServer,
     messages::{
-        AgentTaskActionMsg, HeartbeatTriggerMsg, TaskActivateMsg, TaskFencedEvent, TaskQuiesceMsg,
-        WorkspaceGcMsg, reply_result,
+        HeartbeatTriggerMsg, WorkspaceActionMsg, WorkspaceActivateMsg, WorkspaceExecuteItemMsg,
+        WorkspaceFencedEvent, WorkspaceInputMsg, WorkspaceQuiesceMsg, WorkspaceRuntimeQueryMsg,
+        WorkspaceStreamSubscribeMsg, WorkspaceStreamSubscription, reply_result,
     },
+    pty_driver::{ProcessHandle, RawProcessOutput, SpawnProcessSpec, build_tokio_shell_command},
 };
-use chrono::Utc;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use modorch::{prelude::*, *};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, VecDeque},
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    process::Stdio,
-    sync::{
-        Arc,
-        atomic::{AtomicI64, Ordering},
-    },
+    sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
 use taskflow_proto::{
-    ActivateTaskRequest, ActivateTaskResponse, AgentTaskActionResponse, CommitReason,
-    CommitTaskStateRequest, GcWorkspaceRequest, MigrationMode, QuiesceTaskResponse,
-    ReportTaskStatusRequest, RunningTaskReport, RuntimeLockFile, TaskAction, TaskFlowError,
-    TaskFlowResult, TaskLifecycleStatus, TaskRuntimeSpec,
+    ActivateWorkspaceRequest, ActiveExecutionContext, AgentWorkspaceActionResponse, CommitReason,
+    CommitWorkspaceStateRequest, ConsoleStreamEvent, ExecutionDriverMode, HostedWorkspaceReport,
+    HostedWorkspaceSnapshot, InteractionPromptKind, InteractionTimeoutPolicy, IpcInboundMessage,
+    IpcOutboundMessage, OutputChunk, OutputStreamChannel, PendingInteraction,
+    QuiesceWorkspaceResponse, ReportWorkspaceStatusRequest, SubmitProposalsRequest, TaskFlowError,
+    TaskFlowResult, TaskItem, TaskItemStatus, WorkTask, WorkspaceAction, WorkspaceInputAck,
+    WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceRecoveryContextResponse,
+    WorkspaceRetentionPolicy, WorkspaceRuntimeStateFile, WorkspaceStatus,
     topics::{
-        AGENT_HEARTBEAT_TRIGGER, AGENT_TASK_ACTION, AGENT_TASK_ACTIVATE, AGENT_TASK_FENCED,
-        AGENT_TASK_QUIESCE, AGENT_TASKS_SNAPSHOT, AGENT_WORKSPACE_GC,
+        AGENT_HEARTBEAT_TRIGGER, AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE,
+        AGENT_WORKSPACE_FENCED, AGENT_WORKSPACE_ITEM_EXECUTE, AGENT_WORKSPACE_QUIESCE,
+        AGENT_WORKSPACES_SNAPSHOT,
     },
 };
-use tokio::{
-    process::{Child, Command},
-    sync::{RwLock, oneshot},
-};
+use tokio::sync::{Mutex, RwLock, broadcast, oneshot};
+
+pub const AGENT_WORKSPACE_RUNTIME_QUERY: &str = "agent/workspace/runtime/v1";
+pub const AGENT_WORKSPACE_INPUT: &str = "agent/workspace/input/v1";
+pub const AGENT_WORKSPACE_STREAM_SUB: &str = "agent/workspace/stream/subscribe/v1";
+
+const DEFAULT_RING_CAPACITY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_DEDUP_KEYS: usize = 512;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SessionSupervisorConfig {
@@ -47,6 +56,8 @@ pub struct SessionSupervisorConfig {
     pub max_local_retries: u32,
     #[serde(default = "default_gc_retain_secs")]
     pub gc_retain_secs: u64,
+    #[serde(default)]
+    pub cluster_token: String,
 }
 
 fn default_node_id() -> String {
@@ -56,7 +67,7 @@ fn default_control_url() -> String {
     "http://127.0.0.1:8080".to_string()
 }
 fn default_safepoint_interval_secs() -> u64 {
-    10
+    15
 }
 fn default_max_local_retries() -> u32 {
     2
@@ -73,6 +84,7 @@ impl Default for SessionSupervisorConfig {
             safepoint_interval_secs: default_safepoint_interval_secs(),
             max_local_retries: default_max_local_retries(),
             gc_retain_secs: default_gc_retain_secs(),
+            cluster_token: String::new(),
         }
     }
 }
@@ -81,21 +93,318 @@ impl Default for SessionSupervisorConfig {
 enum StopReason {
     Quiesce,
     Fenced,
+    PauseAndUnbind,
 }
 
-struct ManagedSession {
-    task_id: String,
-    epoch: i64,
-    state_seq: Arc<AtomicI64>,
-    instance_token: String,
-    git_repo_url: String,
-    scoped_git_token: Option<String>,
-    workspace_dir: PathBuf,
-    local_head_sha: Arc<RwLock<String>>,
-    process_state: TaskLifecycleStatus,
-    child_pid: Option<u32>,
+/// Bounded 2MB byte-capped ring buffer with UTF-8 split-point recovery & monotonic `seq`.
+pub struct OutputRingBuffer {
+    workspace_id: String,
+    max_bytes: usize,
+    total_bytes: usize,
+    next_seq: u64,
+    oldest_retained_seq: u64,
+    entries: VecDeque<(u64, usize, ConsoleStreamEvent)>,
+    stdout_tail: Vec<u8>,
+    stderr_tail: Vec<u8>,
+    tx: broadcast::Sender<ConsoleStreamEvent>,
+}
+
+impl OutputRingBuffer {
+    pub fn new(workspace_id: impl Into<String>, max_bytes: usize) -> Self {
+        let (tx, _) = broadcast::channel(1024);
+        Self {
+            workspace_id: workspace_id.into(),
+            max_bytes: max_bytes.max(4096),
+            total_bytes: 0,
+            next_seq: 1,
+            oldest_retained_seq: 1,
+            entries: VecDeque::new(),
+            stdout_tail: Vec::new(),
+            stderr_tail: Vec::new(),
+            tx,
+        }
+    }
+
+    pub fn push_raw_bytes(
+        &mut self,
+        channel: OutputStreamChannel,
+        task_id: &str,
+        item_id: &str,
+        raw: &[u8],
+    ) -> Option<OutputChunk> {
+        let tail = match channel {
+            OutputStreamChannel::Stdout => &mut self.stdout_tail,
+            OutputStreamChannel::Stderr => &mut self.stderr_tail,
+            OutputStreamChannel::SystemEvent => {
+                let text = String::from_utf8_lossy(raw).to_string();
+                let seq = self.alloc_seq();
+                self.push_system_event(seq, text);
+                return None;
+            }
+        };
+
+        tail.extend_from_slice(raw);
+        let text = drain_valid_utf8_prefix(tail);
+        if text.is_empty() {
+            return None;
+        }
+        let seq = self.alloc_seq();
+        let chunk = OutputChunk {
+            seq,
+            workspace_id: self.workspace_id.clone(),
+            task_id: task_id.to_string(),
+            item_id: item_id.to_string(),
+            channel,
+            timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            text,
+        };
+        let byte_len = chunk.text.len() + 64;
+        let ev = ConsoleStreamEvent::Output {
+            chunk: chunk.clone(),
+        };
+        self.push_retained_event(seq, byte_len, ev);
+        Some(chunk)
+    }
+
+    pub fn push_system_note(&mut self, message: impl Into<String>) -> u64 {
+        let seq = self.alloc_seq();
+        self.push_system_event(seq, message.into());
+        seq
+    }
+
+    fn push_system_event(&mut self, seq: u64, message: String) {
+        let byte_len = message.len() + 64;
+        let ev = ConsoleStreamEvent::SystemEvent {
+            seq,
+            workspace_id: self.workspace_id.clone(),
+            message,
+            timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        };
+        self.push_retained_event(seq, byte_len, ev);
+    }
+
+    pub fn broadcast_control_event(&self, ev: ConsoleStreamEvent) {
+        let _ = self.tx.send(ev);
+    }
+
+    fn alloc_seq(&mut self) -> u64 {
+        let s = self.next_seq;
+        self.next_seq += 1;
+        s
+    }
+
+    fn push_retained_event(&mut self, seq: u64, byte_len: usize, ev: ConsoleStreamEvent) {
+        self.entries.push_back((seq, byte_len, ev.clone()));
+        self.total_bytes += byte_len;
+        while self.total_bytes > self.max_bytes && self.entries.len() > 1 {
+            if let Some((_, evicted_bytes, _)) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
+            }
+        }
+        self.oldest_retained_seq = self
+            .entries
+            .front()
+            .map(|(s, _, _)| *s)
+            .unwrap_or(self.next_seq);
+        let _ = self.tx.send(ev);
+    }
+
+    /// Subscribe BEFORE copying backfill so no frames between history and live stream are ever lost.
+    pub fn subscribe_with_backfill(&self, since_seq: u64) -> WorkspaceStreamSubscription {
+        let rx = self.tx.subscribe();
+        let truncation_notice =
+            if since_seq > 0 && self.oldest_retained_seq > since_seq.saturating_add(1) {
+                Some(ConsoleStreamEvent::SystemEvent {
+                    seq: self.oldest_retained_seq.saturating_sub(1),
+                    workspace_id: self.workspace_id.clone(),
+                    message: format!(
+                        "output buffer wrapped: sequences [{}..{}) truncated (2MB cap)",
+                        since_seq + 1,
+                        self.oldest_retained_seq
+                    ),
+                    timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                })
+            } else {
+                None
+            };
+
+        let backfill: Vec<ConsoleStreamEvent> = self
+            .entries
+            .iter()
+            .filter(|(s, _, _)| *s > since_seq)
+            .map(|(_, _, ev)| ev.clone())
+            .collect();
+
+        WorkspaceStreamSubscription {
+            rx,
+            backfill,
+            truncation_notice,
+        }
+    }
+
+    pub fn tail_chunks(&self, tail_lines: usize) -> (u64, u64, Vec<OutputChunk>) {
+        let latest = self.next_seq.saturating_sub(1);
+        let mut chunks: Vec<OutputChunk> = self
+            .entries
+            .iter()
+            .filter_map(|(_, _, ev)| match ev {
+                ConsoleStreamEvent::Output { chunk } => Some(chunk.clone()),
+                _ => None,
+            })
+            .collect();
+        if chunks.len() > tail_lines {
+            let start = chunks.len() - tail_lines;
+            chunks = chunks.split_off(start);
+        }
+        (self.oldest_retained_seq, latest, chunks)
+    }
+}
+
+/// Extract valid UTF-8 prefix from `buf`, leaving incomplete trailing multi-byte sequence in `buf`.
+pub fn drain_valid_utf8_prefix(buf: &mut Vec<u8>) -> String {
+    if buf.is_empty() {
+        return String::new();
+    }
+    match std::str::from_utf8(buf) {
+        Ok(s) => {
+            let out = s.to_string();
+            buf.clear();
+            out
+        }
+        Err(err) => {
+            let valid_up_to = err.valid_up_to();
+            let mut out = String::new();
+            if valid_up_to > 0 {
+                out.push_str(std::str::from_utf8(&buf[..valid_up_to]).unwrap_or_default());
+            }
+            match err.error_len() {
+                None => {
+                    // Incomplete multi-byte sequence at end of buffer: retain tail for next chunk.
+                    buf.drain(..valid_up_to);
+                }
+                Some(bad_len) => {
+                    // Invalid byte(s) in stream: emit replacement char and drain past them, then recurse.
+                    out.push('\u{FFFD}');
+                    let skip = (valid_up_to + bad_len).min(buf.len());
+                    buf.drain(..skip);
+                    if !buf.is_empty() {
+                        out.push_str(&drain_valid_utf8_prefix(buf));
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+struct ActiveItemRun {
+    process: Arc<ProcessHandle>,
+    ipc: Option<Arc<IpcSidecarServer>>,
+    scratch_dir: PathBuf,
+    outcome_patch_path: PathBuf,
     stop_tx: Option<oneshot::Sender<StopReason>>,
-    exit_rx: Option<oneshot::Receiver<Option<i32>>>,
+    finished_rx: Option<oneshot::Receiver<()>>,
+}
+
+pub struct HostedWorkspaceRuntime {
+    pub workspace_id: String,
+    pub name: String,
+    pub common_goal: String,
+    pub retention_policy: WorkspaceRetentionPolicy,
+    pub default_input_timeout: InteractionTimeoutPolicy,
+    pub allow_auto_plan_mutation: bool,
+    pub epoch: i64,
+    pub instance_token: String,
+    pub git_repo_url: String,
+    pub git_base_ref: String,
+    pub scoped_git_token: Option<String>,
+    pub workspace_dir: PathBuf,
+    pub context_revision: i64,
+    pub status: WorkspaceStatus,
+    pub active_task: Option<WorkTask>,
+    pub active_item: Option<TaskItem>,
+    pub active_stage_name: Option<String>,
+    pub live_progress_pct: u8,
+    pub session_cursor: Value,
+    pub shared_facts_pending: Value,
+    pub completed_task_refs: BTreeMap<String, String>,
+    pub pending_interaction: Option<PendingInteraction>,
+    pub last_ipc_outcome: Option<Value>,
+    pub items_runtime_summary: BTreeMap<String, (TaskItemStatus, u8)>,
+    pub local_head_sha: Option<String>,
+    pub attempt_counter: u32,
+    pub last_activity_at: String,
+    pub ring: Arc<StdMutex<OutputRingBuffer>>,
+    dedup_keys: VecDeque<(String, String)>,
+    active_run: Option<ActiveItemRun>,
+}
+
+impl HostedWorkspaceRuntime {
+    fn snapshot(&self, node_id: &str, tail_lines: usize) -> HostedWorkspaceSnapshot {
+        let (oldest_buffered_seq, latest_output_seq, recent_output_tail) =
+            self.ring.lock().unwrap().tail_chunks(tail_lines);
+        HostedWorkspaceSnapshot {
+            workspace_id: self.workspace_id.clone(),
+            node_id: node_id.to_string(),
+            epoch: self.epoch,
+            workspace_status: self.status,
+            local_context_revision: self.context_revision,
+            active_task_id: self.active_task.as_ref().map(|t| t.task_id.clone()),
+            active_item_id: self.active_item.as_ref().map(|i| i.item_id.clone()),
+            active_stage_name: self.active_stage_name.clone(),
+            live_progress_pct: self.live_progress_pct,
+            driver_mode: self.active_item.as_ref().map(|i| i.driver_mode),
+            child_pid: self.active_run.as_ref().and_then(|r| r.process.pid),
+            oldest_buffered_seq,
+            latest_output_seq,
+            recent_output_tail,
+            pending_interaction: self.pending_interaction.clone(),
+            items_runtime_summary: self.items_runtime_summary.clone(),
+            last_activity_at: self.last_activity_at.clone(),
+        }
+    }
+
+    fn report(&self) -> HostedWorkspaceReport {
+        HostedWorkspaceReport {
+            workspace_id: self.workspace_id.clone(),
+            epoch: self.epoch,
+            instance_token: self.instance_token.clone(),
+            status: self.status,
+            active_item_id: self.active_item.as_ref().map(|i| i.item_id.clone()),
+            local_context_revision: self.context_revision,
+            local_head_sha: self.local_head_sha.clone(),
+        }
+    }
+
+    fn runtime_state_file(&self, node_id: &str) -> WorkspaceRuntimeStateFile {
+        WorkspaceRuntimeStateFile {
+            schema_version: "2.0".to_string(),
+            workspace_id: self.workspace_id.clone(),
+            node_id: node_id.to_string(),
+            epoch: self.epoch,
+            instance_token: self.instance_token.clone(),
+            active_task_id: self.active_task.as_ref().map(|t| t.task_id.clone()),
+            active_item_id: self.active_item.as_ref().map(|i| i.item_id.clone()),
+            driver_mode: self.active_item.as_ref().map(|i| i.driver_mode),
+            resumable: self.active_item.as_ref().is_some_and(|i| i.resumable),
+            exec_command: self.active_item.as_ref().map(|i| i.exec_command.clone()),
+            pid: self.active_run.as_ref().and_then(|r| r.process.pid),
+            status: self.status,
+            saved_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        }
+    }
+
+    fn record_dedup_key(&mut self, idempotency_key: &str, secret_hash_or_kind: String) -> bool {
+        if self.dedup_keys.iter().any(|(k, _)| k == idempotency_key) {
+            return false;
+        }
+        if self.dedup_keys.len() >= MAX_DEDUP_KEYS {
+            self.dedup_keys.pop_front();
+        }
+        self.dedup_keys
+            .push_back((idempotency_key.to_string(), secret_hash_or_kind));
+        true
+    }
 }
 
 pub fn session_supervisor_descriptor() -> ComponentDescriptor {
@@ -143,7 +452,7 @@ impl ModuleFactory for SessionSupervisorFactory {
             config: cfg,
             git_handle: None,
             tasks: None,
-            sessions: Arc::new(RwLock::new(HashMap::new())),
+            workspaces: Arc::new(RwLock::new(HashMap::new())),
             http: reqwest::Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(15))
@@ -153,11 +462,13 @@ impl ModuleFactory for SessionSupervisorFactory {
     }
 }
 
+type WorkspaceMap = Arc<RwLock<HashMap<String, Arc<Mutex<HostedWorkspaceRuntime>>>>>;
+
 pub struct SessionSupervisorModule {
     config: SessionSupervisorConfig,
     git_handle: Option<ServiceHandle<GitWorkspaceService>>,
     tasks: Option<TaskScheduler>,
-    sessions: Arc<RwLock<HashMap<String, ManagedSession>>>,
+    workspaces: WorkspaceMap,
     http: reqwest::Client,
 }
 
@@ -174,25 +485,26 @@ impl Lifecycle for SessionSupervisorModule {
     }
 
     async fn quiesce(&mut self, ctx: &ShutdownContext) -> FrameworkResult<()> {
-        // Inspected Shutdown: checkpoint & push all running sessions before teardown!
-        let git_handle = match ctx
+        let Ok(git_handle) = ctx
             .services
             .get::<GitWorkspaceService>(&ComponentRef::initiator("git-workspace"), "git-workspace")
-        {
-            Ok(h) => h,
-            Err(_) => return Ok(()),
+        else {
+            return Ok(());
         };
         let Ok(git_lease) = git_handle.acquire() else {
             return Ok(());
         };
-        let task_ids: Vec<String> = self.sessions.read().await.keys().cloned().collect();
-        for task_id in task_ids {
-            let _ = quiesce_session_inner(
-                &self.sessions,
+        let ws_ids: Vec<String> = self.workspaces.read().await.keys().cloned().collect();
+        for ws_id in ws_ids {
+            let _ = quiesce_workspace_inner(
+                &self.workspaces,
                 &git_lease,
                 &self.http,
                 &self.config,
-                &task_id,
+                &ws_id,
+                None,
+                None,
+                None,
                 None,
                 None,
                 10,
@@ -224,7 +536,7 @@ impl Module for SessionSupervisorModule {
             .tasks
             .clone()
             .ok_or_else(|| FrameworkError::ServiceUnavailable("scheduler missing".into()))?;
-        let sessions = self.sessions.clone();
+        let workspaces = self.workspaces.clone();
         let http = self.http.clone();
         let cfg = self.config.clone();
         let target = ComponentRef::module("session-supervisor");
@@ -236,26 +548,92 @@ impl Module for SessionSupervisorModule {
                 Ok(Box::new(SessionSupervisorHandler {
                     git_handle: git_handle.clone(),
                     tasks: tasks.clone(),
-                    sessions: sessions.clone(),
+                    workspaces: workspaces.clone(),
                     http: http.clone(),
                     config: cfg.clone(),
                 }) as Box<dyn SerialHandler>)
             }),
             subscriptions: vec![
-                SubscriptionSpec::new(1200, target.clone(), AGENT_TASK_ACTIVATE),
-                SubscriptionSpec::new(1201, target.clone(), AGENT_TASK_QUIESCE),
-                SubscriptionSpec::new(1202, target.clone(), AGENT_TASK_FENCED),
-                SubscriptionSpec::new(1203, target.clone(), AGENT_TASK_ACTION),
-                SubscriptionSpec::new(1204, target, AGENT_TASKS_SNAPSHOT),
+                SubscriptionSpec::new(1200, target.clone(), AGENT_WORKSPACE_ACTIVATE),
+                SubscriptionSpec::new(1201, target.clone(), AGENT_WORKSPACE_QUIESCE),
+                SubscriptionSpec::new(1202, target.clone(), AGENT_WORKSPACE_FENCED),
+                SubscriptionSpec::new(1203, target.clone(), AGENT_WORKSPACE_ACTION),
+                SubscriptionSpec::new(1204, target.clone(), AGENT_WORKSPACE_ITEM_EXECUTE),
+                SubscriptionSpec::new(1205, target.clone(), AGENT_WORKSPACES_SNAPSHOT),
+                SubscriptionSpec::new(1206, target.clone(), AGENT_WORKSPACE_RUNTIME_QUERY),
+                SubscriptionSpec::new(1207, target.clone(), AGENT_WORKSPACE_INPUT),
+                SubscriptionSpec::new(1208, target, AGENT_WORKSPACE_STREAM_SUB),
             ],
         }))
+    }
+
+    async fn activate_ingress(&mut self, ctx: &RuntimeContext) -> FrameworkResult<()> {
+        let Some(ref git_handle) = self.git_handle else {
+            return Ok(());
+        };
+        let Ok(git_lease) = git_handle.acquire() else {
+            return Ok(());
+        };
+        let active_parent = git_lease.workspace_root().join("active");
+        if !active_parent.exists() {
+            return Ok(());
+        }
+        let Ok(entries) = std::fs::read_dir(&active_parent) else {
+            return Ok(());
+        };
+        let mut recovered_entries = Vec::new();
+        for entry in entries.flatten() {
+            let state_path = entry.path().join(".taskflow/runtime_state.json");
+            if let Ok(bytes) = tokio::fs::read(&state_path).await {
+                if let Ok(st) = serde_json::from_slice::<WorkspaceRuntimeStateFile>(&bytes) {
+                    if st.node_id == self.config.node_id {
+                        recovered_entries.push((entry.path(), st));
+                    }
+                }
+            }
+        }
+
+        if recovered_entries.is_empty() {
+            return Ok(());
+        }
+
+        let workspaces = self.workspaces.clone();
+        let cfg = self.config.clone();
+        let http = self.http.clone();
+        let git_handle_c = git_handle.clone();
+        let tasks = ctx.tasks.clone();
+        let tasks_for_rec = tasks.clone();
+        let hub = ctx.event_hub.clone();
+
+        tasks.spawn(move |_cancel| async move {
+            let Ok(git_lease) = git_handle_c.acquire() else {
+                return Ok(());
+            };
+            for (ws_dir, rec) in recovered_entries {
+                recover_workspace_after_restart(
+                    &workspaces,
+                    &git_handle_c,
+                    &git_lease,
+                    &tasks_for_rec,
+                    &http,
+                    &hub,
+                    &cfg,
+                    &ws_dir,
+                    rec,
+                )
+                .await;
+            }
+            Ok(())
+        })?;
+
+        Ok(())
     }
 }
 
 struct SessionSupervisorHandler {
     git_handle: ServiceHandle<GitWorkspaceService>,
     tasks: TaskScheduler,
-    sessions: Arc<RwLock<HashMap<String, ManagedSession>>>,
+    workspaces: WorkspaceMap,
     http: reqwest::Client,
     config: SessionSupervisorConfig,
 }
@@ -269,10 +647,10 @@ impl SerialHandler for SessionSupervisorHandler {
     ) -> FrameworkResult<HandlerReply> {
         let git_lease = self.git_handle.acquire()?;
         match message.topic.as_str() {
-            AGENT_TASK_ACTIVATE => {
-                let msg = message.payload::<TaskActivateMsg>()?;
-                let res = activate_session(
-                    &self.sessions,
+            AGENT_WORKSPACE_ACTIVATE => {
+                let msg = message.payload::<WorkspaceActivateMsg>()?;
+                let res = activate_workspace_session(
+                    &self.workspaces,
                     &self.git_handle,
                     &git_lease,
                     &self.tasks,
@@ -293,114 +671,113 @@ impl SerialHandler for SessionSupervisorHandler {
                 }
                 reply_result(res)
             }
-            AGENT_TASK_QUIESCE => {
-                let msg = message.payload::<TaskQuiesceMsg>()?;
-                let res = quiesce_session_inner(
-                    &self.sessions,
+            AGENT_WORKSPACE_QUIESCE => {
+                let msg = message.payload::<WorkspaceQuiesceMsg>()?;
+                let res = quiesce_workspace_inner(
+                    &self.workspaces,
                     &git_lease,
                     &self.http,
                     &self.config,
-                    &msg.0.task_id,
+                    &msg.0.workspace_id,
                     Some(msg.0.epoch),
                     Some(msg.0.instance_token.as_str()),
+                    Some(&msg.0.retention_policy),
+                    Some(msg.0.git_repo_url.as_str()),
+                    msg.0.scoped_git_token.as_deref(),
                     msg.0.timeout_sec,
                     CommitReason::PreMigrateFinal,
                 )
                 .await;
                 reply_result(res)
             }
-            AGENT_TASK_FENCED => {
-                let ev = message.payload::<TaskFencedEvent>()?;
-                fence_kill_session(&self.sessions, &ev.task_id).await;
+            AGENT_WORKSPACE_FENCED => {
+                let ev = message.payload::<WorkspaceFencedEvent>()?;
+                fence_kill_workspace(&self.workspaces, &ev.workspace_id, ev.expected_epoch).await;
                 Ok(Arc::new(()))
             }
-            AGENT_TASK_ACTION => {
-                let msg = message.payload::<AgentTaskActionMsg>()?;
-                let req = &msg.0;
-                let res = match req.action {
-                    TaskAction::Pause => {
-                        let q = quiesce_session_inner(
-                            &self.sessions,
-                            &git_lease,
-                            &self.http,
-                            &self.config,
-                            &req.task_id,
-                            Some(req.epoch),
-                            Some(req.instance_token.as_str()),
-                            15,
-                            CommitReason::PeriodicSafepoint,
-                        )
-                        .await;
-                        q.map(|r| AgentTaskActionResponse {
-                            task_id: r.task_id,
-                            status: TaskLifecycleStatus::Paused,
-                            commit_sha: Some(r.final_commit_sha),
-                        })
-                    }
-                    TaskAction::Resume | TaskAction::Retry | TaskAction::Start => {
-                        if let Some(ref head_sha) = req.head_commit_sha {
-                            let _ = git_lease
-                                .reset_clean(&req.task_id, req.epoch, head_sha)
-                                .await;
-                        }
-                        if let Some(ref spec) = req.runtime_spec {
-                            let act_req = ActivateTaskRequest {
-                                task_id: req.task_id.clone(),
-                                new_epoch: req.epoch,
-                                instance_token: req.instance_token.clone(),
-                                checkout_sha: req.head_commit_sha.clone(),
-                                mode: MigrationMode::LiveCheckpoint,
-                                runtime_spec: spec.clone(),
-                                scoped_git_token: req.scoped_git_token.clone(),
-                            };
-                            let act = activate_session(
-                                &self.sessions,
-                                &self.git_handle,
-                                &git_lease,
-                                &self.tasks,
-                                &self.http,
-                                &ctx.event_hub,
-                                &self.config,
-                                &act_req,
-                            )
-                            .await;
-                            if act.is_ok() {
-                                let _ = ctx.event_hub.publish(
-                                    AGENT_HEARTBEAT_TRIGGER,
-                                    Destination::Broadcast,
-                                    HeartbeatTriggerMsg,
-                                    MessageOptions::default(),
-                                    PublishPolicy::DropNewest,
-                                );
-                            }
-                            act.map(|a| AgentTaskActionResponse {
-                                task_id: a.task_id,
-                                status: a.status,
-                                commit_sha: Some(a.checked_out_sha),
-                            })
-                        } else {
-                            Ok(AgentTaskActionResponse {
-                                task_id: req.task_id.clone(),
-                                status: TaskLifecycleStatus::Running,
-                                commit_sha: req.head_commit_sha.clone(),
-                            })
-                        }
-                    }
-                };
+            AGENT_WORKSPACE_ITEM_EXECUTE => {
+                let msg = message.payload::<WorkspaceExecuteItemMsg>()?;
+                let res = execute_workspace_item(
+                    &self.workspaces,
+                    &self.git_handle,
+                    &git_lease,
+                    &self.tasks,
+                    &self.http,
+                    &ctx.event_hub,
+                    &self.config,
+                    &msg.workspace_id,
+                    &msg.req.task,
+                    &msg.req.item,
+                    msg.req.epoch,
+                    &msg.req.instance_token,
+                )
+                .await;
                 reply_result(res)
             }
-            AGENT_TASKS_SNAPSHOT => {
-                let guard = self.sessions.read().await;
-                let mut reports = Vec::with_capacity(guard.len());
-                for s in guard.values() {
-                    let sha = s.local_head_sha.read().await.clone();
-                    reports.push(RunningTaskReport {
-                        task_id: s.task_id.clone(),
-                        epoch: s.epoch,
-                        instance_token: s.instance_token.clone(),
-                        process_state: s.process_state,
-                        local_head_sha: Some(sha),
-                    });
+            AGENT_WORKSPACE_ACTION => {
+                let msg = message.payload::<WorkspaceActionMsg>()?;
+                let res = handle_workspace_action(
+                    &self.workspaces,
+                    &git_lease,
+                    &self.http,
+                    &self.config,
+                    &msg.workspace_id,
+                    &msg.req,
+                )
+                .await;
+                reply_result(res)
+            }
+            AGENT_WORKSPACE_RUNTIME_QUERY => {
+                let msg = message.payload::<WorkspaceRuntimeQueryMsg>()?;
+                let res = get_workspace_snapshot(
+                    &self.workspaces,
+                    &self.config.node_id,
+                    &msg.workspace_id,
+                    msg.tail_lines,
+                )
+                .await;
+                reply_result(res)
+            }
+            AGENT_WORKSPACE_INPUT => {
+                let msg = message.payload::<WorkspaceInputMsg>()?;
+                let res = handle_workspace_input(
+                    &self.workspaces,
+                    &self.http,
+                    &self.config,
+                    &msg.workspace_id,
+                    msg.cmd.clone(),
+                )
+                .await;
+                reply_result(res)
+            }
+            AGENT_WORKSPACE_STREAM_SUB => {
+                let msg = message.payload::<WorkspaceStreamSubscribeMsg>()?;
+                let map = self.workspaces.read().await;
+                let res: TaskFlowResult<WorkspaceStreamSubscription> =
+                    if let Some(rt) = map.get(&msg.workspace_id).cloned() {
+                        drop(map);
+                        let guard = rt.lock().await;
+                        let sub = guard
+                            .ring
+                            .lock()
+                            .unwrap()
+                            .subscribe_with_backfill(msg.since_seq);
+                        Ok(sub)
+                    } else {
+                        Err(TaskFlowError::NotFound(format!(
+                            "workspace {} is not hosted on this node",
+                            msg.workspace_id
+                        )))
+                    };
+                Ok(Arc::new(res))
+            }
+            AGENT_WORKSPACES_SNAPSHOT => {
+                let map = self.workspaces.read().await;
+                let rts: Vec<Arc<Mutex<HostedWorkspaceRuntime>>> = map.values().cloned().collect();
+                drop(map);
+                let mut reports = Vec::with_capacity(rts.len());
+                for rt in rts {
+                    reports.push(rt.lock().await.report());
                 }
                 Ok(Arc::new(reports))
             }
@@ -410,749 +787,1828 @@ impl SerialHandler for SessionSupervisorHandler {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn activate_session(
-    sessions: &Arc<RwLock<HashMap<String, ManagedSession>>>,
+async fn activate_workspace_session(
+    workspaces: &WorkspaceMap,
     git_handle: &ServiceHandle<GitWorkspaceService>,
-    git: &ServiceLease<GitWorkspaceService>,
+    git_lease: &GitWorkspaceService,
     tasks: &TaskScheduler,
     http: &reqwest::Client,
     hub: &EventHub,
     config: &SessionSupervisorConfig,
-    req: &ActivateTaskRequest,
-) -> TaskFlowResult<ActivateTaskResponse> {
-    if req.runtime_spec.exec_type.eq_ignore_ascii_case("CONTAINER") {
-        return Err(TaskFlowError::InvalidRequest(
-            "CONTAINER exec_type requires docker runtime executor (not enabled on this agent)"
-                .into(),
-        ));
+    req: &ActivateWorkspaceRequest,
+) -> TaskFlowResult<taskflow_proto::ActivateWorkspaceResponse> {
+    if let Some(existing_rt) = workspaces.read().await.get(&req.workspace_id).cloned() {
+        let mut guard = existing_rt.lock().await;
+        if guard.epoch == req.new_epoch && guard.instance_token == req.instance_token {
+            return Ok(taskflow_proto::ActivateWorkspaceResponse {
+                workspace_id: req.workspace_id.clone(),
+                epoch: req.new_epoch,
+                git_branch: format!("ws/{}/epoch-{}", req.workspace_id, req.new_epoch),
+                checked_out_sha: guard.local_head_sha.clone().unwrap_or_default(),
+                context_digest_sha256: String::new(),
+                context_revision: guard.context_revision,
+                status: guard.status,
+                pid: guard.active_run.as_ref().and_then(|r| r.process.pid),
+            });
+        }
+        // Replacing an older epoch hosted previously on this node -> terminate local run first!
+        stop_active_run(&mut guard, StopReason::Fenced).await;
     }
 
-    // Stop any previous local process for this task_id if still lingering.
-    fence_kill_session(sessions, &req.task_id).await;
+    let checkout = git_lease.activate_workspace(req).await?;
+    let initial_status = if req.runtime_spec.active_item.is_some() {
+        WorkspaceStatus::Active
+    } else {
+        WorkspaceStatus::Idle
+    };
 
-    let checkout = git
-        .checkout(
-            &req.task_id,
-            &req.runtime_spec.git_repo_url,
-            req.new_epoch,
-            req.checkout_sha.as_deref(),
-            &req.runtime_spec.git_base_ref,
-            req.mode,
-            req.scoped_git_token.as_deref(),
-        )
-        .await?;
-
-    let mut initial_seq = checkout
-        .existing_state
-        .as_ref()
-        .map(|s| s.state_seq)
-        .unwrap_or(0);
-    let mut initial_progress = checkout
-        .existing_state
-        .as_ref()
-        .map(|s| s.progress_pct)
-        .unwrap_or(0);
-    let mut initial_stage = checkout
-        .existing_state
-        .as_ref()
-        .map(|s| s.stage_name.clone())
-        .unwrap_or_else(|| "init".to_string());
-    let mut initial_cursor = checkout
-        .existing_state
-        .as_ref()
-        .map(|s| s.session_cursor.clone())
-        .unwrap_or_else(|| json!({}));
-
-    if req.mode == MigrationMode::ColdRestart {
-        initial_seq = 0;
-        initial_progress = 0;
-        initial_stage = "cold_restart_init".to_string();
-        initial_cursor = json!({});
-    }
-
-    if req.mode == MigrationMode::WarmPause {
-        let lock = RuntimeLockFile {
-            task_id: req.task_id.clone(),
-            epoch: req.new_epoch,
-            instance_token: req.instance_token.clone(),
-            pid: None,
-            started_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-        };
-        let _ = tokio::fs::write(
-            checkout.workspace_dir.join(".taskflow/runtime.lock"),
-            serde_json::to_vec_pretty(&lock).unwrap_or_default(),
-        )
-        .await;
-
-        let next_seq = initial_seq + 1;
-        let commit_out = git
-            .commit_push(
-                &req.task_id,
-                req.new_epoch,
-                next_seq,
-                initial_progress,
-                &initial_stage,
-                initial_cursor,
-                CommitReason::Init,
-                &req.runtime_spec.git_repo_url,
-                req.scoped_git_token.as_deref(),
-            )
-            .await?;
-        let _ = post_authoritative_state(
-            http,
-            &config.control_url,
-            &config.node_id,
-            &req.task_id,
-            req.new_epoch,
-            next_seq,
-            &req.instance_token,
-            CommitReason::Init,
-            &commit_out,
-        )
-        .await;
-
-        return Ok(ActivateTaskResponse {
-            task_id: req.task_id.clone(),
-            epoch: req.new_epoch,
-            git_branch: commit_out.git_branch,
-            checked_out_sha: commit_out.git_commit_sha,
-            status: TaskLifecycleStatus::Paused,
-            pid: None,
-        });
-    }
-
-    // Initial authoritative state commit for this epoch BEFORE spawning child process
-    // so there is no race with the child writing .taskflow/state.json.
-    let init_seq = initial_seq + 1;
-    let init_push = git
-        .commit_push(
-            &req.task_id,
-            req.new_epoch,
-            init_seq,
-            initial_progress,
-            &initial_stage,
-            initial_cursor.clone(),
-            CommitReason::Init,
-            &req.runtime_spec.git_repo_url,
-            req.scoped_git_token.as_deref(),
-        )
-        .await?;
-    let _ = post_authoritative_state(
-        http,
-        &config.control_url,
-        &config.node_id,
-        &req.task_id,
-        req.new_epoch,
-        init_seq,
-        &req.instance_token,
-        CommitReason::Init,
-        &init_push,
-    )
-    .await;
-
-    let mut child = spawn_worker_child(
-        &checkout.workspace_dir,
-        &req.task_id,
-        req.new_epoch,
-        &req.instance_token,
-        initial_progress,
-        &initial_cursor,
-        &req.runtime_spec,
-    )?;
-    let pid = child.id();
-
-    let lock = RuntimeLockFile {
-        task_id: req.task_id.clone(),
+    let rt = Arc::new(Mutex::new(HostedWorkspaceRuntime {
+        workspace_id: req.workspace_id.clone(),
+        name: req.runtime_spec.name.clone(),
+        common_goal: req.runtime_spec.common_goal.clone(),
+        retention_policy: req.runtime_spec.retention_policy.clone(),
+        default_input_timeout: req.runtime_spec.default_input_timeout.clone(),
+        allow_auto_plan_mutation: req.runtime_spec.allow_auto_plan_mutation,
         epoch: req.new_epoch,
         instance_token: req.instance_token.clone(),
-        pid,
-        started_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-    };
-    let _ = tokio::fs::write(
-        checkout.workspace_dir.join(".taskflow/runtime.lock"),
-        serde_json::to_vec_pretty(&lock).unwrap_or_default(),
-    )
-    .await;
-
-    let (stop_tx, mut stop_rx) = oneshot::channel::<StopReason>();
-    let (exit_tx, exit_rx) = oneshot::channel::<Option<i32>>();
-    let seq_counter = Arc::new(AtomicI64::new(init_seq));
-    let head_sha_cell = Arc::new(RwLock::new(init_push.git_commit_sha.clone()));
+        git_repo_url: req.runtime_spec.git_repo_url.clone(),
+        git_base_ref: req.runtime_spec.git_base_ref.clone(),
+        scoped_git_token: req.scoped_git_token.clone(),
+        workspace_dir: checkout.workspace_dir.clone(),
+        context_revision: checkout.context_file.context_revision,
+        status: initial_status,
+        active_task: req.runtime_spec.active_task.clone(),
+        active_item: req.runtime_spec.active_item.clone(),
+        active_stage_name: checkout
+            .context_file
+            .active_execution
+            .as_ref()
+            .map(|a| a.stage_name.clone()),
+        live_progress_pct: checkout
+            .context_file
+            .active_execution
+            .as_ref()
+            .map(|a| a.progress_pct)
+            .unwrap_or(0),
+        session_cursor: checkout
+            .context_file
+            .active_execution
+            .as_ref()
+            .map(|a| a.session_cursor.clone())
+            .unwrap_or_else(|| json!({})),
+        shared_facts_pending: checkout.context_file.shared_facts.clone(),
+        completed_task_refs: checkout.context_file.completed_task_refs.clone(),
+        pending_interaction: None,
+        last_ipc_outcome: None,
+        items_runtime_summary: BTreeMap::new(),
+        local_head_sha: Some(checkout.checked_out_sha.clone()),
+        attempt_counter: 0,
+        last_activity_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        ring: Arc::new(StdMutex::new(OutputRingBuffer::new(
+            &req.workspace_id,
+            DEFAULT_RING_CAPACITY_BYTES,
+        ))),
+        dedup_keys: VecDeque::new(),
+        active_run: None,
+    }));
 
     {
-        let mut map = sessions.write().await;
-        map.insert(
-            req.task_id.clone(),
-            ManagedSession {
-                task_id: req.task_id.clone(),
-                epoch: req.new_epoch,
-                state_seq: seq_counter.clone(),
-                instance_token: req.instance_token.clone(),
-                git_repo_url: req.runtime_spec.git_repo_url.clone(),
-                scoped_git_token: req.scoped_git_token.clone(),
-                workspace_dir: checkout.workspace_dir.clone(),
-                local_head_sha: head_sha_cell.clone(),
-                process_state: TaskLifecycleStatus::Running,
-                child_pid: pid,
-                stop_tx: Some(stop_tx),
-                exit_rx: Some(exit_rx),
-            },
-        );
+        let mut map = workspaces.write().await;
+        map.insert(req.workspace_id.clone(), rt.clone());
     }
 
-    let sessions_clone = sessions.clone();
-    let git_handle_clone = git_handle.clone();
-    let hub_clone = hub.clone();
-    let task_id = req.task_id.clone();
-    let epoch = req.new_epoch;
-    let instance_token = req.instance_token.clone();
-    let runtime_spec = req.runtime_spec.clone();
-    let scoped_git_token = req.scoped_git_token.clone();
-    let workspace_dir = checkout.workspace_dir.clone();
-    let control_url = config.control_url.clone();
-    let node_id = config.node_id.clone();
-    let max_local_retries = config.max_local_retries;
-    let gc_retain_secs = config.gc_retain_secs;
-    let http_clone = http.clone();
-    let safepoint_period = Duration::from_secs(config.safepoint_interval_secs.max(2));
-    let disk_quota_bytes = (req.runtime_spec.disk_quota_mb as u64) * 1024 * 1024;
-
-    tasks
-        .spawn(move |app_cancel| async move {
-            let mut ticker = tokio::time::interval(safepoint_period);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            ticker.tick().await;
-            let mut retries_used: u32 = 0;
-
-            loop {
-                tokio::select! {
-                    _ = app_cancel.cancelled() => {
-                        if let Some(p) = child.id() {
-                            send_sigterm_group(p).await;
-                        }
-                        if tokio::time::timeout(Duration::from_secs(3), child.wait())
-                            .await
-                            .is_err()
-                        {
-                            if let Some(p) = child.id() {
-                                send_sigkill_group(p).await;
-                            }
-                            let _ = child.kill().await;
-                            let _ = child.wait().await;
-                        }
-                        let _ = exit_tx.send(None);
-                        break;
-                    }
-                    reason = &mut stop_rx => {
-                        match reason {
-                            Ok(StopReason::Fenced) => {
-                                if let Some(p) = child.id() {
-                                    send_sigkill_group(p).await;
-                                }
-                                let _ = child.kill().await;
-                                let status = child.wait().await.ok().and_then(|s| s.code());
-                                let _ = exit_tx.send(status);
-                            }
-                            Ok(StopReason::Quiesce) | Err(_) => {
-                                if let Some(p) = child.id() {
-                                    send_sigusr1_if_caught(p).await;
-                                    tokio::time::sleep(Duration::from_millis(120)).await;
-                                    send_sigterm_group(p).await;
-                                }
-                                let code = match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
-                                    Ok(Ok(st)) => st.code(),
-                                    _ => {
-                                        if let Some(p) = child.id() {
-                                            send_sigkill_group(p).await;
-                                        }
-                                        let _ = child.kill().await;
-                                        child.wait().await.ok().and_then(|s| s.code())
-                                    }
-                                };
-                                let _ = exit_tx.send(code);
-                            }
-                        }
-                        break;
-                    }
-                    status = child.wait() => {
-                        let code = status.ok().and_then(|s| s.code());
-                        if code == Some(0) {
-                            let is_active = {
-                                let map = sessions_clone.read().await;
-                                map.get(&task_id).is_some_and(|s| s.epoch == epoch && s.instance_token == instance_token)
-                            };
-                            if is_active {
-                                let seq = seq_counter.fetch_add(1, Ordering::SeqCst) + 1;
-                                if let Ok(git_lease) = git_handle_clone.acquire() {
-                                    if let Ok(out) = git_lease
-                                        .commit_push(
-                                            &task_id,
-                                            epoch,
-                                            seq,
-                                            100,
-                                            "completed",
-                                            json!({}),
-                                            CommitReason::FinalComplete,
-                                            &runtime_spec.git_repo_url,
-                                            scoped_git_token.as_deref(),
-                                        )
-                                        .await
-                                    {
-                                        *head_sha_cell.write().await = out.git_commit_sha.clone();
-                                        let _ = post_authoritative_state(
-                                            &http_clone,
-                                            &control_url,
-                                            &node_id,
-                                            &task_id,
-                                            epoch,
-                                            seq,
-                                            &instance_token,
-                                            CommitReason::FinalComplete,
-                                            &out,
-                                        )
-                                        .await;
-                                        let _ = hub_clone.command(
-                                            AGENT_WORKSPACE_GC,
-                                            Destination::Component(ComponentRef::initiator("git-workspace")),
-                                            WorkspaceGcMsg(GcWorkspaceRequest {
-                                                task_id: task_id.clone(),
-                                                obsolete_epoch: epoch,
-                                                retain_secs: gc_retain_secs,
-                                            }),
-                                            MessageOptions {
-                                                lane_key: Some(task_id.clone()),
-                                                ..Default::default()
-                                            },
-                                        );
-                                    }
-                                }
-                            }
-                            sessions_clone.write().await.remove(&task_id);
-                            let _ = exit_tx.send(code);
-                            break;
-                        } else {
-                            // Abnormal exit: try bounded local retries from last authoritative SHA, else report FAILED.
-                            if retries_used < max_local_retries {
-                                retries_used += 1;
-                                tracing::warn!(
-                                    task_id = %task_id,
-                                    epoch,
-                                    exit_code = ?code,
-                                    retry = retries_used,
-                                    "worker exited abnormally; attempting local retry"
-                                );
-                                let head_sha = head_sha_cell.read().await.clone();
-                                if let Ok(git_lease) = git_handle_clone.acquire() {
-                                    let _ = git_lease.reset_clean(&task_id, epoch, &head_sha).await;
-                                }
-                                match spawn_worker_child(
-                                    &workspace_dir,
-                                    &task_id,
-                                    epoch,
-                                    &instance_token,
-                                    initial_progress,
-                                    &initial_cursor,
-                                    &runtime_spec,
-                                ) {
-                                    Ok(new_child) => {
-                                        let new_pid = new_child.id();
-                                        child = new_child;
-                                        let mut map = sessions_clone.write().await;
-                                        if let Some(s) = map.get_mut(&task_id) {
-                                            s.child_pid = new_pid;
-                                        }
-                                        continue;
-                                    }
-                                    Err(err) => {
-                                        tracing::error!(task_id = %task_id, error = %err, "respawn failed");
-                                    }
-                                }
-                            }
-
-                            let err_msg = format!(
-                                "process exited with code {:?} after {} local retries",
-                                code, retries_used
-                            );
-                            let _ = post_report_status(
-                                &http_clone,
-                                &control_url,
-                                &task_id,
-                                ReportTaskStatusRequest {
-                                    epoch,
-                                    instance_token: instance_token.clone(),
-                                    status: Some(TaskLifecycleStatus::Failed),
-                                    last_error: Some(err_msg),
-                                    disk_quota_exceeded: false,
-                                },
-                            )
-                            .await;
-                            sessions_clone.write().await.remove(&task_id);
-                            let _ = exit_tx.send(code);
-                            break;
-                        }
-                    }
-                    _ = ticker.tick() => {
-                        let still_owned = {
-                            let map = sessions_clone.read().await;
-                            map.get(&task_id).is_some_and(|s| s.epoch == epoch && s.instance_token == instance_token)
-                        };
-                        if !still_owned {
-                            continue;
-                        }
-                        if let Some(p) = child.id() {
-                            send_sigusr1_if_caught(p).await;
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                        }
-                        let seq = seq_counter.fetch_add(1, Ordering::SeqCst) + 1;
-                        if let Ok(git_lease) = git_handle_clone.acquire() {
-                            if let Ok(out) = git_lease
-                                .commit_push(
-                                    &task_id,
-                                    epoch,
-                                    seq,
-                                    0,
-                                    "running",
-                                    json!({}),
-                                    CommitReason::PeriodicSafepoint,
-                                    &runtime_spec.git_repo_url,
-                                    scoped_git_token.as_deref(),
-                                )
-                                .await
-                            {
-                                *head_sha_cell.write().await = out.git_commit_sha.clone();
-                                let _ = post_authoritative_state(
-                                    &http_clone,
-                                    &control_url,
-                                    &node_id,
-                                    &task_id,
-                                    epoch,
-                                    seq,
-                                    &instance_token,
-                                    CommitReason::PeriodicSafepoint,
-                                    &out,
-                                )
-                                .await;
-
-                                let used_bytes = out
-                                    .workspace_stats
-                                    .get("total_bytes")
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(0);
-                                if used_bytes > disk_quota_bytes {
-                                    let warn_msg = format!(
-                                        "workspace disk quota exceeded: {} bytes > {} bytes",
-                                        used_bytes, disk_quota_bytes
-                                    );
-                                    tracing::warn!(task_id = %task_id, "{warn_msg}");
-                                    let _ = post_report_status(
-                                        &http_clone,
-                                        &control_url,
-                                        &task_id,
-                                        ReportTaskStatusRequest {
-                                            epoch,
-                                            instance_token: instance_token.clone(),
-                                            status: None,
-                                            last_error: Some(warn_msg),
-                                            disk_quota_exceeded: true,
-                                        },
-                                    )
-                                    .await;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(())
-        })
-        .map_err(|e| TaskFlowError::Internal(format!("failed spawning process monitor: {e}")))?;
-
-    Ok(ActivateTaskResponse {
-        task_id: req.task_id.clone(),
-        epoch: req.new_epoch,
-        git_branch: init_push.git_branch,
-        checked_out_sha: init_push.git_commit_sha,
-        status: TaskLifecycleStatus::Running,
-        pid,
-    })
-}
-
-fn spawn_worker_child(
-    workspace_dir: &Path,
-    task_id: &str,
-    epoch: i64,
-    instance_token: &str,
-    initial_progress: u8,
-    initial_cursor: &serde_json::Value,
-    runtime_spec: &TaskRuntimeSpec,
-) -> TaskFlowResult<Child> {
-    let log_path = workspace_dir.join(".taskflow/session.log");
-    let stdout_file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .map_err(|e| {
-            TaskFlowError::Internal(format!("open session log {:?} failed: {e}", log_path))
-        })?;
-    let stderr_file = stdout_file
-        .try_clone()
-        .map_err(|e| TaskFlowError::Internal(format!("clone log handle failed: {e}")))?;
-
-    #[cfg(unix)]
-    let mut cmd = {
-        let mut c = Command::new("sh");
-        c.arg("-c").arg(&runtime_spec.exec_command);
-        c
-    };
-    #[cfg(windows)]
-    let mut cmd = {
-        let mut c = Command::new("cmd");
-        c.args(["/C", &runtime_spec.exec_command]);
-        c
-    };
-
-    cmd.current_dir(workspace_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout_file))
-        .stderr(Stdio::from(stderr_file))
-        .env("TASKFLOW_TASK_ID", task_id)
-        .env("TASKFLOW_EPOCH", epoch.to_string())
-        .env("TASKFLOW_INSTANCE_TOKEN", instance_token)
-        .env(
-            "TASKFLOW_STATE_FILE",
-            workspace_dir.join(".taskflow/state.json"),
+    let mut pid = None;
+    if let (Some(task), Some(item)) = (
+        req.runtime_spec.active_task.clone(),
+        req.runtime_spec.active_item.clone(),
+    ) {
+        let res = spawn_item_into_runtime(
+            rt.clone(),
+            workspaces.clone(),
+            git_handle.clone(),
+            git_lease,
+            tasks.clone(),
+            http.clone(),
+            hub.clone(),
+            config.clone(),
+            task,
+            item,
         )
-        .env("TASKFLOW_PROGRESS_PCT", initial_progress.to_string())
-        .env("TASKFLOW_SESSION_CURSOR", initial_cursor.to_string());
-
-    #[cfg(unix)]
-    cmd.process_group(0);
-
-    if let Some(obj) = runtime_spec.env_config.as_object() {
-        for (k, v) in obj {
-            let val_str = match v {
-                serde_json::Value::String(s) => s.clone(),
-                other => other.to_string(),
-            };
-            cmd.env(k, val_str);
-        }
+        .await?;
+        pid = res;
+    } else {
+        let guard = rt.lock().await;
+        let _ = write_runtime_state_atomic(
+            &guard.workspace_dir,
+            &guard.runtime_state_file(&config.node_id),
+        )
+        .await;
     }
 
-    cmd.spawn().map_err(|e| {
-        TaskFlowError::Internal(format!(
-            "failed spawning task command '{}': {e}",
-            runtime_spec.exec_command
-        ))
+    Ok(taskflow_proto::ActivateWorkspaceResponse {
+        workspace_id: req.workspace_id.clone(),
+        epoch: req.new_epoch,
+        git_branch: checkout.git_branch,
+        checked_out_sha: checkout.checked_out_sha,
+        context_digest_sha256: checkout.context_digest_sha256,
+        context_revision: checkout.context_file.context_revision,
+        status: initial_status,
+        pid,
     })
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn quiesce_session_inner(
-    sessions: &Arc<RwLock<HashMap<String, ManagedSession>>>,
-    git: &ServiceLease<GitWorkspaceService>,
+async fn execute_workspace_item(
+    workspaces: &WorkspaceMap,
+    git_handle: &ServiceHandle<GitWorkspaceService>,
+    git_lease: &GitWorkspaceService,
+    tasks: &TaskScheduler,
+    http: &reqwest::Client,
+    hub: &EventHub,
+    config: &SessionSupervisorConfig,
+    workspace_id: &str,
+    task: &WorkTask,
+    item: &TaskItem,
+    epoch: i64,
+    instance_token: &str,
+) -> TaskFlowResult<taskflow_proto::ExecuteWorkspaceItemResponse> {
+    let rt = workspaces
+        .read()
+        .await
+        .get(workspace_id)
+        .cloned()
+        .ok_or_else(|| TaskFlowError::NotFound(format!("workspace {workspace_id} not hosted")))?;
+
+    {
+        let guard = rt.lock().await;
+        if guard.epoch != epoch || guard.instance_token != instance_token {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {workspace_id} epoch/token mismatch"
+            )));
+        }
+        if guard.active_run.is_some() {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {workspace_id} already has an active running TaskItem"
+            )));
+        }
+    }
+
+    let pid = spawn_item_into_runtime(
+        rt,
+        workspaces.clone(),
+        git_handle.clone(),
+        git_lease,
+        tasks.clone(),
+        http.clone(),
+        hub.clone(),
+        config.clone(),
+        task.clone(),
+        item.clone(),
+    )
+    .await?;
+
+    Ok(taskflow_proto::ExecuteWorkspaceItemResponse {
+        workspace_id: workspace_id.to_string(),
+        item_id: item.item_id.clone(),
+        status: TaskItemStatus::Running,
+        pid,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_item_into_runtime(
+    rt: Arc<Mutex<HostedWorkspaceRuntime>>,
+    workspaces: WorkspaceMap,
+    git_handle: ServiceHandle<GitWorkspaceService>,
+    git_lease: &GitWorkspaceService,
+    tasks: TaskScheduler,
+    http: reqwest::Client,
+    hub: EventHub,
+    config: SessionSupervisorConfig,
+    task: WorkTask,
+    item: TaskItem,
+) -> TaskFlowResult<Option<u32>> {
+    let mut guard = rt.lock().await;
+    if guard.active_run.is_some() {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace {} enforces strict serial execution (1 active item max)",
+            guard.workspace_id
+        )));
+    }
+    guard.attempt_counter += 1;
+    let attempt = guard.attempt_counter;
+    let scratch_dir = git_lease.scratch_attempt_dir(&guard.workspace_id, &item.item_id, attempt);
+    let scratch_tmp = scratch_dir.join("tmp");
+    tokio::fs::create_dir_all(&scratch_tmp)
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("create TASKFLOW_SCRATCH_DIR failed: {e}")))?;
+    let outcome_patch_path = scratch_dir.join("outcome_patch.json");
+
+    let mut env = item.env_overrides.clone();
+    env.insert("TASKFLOW_WORKSPACE_ID".into(), guard.workspace_id.clone());
+    env.insert("TASKFLOW_TASK_ID".into(), task.task_id.clone());
+    env.insert("TASKFLOW_ITEM_ID".into(), item.item_id.clone());
+    env.insert("TASKFLOW_EPOCH".into(), guard.epoch.to_string());
+    env.insert(
+        "TASKFLOW_WORKSPACE_DIR".into(),
+        guard.workspace_dir.to_string_lossy().to_string(),
+    );
+    env.insert(
+        "TASKFLOW_CONTEXT_FILE".into(),
+        guard
+            .workspace_dir
+            .join(".taskflow/context.json")
+            .to_string_lossy()
+            .to_string(),
+    );
+    env.insert(
+        "TASKFLOW_SCRATCH_DIR".into(),
+        scratch_dir.to_string_lossy().to_string(),
+    );
+    env.insert(
+        "TASKFLOW_OUTCOME_PATCH_FILE".into(),
+        outcome_patch_path.to_string_lossy().to_string(),
+    );
+    let tmp_str = scratch_tmp.to_string_lossy().to_string();
+    env.insert("TMPDIR".into(), tmp_str.clone());
+    env.insert("TEMP".into(), tmp_str.clone());
+    env.insert("TMP".into(), tmp_str);
+
+    let (ipc_server, ipc_rx) = if item.driver_mode == ExecutionDriverMode::StructuredIpc {
+        let (srv, rx) = IpcSidecarServer::bind().await?;
+        env.insert("TASKFLOW_IPC_ADDR".into(), srv.addr.clone());
+        env.insert("TASKFLOW_IPC_TOKEN".into(), srv.token.clone());
+        (Some(Arc::new(srv)), Some(rx))
+    } else {
+        (None, None)
+    };
+
+    let (process, mut out_rx) = ProcessHandle::spawn(SpawnProcessSpec {
+        command_line: item.exec_command.clone(),
+        cwd: guard.workspace_dir.clone(),
+        env,
+        driver_mode: item.driver_mode,
+        cols: 120,
+        rows: 36,
+    })
+    .await?;
+    let pid = process.pid;
+    let process = Arc::new(process);
+
+    let (stop_tx, mut stop_rx) = oneshot::channel::<StopReason>();
+    let (finished_tx, finished_rx) = oneshot::channel::<()>();
+
+    guard.status = WorkspaceStatus::Active;
+    guard.active_task = Some(task.clone());
+    guard.active_item = Some(item.clone());
+    guard.active_stage_name = Some(item.name.clone());
+    guard.live_progress_pct = 0;
+    guard.pending_interaction = None;
+    guard.last_ipc_outcome = None;
+    guard
+        .items_runtime_summary
+        .insert(item.item_id.clone(), (TaskItemStatus::Running, 0));
+    guard.last_activity_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    guard.active_run = Some(ActiveItemRun {
+        process: process.clone(),
+        ipc: ipc_server.clone(),
+        scratch_dir: scratch_dir.clone(),
+        outcome_patch_path: outcome_patch_path.clone(),
+        stop_tx: Some(stop_tx),
+        finished_rx: Some(finished_rx),
+    });
+
+    {
+        let mut ring = guard.ring.lock().unwrap();
+        ring.push_system_note(format!(
+            "started item {} ({}) via {:?}",
+            item.item_id, item.name, item.driver_mode
+        ));
+        ring.broadcast_control_event(ConsoleStreamEvent::StateChanged {
+            workspace_id: guard.workspace_id.clone(),
+            epoch: guard.epoch,
+            workspace_status: WorkspaceStatus::Active,
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item.item_id.clone()),
+            item_status: Some(TaskItemStatus::Running),
+            progress_pct: 0,
+            timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        });
+    }
+
+    let _ = write_runtime_state_atomic(
+        &guard.workspace_dir,
+        &guard.runtime_state_file(&config.node_id),
+    )
+    .await;
+
+    let ws_id = guard.workspace_id.clone();
+    let epoch = guard.epoch;
+    let instance_token = guard.instance_token.clone();
+    let workspace_dir = guard.workspace_dir.clone();
+    let ring = guard.ring.clone();
+    drop(guard);
+
+    let rt_clone = rt.clone();
+    let ws_map = workspaces.clone();
+    let mut ipc_rx = ipc_rx;
+    let safepoint_period = Duration::from_secs(config.safepoint_interval_secs.max(2));
+
+    tasks.spawn(move |app_cancel| async move {
+        let mut timeout_tick = tokio::time::interval(Duration::from_secs(1));
+        timeout_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut safepoint_tick = tokio::time::interval(safepoint_period);
+        safepoint_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        safepoint_tick.tick().await;
+
+        let exit_code: Option<i32>;
+        let mut stopped_reason: Option<StopReason> = None;
+
+        loop {
+            tokio::select! {
+                _ = app_cancel.cancelled() => {
+                    stopped_reason = Some(StopReason::Quiesce);
+                    if let Some(ref srv) = ipc_server {
+                        let _ = srv.send(&IpcOutboundMessage::Quiesce {
+                            reason: "agent shutdown".into(),
+                            timeout_sec: 10,
+                        }).await;
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    process.terminate_tree().await;
+                    exit_code = None;
+                    break;
+                }
+                reason_res = &mut stop_rx => {
+                    let reason = reason_res.unwrap_or(StopReason::Quiesce);
+                    stopped_reason = Some(reason);
+                    if matches!(reason, StopReason::Quiesce | StopReason::PauseAndUnbind) {
+                        if let Some(ref hook_cmd) = item.quiesce_hook_cmd {
+                            if !hook_cmd.trim().is_empty() {
+                                let mut hook = build_tokio_shell_command(
+                                    hook_cmd,
+                                    &workspace_dir,
+                                    &item.env_overrides,
+                                );
+                                let _ = tokio::time::timeout(Duration::from_secs(5), hook.output()).await;
+                            }
+                        }
+                        if let Some(ref srv) = ipc_server {
+                            let _ = srv.send(&IpcOutboundMessage::Quiesce {
+                                reason: "workspace quiesce".into(),
+                                timeout_sec: 15,
+                            }).await;
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                    }
+                    process.terminate_tree().await;
+                    exit_code = None;
+                    break;
+                }
+                Some(raw) = out_rx.recv() => {
+                    match raw {
+                        RawProcessOutput::Chunk(ch, bytes) => {
+                            {
+                                let mut r = ring.lock().unwrap();
+                                r.push_raw_bytes(ch, &task.task_id, &item.item_id, &bytes);
+                            }
+                            let mut g = rt_clone.lock().await;
+                            g.last_activity_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                        }
+                        RawProcessOutput::SystemNote(note) => {
+                            ring.lock().unwrap().push_system_note(note);
+                        }
+                        RawProcessOutput::Exited(code) => {
+                            exit_code = code;
+                            break;
+                        }
+                    }
+                }
+                Some(ipc_msg) = async {
+                    match ipc_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    handle_ipc_inbound(
+                        &rt_clone,
+                        &http,
+                        &config,
+                        &ws_id,
+                        &task.task_id,
+                        &item.item_id,
+                        ipc_msg,
+                    )
+                    .await;
+                }
+                _ = timeout_tick.tick() => {
+                    check_interaction_timeout(
+                        &rt_clone,
+                        &http,
+                        &config,
+                        &ws_id,
+                    )
+                    .await;
+                }
+                _ = safepoint_tick.tick() => {
+                    let _ = post_workspace_status_report(
+                        &http,
+                        &config,
+                        &ws_id,
+                        ReportWorkspaceStatusRequest {
+                            epoch,
+                            instance_token: instance_token.clone(),
+                            status: None,
+                            active_task_id: Some(task.task_id.clone()),
+                            active_item_id: Some(item.item_id.clone()),
+                            item_status: None,
+                            item_progress_pct: Some(rt_clone.lock().await.live_progress_pct),
+                            pending_interaction: None,
+                            clear_pending_interaction: false,
+                            last_error: None,
+                            disk_quota_exceeded: false,
+                        },
+                    )
+                    .await;
+                }
+            }
+        }
+
+        // Read optional outcome patch BEFORE deleting scratch_dir!
+        let file_patch = read_json_if_exists(&outcome_patch_path).await;
+        // Immediately destroy TASKFLOW_SCRATCH_DIR once process tree has terminated!
+        let _ = tokio::fs::remove_dir_all(&scratch_dir).await;
+
+        if matches!(stopped_reason, Some(StopReason::Fenced)) {
+            let mut g = rt_clone.lock().await;
+            g.active_run.take();
+            let _ = finished_tx.send(());
+            drop(g);
+            let _ = ws_map.write().await.remove(&ws_id);
+            return Ok(());
+        }
+
+        let is_quiescing = matches!(
+            stopped_reason,
+            Some(StopReason::Quiesce) | Some(StopReason::PauseAndUnbind)
+        );
+        if is_quiescing {
+            let mut g = rt_clone.lock().await;
+            if let Some(ref patch) = file_patch {
+                if let Some(fp) = patch.get("shared_facts") {
+                    merge_value_inplace(&mut g.shared_facts_pending, fp);
+                }
+                let out_v = patch.get("outcome").cloned().unwrap_or_else(|| patch.clone());
+                if !out_v.is_null() {
+                    g.last_ipc_outcome = Some(out_v);
+                }
+            }
+            g.active_run.take();
+            let _ = finished_tx.send(());
+            return Ok(());
+        }
+
+        // Normal child exit path.
+        let ok_exit = exit_code == Some(0);
+        let ipc_outcome = rt_clone.lock().await.last_ipc_outcome.take();
+        let outcome_val = file_patch
+            .as_ref()
+            .map(|p| p.get("outcome").cloned().unwrap_or_else(|| p.clone()))
+            .or(ipc_outcome);
+        let facts_patch = file_patch
+            .as_ref()
+            .and_then(|p| p.get("shared_facts"))
+            .cloned();
+
+        let (item_status, final_pct, item_err) = if ok_exit {
+            (TaskItemStatus::Completed, 100u8, None)
+        } else {
+            (
+                TaskItemStatus::Failed,
+                rt_clone.lock().await.live_progress_pct,
+                Some(format!("item process exited with code {:?}", exit_code)),
+            )
+        };
+
+        let completed_outcome_ref = if let Some(ref outcome_doc) = outcome_val {
+            GitWorkspaceService::write_task_outcome_atomic(
+                &workspace_dir,
+                &task.task_id,
+                outcome_doc,
+            )
+            .await
+            .ok()
+        } else {
+            None
+        };
+
+        let checkpoint_res = {
+            let mut g = rt_clone.lock().await;
+            g.active_run.take();
+            g.live_progress_pct = final_pct;
+            g.pending_interaction = None;
+            g.items_runtime_summary
+                .insert(item.item_id.clone(), (item_status, final_pct));
+            if ok_exit {
+                g.active_item = None;
+                g.status = WorkspaceStatus::Idle;
+            } else {
+                g.status = WorkspaceStatus::Blocked;
+            }
+            g.context_revision += 1;
+            let rev = g.context_revision;
+            if let Some(ref fp) = facts_patch {
+                merge_value_inplace(&mut g.shared_facts_pending, fp);
+            }
+            let facts_snapshot = g.shared_facts_pending.clone();
+            let retention = g.retention_policy.clone();
+            let goal = g.common_goal.clone();
+            let repo_url = g.git_repo_url.clone();
+            let git_tok = g.scoped_git_token.clone();
+
+            {
+                let mut r = ring.lock().unwrap();
+                r.push_system_note(format!(
+                    "item {} exited ({:?}), cleaned TASKFLOW_SCRATCH_DIR",
+                    item.item_id, item_status
+                ));
+                r.broadcast_control_event(ConsoleStreamEvent::StateChanged {
+                    workspace_id: ws_id.clone(),
+                    epoch,
+                    workspace_status: g.status,
+                    active_task_id: Some(task.task_id.clone()),
+                    active_item_id: Some(item.item_id.clone()),
+                    item_status: Some(item_status),
+                    progress_pct: final_pct,
+                    timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                });
+            }
+
+            let _ = write_runtime_state_atomic(
+                &g.workspace_dir,
+                &g.runtime_state_file(&config.node_id),
+            )
+            .await;
+            drop(g);
+
+            if let Ok(git_lease) = git_handle.acquire() {
+                git_lease
+                    .checkpoint_push(
+                        &ws_id,
+                        epoch,
+                        rev,
+                        &goal,
+                        &retention,
+                        Some(&facts_snapshot),
+                        completed_outcome_ref
+                            .as_deref()
+                            .map(|p| (task.task_id.as_str(), p)),
+                        None,
+                        CommitReason::TaskOutcome,
+                        &repo_url,
+                        git_tok.as_deref(),
+                    )
+                    .await
+            } else {
+                Err(TaskFlowError::Internal("git-workspace unavailable".into()))
+            }
+        };
+
+        if let Ok(ckpt) = checkpoint_res {
+            let mut g = rt_clone.lock().await;
+            g.local_head_sha = Some(ckpt.git_commit_sha.clone());
+            let cursor = g.session_cursor.clone();
+            drop(g);
+
+            let _ = post_workspace_state_commit(
+                &http,
+                &config,
+                &ws_id,
+                epoch,
+                ckpt.context_file.context_revision,
+                &instance_token,
+                Some(task.task_id.clone()),
+                Some(item.item_id.clone()),
+                cursor,
+                CommitReason::TaskOutcome,
+                &ckpt,
+                Some(item_status),
+                Some(final_pct),
+                outcome_val,
+                item_err,
+            )
+            .await;
+        } else if let Err(e) = checkpoint_res {
+            ring.lock()
+                .unwrap()
+                .push_system_note(format!("checkpoint_push failed: {e}"));
+            let _ = post_workspace_status_report(
+                &http,
+                &config,
+                &ws_id,
+                ReportWorkspaceStatusRequest {
+                    epoch,
+                    instance_token,
+                    status: Some(WorkspaceStatus::Blocked),
+                    active_task_id: Some(task.task_id.clone()),
+                    active_item_id: Some(item.item_id.clone()),
+                    item_status: Some(TaskItemStatus::Failed),
+                    item_progress_pct: Some(final_pct),
+                    pending_interaction: None,
+                    clear_pending_interaction: true,
+                    last_error: Some(e.to_string()),
+                    disk_quota_exceeded: matches!(e, TaskFlowError::InsufficientDisk(_)),
+                },
+            )
+            .await;
+        }
+
+        let _ = hub.publish(
+            AGENT_HEARTBEAT_TRIGGER,
+            Destination::Broadcast,
+            HeartbeatTriggerMsg,
+            MessageOptions::default(),
+            PublishPolicy::DropNewest,
+        );
+        let _ = finished_tx.send(());
+        Ok(())
+    })
+    .map_err(|e| TaskFlowError::Internal(format!("spawn monitor task failed: {e}")))?;
+
+    Ok(pid)
+}
+
+async fn handle_ipc_inbound(
+    rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
     http: &reqwest::Client,
     config: &SessionSupervisorConfig,
+    ws_id: &str,
     task_id: &str,
+    item_id: &str,
+    msg: IpcInboundMessage,
+) {
+    match msg {
+        IpcInboundMessage::Auth { .. } => {}
+        IpcInboundMessage::Progress { pct, stage, cursor } => {
+            let mut g = rt.lock().await;
+            let p = pct.min(100);
+            g.live_progress_pct = p;
+            if let Some(st) = stage {
+                g.active_stage_name = Some(st);
+            }
+            if !cursor.is_null() {
+                g.session_cursor = cursor;
+            }
+            g.items_runtime_summary
+                .insert(item_id.to_string(), (TaskItemStatus::Running, p));
+            g.ring
+                .lock()
+                .unwrap()
+                .broadcast_control_event(ConsoleStreamEvent::StateChanged {
+                    workspace_id: ws_id.to_string(),
+                    epoch: g.epoch,
+                    workspace_status: g.status,
+                    active_task_id: Some(task_id.to_string()),
+                    active_item_id: Some(item_id.to_string()),
+                    item_status: Some(TaskItemStatus::Running),
+                    progress_pct: p,
+                    timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                });
+        }
+        IpcInboundMessage::OutcomePatch {
+            shared_facts,
+            outcome,
+        } => {
+            let mut g = rt.lock().await;
+            merge_value_inplace(&mut g.shared_facts_pending, &shared_facts);
+            if !outcome.is_null() {
+                g.last_ipc_outcome = Some(outcome.clone());
+            }
+            let dir = g.workspace_dir.clone();
+            drop(g);
+            if !outcome.is_null() {
+                let _ =
+                    GitWorkspaceService::write_task_outcome_atomic(&dir, task_id, &outcome).await;
+            }
+        }
+        IpcInboundMessage::AskInput {
+            interaction_id,
+            prompt_message,
+            prompt_kind,
+            timeout_policy,
+        } => {
+            let mut g = rt.lock().await;
+            let policy = timeout_policy.unwrap_or_else(|| g.default_input_timeout.clone());
+            let now = Utc::now();
+            let deadline_at = compute_deadline_at(now, &policy);
+            let interaction = PendingInteraction {
+                interaction_id,
+                workspace_id: ws_id.to_string(),
+                task_id: task_id.to_string(),
+                item_id: item_id.to_string(),
+                prompt_message,
+                prompt_kind,
+                timeout_policy: policy,
+                requested_at: now.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                deadline_at,
+            };
+            g.status = WorkspaceStatus::AwaitingInput;
+            g.pending_interaction = Some(interaction.clone());
+            let pct_now = g.live_progress_pct;
+            g.items_runtime_summary.insert(
+                item_id.to_string(),
+                (TaskItemStatus::AwaitingInput, pct_now),
+            );
+            g.ring
+                .lock()
+                .unwrap()
+                .broadcast_control_event(ConsoleStreamEvent::AwaitingInput {
+                    interaction: interaction.clone(),
+                });
+            let epoch = g.epoch;
+            let tok = g.instance_token.clone();
+            let pct = g.live_progress_pct;
+            let _ = write_runtime_state_atomic(
+                &g.workspace_dir,
+                &g.runtime_state_file(&config.node_id),
+            )
+            .await;
+            drop(g);
+
+            let _ = post_workspace_status_report(
+                http,
+                config,
+                ws_id,
+                ReportWorkspaceStatusRequest {
+                    epoch,
+                    instance_token: tok,
+                    status: Some(WorkspaceStatus::AwaitingInput),
+                    active_task_id: Some(task_id.to_string()),
+                    active_item_id: Some(item_id.to_string()),
+                    item_status: Some(TaskItemStatus::AwaitingInput),
+                    item_progress_pct: Some(pct),
+                    pending_interaction: Some(interaction),
+                    clear_pending_interaction: false,
+                    last_error: None,
+                    disk_quota_exceeded: false,
+                },
+            )
+            .await;
+        }
+        IpcInboundMessage::ProposeItems {
+            interaction_id,
+            prompt_message,
+            proposed_items,
+        } => {
+            let mut g = rt.lock().await;
+            let now = Utc::now();
+            let policy = g.default_input_timeout.clone();
+            let deadline_at = compute_deadline_at(now, &policy);
+            let msg_text = if prompt_message.trim().is_empty() {
+                format!("Approve {} proposed TaskItem(s)?", proposed_items.len())
+            } else {
+                prompt_message
+            };
+            let interaction = PendingInteraction {
+                interaction_id: interaction_id.clone(),
+                workspace_id: ws_id.to_string(),
+                task_id: task_id.to_string(),
+                item_id: item_id.to_string(),
+                prompt_message: msg_text,
+                prompt_kind: InteractionPromptKind::ApproveProposedItems {
+                    proposed_items: proposed_items.clone(),
+                },
+                timeout_policy: policy,
+                requested_at: now.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                deadline_at,
+            };
+            g.status = WorkspaceStatus::AwaitingInput;
+            g.pending_interaction = Some(interaction.clone());
+            let pct_now = g.live_progress_pct;
+            g.items_runtime_summary.insert(
+                item_id.to_string(),
+                (TaskItemStatus::AwaitingInput, pct_now),
+            );
+            g.ring
+                .lock()
+                .unwrap()
+                .broadcast_control_event(ConsoleStreamEvent::ProposedItems {
+                    workspace_id: ws_id.to_string(),
+                    interaction: interaction.clone(),
+                });
+            let epoch = g.epoch;
+            let tok = g.instance_token.clone();
+            drop(g);
+
+            let _ = post_submit_proposals(
+                http,
+                config,
+                ws_id,
+                SubmitProposalsRequest {
+                    epoch,
+                    instance_token: tok,
+                    interaction,
+                },
+            )
+            .await;
+        }
+        IpcInboundMessage::IdleCheckpoint { stage, cursor } => {
+            let mut g = rt.lock().await;
+            if let Some(st) = stage {
+                g.active_stage_name = Some(st);
+            }
+            if !cursor.is_null() {
+                g.session_cursor = cursor;
+            }
+            let epoch = g.epoch;
+            let tok = g.instance_token.clone();
+            let pct = g.live_progress_pct;
+            g.items_runtime_summary
+                .insert(item_id.to_string(), (TaskItemStatus::SessionIdle, pct));
+            drop(g);
+
+            let _ = post_workspace_status_report(
+                http,
+                config,
+                ws_id,
+                ReportWorkspaceStatusRequest {
+                    epoch,
+                    instance_token: tok,
+                    status: Some(WorkspaceStatus::Active),
+                    active_task_id: Some(task_id.to_string()),
+                    active_item_id: Some(item_id.to_string()),
+                    item_status: Some(TaskItemStatus::SessionIdle),
+                    item_progress_pct: Some(pct),
+                    pending_interaction: None,
+                    clear_pending_interaction: false,
+                    last_error: None,
+                    disk_quota_exceeded: false,
+                },
+            )
+            .await;
+        }
+    }
+}
+
+async fn check_interaction_timeout(
+    rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
+    http: &reqwest::Client,
+    config: &SessionSupervisorConfig,
+    ws_id: &str,
+) {
+    let expired = {
+        let g = rt.lock().await;
+        let Some(ref pi) = g.pending_interaction else {
+            return;
+        };
+        let Some(ref dl) = pi.deadline_at else {
+            return;
+        };
+        let Ok(dt) = DateTime::parse_from_rfc3339(dl) else {
+            return;
+        };
+        if Utc::now() < dt.with_timezone(&Utc) {
+            return;
+        }
+        pi.clone()
+    };
+
+    match &expired.timeout_policy {
+        InteractionTimeoutPolicy::KeepWaiting => {}
+        InteractionTimeoutPolicy::AutoSelectDefault { .. } => {
+            if let InteractionPromptKind::ConfirmChoice {
+                default_option: Some(ref def),
+                ..
+            } = expired.prompt_kind
+            {
+                let epoch = rt.lock().await.epoch;
+                let _ = handle_workspace_input_inner(
+                    rt,
+                    http,
+                    config,
+                    ws_id,
+                    WorkspaceInputCommand {
+                        expected_epoch: epoch,
+                        idempotency_key: format!("auto-timeout-{}", expired.interaction_id),
+                        payload: WorkspaceInputPayload::AnswerInteraction {
+                            item_id: expired.item_id.clone(),
+                            interaction_id: expired.interaction_id.clone(),
+                            response: json!(def),
+                        },
+                    },
+                )
+                .await;
+            }
+        }
+        InteractionTimeoutPolicy::PauseAndUnbind { .. } => {
+            let mut g = rt.lock().await;
+            g.ring
+                .lock()
+                .unwrap()
+                .push_system_note("interaction timed out (PauseAndUnbind); pausing workspace");
+            if let Some(ref mut run) = g.active_run {
+                if let Some(tx) = run.stop_tx.take() {
+                    let _ = tx.send(StopReason::PauseAndUnbind);
+                }
+            }
+            g.status = WorkspaceStatus::Paused;
+            g.pending_interaction = None;
+            let epoch = g.epoch;
+            let tok = g.instance_token.clone();
+            let tid = g.active_task.as_ref().map(|t| t.task_id.clone());
+            let iid = g.active_item.as_ref().map(|i| i.item_id.clone());
+            let pct = g.live_progress_pct;
+            drop(g);
+
+            let _ = post_workspace_status_report(
+                http,
+                config,
+                ws_id,
+                ReportWorkspaceStatusRequest {
+                    epoch,
+                    instance_token: tok,
+                    status: Some(WorkspaceStatus::Paused),
+                    active_task_id: tid,
+                    active_item_id: iid,
+                    item_status: Some(TaskItemStatus::Paused),
+                    item_progress_pct: Some(pct),
+                    pending_interaction: None,
+                    clear_pending_interaction: true,
+                    last_error: Some("INTERACTION_TIMEOUT_PAUSED".into()),
+                    disk_quota_exceeded: false,
+                },
+            )
+            .await;
+        }
+    }
+}
+
+async fn stop_active_run(guard: &mut HostedWorkspaceRuntime, reason: StopReason) {
+    if let Some(mut run) = guard.active_run.take() {
+        if let Some(tx) = run.stop_tx.take() {
+            let _ = tx.send(reason);
+        }
+        run.process.terminate_tree().await;
+        let _ = tokio::fs::remove_dir_all(&run.scratch_dir).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn quiesce_workspace_inner(
+    workspaces: &WorkspaceMap,
+    git_lease: &GitWorkspaceService,
+    http: &reqwest::Client,
+    config: &SessionSupervisorConfig,
+    workspace_id: &str,
     expected_epoch: Option<i64>,
     expected_token: Option<&str>,
+    override_retention: Option<&WorkspaceRetentionPolicy>,
+    override_repo_url: Option<&str>,
+    override_scoped_token: Option<&str>,
     timeout_sec: u64,
-    commit_reason: CommitReason,
-) -> TaskFlowResult<QuiesceTaskResponse> {
-    let session = {
-        let mut map = sessions.write().await;
-        let Some(existing) = map.get(task_id) else {
-            return Err(TaskFlowError::NotFound(format!(
-                "task {task_id} not active on node {}",
-                config.node_id
-            )));
-        };
+    reason: CommitReason,
+) -> TaskFlowResult<QuiesceWorkspaceResponse> {
+    let rt = workspaces
+        .read()
+        .await
+        .get(workspace_id)
+        .cloned()
+        .ok_or_else(|| {
+            TaskFlowError::NotFound(format!(
+                "workspace {workspace_id} is not active on this node"
+            ))
+        })?;
+
+    let (
+        epoch,
+        token,
+        next_rev,
+        common_goal,
+        retention,
+        repo_url,
+        git_tok,
+        facts,
+        active_exec,
+        finished_rx,
+        scratch_dir,
+        patch_path,
+        active_task_id,
+        active_item_id,
+        item_pct,
+        session_cursor,
+    ) = {
+        let mut g = rt.lock().await;
         if let Some(ep) = expected_epoch {
-            if existing.epoch != ep {
+            if g.epoch != ep {
                 return Err(TaskFlowError::EpochFenced(format!(
-                    "agent session epoch {} != requested {}",
-                    existing.epoch, ep
+                    "workspace {workspace_id} is at epoch {}, expected {}",
+                    g.epoch, ep
                 )));
             }
         }
         if let Some(tok) = expected_token {
-            if !tok.is_empty() && existing.instance_token != tok {
-                return Err(TaskFlowError::EpochFenced(
-                    "agent instance_token mismatch".into(),
-                ));
+            if g.instance_token != tok {
+                return Err(TaskFlowError::EpochFenced(format!(
+                    "workspace {workspace_id} token mismatch"
+                )));
             }
         }
-        map.remove(task_id).unwrap()
+
+        let mut finished_rx = None;
+        let mut scratch_dir = None;
+        let mut patch_path = None;
+        if let Some(mut run) = g.active_run.take() {
+            if let Some(tx) = run.stop_tx.take() {
+                let _ = tx.send(StopReason::Quiesce);
+            }
+            finished_rx = run.finished_rx.take();
+            scratch_dir = Some(run.scratch_dir.clone());
+            patch_path = Some(run.outcome_patch_path.clone());
+            g.active_run = Some(ActiveItemRun {
+                process: run.process,
+                ipc: run.ipc,
+                scratch_dir: run.scratch_dir,
+                outcome_patch_path: run.outcome_patch_path,
+                stop_tx: None,
+                finished_rx: None,
+            });
+        }
+
+        g.context_revision += 1;
+        let active_exec = match (&g.active_task, &g.active_item) {
+            (Some(t), Some(i)) => Some(ActiveExecutionContext {
+                task_id: t.task_id.clone(),
+                item_id: i.item_id.clone(),
+                stage_name: g.active_stage_name.clone().unwrap_or_default(),
+                progress_pct: g.live_progress_pct,
+                session_cursor: g.session_cursor.clone(),
+                pending_interaction: sanitize_interaction_for_context(
+                    g.pending_interaction.as_ref(),
+                ),
+            }),
+            _ => None,
+        };
+
+        (
+            g.epoch,
+            g.instance_token.clone(),
+            g.context_revision,
+            g.common_goal.clone(),
+            override_retention
+                .cloned()
+                .unwrap_or_else(|| g.retention_policy.clone()),
+            override_repo_url
+                .map(str::to_string)
+                .unwrap_or_else(|| g.git_repo_url.clone()),
+            override_scoped_token
+                .map(str::to_string)
+                .or_else(|| g.scoped_git_token.clone()),
+            g.shared_facts_pending.clone(),
+            active_exec,
+            finished_rx,
+            scratch_dir,
+            patch_path,
+            g.active_task.as_ref().map(|t| t.task_id.clone()),
+            g.active_item.as_ref().map(|i| i.item_id.clone()),
+            g.live_progress_pct,
+            g.session_cursor.clone(),
+        )
     };
 
-    if let Some(stop_tx) = session.stop_tx {
-        let _ = stop_tx.send(StopReason::Quiesce);
-    }
-    if let Some(exit_rx) = session.exit_rx {
-        let _ = tokio::time::timeout(Duration::from_secs(timeout_sec.max(2)), exit_rx).await;
+    if let Some(rx) = finished_rx {
+        let _ = tokio::time::timeout(Duration::from_secs(timeout_sec.max(2)), rx).await;
     }
 
-    let next_seq = session.state_seq.fetch_add(1, Ordering::SeqCst) + 1;
-    let out = git
-        .commit_push(
-            &session.task_id,
-            session.epoch,
-            next_seq,
-            0,
-            "quiesced",
-            json!({}),
-            commit_reason,
-            &session.git_repo_url,
-            session.scoped_git_token.as_deref(),
+    let facts = {
+        let mut g = rt.lock().await;
+        if let Some(ref ppath) = patch_path {
+            if let Some(patch) = read_json_if_exists(ppath).await {
+                if let Some(fp) = patch.get("shared_facts") {
+                    merge_value_inplace(&mut g.shared_facts_pending, fp);
+                }
+            }
+        }
+        if g.shared_facts_pending.is_null() {
+            facts
+        } else {
+            g.shared_facts_pending.clone()
+        }
+    };
+    if let Some(ref sdir) = scratch_dir {
+        let _ = tokio::fs::remove_dir_all(sdir).await;
+    }
+
+    let ckpt = git_lease
+        .checkpoint_push(
+            workspace_id,
+            epoch,
+            next_rev,
+            &common_goal,
+            &retention,
+            Some(&facts),
+            None,
+            active_exec,
+            reason,
+            &repo_url,
+            git_tok.as_deref(),
         )
         .await?;
 
-    let state_id = post_authoritative_state(
+    {
+        let mut g = rt.lock().await;
+        g.active_run.take();
+        g.local_head_sha = Some(ckpt.git_commit_sha.clone());
+        if matches!(
+            reason,
+            CommitReason::PreMigrateFinal
+                | CommitReason::NodeQuiesce
+                | CommitReason::InteractionTimeout
+        ) {
+            g.status = WorkspaceStatus::Paused;
+            g.pending_interaction = None;
+        }
+        let _ =
+            write_runtime_state_atomic(&g.workspace_dir, &g.runtime_state_file(&config.node_id))
+                .await;
+    }
+
+    let state_id = post_workspace_state_commit(
         http,
-        &config.control_url,
-        &config.node_id,
-        &session.task_id,
-        session.epoch,
-        next_seq,
-        &session.instance_token,
-        commit_reason,
-        &out,
+        config,
+        workspace_id,
+        epoch,
+        next_rev,
+        &token,
+        active_task_id,
+        active_item_id,
+        session_cursor,
+        reason,
+        &ckpt,
+        None,
+        Some(item_pct),
+        None,
+        None,
     )
-    .await?;
+    .await
+    .ok()
+    .flatten();
 
-    let _ = tokio::fs::remove_file(session.workspace_dir.join(".taskflow/runtime.lock")).await;
+    if reason == CommitReason::PreMigrateFinal {
+        workspaces.write().await.remove(workspace_id);
+    }
 
-    Ok(QuiesceTaskResponse {
-        task_id: session.task_id,
-        epoch: session.epoch,
-        final_commit_sha: out.git_commit_sha,
+    Ok(QuiesceWorkspaceResponse {
+        workspace_id: workspace_id.to_string(),
+        epoch,
+        git_branch: ckpt.git_branch,
+        final_commit_sha: ckpt.git_commit_sha,
+        context_digest_sha256: ckpt.context_digest_sha256,
+        final_context_revision: ckpt.context_file.context_revision,
         final_state_id: state_id,
-        state_seq: next_seq,
-        progress_pct: out.state_file.progress_pct,
-        stage_name: out.state_file.stage_name,
+        purged_ephemeral_count: ckpt.purged_ephemeral_count as i64,
     })
 }
 
-async fn fence_kill_session(
-    sessions: &Arc<RwLock<HashMap<String, ManagedSession>>>,
-    task_id: &str,
+async fn fence_kill_workspace(
+    workspaces: &WorkspaceMap,
+    workspace_id: &str,
+    expected_epoch: Option<i64>,
 ) {
-    let removed = sessions.write().await.remove(task_id);
-    if let Some(session) = removed {
-        if let Some(stop_tx) = session.stop_tx {
-            let _ = stop_tx.send(StopReason::Fenced);
+    let candidate = workspaces.read().await.get(workspace_id).cloned();
+    if let Some(rt) = candidate {
+        let mut g = rt.lock().await;
+        if let Some(exp) = expected_epoch {
+            if g.epoch > exp {
+                return;
+            }
         }
-        if let Some(pid) = session.child_pid {
-            send_sigkill_group(pid).await;
+        workspaces.write().await.remove(workspace_id);
+        stop_active_run(&mut g, StopReason::Fenced).await;
+        tracing::warn!(workspace_id = %workspace_id, "fenced and killed local workspace process tree");
+    }
+}
+
+async fn handle_workspace_action(
+    workspaces: &WorkspaceMap,
+    git_lease: &GitWorkspaceService,
+    http: &reqwest::Client,
+    config: &SessionSupervisorConfig,
+    workspace_id: &str,
+    req: &taskflow_proto::AgentWorkspaceActionRequest,
+) -> TaskFlowResult<AgentWorkspaceActionResponse> {
+    match req.action {
+        WorkspaceAction::Pause => {
+            let q = quiesce_workspace_inner(
+                workspaces,
+                git_lease,
+                http,
+                config,
+                workspace_id,
+                Some(req.epoch),
+                Some(req.instance_token.as_str()),
+                req.retention_policy.as_ref(),
+                req.git_repo_url.as_deref(),
+                req.scoped_git_token.as_deref(),
+                15,
+                CommitReason::NodeQuiesce,
+            )
+            .await?;
+            Ok(AgentWorkspaceActionResponse {
+                workspace_id: q.workspace_id,
+                status: WorkspaceStatus::Paused,
+                commit_sha: Some(q.final_commit_sha),
+                context_digest_sha256: Some(q.context_digest_sha256),
+            })
         }
-        if let Some(exit_rx) = session.exit_rx {
-            let _ = tokio::time::timeout(Duration::from_secs(2), exit_rx).await;
+        WorkspaceAction::Start | WorkspaceAction::Resume => {
+            let rt = workspaces
+                .read()
+                .await
+                .get(workspace_id)
+                .cloned()
+                .ok_or_else(|| {
+                    TaskFlowError::NotFound(format!("workspace {workspace_id} not hosted"))
+                })?;
+            let mut g = rt.lock().await;
+            if g.epoch != req.epoch || g.instance_token != req.instance_token {
+                return Err(TaskFlowError::EpochFenced(format!(
+                    "workspace {workspace_id} epoch/token mismatch"
+                )));
+            }
+            if let Some(ref tok) = req.scoped_git_token {
+                g.scoped_git_token = Some(tok.clone());
+            }
+            g.status = if g.active_run.is_some() {
+                WorkspaceStatus::Active
+            } else {
+                WorkspaceStatus::Idle
+            };
+            Ok(AgentWorkspaceActionResponse {
+                workspace_id: workspace_id.to_string(),
+                status: g.status,
+                commit_sha: g.local_head_sha.clone(),
+                context_digest_sha256: None,
+            })
         }
     }
 }
 
-#[cfg(unix)]
-async fn send_signal_group(pid: u32, signal: &str) {
-    let pgid = format!("-{pid}");
-    // `--` prevents `/usr/bin/kill` from parsing the negative PGID as CLI flags.
-    let _ = Command::new("kill")
-        .args(["-s", signal, "--", &pgid])
-        .output()
-        .await;
+async fn get_workspace_snapshot(
+    workspaces: &WorkspaceMap,
+    node_id: &str,
+    workspace_id: &str,
+    tail_lines: usize,
+) -> TaskFlowResult<HostedWorkspaceSnapshot> {
+    let rt = workspaces
+        .read()
+        .await
+        .get(workspace_id)
+        .cloned()
+        .ok_or_else(|| TaskFlowError::NotFound(format!("workspace {workspace_id} not hosted")))?;
+    let g = rt.lock().await;
+    Ok(g.snapshot(node_id, tail_lines))
 }
 
-/// Checks whether `pid` explicitly catches `SIGUSR1` (signal 10 -> bit 9 in `SigCgt`)
-/// so un-trapped workers are not terminated by safepoint notifications.
-#[cfg(target_os = "linux")]
-fn process_catches_sigusr1(pid: u32) -> bool {
-    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
-        return false;
-    };
-    let Some(hex) = status
-        .lines()
-        .find_map(|line| line.strip_prefix("SigCgt:"))
-        .map(str::trim)
-    else {
-        return false;
-    };
-    u64::from_str_radix(hex, 16).is_ok_and(|mask| (mask & (1u64 << 9)) != 0)
+async fn handle_workspace_input(
+    workspaces: &WorkspaceMap,
+    http: &reqwest::Client,
+    config: &SessionSupervisorConfig,
+    workspace_id: &str,
+    cmd: WorkspaceInputCommand,
+) -> TaskFlowResult<WorkspaceInputAck> {
+    let rt = workspaces
+        .read()
+        .await
+        .get(workspace_id)
+        .cloned()
+        .ok_or_else(|| TaskFlowError::NotFound(format!("workspace {workspace_id} not hosted")))?;
+    handle_workspace_input_inner(&rt, http, config, workspace_id, cmd).await
 }
 
-async fn send_sigusr1_if_caught(pid: u32) {
-    #[cfg(target_os = "linux")]
-    {
-        if process_catches_sigusr1(pid) {
-            let _ = Command::new("kill")
-                .args(["-s", "USR1", &pid.to_string()])
-                .output()
+async fn handle_workspace_input_inner(
+    rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
+    http: &reqwest::Client,
+    config: &SessionSupervisorConfig,
+    workspace_id: &str,
+    cmd: WorkspaceInputCommand,
+) -> TaskFlowResult<WorkspaceInputAck> {
+    let mut g = rt.lock().await;
+    if g.epoch != cmd.expected_epoch {
+        return Err(TaskFlowError::EpochFenced(format!(
+            "workspace {workspace_id} is at epoch {}, expected {}",
+            g.epoch, cmd.expected_epoch
+        )));
+    }
+
+    let is_secret = matches!(
+        g.pending_interaction.as_ref().map(|p| &p.prompt_kind),
+        Some(InteractionPromptKind::FreeText { secret: true, .. })
+    );
+    let dedup_sig = if is_secret {
+        let hash = Sha256::digest(
+            serde_json::to_string(&cmd.payload)
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+        format!("secret_sha256:{:x}", hash)
+    } else {
+        "input".to_string()
+    };
+
+    if !g.record_dedup_key(&cmd.idempotency_key, dedup_sig) {
+        return Ok(WorkspaceInputAck {
+            accepted: true,
+            deduplicated: true,
+            epoch: g.epoch,
+            created_item_ids: Vec::new(),
+        });
+    }
+
+    g.last_activity_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+
+    match cmd.payload {
+        WorkspaceInputPayload::RawStdin {
+            item_id,
+            input_text,
+            append_newline,
+            close_stdin_eof,
+        } => {
+            let run = g.active_run.as_ref().ok_or_else(|| {
+                TaskFlowError::Conflict(format!("workspace {workspace_id} has no running item"))
+            })?;
+            if g.active_item.as_ref().map(|i| i.item_id.as_str()) != Some(item_id.as_str()) {
+                return Err(TaskFlowError::Conflict(format!(
+                    "item {item_id} is not the active running item"
+                )));
+            }
+            let mut payload = input_text.into_bytes();
+            if append_newline {
+                payload.push(b'\n');
+            }
+            run.process
+                .write_stdin(&payload, close_stdin_eof, is_secret)
+                .await?;
+            if is_secret {
+                g.pending_interaction = None;
+                g.status = WorkspaceStatus::Active;
+            }
+        }
+        WorkspaceInputPayload::AnswerInteraction {
+            item_id,
+            interaction_id,
+            response,
+        } => {
+            let clear_pending = g
+                .pending_interaction
+                .as_ref()
+                .is_some_and(|pi| pi.interaction_id == interaction_id);
+            let run = g.active_run.as_ref().ok_or_else(|| {
+                TaskFlowError::Conflict(format!("workspace {workspace_id} has no running item"))
+            })?;
+            if let Some(ref ipc) = run.ipc {
+                ipc.send(&IpcOutboundMessage::InputReply {
+                    interaction_id: interaction_id.clone(),
+                    response: response.clone(),
+                })
+                .await?;
+            } else {
+                let text = match response {
+                    Value::String(s) => s,
+                    other => other.to_string(),
+                };
+                let mut bytes = text.into_bytes();
+                bytes.push(b'\n');
+                run.process.write_stdin(&bytes, false, is_secret).await?;
+            }
+            if clear_pending {
+                g.pending_interaction = None;
+                g.status = WorkspaceStatus::Active;
+                let pct = g.live_progress_pct;
+                g.items_runtime_summary
+                    .insert(item_id.clone(), (TaskItemStatus::Running, pct));
+                let epoch = g.epoch;
+                let tok = g.instance_token.clone();
+                let tid = g.active_task.as_ref().map(|t| t.task_id.clone());
+                drop(g);
+                let _ = post_workspace_status_report(
+                    http,
+                    config,
+                    workspace_id,
+                    ReportWorkspaceStatusRequest {
+                        epoch,
+                        instance_token: tok,
+                        status: Some(WorkspaceStatus::Active),
+                        active_task_id: tid,
+                        active_item_id: Some(item_id),
+                        item_status: Some(TaskItemStatus::Running),
+                        item_progress_pct: Some(pct),
+                        pending_interaction: None,
+                        clear_pending_interaction: true,
+                        last_error: None,
+                        disk_quota_exceeded: false,
+                    },
+                )
                 .await;
+                return Ok(WorkspaceInputAck {
+                    accepted: true,
+                    deduplicated: false,
+                    epoch,
+                    created_item_ids: Vec::new(),
+                });
+            }
+        }
+        WorkspaceInputPayload::ApproveProposal {
+            interaction_id,
+            approved_proposal_keys,
+        } => {
+            if let Some(ref run) = g.active_run {
+                if let Some(ref ipc) = run.ipc {
+                    ipc.send(&IpcOutboundMessage::ProposalDecision {
+                        interaction_id: interaction_id.clone(),
+                        approved_keys: approved_proposal_keys,
+                    })
+                    .await?;
+                }
+            }
+            if g.pending_interaction
+                .as_ref()
+                .is_some_and(|pi| pi.interaction_id == interaction_id)
+            {
+                g.pending_interaction = None;
+                g.status = WorkspaceStatus::Active;
+                let active_item_id = g.active_item.as_ref().map(|i| i.item_id.clone());
+                let pct = g.live_progress_pct;
+                if let Some(aid) = active_item_id {
+                    g.items_runtime_summary
+                        .insert(aid, (TaskItemStatus::Running, pct));
+                }
+            }
+        }
+        WorkspaceInputPayload::ResizePty { cols, rows } => {
+            if let Some(ref run) = g.active_run {
+                run.process.resize(cols, rows)?;
+            }
+        }
+        WorkspaceInputPayload::Interrupt { .. } => {
+            if let Some(ref run) = g.active_run {
+                run.process.interrupt().await;
+            }
         }
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-    }
-}
 
-async fn send_sigterm_group(pid: u32) {
-    #[cfg(unix)]
-    send_signal_group(pid, "TERM").await;
-    #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T"])
-            .output()
-            .await;
-    }
-}
-
-async fn send_sigkill_group(pid: u32) {
-    #[cfg(unix)]
-    send_signal_group(pid, "KILL").await;
-    #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .output()
-            .await;
-    }
+    Ok(WorkspaceInputAck {
+        accepted: true,
+        deduplicated: false,
+        epoch: g.epoch,
+        created_item_ids: Vec::new(),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn post_authoritative_state(
+async fn recover_workspace_after_restart(
+    workspaces: &WorkspaceMap,
+    git_handle: &ServiceHandle<GitWorkspaceService>,
+    git_lease: &GitWorkspaceService,
+    tasks: &TaskScheduler,
     http: &reqwest::Client,
-    control_url: &str,
-    node_id: &str,
-    task_id: &str,
+    hub: &EventHub,
+    config: &SessionSupervisorConfig,
+    ws_dir: &Path,
+    rec: WorkspaceRuntimeStateFile,
+) {
+    // Query Control internal recovery-context (protected by X-TaskFlow-Cluster-Token)
+    // so stale epochs are discarded and fresh git_repo_url + scoped_git_token are supplied.
+    let rec_url = format!(
+        "{}/internal/v1/workspaces/{}/recovery-context?node_id={}",
+        config.control_url.trim_end_matches('/'),
+        rec.workspace_id,
+        config.node_id
+    );
+    let mut builder = http.get(&rec_url);
+    if !config.cluster_token.is_empty() {
+        builder = builder.header("X-TaskFlow-Cluster-Token", &config.cluster_token);
+    }
+    let mut confirmed_by_control = false;
+    let mut recovered_git_url = String::new();
+    let mut recovered_git_ref = "main".to_string();
+    let mut recovered_git_token: Option<String> = None;
+
+    if let Ok(resp) = builder.send().await {
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            tracing::warn!(
+                workspace_id = %rec.workspace_id,
+                "discarding recovery: workspace no longer exists on control"
+            );
+            return;
+        }
+        if resp.status().is_success() {
+            if let Ok(ctx_resp) = resp.json::<WorkspaceRecoveryContextResponse>().await {
+                if ctx_resp.assigned_node_id.as_deref() != Some(config.node_id.as_str())
+                    || ctx_resp.current_epoch != rec.epoch
+                {
+                    tracing::warn!(
+                        workspace_id = %rec.workspace_id,
+                        local_epoch = rec.epoch,
+                        ctrl_epoch = ctx_resp.current_epoch,
+                        assigned = ?ctx_resp.assigned_node_id,
+                        "discarding stale runtime_state.json recovery after fencing/reassignment"
+                    );
+                    return;
+                }
+                confirmed_by_control = true;
+                recovered_git_url = ctx_resp.git_repo_url;
+                recovered_git_ref = ctx_resp.git_base_ref;
+                recovered_git_token = ctx_resp.scoped_git_token;
+            }
+        }
+    }
+
+    let ctx_file = GitWorkspaceService::read_context_file(ws_dir).await.ok();
+    let ring = Arc::new(StdMutex::new(OutputRingBuffer::new(
+        &rec.workspace_id,
+        DEFAULT_RING_CAPACITY_BYTES,
+    )));
+
+    let auto_resume = confirmed_by_control
+        && rec.resumable
+        && rec.driver_mode == Some(ExecutionDriverMode::StructuredIpc)
+        && rec.exec_command.is_some()
+        && matches!(
+            rec.status,
+            WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput
+        );
+
+    let initial_status = if auto_resume {
+        WorkspaceStatus::Active
+    } else {
+        WorkspaceStatus::Paused
+    };
+
+    if auto_resume {
+        ring.lock().unwrap().push_system_note(
+            "auto-resuming resumable STRUCTURED_IPC workspace item after node restart",
+        );
+    } else {
+        ring.lock().unwrap().push_system_note(
+            "recovered non-resumable/PTY workspace to PAUSED after node restart; awaiting operator confirmation",
+        );
+    }
+
+    let rt = Arc::new(Mutex::new(HostedWorkspaceRuntime {
+        workspace_id: rec.workspace_id.clone(),
+        name: rec.workspace_id.clone(),
+        common_goal: ctx_file
+            .as_ref()
+            .map(|c| c.common_goal.clone())
+            .unwrap_or_default(),
+        retention_policy: ctx_file
+            .as_ref()
+            .map(|c| c.retention_policy.clone())
+            .unwrap_or_default(),
+        default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+        allow_auto_plan_mutation: false,
+        epoch: rec.epoch,
+        instance_token: rec.instance_token.clone(),
+        git_repo_url: recovered_git_url,
+        git_base_ref: recovered_git_ref,
+        scoped_git_token: recovered_git_token,
+        workspace_dir: ws_dir.to_path_buf(),
+        context_revision: ctx_file.as_ref().map(|c| c.context_revision).unwrap_or(0),
+        status: initial_status,
+        active_task: None,
+        active_item: None,
+        active_stage_name: ctx_file
+            .as_ref()
+            .and_then(|c| c.active_execution.as_ref())
+            .map(|a| a.stage_name.clone()),
+        live_progress_pct: ctx_file
+            .as_ref()
+            .and_then(|c| c.active_execution.as_ref())
+            .map(|a| a.progress_pct)
+            .unwrap_or(0),
+        session_cursor: json!({}),
+        shared_facts_pending: ctx_file
+            .as_ref()
+            .map(|c| c.shared_facts.clone())
+            .unwrap_or_else(|| json!({})),
+        completed_task_refs: ctx_file
+            .as_ref()
+            .map(|c| c.completed_task_refs.clone())
+            .unwrap_or_default(),
+        pending_interaction: None,
+        items_runtime_summary: BTreeMap::new(),
+        local_head_sha: None,
+        attempt_counter: 0,
+        last_activity_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        ring,
+        dedup_keys: VecDeque::new(),
+        active_run: None,
+        last_ipc_outcome: None,
+    }));
+
+    workspaces
+        .write()
+        .await
+        .insert(rec.workspace_id.clone(), rt.clone());
+
+    if auto_resume {
+        if let (Some(task_id), Some(item_id), Some(exec_cmd)) = (
+            rec.active_task_id.clone(),
+            rec.active_item_id.clone(),
+            rec.exec_command.clone(),
+        ) {
+            let now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            let t = WorkTask {
+                task_id: task_id.clone(),
+                workspace_id: rec.workspace_id.clone(),
+                seq_order: 1,
+                name: task_id.clone(),
+                goal_description: String::new(),
+                priority: Default::default(),
+                status: Default::default(),
+                progress_pct: 0,
+                task_params: json!({}),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                completed_at: None,
+            };
+            let it = TaskItem {
+                item_id: item_id.clone(),
+                task_id: task_id.clone(),
+                workspace_id: rec.workspace_id.clone(),
+                step_index: 1,
+                depends_on: Vec::new(),
+                name: item_id,
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::StructuredIpc,
+                exec_command: exec_cmd,
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: false,
+                status: TaskItemStatus::Running,
+                progress_pct: 0,
+                structured_outcome: None,
+                last_error: None,
+                started_at: Some(now.clone()),
+                updated_at: now,
+                completed_at: None,
+            };
+            let _ = spawn_item_into_runtime(
+                rt,
+                workspaces.clone(),
+                git_handle.clone(),
+                git_lease,
+                tasks.clone(),
+                http.clone(),
+                hub.clone(),
+                config.clone(),
+                t,
+                it,
+            )
+            .await;
+        }
+    } else {
+        let _ = post_workspace_status_report(
+            http,
+            config,
+            &rec.workspace_id,
+            ReportWorkspaceStatusRequest {
+                epoch: rec.epoch,
+                instance_token: rec.instance_token,
+                status: Some(WorkspaceStatus::Paused),
+                active_task_id: rec.active_task_id,
+                active_item_id: rec.active_item_id,
+                item_status: Some(TaskItemStatus::Paused),
+                item_progress_pct: None,
+                pending_interaction: None,
+                clear_pending_interaction: true,
+                last_error: Some(
+                    "node restarted; non-resumable item paused for confirmation".into(),
+                ),
+                disk_quota_exceeded: false,
+            },
+        )
+        .await;
+    }
+}
+
+fn sanitize_interaction_for_context(pi: Option<&PendingInteraction>) -> Option<PendingInteraction> {
+    pi.map(|orig| {
+        let mut cloned = orig.clone();
+        if let InteractionPromptKind::FreeText {
+            ref mut placeholder,
+            secret: true,
+        } = cloned.prompt_kind
+        {
+            *placeholder = Some("<redacted>".to_string());
+        }
+        cloned
+    })
+}
+
+fn compute_deadline_at(now: DateTime<Utc>, policy: &InteractionTimeoutPolicy) -> Option<String> {
+    match policy {
+        InteractionTimeoutPolicy::KeepWaiting => None,
+        InteractionTimeoutPolicy::AutoSelectDefault { after_secs }
+        | InteractionTimeoutPolicy::PauseAndUnbind { after_secs } => Some(
+            (now + ChronoDuration::seconds(*after_secs as i64))
+                .format("%Y-%m-%dT%H:%M:%SZ")
+                .to_string(),
+        ),
+    }
+}
+
+fn merge_value_inplace(target: &mut Value, patch: &Value) {
+    match (target, patch) {
+        (Value::Object(t), Value::Object(p)) => {
+            for (k, v) in p {
+                merge_value_inplace(t.entry(k.clone()).or_insert(Value::Null), v);
+            }
+        }
+        (t, p) => {
+            if !p.is_null() {
+                *t = p.clone();
+            }
+        }
+    }
+}
+
+async fn read_json_if_exists(path: &Path) -> Option<Value> {
+    let bytes = tokio::fs::read(path).await.ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+async fn write_runtime_state_atomic(
+    workspace_dir: &Path,
+    state: &WorkspaceRuntimeStateFile,
+) -> TaskFlowResult<()> {
+    let tf = workspace_dir.join(".taskflow");
+    tokio::fs::create_dir_all(&tf)
+        .await
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let tmp = tf.join("runtime_state.json.tmp");
+    let final_path = tf.join("runtime_state.json");
+    let bytes =
+        serde_json::to_vec_pretty(state).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    tokio::fs::write(&tmp, &bytes)
+        .await
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    tokio::fs::rename(&tmp, &final_path)
+        .await
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn post_workspace_state_commit(
+    http: &reqwest::Client,
+    config: &SessionSupervisorConfig,
+    workspace_id: &str,
     epoch: i64,
-    state_seq: i64,
+    context_revision: i64,
     instance_token: &str,
+    trigger_task_id: Option<String>,
+    trigger_item_id: Option<String>,
+    active_item_cursor: Value,
     commit_reason: CommitReason,
-    out: &crate::git_workspace::CommitPushOutput,
+    ckpt: &CheckpointPushOutput,
+    item_status: Option<TaskItemStatus>,
+    item_progress_pct: Option<u8>,
+    structured_outcome: Option<Value>,
+    item_error: Option<String>,
 ) -> TaskFlowResult<Option<String>> {
     let url = format!(
-        "{}/internal/v1/tasks/{}/states",
-        control_url.trim_end_matches('/'),
-        task_id
+        "{}/internal/v1/workspaces/{}/states",
+        config.control_url.trim_end_matches('/'),
+        workspace_id
     );
-    let body = CommitTaskStateRequest {
+    let body = CommitWorkspaceStateRequest {
         epoch,
-        state_seq,
+        context_revision,
         instance_token: instance_token.to_string(),
-        git_branch: out.git_branch.clone(),
-        git_commit_sha: out.git_commit_sha.clone(),
-        stage_name: out.state_file.stage_name.clone(),
-        progress_pct: out.state_file.progress_pct,
-        session_cursor: out.state_file.session_cursor.clone(),
-        workspace_stats: out.workspace_stats.clone(),
-        committed_by_node: Some(node_id.to_string()),
+        git_branch: ckpt.git_branch.clone(),
+        git_commit_sha: ckpt.git_commit_sha.clone(),
+        context_digest_sha256: ckpt.context_digest_sha256.clone(),
+        trigger_task_id,
+        trigger_item_id,
+        active_item_cursor,
+        purged_ephemeral_count: ckpt.purged_ephemeral_count as i64,
+        committed_by_node: Some(config.node_id.clone()),
         commit_reason,
+        item_status,
+        item_progress_pct,
+        structured_outcome,
+        item_error,
     };
-    let resp = http
-        .post(&url)
-        .json(&body)
+    let mut req = http.post(&url).json(&body);
+    if !config.cluster_token.is_empty() {
+        req = req.header("X-TaskFlow-Cluster-Token", &config.cluster_token);
+    }
+    let resp = req
         .send()
         .await
-        .map_err(|e| TaskFlowError::Internal(format!("post state to {url} failed: {e}")))?;
+        .map_err(|e| TaskFlowError::Internal(format!("post workspace state failed: {e}")))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
@@ -1163,35 +2619,66 @@ async fn post_authoritative_state(
             "control rejected state ({status}): {text}"
         )));
     }
-    let val: serde_json::Value = resp.json().await.unwrap_or_default();
+    let val: Value = resp.json().await.unwrap_or_default();
     Ok(val
         .get("state_id")
         .and_then(|v| v.as_str())
         .map(str::to_string))
 }
 
-async fn post_report_status(
+async fn post_workspace_status_report(
     http: &reqwest::Client,
-    control_url: &str,
-    task_id: &str,
-    body: ReportTaskStatusRequest,
+    config: &SessionSupervisorConfig,
+    workspace_id: &str,
+    body: ReportWorkspaceStatusRequest,
 ) -> TaskFlowResult<()> {
     let url = format!(
-        "{}/internal/v1/tasks/{}/report",
-        control_url.trim_end_matches('/'),
-        task_id
+        "{}/internal/v1/workspaces/{}/report",
+        config.control_url.trim_end_matches('/'),
+        workspace_id
     );
-    let resp = http
-        .post(&url)
-        .json(&body)
+    let mut req = http.post(&url).json(&body);
+    if !config.cluster_token.is_empty() {
+        req = req.header("X-TaskFlow-Cluster-Token", &config.cluster_token);
+    }
+    let resp = req
         .send()
         .await
-        .map_err(|e| TaskFlowError::Internal(format!("post report to {url} failed: {e}")))?;
+        .map_err(|e| TaskFlowError::Internal(format!("post status report failed: {e}")))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         return Err(TaskFlowError::Internal(format!(
             "control rejected status report ({status}): {text}"
+        )));
+    }
+    Ok(())
+}
+
+async fn post_submit_proposals(
+    http: &reqwest::Client,
+    config: &SessionSupervisorConfig,
+    workspace_id: &str,
+    body: SubmitProposalsRequest,
+) -> TaskFlowResult<()> {
+    let url = format!(
+        "{}/internal/v1/workspaces/{}/proposals",
+        config.control_url.trim_end_matches('/'),
+        workspace_id
+    );
+    let mut req = http.post(&url).json(&body);
+    if !config.cluster_token.is_empty() {
+        req = req.header("X-TaskFlow-Cluster-Token", &config.cluster_token);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("post proposals failed: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(TaskFlowError::Internal(format!(
+            "control rejected proposals ({status}): {text}"
         )));
     }
     Ok(())

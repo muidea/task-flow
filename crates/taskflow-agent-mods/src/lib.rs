@@ -4,8 +4,10 @@ pub mod agent_rpc;
 pub mod bootstrap;
 pub mod git_workspace;
 pub mod heartbeat_reporter;
+pub mod ipc_sidecar;
 pub mod messages;
 pub mod metrics;
+pub mod pty_driver;
 pub mod session_supervisor;
 
 pub use agent_rpc::AgentRpcFactory;

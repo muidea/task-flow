@@ -1,28 +1,30 @@
-//! Canonical MQTT-valid EventHub topic names used by TaskFlow control & agent components.
+//! Canonical MQTT-valid EventHub topic names used by TaskFlow v2.0 control & agent components.
 
-// Control-plane topics
+// Control-plane node topics
 pub const CONTROL_NODES_REGISTER: &str = "control/nodes/register/v1";
 pub const CONTROL_NODES_PATCH: &str = "control/nodes/patch/v1";
 pub const CONTROL_NODES_HEARTBEAT: &str = "control/nodes/heartbeat/v1";
 pub const NODE_HEALTH_CHANGED: &str = "node/health/changed/v1";
 
-pub const CONTROL_TASKS_CREATE: &str = "control/tasks/create/v1";
-pub const CONTROL_TASKS_ACTION: &str = "control/tasks/action/v1";
-pub const CONTROL_TASKS_STATE_COMMIT: &str = "control/tasks/state/commit/v1";
-pub const CONTROL_TASKS_HANDOVER: &str = "control/tasks/handover/v1";
-pub const CONTROL_TASKS_DELETE: &str = "control/tasks/delete/v1";
-pub const CONTROL_TASKS_REPORT: &str = "control/tasks/report/v1";
+// Control-plane workspace, task & migration topics
+pub const CONTROL_WORKSPACES_ACTION: &str = "control/workspaces/action/v1";
+pub const CONTROL_WORKSPACES_STATE_COMMIT: &str = "control/workspaces/state/commit/v1";
+pub const CONTROL_WORKSPACES_HANDOVER: &str = "control/workspaces/handover/v1";
+pub const CONTROL_WORKSPACES_REPORT: &str = "control/workspaces/report/v1";
+pub const CONTROL_ITEMS_ACTION: &str = "control/items/action/v1";
+pub const CONTROL_PROPOSALS_SUBMIT: &str = "control/proposals/submit/v1";
 
-pub const TASK_PENDING: &str = "task/pending/v1";
+pub const WORKSPACE_SCHEDULABLE: &str = "workspace/schedulable/v1";
 pub const MIGRATION_EXECUTE: &str = "migration/execute/v1";
 pub const MIGRATION_GC: &str = "migration/gc/v1";
 
-// Agent topics
+// Agent workspace & runtime topics
 pub const AGENT_WORKSPACE_PREFETCH: &str = "agent/workspace/prefetch/v1";
+pub const AGENT_WORKSPACE_ACTIVATE: &str = "agent/workspace/activate/v1";
+pub const AGENT_WORKSPACE_QUIESCE: &str = "agent/workspace/quiesce/v1";
 pub const AGENT_WORKSPACE_GC: &str = "agent/workspace/gc/v1";
-pub const AGENT_TASK_ACTIVATE: &str = "agent/task/activate/v1";
-pub const AGENT_TASK_QUIESCE: &str = "agent/task/quiesce/v1";
-pub const AGENT_TASK_FENCED: &str = "agent/task/fenced/v1";
-pub const AGENT_TASK_ACTION: &str = "agent/task/action/v1";
-pub const AGENT_TASKS_SNAPSHOT: &str = "agent/tasks/snapshot/v1";
+pub const AGENT_WORKSPACE_FENCED: &str = "agent/workspace/fenced/v1";
+pub const AGENT_WORKSPACE_ACTION: &str = "agent/workspace/action/v1";
+pub const AGENT_WORKSPACE_ITEM_EXECUTE: &str = "agent/workspace/item/execute/v1";
+pub const AGENT_WORKSPACES_SNAPSHOT: &str = "agent/workspaces/snapshot/v1";
 pub const AGENT_HEARTBEAT_TRIGGER: &str = "agent/heartbeat/trigger/v1";

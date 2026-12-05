@@ -1,10 +1,10 @@
-use crate::model::{MigrationMode, TaskAction, TaskLifecycleStatus};
+use crate::model::*;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PrefetchRequest {
-    pub task_id: String,
+pub struct PrefetchWorkspaceRequest {
+    pub workspace_id: String,
     pub git_repo_url: String,
     pub source_branch: String,
     pub target_sha: String,
@@ -13,17 +13,21 @@ pub struct PrefetchRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PrefetchResponse {
-    pub task_id: String,
+pub struct PrefetchWorkspaceResponse {
+    pub workspace_id: String,
     pub fetched_sha: String,
     pub duration_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QuiesceTaskRequest {
-    pub task_id: String,
+pub struct QuiesceWorkspaceRequest {
+    pub workspace_id: String,
     pub epoch: i64,
     pub instance_token: String,
+    pub retention_policy: WorkspaceRetentionPolicy,
+    pub git_repo_url: String,
+    #[serde(default)]
+    pub scoped_git_token: Option<String>,
     #[serde(default = "default_quiesce_timeout")]
     pub timeout_sec: u64,
     #[serde(default)]
@@ -35,53 +39,103 @@ fn default_quiesce_timeout() -> u64 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QuiesceTaskResponse {
-    pub task_id: String,
+pub struct QuiesceWorkspaceResponse {
+    pub workspace_id: String,
     pub epoch: i64,
+    pub git_branch: String,
     pub final_commit_sha: String,
+    pub context_digest_sha256: String,
+    pub final_context_revision: i64,
     pub final_state_id: Option<String>,
-    pub state_seq: i64,
-    pub progress_pct: u8,
-    pub stage_name: String,
+    pub purged_ephemeral_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TaskRuntimeSpec {
+pub struct WorkspaceRuntimeSpec {
     pub name: String,
-    pub exec_type: String,
-    pub exec_command: String,
-    pub env_config: Value,
+    pub common_goal: String,
+    pub retention_policy: WorkspaceRetentionPolicy,
     pub git_repo_url: String,
     pub git_base_ref: String,
-    pub disk_quota_mb: i32,
+    pub disk_quota_mb: u64,
+    pub default_input_timeout: InteractionTimeoutPolicy,
+    pub allow_auto_plan_mutation: bool,
+    #[serde(default)]
+    pub active_task: Option<WorkTask>,
+    #[serde(default)]
+    pub active_item: Option<TaskItem>,
+    #[serde(default)]
+    pub completed_task_refs: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ActivateTaskRequest {
-    pub task_id: String,
+pub struct ActivateWorkspaceRequest {
+    pub workspace_id: String,
     pub new_epoch: i64,
     pub instance_token: String,
     pub checkout_sha: Option<String>,
+    pub expected_context_revision: Option<i64>,
+    pub expected_context_digest: Option<String>,
+    pub source_branch: Option<String>,
     pub mode: MigrationMode,
-    pub runtime_spec: TaskRuntimeSpec,
+    pub runtime_spec: WorkspaceRuntimeSpec,
     #[serde(default)]
     pub scoped_git_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ActivateTaskResponse {
-    pub task_id: String,
+pub struct ActivateWorkspaceResponse {
+    pub workspace_id: String,
     pub epoch: i64,
     pub git_branch: String,
     pub checked_out_sha: String,
-    pub status: TaskLifecycleStatus,
+    pub context_digest_sha256: String,
+    pub context_revision: i64,
+    pub status: WorkspaceStatus,
     pub pid: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecuteWorkspaceItemRequest {
+    pub epoch: i64,
+    pub instance_token: String,
+    pub task: WorkTask,
+    pub item: TaskItem,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecuteWorkspaceItemResponse {
+    pub workspace_id: String,
+    pub item_id: String,
+    pub status: TaskItemStatus,
+    pub pid: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentWorkspaceActionRequest {
+    pub epoch: i64,
+    pub instance_token: String,
+    pub action: WorkspaceAction,
+    #[serde(default)]
+    pub retention_policy: Option<WorkspaceRetentionPolicy>,
+    #[serde(default)]
+    pub git_repo_url: Option<String>,
+    #[serde(default)]
+    pub scoped_git_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentWorkspaceActionResponse {
+    pub workspace_id: String,
+    pub status: WorkspaceStatus,
+    pub commit_sha: Option<String>,
+    pub context_digest_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GcWorkspaceRequest {
-    pub task_id: String,
-    pub obsolete_epoch: i64,
+    pub workspace_id: String,
+    pub expected_epoch: i64,
     #[serde(default = "default_retain_secs")]
     pub retain_secs: u64,
 }
@@ -93,27 +147,20 @@ fn default_retain_secs() -> u64 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GcWorkspaceResponse {
     pub scheduled: bool,
-    pub task_id: String,
-    pub obsolete_epoch: i64,
+    pub workspace_id: String,
+    pub expected_epoch: i64,
+    #[serde(default)]
+    pub skipped_newer_epoch: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AgentTaskActionRequest {
-    pub task_id: String,
-    pub epoch: i64,
-    pub instance_token: String,
-    pub action: TaskAction,
-    #[serde(default)]
-    pub head_commit_sha: Option<String>,
-    #[serde(default)]
-    pub runtime_spec: Option<TaskRuntimeSpec>,
-    #[serde(default)]
+pub struct WorkspaceRecoveryContextResponse {
+    pub workspace_id: String,
+    pub assigned_node_id: Option<String>,
+    pub current_epoch: i64,
+    pub instance_token: Option<String>,
+    pub status: WorkspaceStatus,
+    pub git_repo_url: String,
+    pub git_base_ref: String,
     pub scoped_git_token: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AgentTaskActionResponse {
-    pub task_id: String,
-    pub status: TaskLifecycleStatus,
-    pub commit_sha: Option<String>,
 }

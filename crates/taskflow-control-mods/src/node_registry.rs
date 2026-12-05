@@ -1,12 +1,15 @@
-use crate::messages::{
-    MigrationGcMsg, NodeHealthChangedEvent, NodeHeartbeatMsg, NodePatchMsg, NodeRegisterMsg,
-    extract_payload, reply_result,
+use crate::{
+    builtin_git::BuiltinGitService,
+    messages::{
+        MigrationGcMsg, NodeHealthChangedEvent, NodeHeartbeatMsg, NodePatchMsg, NodeRegisterMsg,
+        extract_payload, reply_result,
+    },
 };
 use modorch::{prelude::*, *};
 use serde::Deserialize;
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 use taskflow_proto::{
-    NodeAdminStatus, NodeHealthStatus, QuiesceTaskRequest, TaskLifecycleStatus,
+    GitRepoSource, NodeAdminStatus, NodeHealthStatus, QuiesceWorkspaceRequest, WorkspaceStatus,
     topics::{
         CONTROL_NODES_HEARTBEAT, CONTROL_NODES_PATCH, CONTROL_NODES_REGISTER, MIGRATION_GC,
         NODE_HEALTH_CHANGED,
@@ -22,6 +25,10 @@ pub struct NodeRegistryConfig {
     pub suspect_after_secs: i64,
     #[serde(default = "default_unreachable_secs")]
     pub unreachable_after_secs: i64,
+    #[serde(default)]
+    pub cluster_token: String,
+    #[serde(default)]
+    pub control_advertise_url: Option<String>,
 }
 
 fn default_sweep_secs() -> u64 {
@@ -40,6 +47,8 @@ impl Default for NodeRegistryConfig {
             health_sweep_interval_secs: default_sweep_secs(),
             suspect_after_secs: default_suspect_secs(),
             unreachable_after_secs: default_unreachable_secs(),
+            cluster_token: String::new(),
+            control_advertise_url: None,
         }
     }
 }
@@ -47,6 +56,7 @@ impl Default for NodeRegistryConfig {
 pub fn node_registry_descriptor() -> ComponentDescriptor {
     let mut desc = ComponentDescriptor::new(ComponentRef::module("node-registry"));
     desc.requires = vec![ComponentRef::initiator("storage")];
+    desc.optional = vec![ComponentRef::initiator("builtin-git")];
     desc.execution = ExecutionPolicy::Partitioned {
         shards: NonZeroUsize::new(16).expect("non-zero"),
     };
@@ -90,6 +100,7 @@ impl ModuleFactory for NodeRegistryFactory {
         Ok(Box::new(NodeRegistryModule {
             config: cfg,
             repo_handle: None,
+            git_handle: None,
             tasks: None,
             sweep_timer: None,
             http: reqwest::Client::builder()
@@ -104,6 +115,7 @@ impl ModuleFactory for NodeRegistryFactory {
 pub struct NodeRegistryModule {
     config: NodeRegistryConfig,
     repo_handle: Option<ServiceHandle<TaskFlowRepo>>,
+    git_handle: Option<ServiceHandle<BuiltinGitService>>,
     tasks: Option<TaskScheduler>,
     sweep_timer: Option<TimerHandle>,
     http: reqwest::Client,
@@ -116,6 +128,10 @@ impl Lifecycle for NodeRegistryModule {
             .services
             .get::<TaskFlowRepo>(&ComponentRef::initiator("storage"), "repo")?;
         self.repo_handle = Some(repo);
+        self.git_handle = ctx
+            .services
+            .get::<BuiltinGitService>(&ComponentRef::initiator("builtin-git"), "builtin-git")
+            .ok();
         self.tasks = Some(ctx.tasks.clone());
         Ok(())
     }
@@ -185,6 +201,7 @@ impl Lifecycle for NodeRegistryModule {
 
     async fn teardown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
         self.repo_handle.take();
+        self.git_handle.take();
         self.tasks.take();
         Ok(())
     }
@@ -205,14 +222,18 @@ impl Module for NodeRegistryModule {
             .clone()
             .ok_or_else(|| FrameworkError::ServiceUnavailable("scheduler missing".into()))?;
         let http = self.http.clone();
+        let cfg = self.config.clone();
+        let git_handle = self.git_handle.clone();
         let target = ComponentRef::module("node-registry");
         Ok(Some(HandlerRegistration::Partitioned {
             shards: NonZeroUsize::new(16).expect("non-zero"),
             factory: Box::new(move |_shard| {
                 Ok(Box::new(NodeRegistryHandler {
                     repo_handle: repo_handle.clone(),
+                    git_handle: git_handle.clone(),
                     tasks: tasks.clone(),
                     http: http.clone(),
+                    config: cfg.clone(),
                 }) as Box<dyn SerialHandler>)
             }),
             subscriptions: vec![
@@ -226,8 +247,10 @@ impl Module for NodeRegistryModule {
 
 struct NodeRegistryHandler {
     repo_handle: ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<ServiceHandle<BuiltinGitService>>,
     tasks: TaskScheduler,
     http: reqwest::Client,
+    config: NodeRegistryConfig,
 }
 
 #[async_trait]
@@ -258,48 +281,92 @@ impl SerialHandler for NodeRegistryHandler {
             CONTROL_NODES_PATCH => {
                 let msg = extract_payload::<NodePatchMsg>(&message)?;
                 let res = lease
-                    .patch_node_returning_active_tasks(&msg.node_id, msg.req.clone())
+                    .patch_node_returning_active_workspaces(&msg.node_id, msg.req.clone())
                     .await;
                 match res {
-                    Ok((view, active_tasks)) => {
+                    Ok((view, active_workspaces)) => {
                         if view.node.admin_status == NodeAdminStatus::Offline
-                            && !active_tasks.is_empty()
+                            && !active_workspaces.is_empty()
                         {
                             let ep = view.node.endpoint.trim_end_matches('/').to_string();
                             let reachable = !ep.starts_with("sim://")
                                 && view.node.health_status != NodeHealthStatus::Unreachable;
                             let repo_handle = self.repo_handle.clone();
+                            let git_handle = self.git_handle.clone();
                             let http = self.http.clone();
+                            let cfg = self.config.clone();
+                            let offline_node_id = view.node.node_id.clone();
                             let _ = self.tasks.spawn(move |_cancel| async move {
                                 let Ok(lease) = repo_handle.acquire() else {
                                     return Ok(());
                                 };
-                                for task in active_tasks {
+                                for ws in active_workspaces {
                                     if reachable {
-                                        let q_req = QuiesceTaskRequest {
-                                            task_id: task.task_id.clone(),
-                                            epoch: task.current_epoch,
-                                            instance_token: task
+                                        let (repo_url, tok) = match &ws.git_source {
+                                            GitRepoSource::BuiltinManaged { .. } => {
+                                                if let Some(ref gh) = git_handle {
+                                                    if let Ok(gl) = gh.acquire() {
+                                                        let url = gl.resolve_git_repo_url(
+                                                            &ws.workspace_id,
+                                                            cfg.control_advertise_url.as_deref(),
+                                                            &ep,
+                                                        );
+                                                        let tok = gl
+                                                            .issue_scoped_token(
+                                                                &ws.workspace_id,
+                                                                &offline_node_id,
+                                                                ws.current_epoch,
+                                                                Some(300),
+                                                            )
+                                                            .await;
+                                                        (url, Some(tok))
+                                                    } else {
+                                                        (String::new(), None)
+                                                    }
+                                                } else {
+                                                    (String::new(), None)
+                                                }
+                                            }
+                                            GitRepoSource::External { repo_url, .. } => {
+                                                (repo_url.clone(), None)
+                                            }
+                                        };
+                                        let q_req = QuiesceWorkspaceRequest {
+                                            workspace_id: ws.workspace_id.clone(),
+                                            epoch: ws.current_epoch,
+                                            instance_token: ws
                                                 .instance_token
                                                 .clone()
                                                 .unwrap_or_default(),
+                                            retention_policy: ws.retention_policy.clone(),
+                                            git_repo_url: repo_url,
+                                            scoped_git_token: tok,
                                             timeout_sec: 15,
                                             reason: Some("node set to OFFLINE".into()),
                                         };
-                                        let url = format!("{ep}/agent/v1/tasks/quiesce");
-                                        if let Err(err) = http.post(&url).json(&q_req).send().await
-                                        {
+                                        let url = format!(
+                                            "{ep}/agent/v1/workspaces/{}/quiesce",
+                                            ws.workspace_id
+                                        );
+                                        let mut builder = http.post(&url).json(&q_req);
+                                        if !cfg.cluster_token.trim().is_empty() {
+                                            builder = builder.header(
+                                                "X-TaskFlow-Cluster-Token",
+                                                cfg.cluster_token.trim(),
+                                            );
+                                        }
+                                        if let Err(err) = builder.send().await {
                                             tracing::warn!(
-                                                task_id = %task.task_id,
+                                                workspace_id = %ws.workspace_id,
                                                 error = %err,
                                                 "graceful quiesce on node OFFLINE failed"
                                             );
                                         }
                                     }
                                     let _ = lease
-                                        .set_task_status(
-                                            &task.task_id,
-                                            TaskLifecycleStatus::Paused,
+                                        .set_workspace_status(
+                                            &ws.workspace_id,
+                                            WorkspaceStatus::Paused,
                                             Some("hosted node set to OFFLINE"),
                                         )
                                         .await;

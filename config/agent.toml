@@ -6,6 +6,7 @@ enabled = true
 
 [initiators.git-workspace.config]
 workspace_root = "./data/workspaces/node-01"
+# scratch_root = "./data/scratch/node-01"
 git_user_name = "TaskFlow Agent"
 git_user_email = "taskflow-agent@localhost"
 
@@ -31,12 +32,14 @@ control_url = "http://127.0.0.1:8080"
 interval_secs = 5
 auto_register = true
 workspace_root = "./data/workspaces/node-01"
+# cluster_token = ""
 
 [modules.agent-rpc]
 enabled = true
 
 [modules.agent-rpc.config]
 listen_addr = "0.0.0.0:8081"
+# cluster_token = ""
 
 [messaging]
 default_queue_capacity = 128

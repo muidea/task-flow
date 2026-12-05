@@ -2,9 +2,10 @@ use modorch::{FrameworkError, MessageEnvelope};
 use serde_json::Value;
 use std::sync::{Arc, RwLock};
 use taskflow_proto::{
-    CommitTaskStateRequest, CreateNodeRequest, CreateTaskRequest, MigrateTaskRequest,
-    ModorchRuntimeSummary, NodeHealthStatus, NodeHeartbeatRequest, PatchNodeRequest,
-    ReportTaskStatusRequest, TaskActionRequest, TaskFlowError, TaskFlowResult, TaskLifecycleStatus,
+    CommitWorkspaceStateRequest, CreateNodeRequest, CreateWorkspaceRequest,
+    MigrateWorkspaceRequest, ModorchRuntimeSummary, NodeHealthStatus, NodeHeartbeatRequest,
+    PatchNodeRequest, PendingInteraction, ReportWorkspaceStatusRequest, TaskFlowError,
+    TaskFlowResult, TaskItemActionRequest, WorkspaceActionRequest, WorkspaceStatus,
 };
 use taskflow_storage::CompletedMigrationGc;
 
@@ -31,55 +32,70 @@ pub struct NodeHealthChangedEvent {
 }
 
 #[derive(Debug, Clone)]
-pub struct TaskCreateMsg {
-    pub req: CreateTaskRequest,
+pub struct WorkspaceCreateMsg {
+    pub req: CreateWorkspaceRequest,
     pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Clone)]
-pub struct TaskActionMsg {
-    pub task_id: String,
-    pub req: TaskActionRequest,
+pub struct WorkspaceActionMsg {
+    pub workspace_id: String,
+    pub req: WorkspaceActionRequest,
 }
 
 #[derive(Debug, Clone)]
-pub struct TaskStateCommitMsg {
-    pub task_id: String,
-    pub req: CommitTaskStateRequest,
+pub struct TaskItemActionMsg {
+    pub item_id: String,
+    pub req: TaskItemActionRequest,
 }
 
 #[derive(Debug, Clone)]
-pub struct TaskHandoverMsg {
-    pub task_id: String,
+pub struct WorkspaceStateCommitMsg {
+    pub workspace_id: String,
+    pub req: CommitWorkspaceStateRequest,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceHandoverMsg {
+    pub workspace_id: String,
     pub order_id: String,
     pub target_node_id: Option<String>,
-    pub target_status: TaskLifecycleStatus,
-    pub reset_progress: bool,
+    pub target_status: WorkspaceStatus,
 }
 
 #[derive(Debug, Clone)]
-pub struct TaskDeleteMsg {
-    pub task_id: String,
+pub struct WorkspaceDeleteMsg {
+    pub workspace_id: String,
 }
 
 #[derive(Debug, Clone)]
-pub struct TaskReportMsg {
-    pub task_id: String,
-    pub req: ReportTaskStatusRequest,
+pub struct WorkspaceReportMsg {
+    pub workspace_id: String,
+    pub req: ReportWorkspaceStatusRequest,
 }
 
 #[derive(Debug, Clone)]
-pub struct TaskPendingEvent {
-    pub task_id: String,
-    pub required_slots: i32,
-    pub disk_quota_mb: i32,
-    pub affinity_tags: Vec<String>,
+pub struct WorkspaceProposalsMsg {
+    pub workspace_id: String,
+    pub epoch: i64,
+    pub instance_token: String,
+    pub interaction: PendingInteraction,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceDispatchNextMsg {
+    pub workspace_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceSchedulableEvent {
+    pub workspace_id: String,
 }
 
 #[derive(Debug, Clone)]
 pub struct MigrationExecuteMsg {
-    pub task_id: String,
-    pub req: MigrateTaskRequest,
+    pub workspace_id: String,
+    pub req: MigrateWorkspaceRequest,
 }
 
 #[derive(Debug, Clone)]
@@ -164,15 +180,19 @@ pub fn decode_reply<T: serde::de::DeserializeOwned>(reply: Arc<Value>) -> TaskFl
             .unwrap_or("unknown error")
             .to_string();
         Err(match code {
+            "ERR_UNAUTHORIZED" => TaskFlowError::Unauthorized(msg),
             "ERR_EPOCH_FENCED" => TaskFlowError::EpochFenced(msg),
             "ERR_MIGRATION_IN_PROGRESS" => TaskFlowError::MigrationInProgress(msg),
             "ERR_NODE_NOT_SCHEDULABLE" => TaskFlowError::NodeNotSchedulable(msg),
+            "ERR_CROSS_OS_INCOMPATIBLE" => TaskFlowError::CrossOsIncompatible(msg),
             "ERR_INSUFFICIENT_SLOTS" => TaskFlowError::InsufficientSlots(msg),
             "ERR_INSUFFICIENT_DISK" => TaskFlowError::InsufficientDisk(msg),
+            "ERR_DIGEST_MISMATCH" => TaskFlowError::DigestMismatch(msg),
             "ERR_GIT_SYNC_FAILED" => TaskFlowError::GitSyncFailed(msg),
             "ERR_NOT_FOUND" => TaskFlowError::NotFound(msg),
             "ERR_CONFLICT" => TaskFlowError::Conflict(msg),
             "ERR_INVALID_REQUEST" => TaskFlowError::InvalidRequest(msg),
+            "ERR_NODE_BUSY" => TaskFlowError::NodeBusy(msg),
             _ => TaskFlowError::Internal(msg),
         })
     }

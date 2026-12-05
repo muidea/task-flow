@@ -1,18 +1,22 @@
 use crate::messages::{WorkspaceGcMsg, WorkspacePrefetchMsg, reply_result};
 use chrono::Utc;
+use globset::{Glob, GlobSet, GlobSetBuilder};
 use modorch::{prelude::*, *};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
+    fs,
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
 use taskflow_proto::{
-    CommitReason, GcWorkspaceResponse, MigrationMode, PrefetchRequest, PrefetchResponse,
-    TaskFlowError, TaskFlowResult, WorkspaceStateFile,
+    ActivateWorkspaceRequest, ActiveExecutionContext, CommitReason, GcWorkspaceResponse,
+    MigrationMode, PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, TaskFlowError,
+    TaskFlowResult, WorkspaceContextFile, WorkspaceRetentionPolicy,
     topics::{AGENT_WORKSPACE_GC, AGENT_WORKSPACE_PREFETCH},
 };
 use tokio::{process::Command, sync::Mutex};
@@ -21,6 +25,8 @@ use tokio::{process::Command, sync::Mutex};
 pub struct GitWorkspaceConfig {
     #[serde(default = "default_workspace_root")]
     pub workspace_root: String,
+    #[serde(default)]
+    pub scratch_root: Option<String>,
     #[serde(default = "default_git_user_name")]
     pub git_user_name: String,
     #[serde(default = "default_git_user_email")]
@@ -41,6 +47,7 @@ impl Default for GitWorkspaceConfig {
     fn default() -> Self {
         Self {
             workspace_root: default_workspace_root(),
+            scratch_root: None,
             git_user_name: default_git_user_name(),
             git_user_email: default_git_user_email(),
         }
@@ -48,26 +55,305 @@ impl Default for GitWorkspaceConfig {
 }
 
 #[derive(Debug, Clone)]
-pub struct CheckoutOutput {
+pub struct CheckoutWorkspaceOutput {
     pub workspace_dir: PathBuf,
     pub git_branch: String,
     pub checked_out_sha: String,
-    pub existing_state: Option<WorkspaceStateFile>,
+    pub context_digest_sha256: String,
+    pub context_file: WorkspaceContextFile,
 }
 
 #[derive(Debug, Clone)]
-pub struct CommitPushOutput {
+pub struct CheckpointPushOutput {
     pub git_branch: String,
     pub git_commit_sha: String,
+    pub context_digest_sha256: String,
+    pub context_file: WorkspaceContextFile,
+    pub purged_ephemeral_count: u64,
     pub workspace_stats: Value,
-    pub state_file: WorkspaceStateFile,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SanitizeStats {
+    pub purged_ephemeral_count: u64,
+    pub retained_files_hashes: BTreeMap<String, String>,
+    pub retained_total_bytes: u64,
+}
+
+pub struct WorkspaceSanitizer;
+
+impl WorkspaceSanitizer {
+    pub fn enforce(dir: &Path, policy: &WorkspaceRetentionPolicy) -> TaskFlowResult<SanitizeStats> {
+        let (allow_set, deny_set, max_file_size, total_max_bytes, max_file_count) = match policy {
+            WorkspaceRetentionPolicy::ContextOnly => (None, GlobSet::empty(), None, None, None),
+            WorkspaceRetentionPolicy::GoalDeclaredFiles {
+                allow_globs,
+                deny_globs,
+                max_file_size_bytes,
+                total_max_bytes,
+                max_file_count,
+            } => {
+                let allow = build_glob_set(allow_globs)?;
+                let deny = build_glob_set(deny_globs)?;
+                (
+                    Some(allow),
+                    deny,
+                    *max_file_size_bytes,
+                    *total_max_bytes,
+                    *max_file_count,
+                )
+            }
+        };
+
+        let mut stats = SanitizeStats::default();
+        let mut retained_count: u32 = 0;
+
+        Self::scan_and_purge(
+            dir,
+            dir,
+            allow_set.as_ref(),
+            &deny_set,
+            max_file_size,
+            total_max_bytes,
+            max_file_count,
+            &mut retained_count,
+            &mut stats,
+        )?;
+
+        Ok(stats)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_and_purge(
+        root: &Path,
+        curr: &Path,
+        allow_set: Option<&GlobSet>,
+        deny_set: &GlobSet,
+        max_file_size: Option<u64>,
+        total_max_bytes: Option<u64>,
+        max_file_count: Option<u32>,
+        retained_count: &mut u32,
+        stats: &mut SanitizeStats,
+    ) -> TaskFlowResult<()> {
+        let entries = fs::read_dir(curr)
+            .map_err(|e| TaskFlowError::GitSyncFailed(format!("read dir {:?}: {e}", curr)))?;
+
+        for entry in entries {
+            let entry = entry.map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| TaskFlowError::GitSyncFailed(format!("stat {:?}: {e}", path)))?;
+
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+
+            if rel == ".git" || rel.starts_with(".git/") {
+                continue;
+            }
+
+            // Never permit symlinks inside Workspace (security boundary against host leakage).
+            if meta.file_type().is_symlink() {
+                remove_symlink_or_entry(&path)?;
+                stats.purged_ephemeral_count += 1;
+                continue;
+            }
+
+            if meta.is_dir() {
+                Self::scan_and_purge(
+                    root,
+                    &path,
+                    allow_set,
+                    deny_set,
+                    max_file_size,
+                    total_max_bytes,
+                    max_file_count,
+                    retained_count,
+                    stats,
+                )?;
+                if rel != ".taskflow"
+                    && !rel.starts_with(".taskflow/")
+                    && fs::read_dir(&path).is_ok_and(|mut it| it.next().is_none())
+                {
+                    let _ = fs::remove_dir(&path);
+                }
+                continue;
+            }
+
+            if rel == ".gitignore" || is_allowed_taskflow_file(&rel) {
+                continue;
+            }
+            if rel.starts_with(".taskflow/") {
+                // Unknown stray file under .taskflow/ gets purged.
+                let _ = fs::remove_file(&path);
+                stats.purged_ephemeral_count += 1;
+                continue;
+            }
+
+            let keep = match allow_set {
+                None => false,
+                Some(allow) => !deny_set.is_match(&rel) && allow.is_match(&rel),
+            };
+            if !keep {
+                fs::remove_file(&path).map_err(|e| {
+                    TaskFlowError::GitSyncFailed(format!("purge ephemeral file '{rel}': {e}"))
+                })?;
+                stats.purged_ephemeral_count += 1;
+                continue;
+            }
+
+            let size = meta.len();
+            if let Some(limit) = max_file_size {
+                if size > limit {
+                    return Err(TaskFlowError::InsufficientDisk(format!(
+                        "retained file '{rel}' ({size} bytes) exceeds max_file_size_bytes ({limit})"
+                    )));
+                }
+            }
+            *retained_count += 1;
+            if let Some(max_cnt) = max_file_count {
+                if *retained_count > max_cnt {
+                    return Err(TaskFlowError::InsufficientDisk(format!(
+                        "retained file count exceeds max_file_count ({max_cnt})"
+                    )));
+                }
+            }
+            stats.retained_total_bytes = stats.retained_total_bytes.saturating_add(size);
+            if let Some(max_tot) = total_max_bytes {
+                if stats.retained_total_bytes > max_tot {
+                    return Err(TaskFlowError::InsufficientDisk(format!(
+                        "retained total bytes ({}) exceeds total_max_bytes ({max_tot})",
+                        stats.retained_total_bytes
+                    )));
+                }
+            }
+
+            let bytes = fs::read(&path)
+                .map_err(|e| TaskFlowError::GitSyncFailed(format!("read retained '{rel}': {e}")))?;
+            stats.retained_files_hashes.insert(rel, sha256_hex(&bytes));
+        }
+
+        Ok(())
+    }
+}
+
+fn is_allowed_taskflow_file(rel: &str) -> bool {
+    rel == ".taskflow/context.json"
+        || rel == ".taskflow/runtime_state.json"
+        || rel == ".taskflow/runtime_epoch"
+        || (rel.starts_with(".taskflow/outcomes/") && rel.ends_with(".json"))
+}
+
+fn remove_symlink_or_entry(path: &Path) -> TaskFlowResult<()> {
+    if fs::remove_file(path).is_err() {
+        fs::remove_dir_all(path)
+            .map_err(|e| TaskFlowError::GitSyncFailed(format!("remove symlink {:?}: {e}", path)))?;
+    }
+    Ok(())
+}
+
+fn build_glob_set(patterns: &[String]) -> TaskFlowResult<GlobSet> {
+    let mut builder = GlobSetBuilder::new();
+    for raw in patterns {
+        let p = raw.trim();
+        if p.is_empty()
+            || p.starts_with('/')
+            || p.starts_with('\\')
+            || p.contains("..")
+            || p.chars().nth(1) == Some(':')
+        {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "unsafe or empty retention glob '{raw}'"
+            )));
+        }
+        let glob = Glob::new(p).map_err(|e| {
+            TaskFlowError::InvalidRequest(format!("invalid retention glob '{raw}': {e}"))
+        })?;
+        builder.add(glob);
+    }
+    builder
+        .build()
+        .map_err(|e| TaskFlowError::InvalidRequest(format!("compile globset failed: {e}")))
+}
+
+/// Deterministic cross-OS SHA-256 digest over `.taskflow/` authoritative files + retained goal files.
+/// Excludes `.git/`, `.taskflow/runtime_state.json`, and `.taskflow/runtime_epoch`.
+pub fn compute_context_digest(dir: &Path) -> TaskFlowResult<String> {
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    collect_digest_files(dir, dir, &mut entries)?;
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut hasher = Sha256::new();
+    for (rel, path) in entries {
+        let bytes = fs::read(&path)
+            .map_err(|e| TaskFlowError::GitSyncFailed(format!("hash file '{rel}': {e}")))?;
+        hasher.update(rel.as_bytes());
+        hasher.update([0u8]);
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update([0u8]);
+        hasher.update(&bytes);
+    }
+    Ok(hex_encode_bytes(&hasher.finalize()))
+}
+
+fn collect_digest_files(
+    root: &Path,
+    curr: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> TaskFlowResult<()> {
+    let rd = fs::read_dir(curr)
+        .map_err(|e| TaskFlowError::GitSyncFailed(format!("read dir {:?}: {e}", curr)))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| TaskFlowError::GitSyncFailed(format!("stat {:?}: {e}", path)))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(root)
+            .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == ".git"
+            || rel.starts_with(".git/")
+            || rel == ".taskflow/runtime_state.json"
+            || rel == ".taskflow/runtime_epoch"
+        {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_digest_files(root, &path, out)?;
+        } else {
+            out.push((rel, path));
+        }
+    }
+    Ok(())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex_encode_bytes(&Sha256::digest(bytes))
+}
+
+fn hex_encode_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
 }
 
 pub struct GitWorkspaceService {
     workspace_root: PathBuf,
+    scratch_root: PathBuf,
     git_user_name: String,
     git_user_email: String,
-    task_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    workspace_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 fn normalize_workspace_path(path: PathBuf) -> PathBuf {
@@ -93,11 +379,23 @@ impl GitWorkspaceService {
         } else {
             raw_root
         });
+        let scratch_root = match cfg.scratch_root.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(s) => {
+                let p = PathBuf::from(s);
+                if p.is_absolute() {
+                    normalize_workspace_path(p)
+                } else {
+                    workspace_root.join(p)
+                }
+            }
+            None => workspace_root.join(".scratch"),
+        };
         Self {
             workspace_root,
+            scratch_root,
             git_user_name: cfg.git_user_name.clone(),
             git_user_email: cfg.git_user_email.clone(),
-            task_locks: Mutex::new(HashMap::new()),
+            workspace_locks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -105,36 +403,55 @@ impl GitWorkspaceService {
         &self.workspace_root
     }
 
-    pub fn epoch_dir(&self, task_id: &str, epoch: i64) -> PathBuf {
-        self.workspace_root
-            .join(task_id)
-            .join(format!("epoch-{epoch}"))
+    pub fn scratch_root(&self) -> &Path {
+        &self.scratch_root
     }
 
-    fn cache_dir(&self, task_id: &str) -> PathBuf {
-        self.workspace_root.join(".cache").join(task_id)
+    pub fn active_dir(&self, workspace_id: &str) -> PathBuf {
+        self.workspace_root.join("active").join(workspace_id)
     }
 
-    async fn lock_for_task(&self, task_id: &str) -> Arc<Mutex<()>> {
-        let mut map = self.task_locks.lock().await;
-        map.entry(task_id.to_string())
+    pub fn cache_dir(&self, workspace_id: &str) -> PathBuf {
+        self.workspace_root.join(".cache").join(workspace_id)
+    }
+
+    pub fn scratch_attempt_dir(&self, workspace_id: &str, item_id: &str, attempt: u32) -> PathBuf {
+        self.scratch_root
+            .join("runs")
+            .join(workspace_id)
+            .join(item_id)
+            .join(format!("attempt-{attempt}"))
+    }
+
+    async fn lock_for_workspace(&self, workspace_id: &str) -> Arc<Mutex<()>> {
+        let mut map = self.workspace_locks.lock().await;
+        map.entry(workspace_id.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
     }
 
     fn git_auth_env(git_repo_url: &str, token: Option<&str>) -> Vec<(&'static str, String)> {
+        let mut envs = Vec::new();
+        let is_loopback = git_repo_url.contains("://127.0.0.1")
+            || git_repo_url.contains("://localhost")
+            || git_repo_url.contains("://[::1]");
         if let Some(tok) = token {
             if !tok.is_empty()
                 && (git_repo_url.starts_with("http://") || git_repo_url.starts_with("https://"))
             {
-                return vec![
-                    ("GIT_CONFIG_COUNT", "1".to_string()),
-                    ("GIT_CONFIG_KEY_0", "http.extraheader".to_string()),
-                    ("GIT_CONFIG_VALUE_0", format!("Authorization: Bearer {tok}")),
-                ];
+                envs.push(("GIT_CONFIG_COUNT", "1".to_string()));
+                envs.push(("GIT_CONFIG_KEY_0", "http.extraheader".to_string()));
+                envs.push(("GIT_CONFIG_VALUE_0", format!("Authorization: Bearer {tok}")));
+                envs.push(("NO_PROXY", "*".to_string()));
+                envs.push(("no_proxy", "*".to_string()));
+                return envs;
             }
         }
-        Vec::new()
+        if is_loopback {
+            envs.push(("NO_PROXY", "*".to_string()));
+            envs.push(("no_proxy", "*".to_string()));
+        }
+        envs
     }
 
     async fn run_git(
@@ -144,7 +461,9 @@ impl GitWorkspaceService {
         args: &[&str],
     ) -> TaskFlowResult<String> {
         let mut cmd = Command::new("git");
-        cmd.current_dir(cwd);
+        cmd.current_dir(cwd)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never");
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
@@ -165,12 +484,15 @@ impl GitWorkspaceService {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 
-    pub async fn prefetch(&self, req: &PrefetchRequest) -> TaskFlowResult<PrefetchResponse> {
+    pub async fn prefetch(
+        &self,
+        req: &PrefetchWorkspaceRequest,
+    ) -> TaskFlowResult<PrefetchWorkspaceResponse> {
         let started = Instant::now();
-        let lock = self.lock_for_task(&req.task_id).await;
+        let lock = self.lock_for_workspace(&req.workspace_id).await;
         let _guard = lock.lock().await;
 
-        let cache = self.cache_dir(&req.task_id);
+        let cache = self.cache_dir(&req.workspace_id);
         tokio::fs::create_dir_all(&cache)
             .await
             .map_err(|e| TaskFlowError::GitSyncFailed(format!("create cache dir failed: {e}")))?;
@@ -188,7 +510,6 @@ impl GitWorkspaceService {
             "refs/heads/{}:refs/heads/{}",
             req.source_branch, req.source_branch
         );
-        // Try partial clone blobless fetch first per design Section 5.2, fall back to full fetch.
         if self
             .run_git(
                 &cache,
@@ -206,42 +527,37 @@ impl GitWorkspaceService {
             .await
             .unwrap_or_else(|_| req.target_sha.clone());
 
-        Ok(PrefetchResponse {
-            task_id: req.task_id.clone(),
+        Ok(PrefetchWorkspaceResponse {
+            workspace_id: req.workspace_id.clone(),
             fetched_sha: sha,
             duration_ms: started.elapsed().as_millis() as u64,
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn checkout(
+    pub async fn activate_workspace(
         &self,
-        task_id: &str,
-        git_repo_url: &str,
-        new_epoch: i64,
-        checkout_sha: Option<&str>,
-        git_base_ref: &str,
-        mode: MigrationMode,
-        scoped_git_token: Option<&str>,
-    ) -> TaskFlowResult<CheckoutOutput> {
-        let lock = self.lock_for_task(task_id).await;
+        req: &ActivateWorkspaceRequest,
+    ) -> TaskFlowResult<CheckoutWorkspaceOutput> {
+        let lock = self.lock_for_workspace(&req.workspace_id).await;
         let _guard = lock.lock().await;
 
-        let dir = self.epoch_dir(task_id, new_epoch);
+        let dir = self.active_dir(&req.workspace_id);
+        // Clean previous epoch leftovers on this fixed path before fresh checkout.
         if dir.exists() {
             tokio::fs::remove_dir_all(&dir).await.map_err(|e| {
-                TaskFlowError::GitSyncFailed(format!("clean existing epoch dir failed: {e}"))
+                TaskFlowError::GitSyncFailed(format!("clean fixed active dir failed: {e}"))
             })?;
         }
         tokio::fs::create_dir_all(&dir)
             .await
-            .map_err(|e| TaskFlowError::GitSyncFailed(format!("create epoch dir failed: {e}")))?;
+            .map_err(|e| TaskFlowError::GitSyncFailed(format!("create active dir failed: {e}")))?;
 
-        let auth = Self::git_auth_env(git_repo_url, scoped_git_token);
+        let repo_url = &req.runtime_spec.git_repo_url;
+        let auth = Self::git_auth_env(repo_url, req.scoped_git_token.as_deref());
         let dir_str = dir.to_string_lossy().to_string();
-        let cache = self.cache_dir(task_id);
+        let cache = self.cache_dir(&req.workspace_id);
 
-        if cache.join("HEAD").exists() && mode != MigrationMode::ColdRestart {
+        if cache.join("HEAD").exists() && req.mode != MigrationMode::ColdTakeover {
             let cache_str = cache.to_string_lossy().to_string();
             let _ = self
                 .run_git(
@@ -251,7 +567,7 @@ impl GitWorkspaceService {
                         "clone",
                         "--reference-if-able",
                         &cache_str,
-                        git_repo_url,
+                        repo_url,
                         &dir_str,
                     ],
                 )
@@ -259,73 +575,161 @@ impl GitWorkspaceService {
         }
         if !dir.join(".git").exists() {
             let parent = dir.parent().unwrap_or(&self.workspace_root);
-            self.run_git(parent, &auth, &["clone", git_repo_url, &dir_str])
+            self.run_git(parent, &auth, &["clone", repo_url, &dir_str])
                 .await?;
         }
 
+        // Enforce deterministic line endings across Windows & Linux/WSL.
+        self.run_git(&dir, &[], &["config", "core.autocrlf", "false"])
+            .await?;
+        self.run_git(&dir, &[], &["config", "core.quotepath", "false"])
+            .await?;
         self.run_git(&dir, &[], &["config", "user.name", &self.git_user_name])
             .await?;
         self.run_git(&dir, &[], &["config", "user.email", &self.git_user_email])
             .await?;
 
-        let branch = format!("task/{task_id}/epoch-{new_epoch}");
-        if mode != MigrationMode::ColdRestart {
-            if let Some(sha) = checkout_sha.filter(|s| !s.is_empty()) {
-                // Fetch all task epoch branches and tags in case commit is on an epoch branch.
+        let branch = format!("ws/{}/epoch-{}", req.workspace_id, req.new_epoch);
+        let has_sealed_commit = req.checkout_sha.as_deref().is_some_and(|s| !s.is_empty());
+
+        if has_sealed_commit {
+            let sha = req.checkout_sha.as_deref().unwrap();
+            let _ = self
+                .run_git(
+                    &dir,
+                    &auth,
+                    &["fetch", "origin", "+refs/heads/*:refs/remotes/origin/*"],
+                )
+                .await;
+            if let Some(ref src_branch) = req.source_branch {
+                let refspec = format!("refs/heads/{src_branch}:refs/remotes/origin/{src_branch}");
                 let _ = self
-                    .run_git(
-                        &dir,
-                        &auth,
-                        &["fetch", "origin", "+refs/heads/*:refs/remotes/origin/*"],
-                    )
+                    .run_git(&dir, &auth, &["fetch", "origin", &refspec])
                     .await;
-                self.run_git(&dir, &[], &["checkout", "-B", &branch, sha])
-                    .await?;
-            } else {
-                let target_ref = format!("origin/{git_base_ref}");
-                if self
-                    .run_git(&dir, &[], &["checkout", "-B", &branch, &target_ref])
-                    .await
-                    .is_err()
-                {
-                    self.run_git(&dir, &[], &["checkout", "-B", &branch, git_base_ref])
-                        .await?;
-                }
             }
+            self.run_git(&dir, &[], &["checkout", "-B", &branch, sha])
+                .await?;
         } else {
-            let target_ref = format!("origin/{git_base_ref}");
+            let base_ref = &req.runtime_spec.git_base_ref;
+            let origin_ref = format!("origin/{base_ref}");
             if self
-                .run_git(&dir, &[], &["checkout", "-B", &branch, &target_ref])
+                .run_git(&dir, &[], &["checkout", "-B", &branch, &origin_ref])
                 .await
                 .is_err()
+                && self
+                    .run_git(&dir, &[], &["checkout", "-B", &branch, base_ref])
+                    .await
+                    .is_err()
             {
-                self.run_git(&dir, &[], &["checkout", "-B", &branch, git_base_ref])
+                // Empty initial repository: ensure orphan branch with initial `.taskflow/context.json`.
+                self.run_git(&dir, &[], &["checkout", "--orphan", &branch])
                     .await?;
             }
         }
 
-        Self::ensure_taskflow_layout(&dir).await?;
-        let checked_out_sha = self.run_git(&dir, &[], &["rev-parse", "HEAD"]).await?;
-        let existing_state = Self::read_state_file(&dir).await.ok();
+        Self::ensure_workspace_layout(&dir).await?;
+        Self::write_local_epoch_marker(&dir, req.new_epoch).await?;
 
-        Ok(CheckoutOutput {
+        let has_head = self
+            .run_git(&dir, &[], &["rev-parse", "HEAD"])
+            .await
+            .is_ok();
+        if !has_head {
+            let init_ctx = WorkspaceContextFile {
+                schema_version: "2.0".to_string(),
+                workspace_id: req.workspace_id.clone(),
+                epoch: req.new_epoch,
+                context_revision: 0,
+                common_goal: req.runtime_spec.common_goal.clone(),
+                retention_policy: req.runtime_spec.retention_policy.clone(),
+                shared_facts: json!({}),
+                completed_task_refs: req.runtime_spec.completed_task_refs.clone(),
+                active_execution: None,
+                retained_files_hashes: BTreeMap::new(),
+                updated_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            };
+            Self::write_context_file_atomic(&dir, &init_ctx).await?;
+            self.run_git(&dir, &[], &["add", "-A"]).await?;
+            self.run_git(
+                &dir,
+                &[],
+                &[
+                    "commit",
+                    "-m",
+                    &format!("init workspace {}", req.workspace_id),
+                ],
+            )
+            .await?;
+            let refspec = format!("HEAD:refs/heads/{branch}");
+            let _ = self
+                .run_git(&dir, &auth, &["push", "origin", &refspec])
+                .await;
+        }
+
+        let checked_out_sha = self.run_git(&dir, &[], &["rev-parse", "HEAD"]).await?;
+        if let Some(expected_sha) = req.checkout_sha.as_deref().filter(|s| !s.is_empty()) {
+            if checked_out_sha != expected_sha {
+                return Err(TaskFlowError::DigestMismatch(format!(
+                    "HEAD commit mismatch: expected {expected_sha}, got {checked_out_sha}"
+                )));
+            }
+        }
+
+        let context_file =
+            Self::read_context_file(&dir)
+                .await
+                .unwrap_or_else(|_| WorkspaceContextFile {
+                    schema_version: "2.0".to_string(),
+                    workspace_id: req.workspace_id.clone(),
+                    epoch: req.new_epoch,
+                    context_revision: 0,
+                    common_goal: req.runtime_spec.common_goal.clone(),
+                    retention_policy: req.runtime_spec.retention_policy.clone(),
+                    shared_facts: json!({}),
+                    completed_task_refs: req.runtime_spec.completed_task_refs.clone(),
+                    active_execution: None,
+                    retained_files_hashes: BTreeMap::new(),
+                    updated_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                });
+
+        if let Some(expected_rev) = req.expected_context_revision {
+            if expected_rev > 0 && context_file.context_revision != expected_rev {
+                return Err(TaskFlowError::DigestMismatch(format!(
+                    "context_revision mismatch: expected {expected_rev}, got {}",
+                    context_file.context_revision
+                )));
+            }
+        }
+
+        let computed_digest = compute_context_digest(&dir)?;
+        if let Some(expected_digest) = req
+            .expected_context_digest
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            if computed_digest != expected_digest {
+                return Err(TaskFlowError::DigestMismatch(format!(
+                    "context_digest_sha256 mismatch: expected {expected_digest}, got {computed_digest}"
+                )));
+            }
+        }
+
+        Ok(CheckoutWorkspaceOutput {
             workspace_dir: dir,
             git_branch: branch,
             checked_out_sha,
-            existing_state,
+            context_digest_sha256: computed_digest,
+            context_file,
         })
     }
 
-    pub async fn ensure_taskflow_layout(dir: &Path) -> TaskFlowResult<()> {
-        tokio::fs::create_dir_all(dir.join(".taskflow"))
-            .await
-            .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
-        tokio::fs::create_dir_all(dir.join("artifacts"))
+    pub async fn ensure_workspace_layout(dir: &Path) -> TaskFlowResult<()> {
+        tokio::fs::create_dir_all(dir.join(".taskflow").join("outcomes"))
             .await
             .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
 
         let gitignore_path = dir.join(".gitignore");
-        let required_lines = [".taskflow/runtime.lock", "target/", "tmp_cache/", "*.log"];
+        let required_lines = [".taskflow/runtime_state.json", ".taskflow/runtime_epoch"];
         let mut existing = tokio::fs::read_to_string(&gitignore_path)
             .await
             .unwrap_or_default();
@@ -348,27 +752,43 @@ impl GitWorkspaceService {
         Ok(())
     }
 
-    pub async fn read_state_file(dir: &Path) -> TaskFlowResult<WorkspaceStateFile> {
-        let path = dir.join(".taskflow/state.json");
+    pub async fn write_local_epoch_marker(dir: &Path, epoch: i64) -> TaskFlowResult<()> {
+        tokio::fs::create_dir_all(dir.join(".taskflow"))
+            .await
+            .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
+        tokio::fs::write(dir.join(".taskflow/runtime_epoch"), epoch.to_string())
+            .await
+            .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))
+    }
+
+    pub async fn read_local_epoch_marker(dir: &Path) -> Option<i64> {
+        tokio::fs::read_to_string(dir.join(".taskflow/runtime_epoch"))
+            .await
+            .ok()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+    }
+
+    pub async fn read_context_file(dir: &Path) -> TaskFlowResult<WorkspaceContextFile> {
+        let path = dir.join(".taskflow/context.json");
         let content = tokio::fs::read_to_string(&path).await.map_err(|e| {
-            TaskFlowError::NotFound(format!("state.json not found at {:?}: {e}", path))
+            TaskFlowError::NotFound(format!("context.json not found at {:?}: {e}", path))
         })?;
         serde_json::from_str(&content).map_err(|e| {
-            TaskFlowError::InvalidRequest(format!("invalid .taskflow/state.json: {e}"))
+            TaskFlowError::InvalidRequest(format!("invalid .taskflow/context.json: {e}"))
         })
     }
 
-    pub async fn write_state_file_atomic(
+    pub async fn write_context_file_atomic(
         dir: &Path,
-        state: &WorkspaceStateFile,
+        ctx: &WorkspaceContextFile,
     ) -> TaskFlowResult<()> {
         tokio::fs::create_dir_all(dir.join(".taskflow"))
             .await
             .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
-        let final_path = dir.join(".taskflow/state.json");
-        let tmp_path = dir.join(".taskflow/state.json.tmp");
+        let final_path = dir.join(".taskflow/context.json");
+        let tmp_path = dir.join(".taskflow/context.json.tmp");
         let bytes =
-            serde_json::to_vec_pretty(state).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+            serde_json::to_vec_pretty(ctx).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
         tokio::fs::write(&tmp_path, &bytes)
             .await
             .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
@@ -378,143 +798,184 @@ impl GitWorkspaceService {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn commit_push(
-        &self,
+    pub async fn write_task_outcome_atomic(
+        dir: &Path,
         task_id: &str,
+        outcome_doc: &Value,
+    ) -> TaskFlowResult<String> {
+        tokio::fs::create_dir_all(dir.join(".taskflow").join("outcomes"))
+            .await
+            .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
+        let rel = format!(".taskflow/outcomes/{task_id}.json");
+        let final_path = dir.join(&rel);
+        let tmp_path = dir.join(format!(".taskflow/outcomes/{task_id}.json.tmp"));
+        let bytes = serde_json::to_vec_pretty(outcome_doc)
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        tokio::fs::write(&tmp_path, &bytes)
+            .await
+            .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
+        tokio::fs::rename(&tmp_path, &final_path)
+            .await
+            .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
+        Ok(rel)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn checkpoint_push(
+        &self,
+        workspace_id: &str,
         epoch: i64,
-        state_seq: i64,
-        default_progress_pct: u8,
-        default_stage_name: &str,
-        default_cursor: Value,
+        context_revision: i64,
+        common_goal: &str,
+        retention_policy: &WorkspaceRetentionPolicy,
+        shared_facts_patch: Option<&Value>,
+        completed_task_refs_patch: Option<(&str, &str)>,
+        active_execution: Option<ActiveExecutionContext>,
         reason: CommitReason,
         git_repo_url: &str,
         scoped_git_token: Option<&str>,
-    ) -> TaskFlowResult<CommitPushOutput> {
-        let lock = self.lock_for_task(task_id).await;
+    ) -> TaskFlowResult<CheckpointPushOutput> {
+        let lock = self.lock_for_workspace(workspace_id).await;
         let _guard = lock.lock().await;
 
-        let dir = self.epoch_dir(task_id, epoch);
-        Self::ensure_taskflow_layout(&dir).await?;
+        let dir = self.active_dir(workspace_id);
+        Self::ensure_workspace_layout(&dir).await?;
 
-        // Respect any state.json written by the supervised worker process, updating epoch/seq/saved_at.
-        let mut state_file = match Self::read_state_file(&dir).await {
-            Ok(mut existing) => {
-                existing.task_id = task_id.to_string();
-                existing.epoch = epoch;
-                existing.state_seq = state_seq;
-                existing.saved_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-                existing
-            }
-            Err(_) => WorkspaceStateFile {
-                schema_version: "1.0".to_string(),
-                task_id: task_id.to_string(),
+        // 1) Sanitize workspace first (symlink purge + retention whitelist + quota check).
+        let sanitize_stats = WorkspaceSanitizer::enforce(&dir, retention_policy)?;
+
+        // 2) Merge authoritative `.taskflow/context.json`.
+        let mut ctx_file = match Self::read_context_file(&dir).await {
+            Ok(existing) => existing,
+            Err(_) => WorkspaceContextFile {
+                schema_version: "2.0".to_string(),
+                workspace_id: workspace_id.to_string(),
                 epoch,
-                state_seq,
-                stage_name: default_stage_name.to_string(),
-                progress_pct: default_progress_pct,
-                session_cursor: default_cursor,
-                context_variables: json!({}),
-                saved_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                context_revision,
+                common_goal: common_goal.to_string(),
+                retention_policy: retention_policy.clone(),
+                shared_facts: json!({}),
+                completed_task_refs: BTreeMap::new(),
+                active_execution: None,
+                retained_files_hashes: BTreeMap::new(),
+                updated_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             },
         };
-        if reason == CommitReason::FinalComplete {
-            state_file.progress_pct = 100;
-            if state_file.stage_name.trim().is_empty() {
-                state_file.stage_name = "completed".to_string();
-            }
-        } else {
-            state_file.progress_pct = state_file.progress_pct.min(100);
-        }
-        Self::write_state_file_atomic(&dir, &state_file).await?;
 
+        ctx_file.epoch = epoch;
+        ctx_file.context_revision = context_revision;
+        ctx_file.common_goal = common_goal.to_string();
+        ctx_file.retention_policy = retention_policy.clone();
+        ctx_file.retained_files_hashes = sanitize_stats.retained_files_hashes.clone();
+        ctx_file.active_execution = active_execution;
+        ctx_file.updated_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+
+        if let Some(patch) = shared_facts_patch {
+            merge_json_objects(&mut ctx_file.shared_facts, patch);
+        }
+        if let Some((task_id, rel_outcome)) = completed_task_refs_patch {
+            ctx_file
+                .completed_task_refs
+                .insert(task_id.to_string(), rel_outcome.to_string());
+        }
+
+        Self::write_context_file_atomic(&dir, &ctx_file).await?;
+
+        // 3) Compute deterministic cross-OS digest.
+        let context_digest_sha256 = compute_context_digest(&dir)?;
+
+        // 4) Stage, commit, verify clean working tree, and push.
         self.run_git(&dir, &[], &["add", "-A"]).await?;
         let dirty = self.run_git(&dir, &[], &["status", "--porcelain"]).await?;
         if !dirty.trim().is_empty() {
             let msg = format!(
-                "safepoint: epoch={} seq={} prog={}%",
-                epoch, state_seq, state_file.progress_pct
+                "checkpoint({}): ws={} epoch={} rev={}",
+                reason.as_str(),
+                workspace_id,
+                epoch,
+                context_revision
             );
             self.run_git(&dir, &[], &["commit", "-m", &msg]).await?;
         }
+        let after_dirty = self.run_git(&dir, &[], &["status", "--porcelain"]).await?;
+        if !after_dirty.trim().is_empty() {
+            return Err(TaskFlowError::GitSyncFailed(format!(
+                "dirty files remained after commit in {workspace_id}: {after_dirty}"
+            )));
+        }
 
         let sha = self.run_git(&dir, &[], &["rev-parse", "HEAD"]).await?;
-        let branch = format!("task/{task_id}/epoch-{epoch}");
+        let branch = format!("ws/{workspace_id}/epoch-{epoch}");
         let refspec = format!("HEAD:refs/heads/{branch}");
         let auth = Self::git_auth_env(git_repo_url, scoped_git_token);
         self.run_git(&dir, &auth, &["push", "origin", &refspec])
             .await?;
 
-        let workspace_stats = Self::collect_workspace_stats(&dir).await;
-        Ok(CommitPushOutput {
+        let workspace_stats = json!({
+            "retained_file_count": sanitize_stats.retained_files_hashes.len(),
+            "retained_total_bytes": sanitize_stats.retained_total_bytes,
+            "purged_ephemeral_count": sanitize_stats.purged_ephemeral_count,
+        });
+
+        Ok(CheckpointPushOutput {
             git_branch: branch,
             git_commit_sha: sha,
+            context_digest_sha256,
+            context_file: ctx_file,
+            purged_ephemeral_count: sanitize_stats.purged_ephemeral_count,
             workspace_stats,
-            state_file,
         })
     }
 
-    pub async fn reset_clean(
+    pub async fn gc_workspace(
         &self,
-        task_id: &str,
-        epoch: i64,
-        head_sha: &str,
-    ) -> TaskFlowResult<()> {
-        let lock = self.lock_for_task(task_id).await;
+        workspace_id: &str,
+        expected_epoch: i64,
+    ) -> TaskFlowResult<GcWorkspaceResponse> {
+        let lock = self.lock_for_workspace(workspace_id).await;
         let _guard = lock.lock().await;
-        let dir = self.epoch_dir(task_id, epoch);
-        if !dir.exists() {
-            return Err(TaskFlowError::NotFound(format!(
-                "workspace {:?} not found",
-                dir
-            )));
-        }
-        self.run_git(&dir, &[], &["reset", "--hard", head_sha])
-            .await?;
-        self.run_git(&dir, &[], &["clean", "-fd"]).await?;
-        Ok(())
-    }
 
-    pub async fn remove_epoch_dir(&self, task_id: &str, obsolete_epoch: i64) -> TaskFlowResult<()> {
-        let lock = self.lock_for_task(task_id).await;
-        let _guard = lock.lock().await;
-        let dir = self.epoch_dir(task_id, obsolete_epoch);
+        let dir = self.active_dir(workspace_id);
         if dir.exists() {
+            if let Some(local_epoch) = Self::read_local_epoch_marker(&dir).await {
+                if local_epoch > expected_epoch {
+                    return Ok(GcWorkspaceResponse {
+                        scheduled: false,
+                        workspace_id: workspace_id.to_string(),
+                        expected_epoch,
+                        skipped_newer_epoch: true,
+                    });
+                }
+            }
             tokio::fs::remove_dir_all(&dir)
                 .await
                 .map_err(|e| TaskFlowError::Internal(format!("gc remove {:?} failed: {e}", dir)))?;
         }
-        Ok(())
+        let cache = self.cache_dir(workspace_id);
+        if cache.exists() {
+            let _ = tokio::fs::remove_dir_all(&cache).await;
+        }
+        Ok(GcWorkspaceResponse {
+            scheduled: true,
+            workspace_id: workspace_id.to_string(),
+            expected_epoch,
+            skipped_newer_epoch: false,
+        })
     }
+}
 
-    async fn collect_workspace_stats(dir: &Path) -> Value {
-        let mut files: u64 = 0;
-        let mut total_bytes: u64 = 0;
-        let mut stack = vec![dir.to_path_buf()];
-        while let Some(curr) = stack.pop() {
-            let Ok(mut rd) = tokio::fs::read_dir(&curr).await else {
-                continue;
-            };
-            while let Ok(Some(entry)) = rd.next_entry().await {
-                let name = entry.file_name();
-                if name == ".git" {
-                    continue;
-                }
-                let path = entry.path();
-                if let Ok(meta) = entry.metadata().await {
-                    if meta.is_dir() {
-                        stack.push(path);
-                    } else {
-                        files += 1;
-                        total_bytes += meta.len();
-                    }
-                }
+fn merge_json_objects(target: &mut Value, patch: &Value) {
+    match (target, patch) {
+        (Value::Object(t), Value::Object(p)) => {
+            for (k, v) in p {
+                merge_json_objects(t.entry(k.clone()).or_insert(Value::Null), v);
             }
         }
-        json!({
-            "file_count": files,
-            "total_bytes": total_bytes,
-        })
+        (t, p) => {
+            if !p.is_null() {
+                *t = p.clone();
+            }
+        }
     }
 }
 
@@ -578,12 +1039,23 @@ pub struct GitWorkspaceInitiator {
 #[async_trait]
 impl Lifecycle for GitWorkspaceInitiator {
     async fn setup(&mut self, ctx: &SetupContext) -> FrameworkResult<()> {
-        tokio::fs::create_dir_all(&self.config.workspace_root)
+        let svc = GitWorkspaceService::new(&self.config);
+        tokio::fs::create_dir_all(svc.workspace_root())
             .await
             .map_err(|e| {
                 FrameworkError::InvalidConfig(format!("failed creating workspace_root: {e}"))
             })?;
-        self.service = Some(Arc::new(GitWorkspaceService::new(&self.config)));
+        tokio::fs::create_dir_all(svc.workspace_root().join("active"))
+            .await
+            .map_err(|e| {
+                FrameworkError::InvalidConfig(format!("failed creating active dir: {e}"))
+            })?;
+        tokio::fs::create_dir_all(svc.scratch_root())
+            .await
+            .map_err(|e| {
+                FrameworkError::InvalidConfig(format!("failed creating scratch_root: {e}"))
+            })?;
+        self.service = Some(Arc::new(svc));
         self.tasks = Some(ctx.tasks.clone());
         Ok(())
     }
@@ -655,29 +1127,31 @@ impl SerialHandler for GitWorkspaceHandler {
             AGENT_WORKSPACE_GC => {
                 let msg = message.payload::<WorkspaceGcMsg>()?;
                 let svc = self.service.clone();
-                let task_id = msg.0.task_id.clone();
-                let epoch = msg.0.obsolete_epoch;
+                let workspace_id = msg.0.workspace_id.clone();
+                let expected_epoch = msg.0.expected_epoch;
                 let delay = Duration::from_secs(msg.0.retain_secs);
                 if delay.is_zero() {
-                    let _ = svc.remove_epoch_dir(&task_id, epoch).await;
+                    let res = svc.gc_workspace(&workspace_id, expected_epoch).await;
+                    reply_result(res)
                 } else {
                     let _ = self.tasks.delay(
                         delay,
                         Arc::new(move |_cancel| {
                             let svc = svc.clone();
-                            let task_id = task_id.clone();
+                            let workspace_id = workspace_id.clone();
                             Box::pin(async move {
-                                let _ = svc.remove_epoch_dir(&task_id, epoch).await;
+                                let _ = svc.gc_workspace(&workspace_id, expected_epoch).await;
                                 Ok(())
                             })
                         }),
                     );
+                    reply_result(Ok(GcWorkspaceResponse {
+                        scheduled: true,
+                        workspace_id: msg.0.workspace_id.clone(),
+                        expected_epoch,
+                        skipped_newer_epoch: false,
+                    }))
                 }
-                reply_result(Ok(GcWorkspaceResponse {
-                    scheduled: true,
-                    task_id: msg.0.task_id.clone(),
-                    obsolete_epoch: msg.0.obsolete_epoch,
-                }))
             }
             other => Err(FrameworkError::Unroutable(other.to_string())),
         }

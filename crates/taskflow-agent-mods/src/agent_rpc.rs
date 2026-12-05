@@ -1,18 +1,30 @@
-use crate::messages::{
-    AgentTaskActionMsg, TaskActivateMsg, TaskQuiesceMsg, TasksSnapshotMsg, WorkspaceGcMsg,
-    WorkspacePrefetchMsg, decode_reply,
+use crate::{
+    messages::{
+        WorkspaceActionMsg, WorkspaceActivateMsg, WorkspaceExecuteItemMsg, WorkspaceFencedEvent,
+        WorkspaceGcMsg, WorkspaceInputMsg, WorkspacePrefetchMsg, WorkspaceQuiesceMsg,
+        WorkspaceRuntimeQueryMsg, WorkspaceStreamSubscribeMsg, WorkspaceStreamSubscription,
+        WorkspacesSnapshotMsg, decode_reply,
+    },
+    session_supervisor::{
+        AGENT_WORKSPACE_INPUT, AGENT_WORKSPACE_RUNTIME_QUERY, AGENT_WORKSPACE_STREAM_SUB,
+    },
 };
 use axum::{
     Json, Router,
-    extract::State,
-    http::StatusCode,
-    response::{IntoResponse, Response},
+    extract::{Path as AxumPath, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
     routing::{get, post},
 };
+use futures_util::stream::Stream;
 use modorch::{prelude::*, *};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
+    convert::Infallible,
     net::SocketAddr,
     num::NonZeroUsize,
     path::PathBuf,
@@ -23,19 +35,24 @@ use std::{
     time::Duration,
 };
 use taskflow_proto::{
-    ActivateTaskRequest, ActivateTaskResponse, AgentTaskActionRequest, AgentTaskActionResponse,
-    AgentUpgradeRequest, AgentUpgradeResponse, ApiErrorBody, GcWorkspaceRequest,
-    GcWorkspaceResponse, HostingMode, PrefetchRequest, PrefetchResponse, QuiesceTaskRequest,
-    QuiesceTaskResponse, RunningTaskReport, TaskFlowError, UpdateRole,
+    ActivateWorkspaceRequest, ActivateWorkspaceResponse, AgentUpgradeRequest, AgentUpgradeResponse,
+    AgentWorkspaceActionRequest, AgentWorkspaceActionResponse, ApiErrorBody, ConsoleStreamEvent,
+    ExecuteWorkspaceItemRequest, ExecuteWorkspaceItemResponse, GcWorkspaceRequest,
+    GcWorkspaceResponse, HostedWorkspaceReport, HostedWorkspaceSnapshot, HostingMode,
+    PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, QuiesceWorkspaceRequest,
+    QuiesceWorkspaceResponse, RuntimeSnapshotQuery, TaskFlowError, TaskFlowResult, UpdateRole,
+    WorkspaceInputAck, WorkspaceInputCommand,
     topics::{
-        AGENT_TASK_ACTION, AGENT_TASK_ACTIVATE, AGENT_TASK_QUIESCE, AGENT_TASKS_SNAPSHOT,
-        AGENT_WORKSPACE_GC, AGENT_WORKSPACE_PREFETCH,
+        AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE, AGENT_WORKSPACE_FENCED,
+        AGENT_WORKSPACE_GC, AGENT_WORKSPACE_ITEM_EXECUTE, AGENT_WORKSPACE_PREFETCH,
+        AGENT_WORKSPACE_QUIESCE, AGENT_WORKSPACES_SNAPSHOT,
     },
 };
 use taskflow_updater::{
     RestartTrigger, build_external_http_client_async, download_and_verify, stage_and_swap_binary,
 };
 use tokio::net::TcpSocket;
+use tokio_stream::StreamExt;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AgentRpcConfig {
@@ -45,6 +62,8 @@ pub struct AgentRpcConfig {
     pub update_state_dir: String,
     #[serde(default)]
     pub update_http_proxy: String,
+    #[serde(default)]
+    pub cluster_token: String,
 }
 
 fn default_listen_addr() -> String {
@@ -61,6 +80,7 @@ impl Default for AgentRpcConfig {
             listen_addr: default_listen_addr(),
             update_state_dir: default_update_state_dir(),
             update_http_proxy: String::new(),
+            cluster_token: String::new(),
         }
     }
 }
@@ -227,10 +247,17 @@ impl Module for AgentRpcModule {
         let router = Router::new()
             .route("/healthz", get(healthz))
             .route("/agent/v1/workspaces/prefetch", post(post_prefetch))
+            .route("/agent/v1/workspaces/activate", post(post_activate))
             .route("/agent/v1/workspaces/gc", post(post_gc))
-            .route("/agent/v1/tasks/quiesce", post(post_quiesce))
-            .route("/agent/v1/tasks/activate", post(post_activate))
-            .route("/agent/v1/tasks/action", post(post_action))
+            .route("/agent/v1/workspaces/{ws_id}/quiesce", post(post_quiesce))
+            .route("/agent/v1/workspaces/{ws_id}/action", post(post_action))
+            .route(
+                "/agent/v1/workspaces/{ws_id}/items/execute",
+                post(post_execute_item),
+            )
+            .route("/agent/v1/workspaces/{ws_id}/runtime", get(get_runtime))
+            .route("/agent/v1/workspaces/{ws_id}/stream", get(get_stream))
+            .route("/agent/v1/workspaces/{ws_id}/input", post(post_input))
             .route("/agent/v1/upgrade", post(post_upgrade))
             .with_state(AgentRpcState {
                 external,
@@ -241,6 +268,7 @@ impl Module for AgentRpcModule {
                 update_http_proxy: (!self.config.update_http_proxy.trim().is_empty())
                     .then(|| self.config.update_http_proxy.trim().to_string()),
                 local_health_url,
+                cluster_token: self.config.cluster_token.trim().to_string(),
                 upgrade_in_progress: Arc::new(AtomicBool::new(false)),
             });
 
@@ -266,6 +294,7 @@ struct AgentRpcState {
     update_state_dir: PathBuf,
     update_http_proxy: Option<String>,
     local_health_url: String,
+    cluster_token: String,
     upgrade_in_progress: Arc<AtomicBool>,
 }
 
@@ -321,6 +350,35 @@ impl IntoResponse for RpcHttpError {
     }
 }
 
+fn verify_cluster_token(expected: &str, headers: &HeaderMap) -> Result<(), RpcHttpError> {
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let provided = headers
+        .get("X-TaskFlow-Cluster-Token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+        return Err(TaskFlowError::Unauthorized(
+            "invalid or missing X-TaskFlow-Cluster-Token".into(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff: u8 = (a.len() != b.len()) as u8;
+    for i in 0..max_len {
+        let ba = *a.get(i).unwrap_or(&0);
+        let bb = *b.get(i).unwrap_or(&0);
+        diff |= ba ^ bb;
+    }
+    diff == 0
+}
+
 fn map_err(e: FrameworkError) -> TaskFlowError {
     TaskFlowError::Internal(format!("agent hub error: {e}"))
 }
@@ -335,9 +393,11 @@ async fn healthz(State(s): State<AgentRpcState>) -> impl IntoResponse {
 
 async fn post_prefetch(
     State(s): State<AgentRpcState>,
-    Json(req): Json<PrefetchRequest>,
-) -> Result<Json<PrefetchResponse>, RpcHttpError> {
-    let lane = req.task_id.clone();
+    headers: HeaderMap,
+    Json(req): Json<PrefetchWorkspaceRequest>,
+) -> Result<Json<PrefetchWorkspaceResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    let lane = req.workspace_id.clone();
     let handle = s
         .external
         .request::<_, Value>(
@@ -357,11 +417,39 @@ async fn post_prefetch(
     Ok(Json(decode_reply(reply)?))
 }
 
+async fn post_activate(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    Json(req): Json<ActivateWorkspaceRequest>,
+) -> Result<Json<ActivateWorkspaceResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    let lane = req.workspace_id.clone();
+    let handle = s
+        .external
+        .request::<_, Value>(
+            AGENT_WORKSPACE_ACTIVATE,
+            Destination::Component(ComponentRef::module("session-supervisor")),
+            WorkspaceActivateMsg(req),
+            MessageOptions {
+                lane_key: Some(lane),
+                ..Default::default()
+            },
+        )
+        .map_err(map_err)?;
+    let reply = handle
+        .wait(Duration::from_secs(30))
+        .await
+        .map_err(map_err)?;
+    Ok(Json(decode_reply(reply)?))
+}
+
 async fn post_gc(
     State(s): State<AgentRpcState>,
+    headers: HeaderMap,
     Json(req): Json<GcWorkspaceRequest>,
 ) -> Result<Json<GcWorkspaceResponse>, RpcHttpError> {
-    let lane = req.task_id.clone();
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    let lane = req.workspace_id.clone();
     let handle = s
         .external
         .request::<_, Value>(
@@ -378,23 +466,43 @@ async fn post_gc(
         .wait(Duration::from_secs(10))
         .await
         .map_err(map_err)?;
-    Ok(Json(decode_reply(reply)?))
+    let resp: GcWorkspaceResponse = decode_reply(reply)?;
+    if resp.scheduled && !resp.skipped_newer_epoch {
+        let ws_id = resp.workspace_id.clone();
+        let _ = s.external.publish(
+            AGENT_WORKSPACE_FENCED,
+            Destination::Component(ComponentRef::module("session-supervisor")),
+            WorkspaceFencedEvent {
+                workspace_id: ws_id.clone(),
+                expected_epoch: Some(resp.expected_epoch),
+            },
+            MessageOptions {
+                lane_key: Some(ws_id),
+                ..Default::default()
+            },
+            PublishPolicy::DropNewest,
+        );
+    }
+    Ok(Json(resp))
 }
 
 async fn post_quiesce(
     State(s): State<AgentRpcState>,
-    Json(req): Json<QuiesceTaskRequest>,
-) -> Result<Json<QuiesceTaskResponse>, RpcHttpError> {
-    let lane = req.task_id.clone();
+    headers: HeaderMap,
+    AxumPath(ws_id): AxumPath<String>,
+    Json(mut req): Json<QuiesceWorkspaceRequest>,
+) -> Result<Json<QuiesceWorkspaceResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    req.workspace_id = ws_id.clone();
     let timeout = Duration::from_secs(req.timeout_sec.saturating_add(10));
     let handle = s
         .external
         .request::<_, Value>(
-            AGENT_TASK_QUIESCE,
+            AGENT_WORKSPACE_QUIESCE,
             Destination::Component(ComponentRef::module("session-supervisor")),
-            TaskQuiesceMsg(req),
+            WorkspaceQuiesceMsg(req),
             MessageOptions {
-                lane_key: Some(lane),
+                lane_key: Some(ws_id),
                 ..Default::default()
             },
         )
@@ -403,19 +511,24 @@ async fn post_quiesce(
     Ok(Json(decode_reply(reply)?))
 }
 
-async fn post_activate(
+async fn post_action(
     State(s): State<AgentRpcState>,
-    Json(req): Json<ActivateTaskRequest>,
-) -> Result<Json<ActivateTaskResponse>, RpcHttpError> {
-    let lane = req.task_id.clone();
+    headers: HeaderMap,
+    AxumPath(ws_id): AxumPath<String>,
+    Json(req): Json<AgentWorkspaceActionRequest>,
+) -> Result<Json<AgentWorkspaceActionResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
     let handle = s
         .external
         .request::<_, Value>(
-            AGENT_TASK_ACTIVATE,
+            AGENT_WORKSPACE_ACTION,
             Destination::Component(ComponentRef::module("session-supervisor")),
-            TaskActivateMsg(req),
+            WorkspaceActionMsg {
+                workspace_id: ws_id.clone(),
+                req,
+            },
             MessageOptions {
-                lane_key: Some(lane),
+                lane_key: Some(ws_id),
                 ..Default::default()
             },
         )
@@ -427,25 +540,197 @@ async fn post_activate(
     Ok(Json(decode_reply(reply)?))
 }
 
-async fn post_action(
+async fn post_execute_item(
     State(s): State<AgentRpcState>,
-    Json(req): Json<AgentTaskActionRequest>,
-) -> Result<Json<AgentTaskActionResponse>, RpcHttpError> {
-    let lane = req.task_id.clone();
+    headers: HeaderMap,
+    AxumPath(ws_id): AxumPath<String>,
+    Json(req): Json<ExecuteWorkspaceItemRequest>,
+) -> Result<Json<ExecuteWorkspaceItemResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
     let handle = s
         .external
         .request::<_, Value>(
-            AGENT_TASK_ACTION,
+            AGENT_WORKSPACE_ITEM_EXECUTE,
             Destination::Component(ComponentRef::module("session-supervisor")),
-            AgentTaskActionMsg(req),
+            WorkspaceExecuteItemMsg {
+                workspace_id: ws_id.clone(),
+                req,
+            },
             MessageOptions {
-                lane_key: Some(lane),
+                lane_key: Some(ws_id),
                 ..Default::default()
             },
         )
         .map_err(map_err)?;
     let reply = handle
-        .wait(Duration::from_secs(30))
+        .wait(Duration::from_secs(15))
+        .await
+        .map_err(map_err)?;
+    Ok(Json(decode_reply(reply)?))
+}
+
+async fn get_runtime(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath(ws_id): AxumPath<String>,
+    Query(q): Query<RuntimeSnapshotQuery>,
+) -> Result<Json<HostedWorkspaceSnapshot>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    let handle = s
+        .external
+        .request::<_, Value>(
+            AGENT_WORKSPACE_RUNTIME_QUERY,
+            Destination::Component(ComponentRef::module("session-supervisor")),
+            WorkspaceRuntimeQueryMsg {
+                workspace_id: ws_id.clone(),
+                tail_lines: q.tail_lines.clamp(1, 2000),
+            },
+            MessageOptions {
+                lane_key: Some(ws_id),
+                ..Default::default()
+            },
+        )
+        .map_err(map_err)?;
+    let reply = handle
+        .wait(Duration::from_secs(10))
+        .await
+        .map_err(map_err)?;
+    Ok(Json(decode_reply(reply)?))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct StreamQuery {
+    since_seq: Option<u64>,
+}
+
+async fn get_stream(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath(ws_id): AxumPath<String>,
+    Query(q): Query<StreamQuery>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    let since_seq = q
+        .since_seq
+        .or_else(|| {
+            headers
+                .get("Last-Event-ID")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        })
+        .unwrap_or(0);
+
+    let handle = s
+        .external
+        .request::<_, TaskFlowResult<WorkspaceStreamSubscription>>(
+            AGENT_WORKSPACE_STREAM_SUB,
+            Destination::Component(ComponentRef::module("session-supervisor")),
+            WorkspaceStreamSubscribeMsg {
+                workspace_id: ws_id.clone(),
+                since_seq,
+            },
+            MessageOptions {
+                lane_key: Some(ws_id),
+                ..Default::default()
+            },
+        )
+        .map_err(map_err)?;
+    let sub_arc = handle.wait(Duration::from_secs(5)).await.map_err(map_err)?;
+    let sub_res = Arc::try_unwrap(sub_arc)
+        .map_err(|_| TaskFlowError::Internal("duplicate stream subscription handle".into()))?;
+    let sub = sub_res?;
+
+    let mut last_seq = since_seq;
+    let mut initial = Vec::new();
+    if let Some(notice) = sub.truncation_notice {
+        if let Some(seq) = event_seq(&notice) {
+            last_seq = last_seq.max(seq);
+        }
+        initial.push(Ok::<Event, Infallible>(to_sse_event(&notice)));
+    }
+    for ev in sub.backfill {
+        if let Some(seq) = event_seq(&ev) {
+            if seq <= last_seq {
+                continue;
+            }
+            last_seq = seq;
+        }
+        initial.push(Ok(to_sse_event(&ev)));
+    }
+
+    let initial_stream = futures_util::stream::iter(initial);
+    let rx = sub.rx;
+    let live_stream =
+        futures_util::stream::unfold((rx, last_seq), |(mut rx, mut seq_floor)| async move {
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        if let Some(seq) = event_seq(&ev) {
+                            if seq <= seq_floor {
+                                continue;
+                            }
+                            seq_floor = seq;
+                        }
+                        return Some((Ok::<Event, Infallible>(to_sse_event(&ev)), (rx, seq_floor)));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        });
+
+    Ok(Sse::new(initial_stream.chain(live_stream))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+}
+
+fn event_seq(ev: &ConsoleStreamEvent) -> Option<u64> {
+    match ev {
+        ConsoleStreamEvent::Output { chunk } => Some(chunk.seq),
+        ConsoleStreamEvent::SystemEvent { seq, .. } => Some(*seq),
+        _ => None,
+    }
+}
+
+fn to_sse_event(ev: &ConsoleStreamEvent) -> Event {
+    let name = match ev {
+        ConsoleStreamEvent::Output { .. } => "output",
+        ConsoleStreamEvent::StateChanged { .. } => "state_changed",
+        ConsoleStreamEvent::AwaitingInput { .. } => "awaiting_input",
+        ConsoleStreamEvent::ProposedItems { .. } => "proposed_items",
+        ConsoleStreamEvent::SystemEvent { .. } => "system_event",
+    };
+    let json_data = serde_json::to_string(ev).unwrap_or_else(|_| "{}".to_string());
+    let mut event = Event::default().event(name).data(json_data);
+    if let Some(seq) = event_seq(ev) {
+        event = event.id(seq.to_string());
+    }
+    event
+}
+
+async fn post_input(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath(ws_id): AxumPath<String>,
+    Json(cmd): Json<WorkspaceInputCommand>,
+) -> Result<Json<WorkspaceInputAck>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    let handle = s
+        .external
+        .request::<_, Value>(
+            AGENT_WORKSPACE_INPUT,
+            Destination::Component(ComponentRef::module("session-supervisor")),
+            WorkspaceInputMsg {
+                workspace_id: ws_id.clone(),
+                cmd,
+            },
+            MessageOptions {
+                lane_key: Some(ws_id),
+                ..Default::default()
+            },
+        )
+        .map_err(map_err)?;
+    let reply = handle
+        .wait(Duration::from_secs(15))
         .await
         .map_err(map_err)?;
     Ok(Json(decode_reply(reply)?))
@@ -453,30 +738,32 @@ async fn post_action(
 
 async fn post_upgrade(
     State(s): State<AgentRpcState>,
+    headers: HeaderMap,
     Json(req): Json<AgentUpgradeRequest>,
 ) -> Result<(StatusCode, Json<AgentUpgradeResponse>), RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
     let guard = UpgradeFlightGuard::acquire(s.upgrade_in_progress.clone())?;
 
     let snapshot_handle = s
         .external
-        .request::<_, Vec<RunningTaskReport>>(
-            AGENT_TASKS_SNAPSHOT,
+        .request::<_, Vec<HostedWorkspaceReport>>(
+            AGENT_WORKSPACES_SNAPSHOT,
             Destination::Component(ComponentRef::module("session-supervisor")),
-            TasksSnapshotMsg,
+            WorkspacesSnapshotMsg,
             MessageOptions {
                 lane_key: Some("__snapshot__".into()),
                 ..Default::default()
             },
         )
         .map_err(map_err)?;
-    let running_tasks = snapshot_handle
+    let hosted = snapshot_handle
         .wait(Duration::from_secs(3))
         .await
         .map_err(map_err)?;
-    if !running_tasks.is_empty() {
+    if !hosted.is_empty() {
         return Err(TaskFlowError::NodeBusy(format!(
-            "agent still hosts {} running task(s)",
-            running_tasks.len()
+            "agent still hosts {} active workspace(s)",
+            hosted.len()
         ))
         .into());
     }

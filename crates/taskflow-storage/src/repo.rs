@@ -3,15 +3,23 @@ use sqlx::{
     FromRow, QueryBuilder, Sqlite, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
-use std::{collections::BTreeMap, str::FromStr, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    str::FromStr,
+    sync::Arc,
+};
 use taskflow_proto::{
-    AuthoritativeTaskState, CommitReason, CommitTaskStateRequest, CreateNodeRequest,
-    CreateTaskRequest, ExecType, HostInfo, HostingMode, MigrateTaskRequest, MigrationActionType,
-    MigrationMode, MigrationOrder, MigrationPhase, ModorchRuntimeSummary, NodeAdminStatus,
-    NodeHealthStatus, NodeHeartbeatRequest, NodeHeartbeatResponse, OverviewAlertTask,
-    OverviewResponse, PatchNodeRequest, ReleaseManifest, ReportTaskStatusRequest, SessionMode,
-    TaskAction, TaskFlowError, TaskFlowResult, TaskLifecycleStatus, TaskListQuery, TaskPriority,
-    UpdateJob, UpdateJobStatus, UpdateRole, WorkTask, WorkerNode, WorkerNodeView,
+    AuthoritativeWorkspaceState, CommitWorkspaceStateRequest, CreateNodeRequest,
+    CreateTaskItemRequest, CreateWorkTaskRequest, CreateWorkspaceRequest, ExecutionDriverMode,
+    GitRepoSource, HostInfo, HostingMode, InteractionTimeoutPolicy, MigrateWorkspaceRequest,
+    MigrationActionType, MigrationMode, MigrationOrder, MigrationPhase, ModorchRuntimeSummary,
+    NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest, NodeHeartbeatResponse,
+    OverviewAlertWorkspace, OverviewResponse, PatchNodeRequest, PatchTaskItemRequest,
+    PatchWorkTaskRequest, PatchWorkspaceRequest, PendingInteraction, ProposedTaskItem,
+    ReleaseManifest, ReportWorkspaceStatusRequest, TaskFlowError, TaskFlowResult, TaskItem,
+    TaskItemAction, TaskItemStatus, TaskPriority, TaskStatus, UpdateJob, UpdateJobStatus,
+    UpdateRole, WorkTask, WorkerNode, WorkerNodeView, Workspace, WorkspaceAction,
+    WorkspaceListQuery, WorkspaceRetentionPolicy, WorkspaceStatus,
 };
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -19,7 +27,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone)]
 pub struct CompletedMigrationGc {
     pub order_id: String,
-    pub task_id: String,
+    pub workspace_id: String,
     pub source_node_id: Option<String>,
     pub from_epoch: i64,
 }
@@ -64,48 +72,90 @@ struct NodeRow {
 }
 
 #[derive(FromRow)]
-struct TaskRow {
-    task_id: String,
+struct WorkspaceRow {
+    workspace_id: String,
     name: String,
     owner_group: String,
-    session_mode: String,
+    common_goal: String,
+    retention_policy_json: String,
+    git_source_json: String,
+    default_input_timeout_json: String,
+    allow_auto_plan_mutation: i64,
     priority: String,
-    exec_type: String,
-    exec_command: String,
-    env_config_json: String,
-    git_repo_url: String,
-    git_base_ref: String,
     required_slots: i32,
-    disk_quota_mb: i32,
+    disk_quota_mb: i64,
     affinity_tags_json: String,
     status: String,
-    progress_pct: i32,
     assigned_node_id: Option<String>,
     current_epoch: i64,
     instance_token: Option<String>,
+    context_revision: i64,
     head_state_id: Option<String>,
+    head_commit_sha: Option<String>,
+    context_digest_sha256: Option<String>,
+    active_task_id: Option<String>,
+    active_item_id: Option<String>,
+    pending_interaction_json: Option<String>,
     last_error: Option<String>,
     version: i64,
     created_at: String,
     updated_at: String,
+}
+
+#[derive(FromRow)]
+struct WorkTaskRow {
+    task_id: String,
+    workspace_id: String,
+    seq_order: i32,
+    name: String,
+    goal_description: String,
+    priority: String,
+    status: String,
+    progress_pct: i32,
+    task_params_json: String,
+    created_at: String,
+    updated_at: String,
     completed_at: Option<String>,
-    head_commit_sha: Option<String>,
-    head_stage_name: Option<String>,
+}
+
+#[derive(FromRow)]
+struct TaskItemRow {
+    item_id: String,
+    task_id: String,
+    workspace_id: String,
+    step_index: i32,
+    depends_on_json: String,
+    name: String,
+    exec_type: String,
+    driver_mode: String,
+    exec_command: String,
+    quiesce_hook_cmd: Option<String>,
+    env_overrides_json: String,
+    resumable: i64,
+    cross_platform: i64,
+    status: String,
+    progress_pct: i32,
+    structured_outcome_json: Option<String>,
+    last_error: Option<String>,
+    started_at: Option<String>,
+    updated_at: String,
+    completed_at: Option<String>,
 }
 
 #[derive(FromRow)]
 struct StateRow {
     state_id: String,
-    task_id: String,
+    workspace_id: String,
     parent_state_id: Option<String>,
     epoch: i64,
-    state_seq: i64,
+    context_revision: i64,
     git_branch: String,
     git_commit_sha: String,
-    stage_name: String,
-    progress_pct: i32,
-    session_cursor_json: String,
-    workspace_stats_json: String,
+    context_digest_sha256: String,
+    trigger_task_id: Option<String>,
+    trigger_item_id: Option<String>,
+    active_item_cursor_json: String,
+    purged_ephemeral_count: i64,
     committed_by_node: Option<String>,
     commit_reason: String,
     committed_at: String,
@@ -114,23 +164,23 @@ struct StateRow {
 #[derive(FromRow)]
 struct MigrationRow {
     order_id: String,
-    task_id: String,
+    workspace_id: String,
     action_type: String,
     migration_mode: String,
     source_node_id: Option<String>,
     target_node_id: Option<String>,
     from_epoch: i64,
     to_epoch: i64,
-    base_state_id: Option<String>,
-    final_state_id: Option<String>,
+    base_context_revision: i64,
+    sealed_context_revision: Option<i64>,
+    sealed_commit_sha: Option<String>,
+    sealed_context_digest: Option<String>,
     phase: String,
     operator: String,
     reason: String,
     error_detail: Option<String>,
     started_at: String,
     finished_at: Option<String>,
-    base_commit_sha: Option<String>,
-    final_commit_sha: Option<String>,
 }
 
 #[derive(FromRow)]
@@ -228,62 +278,136 @@ impl NodeRow {
     }
 }
 
-impl TaskRow {
-    fn into_model(self) -> TaskFlowResult<WorkTask> {
-        let env_config = serde_json::from_str(&self.env_config_json).unwrap_or_default();
+impl WorkspaceRow {
+    fn into_model(self) -> TaskFlowResult<Workspace> {
+        let retention_policy: WorkspaceRetentionPolicy =
+            serde_json::from_str(&self.retention_policy_json).unwrap_or_default();
+        let git_source: GitRepoSource =
+            serde_json::from_str(&self.git_source_json).unwrap_or_default();
+        let default_input_timeout: InteractionTimeoutPolicy =
+            serde_json::from_str(&self.default_input_timeout_json).unwrap_or_default();
+        let priority = TaskPriority::parse(&self.priority).unwrap_or(TaskPriority::P2);
         let affinity_tags: Vec<String> =
             serde_json::from_str(&self.affinity_tags_json).unwrap_or_default();
-        let session_mode =
-            SessionMode::parse(&self.session_mode).unwrap_or(SessionMode::LongSession);
-        let priority = TaskPriority::parse(&self.priority).unwrap_or(TaskPriority::P2);
-        let exec_type = ExecType::parse(&self.exec_type).unwrap_or(ExecType::Process);
-        let status = TaskLifecycleStatus::parse(&self.status)
-            .ok_or_else(|| TaskFlowError::Internal(format!("bad task status {}", self.status)))?;
-        Ok(WorkTask {
-            task_id: self.task_id,
+        let status = WorkspaceStatus::parse(&self.status).ok_or_else(|| {
+            TaskFlowError::Internal(format!("bad workspace status {}", self.status))
+        })?;
+        let pending_interaction: Option<PendingInteraction> = self
+            .pending_interaction_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
+        Ok(Workspace {
+            workspace_id: self.workspace_id,
             name: self.name,
             owner_group: self.owner_group,
-            session_mode,
+            common_goal: self.common_goal,
+            retention_policy,
+            git_source,
+            default_input_timeout,
+            allow_auto_plan_mutation: self.allow_auto_plan_mutation != 0,
             priority,
-            exec_type,
-            exec_command: self.exec_command,
-            env_config,
-            git_repo_url: self.git_repo_url,
-            git_base_ref: self.git_base_ref,
-            required_slots: self.required_slots,
-            disk_quota_mb: self.disk_quota_mb,
+            required_slots: self.required_slots.max(1) as u32,
+            disk_quota_mb: self.disk_quota_mb.max(128) as u64,
             affinity_tags,
             status,
-            progress_pct: self.progress_pct.clamp(0, 100) as u8,
             assigned_node_id: self.assigned_node_id,
             current_epoch: self.current_epoch,
             instance_token: self.instance_token,
+            context_revision: self.context_revision,
             head_state_id: self.head_state_id,
+            head_commit_sha: self.head_commit_sha,
+            context_digest_sha256: self.context_digest_sha256,
+            active_task_id: self.active_task_id,
+            active_item_id: self.active_item_id,
+            pending_interaction,
             last_error: self.last_error,
             version: self.version,
             created_at: self.created_at,
             updated_at: self.updated_at,
+        })
+    }
+}
+
+impl WorkTaskRow {
+    fn into_model(self) -> TaskFlowResult<WorkTask> {
+        let priority = TaskPriority::parse(&self.priority).unwrap_or(TaskPriority::P2);
+        let status = TaskStatus::parse(&self.status).ok_or_else(|| {
+            TaskFlowError::Internal(format!("bad work_task status {}", self.status))
+        })?;
+        let task_params = serde_json::from_str(&self.task_params_json).unwrap_or_default();
+        Ok(WorkTask {
+            task_id: self.task_id,
+            workspace_id: self.workspace_id,
+            seq_order: self.seq_order.max(0) as u32,
+            name: self.name,
+            goal_description: self.goal_description,
+            priority,
+            status,
+            progress_pct: self.progress_pct.clamp(0, 100) as u8,
+            task_params,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
             completed_at: self.completed_at,
-            head_commit_sha: self.head_commit_sha,
-            head_stage_name: self.head_stage_name,
+        })
+    }
+}
+
+impl TaskItemRow {
+    fn into_model(self) -> TaskFlowResult<TaskItem> {
+        let depends_on: Vec<String> =
+            serde_json::from_str(&self.depends_on_json).unwrap_or_default();
+        let driver_mode = ExecutionDriverMode::parse(&self.driver_mode)
+            .unwrap_or(ExecutionDriverMode::PtyConsole);
+        let env_overrides: BTreeMap<String, String> =
+            serde_json::from_str(&self.env_overrides_json).unwrap_or_default();
+        let status = TaskItemStatus::parse(&self.status).ok_or_else(|| {
+            TaskFlowError::Internal(format!("bad task_item status {}", self.status))
+        })?;
+        let structured_outcome = self
+            .structured_outcome_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
+        Ok(TaskItem {
+            item_id: self.item_id,
+            task_id: self.task_id,
+            workspace_id: self.workspace_id,
+            step_index: self.step_index.max(0) as u32,
+            depends_on,
+            name: self.name,
+            exec_type: self.exec_type,
+            driver_mode,
+            exec_command: self.exec_command,
+            quiesce_hook_cmd: self.quiesce_hook_cmd,
+            env_overrides,
+            resumable: self.resumable != 0,
+            cross_platform: self.cross_platform != 0,
+            status,
+            progress_pct: self.progress_pct.clamp(0, 100) as u8,
+            structured_outcome,
+            last_error: self.last_error,
+            started_at: self.started_at,
+            updated_at: self.updated_at,
+            completed_at: self.completed_at,
         })
     }
 }
 
 impl StateRow {
-    fn into_model(self) -> AuthoritativeTaskState {
-        AuthoritativeTaskState {
+    fn into_model(self) -> AuthoritativeWorkspaceState {
+        AuthoritativeWorkspaceState {
             state_id: self.state_id,
-            task_id: self.task_id,
+            workspace_id: self.workspace_id,
             parent_state_id: self.parent_state_id,
             epoch: self.epoch,
-            state_seq: self.state_seq,
+            context_revision: self.context_revision,
             git_branch: self.git_branch,
             git_commit_sha: self.git_commit_sha,
-            stage_name: self.stage_name,
-            progress_pct: self.progress_pct.clamp(0, 100) as u8,
-            session_cursor: serde_json::from_str(&self.session_cursor_json).unwrap_or_default(),
-            workspace_stats: serde_json::from_str(&self.workspace_stats_json).unwrap_or_default(),
+            context_digest_sha256: self.context_digest_sha256,
+            trigger_task_id: self.trigger_task_id,
+            trigger_item_id: self.trigger_item_id,
+            active_item_cursor: serde_json::from_str(&self.active_item_cursor_json)
+                .unwrap_or_default(),
+            purged_ephemeral_count: self.purged_ephemeral_count,
             committed_by_node: self.committed_by_node,
             commit_reason: self.commit_reason,
             committed_at: self.committed_at,
@@ -303,26 +427,45 @@ impl MigrationRow {
             .ok_or_else(|| TaskFlowError::Internal(format!("bad phase {}", self.phase)))?;
         Ok(MigrationOrder {
             order_id: self.order_id,
-            task_id: self.task_id,
+            workspace_id: self.workspace_id,
             action_type,
             migration_mode,
             source_node_id: self.source_node_id,
             target_node_id: self.target_node_id,
             from_epoch: self.from_epoch,
             to_epoch: self.to_epoch,
-            base_state_id: self.base_state_id,
-            final_state_id: self.final_state_id,
+            base_context_revision: self.base_context_revision,
+            sealed_context_revision: self.sealed_context_revision,
+            sealed_commit_sha: self.sealed_commit_sha,
+            sealed_context_digest: self.sealed_context_digest,
             phase,
             operator: self.operator,
             reason: self.reason,
             error_detail: self.error_detail,
             started_at: self.started_at,
             finished_at: self.finished_at,
-            base_commit_sha: self.base_commit_sha,
-            final_commit_sha: self.final_commit_sha,
         })
     }
 }
+
+const WORKSPACE_SELECT: &str = r#"
+    SELECT workspace_id, name, owner_group, common_goal, retention_policy_json,
+           git_source_json, default_input_timeout_json, allow_auto_plan_mutation,
+           priority, required_slots, disk_quota_mb, affinity_tags_json, status,
+           assigned_node_id, current_epoch, instance_token, context_revision,
+           head_state_id, head_commit_sha, context_digest_sha256,
+           active_task_id, active_item_id, pending_interaction_json,
+           last_error, version, created_at, updated_at
+    FROM workspaces
+"#;
+
+const NODE_SELECT: &str = r#"
+    SELECT node_id, name, endpoint, zone, capability_tags_json, max_slots,
+           cpu_usage_pct, mem_usage_pct, disk_total_mb, disk_used_mb,
+           admin_status, health_status, last_report_seq, last_heartbeat_at, created_at,
+           host_info_json
+    FROM worker_nodes
+"#;
 
 impl TaskFlowRepo {
     pub async fn connect(database_url: &str) -> TaskFlowResult<Self> {
@@ -368,17 +511,14 @@ impl TaskFlowRepo {
         self.pool.close().await;
     }
 
+    // -------------------------------------------------------------------------
+    // Worker Nodes & Heartbeat
+    // -------------------------------------------------------------------------
+
     pub async fn list_nodes(&self) -> TaskFlowResult<Vec<WorkerNodeView>> {
-        let rows: Vec<NodeRow> = sqlx::query_as(
-            r#"
-            SELECT node_id, name, endpoint, zone, capability_tags_json, max_slots,
-                   cpu_usage_pct, mem_usage_pct, disk_total_mb, disk_used_mb,
-                   admin_status, health_status, last_report_seq, last_heartbeat_at, created_at,
-                   host_info_json
-            FROM worker_nodes
-            ORDER BY created_at ASC, node_id ASC
-            "#,
-        )
+        let rows: Vec<NodeRow> = sqlx::query_as(&format!(
+            "{NODE_SELECT} ORDER BY created_at ASC, node_id ASC"
+        ))
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
@@ -386,46 +526,29 @@ impl TaskFlowRepo {
         let mut views = Vec::with_capacity(rows.len());
         for row in rows {
             let node = row.into_model()?;
-            let view = self.enrich_node_view(node).await?;
-            views.push(view);
+            views.push(self.enrich_node_view(node).await?);
         }
         Ok(views)
     }
 
-    async fn get_node_on<'e, E>(&self, executor: E, node_id: &str) -> TaskFlowResult<WorkerNodeView>
-    where
-        E: sqlx::Executor<'e, Database = Sqlite>,
-    {
-        let row: Option<NodeRow> = sqlx::query_as(
-            r#"
-            SELECT node_id, name, endpoint, zone, capability_tags_json, max_slots,
-                   cpu_usage_pct, mem_usage_pct, disk_total_mb, disk_used_mb,
-                   admin_status, health_status, last_report_seq, last_heartbeat_at, created_at,
-                   host_info_json
-            FROM worker_nodes
-            WHERE node_id = ?
-            "#,
-        )
-        .bind(node_id)
-        .fetch_optional(executor)
-        .await
-        .map_err(db_err)?;
+    pub async fn get_node(&self, node_id: &str) -> TaskFlowResult<WorkerNodeView> {
+        let row: Option<NodeRow> = sqlx::query_as(&format!("{NODE_SELECT} WHERE node_id = ?"))
+            .bind(node_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
         let node = row
             .ok_or_else(|| TaskFlowError::NotFound(format!("node {node_id} not found")))?
             .into_model()?;
         self.enrich_node_view(node).await
     }
 
-    pub async fn get_node(&self, node_id: &str) -> TaskFlowResult<WorkerNodeView> {
-        self.get_node_on(&self.pool, node_id).await
-    }
-
     async fn enrich_node_view(&self, node: WorkerNode) -> TaskFlowResult<WorkerNodeView> {
         let (used_slots, hosted_count): (i64, i64) = sqlx::query_as(
             r#"
             SELECT COALESCE(SUM(required_slots), 0), COUNT(*)
-            FROM work_tasks
-            WHERE assigned_node_id = ? AND status != 'COMPLETED'
+            FROM workspaces
+            WHERE assigned_node_id = ? AND status NOT IN ('UNBOUND', 'COMPLETED', 'PAUSED')
             "#,
         )
         .bind(&node.node_id)
@@ -435,12 +558,12 @@ impl TaskFlowRepo {
 
         let reserved_slots: i64 = sqlx::query_as::<_, (i64,)>(
             r#"
-            SELECT COALESCE(SUM(t.required_slots), 0)
+            SELECT COALESCE(SUM(w.required_slots), 0)
             FROM migration_orders m
-            JOIN work_tasks t ON m.task_id = t.task_id
+            JOIN workspaces w ON m.workspace_id = w.workspace_id
             WHERE m.target_node_id = ?
               AND m.phase IN ('PRE_FETCHING', 'QUIESCING_SOURCE', 'ACTIVATING_TARGET')
-              AND (t.assigned_node_id IS NULL OR t.assigned_node_id != ?)
+              AND (w.assigned_node_id IS NULL OR w.assigned_node_id != ?)
             "#,
         )
         .bind(&node.node_id)
@@ -460,7 +583,7 @@ impl TaskFlowRepo {
             reserved_slots: reserved_i32,
             available_slots,
             disk_free_mb,
-            hosted_task_count: hosted_count,
+            hosted_workspace_count: hosted_count,
         })
     }
 
@@ -472,8 +595,8 @@ impl TaskFlowRepo {
         let (used_slots, hosted_count): (i64, i64) = sqlx::query_as(
             r#"
             SELECT COALESCE(SUM(required_slots), 0), COUNT(*)
-            FROM work_tasks
-            WHERE assigned_node_id = ? AND status != 'COMPLETED'
+            FROM workspaces
+            WHERE assigned_node_id = ? AND status NOT IN ('UNBOUND', 'COMPLETED', 'PAUSED')
             "#,
         )
         .bind(&node.node_id)
@@ -483,12 +606,12 @@ impl TaskFlowRepo {
 
         let reserved_slots: i64 = sqlx::query_as::<_, (i64,)>(
             r#"
-            SELECT COALESCE(SUM(t.required_slots), 0)
+            SELECT COALESCE(SUM(w.required_slots), 0)
             FROM migration_orders m
-            JOIN work_tasks t ON m.task_id = t.task_id
+            JOIN workspaces w ON m.workspace_id = w.workspace_id
             WHERE m.target_node_id = ?
               AND m.phase IN ('PRE_FETCHING', 'QUIESCING_SOURCE', 'ACTIVATING_TARGET')
-              AND (t.assigned_node_id IS NULL OR t.assigned_node_id != ?)
+              AND (w.assigned_node_id IS NULL OR w.assigned_node_id != ?)
             "#,
         )
         .bind(&node.node_id)
@@ -508,7 +631,7 @@ impl TaskFlowRepo {
             reserved_slots: reserved_i32,
             available_slots,
             disk_free_mb,
-            hosted_task_count: hosted_count,
+            hosted_workspace_count: hosted_count,
         })
     }
 
@@ -531,7 +654,6 @@ impl TaskFlowRepo {
             serde_json::to_string(&req.capability_tags).unwrap_or_else(|_| "[]".to_string());
         let now = now_utc_str();
 
-        // Check endpoint uniqueness against other node_ids.
         let conflict: Option<(String,)> =
             sqlx::query_as("SELECT node_id FROM worker_nodes WHERE endpoint = ? AND node_id != ?")
                 .bind(&req.endpoint)
@@ -642,14 +764,16 @@ impl TaskFlowRepo {
         node_id: &str,
         req: PatchNodeRequest,
     ) -> TaskFlowResult<WorkerNodeView> {
-        let (view, active_tasks) = self.patch_node_returning_active_tasks(node_id, req).await?;
-        if view.node.admin_status == NodeAdminStatus::Offline && !active_tasks.is_empty() {
+        let (view, active_workspaces) = self
+            .patch_node_returning_active_workspaces(node_id, req)
+            .await?;
+        if view.node.admin_status == NodeAdminStatus::Offline && !active_workspaces.is_empty() {
             let now = now_utc_str();
             sqlx::query(
                 r#"
-                UPDATE work_tasks
+                UPDATE workspaces
                 SET status = 'PAUSED', updated_at = ?, version = version + 1
-                WHERE assigned_node_id = ? AND status IN ('RUNNING', 'SESSION_IDLE')
+                WHERE assigned_node_id = ? AND status IN ('ACTIVE', 'AWAITING_INPUT', 'IDLE')
                 "#,
             )
             .bind(&now)
@@ -661,11 +785,11 @@ impl TaskFlowRepo {
         Ok(view)
     }
 
-    pub async fn patch_node_returning_active_tasks(
+    pub async fn patch_node_returning_active_workspaces(
         &self,
         node_id: &str,
         req: PatchNodeRequest,
-    ) -> TaskFlowResult<(WorkerNodeView, Vec<WorkTask>)> {
+    ) -> TaskFlowResult<(WorkerNodeView, Vec<Workspace>)> {
         let _slot_guard = self.slot_alloc_lock.lock().await;
         let view = self.get_node(node_id).await?;
         if let Some(new_max) = req.max_slots {
@@ -707,43 +831,31 @@ impl TaskFlowRepo {
         .await
         .map_err(db_err)?;
 
-        let active_tasks = if admin_status == NodeAdminStatus::Offline {
-            let rows: Vec<TaskRow> = sqlx::query_as(
-                r#"
-                SELECT t.task_id, t.name, t.owner_group, t.session_mode, t.priority, t.exec_type,
-                       t.exec_command, t.env_config_json, t.git_repo_url, t.git_base_ref,
-                       t.required_slots, t.disk_quota_mb, t.affinity_tags_json, t.status,
-                       t.progress_pct, t.assigned_node_id, t.current_epoch, t.instance_token,
-                       t.head_state_id, t.last_error, t.version, t.created_at, t.updated_at,
-                       t.completed_at,
-                       s.git_commit_sha AS head_commit_sha,
-                       s.stage_name AS head_stage_name
-                FROM work_tasks t
-                LEFT JOIN authoritative_task_states s ON t.head_state_id = s.state_id
-                WHERE t.assigned_node_id = ? AND t.status IN ('RUNNING', 'SESSION_IDLE')
-                "#,
-            )
+        let active_workspaces = if admin_status == NodeAdminStatus::Offline {
+            let rows: Vec<WorkspaceRow> = sqlx::query_as(&format!(
+                "{WORKSPACE_SELECT} WHERE assigned_node_id = ? AND status IN ('ACTIVE', 'AWAITING_INPUT', 'IDLE')"
+            ))
             .bind(node_id)
             .fetch_all(&self.pool)
             .await
             .map_err(db_err)?;
             rows.into_iter()
-                .map(TaskRow::into_model)
+                .map(WorkspaceRow::into_model)
                 .collect::<TaskFlowResult<Vec<_>>>()?
         } else {
             Vec::new()
         };
 
         let updated_view = self.get_node(node_id).await?;
-        Ok((updated_view, active_tasks))
+        Ok((updated_view, active_workspaces))
     }
 
     pub async fn delete_node(&self, node_id: &str) -> TaskFlowResult<()> {
         let view = self.get_node(node_id).await?;
-        if view.hosted_task_count > 0 {
+        if view.hosted_workspace_count > 0 {
             return Err(TaskFlowError::Conflict(format!(
-                "node {node_id} still hosts {} active tasks; migrate or unbind them first",
-                view.hosted_task_count
+                "node {node_id} still hosts {} active workspaces; migrate or unbind them first",
+                view.hosted_workspace_count
             )));
         }
         sqlx::query("DELETE FROM worker_nodes WHERE node_id = ?")
@@ -761,20 +873,11 @@ impl TaskFlowRepo {
     ) -> TaskFlowResult<HeartbeatOutcome> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
 
-        let node_row: Option<NodeRow> = sqlx::query_as(
-            r#"
-            SELECT node_id, name, endpoint, zone, capability_tags_json, max_slots,
-                   cpu_usage_pct, mem_usage_pct, disk_total_mb, disk_used_mb,
-                   admin_status, health_status, last_report_seq, last_heartbeat_at, created_at,
-                   host_info_json
-            FROM worker_nodes
-            WHERE node_id = ?
-            "#,
-        )
-        .bind(node_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        let node_row: Option<NodeRow> = sqlx::query_as(&format!("{NODE_SELECT} WHERE node_id = ?"))
+            .bind(node_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
 
         let node = node_row
             .ok_or_else(|| TaskFlowError::NotFound(format!("node {node_id} not found")))?
@@ -786,7 +889,7 @@ impl TaskFlowRepo {
                 response: NodeHeartbeatResponse {
                     accepted: false,
                     ignored_stale: true,
-                    fencing_kill_list: vec![],
+                    fenced_workspace_ids: vec![],
                     completed_migrations: vec![],
                 },
                 gc_targets: vec![],
@@ -837,44 +940,42 @@ impl TaskFlowRepo {
             .map_err(db_err)?;
         }
 
-        let mut fencing_kill_list = Vec::new();
+        let mut fenced_workspace_ids = Vec::new();
         let mut completed_migrations = Vec::new();
         let mut gc_targets = Vec::new();
 
-        for report in &req.running_tasks {
-            let task_info: Option<(Option<String>, i64, Option<String>, String)> = sqlx::query_as(
-                "SELECT assigned_node_id, current_epoch, instance_token, status FROM work_tasks WHERE task_id = ?",
+        for report in &req.hosted_workspaces {
+            let ws_info: Option<(Option<String>, i64, Option<String>, String)> = sqlx::query_as(
+                "SELECT assigned_node_id, current_epoch, instance_token, status FROM workspaces WHERE workspace_id = ?",
             )
-            .bind(&report.task_id)
+            .bind(&report.workspace_id)
             .fetch_optional(&mut *tx)
             .await
             .map_err(db_err)?;
 
-            let Some((assigned_node, current_epoch, instance_token, status)) = task_info else {
-                fencing_kill_list.push(report.task_id.clone());
+            let Some((assigned_node, current_epoch, instance_token, status)) = ws_info else {
+                fenced_workspace_ids.push(report.workspace_id.clone());
                 continue;
             };
 
             let valid_owner = assigned_node.as_deref() == Some(node_id)
                 && current_epoch == report.epoch
                 && instance_token.as_deref() == Some(report.instance_token.as_str())
-                && !matches!(status.as_str(), "PAUSED" | "COMPLETED");
+                && !matches!(status.as_str(), "UNBOUND" | "PAUSED" | "COMPLETED");
 
             if !valid_owner {
-                fencing_kill_list.push(report.task_id.clone());
+                fenced_workspace_ids.push(report.workspace_id.clone());
                 continue;
             }
 
-            // Phase 4 migration closure: if there is an active order in ACTIVATING_TARGET targeting
-            // this node with matching epoch, mark it SUCCEEDED and schedule source GC.
             let active_order: Option<(String, Option<String>, i64)> = sqlx::query_as(
                 r#"
                 SELECT order_id, source_node_id, from_epoch
                 FROM migration_orders
-                WHERE task_id = ? AND target_node_id = ? AND to_epoch = ? AND phase = 'ACTIVATING_TARGET'
+                WHERE workspace_id = ? AND target_node_id = ? AND to_epoch = ? AND phase = 'ACTIVATING_TARGET'
                 "#,
             )
-            .bind(&report.task_id)
+            .bind(&report.workspace_id)
             .bind(node_id)
             .bind(report.epoch)
             .fetch_optional(&mut *tx)
@@ -894,7 +995,7 @@ impl TaskFlowRepo {
                 completed_migrations.push(order_id.clone());
                 gc_targets.push(CompletedMigrationGc {
                     order_id,
-                    task_id: report.task_id.clone(),
+                    workspace_id: report.workspace_id.clone(),
                     source_node_id,
                     from_epoch,
                 });
@@ -906,7 +1007,7 @@ impl TaskFlowRepo {
             response: NodeHeartbeatResponse {
                 accepted: true,
                 ignored_stale: false,
-                fencing_kill_list,
+                fenced_workspace_ids,
                 completed_migrations,
             },
             gc_targets,
@@ -958,36 +1059,29 @@ impl TaskFlowRepo {
         Ok(transitions)
     }
 
-    pub async fn list_tasks(&self, query: &TaskListQuery) -> TaskFlowResult<Vec<WorkTask>> {
-        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
-            r#"
-            SELECT t.task_id, t.name, t.owner_group, t.session_mode, t.priority, t.exec_type,
-                   t.exec_command, t.env_config_json, t.git_repo_url, t.git_base_ref,
-                   t.required_slots, t.disk_quota_mb, t.affinity_tags_json, t.status,
-                   t.progress_pct, t.assigned_node_id, t.current_epoch, t.instance_token,
-                   t.head_state_id, t.last_error, t.version, t.created_at, t.updated_at,
-                   t.completed_at,
-                   s.git_commit_sha AS head_commit_sha,
-                   s.stage_name AS head_stage_name
-            FROM work_tasks t
-            LEFT JOIN authoritative_task_states s ON t.head_state_id = s.state_id
-            WHERE 1=1
-            "#,
-        );
+    // -------------------------------------------------------------------------
+    // L1: Workspaces
+    // -------------------------------------------------------------------------
 
+    pub async fn list_workspaces(
+        &self,
+        query: &WorkspaceListQuery,
+    ) -> TaskFlowResult<Vec<Workspace>> {
+        let mut qb: QueryBuilder<Sqlite> =
+            QueryBuilder::new(format!("{WORKSPACE_SELECT} WHERE 1=1"));
         if let Some(status) = query
             .status
             .as_deref()
             .filter(|s| !s.is_empty() && *s != "all")
         {
-            qb.push(" AND t.status = ").push_bind(status.to_uppercase());
+            qb.push(" AND status = ").push_bind(status.to_uppercase());
         }
         if let Some(priority) = query
             .priority
             .as_deref()
             .filter(|s| !s.is_empty() && *s != "all")
         {
-            qb.push(" AND t.priority = ")
+            qb.push(" AND priority = ")
                 .push_bind(priority.to_uppercase());
         }
         if let Some(node_id) = query
@@ -996,66 +1090,50 @@ impl TaskFlowRepo {
             .filter(|s| !s.is_empty() && *s != "all")
         {
             if node_id == "__POOL__" {
-                qb.push(" AND t.assigned_node_id IS NULL");
+                qb.push(" AND assigned_node_id IS NULL");
             } else {
-                qb.push(" AND t.assigned_node_id = ").push_bind(node_id);
+                qb.push(" AND assigned_node_id = ").push_bind(node_id);
             }
         }
         if let Some(q) = query.q.as_deref().filter(|s| !s.trim().is_empty()) {
             let pattern = format!("%{}%", q.trim());
-            qb.push(" AND (t.task_id LIKE ")
+            qb.push(" AND (workspace_id LIKE ")
                 .push_bind(pattern.clone())
-                .push(" OR t.name LIKE ")
+                .push(" OR name LIKE ")
                 .push_bind(pattern.clone())
-                .push(" OR t.exec_command LIKE ")
+                .push(" OR common_goal LIKE ")
                 .push_bind(pattern)
                 .push(")");
         }
-        qb.push(" ORDER BY t.created_at DESC, t.task_id DESC");
+        qb.push(" ORDER BY created_at DESC, workspace_id DESC");
 
-        let rows: Vec<TaskRow> = qb
+        let rows: Vec<WorkspaceRow> = qb
             .build_query_as()
             .fetch_all(&self.pool)
             .await
             .map_err(db_err)?;
-        rows.into_iter().map(TaskRow::into_model).collect()
+        rows.into_iter().map(WorkspaceRow::into_model).collect()
     }
 
-    pub async fn get_task(&self, task_id: &str) -> TaskFlowResult<WorkTask> {
-        let row: Option<TaskRow> = sqlx::query_as(
-            r#"
-            SELECT t.task_id, t.name, t.owner_group, t.session_mode, t.priority, t.exec_type,
-                   t.exec_command, t.env_config_json, t.git_repo_url, t.git_base_ref,
-                   t.required_slots, t.disk_quota_mb, t.affinity_tags_json, t.status,
-                   t.progress_pct, t.assigned_node_id, t.current_epoch, t.instance_token,
-                   t.head_state_id, t.last_error, t.version, t.created_at, t.updated_at,
-                   t.completed_at,
-                   s.git_commit_sha AS head_commit_sha,
-                   s.stage_name AS head_stage_name
-            FROM work_tasks t
-            LEFT JOIN authoritative_task_states s ON t.head_state_id = s.state_id
-            WHERE t.task_id = ?
-            "#,
-        )
-        .bind(task_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db_err)?;
-        row.ok_or_else(|| TaskFlowError::NotFound(format!("task {task_id} not found")))?
+    pub async fn get_workspace(&self, workspace_id: &str) -> TaskFlowResult<Workspace> {
+        let row: Option<WorkspaceRow> =
+            sqlx::query_as(&format!("{WORKSPACE_SELECT} WHERE workspace_id = ?"))
+                .bind(workspace_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_err)?;
+        row.ok_or_else(|| TaskFlowError::NotFound(format!("workspace {workspace_id} not found")))?
             .into_model()
     }
 
-    pub async fn create_task(
+    pub async fn create_workspace(
         &self,
-        req: CreateTaskRequest,
+        req: CreateWorkspaceRequest,
         idempotency_key: Option<&str>,
-    ) -> TaskFlowResult<(WorkTask, bool)> {
-        if req.name.trim().is_empty()
-            || req.exec_command.trim().is_empty()
-            || req.git_repo_url.trim().is_empty()
-        {
+    ) -> TaskFlowResult<(Workspace, bool)> {
+        if req.name.trim().is_empty() || req.common_goal.trim().is_empty() {
             return Err(TaskFlowError::InvalidRequest(
-                "name, exec_command and git_repo_url are required".into(),
+                "workspace name and common_goal are required".into(),
             ));
         }
         if req.required_slots < 1 || req.disk_quota_mb < 128 {
@@ -1063,60 +1141,76 @@ impl TaskFlowRepo {
                 "required_slots >= 1 and disk_quota_mb >= 128 required".into(),
             ));
         }
+        if let GitRepoSource::External { ref repo_url, .. } = req.git_source {
+            if repo_url.trim().is_empty() {
+                return Err(TaskFlowError::InvalidRequest(
+                    "external git repo_url cannot be empty".into(),
+                ));
+            }
+        }
+        validate_retention_policy(&req.retention_policy)?;
 
         if let Some(key) = idempotency_key {
             let existing: Option<(String,)> =
-                sqlx::query_as("SELECT task_id FROM idempotency_keys WHERE request_id = ?")
+                sqlx::query_as("SELECT workspace_id FROM idempotency_keys WHERE request_id = ?")
                     .bind(key)
                     .fetch_optional(&self.pool)
                     .await
                     .map_err(db_err)?;
-            if let Some((task_id,)) = existing {
-                let task = self.get_task(&task_id).await?;
-                return Ok((task, false));
+            if let Some((ws_id,)) = existing {
+                let ws = self.get_workspace(&ws_id).await?;
+                return Ok((ws, false));
             }
         }
 
         if let Some(ref target_id) = req.assigned_node_id {
             let node_view = self.get_node(target_id).await?;
-            Self::check_node_capacity(&node_view, req.required_slots, req.disk_quota_mb)?;
+            Self::check_node_capacity(
+                &node_view,
+                req.required_slots as i32,
+                req.disk_quota_mb as i64,
+            )?;
         }
 
-        let task_id = req.task_id.unwrap_or_else(|| {
+        let workspace_id = req.workspace_id.unwrap_or_else(|| {
             format!(
-                "TSK-{}-{}",
+                "WS-{}-{}",
                 Utc::now().format("%Y%m%d"),
                 Uuid::new_v4().simple().to_string()[..6].to_uppercase()
             )
         });
-        let env_json = serde_json::to_string(&req.env_config).unwrap_or_else(|_| "{}".into());
+        let retention_json = serde_json::to_string(&req.retention_policy)
+            .map_err(|e| TaskFlowError::Internal(format!("serialize retention policy: {e}")))?;
+        let git_source_json = serde_json::to_string(&req.git_source)
+            .map_err(|e| TaskFlowError::Internal(format!("serialize git_source: {e}")))?;
+        let timeout_json = serde_json::to_string(&req.default_input_timeout)
+            .map_err(|e| TaskFlowError::Internal(format!("serialize timeout policy: {e}")))?;
         let tags_json = serde_json::to_string(&req.affinity_tags).unwrap_or_else(|_| "[]".into());
         let now = now_utc_str();
 
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query(
             r#"
-            INSERT INTO work_tasks (
-                task_id, name, owner_group, session_mode, priority, exec_type,
-                exec_command, env_config_json, git_repo_url, git_base_ref,
-                required_slots, disk_quota_mb, affinity_tags_json,
-                status, progress_pct, assigned_node_id, current_epoch,
-                instance_token, version, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, NULL, 0, NULL, 1, ?, ?)
+            INSERT INTO workspaces (
+                workspace_id, name, owner_group, common_goal, retention_policy_json,
+                git_source_json, default_input_timeout_json, allow_auto_plan_mutation,
+                priority, required_slots, disk_quota_mb, affinity_tags_json,
+                status, assigned_node_id, current_epoch, context_revision,
+                version, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'UNBOUND', NULL, 0, 0, 1, ?, ?)
             "#,
         )
-        .bind(&task_id)
+        .bind(&workspace_id)
         .bind(&req.name)
         .bind(&req.owner_group)
-        .bind(req.session_mode.as_str())
+        .bind(&req.common_goal)
+        .bind(&retention_json)
+        .bind(&git_source_json)
+        .bind(&timeout_json)
+        .bind(if req.allow_auto_plan_mutation { 1 } else { 0 })
         .bind(req.priority.as_str())
-        .bind(req.exec_type.as_str())
-        .bind(&req.exec_command)
-        .bind(&env_json)
-        .bind(&req.git_repo_url)
-        .bind(&req.git_base_ref)
-        .bind(req.required_slots)
-        .bind(req.disk_quota_mb)
+        .bind(req.required_slots as i32)
+        .bind(req.disk_quota_mb as i64)
         .bind(&tags_json)
         .bind(&now)
         .bind(&now)
@@ -1126,10 +1220,10 @@ impl TaskFlowRepo {
 
         if let Some(key) = idempotency_key {
             sqlx::query(
-                "INSERT OR IGNORE INTO idempotency_keys (request_id, task_id, created_at) VALUES (?, ?, ?)",
+                "INSERT OR IGNORE INTO idempotency_keys (request_id, workspace_id, created_at) VALUES (?, ?, ?)",
             )
             .bind(key)
-            .bind(&task_id)
+            .bind(&workspace_id)
             .bind(&now)
             .execute(&mut *tx)
             .await
@@ -1137,238 +1231,115 @@ impl TaskFlowRepo {
         }
         tx.commit().await.map_err(db_err)?;
 
-        let task = self.get_task(&task_id).await?;
-        Ok((task, true))
+        let ws = self.get_workspace(&workspace_id).await?;
+        Ok((ws, true))
     }
 
-    pub async fn delete_task(&self, task_id: &str) -> TaskFlowResult<()> {
-        let task = self.get_task(task_id).await?;
-        if task.status == TaskLifecycleStatus::Migrating {
+    pub async fn patch_workspace(
+        &self,
+        workspace_id: &str,
+        req: PatchWorkspaceRequest,
+    ) -> TaskFlowResult<Workspace> {
+        let ws = self.get_workspace(workspace_id).await?;
+        if let Some(ref pol) = req.retention_policy {
+            validate_retention_policy(pol)?;
+        }
+        let name = req.name.unwrap_or(ws.name);
+        let common_goal = req.common_goal.unwrap_or(ws.common_goal);
+        let retention_policy = req.retention_policy.unwrap_or(ws.retention_policy);
+        let default_input_timeout = req
+            .default_input_timeout
+            .unwrap_or(ws.default_input_timeout);
+        let allow_auto_plan_mutation = req
+            .allow_auto_plan_mutation
+            .unwrap_or(ws.allow_auto_plan_mutation);
+        let priority = req.priority.unwrap_or(ws.priority);
+        let affinity_tags = req.affinity_tags.unwrap_or(ws.affinity_tags);
+        let now = now_utc_str();
+
+        sqlx::query(
+            r#"
+            UPDATE workspaces
+            SET name = ?, common_goal = ?, retention_policy_json = ?,
+                default_input_timeout_json = ?, allow_auto_plan_mutation = ?,
+                priority = ?, affinity_tags_json = ?, updated_at = ?, version = version + 1
+            WHERE workspace_id = ?
+            "#,
+        )
+        .bind(&name)
+        .bind(&common_goal)
+        .bind(serde_json::to_string(&retention_policy).unwrap_or_default())
+        .bind(serde_json::to_string(&default_input_timeout).unwrap_or_default())
+        .bind(if allow_auto_plan_mutation { 1 } else { 0 })
+        .bind(priority.as_str())
+        .bind(serde_json::to_string(&affinity_tags).unwrap_or_else(|_| "[]".into()))
+        .bind(&now)
+        .bind(workspace_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        self.get_workspace(workspace_id).await
+    }
+
+    pub async fn delete_workspace(&self, workspace_id: &str) -> TaskFlowResult<()> {
+        let ws = self.get_workspace(workspace_id).await?;
+        if ws.status == WorkspaceStatus::Migrating {
             return Err(TaskFlowError::MigrationInProgress(format!(
-                "task {task_id} is currently migrating"
+                "workspace {workspace_id} is currently migrating"
             )));
         }
-        sqlx::query("DELETE FROM work_tasks WHERE task_id = ?")
-            .bind(task_id)
+        sqlx::query("DELETE FROM workspaces WHERE workspace_id = ?")
+            .bind(workspace_id)
             .execute(&self.pool)
             .await
             .map_err(db_err)?;
         Ok(())
     }
 
-    pub async fn list_task_states(
+    pub async fn apply_workspace_action(
         &self,
-        task_id: &str,
-    ) -> TaskFlowResult<Vec<AuthoritativeTaskState>> {
-        let _ = self.get_task(task_id).await?;
-        let rows: Vec<StateRow> = sqlx::query_as(
-            r#"
-            SELECT state_id, task_id, parent_state_id, epoch, state_seq, git_branch,
-                   git_commit_sha, stage_name, progress_pct, session_cursor_json,
-                   workspace_stats_json, committed_by_node, commit_reason, committed_at
-            FROM authoritative_task_states
-            WHERE task_id = ?
-            ORDER BY epoch DESC, state_seq DESC, committed_at DESC
-            "#,
-        )
-        .bind(task_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
-        Ok(rows.into_iter().map(StateRow::into_model).collect())
-    }
-
-    pub async fn get_state(&self, state_id: &str) -> TaskFlowResult<AuthoritativeTaskState> {
-        let row: Option<StateRow> = sqlx::query_as(
-            r#"
-            SELECT state_id, task_id, parent_state_id, epoch, state_seq, git_branch,
-                   git_commit_sha, stage_name, progress_pct, session_cursor_json,
-                   workspace_stats_json, committed_by_node, commit_reason, committed_at
-            FROM authoritative_task_states
-            WHERE state_id = ?
-            "#,
-        )
-        .bind(state_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db_err)?;
-        Ok(row
-            .ok_or_else(|| TaskFlowError::NotFound(format!("state {state_id} not found")))?
-            .into_model())
-    }
-
-    pub async fn commit_authoritative_state(
-        &self,
-        task_id: &str,
-        req: CommitTaskStateRequest,
-    ) -> TaskFlowResult<AuthoritativeTaskState> {
-        if req.git_commit_sha.len() != 40 {
-            return Err(TaskFlowError::InvalidRequest(
-                "git_commit_sha must be a 40-char hex hash".into(),
-            ));
-        }
-        let progress = req.progress_pct.min(100);
-
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
-        type TaskStateGuardRow = (i64, Option<String>, Option<String>, Option<String>, String);
-        let task_row: Option<TaskStateGuardRow> = sqlx::query_as(
-                "SELECT current_epoch, instance_token, head_state_id, assigned_node_id, status FROM work_tasks WHERE task_id = ?",
-            )
-            .bind(task_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db_err)?;
-
-        let (current_epoch, instance_token, head_state_id, assigned_node_id, status_str) =
-            task_row.ok_or_else(|| TaskFlowError::NotFound(format!("task {task_id} not found")))?;
-
-        if req.epoch != current_epoch {
-            return Err(TaskFlowError::EpochFenced(format!(
-                "task {task_id} is at epoch {current_epoch}, received stale epoch {}",
-                req.epoch
-            )));
-        }
-        if instance_token.as_deref() != Some(req.instance_token.as_str()) {
-            return Err(TaskFlowError::EpochFenced(format!(
-                "task {task_id} instance_token mismatch at epoch {current_epoch}"
-            )));
-        }
-
-        let state_id = Uuid::new_v4().to_string();
-        let now = now_utc_str();
-        let cursor_json =
-            serde_json::to_string(&req.session_cursor).unwrap_or_else(|_| "{}".into());
-        let stats_json =
-            serde_json::to_string(&req.workspace_stats).unwrap_or_else(|_| "{}".into());
-        let committed_by = req.committed_by_node.or(assigned_node_id);
-
-        let insert_res = sqlx::query(
-            r#"
-            INSERT INTO authoritative_task_states (
-                state_id, task_id, parent_state_id, epoch, state_seq, git_branch,
-                git_commit_sha, stage_name, progress_pct, session_cursor_json,
-                workspace_stats_json, committed_by_node, commit_reason, committed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            "#,
-        )
-        .bind(&state_id)
-        .bind(task_id)
-        .bind(&head_state_id)
-        .bind(req.epoch)
-        .bind(req.state_seq)
-        .bind(&req.git_branch)
-        .bind(&req.git_commit_sha)
-        .bind(&req.stage_name)
-        .bind(progress as i32)
-        .bind(&cursor_json)
-        .bind(&stats_json)
-        .bind(&committed_by)
-        .bind(req.commit_reason.as_str())
-        .bind(&now)
-        .execute(&mut *tx)
-        .await;
-
-        if let Err(e) = insert_res {
-            return Err(TaskFlowError::Conflict(format!(
-                "duplicate or invalid state commit for ({task_id}, epoch={}, seq={}): {e}",
-                req.epoch, req.state_seq
-            )));
-        }
-
-        let new_status = if req.commit_reason == CommitReason::FinalComplete || progress == 100 {
-            "COMPLETED"
-        } else if req.commit_reason == CommitReason::IdleSuspend {
-            "SESSION_IDLE"
-        } else {
-            status_str.as_str()
-        };
-        let completed_at = if new_status == "COMPLETED" {
-            Some(now.clone())
-        } else {
-            None
-        };
-
-        sqlx::query(
-            r#"
-            UPDATE work_tasks
-            SET head_state_id = ?, progress_pct = ?, status = ?,
-                completed_at = COALESCE(?, completed_at),
-                updated_at = ?, version = version + 1
-            WHERE task_id = ?
-            "#,
-        )
-        .bind(&state_id)
-        .bind(progress as i32)
-        .bind(new_status)
-        .bind(&completed_at)
-        .bind(&now)
-        .bind(task_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-
-        tx.commit().await.map_err(db_err)?;
-        self.get_state(&state_id).await
-    }
-
-    pub async fn apply_task_action(
-        &self,
-        task_id: &str,
-        action: TaskAction,
+        workspace_id: &str,
+        action: WorkspaceAction,
         expected_version: Option<i64>,
         error_msg: Option<&str>,
-    ) -> TaskFlowResult<WorkTask> {
-        let task = self.get_task(task_id).await?;
+    ) -> TaskFlowResult<Workspace> {
+        let ws = self.get_workspace(workspace_id).await?;
         if let Some(v) = expected_version {
-            if task.version != v {
+            if ws.version != v {
                 return Err(TaskFlowError::Conflict(format!(
-                    "optimistic lock mismatch for {task_id}: expected {v}, actual {}",
-                    task.version
+                    "optimistic lock mismatch for {workspace_id}: expected {v}, actual {}",
+                    ws.version
                 )));
             }
         }
 
-        let target_status = match (task.status, action) {
-            (TaskLifecycleStatus::SessionIdle, TaskAction::Start | TaskAction::Resume) => {
-                TaskLifecycleStatus::Running
-            }
+        let target_status = match (ws.status, action) {
             (
-                TaskLifecycleStatus::Paused,
-                TaskAction::Start | TaskAction::Resume | TaskAction::Retry,
+                WorkspaceStatus::Idle | WorkspaceStatus::Paused | WorkspaceStatus::Blocked,
+                WorkspaceAction::Start | WorkspaceAction::Resume,
             ) => {
-                if task.assigned_node_id.is_none() {
+                if ws.assigned_node_id.is_none() {
                     return Err(TaskFlowError::InvalidRequest(
-                        "task has no assigned node; use migrate to dispatch".into(),
+                        "workspace is unbound; migrate/dispatch it to a node first".into(),
                     ));
                 }
-                TaskLifecycleStatus::Running
+                WorkspaceStatus::Active
             }
             (
-                TaskLifecycleStatus::Failed,
-                TaskAction::Retry | TaskAction::Start | TaskAction::Resume,
-            ) => {
-                if task.assigned_node_id.is_none() {
-                    return Err(TaskFlowError::InvalidRequest(
-                        "task has no assigned node; use migrate to dispatch".into(),
-                    ));
-                }
-                TaskLifecycleStatus::Running
-            }
-            (
-                TaskLifecycleStatus::Running | TaskLifecycleStatus::SessionIdle,
-                TaskAction::Pause,
-            ) => TaskLifecycleStatus::Paused,
+                WorkspaceStatus::Active | WorkspaceStatus::Idle | WorkspaceStatus::AwaitingInput,
+                WorkspaceAction::Pause,
+            ) => WorkspaceStatus::Paused,
             (from, _) => {
                 return Err(TaskFlowError::Conflict(format!(
-                    "cannot apply action {action:?} in status {:?}",
+                    "cannot apply workspace action {action:?} in status {:?}",
                     from
                 )));
             }
         };
 
-        // Ensure assigned node is ONLINE + HEALTHY when starting/resuming/retrying.
-        if target_status == TaskLifecycleStatus::Running {
-            if let Some(ref node_id) = task.assigned_node_id {
+        if target_status == WorkspaceStatus::Active {
+            if let Some(ref node_id) = ws.assigned_node_id {
                 let node = self.get_node(node_id).await?;
                 if node.node.admin_status != NodeAdminStatus::Online
                     || node.node.health_status != NodeHealthStatus::Healthy
@@ -1384,55 +1355,86 @@ impl TaskFlowRepo {
         let now = now_utc_str();
         let res = sqlx::query(
             r#"
-            UPDATE work_tasks
+            UPDATE workspaces
             SET status = ?, last_error = ?, updated_at = ?, version = version + 1
-            WHERE task_id = ? AND version = ?
+            WHERE workspace_id = ? AND version = ?
             "#,
         )
         .bind(target_status.as_str())
         .bind(error_msg)
         .bind(&now)
-        .bind(task_id)
-        .bind(task.version)
+        .bind(workspace_id)
+        .bind(ws.version)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
 
         if res.rows_affected() == 0 {
             return Err(TaskFlowError::Conflict(format!(
-                "concurrent modification on task {task_id}"
+                "concurrent modification on workspace {workspace_id}"
             )));
         }
 
-        self.get_task(task_id).await
+        self.get_workspace(workspace_id).await
     }
 
-    pub async fn report_task_status(
+    pub async fn set_workspace_status(
         &self,
-        task_id: &str,
-        req: ReportTaskStatusRequest,
-    ) -> TaskFlowResult<WorkTask> {
+        workspace_id: &str,
+        status: WorkspaceStatus,
+        last_error: Option<&str>,
+    ) -> TaskFlowResult<Workspace> {
+        let now = now_utc_str();
+        let res = sqlx::query(
+            r#"
+            UPDATE workspaces
+            SET status = ?, last_error = ?, updated_at = ?, version = version + 1
+            WHERE workspace_id = ?
+            "#,
+        )
+        .bind(status.as_str())
+        .bind(last_error)
+        .bind(&now)
+        .bind(workspace_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        if res.rows_affected() == 0 {
+            return Err(TaskFlowError::NotFound(format!(
+                "workspace {workspace_id} not found"
+            )));
+        }
+        self.get_workspace(workspace_id).await
+    }
+
+    pub async fn report_workspace_status(
+        &self,
+        workspace_id: &str,
+        req: ReportWorkspaceStatusRequest,
+    ) -> TaskFlowResult<Workspace> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let row: Option<(i64, Option<String>, String)> = sqlx::query_as(
-            "SELECT current_epoch, instance_token, status FROM work_tasks WHERE task_id = ?",
+            "SELECT current_epoch, instance_token, status FROM workspaces WHERE workspace_id = ?",
         )
-        .bind(task_id)
+        .bind(workspace_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?;
 
-        let (current_epoch, instance_token, status_str) =
-            row.ok_or_else(|| TaskFlowError::NotFound(format!("task {task_id} not found")))?;
+        let (current_epoch, instance_token, status_str) = row.ok_or_else(|| {
+            TaskFlowError::NotFound(format!("workspace {workspace_id} not found"))
+        })?;
 
         if req.epoch != current_epoch {
             return Err(TaskFlowError::EpochFenced(format!(
-                "task {task_id} is at epoch {current_epoch}, received stale epoch {}",
+                "workspace {workspace_id} is at epoch {current_epoch}, received stale epoch {}",
                 req.epoch
             )));
         }
         if instance_token.as_deref() != Some(req.instance_token.as_str()) {
             return Err(TaskFlowError::EpochFenced(format!(
-                "task {task_id} instance_token mismatch at epoch {current_epoch}"
+                "workspace {workspace_id} instance_token mismatch at epoch {current_epoch}"
             )));
         }
 
@@ -1447,65 +1449,1418 @@ impl TaskFlowRepo {
         };
         let now = now_utc_str();
 
+        if let Some(ref item_id) = req.active_item_id {
+            if let Some(item_status) = req.item_status {
+                let completed_at = if item_status.is_terminal() {
+                    Some(now.clone())
+                } else {
+                    None
+                };
+                sqlx::query(
+                    r#"
+                    UPDATE task_items
+                    SET status = ?,
+                        progress_pct = COALESCE(?, progress_pct),
+                        started_at = CASE WHEN status = 'RUNNING' AND started_at IS NULL THEN ? ELSE started_at END,
+                        completed_at = COALESCE(?, completed_at),
+                        updated_at = ?
+                    WHERE item_id = ? AND workspace_id = ?
+                    "#,
+                )
+                .bind(item_status.as_str())
+                .bind(req.item_progress_pct.map(|p| p.min(100) as i32))
+                .bind(&now)
+                .bind(&completed_at)
+                .bind(&now)
+                .bind(item_id)
+                .bind(workspace_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            } else if let Some(pct) = req.item_progress_pct {
+                sqlx::query(
+                    "UPDATE task_items SET progress_pct = ?, updated_at = ? WHERE item_id = ? AND workspace_id = ?",
+                )
+                .bind(pct.min(100) as i32)
+                .bind(&now)
+                .bind(item_id)
+                .bind(workspace_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            }
+        }
+
+        let pending_json_update: Option<Option<String>> = if req.clear_pending_interaction {
+            Some(None)
+        } else {
+            req.pending_interaction
+                .as_ref()
+                .map(|pi| serde_json::to_string(pi).ok())
+        };
+
+        if let Some(pi_opt) = pending_json_update {
+            sqlx::query(
+                r#"
+                UPDATE workspaces
+                SET status = ?,
+                    active_task_id = COALESCE(?, active_task_id),
+                    active_item_id = COALESCE(?, active_item_id),
+                    pending_interaction_json = ?,
+                    last_error = COALESCE(?, last_error),
+                    updated_at = ?,
+                    version = version + 1
+                WHERE workspace_id = ?
+                "#,
+            )
+            .bind(&next_status)
+            .bind(&req.active_task_id)
+            .bind(&req.active_item_id)
+            .bind(pi_opt)
+            .bind(&err_msg)
+            .bind(&now)
+            .bind(workspace_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        } else {
+            sqlx::query(
+                r#"
+                UPDATE workspaces
+                SET status = ?,
+                    active_task_id = COALESCE(?, active_task_id),
+                    active_item_id = COALESCE(?, active_item_id),
+                    last_error = COALESCE(?, last_error),
+                    updated_at = ?,
+                    version = version + 1
+                WHERE workspace_id = ?
+                "#,
+            )
+            .bind(&next_status)
+            .bind(&req.active_task_id)
+            .bind(&req.active_item_id)
+            .bind(&err_msg)
+            .bind(&now)
+            .bind(workspace_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
+
+        self.recompute_rollup_tx(&mut tx, workspace_id).await?;
+        tx.commit().await.map_err(db_err)?;
+        self.get_workspace(workspace_id).await
+    }
+
+    pub async fn submit_proposals(
+        &self,
+        workspace_id: &str,
+        epoch: i64,
+        instance_token: &str,
+        interaction: &PendingInteraction,
+    ) -> TaskFlowResult<Workspace> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let row: Option<(i64, Option<String>)> = sqlx::query_as(
+            "SELECT current_epoch, instance_token FROM workspaces WHERE workspace_id = ?",
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let (cur_epoch, cur_token) = row.ok_or_else(|| {
+            TaskFlowError::NotFound(format!("workspace {workspace_id} not found"))
+        })?;
+        if cur_epoch != epoch || cur_token.as_deref() != Some(instance_token) {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {workspace_id} stale epoch/token on submit_proposals"
+            )));
+        }
+
+        let now = now_utc_str();
+        let pi_json = serde_json::to_string(interaction).unwrap_or_default();
         sqlx::query(
             r#"
-            UPDATE work_tasks
-            SET status = ?, last_error = COALESCE(?, last_error), updated_at = ?, version = version + 1
-            WHERE task_id = ?
+            UPDATE workspaces
+            SET status = 'AWAITING_INPUT',
+                pending_interaction_json = ?,
+                updated_at = ?,
+                version = version + 1
+            WHERE workspace_id = ?
             "#,
         )
-        .bind(&next_status)
-        .bind(&err_msg)
+        .bind(&pi_json)
         .bind(&now)
-        .bind(task_id)
+        .bind(workspace_id)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
 
+        sqlx::query(
+            "UPDATE task_items SET status = 'AWAITING_INPUT', updated_at = ? WHERE item_id = ? AND workspace_id = ?",
+        )
+        .bind(&now)
+        .bind(&interaction.item_id)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        self.recompute_rollup_tx(&mut tx, workspace_id).await?;
         tx.commit().await.map_err(db_err)?;
-        self.get_task(task_id).await
+        self.get_workspace(workspace_id).await
     }
 
-    pub async fn set_task_status(
-        &self,
-        task_id: &str,
-        status: TaskLifecycleStatus,
-        last_error: Option<&str>,
-    ) -> TaskFlowResult<WorkTask> {
-        let now = now_utc_str();
-        let completed_at = if status == TaskLifecycleStatus::Completed {
-            Some(now.clone())
-        } else {
-            None
-        };
-        let res = sqlx::query(
+    // -------------------------------------------------------------------------
+    // L2: WorkTasks & L3: TaskItems (+ DAG validation & 3-tier Rollup)
+    // -------------------------------------------------------------------------
+
+    pub async fn list_work_tasks(&self, workspace_id: &str) -> TaskFlowResult<Vec<WorkTask>> {
+        let _ = self.get_workspace(workspace_id).await?;
+        let rows: Vec<WorkTaskRow> = sqlx::query_as(
             r#"
-            UPDATE work_tasks
-            SET status = ?, last_error = ?,
-                completed_at = COALESCE(?, completed_at),
-                updated_at = ?, version = version + 1
+            SELECT task_id, workspace_id, seq_order, name, goal_description,
+                   priority, status, progress_pct, task_params_json,
+                   created_at, updated_at, completed_at
+            FROM work_tasks
+            WHERE workspace_id = ?
+            ORDER BY seq_order ASC, created_at ASC, task_id ASC
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        rows.into_iter().map(WorkTaskRow::into_model).collect()
+    }
+
+    pub async fn get_work_task(&self, task_id: &str) -> TaskFlowResult<WorkTask> {
+        let row: Option<WorkTaskRow> = sqlx::query_as(
+            r#"
+            SELECT task_id, workspace_id, seq_order, name, goal_description,
+                   priority, status, progress_pct, task_params_json,
+                   created_at, updated_at, completed_at
+            FROM work_tasks
             WHERE task_id = ?
             "#,
         )
-        .bind(status.as_str())
-        .bind(last_error)
-        .bind(&completed_at)
+        .bind(task_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        row.ok_or_else(|| TaskFlowError::NotFound(format!("work_task {task_id} not found")))?
+            .into_model()
+    }
+
+    pub async fn create_work_task(
+        &self,
+        workspace_id: &str,
+        req: CreateWorkTaskRequest,
+    ) -> TaskFlowResult<WorkTask> {
+        if req.name.trim().is_empty() {
+            return Err(TaskFlowError::InvalidRequest(
+                "work_task name is required".into(),
+            ));
+        }
+        let _ = self.get_workspace(workspace_id).await?;
+        let max_seq: (i64,) = sqlx::query_as(
+            "SELECT COALESCE(MAX(seq_order), 0) FROM work_tasks WHERE workspace_id = ?",
+        )
+        .bind(workspace_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let seq_order = req.seq_order.unwrap_or((max_seq.0 + 1) as u32);
+        let task_id = req.task_id.unwrap_or_else(|| {
+            format!(
+                "TSK-{}",
+                Uuid::new_v4().simple().to_string()[..8].to_uppercase()
+            )
+        });
+        let params_json = serde_json::to_string(&req.task_params).unwrap_or_else(|_| "{}".into());
+        let now = now_utc_str();
+
+        sqlx::query(
+            r#"
+            INSERT INTO work_tasks (
+                task_id, workspace_id, seq_order, name, goal_description,
+                priority, status, progress_pct, task_params_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', 0, ?, ?, ?)
+            "#,
+        )
+        .bind(&task_id)
+        .bind(workspace_id)
+        .bind(seq_order as i32)
+        .bind(&req.name)
+        .bind(&req.goal_description)
+        .bind(req.priority.as_str())
+        .bind(&params_json)
+        .bind(&now)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        self.get_work_task(&task_id).await
+    }
+
+    pub async fn patch_work_task(
+        &self,
+        task_id: &str,
+        req: PatchWorkTaskRequest,
+    ) -> TaskFlowResult<WorkTask> {
+        let task = self.get_work_task(task_id).await?;
+        let seq_order = req.seq_order.unwrap_or(task.seq_order);
+        let name = req.name.unwrap_or(task.name);
+        let goal_description = req.goal_description.unwrap_or(task.goal_description);
+        let priority = req.priority.unwrap_or(task.priority);
+        let task_params = req.task_params.unwrap_or(task.task_params);
+        let now = now_utc_str();
+
+        sqlx::query(
+            r#"
+            UPDATE work_tasks
+            SET seq_order = ?, name = ?, goal_description = ?, priority = ?,
+                task_params_json = ?, updated_at = ?
+            WHERE task_id = ?
+            "#,
+        )
+        .bind(seq_order as i32)
+        .bind(&name)
+        .bind(&goal_description)
+        .bind(priority.as_str())
+        .bind(serde_json::to_string(&task_params).unwrap_or_else(|_| "{}".into()))
         .bind(&now)
         .bind(task_id)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
 
-        if res.rows_affected() == 0 {
-            return Err(TaskFlowError::NotFound(format!("task {task_id} not found")));
+        self.get_work_task(task_id).await
+    }
+
+    pub async fn delete_work_task(&self, task_id: &str) -> TaskFlowResult<()> {
+        let task = self.get_work_task(task_id).await?;
+        if task.status == TaskStatus::InProgress || task.status == TaskStatus::AwaitingInput {
+            return Err(TaskFlowError::Conflict(format!(
+                "work_task {task_id} has active execution; pause or complete it first"
+            )));
         }
-        self.get_task(task_id).await
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        sqlx::query("DELETE FROM work_tasks WHERE task_id = ?")
+            .bind(task_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        self.recompute_rollup_tx(&mut tx, &task.workspace_id)
+            .await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn list_workspace_items(&self, workspace_id: &str) -> TaskFlowResult<Vec<TaskItem>> {
+        let _ = self.get_workspace(workspace_id).await?;
+        let rows: Vec<TaskItemRow> = sqlx::query_as(
+            r#"
+            SELECT i.item_id, i.task_id, i.workspace_id, i.step_index, i.depends_on_json,
+                   i.name, i.exec_type, i.driver_mode, i.exec_command, i.quiesce_hook_cmd,
+                   i.env_overrides_json, i.resumable, i.cross_platform, i.status, i.progress_pct,
+                   i.structured_outcome_json, i.last_error, i.started_at, i.updated_at, i.completed_at
+            FROM task_items i
+            JOIN work_tasks t ON i.task_id = t.task_id
+            WHERE i.workspace_id = ?
+            ORDER BY t.seq_order ASC, i.step_index ASC, i.item_id ASC
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        rows.into_iter().map(TaskItemRow::into_model).collect()
+    }
+
+    pub async fn list_task_items(&self, task_id: &str) -> TaskFlowResult<Vec<TaskItem>> {
+        let _ = self.get_work_task(task_id).await?;
+        let rows: Vec<TaskItemRow> = sqlx::query_as(
+            r#"
+            SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
+                   name, exec_type, driver_mode, exec_command, quiesce_hook_cmd,
+                   env_overrides_json, resumable, cross_platform, status, progress_pct,
+                   structured_outcome_json, last_error, started_at, updated_at, completed_at
+            FROM task_items
+            WHERE task_id = ?
+            ORDER BY step_index ASC, item_id ASC
+            "#,
+        )
+        .bind(task_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        rows.into_iter().map(TaskItemRow::into_model).collect()
+    }
+
+    pub async fn get_task_item(&self, item_id: &str) -> TaskFlowResult<TaskItem> {
+        let row: Option<TaskItemRow> = sqlx::query_as(
+            r#"
+            SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
+                   name, exec_type, driver_mode, exec_command, quiesce_hook_cmd,
+                   env_overrides_json, resumable, cross_platform, status, progress_pct,
+                   structured_outcome_json, last_error, started_at, updated_at, completed_at
+            FROM task_items
+            WHERE item_id = ?
+            "#,
+        )
+        .bind(item_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        row.ok_or_else(|| TaskFlowError::NotFound(format!("task_item {item_id} not found")))?
+            .into_model()
+    }
+
+    pub async fn create_task_item(
+        &self,
+        workspace_id: &str,
+        task_id: &str,
+        req: CreateTaskItemRequest,
+    ) -> TaskFlowResult<TaskItem> {
+        if req.name.trim().is_empty() || req.exec_command.trim().is_empty() {
+            return Err(TaskFlowError::InvalidRequest(
+                "task_item name and exec_command are required".into(),
+            ));
+        }
+
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let task_ws: Option<(String,)> =
+            sqlx::query_as("SELECT workspace_id FROM work_tasks WHERE task_id = ?")
+                .bind(task_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let (owner_ws,) = task_ws
+            .ok_or_else(|| TaskFlowError::NotFound(format!("work_task {task_id} not found")))?;
+        if owner_ws != workspace_id {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "work_task {task_id} belongs to workspace {owner_ws}, not {workspace_id}"
+            )));
+        }
+
+        let max_step: (i64,) =
+            sqlx::query_as("SELECT COALESCE(MAX(step_index), 0) FROM task_items WHERE task_id = ?")
+                .bind(task_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let step_index = req.step_index.unwrap_or((max_step.0 + 1) as u32);
+        let item_id = req.item_id.unwrap_or_else(|| {
+            format!(
+                "ITM-{}",
+                Uuid::new_v4().simple().to_string()[..8].to_uppercase()
+            )
+        });
+
+        Self::validate_item_dependencies_tx(&mut tx, workspace_id, &item_id, &req.depends_on)
+            .await?;
+
+        let deps_json = serde_json::to_string(&req.depends_on).unwrap_or_else(|_| "[]".into());
+        let env_json = serde_json::to_string(&req.env_overrides).unwrap_or_else(|_| "{}".into());
+        let now = now_utc_str();
+
+        sqlx::query(
+            r#"
+            INSERT INTO task_items (
+                item_id, task_id, workspace_id, step_index, depends_on_json,
+                name, exec_type, driver_mode, exec_command, quiesce_hook_cmd,
+                env_overrides_json, resumable, cross_platform, status, progress_pct, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, ?)
+            "#,
+        )
+        .bind(&item_id)
+        .bind(task_id)
+        .bind(workspace_id)
+        .bind(step_index as i32)
+        .bind(&deps_json)
+        .bind(&req.name)
+        .bind(&req.exec_type)
+        .bind(req.driver_mode.as_str())
+        .bind(&req.exec_command)
+        .bind(&req.quiesce_hook_cmd)
+        .bind(&env_json)
+        .bind(if req.resumable { 1 } else { 0 })
+        .bind(if req.cross_platform { 1 } else { 0 })
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        self.recompute_rollup_tx(&mut tx, workspace_id).await?;
+        tx.commit().await.map_err(db_err)?;
+        self.get_task_item(&item_id).await
+    }
+
+    pub async fn patch_task_item(
+        &self,
+        item_id: &str,
+        req: PatchTaskItemRequest,
+    ) -> TaskFlowResult<TaskItem> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let item = Self::get_item_tx(&mut tx, item_id).await?;
+        if matches!(
+            item.status,
+            TaskItemStatus::Running | TaskItemStatus::AwaitingInput
+        ) {
+            return Err(TaskFlowError::Conflict(format!(
+                "cannot modify active task_item {item_id}"
+            )));
+        }
+
+        let depends_on = req.depends_on.unwrap_or(item.depends_on);
+        Self::validate_item_dependencies_tx(&mut tx, &item.workspace_id, item_id, &depends_on)
+            .await?;
+
+        let step_index = req.step_index.unwrap_or(item.step_index);
+        let name = req.name.unwrap_or(item.name);
+        let driver_mode = req.driver_mode.unwrap_or(item.driver_mode);
+        let exec_command = req.exec_command.unwrap_or(item.exec_command);
+        let quiesce_hook_cmd = req.quiesce_hook_cmd.or(item.quiesce_hook_cmd);
+        let env_overrides = req.env_overrides.unwrap_or(item.env_overrides);
+        let resumable = req.resumable.unwrap_or(item.resumable);
+        let cross_platform = req.cross_platform.unwrap_or(item.cross_platform);
+        let now = now_utc_str();
+
+        sqlx::query(
+            r#"
+            UPDATE task_items
+            SET step_index = ?, depends_on_json = ?, name = ?, driver_mode = ?,
+                exec_command = ?, quiesce_hook_cmd = ?, env_overrides_json = ?,
+                resumable = ?, cross_platform = ?, updated_at = ?
+            WHERE item_id = ?
+            "#,
+        )
+        .bind(step_index as i32)
+        .bind(serde_json::to_string(&depends_on).unwrap_or_else(|_| "[]".into()))
+        .bind(&name)
+        .bind(driver_mode.as_str())
+        .bind(&exec_command)
+        .bind(&quiesce_hook_cmd)
+        .bind(serde_json::to_string(&env_overrides).unwrap_or_else(|_| "{}".into()))
+        .bind(if resumable { 1 } else { 0 })
+        .bind(if cross_platform { 1 } else { 0 })
+        .bind(&now)
+        .bind(item_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        self.recompute_rollup_tx(&mut tx, &item.workspace_id)
+            .await?;
+        tx.commit().await.map_err(db_err)?;
+        self.get_task_item(item_id).await
+    }
+
+    pub async fn delete_task_item(&self, item_id: &str) -> TaskFlowResult<()> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let item = Self::get_item_tx(&mut tx, item_id).await?;
+        if matches!(
+            item.status,
+            TaskItemStatus::Running | TaskItemStatus::AwaitingInput
+        ) {
+            return Err(TaskFlowError::Conflict(format!(
+                "cannot delete active task_item {item_id}"
+            )));
+        }
+        sqlx::query("DELETE FROM task_items WHERE item_id = ?")
+            .bind(item_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        self.recompute_rollup_tx(&mut tx, &item.workspace_id)
+            .await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn apply_task_item_action(
+        &self,
+        item_id: &str,
+        action: TaskItemAction,
+        reason: Option<&str>,
+    ) -> TaskFlowResult<TaskItem> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let item = Self::get_item_tx(&mut tx, item_id).await?;
+
+        let target_status = match (item.status, action) {
+            (
+                TaskItemStatus::Pending | TaskItemStatus::Ready | TaskItemStatus::Paused,
+                TaskItemAction::Start | TaskItemAction::Resume,
+            ) => TaskItemStatus::Ready,
+            (TaskItemStatus::Failed, TaskItemAction::Retry) => TaskItemStatus::Ready,
+            (
+                TaskItemStatus::Running
+                | TaskItemStatus::AwaitingInput
+                | TaskItemStatus::SessionIdle
+                | TaskItemStatus::Ready,
+                TaskItemAction::Pause,
+            ) => TaskItemStatus::Paused,
+            (
+                TaskItemStatus::Pending
+                | TaskItemStatus::Ready
+                | TaskItemStatus::Running
+                | TaskItemStatus::AwaitingInput
+                | TaskItemStatus::SessionIdle
+                | TaskItemStatus::Paused
+                | TaskItemStatus::Failed,
+                TaskItemAction::Skip,
+            ) => TaskItemStatus::Skipped,
+            (from, _) => {
+                return Err(TaskFlowError::Conflict(format!(
+                    "cannot apply item action {action:?} in status {:?}",
+                    from
+                )));
+            }
+        };
+
+        let now = now_utc_str();
+        let completed_at = if target_status == TaskItemStatus::Skipped {
+            Some(now.clone())
+        } else {
+            None
+        };
+        let progress_pct = if target_status == TaskItemStatus::Skipped {
+            100
+        } else if action == TaskItemAction::Retry {
+            0
+        } else {
+            item.progress_pct as i32
+        };
+
+        sqlx::query(
+            r#"
+            UPDATE task_items
+            SET status = ?,
+                progress_pct = ?,
+                last_error = ?,
+                completed_at = COALESCE(?, completed_at),
+                updated_at = ?
+            WHERE item_id = ?
+            "#,
+        )
+        .bind(target_status.as_str())
+        .bind(progress_pct)
+        .bind(reason)
+        .bind(&completed_at)
+        .bind(&now)
+        .bind(item_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        self.recompute_rollup_tx(&mut tx, &item.workspace_id)
+            .await?;
+        tx.commit().await.map_err(db_err)?;
+        self.get_task_item(item_id).await
+    }
+
+    pub async fn accept_proposed_items(
+        &self,
+        workspace_id: &str,
+        fallback_task_id: &str,
+        proposals: &[ProposedTaskItem],
+        approved_keys: &[String],
+    ) -> TaskFlowResult<Vec<TaskItem>> {
+        let (items, _) = self
+            .accept_proposed_items_idempotent(
+                workspace_id,
+                fallback_task_id,
+                None,
+                proposals,
+                approved_keys,
+            )
+            .await?;
+        Ok(items)
+    }
+
+    pub async fn accept_proposed_items_idempotent(
+        &self,
+        workspace_id: &str,
+        fallback_task_id: &str,
+        idempotency_key: Option<&str>,
+        proposals: &[ProposedTaskItem],
+        approved_keys: &[String],
+    ) -> TaskFlowResult<(Vec<TaskItem>, bool)> {
+        let scoped_key = idempotency_key
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(|k| format!("prop:{workspace_id}:{k}"));
+
+        let approved_set: HashSet<&str> = approved_keys.iter().map(String::as_str).collect();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+
+        if let Some(ref req_id) = scoped_key {
+            let existing: Option<(Option<String>,)> =
+                sqlx::query_as("SELECT result_json FROM idempotency_keys WHERE request_id = ?")
+                    .bind(req_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+            if let Some((result_json,)) = existing {
+                let cached_ids: Vec<String> = result_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                tx.commit().await.map_err(db_err)?;
+                let mut items = Vec::with_capacity(cached_ids.len());
+                for id in cached_ids {
+                    if let Ok(item) = self.get_task_item(&id).await {
+                        items.push(item);
+                    }
+                }
+                return Ok((items, true));
+            }
+        }
+
+        let mut created_ids = Vec::new();
+        let now = now_utc_str();
+
+        for proposal in proposals {
+            if !approved_set.contains(proposal.proposal_key.as_str()) {
+                continue;
+            }
+            let target_task_id = proposal
+                .target_task_id
+                .as_deref()
+                .unwrap_or(fallback_task_id);
+            let task_ws: Option<(String,)> =
+                sqlx::query_as("SELECT workspace_id FROM work_tasks WHERE task_id = ?")
+                    .bind(target_task_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+            let Some((owner_ws,)) = task_ws else {
+                return Err(TaskFlowError::NotFound(format!(
+                    "proposal target work_task {target_task_id} not found"
+                )));
+            };
+            if owner_ws != workspace_id {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "proposal target work_task {target_task_id} belongs to another workspace"
+                )));
+            }
+
+            let max_step: (i64,) = sqlx::query_as(
+                "SELECT COALESCE(MAX(step_index), 0) FROM task_items WHERE task_id = ?",
+            )
+            .bind(target_task_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            let item_id = format!(
+                "ITM-{}",
+                Uuid::new_v4().simple().to_string()[..8].to_uppercase()
+            );
+
+            Self::validate_item_dependencies_tx(
+                &mut tx,
+                workspace_id,
+                &item_id,
+                &proposal.depends_on,
+            )
+            .await?;
+
+            sqlx::query(
+                r#"
+                INSERT INTO task_items (
+                    item_id, task_id, workspace_id, step_index, depends_on_json,
+                    name, exec_type, driver_mode, exec_command, quiesce_hook_cmd,
+                    env_overrides_json, resumable, cross_platform, status, progress_pct, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'PROCESS', ?, ?, NULL, '{}', ?, ?, 'PENDING', 0, ?)
+                "#,
+            )
+            .bind(&item_id)
+            .bind(target_task_id)
+            .bind(workspace_id)
+            .bind((max_step.0 + 1) as i32)
+            .bind(serde_json::to_string(&proposal.depends_on).unwrap_or_else(|_| "[]".into()))
+            .bind(&proposal.name)
+            .bind(proposal.driver_mode.as_str())
+            .bind(&proposal.exec_command)
+            .bind(if proposal.resumable { 1 } else { 0 })
+            .bind(if proposal.cross_platform { 1 } else { 0 })
+            .bind(&now)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+
+            created_ids.push(item_id);
+        }
+
+        sqlx::query(
+            r#"
+            UPDATE task_items
+            SET status = 'RUNNING', updated_at = ?
+            WHERE workspace_id = ? AND status = 'AWAITING_INPUT'
+            "#,
+        )
+        .bind(&now)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        sqlx::query(
+            r#"
+            UPDATE workspaces
+            SET pending_interaction_json = NULL,
+                status = CASE WHEN status = 'AWAITING_INPUT' THEN 'ACTIVE' ELSE status END,
+                updated_at = ?,
+                version = version + 1
+            WHERE workspace_id = ?
+            "#,
+        )
+        .bind(&now)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        if let Some(ref req_id) = scoped_key {
+            let result_json = serde_json::to_string(&created_ids).unwrap_or_else(|_| "[]".into());
+            sqlx::query(
+                "INSERT INTO idempotency_keys (request_id, workspace_id, result_json, created_at) VALUES (?, ?, ?, ?)",
+            )
+            .bind(req_id)
+            .bind(workspace_id)
+            .bind(&result_json)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
+
+        self.recompute_rollup_tx(&mut tx, workspace_id).await?;
+        tx.commit().await.map_err(db_err)?;
+
+        let mut items = Vec::with_capacity(created_ids.len());
+        for id in created_ids {
+            items.push(self.get_task_item(&id).await?);
+        }
+        Ok((items, false))
+    }
+
+    pub async fn compensate_proposed_items(
+        &self,
+        workspace_id: &str,
+        idempotency_key: Option<&str>,
+        created_item_ids: &[String],
+        restore_interaction: &PendingInteraction,
+    ) -> TaskFlowResult<()> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let now = now_utc_str();
+
+        for item_id in created_item_ids {
+            sqlx::query("DELETE FROM task_items WHERE item_id = ? AND workspace_id = ?")
+                .bind(item_id)
+                .bind(workspace_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        }
+
+        if let Some(key) = idempotency_key.map(str::trim).filter(|k| !k.is_empty()) {
+            let scoped = format!("prop:{workspace_id}:{key}");
+            sqlx::query("DELETE FROM idempotency_keys WHERE request_id = ?")
+                .bind(scoped)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        }
+
+        sqlx::query(
+            "UPDATE task_items SET status = 'AWAITING_INPUT', updated_at = ? WHERE item_id = ? AND workspace_id = ?",
+        )
+        .bind(&now)
+        .bind(&restore_interaction.item_id)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let pending_json = serde_json::to_string(restore_interaction).ok();
+        sqlx::query(
+            r#"
+            UPDATE workspaces
+            SET pending_interaction_json = ?,
+                status = 'AWAITING_INPUT',
+                updated_at = ?,
+                version = version + 1
+            WHERE workspace_id = ?
+            "#,
+        )
+        .bind(pending_json)
+        .bind(&now)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        self.recompute_rollup_tx(&mut tx, workspace_id).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn next_runnable_item(
+        &self,
+        workspace_id: &str,
+    ) -> TaskFlowResult<Option<(WorkTask, TaskItem)>> {
+        let items = self.list_workspace_items(workspace_id).await?;
+        let active_exists = items.iter().any(|it| {
+            matches!(
+                it.status,
+                TaskItemStatus::Running
+                    | TaskItemStatus::AwaitingInput
+                    | TaskItemStatus::SessionIdle
+            )
+        });
+        if active_exists {
+            return Ok(None);
+        }
+
+        let satisfied: HashSet<&str> = items
+            .iter()
+            .filter(|it| it.status.is_satisfied_dependency())
+            .map(|it| it.item_id.as_str())
+            .collect();
+
+        for item in &items {
+            if matches!(item.status, TaskItemStatus::Pending | TaskItemStatus::Ready)
+                && item
+                    .depends_on
+                    .iter()
+                    .all(|dep| satisfied.contains(dep.as_str()))
+            {
+                let task = self.get_work_task(&item.task_id).await?;
+                return Ok(Some((task, item.clone())));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn get_item_tx(
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        item_id: &str,
+    ) -> TaskFlowResult<TaskItem> {
+        let row: Option<TaskItemRow> = sqlx::query_as(
+            r#"
+            SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
+                   name, exec_type, driver_mode, exec_command, quiesce_hook_cmd,
+                   env_overrides_json, resumable, cross_platform, status, progress_pct,
+                   structured_outcome_json, last_error, started_at, updated_at, completed_at
+            FROM task_items
+            WHERE item_id = ?
+            "#,
+        )
+        .bind(item_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        row.ok_or_else(|| TaskFlowError::NotFound(format!("task_item {item_id} not found")))?
+            .into_model()
+    }
+
+    async fn validate_item_dependencies_tx(
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        workspace_id: &str,
+        item_id: &str,
+        depends_on: &[String],
+    ) -> TaskFlowResult<()> {
+        if depends_on.iter().any(|d| d == item_id) {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "task_item {item_id} cannot depend on itself"
+            )));
+        }
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT item_id, depends_on_json FROM task_items WHERE workspace_id = ?",
+        )
+        .bind(workspace_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_err)?;
+
+        let mut graph: HashMap<String, Vec<String>> = HashMap::with_capacity(rows.len() + 1);
+        for (id, deps_json) in rows {
+            let deps: Vec<String> = serde_json::from_str(&deps_json).unwrap_or_default();
+            graph.insert(id, deps);
+        }
+
+        for dep in depends_on {
+            if !graph.contains_key(dep) {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "dependency item {dep} does not exist in workspace {workspace_id}"
+                )));
+            }
+        }
+        graph.insert(item_id.to_string(), depends_on.to_vec());
+
+        // DFS 3-color cycle detection.
+        let mut color: HashMap<&str, u8> = HashMap::with_capacity(graph.len());
+        fn has_cycle<'a>(
+            node: &'a str,
+            graph: &'a HashMap<String, Vec<String>>,
+            color: &mut HashMap<&'a str, u8>,
+        ) -> bool {
+            match color.get(node).copied() {
+                Some(1) => return true,
+                Some(2) => return false,
+                _ => {}
+            }
+            color.insert(node, 1);
+            if let Some(deps) = graph.get(node) {
+                for d in deps {
+                    if has_cycle(d.as_str(), graph, color) {
+                        return true;
+                    }
+                }
+            }
+            color.insert(node, 2);
+            false
+        }
+
+        if has_cycle(item_id, &graph, &mut color) {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "dependency cycle detected involving task_item {item_id}"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn recompute_rollup_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        workspace_id: &str,
+    ) -> TaskFlowResult<()> {
+        let task_rows: Vec<WorkTaskRow> = sqlx::query_as(
+            r#"
+            SELECT task_id, workspace_id, seq_order, name, goal_description,
+                   priority, status, progress_pct, task_params_json,
+                   created_at, updated_at, completed_at
+            FROM work_tasks
+            WHERE workspace_id = ?
+            ORDER BY seq_order ASC, task_id ASC
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_err)?;
+
+        let item_rows: Vec<TaskItemRow> = sqlx::query_as(
+            r#"
+            SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
+                   name, exec_type, driver_mode, exec_command, quiesce_hook_cmd,
+                   env_overrides_json, resumable, cross_platform, status, progress_pct,
+                   structured_outcome_json, last_error, started_at, updated_at, completed_at
+            FROM task_items
+            WHERE workspace_id = ?
+            ORDER BY step_index ASC, item_id ASC
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_err)?;
+
+        let mut items: Vec<TaskItem> = item_rows
+            .into_iter()
+            .map(TaskItemRow::into_model)
+            .collect::<TaskFlowResult<Vec<_>>>()?;
+
+        let satisfied: HashSet<String> = items
+            .iter()
+            .filter(|i| i.status.is_satisfied_dependency())
+            .map(|i| i.item_id.clone())
+            .collect();
+
+        let now = now_utc_str();
+        for item in &mut items {
+            if item.status == TaskItemStatus::Pending
+                && item.depends_on.iter().all(|d| satisfied.contains(d))
+            {
+                item.status = TaskItemStatus::Ready;
+                sqlx::query(
+                    "UPDATE task_items SET status = 'READY', updated_at = ? WHERE item_id = ?",
+                )
+                .bind(&now)
+                .bind(&item.item_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(db_err)?;
+            }
+        }
+
+        let mut task_statuses = Vec::with_capacity(task_rows.len());
+        for t_row in task_rows {
+            let task = t_row.into_model()?;
+            let t_items: Vec<&TaskItem> =
+                items.iter().filter(|i| i.task_id == task.task_id).collect();
+            let (new_status, progress_pct) = if t_items.is_empty() {
+                (TaskStatus::Pending, 0u8)
+            } else {
+                let sum_pct: u32 = t_items
+                    .iter()
+                    .map(|i| {
+                        if i.status.is_satisfied_dependency() {
+                            100
+                        } else {
+                            i.progress_pct as u32
+                        }
+                    })
+                    .sum();
+                let avg_pct = (sum_pct / t_items.len() as u32).min(100) as u8;
+                let st = if t_items
+                    .iter()
+                    .any(|i| i.status == TaskItemStatus::AwaitingInput)
+                {
+                    TaskStatus::AwaitingInput
+                } else if t_items.iter().any(|i| {
+                    matches!(
+                        i.status,
+                        TaskItemStatus::Running | TaskItemStatus::SessionIdle
+                    )
+                }) {
+                    TaskStatus::InProgress
+                } else if t_items.iter().any(|i| i.status == TaskItemStatus::Failed) {
+                    TaskStatus::Failed
+                } else if t_items.iter().all(|i| i.status.is_satisfied_dependency()) {
+                    TaskStatus::Completed
+                } else if t_items.iter().any(|i| i.status == TaskItemStatus::Paused) {
+                    TaskStatus::Paused
+                } else if t_items.iter().any(|i| i.status.is_satisfied_dependency()) {
+                    TaskStatus::InProgress
+                } else {
+                    TaskStatus::Pending
+                };
+                (st, avg_pct)
+            };
+
+            let completed_at = if new_status == TaskStatus::Completed {
+                Some(now.clone())
+            } else {
+                None
+            };
+            sqlx::query(
+                r#"
+                UPDATE work_tasks
+                SET status = ?, progress_pct = ?, completed_at = COALESCE(?, completed_at), updated_at = ?
+                WHERE task_id = ?
+                "#,
+            )
+            .bind(new_status.as_str())
+            .bind(progress_pct as i32)
+            .bind(&completed_at)
+            .bind(&now)
+            .bind(&task.task_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+
+            task_statuses.push(new_status);
+        }
+
+        let ws_status_row: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT status, assigned_node_id FROM workspaces WHERE workspace_id = ?",
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?;
+
+        if let Some((cur_ws_status, assigned_node_id)) = ws_status_row {
+            let cur = WorkspaceStatus::parse(&cur_ws_status).unwrap_or(WorkspaceStatus::Unbound);
+            if !matches!(
+                cur,
+                WorkspaceStatus::Unbound | WorkspaceStatus::Migrating | WorkspaceStatus::Paused
+            ) {
+                let next_ws = if !task_statuses.is_empty()
+                    && task_statuses.iter().all(|s| *s == TaskStatus::Completed)
+                {
+                    WorkspaceStatus::Completed
+                } else if items
+                    .iter()
+                    .any(|i| i.status == TaskItemStatus::AwaitingInput)
+                {
+                    WorkspaceStatus::AwaitingInput
+                } else if items.iter().any(|i| i.status == TaskItemStatus::Failed)
+                    && !items.iter().any(|i| {
+                        matches!(
+                            i.status,
+                            TaskItemStatus::Running
+                                | TaskItemStatus::Pending
+                                | TaskItemStatus::Ready
+                        )
+                    })
+                {
+                    WorkspaceStatus::Blocked
+                } else if items.iter().any(|i| {
+                    matches!(
+                        i.status,
+                        TaskItemStatus::Running | TaskItemStatus::SessionIdle
+                    )
+                }) {
+                    WorkspaceStatus::Active
+                } else if assigned_node_id.is_some() && items.is_empty() {
+                    WorkspaceStatus::Idle
+                } else if assigned_node_id.is_some()
+                    && items.iter().all(|i| i.status.is_satisfied_dependency())
+                {
+                    if task_statuses.is_empty() {
+                        WorkspaceStatus::Idle
+                    } else {
+                        WorkspaceStatus::Completed
+                    }
+                } else if assigned_node_id.is_some() {
+                    if cur == WorkspaceStatus::Completed {
+                        WorkspaceStatus::Idle
+                    } else {
+                        cur
+                    }
+                } else {
+                    WorkspaceStatus::Unbound
+                };
+
+                if next_ws != cur {
+                    sqlx::query(
+                        "UPDATE workspaces SET status = ?, updated_at = ?, version = version + 1 WHERE workspace_id = ?",
+                    )
+                    .bind(next_ws.as_str())
+                    .bind(&now)
+                    .bind(workspace_id)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(db_err)?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Authoritative Workspace States & Migrations
+    // -------------------------------------------------------------------------
+
+    pub async fn list_workspace_states(
+        &self,
+        workspace_id: &str,
+    ) -> TaskFlowResult<Vec<AuthoritativeWorkspaceState>> {
+        let _ = self.get_workspace(workspace_id).await?;
+        let rows: Vec<StateRow> = sqlx::query_as(
+            r#"
+            SELECT state_id, workspace_id, parent_state_id, epoch, context_revision,
+                   git_branch, git_commit_sha, context_digest_sha256, trigger_task_id,
+                   trigger_item_id, active_item_cursor_json, purged_ephemeral_count,
+                   committed_by_node, commit_reason, committed_at
+            FROM authoritative_workspace_states
+            WHERE workspace_id = ?
+            ORDER BY epoch DESC, context_revision DESC, committed_at DESC
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(rows.into_iter().map(StateRow::into_model).collect())
+    }
+
+    pub async fn get_state(&self, state_id: &str) -> TaskFlowResult<AuthoritativeWorkspaceState> {
+        let row: Option<StateRow> = sqlx::query_as(
+            r#"
+            SELECT state_id, workspace_id, parent_state_id, epoch, context_revision,
+                   git_branch, git_commit_sha, context_digest_sha256, trigger_task_id,
+                   trigger_item_id, active_item_cursor_json, purged_ephemeral_count,
+                   committed_by_node, commit_reason, committed_at
+            FROM authoritative_workspace_states
+            WHERE state_id = ?
+            "#,
+        )
+        .bind(state_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row
+            .ok_or_else(|| TaskFlowError::NotFound(format!("state {state_id} not found")))?
+            .into_model())
+    }
+
+    pub async fn commit_authoritative_state(
+        &self,
+        workspace_id: &str,
+        req: CommitWorkspaceStateRequest,
+    ) -> TaskFlowResult<AuthoritativeWorkspaceState> {
+        if req.git_commit_sha.len() != 40 {
+            return Err(TaskFlowError::InvalidRequest(
+                "git_commit_sha must be a 40-char hex hash".into(),
+            ));
+        }
+        if req.context_digest_sha256.len() != 64 {
+            return Err(TaskFlowError::InvalidRequest(
+                "context_digest_sha256 must be a 64-char hex hash".into(),
+            ));
+        }
+
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        type WsGuardRow = (i64, Option<String>, Option<String>, Option<String>, i64);
+        let ws_row: Option<WsGuardRow> = sqlx::query_as(
+            r#"
+            SELECT current_epoch, instance_token, head_state_id, assigned_node_id, context_revision
+            FROM workspaces
+            WHERE workspace_id = ?
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let (current_epoch, instance_token, head_state_id, assigned_node_id, current_rev) = ws_row
+            .ok_or_else(|| {
+                TaskFlowError::NotFound(format!("workspace {workspace_id} not found"))
+            })?;
+
+        if req.epoch != current_epoch {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {workspace_id} is at epoch {current_epoch}, received stale epoch {}",
+                req.epoch
+            )));
+        }
+        if instance_token.as_deref() != Some(req.instance_token.as_str()) {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {workspace_id} instance_token mismatch at epoch {current_epoch}"
+            )));
+        }
+        if req.context_revision < current_rev {
+            return Err(TaskFlowError::Conflict(format!(
+                "context_revision {} regresses behind current revision {}",
+                req.context_revision, current_rev
+            )));
+        }
+
+        let state_id = Uuid::new_v4().to_string();
+        let now = now_utc_str();
+        let cursor_json =
+            serde_json::to_string(&req.active_item_cursor).unwrap_or_else(|_| "{}".into());
+        let committed_by = req.committed_by_node.or(assigned_node_id);
+
+        let insert_res = sqlx::query(
+            r#"
+            INSERT INTO authoritative_workspace_states (
+                state_id, workspace_id, parent_state_id, epoch, context_revision,
+                git_branch, git_commit_sha, context_digest_sha256, trigger_task_id,
+                trigger_item_id, active_item_cursor_json, purged_ephemeral_count,
+                committed_by_node, commit_reason, committed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&state_id)
+        .bind(workspace_id)
+        .bind(&head_state_id)
+        .bind(req.epoch)
+        .bind(req.context_revision)
+        .bind(&req.git_branch)
+        .bind(&req.git_commit_sha)
+        .bind(&req.context_digest_sha256)
+        .bind(&req.trigger_task_id)
+        .bind(&req.trigger_item_id)
+        .bind(&cursor_json)
+        .bind(req.purged_ephemeral_count)
+        .bind(&committed_by)
+        .bind(req.commit_reason.as_str())
+        .bind(&now)
+        .execute(&mut *tx)
+        .await;
+
+        if let Err(e) = insert_res {
+            return Err(TaskFlowError::Conflict(format!(
+                "duplicate or invalid state commit for ({workspace_id}, epoch={}, rev={}): {e}",
+                req.epoch, req.context_revision
+            )));
+        }
+
+        if let Some(ref item_id) = req.trigger_item_id {
+            if req.item_status.is_some()
+                || req.item_progress_pct.is_some()
+                || req.structured_outcome.is_some()
+                || req.item_error.is_some()
+            {
+                let item_status_str = req.item_status.map(|s| s.as_str().to_string());
+                let outcome_json = req
+                    .structured_outcome
+                    .as_ref()
+                    .and_then(|v| serde_json::to_string(v).ok());
+                let completed_at = if req.item_status.is_some_and(|s| s.is_terminal()) {
+                    Some(now.clone())
+                } else {
+                    None
+                };
+                sqlx::query(
+                    r#"
+                    UPDATE task_items
+                    SET status = COALESCE(?, status),
+                        progress_pct = COALESCE(?, progress_pct),
+                        structured_outcome_json = COALESCE(?, structured_outcome_json),
+                        last_error = COALESCE(?, last_error),
+                        completed_at = COALESCE(?, completed_at),
+                        updated_at = ?
+                    WHERE item_id = ? AND workspace_id = ?
+                    "#,
+                )
+                .bind(item_status_str)
+                .bind(req.item_progress_pct.map(|p| p.min(100) as i32))
+                .bind(outcome_json)
+                .bind(&req.item_error)
+                .bind(&completed_at)
+                .bind(&now)
+                .bind(item_id)
+                .bind(workspace_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            }
+        }
+
+        sqlx::query(
+            r#"
+            UPDATE workspaces
+            SET head_state_id = ?,
+                head_commit_sha = ?,
+                context_digest_sha256 = ?,
+                context_revision = ?,
+                active_task_id = COALESCE(?, active_task_id),
+                active_item_id = COALESCE(?, active_item_id),
+                updated_at = ?,
+                version = version + 1
+            WHERE workspace_id = ?
+            "#,
+        )
+        .bind(&state_id)
+        .bind(&req.git_commit_sha)
+        .bind(&req.context_digest_sha256)
+        .bind(req.context_revision)
+        .bind(&req.trigger_task_id)
+        .bind(&req.trigger_item_id)
+        .bind(&now)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        self.recompute_rollup_tx(&mut tx, workspace_id).await?;
+        tx.commit().await.map_err(db_err)?;
+        self.get_state(&state_id).await
     }
 
     fn check_node_capacity(
         node_view: &WorkerNodeView,
         required_slots: i32,
-        disk_quota_mb: i32,
+        disk_quota_mb: i64,
     ) -> TaskFlowResult<()> {
         if node_view.node.admin_status != NodeAdminStatus::Online
             || node_view.node.health_status != NodeHealthStatus::Healthy
@@ -1521,7 +2876,7 @@ impl TaskFlowRepo {
                 node_view.node.node_id, node_view.available_slots, required_slots
             )));
         }
-        if node_view.disk_free_mb < disk_quota_mb as i64 {
+        if node_view.disk_free_mb < disk_quota_mb {
             return Err(TaskFlowError::InsufficientDisk(format!(
                 "node {} has {} MB free disk, requires {} MB",
                 node_view.node.node_id, node_view.disk_free_mb, disk_quota_mb
@@ -1530,45 +2885,47 @@ impl TaskFlowRepo {
         Ok(())
     }
 
+    pub fn normalize_os_family(host: &HostInfo) -> Option<String> {
+        let fam = host.os_family.trim().to_ascii_lowercase();
+        if fam.is_empty() {
+            let name = host.os_name.trim().to_ascii_lowercase();
+            if name.contains("windows") {
+                return Some("windows".to_string());
+            }
+            if name.contains("linux") || name.contains("ubuntu") || name.contains("debian") {
+                return Some("linux".to_string());
+            }
+            return None;
+        }
+        Some(fam)
+    }
+
     pub async fn create_migration_order(
         &self,
-        task_id: &str,
-        req: &MigrateTaskRequest,
+        workspace_id: &str,
+        req: &MigrateWorkspaceRequest,
     ) -> TaskFlowResult<MigrationOrder> {
         let _slot_guard = self.slot_alloc_lock.lock().await;
         let mut tx = self.pool.begin().await.map_err(db_err)?;
 
-        let task_row: Option<TaskRow> = sqlx::query_as(
-            r#"
-            SELECT t.task_id, t.name, t.owner_group, t.session_mode, t.priority, t.exec_type,
-                   t.exec_command, t.env_config_json, t.git_repo_url, t.git_base_ref,
-                   t.required_slots, t.disk_quota_mb, t.affinity_tags_json, t.status,
-                   t.progress_pct, t.assigned_node_id, t.current_epoch, t.instance_token,
-                   t.head_state_id, t.last_error, t.version, t.created_at, t.updated_at,
-                   t.completed_at,
-                   s.git_commit_sha AS head_commit_sha,
-                   s.stage_name AS head_stage_name
-            FROM work_tasks t
-            LEFT JOIN authoritative_task_states s ON t.head_state_id = s.state_id
-            WHERE t.task_id = ?
-            "#,
-        )
-        .bind(task_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db_err)?;
-
-        let task = task_row
-            .ok_or_else(|| TaskFlowError::NotFound(format!("task {task_id} not found")))?
+        let ws_row: Option<WorkspaceRow> =
+            sqlx::query_as(&format!("{WORKSPACE_SELECT} WHERE workspace_id = ?"))
+                .bind(workspace_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let ws = ws_row
+            .ok_or_else(|| TaskFlowError::NotFound(format!("workspace {workspace_id} not found")))?
             .into_model()?;
-        if task.status == TaskLifecycleStatus::Completed {
+
+        if ws.status == WorkspaceStatus::Completed {
             return Err(TaskFlowError::Conflict(format!(
-                "task {task_id} is already COMPLETED"
+                "workspace {workspace_id} is already COMPLETED"
             )));
         }
-        if task.status == TaskLifecycleStatus::Migrating {
+        if ws.status == WorkspaceStatus::Migrating {
             return Err(TaskFlowError::MigrationInProgress(format!(
-                "task {task_id} is already migrating"
+                "workspace {workspace_id} is already migrating"
             )));
         }
 
@@ -1576,15 +2933,18 @@ impl TaskFlowRepo {
             .target_node_id
             .as_deref()
             .filter(|s| !s.trim().is_empty());
-        let action_type = match (task.assigned_node_id.as_deref(), target_node_id) {
-            (Some(src), Some(dst)) if src == dst && req.mode != MigrationMode::ColdRestart => {
+        let action_type = match (ws.assigned_node_id.as_deref(), target_node_id) {
+            (Some(src), Some(dst))
+                if src == dst
+                    && !(req.force_takeover || req.mode == MigrationMode::ColdTakeover) =>
+            {
                 return Err(TaskFlowError::InvalidRequest(format!(
-                    "task {task_id} is already hosted on {dst}"
+                    "workspace {workspace_id} is already hosted on {dst}"
                 )));
             }
             (None, None) => {
                 return Err(TaskFlowError::InvalidRequest(format!(
-                    "task {task_id} is already in pending pool"
+                    "workspace {workspace_id} is already unbound"
                 )));
             }
             (None, Some(_)) => MigrationActionType::Dispatch,
@@ -1595,39 +2955,72 @@ impl TaskFlowRepo {
         let active: Option<(String,)> = sqlx::query_as(
             r#"
             SELECT order_id FROM migration_orders
-            WHERE task_id = ? AND phase IN ('PRE_FETCHING', 'QUIESCING_SOURCE', 'ACTIVATING_TARGET')
+            WHERE workspace_id = ? AND phase IN ('PRE_FETCHING', 'QUIESCING_SOURCE', 'ACTIVATING_TARGET')
             "#,
         )
-        .bind(task_id)
+        .bind(workspace_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?;
         if let Some((order_id,)) = active {
             return Err(TaskFlowError::MigrationInProgress(format!(
-                "task {task_id} already has active migration order {order_id}"
+                "workspace {workspace_id} already has active migration order {order_id}"
             )));
         }
 
         if let Some(dst) = target_node_id {
-            let node_row: Option<NodeRow> = sqlx::query_as(
-                r#"
-                SELECT node_id, name, endpoint, zone, capability_tags_json, max_slots,
-                       cpu_usage_pct, mem_usage_pct, disk_total_mb, disk_used_mb,
-                       admin_status, health_status, last_report_seq, last_heartbeat_at, created_at,
-                       host_info_json
-                FROM worker_nodes
-                WHERE node_id = ?
-                "#,
-            )
-            .bind(dst)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db_err)?;
-            let node = node_row
+            let dst_row: Option<NodeRow> =
+                sqlx::query_as(&format!("{NODE_SELECT} WHERE node_id = ?"))
+                    .bind(dst)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+            let dst_node = dst_row
                 .ok_or_else(|| TaskFlowError::NotFound(format!("node {dst} not found")))?
                 .into_model()?;
-            let node_view = self.enrich_node_view_tx(&mut tx, node).await?;
-            Self::check_node_capacity(&node_view, task.required_slots, task.disk_quota_mb)?;
+            let dst_view = self.enrich_node_view_tx(&mut tx, dst_node).await?;
+            Self::check_node_capacity(
+                &dst_view,
+                ws.required_slots as i32,
+                ws.disk_quota_mb as i64,
+            )?;
+
+            // Enforce cross-OS affinity if source node is known and non-terminal items require same OS.
+            if let Some(ref src_id) = ws.assigned_node_id {
+                let src_row: Option<NodeRow> =
+                    sqlx::query_as(&format!("{NODE_SELECT} WHERE node_id = ?"))
+                        .bind(src_id)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(db_err)?;
+                if let Some(src_node) = src_row.and_then(|r| r.into_model().ok()) {
+                    if let (Some(src_os), Some(dst_os)) = (
+                        Self::normalize_os_family(&src_node.host_info),
+                        Self::normalize_os_family(&dst_view.node.host_info),
+                    ) {
+                        if src_os != dst_os {
+                            let non_cross_count: (i64,) = sqlx::query_as(
+                                r#"
+                                SELECT COUNT(*) FROM task_items
+                                WHERE workspace_id = ?
+                                  AND cross_platform = 0
+                                  AND status NOT IN ('COMPLETED', 'SKIPPED')
+                                "#,
+                            )
+                            .bind(workspace_id)
+                            .fetch_one(&mut *tx)
+                            .await
+                            .map_err(db_err)?;
+                            if non_cross_count.0 > 0 {
+                                return Err(TaskFlowError::CrossOsIncompatible(format!(
+                                    "cannot migrate workspace {workspace_id} across OS ({src_os} -> {dst_os}) while {} non-cross-platform items remain",
+                                    non_cross_count.0
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         let order_id = format!(
@@ -1635,33 +3028,44 @@ impl TaskFlowRepo {
             Utc::now().format("%Y%m%d"),
             Uuid::new_v4().simple().to_string()[..6].to_uppercase()
         );
+        let effective_mode = if req.force_takeover {
+            MigrationMode::ColdTakeover
+        } else {
+            req.mode
+        };
         let initial_phase = match action_type {
             MigrationActionType::Dispatch => MigrationPhase::ActivatingTarget,
-            MigrationActionType::Migrate => MigrationPhase::PreFetching,
+            MigrationActionType::Migrate => {
+                if effective_mode == MigrationMode::ColdTakeover {
+                    MigrationPhase::ActivatingTarget
+                } else {
+                    MigrationPhase::PreFetching
+                }
+            }
             MigrationActionType::Unbind => MigrationPhase::QuiescingSource,
         };
-        let from_epoch = task.current_epoch;
+        let from_epoch = ws.current_epoch;
         let to_epoch = from_epoch + 1;
         let now = now_utc_str();
 
         let res = sqlx::query(
             r#"
             INSERT INTO migration_orders (
-                order_id, task_id, action_type, migration_mode,
+                order_id, workspace_id, action_type, migration_mode,
                 source_node_id, target_node_id, from_epoch, to_epoch,
-                base_state_id, final_state_id, phase, operator, reason, started_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
+                base_context_revision, phase, operator, reason, started_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&order_id)
-        .bind(task_id)
+        .bind(workspace_id)
         .bind(action_type.as_str())
-        .bind(req.mode.as_str())
-        .bind(&task.assigned_node_id)
+        .bind(effective_mode.as_str())
+        .bind(&ws.assigned_node_id)
         .bind(target_node_id)
         .bind(from_epoch)
         .bind(to_epoch)
-        .bind(&task.head_state_id)
+        .bind(ws.context_revision)
         .bind(initial_phase.as_str())
         .bind(&req.operator)
         .bind(&req.reason)
@@ -1671,7 +3075,7 @@ impl TaskFlowRepo {
 
         if let Err(e) = res {
             return Err(TaskFlowError::MigrationInProgress(format!(
-                "could not insert migration order for {task_id}: {e}"
+                "could not insert migration order for {workspace_id}: {e}"
             )));
         }
 
@@ -1683,7 +3087,9 @@ impl TaskFlowRepo {
         &self,
         order_id: &str,
         phase: MigrationPhase,
-        final_state_id: Option<&str>,
+        sealed_context_revision: Option<i64>,
+        sealed_commit_sha: Option<&str>,
+        sealed_context_digest: Option<&str>,
         error_detail: Option<&str>,
     ) -> TaskFlowResult<MigrationOrder> {
         let finished_at = if !phase.is_active() {
@@ -1695,14 +3101,18 @@ impl TaskFlowRepo {
             r#"
             UPDATE migration_orders
             SET phase = ?,
-                final_state_id = COALESCE(?, final_state_id),
+                sealed_context_revision = COALESCE(?, sealed_context_revision),
+                sealed_commit_sha = COALESCE(?, sealed_commit_sha),
+                sealed_context_digest = COALESCE(?, sealed_context_digest),
                 error_detail = COALESCE(?, error_detail),
                 finished_at = COALESCE(?, finished_at)
             WHERE order_id = ?
             "#,
         )
         .bind(phase.as_str())
-        .bind(final_state_id)
+        .bind(sealed_context_revision)
+        .bind(sealed_commit_sha)
+        .bind(sealed_context_digest)
         .bind(error_detail)
         .bind(&finished_at)
         .bind(order_id)
@@ -1720,64 +3130,43 @@ impl TaskFlowRepo {
 
     pub async fn atomic_handover_epoch(
         &self,
-        task_id: &str,
+        workspace_id: &str,
         order_id: &str,
         target_node_id: Option<&str>,
-        target_status: TaskLifecycleStatus,
-        reset_progress: bool,
-    ) -> TaskFlowResult<(WorkTask, MigrationOrder)> {
+        target_status: WorkspaceStatus,
+    ) -> TaskFlowResult<(Workspace, MigrationOrder)> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let current: Option<(i64,)> =
-            sqlx::query_as("SELECT current_epoch FROM work_tasks WHERE task_id = ?")
-                .bind(task_id)
+            sqlx::query_as("SELECT current_epoch FROM workspaces WHERE workspace_id = ?")
+                .bind(workspace_id)
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(db_err)?;
-        let (from_epoch,) =
-            current.ok_or_else(|| TaskFlowError::NotFound(format!("task {task_id} not found")))?;
+        let (from_epoch,) = current.ok_or_else(|| {
+            TaskFlowError::NotFound(format!("workspace {workspace_id} not found"))
+        })?;
         let new_epoch = from_epoch + 1;
         let new_token = target_node_id.map(|_| format!("tok_{}", Uuid::new_v4().simple()));
         let now = now_utc_str();
 
-        if reset_progress {
-            sqlx::query(
-                r#"
-                UPDATE work_tasks
-                SET current_epoch = ?, instance_token = ?, assigned_node_id = ?,
-                    status = ?, progress_pct = 0, last_error = NULL,
-                    updated_at = ?, version = version + 1
-                WHERE task_id = ?
-                "#,
-            )
-            .bind(new_epoch)
-            .bind(&new_token)
-            .bind(target_node_id)
-            .bind(target_status.as_str())
-            .bind(&now)
-            .bind(task_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-        } else {
-            sqlx::query(
-                r#"
-                UPDATE work_tasks
-                SET current_epoch = ?, instance_token = ?, assigned_node_id = ?,
-                    status = ?, last_error = NULL,
-                    updated_at = ?, version = version + 1
-                WHERE task_id = ?
-                "#,
-            )
-            .bind(new_epoch)
-            .bind(&new_token)
-            .bind(target_node_id)
-            .bind(target_status.as_str())
-            .bind(&now)
-            .bind(task_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-        }
+        sqlx::query(
+            r#"
+            UPDATE workspaces
+            SET current_epoch = ?, instance_token = ?, assigned_node_id = ?,
+                status = ?, last_error = NULL,
+                updated_at = ?, version = version + 1
+            WHERE workspace_id = ?
+            "#,
+        )
+        .bind(new_epoch)
+        .bind(&new_token)
+        .bind(target_node_id)
+        .bind(target_status.as_str())
+        .bind(&now)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
 
         sqlx::query(
             "UPDATE migration_orders SET from_epoch = ?, to_epoch = ?, phase = 'ACTIVATING_TARGET' WHERE order_id = ?",
@@ -1790,23 +3179,20 @@ impl TaskFlowRepo {
         .map_err(db_err)?;
 
         tx.commit().await.map_err(db_err)?;
-        let task = self.get_task(task_id).await?;
+        let ws = self.get_workspace(workspace_id).await?;
         let order = self.get_migration(order_id).await?;
-        Ok((task, order))
+        Ok((ws, order))
     }
 
     pub async fn get_migration(&self, order_id: &str) -> TaskFlowResult<MigrationOrder> {
         let row: Option<MigrationRow> = sqlx::query_as(
             r#"
-            SELECT m.order_id, m.task_id, m.action_type, m.migration_mode, m.source_node_id,
-                   m.target_node_id, m.from_epoch, m.to_epoch, m.base_state_id, m.final_state_id,
-                   m.phase, m.operator, m.reason, m.error_detail, m.started_at, m.finished_at,
-                   sb.git_commit_sha AS base_commit_sha,
-                   sf.git_commit_sha AS final_commit_sha
-            FROM migration_orders m
-            LEFT JOIN authoritative_task_states sb ON m.base_state_id = sb.state_id
-            LEFT JOIN authoritative_task_states sf ON m.final_state_id = sf.state_id
-            WHERE m.order_id = ?
+            SELECT order_id, workspace_id, action_type, migration_mode, source_node_id,
+                   target_node_id, from_epoch, to_epoch, base_context_revision,
+                   sealed_context_revision, sealed_commit_sha, sealed_context_digest,
+                   phase, operator, reason, error_detail, started_at, finished_at
+            FROM migration_orders
+            WHERE order_id = ?
             "#,
         )
         .bind(order_id)
@@ -1820,15 +3206,12 @@ impl TaskFlowRepo {
     pub async fn list_migrations(&self, limit: i64) -> TaskFlowResult<Vec<MigrationOrder>> {
         let rows: Vec<MigrationRow> = sqlx::query_as(
             r#"
-            SELECT m.order_id, m.task_id, m.action_type, m.migration_mode, m.source_node_id,
-                   m.target_node_id, m.from_epoch, m.to_epoch, m.base_state_id, m.final_state_id,
-                   m.phase, m.operator, m.reason, m.error_detail, m.started_at, m.finished_at,
-                   sb.git_commit_sha AS base_commit_sha,
-                   sf.git_commit_sha AS final_commit_sha
-            FROM migration_orders m
-            LEFT JOIN authoritative_task_states sb ON m.base_state_id = sb.state_id
-            LEFT JOIN authoritative_task_states sf ON m.final_state_id = sf.state_id
-            ORDER BY m.started_at DESC, m.order_id DESC
+            SELECT order_id, workspace_id, action_type, migration_mode, source_node_id,
+                   target_node_id, from_epoch, to_epoch, base_context_revision,
+                   sealed_context_revision, sealed_commit_sha, sealed_context_digest,
+                   phase, operator, reason, error_detail, started_at, finished_at
+            FROM migration_orders
+            ORDER BY started_at DESC, order_id DESC
             LIMIT ?
             "#,
         )
@@ -1839,63 +3222,107 @@ impl TaskFlowRepo {
         rows.into_iter().map(MigrationRow::into_model).collect()
     }
 
+    pub async fn list_workspace_migrations(
+        &self,
+        workspace_id: &str,
+        limit: i64,
+    ) -> TaskFlowResult<Vec<MigrationOrder>> {
+        let rows: Vec<MigrationRow> = sqlx::query_as(
+            r#"
+            SELECT order_id, workspace_id, action_type, migration_mode, source_node_id,
+                   target_node_id, from_epoch, to_epoch, base_context_revision,
+                   sealed_context_revision, sealed_commit_sha, sealed_context_digest,
+                   phase, operator, reason, error_detail, started_at, finished_at
+            FROM migration_orders
+            WHERE workspace_id = ?
+            ORDER BY started_at DESC, order_id DESC
+            LIMIT ?
+            "#,
+        )
+        .bind(workspace_id)
+        .bind(limit.max(1))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        rows.into_iter().map(MigrationRow::into_model).collect()
+    }
+
+    pub async fn list_non_terminal_migrations(&self) -> TaskFlowResult<Vec<MigrationOrder>> {
+        let rows: Vec<MigrationRow> = sqlx::query_as(
+            r#"
+            SELECT order_id, workspace_id, action_type, migration_mode, source_node_id,
+                   target_node_id, from_epoch, to_epoch, base_context_revision,
+                   sealed_context_revision, sealed_commit_sha, sealed_context_digest,
+                   phase, operator, reason, error_detail, started_at, finished_at
+            FROM migration_orders
+            WHERE phase IN ('PRE_FETCHING', 'QUIESCING_SOURCE', 'ACTIVATING_TARGET')
+            ORDER BY started_at ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        rows.into_iter().map(MigrationRow::into_model).collect()
+    }
+
     pub async fn get_overview(
         &self,
         runtime: ModorchRuntimeSummary,
     ) -> TaskFlowResult<OverviewResponse> {
-        let tasks = self.list_tasks(&TaskListQuery::default()).await?;
+        let workspaces = self.list_workspaces(&WorkspaceListQuery::default()).await?;
         let nodes = self.list_nodes().await?;
         let migrations = self.list_migrations(1000).await?;
 
         let mut status_breakdown: BTreeMap<String, i64> = BTreeMap::new();
         for status in [
-            TaskLifecycleStatus::Pending,
-            TaskLifecycleStatus::Running,
-            TaskLifecycleStatus::SessionIdle,
-            TaskLifecycleStatus::Migrating,
-            TaskLifecycleStatus::Paused,
-            TaskLifecycleStatus::Completed,
-            TaskLifecycleStatus::Failed,
+            WorkspaceStatus::Unbound,
+            WorkspaceStatus::Active,
+            WorkspaceStatus::AwaitingInput,
+            WorkspaceStatus::Idle,
+            WorkspaceStatus::Migrating,
+            WorkspaceStatus::Paused,
+            WorkspaceStatus::Blocked,
+            WorkspaceStatus::Completed,
         ] {
             status_breakdown.insert(status.as_str().to_string(), 0);
         }
 
-        let draining_ids: std::collections::HashSet<String> = nodes
+        let draining_ids: HashSet<String> = nodes
             .iter()
             .filter(|n| n.node.admin_status == NodeAdminStatus::Draining)
             .map(|n| n.node.node_id.clone())
             .collect();
 
-        let mut draining_node_tasks = Vec::new();
-        let mut session_idle_tasks = Vec::new();
+        let mut draining_node_workspaces = Vec::new();
+        let mut awaiting_input_workspaces = Vec::new();
 
-        for t in &tasks {
+        for ws in &workspaces {
             *status_breakdown
-                .entry(t.status.as_str().to_string())
+                .entry(ws.status.as_str().to_string())
                 .or_insert(0) += 1;
 
-            if !t.status.is_terminal() {
-                if let Some(ref nid) = t.assigned_node_id {
+            if ws.status != WorkspaceStatus::Completed {
+                if let Some(ref nid) = ws.assigned_node_id {
                     if draining_ids.contains(nid) {
-                        draining_node_tasks.push(OverviewAlertTask {
-                            task_id: t.task_id.clone(),
-                            name: t.name.clone(),
-                            status: t.status,
-                            assigned_node_id: t.assigned_node_id.clone(),
-                            current_epoch: t.current_epoch,
-                            progress_pct: t.progress_pct,
+                        draining_node_workspaces.push(OverviewAlertWorkspace {
+                            workspace_id: ws.workspace_id.clone(),
+                            name: ws.name.clone(),
+                            status: ws.status,
+                            assigned_node_id: ws.assigned_node_id.clone(),
+                            current_epoch: ws.current_epoch,
+                            context_revision: ws.context_revision,
                         });
                     }
                 }
             }
-            if t.status == TaskLifecycleStatus::SessionIdle {
-                session_idle_tasks.push(OverviewAlertTask {
-                    task_id: t.task_id.clone(),
-                    name: t.name.clone(),
-                    status: t.status,
-                    assigned_node_id: t.assigned_node_id.clone(),
-                    current_epoch: t.current_epoch,
-                    progress_pct: t.progress_pct,
+            if ws.status == WorkspaceStatus::AwaitingInput {
+                awaiting_input_workspaces.push(OverviewAlertWorkspace {
+                    workspace_id: ws.workspace_id.clone(),
+                    name: ws.name.clone(),
+                    status: ws.status,
+                    assigned_node_id: ws.assigned_node_id.clone(),
+                    current_epoch: ws.current_epoch,
+                    context_revision: ws.context_revision,
                 });
             }
         }
@@ -1935,7 +3362,7 @@ impl TaskFlowRepo {
         let active_migrations = migrations.iter().filter(|m| m.phase.is_active()).count() as i64;
 
         Ok(OverviewResponse {
-            total_tasks: tasks.len() as i64,
+            total_workspaces: workspaces.len() as i64,
             status_breakdown,
             total_nodes,
             online_nodes,
@@ -1950,8 +3377,8 @@ impl TaskFlowRepo {
             used_disk_mb,
             total_migrations,
             active_migrations,
-            draining_node_tasks,
-            session_idle_tasks,
+            draining_node_workspaces,
+            awaiting_input_workspaces,
             runtime,
         })
     }
@@ -1965,6 +3392,10 @@ impl TaskFlowRepo {
         .map_err(db_err)?;
         Ok(row.0)
     }
+
+    // -------------------------------------------------------------------------
+    // Release Cache & Update Jobs (v1.3 preserved)
+    // -------------------------------------------------------------------------
 
     pub async fn save_release_cache(&self, manifest: &ReleaseManifest) -> TaskFlowResult<()> {
         let json = serde_json::to_string(manifest)
@@ -2321,4 +3752,32 @@ impl TaskFlowRepo {
         tx.commit().await.map_err(db_err)?;
         Ok(true)
     }
+}
+
+fn validate_retention_policy(policy: &WorkspaceRetentionPolicy) -> TaskFlowResult<()> {
+    if let WorkspaceRetentionPolicy::GoalDeclaredFiles {
+        allow_globs,
+        deny_globs,
+        ..
+    } = policy
+    {
+        for g in allow_globs.iter().chain(deny_globs.iter()) {
+            let trimmed = g.trim();
+            if trimmed.is_empty() {
+                return Err(TaskFlowError::InvalidRequest(
+                    "glob pattern in retention policy cannot be empty".into(),
+                ));
+            }
+            if trimmed.starts_with('/')
+                || trimmed.starts_with('\\')
+                || trimmed.contains("..")
+                || trimmed.chars().nth(1) == Some(':')
+            {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "unsafe retention glob '{g}': absolute paths and '..' are forbidden"
+                )));
+            }
+        }
+    }
+    Ok(())
 }

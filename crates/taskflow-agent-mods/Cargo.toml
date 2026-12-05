@@ -8,11 +8,20 @@ rust-version.workspace = true
 [dependencies]
 axum.workspace = true
 chrono.workspace = true
+futures-util.workspace = true
+globset.workspace = true
 modorch.workspace = true
+portable-pty.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 taskflow-proto.workspace = true
 taskflow-updater.workspace = true
 tokio.workspace = true
+tokio-stream.workspace = true
 tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

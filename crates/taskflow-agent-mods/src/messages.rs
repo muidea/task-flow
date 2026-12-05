@@ -1,32 +1,68 @@
 use serde_json::Value;
 use std::sync::Arc;
 use taskflow_proto::{
-    ActivateTaskRequest, AgentTaskActionRequest, GcWorkspaceRequest, PrefetchRequest,
-    QuiesceTaskRequest, TaskFlowError, TaskFlowResult,
+    ActivateWorkspaceRequest, AgentWorkspaceActionRequest, ConsoleStreamEvent,
+    ExecuteWorkspaceItemRequest, GcWorkspaceRequest, PrefetchWorkspaceRequest,
+    QuiesceWorkspaceRequest, TaskFlowError, TaskFlowResult, WorkspaceInputCommand,
 };
+use tokio::sync::broadcast;
 
 #[derive(Debug, Clone)]
-pub struct WorkspacePrefetchMsg(pub PrefetchRequest);
+pub struct WorkspacePrefetchMsg(pub PrefetchWorkspaceRequest);
 
 #[derive(Debug, Clone)]
 pub struct WorkspaceGcMsg(pub GcWorkspaceRequest);
 
 #[derive(Debug, Clone)]
-pub struct TaskActivateMsg(pub ActivateTaskRequest);
+pub struct WorkspaceActivateMsg(pub ActivateWorkspaceRequest);
 
 #[derive(Debug, Clone)]
-pub struct TaskQuiesceMsg(pub QuiesceTaskRequest);
+pub struct WorkspaceQuiesceMsg(pub QuiesceWorkspaceRequest);
 
 #[derive(Debug, Clone)]
-pub struct TaskFencedEvent {
-    pub task_id: String,
+pub struct WorkspaceFencedEvent {
+    pub workspace_id: String,
+    pub expected_epoch: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
-pub struct AgentTaskActionMsg(pub AgentTaskActionRequest);
+pub struct WorkspaceActionMsg {
+    pub workspace_id: String,
+    pub req: AgentWorkspaceActionRequest,
+}
 
 #[derive(Debug, Clone)]
-pub struct TasksSnapshotMsg;
+pub struct WorkspaceExecuteItemMsg {
+    pub workspace_id: String,
+    pub req: ExecuteWorkspaceItemRequest,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceRuntimeQueryMsg {
+    pub workspace_id: String,
+    pub tail_lines: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceInputMsg {
+    pub workspace_id: String,
+    pub cmd: WorkspaceInputCommand,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceStreamSubscribeMsg {
+    pub workspace_id: String,
+    pub since_seq: u64,
+}
+
+pub struct WorkspaceStreamSubscription {
+    pub rx: broadcast::Receiver<ConsoleStreamEvent>,
+    pub backfill: Vec<ConsoleStreamEvent>,
+    pub truncation_notice: Option<ConsoleStreamEvent>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspacesSnapshotMsg;
 
 #[derive(Debug, Clone)]
 pub struct HeartbeatTriggerMsg;
@@ -65,11 +101,14 @@ pub fn decode_reply<T: serde::de::DeserializeOwned>(reply: Arc<Value>) -> TaskFl
             .unwrap_or("unknown error")
             .to_string();
         Err(match code {
+            "ERR_UNAUTHORIZED" => TaskFlowError::Unauthorized(msg),
             "ERR_EPOCH_FENCED" => TaskFlowError::EpochFenced(msg),
+            "ERR_DIGEST_MISMATCH" => TaskFlowError::DigestMismatch(msg),
             "ERR_GIT_SYNC_FAILED" => TaskFlowError::GitSyncFailed(msg),
             "ERR_NOT_FOUND" => TaskFlowError::NotFound(msg),
             "ERR_CONFLICT" => TaskFlowError::Conflict(msg),
             "ERR_INVALID_REQUEST" => TaskFlowError::InvalidRequest(msg),
+            "ERR_NODE_BUSY" => TaskFlowError::NodeBusy(msg),
             _ => TaskFlowError::Internal(msg),
         })
     }

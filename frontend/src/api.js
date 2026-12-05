@@ -1,10 +1,14 @@
 /**
- * TaskFlow v1.1 RESTful API Client
+ * TaskFlow v2.0 RESTful API Client
  * Connects to the Rust + modorch Control Plane (`taskflow-control`).
  */
+const ADMIN_TOKEN_STORAGE_KEY = 'taskflow_admin_token';
+
 export class TaskFlowApiClient {
   constructor(baseUrl) {
     this.baseUrl = (baseUrl || TaskFlowApiClient.defaultBaseUrl()).replace(/\/+$/, '');
+    this.adminToken = TaskFlowApiClient.loadStoredToken();
+    this.onAuthRequired = null;
   }
 
   static defaultBaseUrl() {
@@ -18,19 +22,53 @@ export class TaskFlowApiClient {
     return 'http://127.0.0.1:8080/api/v1';
   }
 
+  static loadStoredToken() {
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        return window.localStorage.getItem(ADMIN_TOKEN_STORAGE_KEY) || '';
+      }
+    } catch (_) {}
+    return '';
+  }
+
   setBaseUrl(url) {
     this.baseUrl = url.replace(/\/+$/, '');
   }
 
+  setAdminToken(token) {
+    this.adminToken = String(token || '').trim();
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        if (this.adminToken) {
+          window.localStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, this.adminToken);
+        } else {
+          window.localStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
+        }
+      }
+    } catch (_) {}
+  }
+
+  getAdminToken() {
+    return this.adminToken || '';
+  }
+
   async _request(path, options = {}) {
+    const headers = {
+      'Content-Type': 'application/json',
+      ...(options.headers || {}),
+    };
+    if (this.adminToken && !headers.Authorization) {
+      headers.Authorization = `Bearer ${this.adminToken}`;
+    }
+
     const res = await fetch(`${this.baseUrl}${path}`, {
-      headers: {
-        'Content-Type': 'application/json',
-        ...(options.headers || {}),
-      },
       ...options,
+      headers,
     });
     if (!res.ok) {
+      if (res.status === 401 && typeof this.onAuthRequired === 'function') {
+        this.onAuthRequired();
+      }
       let msg = `HTTP ${res.status}`;
       try {
         const body = await res.json();
@@ -40,10 +78,16 @@ export class TaskFlowApiClient {
           msg = body.message;
         }
       } catch (_) {}
-      throw new Error(msg);
+      const err = new Error(msg);
+      err.status = res.status;
+      throw err;
     }
     if (res.status === 204) return null;
     return res.json();
+  }
+
+  getAuthStatus() {
+    return this._request('/auth/status');
   }
 
   getOverview() {
@@ -74,43 +118,146 @@ export class TaskFlowApiClient {
     });
   }
 
-  getTasks(params = {}) {
+  getWorkspaces(params = {}) {
     const qs = new URLSearchParams();
     Object.entries(params).forEach(([k, v]) => {
       if (v && v !== 'all') qs.set(k, v);
     });
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    return this._request(`/tasks${suffix}`);
+    return this._request(`/workspaces${suffix}`);
   }
 
-  createTask(payload, requestId = null) {
+  createWorkspace(payload, requestId = null) {
     const headers = requestId ? { 'X-Request-Id': requestId } : {};
-    return this._request('/tasks', {
+    return this._request('/workspaces', {
       method: 'POST',
       headers,
       body: JSON.stringify(payload),
     });
   }
 
-  deleteTask(taskId) {
-    return this._request(`/tasks/${encodeURIComponent(taskId)}`, {
+  getWorkspaceDetail(wsId) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}`);
+  }
+
+  patchWorkspace(wsId, payload) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  deleteWorkspace(wsId) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}`, {
       method: 'DELETE',
     });
   }
 
-  getTaskStates(taskId) {
-    return this._request(`/tasks/${encodeURIComponent(taskId)}/states`);
-  }
-
-  postTaskAction(taskId, payload) {
-    return this._request(`/tasks/${encodeURIComponent(taskId)}/actions`, {
+  postWorkspaceAction(wsId, payload) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/actions`, {
       method: 'POST',
       body: JSON.stringify(payload),
     });
   }
 
-  migrateTask(taskId, payload) {
-    return this._request(`/tasks/${encodeURIComponent(taskId)}/migrate`, {
+  migrateWorkspace(wsId, payload) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/migrate`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  getWorkspaceStates(wsId) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/states`);
+  }
+
+  getWorkspaceContext(wsId, file = null) {
+    const suffix = file ? `?file=${encodeURIComponent(file)}` : '';
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/context${suffix}`);
+  }
+
+  getWorkspaceRuntime(wsId, tailLines = 200) {
+    return this._request(
+      `/workspaces/${encodeURIComponent(wsId)}/runtime?tail_lines=${encodeURIComponent(tailLines)}`
+    );
+  }
+
+  issueStreamTicket(wsId) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/stream-ticket`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }
+
+  buildStreamUrl(wsId, ticket, sinceSeq = 0) {
+    const qs = new URLSearchParams();
+    if (ticket) qs.set('ticket', ticket);
+    if (sinceSeq && sinceSeq > 0) qs.set('since_seq', String(sinceSeq));
+    return `${this.baseUrl}/workspaces/${encodeURIComponent(wsId)}/stream?${qs.toString()}`;
+  }
+
+  sendWorkspaceInput(wsId, payload) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/input`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  getWorkTasks(wsId) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/tasks`);
+  }
+
+  createWorkTask(wsId, payload) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/tasks`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  patchWorkTask(taskId, payload) {
+    return this._request(`/tasks/${encodeURIComponent(taskId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  deleteWorkTask(taskId) {
+    return this._request(`/tasks/${encodeURIComponent(taskId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  getTaskItems(wsId, taskId) {
+    return this._request(
+      `/workspaces/${encodeURIComponent(wsId)}/tasks/${encodeURIComponent(taskId)}/items`
+    );
+  }
+
+  createTaskItem(wsId, taskId, payload) {
+    return this._request(
+      `/workspaces/${encodeURIComponent(wsId)}/tasks/${encodeURIComponent(taskId)}/items`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  }
+
+  patchTaskItem(itemId, payload) {
+    return this._request(`/items/${encodeURIComponent(itemId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  deleteTaskItem(itemId) {
+    return this._request(`/items/${encodeURIComponent(itemId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  postTaskItemAction(itemId, payload) {
+    return this._request(`/items/${encodeURIComponent(itemId)}/actions`, {
       method: 'POST',
       body: JSON.stringify(payload),
     });
@@ -150,9 +297,5 @@ export class TaskFlowApiClient {
       method: 'POST',
       body: JSON.stringify(payload),
     });
-  }
-
-  listUpdateJobs(limit = 50) {
-    return this._request(`/updates/jobs?limit=${encodeURIComponent(String(limit))}`);
   }
 }

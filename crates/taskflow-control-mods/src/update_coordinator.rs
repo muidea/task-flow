@@ -43,6 +43,8 @@ pub struct UpdateCoordinatorConfig {
     pub update_http_proxy: Option<String>,
     #[serde(default)]
     pub control_advertise_url: Option<String>,
+    #[serde(default)]
+    pub cluster_token: String,
 }
 
 fn default_enabled() -> bool {
@@ -80,6 +82,7 @@ impl Default for UpdateCoordinatorConfig {
             state_dir: default_state_dir(),
             update_http_proxy: None,
             control_advertise_url: None,
+            cluster_token: String::new(),
         }
     }
 }
@@ -488,11 +491,11 @@ impl UpdateCoordinator {
             if active_job.is_some() {
                 can_upgrade = false;
                 block_reason = Some("升级正在执行中".to_string());
-            } else if view.hosted_task_count > 0 {
+            } else if view.hosted_workspace_count > 0 {
                 can_upgrade = false;
                 block_reason = Some(format!(
-                    "节点尚有 {} 个活跃任务，需先排空或迁移完成后升级",
-                    view.hosted_task_count
+                    "节点尚有 {} 个活跃工作空间，需先排空或迁移完成后升级",
+                    view.hosted_workspace_count
                 ));
             } else if n.health_status != NodeHealthStatus::Healthy {
                 can_upgrade = false;
@@ -516,7 +519,7 @@ impl UpdateCoordinator {
                 },
                 current_version: current_ver,
                 update_available,
-                hosted_task_count: view.hosted_task_count,
+                hosted_task_count: view.hosted_workspace_count,
                 admin_status: n.admin_status.as_str().to_string(),
                 health_status: n.health_status.as_str().to_string(),
                 can_upgrade,
@@ -868,10 +871,10 @@ impl UpdateCoordinator {
         control_base_url: &str,
     ) -> TaskFlowResult<UpdateJob> {
         let view = repo.get_node(node_id).await?;
-        if view.hosted_task_count > 0 {
+        if view.hosted_workspace_count > 0 {
             return Err(TaskFlowError::NodeBusy(format!(
-                "node {node_id} still has {} active tasks; drain or migrate them before upgrading",
-                view.hosted_task_count
+                "node {node_id} still hosts {} active workspaces; drain or migrate them before upgrading",
+                view.hosted_workspace_count
             )));
         }
         if view.node.health_status != NodeHealthStatus::Healthy {
@@ -932,7 +935,7 @@ impl UpdateCoordinator {
             .await?;
         }
         let locked_view = repo.get_node(node_id).await?;
-        if locked_view.hosted_task_count > 0 {
+        if locked_view.hosted_workspace_count > 0 {
             if prev_admin != NodeAdminStatus::Draining {
                 let _ = repo
                     .patch_node(
@@ -945,8 +948,8 @@ impl UpdateCoordinator {
                     .await;
             }
             return Err(TaskFlowError::NodeBusy(format!(
-                "node {node_id} received {} active tasks while locking for upgrade",
-                locked_view.hosted_task_count
+                "node {node_id} received {} active workspaces while locking for upgrade",
+                locked_view.hosted_workspace_count
             )));
         }
         let restore_after_success = if prev_admin == NodeAdminStatus::Offline {
@@ -998,7 +1001,7 @@ impl UpdateCoordinator {
             view.node.endpoint.trim_end_matches('/')
         );
 
-        let rpc_res = self
+        let mut req_builder = self
             .int_http
             .post(&agent_upgrade_url)
             .json(&AgentUpgradeRequest {
@@ -1007,9 +1010,12 @@ impl UpdateCoordinator {
                 package_url: pkg_url,
                 sha256: entry.sha256.clone(),
                 expected_size_bytes: entry.size_bytes,
-            })
-            .send()
-            .await;
+            });
+        if !self.config.cluster_token.trim().is_empty() {
+            req_builder =
+                req_builder.header("X-TaskFlow-Cluster-Token", self.config.cluster_token.trim());
+        }
+        let rpc_res = req_builder.send().await;
 
         let restore_prev_admin = || async {
             if prev_admin != NodeAdminStatus::Draining {

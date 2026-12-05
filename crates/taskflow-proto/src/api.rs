@@ -26,18 +26,18 @@ pub struct ModorchRuntimeSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OverviewAlertTask {
-    pub task_id: String,
+pub struct OverviewAlertWorkspace {
+    pub workspace_id: String,
     pub name: String,
-    pub status: TaskLifecycleStatus,
+    pub status: WorkspaceStatus,
     pub assigned_node_id: Option<String>,
     pub current_epoch: i64,
-    pub progress_pct: u8,
+    pub context_revision: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OverviewResponse {
-    pub total_tasks: i64,
+    pub total_workspaces: i64,
     pub status_breakdown: BTreeMap<String, i64>,
     pub total_nodes: i64,
     pub online_nodes: i64,
@@ -53,8 +53,8 @@ pub struct OverviewResponse {
     pub used_disk_mb: i64,
     pub total_migrations: i64,
     pub active_migrations: i64,
-    pub draining_node_tasks: Vec<OverviewAlertTask>,
-    pub session_idle_tasks: Vec<OverviewAlertTask>,
+    pub draining_node_workspaces: Vec<OverviewAlertWorkspace>,
+    pub awaiting_input_workspaces: Vec<OverviewAlertWorkspace>,
     pub runtime: ModorchRuntimeSummary,
 }
 
@@ -100,28 +100,27 @@ pub struct PatchNodeRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CreateTaskRequest {
+pub struct CreateWorkspaceRequest {
     #[serde(default)]
-    pub task_id: Option<String>,
+    pub workspace_id: Option<String>,
     pub name: String,
     #[serde(default = "default_owner_group")]
     pub owner_group: String,
+    pub common_goal: String,
     #[serde(default)]
-    pub session_mode: SessionMode,
+    pub retention_policy: WorkspaceRetentionPolicy,
+    #[serde(default)]
+    pub git_source: GitRepoSource,
+    #[serde(default)]
+    pub default_input_timeout: InteractionTimeoutPolicy,
+    #[serde(default)]
+    pub allow_auto_plan_mutation: bool,
     #[serde(default)]
     pub priority: TaskPriority,
-    #[serde(default)]
-    pub exec_type: ExecType,
-    pub exec_command: String,
-    #[serde(default = "default_json_obj")]
-    pub env_config: Value,
-    pub git_repo_url: String,
-    #[serde(default = "default_base_ref")]
-    pub git_base_ref: String,
     #[serde(default = "default_slots")]
-    pub required_slots: i32,
+    pub required_slots: u32,
     #[serde(default = "default_disk_quota")]
-    pub disk_quota_mb: i32,
+    pub disk_quota_mb: u64,
     #[serde(default)]
     pub affinity_tags: Vec<String>,
     #[serde(default)]
@@ -132,24 +131,27 @@ fn default_owner_group() -> String {
     "default".to_string()
 }
 
-fn default_json_obj() -> Value {
-    Value::Object(Default::default())
-}
-
-fn default_base_ref() -> String {
-    "main".to_string()
-}
-
-fn default_slots() -> i32 {
+fn default_slots() -> u32 {
     1
 }
 
-fn default_disk_quota() -> i32 {
+fn default_disk_quota() -> u64 {
     10240
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct TaskListQuery {
+pub struct PatchWorkspaceRequest {
+    pub name: Option<String>,
+    pub common_goal: Option<String>,
+    pub retention_policy: Option<WorkspaceRetentionPolicy>,
+    pub default_input_timeout: Option<InteractionTimeoutPolicy>,
+    pub allow_auto_plan_mutation: Option<bool>,
+    pub priority: Option<TaskPriority>,
+    pub affinity_tags: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WorkspaceListQuery {
     pub status: Option<String>,
     pub priority: Option<String>,
     pub node_id: Option<String>,
@@ -157,8 +159,17 @@ pub struct TaskListQuery {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TaskActionRequest {
-    pub action: TaskAction,
+pub struct WorkspaceDetailResponse {
+    pub workspace: Workspace,
+    pub tasks: Vec<WorkTask>,
+    pub items: Vec<TaskItem>,
+    pub states: Vec<AuthoritativeWorkspaceState>,
+    pub migrations: Vec<MigrationOrder>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceActionRequest {
+    pub action: WorkspaceAction,
     #[serde(default)]
     pub expected_version: Option<i64>,
     #[serde(default)]
@@ -166,7 +177,7 @@ pub struct TaskActionRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MigrateTaskRequest {
+pub struct MigrateWorkspaceRequest {
     #[serde(default)]
     pub target_node_id: Option<String>,
     #[serde(default)]
@@ -184,12 +195,121 @@ fn default_operator() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RunningTaskReport {
-    pub task_id: String,
-    pub epoch: i64,
-    pub instance_token: String,
-    pub process_state: TaskLifecycleStatus,
-    pub local_head_sha: Option<String>,
+pub struct CreateWorkTaskRequest {
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub seq_order: Option<u32>,
+    pub name: String,
+    #[serde(default)]
+    pub goal_description: String,
+    #[serde(default)]
+    pub priority: TaskPriority,
+    #[serde(default = "default_json_obj")]
+    pub task_params: Value,
+}
+
+fn default_json_obj() -> Value {
+    Value::Object(Default::default())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PatchWorkTaskRequest {
+    pub seq_order: Option<u32>,
+    pub name: Option<String>,
+    pub goal_description: Option<String>,
+    pub priority: Option<TaskPriority>,
+    pub task_params: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateTaskItemRequest {
+    #[serde(default)]
+    pub item_id: Option<String>,
+    #[serde(default)]
+    pub step_index: Option<u32>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    pub name: String,
+    #[serde(default = "default_exec_type")]
+    pub exec_type: String,
+    #[serde(default)]
+    pub driver_mode: ExecutionDriverMode,
+    pub exec_command: String,
+    #[serde(default)]
+    pub quiesce_hook_cmd: Option<String>,
+    #[serde(default)]
+    pub env_overrides: BTreeMap<String, String>,
+    #[serde(default)]
+    pub resumable: bool,
+    #[serde(default)]
+    pub cross_platform: bool,
+}
+
+fn default_exec_type() -> String {
+    "PROCESS".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PatchTaskItemRequest {
+    pub step_index: Option<u32>,
+    pub depends_on: Option<Vec<String>>,
+    pub name: Option<String>,
+    pub driver_mode: Option<ExecutionDriverMode>,
+    pub exec_command: Option<String>,
+    pub quiesce_hook_cmd: Option<String>,
+    pub env_overrides: Option<BTreeMap<String, String>>,
+    pub resumable: Option<bool>,
+    pub cross_platform: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskItemActionRequest {
+    pub action: TaskItemAction,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamTicketResponse {
+    pub ticket: String,
+    pub expires_in_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RuntimeSnapshotQuery {
+    #[serde(default = "default_tail_lines")]
+    pub tail_lines: usize,
+}
+
+fn default_tail_lines() -> usize {
+    200
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ContextInspectorQuery {
+    pub file: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextFileEntry {
+    pub path: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextInspectorResponse {
+    pub workspace_id: String,
+    pub commit_sha: Option<String>,
+    pub context_revision: i64,
+    pub context_json: Option<WorkspaceContextFile>,
+    pub outcomes: BTreeMap<String, Value>,
+    pub files: Vec<ContextFileEntry>,
+    #[serde(default)]
+    pub selected_file: Option<String>,
+    #[serde(default)]
+    pub selected_file_content: Option<String>,
+    pub last_purged_ephemeral_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -200,7 +320,7 @@ pub struct NodeHeartbeatRequest {
     pub disk_total_mb: i64,
     pub disk_used_mb: i64,
     #[serde(default)]
-    pub running_tasks: Vec<RunningTaskReport>,
+    pub hosted_workspaces: Vec<HostedWorkspaceReport>,
     #[serde(default)]
     pub host_info: Option<HostInfo>,
 }
@@ -209,37 +329,76 @@ pub struct NodeHeartbeatRequest {
 pub struct NodeHeartbeatResponse {
     pub accepted: bool,
     pub ignored_stale: bool,
-    pub fencing_kill_list: Vec<String>,
+    pub fenced_workspace_ids: Vec<String>,
     pub completed_migrations: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CommitTaskStateRequest {
+pub struct CommitWorkspaceStateRequest {
     pub epoch: i64,
-    pub state_seq: i64,
+    pub context_revision: i64,
     pub instance_token: String,
     pub git_branch: String,
     pub git_commit_sha: String,
-    pub stage_name: String,
-    pub progress_pct: u8,
+    pub context_digest_sha256: String,
+    #[serde(default)]
+    pub trigger_task_id: Option<String>,
+    #[serde(default)]
+    pub trigger_item_id: Option<String>,
     #[serde(default = "default_json_obj")]
-    pub session_cursor: Value,
-    #[serde(default = "default_json_obj")]
-    pub workspace_stats: Value,
+    pub active_item_cursor: Value,
+    #[serde(default)]
+    pub purged_ephemeral_count: i64,
     #[serde(default)]
     pub committed_by_node: Option<String>,
     #[serde(default)]
     pub commit_reason: CommitReason,
+    #[serde(default)]
+    pub item_status: Option<TaskItemStatus>,
+    #[serde(default)]
+    pub item_progress_pct: Option<u8>,
+    #[serde(default)]
+    pub structured_outcome: Option<Value>,
+    #[serde(default)]
+    pub item_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ReportTaskStatusRequest {
+pub struct ReportWorkspaceStatusRequest {
     pub epoch: i64,
     pub instance_token: String,
     #[serde(default)]
-    pub status: Option<TaskLifecycleStatus>,
+    pub status: Option<WorkspaceStatus>,
+    #[serde(default)]
+    pub active_task_id: Option<String>,
+    #[serde(default)]
+    pub active_item_id: Option<String>,
+    #[serde(default)]
+    pub item_status: Option<TaskItemStatus>,
+    #[serde(default)]
+    pub item_progress_pct: Option<u8>,
+    #[serde(default)]
+    pub pending_interaction: Option<PendingInteraction>,
+    #[serde(default)]
+    pub clear_pending_interaction: bool,
     #[serde(default)]
     pub last_error: Option<String>,
     #[serde(default)]
     pub disk_quota_exceeded: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubmitProposalsRequest {
+    pub epoch: i64,
+    pub instance_token: String,
+    pub interaction: PendingInteraction,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceInputAck {
+    pub accepted: bool,
+    pub deduplicated: bool,
+    pub epoch: i64,
+    #[serde(default)]
+    pub created_item_ids: Vec<String>,
 }

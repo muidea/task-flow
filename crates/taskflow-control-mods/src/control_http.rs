@@ -1,14 +1,25 @@
 use crate::{
+    builtin_git::BuiltinGitService,
+    hosting_proxy::{
+        ConsumeTicketMsg, HOSTING_PROXY_CONSUME_TICKET, HOSTING_PROXY_INPUT,
+        HOSTING_PROXY_ISSUE_TICKET, HOSTING_PROXY_RUNTIME, HOSTING_PROXY_STREAM, IssueTicketMsg,
+        ProxyInputMsg, ProxyRuntimeMsg, ProxyStreamMsg, ProxyStreamResponseSlot,
+    },
     messages::{
         MigrationExecuteMsg, NodeHeartbeatMsg, NodePatchMsg, NodeRegisterMsg, RuntimeHealthSlot,
-        TaskActionMsg, TaskCreateMsg, TaskDeleteMsg, TaskReportMsg, TaskStateCommitMsg,
-        decode_reply, map_hub_err,
+        TaskItemActionMsg, WorkspaceActionMsg, WorkspaceCreateMsg, WorkspaceDeleteMsg,
+        WorkspaceDispatchNextMsg, WorkspaceProposalsMsg, WorkspaceReportMsg,
+        WorkspaceSchedulableEvent, WorkspaceStateCommitMsg, decode_reply, map_hub_err,
+    },
+    state_ledger::{
+        CONTROL_WORKSPACES_CREATE, CONTROL_WORKSPACES_DELETE, CONTROL_WORKSPACES_DISPATCH_NEXT,
     },
     update_coordinator::{UpdateCoordinator, UpdateCoordinatorConfig},
 };
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, patch, post},
@@ -17,22 +28,29 @@ use modorch::{prelude::*, *};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     net::SocketAddr,
     num::NonZeroUsize,
     sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 use taskflow_proto::{
-    ApiErrorBody, AuthoritativeTaskState, BatchNodeUpdateRequest, BatchNodeUpdateResponse,
-    CommitTaskStateRequest, CreateNodeRequest, CreateTaskRequest, HostingMode, MigrateTaskRequest,
-    MigrationOrder, NodeHeartbeatRequest, NodeHeartbeatResponse, PatchNodeRequest, ReleaseManifest,
-    ReportTaskStatusRequest, TaskActionRequest, TaskFlowError, TaskListQuery,
+    ApiErrorBody, AuthoritativeWorkspaceState, BatchNodeUpdateRequest, BatchNodeUpdateResponse,
+    CommitWorkspaceStateRequest, ContextInspectorQuery, ContextInspectorResponse,
+    CreateNodeRequest, CreateTaskItemRequest, CreateWorkTaskRequest, CreateWorkspaceRequest,
+    GcWorkspaceRequest, GitRepoSource, HostedWorkspaceSnapshot, HostingMode,
+    MigrateWorkspaceRequest, MigrationOrder, NodeHeartbeatRequest, NodeHeartbeatResponse,
+    PatchNodeRequest, PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest,
+    ReleaseManifest, ReportWorkspaceStatusRequest, RuntimeSnapshotQuery, StreamTicketResponse,
+    SubmitProposalsRequest, TaskFlowError, TaskItem, TaskItemActionRequest,
     TriggerControlUpdateRequest, TriggerNodeUpdateRequest, UpdateCheckRequest, UpdateJob,
-    UpdateRole, UpdateStatusResponse, WorkTask, WorkerNodeView,
+    UpdateRole, UpdateStatusResponse, WorkTask, WorkerNodeView, Workspace, WorkspaceActionRequest,
+    WorkspaceContextFile, WorkspaceDetailResponse, WorkspaceInputAck, WorkspaceInputCommand,
+    WorkspaceListQuery, WorkspaceRecoveryContextResponse, WorkspaceStatus,
     topics::{
-        CONTROL_NODES_HEARTBEAT, CONTROL_NODES_PATCH, CONTROL_NODES_REGISTER, CONTROL_TASKS_ACTION,
-        CONTROL_TASKS_CREATE, CONTROL_TASKS_DELETE, CONTROL_TASKS_REPORT,
-        CONTROL_TASKS_STATE_COMMIT, MIGRATION_EXECUTE,
+        CONTROL_ITEMS_ACTION, CONTROL_NODES_HEARTBEAT, CONTROL_NODES_PATCH, CONTROL_NODES_REGISTER,
+        CONTROL_PROPOSALS_SUBMIT, CONTROL_WORKSPACES_ACTION, CONTROL_WORKSPACES_REPORT,
+        CONTROL_WORKSPACES_STATE_COMMIT, MIGRATION_EXECUTE, WORKSPACE_SCHEDULABLE,
     },
 };
 use taskflow_storage::TaskFlowRepo;
@@ -48,6 +66,12 @@ pub struct ControlHttpConfig {
     pub enable_ui: bool,
     #[serde(default)]
     pub frontend_dir: Option<String>,
+    #[serde(default)]
+    pub admin_api_token: String,
+    #[serde(default)]
+    pub cluster_token: String,
+    #[serde(default)]
+    pub control_advertise_url: Option<String>,
     #[serde(default)]
     pub update: UpdateCoordinatorConfig,
 }
@@ -66,6 +90,9 @@ impl Default for ControlHttpConfig {
             listen_addr: default_listen_addr(),
             enable_ui: default_enable_ui(),
             frontend_dir: None,
+            admin_api_token: String::new(),
+            cluster_token: String::new(),
+            control_advertise_url: None,
             update: UpdateCoordinatorConfig::default(),
         }
     }
@@ -75,9 +102,11 @@ pub fn control_http_descriptor() -> ComponentDescriptor {
     let mut desc = ComponentDescriptor::new(ComponentRef::module("control-http"));
     desc.requires = vec![
         ComponentRef::initiator("storage"),
+        ComponentRef::initiator("builtin-git"),
         ComponentRef::module("node-registry"),
         ComponentRef::module("state-ledger"),
         ComponentRef::module("migration-orchestrator"),
+        ComponentRef::module("hosting-proxy"),
     ];
     desc.execution = ExecutionPolicy::Concurrent {
         max_in_flight: NonZeroUsize::new(256).expect("non-zero"),
@@ -137,13 +166,20 @@ impl ModuleFactory for ControlHttpFactory {
     }
 
     fn create(&self, config: &ComponentConfig) -> FrameworkResult<Box<dyn Module>> {
-        let cfg = if config.is_null() {
+        let mut cfg = if config.is_null() {
             ControlHttpConfig::default()
         } else {
             serde_json::from_value(config.clone()).map_err(|e| {
                 FrameworkError::InvalidConfig(format!("invalid control-http config: {e}"))
             })?
         };
+        if cfg.update.cluster_token.is_empty() && !cfg.cluster_token.is_empty() {
+            cfg.update.cluster_token = cfg.cluster_token.clone();
+        }
+        if cfg.update.control_advertise_url.is_none() {
+            cfg.update.control_advertise_url = cfg.control_advertise_url.clone();
+        }
+
         let coord = UpdateCoordinator::new(
             cfg.update.clone(),
             self.hosting_mode,
@@ -159,6 +195,7 @@ impl ModuleFactory for ControlHttpFactory {
             update_coord: Arc::new(coord),
             socket: None,
             repo_handle: None,
+            git_handle: None,
             server_task: None,
             update_timer: None,
         }))
@@ -172,6 +209,7 @@ pub struct ControlHttpModule {
     update_coord: Arc<UpdateCoordinator>,
     socket: Option<TcpSocket>,
     repo_handle: Option<ServiceHandle<TaskFlowRepo>>,
+    git_handle: Option<ServiceHandle<BuiltinGitService>>,
     server_task: Option<TaskHandle>,
     update_timer: Option<TimerHandle>,
 }
@@ -186,7 +224,11 @@ impl Lifecycle for ControlHttpModule {
         let repo = ctx
             .services
             .get::<TaskFlowRepo>(&ComponentRef::initiator("storage"), "repo")?;
+        let git = ctx
+            .services
+            .get::<BuiltinGitService>(&ComponentRef::initiator("builtin-git"), "builtin-git")?;
         self.repo_handle = Some(repo);
+        self.git_handle = Some(git);
 
         let addr: SocketAddr = self
             .config
@@ -203,6 +245,11 @@ impl Lifecycle for ControlHttpModule {
         socket.bind(addr).map_err(io_err)?;
         let local = socket.local_addr().map_err(io_err)?;
         *self.bound_addr.lock().unwrap() = Some(local);
+        if let Some(ref gh) = self.git_handle {
+            if let Ok(lease) = gh.acquire() {
+                lease.set_default_http_port(local.port());
+            }
+        }
         self.socket = Some(socket);
         Ok(())
     }
@@ -230,6 +277,7 @@ impl Lifecycle for ControlHttpModule {
         self.server_task.take();
         self.update_timer.take();
         self.repo_handle.take();
+        self.git_handle.take();
         Ok(())
     }
 }
@@ -249,18 +297,33 @@ impl Module for ControlHttpModule {
         let repo_handle = self.repo_handle.clone().ok_or_else(|| {
             FrameworkError::ServiceUnavailable("storage repo handle missing".into())
         })?;
+        let git_handle = self.git_handle.clone().ok_or_else(|| {
+            FrameworkError::ServiceUnavailable("builtin-git handle missing".into())
+        })?;
         let external = ctx.event_hub.external();
         let runtime_health = self.runtime_health.clone();
         let frontend_dir = self.config.frontend_dir.clone();
         let local_addr = listener.local_addr().map_err(io_err)?;
+        if let Ok(gl) = git_handle.acquire() {
+            gl.set_default_http_port(local_addr.port());
+        }
         let update_coord = self.update_coord.clone();
 
         let state = HttpState {
             repo_handle: repo_handle.clone(),
+            git_handle,
             external,
             runtime_health,
             update_coord: update_coord.clone(),
             local_health_url: format!("http://127.0.0.1:{}/healthz", local_addr.port()),
+            control_advertise_url: self.config.control_advertise_url.clone(),
+            admin_api_token: self.config.admin_api_token.trim().to_string(),
+            cluster_token: self.config.cluster_token.trim().to_string(),
+            int_http: reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .map_err(|e| FrameworkError::InvalidConfig(e.to_string()))?,
         };
         let mut router = build_router(state);
         let ui_mode = if self.config.enable_ui {
@@ -336,26 +399,93 @@ fn strip_cr(input: &[u8]) -> Vec<u8> {
 #[derive(Clone)]
 struct HttpState {
     repo_handle: ServiceHandle<TaskFlowRepo>,
+    git_handle: ServiceHandle<BuiltinGitService>,
     external: ExternalEventHub,
     runtime_health: RuntimeHealthSlot,
     update_coord: Arc<UpdateCoordinator>,
     local_health_url: String,
+    control_advertise_url: Option<String>,
+    admin_api_token: String,
+    cluster_token: String,
+    int_http: reqwest::Client,
 }
 
 fn build_router(state: HttpState) -> Router {
+    let git_routes = Router::new()
+        .route("/git/{ws_repo}/info/refs", get(git_info_refs))
+        .route("/git/{ws_repo}/git-upload-pack", post(git_upload_pack))
+        .route("/git/{ws_repo}/git-receive-pack", post(git_receive_pack))
+        .layer(DefaultBodyLimit::max(256 * 1024 * 1024));
+
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/api/v1/auth/status", get(get_auth_status))
         .route("/api/v1/overview", get(get_overview))
-        .route("/api/v1/nodes", get(list_nodes).post(create_node))
+        .route("/api/v1/nodes", get(list_nodes).post(create_node_admin))
         .route(
             "/api/v1/nodes/{node_id}",
             patch(patch_node).delete(delete_node),
         )
-        .route("/api/v1/tasks", get(list_tasks).post(create_task))
-        .route("/api/v1/tasks/{task_id}", get(get_task).delete(delete_task))
-        .route("/api/v1/tasks/{task_id}/states", get(list_task_states))
-        .route("/api/v1/tasks/{task_id}/actions", post(post_task_action))
-        .route("/api/v1/tasks/{task_id}/migrate", post(post_migrate_task))
+        // v2.0 Workspaces (L1 -> L2 -> L3)
+        .route(
+            "/api/v1/workspaces",
+            get(list_workspaces).post(create_workspace),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}",
+            get(get_workspace)
+                .patch(patch_workspace)
+                .delete(delete_workspace),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/states",
+            get(list_workspace_states),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/context",
+            get(get_workspace_context),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/actions",
+            post(post_workspace_action),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/migrate",
+            post(post_migrate_workspace),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/runtime",
+            get(get_workspace_runtime),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/stream-ticket",
+            post(post_stream_ticket),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/stream",
+            get(get_workspace_stream),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/input",
+            post(post_workspace_input),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/tasks",
+            get(list_work_tasks).post(create_work_task),
+        )
+        .route(
+            "/api/v1/tasks/{task_id}",
+            patch(patch_work_task).delete(delete_work_task),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/tasks/{task_id}/items",
+            get(list_task_items).post(create_task_item),
+        )
+        .route(
+            "/api/v1/items/{item_id}",
+            patch(patch_task_item).delete(delete_task_item),
+        )
+        .route("/api/v1/items/{item_id}/actions", post(post_item_action))
         .route("/api/v1/migrations", get(list_migrations))
         .route("/api/v1/migrations/{order_id}", get(get_migration))
         // Online Version Update routes
@@ -374,6 +504,7 @@ fn build_router(state: HttpState) -> Router {
             post(post_batch_apply_nodes),
         )
         .route("/api/v1/updates/jobs", get(get_update_jobs))
+        // Install / Uninstall Scripts
         .route("/install/agent.sh", get(serve_install_agent_sh))
         .route("/install/agent.ps1", get(serve_install_agent_ps1))
         .route("/uninstall/agent.sh", get(serve_uninstall_agent_sh))
@@ -385,18 +516,28 @@ fn build_router(state: HttpState) -> Router {
             get(internal_download_package),
         )
         // Internal Agent -> Control routes
+        .route("/internal/v1/nodes", post(create_node_internal))
         .route(
             "/internal/v1/nodes/{node_id}/heartbeat",
             post(post_heartbeat),
         )
         .route(
-            "/internal/v1/tasks/{task_id}/states",
+            "/internal/v1/workspaces/{ws_id}/recovery-context",
+            get(get_recovery_context),
+        )
+        .route(
+            "/internal/v1/workspaces/{ws_id}/states",
             post(post_commit_state),
         )
         .route(
-            "/internal/v1/tasks/{task_id}/report",
-            post(post_report_task_status),
+            "/internal/v1/workspaces/{ws_id}/report",
+            post(post_report_workspace_status),
         )
+        .route(
+            "/internal/v1/workspaces/{ws_id}/proposals",
+            post(post_submit_proposals),
+        )
+        .merge(git_routes)
         .with_state(state)
 }
 
@@ -421,12 +562,108 @@ impl IntoResponse for AppHttpError {
     }
 }
 
+fn check_admin_auth(s: &HttpState, headers: &HeaderMap) -> Result<(), AppHttpError> {
+    if s.admin_api_token.is_empty() {
+        return Ok(());
+    }
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim();
+    let token = auth
+        .strip_prefix("Bearer ")
+        .or_else(|| auth.strip_prefix("bearer "))
+        .map(str::trim)
+        .unwrap_or("");
+    if !crate::constant_time_eq(token.as_bytes(), s.admin_api_token.as_bytes()) {
+        return Err(
+            TaskFlowError::Unauthorized("invalid or missing admin Bearer token".into()).into(),
+        );
+    }
+    Ok(())
+}
+
+fn check_cluster_auth(s: &HttpState, headers: &HeaderMap) -> Result<(), AppHttpError> {
+    if s.cluster_token.is_empty() {
+        return Ok(());
+    }
+    let provided = headers
+        .get("X-TaskFlow-Cluster-Token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    if !crate::constant_time_eq(provided.as_bytes(), s.cluster_token.as_bytes()) {
+        return Err(TaskFlowError::Unauthorized(
+            "invalid or missing X-TaskFlow-Cluster-Token".into(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
 async fn healthz() -> impl IntoResponse {
     Json(serde_json::json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
     }))
 }
+
+async fn get_auth_status(State(s): State<HttpState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "admin_auth_required": !s.admin_api_token.is_empty(),
+    }))
+}
+
+// -----------------------------------------------------------------------------
+// Builtin Git Smart HTTP Handlers
+// -----------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct GitInfoRefsQuery {
+    service: Option<String>,
+}
+
+async fn git_info_refs(
+    State(s): State<HttpState>,
+    Path(ws_repo): Path<String>,
+    Query(q): Query<GitInfoRefsQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let Ok(gl) = s.git_handle.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    gl.handle_info_refs(&ws_repo, q.service.as_deref(), &headers)
+        .await
+}
+
+async fn git_upload_pack(
+    State(s): State<HttpState>,
+    Path(ws_repo): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Ok(gl) = s.git_handle.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    gl.handle_upload_pack(&ws_repo, &headers, body).await
+}
+
+async fn git_receive_pack(
+    State(s): State<HttpState>,
+    Path(ws_repo): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Ok(gl) = s.git_handle.acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    gl.handle_receive_pack(&ws_repo, &headers, body).await
+}
+
+// -----------------------------------------------------------------------------
+// Updates & Scripts Handlers
+// -----------------------------------------------------------------------------
 
 fn resolve_control_base_url(headers: &HeaderMap, fallback_health: &str) -> String {
     let scheme = headers
@@ -446,7 +683,9 @@ fn resolve_control_base_url(headers: &HeaderMap, fallback_health: &str) -> Strin
 
 async fn get_update_status(
     State(s): State<HttpState>,
+    headers: HeaderMap,
 ) -> Result<Json<UpdateStatusResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
     let lease = s
         .repo_handle
         .acquire()
@@ -456,8 +695,10 @@ async fn get_update_status(
 
 async fn post_check_updates(
     State(s): State<HttpState>,
+    headers: HeaderMap,
     req_opt: Option<Json<UpdateCheckRequest>>,
 ) -> Result<Json<ReleaseManifest>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
     let lease = s
         .repo_handle
         .acquire()
@@ -472,8 +713,10 @@ async fn post_check_updates(
 
 async fn post_apply_control_update(
     State(s): State<HttpState>,
+    headers: HeaderMap,
     req_opt: Option<Json<TriggerControlUpdateRequest>>,
 ) -> Result<(StatusCode, Json<UpdateJob>), AppHttpError> {
+    check_admin_auth(&s, &headers)?;
     let lease = s
         .repo_handle
         .acquire()
@@ -492,6 +735,7 @@ async fn post_apply_node_update(
     headers: HeaderMap,
     req_opt: Option<Json<TriggerNodeUpdateRequest>>,
 ) -> Result<(StatusCode, Json<UpdateJob>), AppHttpError> {
+    check_admin_auth(&s, &headers)?;
     let lease = s
         .repo_handle
         .acquire()
@@ -510,6 +754,7 @@ async fn post_batch_apply_nodes(
     headers: HeaderMap,
     req_opt: Option<Json<BatchNodeUpdateRequest>>,
 ) -> Result<Json<BatchNodeUpdateResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
     let lease = s
         .repo_handle
         .acquire()
@@ -530,8 +775,10 @@ struct UpdateJobsQuery {
 
 async fn get_update_jobs(
     State(s): State<HttpState>,
+    headers: HeaderMap,
     Query(q): Query<UpdateJobsQuery>,
 ) -> Result<Json<Vec<UpdateJob>>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
     let lease = s
         .repo_handle
         .acquire()
@@ -648,7 +895,15 @@ async fn internal_download_package(
         .into_response())
 }
 
-async fn get_overview(State(s): State<HttpState>) -> Result<Json<Value>, AppHttpError> {
+// -----------------------------------------------------------------------------
+// Overview & Nodes
+// -----------------------------------------------------------------------------
+
+async fn get_overview(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
     let lease = s
         .repo_handle
         .acquire()
@@ -658,7 +913,11 @@ async fn get_overview(State(s): State<HttpState>) -> Result<Json<Value>, AppHttp
     Ok(Json(serde_json::to_value(overview).unwrap()))
 }
 
-async fn list_nodes(State(s): State<HttpState>) -> Result<Json<Vec<WorkerNodeView>>, AppHttpError> {
+async fn list_nodes(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<WorkerNodeView>>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
     let lease = s
         .repo_handle
         .acquire()
@@ -666,9 +925,27 @@ async fn list_nodes(State(s): State<HttpState>) -> Result<Json<Vec<WorkerNodeVie
     Ok(Json(lease.list_nodes().await?))
 }
 
-async fn create_node(
+async fn create_node_admin(
     State(s): State<HttpState>,
+    headers: HeaderMap,
     Json(req): Json<CreateNodeRequest>,
+) -> Result<(StatusCode, Json<WorkerNodeView>), AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    dispatch_register_node(&s, req).await
+}
+
+async fn create_node_internal(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateNodeRequest>,
+) -> Result<(StatusCode, Json<WorkerNodeView>), AppHttpError> {
+    check_cluster_auth(&s, &headers)?;
+    dispatch_register_node(&s, req).await
+}
+
+async fn dispatch_register_node(
+    s: &HttpState,
+    req: CreateNodeRequest,
 ) -> Result<(StatusCode, Json<WorkerNodeView>), AppHttpError> {
     let lane = req.node_id.clone().unwrap_or_else(|| req.endpoint.clone());
     let handle = s
@@ -693,9 +970,11 @@ async fn create_node(
 
 async fn patch_node(
     State(s): State<HttpState>,
+    headers: HeaderMap,
     Path(node_id): Path<String>,
     Json(req): Json<PatchNodeRequest>,
 ) -> Result<Json<WorkerNodeView>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
     let handle = s
         .external
         .request::<_, Value>(
@@ -721,8 +1000,10 @@ async fn patch_node(
 
 async fn delete_node(
     State(s): State<HttpState>,
+    headers: HeaderMap,
     Path(node_id): Path<String>,
 ) -> Result<StatusCode, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
     let lease = s
         .repo_handle
         .acquire()
@@ -731,48 +1012,70 @@ async fn delete_node(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn list_tasks(
-    State(s): State<HttpState>,
-    Query(query): Query<TaskListQuery>,
-) -> Result<Json<Vec<WorkTask>>, AppHttpError> {
-    let lease = s
-        .repo_handle
-        .acquire()
-        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    Ok(Json(lease.list_tasks(&query).await?))
-}
+// -----------------------------------------------------------------------------
+// v2.0 Workspaces (L1), WorkTasks (L2), TaskItems (L3), Runtime, Stream, Input
+// -----------------------------------------------------------------------------
 
-async fn get_task(
-    State(s): State<HttpState>,
-    Path(task_id): Path<String>,
-) -> Result<Json<WorkTask>, AppHttpError> {
-    let lease = s
-        .repo_handle
-        .acquire()
-        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    Ok(Json(lease.get_task(&task_id).await?))
-}
-
-async fn create_task(
+async fn list_workspaces(
     State(s): State<HttpState>,
     headers: HeaderMap,
-    Json(req): Json<CreateTaskRequest>,
-) -> Result<(StatusCode, Json<WorkTask>), AppHttpError> {
+    Query(query): Query<WorkspaceListQuery>,
+) -> Result<Json<Vec<Workspace>>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(lease.list_workspaces(&query).await?))
+}
+
+async fn get_workspace(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+) -> Result<Json<WorkspaceDetailResponse>, AppHttpError> {
+    if check_admin_auth(&s, &headers).is_err() && check_cluster_auth(&s, &headers).is_err() {
+        return Err(TaskFlowError::Unauthorized("missing admin or cluster token".into()).into());
+    }
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let workspace = lease.get_workspace(&ws_id).await?;
+    let tasks = lease.list_work_tasks(&ws_id).await?;
+    let items = lease.list_workspace_items(&ws_id).await?;
+    let states = lease.list_workspace_states(&ws_id).await?;
+    let migrations = lease.list_workspace_migrations(&ws_id, 50).await?;
+    Ok(Json(WorkspaceDetailResponse {
+        workspace,
+        tasks,
+        items,
+        states,
+        migrations,
+    }))
+}
+
+async fn create_workspace(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateWorkspaceRequest>,
+) -> Result<(StatusCode, Json<Workspace>), AppHttpError> {
+    check_admin_auth(&s, &headers)?;
     let idem = headers
         .get("x-request-id")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     let lane = req
-        .task_id
+        .workspace_id
         .clone()
         .or_else(|| idem.clone())
         .unwrap_or_else(|| req.name.clone());
     let handle = s
         .external
         .request::<_, Value>(
-            CONTROL_TASKS_CREATE,
+            CONTROL_WORKSPACES_CREATE,
             Destination::Component(ComponentRef::module("state-ledger")),
-            TaskCreateMsg {
+            WorkspaceCreateMsg {
                 req,
                 idempotency_key: idem,
             },
@@ -786,24 +1089,69 @@ async fn create_task(
         .wait(Duration::from_secs(10))
         .await
         .map_err(map_hub_err)?;
-    let task: WorkTask = decode_reply(reply)?;
-    Ok((StatusCode::CREATED, Json(task)))
+    let ws: Workspace = decode_reply(reply)?;
+    Ok((StatusCode::CREATED, Json(ws)))
 }
 
-async fn delete_task(
+async fn patch_workspace(
     State(s): State<HttpState>,
-    Path(task_id): Path<String>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Json(req): Json<PatchWorkspaceRequest>,
+) -> Result<Json<Workspace>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(lease.patch_workspace(&ws_id, req).await?))
+}
+
+async fn delete_workspace(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
 ) -> Result<StatusCode, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let ws = {
+        let lease = s
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        lease.get_workspace(&ws_id).await?
+    };
+    if ws.status == WorkspaceStatus::Migrating {
+        return Err(TaskFlowError::MigrationInProgress(format!(
+            "workspace {ws_id} is currently migrating"
+        ))
+        .into());
+    }
+
+    let bound_node_endpoint = if let Some(ref node_id) = ws.assigned_node_id {
+        let lease = s
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        lease
+            .get_node(node_id)
+            .await
+            .ok()
+            .map(|n| n.node.endpoint.trim_end_matches('/').to_string())
+            .filter(|ep| !ep.starts_with("sim://"))
+    } else {
+        None
+    };
+
     let handle = s
         .external
         .request::<_, Value>(
-            CONTROL_TASKS_DELETE,
+            CONTROL_WORKSPACES_DELETE,
             Destination::Component(ComponentRef::module("state-ledger")),
-            TaskDeleteMsg {
-                task_id: task_id.clone(),
+            WorkspaceDeleteMsg {
+                workspace_id: ws_id.clone(),
             },
             MessageOptions {
-                lane_key: Some(task_id),
+                lane_key: Some(ws_id.clone()),
                 ..Default::default()
             },
         )
@@ -813,36 +1161,147 @@ async fn delete_task(
         .await
         .map_err(map_hub_err)?;
     let _: Value = decode_reply(reply)?;
+
+    // Stop active child process tree and clean active directory on bound Agent ONLY AFTER DB deletion succeeds.
+    if let Some(ep) = bound_node_endpoint {
+        let pause_req = serde_json::json!({
+            "epoch": ws.current_epoch,
+            "instance_token": ws.instance_token.clone().unwrap_or_default(),
+            "action": "PAUSE"
+        });
+        let mut b1 = s
+            .int_http
+            .post(format!("{ep}/agent/v1/workspaces/{ws_id}/action"))
+            .json(&pause_req);
+        if !s.cluster_token.is_empty() {
+            b1 = b1.header("X-TaskFlow-Cluster-Token", &s.cluster_token);
+        }
+        let _ = b1.send().await;
+
+        let gc_req = GcWorkspaceRequest {
+            workspace_id: ws_id,
+            expected_epoch: ws.current_epoch,
+            retain_secs: 0,
+        };
+        let mut b2 = s
+            .int_http
+            .post(format!("{ep}/agent/v1/workspaces/gc"))
+            .json(&gc_req);
+        if !s.cluster_token.is_empty() {
+            b2 = b2.header("X-TaskFlow-Cluster-Token", &s.cluster_token);
+        }
+        let _ = b2.send().await;
+    }
+
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn list_task_states(
+async fn list_workspace_states(
     State(s): State<HttpState>,
-    Path(task_id): Path<String>,
-) -> Result<Json<Vec<AuthoritativeTaskState>>, AppHttpError> {
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+) -> Result<Json<Vec<AuthoritativeWorkspaceState>>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
     let lease = s
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    Ok(Json(lease.list_task_states(&task_id).await?))
+    Ok(Json(lease.list_workspace_states(&ws_id).await?))
 }
 
-async fn post_task_action(
+async fn get_workspace_context(
     State(s): State<HttpState>,
-    Path(task_id): Path<String>,
-    Json(req): Json<TaskActionRequest>,
-) -> Result<Json<WorkTask>, AppHttpError> {
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Query(q): Query<ContextInspectorQuery>,
+) -> Result<Json<ContextInspectorResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let (ws, states) = {
+        let lease = s
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        (
+            lease.get_workspace(&ws_id).await?,
+            lease.list_workspace_states(&ws_id).await?,
+        )
+    };
+    let last_purged = states
+        .first()
+        .map(|st| st.purged_ephemeral_count)
+        .unwrap_or(0);
+    let mut files = Vec::new();
+    let mut context_json: Option<WorkspaceContextFile> = None;
+    let mut outcomes: BTreeMap<String, Value> = BTreeMap::new();
+    let mut selected_file_content: Option<String> = None;
+
+    if let Some(ref commit_sha) = ws.head_commit_sha {
+        if let Ok(gl) = s.git_handle.acquire() {
+            if let Ok(list) = gl.list_files_at_commit(&ws_id, commit_sha).await {
+                files = list;
+            }
+            if let Ok(Some(ctx_bytes)) = gl
+                .read_file_at_commit(&ws_id, commit_sha, ".taskflow/context.json")
+                .await
+            {
+                context_json = serde_json::from_slice(&ctx_bytes).ok();
+            }
+            for f in &files {
+                if f.path.starts_with(".taskflow/outcomes/") && f.path.ends_with(".json") {
+                    if let Ok(Some(bytes)) =
+                        gl.read_file_at_commit(&ws_id, commit_sha, &f.path).await
+                    {
+                        if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                            let key = f
+                                .path
+                                .trim_start_matches(".taskflow/outcomes/")
+                                .trim_end_matches(".json")
+                                .to_string();
+                            outcomes.insert(key, val);
+                        }
+                    }
+                }
+            }
+            if let Some(ref req_file) = q.file {
+                if let Ok(Some(bytes)) = gl.read_file_at_commit(&ws_id, commit_sha, req_file).await
+                {
+                    selected_file_content = Some(String::from_utf8_lossy(&bytes).to_string());
+                }
+            }
+        }
+    }
+
+    Ok(Json(ContextInspectorResponse {
+        workspace_id: ws_id,
+        commit_sha: ws.head_commit_sha,
+        context_revision: ws.context_revision,
+        context_json,
+        outcomes,
+        files,
+        selected_file: q.file,
+        selected_file_content,
+        last_purged_ephemeral_count: last_purged,
+    }))
+}
+
+async fn post_workspace_action(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Json(req): Json<WorkspaceActionRequest>,
+) -> Result<Json<Workspace>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
     let handle = s
         .external
         .request::<_, Value>(
-            CONTROL_TASKS_ACTION,
+            CONTROL_WORKSPACES_ACTION,
             Destination::Component(ComponentRef::module("state-ledger")),
-            TaskActionMsg {
-                task_id: task_id.clone(),
+            WorkspaceActionMsg {
+                workspace_id: ws_id.clone(),
                 req,
             },
             MessageOptions {
-                lane_key: Some(task_id),
+                lane_key: Some(ws_id),
                 ..Default::default()
             },
         )
@@ -851,26 +1310,351 @@ async fn post_task_action(
         .wait(Duration::from_secs(15))
         .await
         .map_err(map_hub_err)?;
-    let task: WorkTask = decode_reply(reply)?;
-    Ok(Json(task))
+    let ws: Workspace = decode_reply(reply)?;
+    Ok(Json(ws))
 }
 
-async fn post_migrate_task(
+async fn post_migrate_workspace(
     State(s): State<HttpState>,
-    Path(task_id): Path<String>,
-    Json(req): Json<MigrateTaskRequest>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Json(req): Json<MigrateWorkspaceRequest>,
 ) -> Result<(StatusCode, Json<MigrationOrder>), AppHttpError> {
+    check_admin_auth(&s, &headers)?;
     let handle = s
         .external
         .request::<_, Value>(
             MIGRATION_EXECUTE,
             Destination::Component(ComponentRef::module("migration-orchestrator")),
             MigrationExecuteMsg {
-                task_id: task_id.clone(),
+                workspace_id: ws_id.clone(),
                 req,
             },
             MessageOptions {
-                lane_key: Some(task_id),
+                lane_key: Some(ws_id),
+                ..Default::default()
+            },
+        )
+        .map_err(map_hub_err)?;
+    let reply = handle
+        .wait(Duration::from_secs(15))
+        .await
+        .map_err(map_hub_err)?;
+    let order: MigrationOrder = decode_reply(reply)?;
+    Ok((StatusCode::ACCEPTED, Json(order)))
+}
+
+async fn get_workspace_runtime(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Query(q): Query<RuntimeSnapshotQuery>,
+) -> Result<Json<HostedWorkspaceSnapshot>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let handle = s
+        .external
+        .request::<_, Value>(
+            HOSTING_PROXY_RUNTIME,
+            Destination::Component(ComponentRef::module("hosting-proxy")),
+            ProxyRuntimeMsg {
+                workspace_id: ws_id,
+                tail_lines: q.tail_lines,
+            },
+            MessageOptions::default(),
+        )
+        .map_err(map_hub_err)?;
+    let reply = handle
+        .wait(Duration::from_secs(15))
+        .await
+        .map_err(map_hub_err)?;
+    Ok(Json(decode_reply(reply)?))
+}
+
+async fn post_stream_ticket(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+) -> Result<Json<StreamTicketResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let handle = s
+        .external
+        .request::<_, Value>(
+            HOSTING_PROXY_ISSUE_TICKET,
+            Destination::Component(ComponentRef::module("hosting-proxy")),
+            IssueTicketMsg {
+                workspace_id: ws_id,
+            },
+            MessageOptions::default(),
+        )
+        .map_err(map_hub_err)?;
+    let reply = handle
+        .wait(Duration::from_secs(5))
+        .await
+        .map_err(map_hub_err)?;
+    Ok(Json(decode_reply(reply)?))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ControlStreamQuery {
+    since_seq: Option<u64>,
+    ticket: Option<String>,
+}
+
+async fn get_workspace_stream(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Query(q): Query<ControlStreamQuery>,
+) -> Result<Response, AppHttpError> {
+    let ticket_ok = if let Some(ref ticket) = q.ticket {
+        let h = s
+            .external
+            .request::<_, Value>(
+                HOSTING_PROXY_CONSUME_TICKET,
+                Destination::Component(ComponentRef::module("hosting-proxy")),
+                ConsumeTicketMsg {
+                    workspace_id: ws_id.clone(),
+                    ticket: ticket.clone(),
+                },
+                MessageOptions::default(),
+            )
+            .map_err(map_hub_err)?;
+        let reply = h.wait(Duration::from_secs(5)).await.map_err(map_hub_err)?;
+        decode_reply::<bool>(reply).unwrap_or(false)
+    } else {
+        false
+    };
+
+    if !ticket_ok {
+        check_admin_auth(&s, &headers)?;
+    }
+
+    let last_event_id = headers
+        .get("Last-Event-ID")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let since_seq = q
+        .since_seq
+        .or_else(|| last_event_id.as_deref().and_then(|v| v.trim().parse().ok()))
+        .unwrap_or(0);
+
+    let handle = s
+        .external
+        .request::<_, ProxyStreamResponseSlot>(
+            HOSTING_PROXY_STREAM,
+            Destination::Component(ComponentRef::module("hosting-proxy")),
+            ProxyStreamMsg {
+                workspace_id: ws_id,
+                since_seq,
+                last_event_id,
+            },
+            MessageOptions::default(),
+        )
+        .map_err(map_hub_err)?;
+    let slot = handle
+        .wait(Duration::from_secs(15))
+        .await
+        .map_err(map_hub_err)?;
+    let res = slot
+        .result
+        .lock()
+        .unwrap()
+        .take()
+        .ok_or_else(|| TaskFlowError::Internal("empty stream proxy slot".into()))?;
+    res.map_err(AppHttpError)
+}
+
+async fn post_workspace_input(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Json(cmd): Json<WorkspaceInputCommand>,
+) -> Result<Json<WorkspaceInputAck>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let handle = s
+        .external
+        .request::<_, Value>(
+            HOSTING_PROXY_INPUT,
+            Destination::Component(ComponentRef::module("hosting-proxy")),
+            ProxyInputMsg {
+                workspace_id: ws_id,
+                cmd,
+            },
+            MessageOptions::default(),
+        )
+        .map_err(map_hub_err)?;
+    let reply = handle
+        .wait(Duration::from_secs(15))
+        .await
+        .map_err(map_hub_err)?;
+    Ok(Json(decode_reply(reply)?))
+}
+
+async fn list_work_tasks(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+) -> Result<Json<Vec<WorkTask>>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(lease.list_work_tasks(&ws_id).await?))
+}
+
+async fn create_work_task(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Json(req): Json<CreateWorkTaskRequest>,
+) -> Result<(StatusCode, Json<WorkTask>), AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(lease.create_work_task(&ws_id, req).await?),
+    ))
+}
+
+async fn patch_work_task(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(task_id): Path<String>,
+    Json(req): Json<PatchWorkTaskRequest>,
+) -> Result<Json<WorkTask>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(lease.patch_work_task(&task_id, req).await?))
+}
+
+async fn delete_work_task(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(task_id): Path<String>,
+) -> Result<StatusCode, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    lease.delete_work_task(&task_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_task_items(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path((_ws_id, task_id)): Path<(String, String)>,
+) -> Result<Json<Vec<TaskItem>>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(lease.list_task_items(&task_id).await?))
+}
+
+async fn create_task_item(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path((ws_id, task_id)): Path<(String, String)>,
+    Json(req): Json<CreateTaskItemRequest>,
+) -> Result<(StatusCode, Json<TaskItem>), AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let (item, ws) = {
+        let lease = s
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let item = lease.create_task_item(&ws_id, &task_id, req).await?;
+        let ws = lease.get_workspace(&ws_id).await.ok();
+        (item, ws)
+    };
+    if let Some(ws) = ws {
+        if ws.status == WorkspaceStatus::Unbound {
+            let _ = s.external.publish(
+                WORKSPACE_SCHEDULABLE,
+                Destination::Broadcast,
+                WorkspaceSchedulableEvent {
+                    workspace_id: ws_id,
+                },
+                MessageOptions::default(),
+                PublishPolicy::DropNewest,
+            );
+        } else if ws.status == WorkspaceStatus::Idle {
+            let _ = s.external.command(
+                CONTROL_WORKSPACES_DISPATCH_NEXT,
+                Destination::Component(ComponentRef::module("state-ledger")),
+                WorkspaceDispatchNextMsg {
+                    workspace_id: ws_id.clone(),
+                },
+                MessageOptions {
+                    lane_key: Some(ws_id),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    Ok((StatusCode::CREATED, Json(item)))
+}
+
+async fn patch_task_item(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(item_id): Path<String>,
+    Json(req): Json<PatchTaskItemRequest>,
+) -> Result<Json<TaskItem>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(lease.patch_task_item(&item_id, req).await?))
+}
+
+async fn delete_task_item(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(item_id): Path<String>,
+) -> Result<StatusCode, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    lease.delete_task_item(&item_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn post_item_action(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(item_id): Path<String>,
+    Json(req): Json<TaskItemActionRequest>,
+) -> Result<Json<TaskItem>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lane_ws_id = {
+        let lease = s
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        lease.get_task_item(&item_id).await?.workspace_id
+    };
+    let handle = s
+        .external
+        .request::<_, Value>(
+            CONTROL_ITEMS_ACTION,
+            Destination::Component(ComponentRef::module("state-ledger")),
+            TaskItemActionMsg { item_id, req },
+            MessageOptions {
+                lane_key: Some(lane_ws_id),
                 ..Default::default()
             },
         )
@@ -879,13 +1663,15 @@ async fn post_migrate_task(
         .wait(Duration::from_secs(10))
         .await
         .map_err(map_hub_err)?;
-    let order: MigrationOrder = decode_reply(reply)?;
-    Ok((StatusCode::ACCEPTED, Json(order)))
+    let item: TaskItem = decode_reply(reply)?;
+    Ok(Json(item))
 }
 
 async fn list_migrations(
     State(s): State<HttpState>,
+    headers: HeaderMap,
 ) -> Result<Json<Vec<MigrationOrder>>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
     let lease = s
         .repo_handle
         .acquire()
@@ -895,8 +1681,10 @@ async fn list_migrations(
 
 async fn get_migration(
     State(s): State<HttpState>,
+    headers: HeaderMap,
     Path(order_id): Path<String>,
 ) -> Result<Json<MigrationOrder>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
     let lease = s
         .repo_handle
         .acquire()
@@ -904,11 +1692,17 @@ async fn get_migration(
     Ok(Json(lease.get_migration(&order_id).await?))
 }
 
+// -----------------------------------------------------------------------------
+// Internal Agent -> Control Callbacks
+// -----------------------------------------------------------------------------
+
 async fn post_heartbeat(
     State(s): State<HttpState>,
+    headers: HeaderMap,
     Path(node_id): Path<String>,
     Json(req): Json<NodeHeartbeatRequest>,
 ) -> Result<Json<NodeHeartbeatResponse>, AppHttpError> {
+    check_cluster_auth(&s, &headers)?;
     let handle = s
         .external
         .request::<_, Value>(
@@ -934,20 +1728,22 @@ async fn post_heartbeat(
 
 async fn post_commit_state(
     State(s): State<HttpState>,
-    Path(task_id): Path<String>,
-    Json(req): Json<CommitTaskStateRequest>,
-) -> Result<(StatusCode, Json<AuthoritativeTaskState>), AppHttpError> {
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Json(req): Json<CommitWorkspaceStateRequest>,
+) -> Result<(StatusCode, Json<AuthoritativeWorkspaceState>), AppHttpError> {
+    check_cluster_auth(&s, &headers)?;
     let handle = s
         .external
         .request::<_, Value>(
-            CONTROL_TASKS_STATE_COMMIT,
+            CONTROL_WORKSPACES_STATE_COMMIT,
             Destination::Component(ComponentRef::module("state-ledger")),
-            TaskStateCommitMsg {
-                task_id: task_id.clone(),
+            WorkspaceStateCommitMsg {
+                workspace_id: ws_id.clone(),
                 req,
             },
             MessageOptions {
-                lane_key: Some(task_id),
+                lane_key: Some(ws_id),
                 ..Default::default()
             },
         )
@@ -956,26 +1752,28 @@ async fn post_commit_state(
         .wait(Duration::from_secs(10))
         .await
         .map_err(map_hub_err)?;
-    let state: AuthoritativeTaskState = decode_reply(reply)?;
+    let state: AuthoritativeWorkspaceState = decode_reply(reply)?;
     Ok((StatusCode::CREATED, Json(state)))
 }
 
-async fn post_report_task_status(
+async fn post_report_workspace_status(
     State(s): State<HttpState>,
-    Path(task_id): Path<String>,
-    Json(req): Json<ReportTaskStatusRequest>,
-) -> Result<Json<WorkTask>, AppHttpError> {
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Json(req): Json<ReportWorkspaceStatusRequest>,
+) -> Result<Json<Workspace>, AppHttpError> {
+    check_cluster_auth(&s, &headers)?;
     let handle = s
         .external
         .request::<_, Value>(
-            CONTROL_TASKS_REPORT,
+            CONTROL_WORKSPACES_REPORT,
             Destination::Component(ComponentRef::module("state-ledger")),
-            TaskReportMsg {
-                task_id: task_id.clone(),
+            WorkspaceReportMsg {
+                workspace_id: ws_id.clone(),
                 req,
             },
             MessageOptions {
-                lane_key: Some(task_id),
+                lane_key: Some(ws_id),
                 ..Default::default()
             },
         )
@@ -984,8 +1782,114 @@ async fn post_report_task_status(
         .wait(Duration::from_secs(10))
         .await
         .map_err(map_hub_err)?;
-    let task: WorkTask = decode_reply(reply)?;
-    Ok(Json(task))
+    let ws: Workspace = decode_reply(reply)?;
+    Ok(Json(ws))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RecoveryContextQuery {
+    node_id: Option<String>,
+}
+
+async fn get_recovery_context(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Query(q): Query<RecoveryContextQuery>,
+) -> Result<Json<WorkspaceRecoveryContextResponse>, AppHttpError> {
+    check_cluster_auth(&s, &headers)?;
+    let (ws, agent_ep) = {
+        let lease = s
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let ws = lease.get_workspace(&ws_id).await?;
+        let target_node = q
+            .node_id
+            .as_deref()
+            .or(ws.assigned_node_id.as_deref())
+            .unwrap_or("");
+        let ep = if !target_node.is_empty() {
+            lease
+                .get_node(target_node)
+                .await
+                .map(|n| n.node.endpoint)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        (ws, ep)
+    };
+
+    let (git_repo_url, git_base_ref, scoped_git_token) = match &ws.git_source {
+        GitRepoSource::BuiltinManaged { base_ref } => {
+            if let Ok(gl) = s.git_handle.acquire() {
+                let _ = gl.ensure_repo(&ws.workspace_id).await;
+                let url = gl.resolve_git_repo_url(
+                    &ws.workspace_id,
+                    s.control_advertise_url.as_deref(),
+                    &agent_ep,
+                );
+                let token_node = q
+                    .node_id
+                    .as_deref()
+                    .or(ws.assigned_node_id.as_deref())
+                    .unwrap_or("recovery");
+                let tok = gl
+                    .issue_scoped_token(&ws.workspace_id, token_node, ws.current_epoch, None)
+                    .await;
+                (url, base_ref.clone(), Some(tok))
+            } else {
+                (String::new(), base_ref.clone(), None)
+            }
+        }
+        GitRepoSource::External {
+            repo_url, base_ref, ..
+        } => (repo_url.clone(), base_ref.clone(), None),
+    };
+
+    Ok(Json(WorkspaceRecoveryContextResponse {
+        workspace_id: ws.workspace_id,
+        assigned_node_id: ws.assigned_node_id,
+        current_epoch: ws.current_epoch,
+        instance_token: ws.instance_token,
+        status: ws.status,
+        git_repo_url,
+        git_base_ref,
+        scoped_git_token,
+    }))
+}
+
+async fn post_submit_proposals(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Json(req): Json<SubmitProposalsRequest>,
+) -> Result<Json<Workspace>, AppHttpError> {
+    check_cluster_auth(&s, &headers)?;
+    let handle = s
+        .external
+        .request::<_, Value>(
+            CONTROL_PROPOSALS_SUBMIT,
+            Destination::Component(ComponentRef::module("state-ledger")),
+            WorkspaceProposalsMsg {
+                workspace_id: ws_id.clone(),
+                epoch: req.epoch,
+                instance_token: req.instance_token,
+                interaction: req.interaction,
+            },
+            MessageOptions {
+                lane_key: Some(ws_id),
+                ..Default::default()
+            },
+        )
+        .map_err(map_hub_err)?;
+    let reply = handle
+        .wait(Duration::from_secs(10))
+        .await
+        .map_err(map_hub_err)?;
+    let ws: Workspace = decode_reply(reply)?;
+    Ok(Json(ws))
 }
 
 #[cfg(test)]

@@ -49,3 +49,38 @@ body {
 .badge-mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
+
+.console-screen {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  background-color: #0b1120;
+  color: #e2e8f0;
+  line-height: 1.45;
+  tab-size: 4;
+}
+
+.ansi-bold { font-weight: 700; }
+.ansi-dim { opacity: 0.65; }
+.ansi-fg-30 { color: #475569; }
+.ansi-fg-31 { color: #f87171; }
+.ansi-fg-32 { color: #4ade80; }
+.ansi-fg-33 { color: #facc15; }
+.ansi-fg-34 { color: #60a5fa; }
+.ansi-fg-35 { color: #c084fc; }
+.ansi-fg-36 { color: #22d3ee; }
+.ansi-fg-37 { color: #f1f5f9; }
+.ansi-fg-90 { color: #94a3b8; }
+.ansi-fg-91 { color: #fca5a5; }
+.ansi-fg-92 { color: #86efac; }
+.ansi-fg-93 { color: #fde047; }
+.ansi-fg-94 { color: #93c5fd; }
+.ansi-fg-95 { color: #d8b4fe; }
+.ansi-fg-96 { color: #67e8f9; }
+.ansi-fg-97 { color: #ffffff; }
+.ansi-bg-40 { background-color: #1e293b; }
+.ansi-bg-41 { background-color: #7f1d1d; }
+.ansi-bg-42 { background-color: #14532d; }
+.ansi-bg-43 { background-color: #713f12; }
+.ansi-bg-44 { background-color: #1e3a8a; }
+.ansi-bg-45 { background-color: #581c87; }
+.ansi-bg-46 { background-color: #164e63; }
+.ansi-bg-47 { background-color: #475569; }

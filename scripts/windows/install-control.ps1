@@ -414,7 +414,8 @@ try {
     $updateCacheDir = Join-Path $resolvedDataDir 'updates\cache'
     $updateBackupDir = Join-Path $resolvedDataDir 'updates\backup'
     $updateStateDir = Join-Path $resolvedDataDir 'updates\state'
-    New-Item -ItemType Directory -Force -Path $binDir, $cfgDir, $resolvedDataDir, $logDir, $updateCacheDir, $updateBackupDir, $updateStateDir | Out-Null
+    $gitReposDir = Join-Path $resolvedDataDir 'git-repos'
+    New-Item -ItemType Directory -Force -Path $binDir, $cfgDir, $resolvedDataDir, $logDir, $gitReposDir, $updateCacheDir, $updateBackupDir, $updateStateDir | Out-Null
 
     if ($isAdmin -or $AsService) {
         try {
@@ -429,6 +430,7 @@ try {
 
     $dbPath = Join-Path $resolvedDataDir 'taskflow.db'
     $dbUrlToml = Escape-TomlStr ("sqlite://$($dbPath.Replace('\', '/'))")
+    $gitReposToml = Escape-TomlStr ($gitReposDir.Replace('\', '/'))
     $repoToml = Escape-TomlStr $GitHubRepo
     $cacheToml = Escape-TomlStr ($updateCacheDir.Replace('\', '/'))
     $backupToml = Escape-TomlStr ($updateBackupDir.Replace('\', '/'))
@@ -455,6 +457,14 @@ enabled = true
 database_url = "$dbUrlToml"
 max_connections = 8
 
+[initiators.builtin-git]
+enabled = true
+
+[initiators.builtin-git.config]
+repos_dir = "$gitReposToml"
+keep_recent_epochs = 2
+default_token_ttl_secs = 3600
+
 [modules.node-registry]
 enabled = true
 
@@ -474,6 +484,9 @@ enabled = true
 [modules.auto-scheduler.config]
 scan_interval_secs = 5
 auto_rebalance_on_unreachable = true
+
+[modules.hosting-proxy]
+enabled = true
 
 [modules.control-http]
 enabled = true
