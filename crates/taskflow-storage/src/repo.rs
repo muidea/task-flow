@@ -1283,17 +1283,46 @@ impl TaskFlowRepo {
     }
 
     pub async fn delete_workspace(&self, workspace_id: &str) -> TaskFlowResult<()> {
-        let ws = self.get_workspace(workspace_id).await?;
-        if ws.status == WorkspaceStatus::Migrating {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let ws_row: Option<(String,)> =
+            sqlx::query_as("SELECT status FROM workspaces WHERE workspace_id = ?")
+                .bind(workspace_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let (status_raw,) = ws_row.ok_or_else(|| {
+            TaskFlowError::NotFound(format!("workspace {workspace_id} not found"))
+        })?;
+        let status = WorkspaceStatus::parse(&status_raw).unwrap_or(WorkspaceStatus::Unbound);
+        if status == WorkspaceStatus::Migrating {
             return Err(TaskFlowError::MigrationInProgress(format!(
                 "workspace {workspace_id} is currently migrating"
             )));
         }
+
+        let active_order: Option<(String,)> = sqlx::query_as(
+            r#"
+            SELECT order_id FROM migration_orders
+            WHERE workspace_id = ? AND phase IN ('PRE_FETCHING', 'QUIESCING_SOURCE', 'ACTIVATING_TARGET')
+            LIMIT 1
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if let Some((order_id,)) = active_order {
+            return Err(TaskFlowError::MigrationInProgress(format!(
+                "workspace {workspace_id} has active migration order {order_id}"
+            )));
+        }
+
         sqlx::query("DELETE FROM workspaces WHERE workspace_id = ?")
             .bind(workspace_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(())
     }
 

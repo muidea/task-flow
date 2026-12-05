@@ -966,3 +966,76 @@ async fn accept_proposed_items_idempotent_compensation_and_skip_from_running() {
         .unwrap();
     assert_eq!(skipped.status, TaskItemStatus::Skipped);
 }
+
+#[tokio::test]
+async fn delete_workspace_rejects_active_migration_in_prefetch_phase() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n1".into()),
+        name: "N1".into(),
+        endpoint: "http://127.0.0.1:9201".into(),
+        zone: "Z1".into(),
+        capability_tags: vec![],
+        max_slots: 2,
+        disk_total_mb: 10000,
+        disk_used_mb: 1000,
+        host_info: None,
+    })
+    .await
+    .unwrap();
+
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-DEL-GUARD".into()),
+                name: "DelGuard".into(),
+                owner_group: "ops".into(),
+                common_goal: "Guard delete while PRE_FETCHING".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::default(),
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                assigned_node_id: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let order = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n1".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "admin".into(),
+                reason: "dispatch".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Order is in PRE_FETCHING while workspace.status is still UNBOUND; delete must still be rejected.
+    let del_err = repo.delete_workspace(&ws.workspace_id).await.unwrap_err();
+    assert!(
+        matches!(del_err, TaskFlowError::MigrationInProgress(_)),
+        "expected MigrationInProgress, got {del_err:?}"
+    );
+
+    repo.update_migration_phase(
+        &order.order_id,
+        MigrationPhase::Failed,
+        None,
+        None,
+        None,
+        Some("aborted"),
+    )
+    .await
+    .unwrap();
+    repo.delete_workspace(&ws.workspace_id).await.unwrap();
+}
