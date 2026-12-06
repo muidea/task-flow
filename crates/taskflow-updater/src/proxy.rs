@@ -1,5 +1,3 @@
-#[cfg(target_os = "linux")]
-use std::path::Path;
 use std::{
     collections::HashMap,
     io::{Read, Write},
@@ -9,6 +7,8 @@ use std::{
 };
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 use std::{net::SocketAddr, process::Command};
+#[cfg(target_os = "linux")]
+use std::{path::Path, process::Stdio};
 
 pub fn normalize_http_proxy_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
@@ -1163,6 +1163,49 @@ fn wsl_resolve_proxy_reachability(raw_proxy: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
+fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<std::process::Output> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(ref mut out) = stdout {
+            let _ = out.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout_bytes = reader.join().unwrap_or_default();
+                return Some(std::process::Output {
+                    status,
+                    stdout: stdout_bytes,
+                    stderr: Vec::new(),
+                });
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn detect_wsl_pac_via_powershell(target_url: &str) -> Option<Option<String>> {
     let ps_exe = Path::new("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe");
     if !ps_exe.is_file() {
@@ -1173,12 +1216,11 @@ fn detect_wsl_pac_via_powershell(target_url: &str) -> Option<Option<String>> {
         _ => "TF_TARGET_URL".to_string(),
     };
     let script = "try { $u=[Uri]$env:TF_TARGET_URL; $p=[System.Net.WebRequest]::GetSystemWebProxy(); if (-not $p) { exit 2 }; if ($p.IsBypassed($u)) { Write-Output 'DIRECT'; exit 0 }; $pu=$p.GetProxy($u); if ($pu -and $pu.AbsoluteUri -ne $u.AbsoluteUri) { Write-Output $pu.AbsoluteUri } else { Write-Output 'DIRECT' } } catch { exit 2 }";
-    let out = Command::new(ps_exe)
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+    let mut cmd = Command::new(ps_exe);
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script])
         .env("TF_TARGET_URL", target_url)
-        .env("WSLENV", wslenv)
-        .output()
-        .ok()?;
+        .env("WSLENV", wslenv);
+    let out = run_command_with_timeout(&mut cmd, Duration::from_secs(2))?;
     if !out.status.success() {
         return None;
     }
@@ -1199,13 +1241,12 @@ fn detect_wsl_windows_host_proxy(target_scheme: &str, target_host: &str) -> Opti
     if !reg_exe.is_file() {
         return None;
     }
-    let out = Command::new(reg_exe)
-        .args([
-            "query",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-        ])
-        .output()
-        .ok()?;
+    let mut reg_cmd = Command::new(reg_exe);
+    reg_cmd.args([
+        "query",
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+    ]);
+    let out = run_command_with_timeout(&mut reg_cmd, Duration::from_secs(2))?;
     if !out.status.success() {
         return None;
     }
@@ -1237,11 +1278,8 @@ fn detect_wsl_windows_host_proxy(target_scheme: &str, target_host: &str) -> Opti
             }
         }
         if let Some(pac_js) = pac_js {
-            if let Some(raw_proxy) = parse_pac_script_proxy(&pac_js) {
-                if let Some(resolved) = wsl_resolve_proxy_reachability(&raw_proxy) {
-                    return Some(resolved);
-                }
-            }
+            return parse_pac_script_proxy(&pac_js)
+                .and_then(|raw_proxy| wsl_resolve_proxy_reachability(&raw_proxy));
         }
 
         let probe_url = format!("{target_scheme}://{target_host}/");
@@ -1898,5 +1936,29 @@ function FindProxyForURL(url, host) {
         );
         let _ = done_tx.send(());
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn parse_pac_script_proxy_returns_none_for_direct_only() {
+        let pac_js = r#"function FindProxyForURL(url, host) { return "DIRECT"; }"#;
+        assert_eq!(parse_pac_script_proxy(pac_js), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_command_with_timeout_returns_output_and_kills_slow_process() {
+        let mut fast = Command::new("sh");
+        fast.args(["-c", "printf ok"]);
+        let out = run_command_with_timeout(&mut fast, Duration::from_secs(2))
+            .expect("fast command should finish before timeout");
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"ok");
+
+        let started = Instant::now();
+        let mut slow = Command::new("sh");
+        slow.args(["-c", "exec sleep 5"]);
+        let timed_out = run_command_with_timeout(&mut slow, Duration::from_millis(150));
+        assert!(timed_out.is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

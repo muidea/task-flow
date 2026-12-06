@@ -3253,6 +3253,7 @@ async fn append_session_jsonl(jsonl_path: &Path, value: &Value) {
         {
             use tokio::io::AsyncWriteExt;
             let _ = file.write_all(line.as_bytes()).await;
+            let _ = file.flush().await;
         }
     }
 }
@@ -3435,23 +3436,34 @@ async fn ensure_persistent_acp_session(
     profile_id: &str,
     session_key: &str,
     explicit_proxy: Option<&str>,
+    expected_epoch: i64,
 ) -> TaskFlowResult<(
     Arc<AcpProcessClient>,
     String,
     Arc<Mutex<HashSet<String>>>,
     Option<String>,
 )> {
-    let existing = {
+    let (active_matches, existing) = {
         let g = rt.lock().await;
-        g.sessions.get(session_key).map(|s| {
+        let matches = g.epoch == expected_epoch
+            && g.active_acp_turn
+                .as_ref()
+                .is_some_and(|t| t.session_key == session_key);
+        let sess = g.sessions.get(session_key).map(|s| {
             (
                 s.profile_id.clone(),
                 s.client.clone(),
                 s.acp_session_id.clone(),
                 s.allow_always_keys.clone(),
             )
-        })
+        });
+        (matches, sess)
     };
+    if !active_matches {
+        return Err(TaskFlowError::Conflict(
+            "ACP session startup aborted because turn is no longer active".into(),
+        ));
+    }
 
     if let Some((existing_profile, client, acp_sid, allow_keys)) = existing {
         if existing_profile == profile_id && client.is_alive().await {
@@ -3561,12 +3573,26 @@ async fn ensure_persistent_acp_session(
     };
     let summary = sess.summary("IDLE", None);
 
-    let replaced = {
+    let (active_matches, replaced) = {
         let mut g = rt.lock().await;
-        let prev = g.sessions.insert(session_key.to_string(), sess);
-        g.session_summaries.insert(session_key.to_string(), summary);
-        prev
+        let matches = g.epoch == expected_epoch
+            && g.active_acp_turn
+                .as_ref()
+                .is_some_and(|t| t.session_key == session_key);
+        if !matches {
+            (false, None)
+        } else {
+            let prev = g.sessions.insert(session_key.to_string(), sess);
+            g.session_summaries.insert(session_key.to_string(), summary);
+            (true, prev)
+        }
     };
+    if !active_matches {
+        client.terminate().await;
+        return Err(TaskFlowError::Conflict(
+            "ACP session startup aborted because turn is no longer active".into(),
+        ));
+    }
     if let Some(old_sess) = replaced {
         old_sess.client.terminate().await;
     }
@@ -3815,6 +3841,7 @@ async fn launch_acp_turn(
                     &agent_profile,
                     &session_key,
                     config.acp_http_proxy.as_deref(),
+                    epoch,
                 );
                 tokio::pin!(sess_fut);
                 tokio::select! {
@@ -3867,22 +3894,48 @@ async fn launch_acp_turn(
                     let err_msg = maybe_err
                         .unwrap_or_else(|| "ACP session startup cancelled by user".to_string());
                     let now_str = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-                    let pct = {
+                    let pct_opt = {
                         let mut g = rt.lock().await;
-                        g.active_acp_turn.take();
-                        g.active_item = None;
-                        g.pending_interaction = None;
-                        for (_, perm) in g.pending_acp_permissions.drain() {
-                            let _ = perm.reply_tx.send(None);
+                        if g.epoch != epoch || g.active_acp_turn.is_none() {
+                            for (_, perm) in g.pending_acp_permissions.drain() {
+                                let _ = perm.reply_tx.send(None);
+                            }
+                            None
+                        } else {
+                            g.active_acp_turn.take();
+                            g.active_item = None;
+                            g.pending_interaction = None;
+                            for (_, perm) in g.pending_acp_permissions.drain() {
+                                let _ = perm.reply_tx.send(None);
+                            }
+                            let pct = g.live_progress_pct;
+                            g.status = WorkspaceStatus::Blocked;
+                            g.items_runtime_summary
+                                .insert(item.item_id.clone(), (TaskItemStatus::Failed, pct));
+                            g.ring.lock().unwrap().push_system_note(format!(
+                                "ACP startup failed (profile={agent_profile}, session_key={session_key}): {err_msg}"
+                            ));
+                            Some(pct)
                         }
-                        let pct = g.live_progress_pct;
-                        g.status = WorkspaceStatus::Blocked;
-                        g.items_runtime_summary
-                            .insert(item.item_id.clone(), (TaskItemStatus::Failed, pct));
-                        g.ring.lock().unwrap().push_system_note(format!(
-                            "ACP startup failed (profile={agent_profile}, session_key={session_key}): {err_msg}"
-                        ));
-                        pct
+                    };
+                    let Some(pct) = pct_opt else {
+                        let _ = finished_tx.send(());
+                        return Ok(());
+                    };
+                    let (effective_turn_index, effective_turn_count) = if turn_index == 1 {
+                        if let Ok(meta_bytes) = tokio::fs::read(&meta_path).await {
+                            if let Ok(meta) =
+                                serde_json::from_slice::<PersistedSessionMeta>(&meta_bytes)
+                            {
+                                (meta.turn_count + 1, meta.turn_count)
+                            } else {
+                                (turn_index, turn_index.saturating_sub(1))
+                            }
+                        } else {
+                            (turn_index, turn_index.saturating_sub(1))
+                        }
+                    } else {
+                        (turn_index, turn_index.saturating_sub(1))
                     };
                     record_turn_completed_update(
                         &ring,
@@ -3891,11 +3944,11 @@ async fn launch_acp_turn(
                         &task.task_id,
                         &item.item_id,
                         &session_key,
-                        turn_index,
+                        effective_turn_index,
                         json!({
                             "stop_reason": "error",
                             "error": err_msg,
-                            "turn_count": turn_index.saturating_sub(1),
+                            "turn_count": effective_turn_count,
                         }),
                         &now_str,
                     )
@@ -3924,28 +3977,72 @@ async fn launch_acp_turn(
             };
 
             if prompt_text.trim().is_empty() && session_mode == SessionMode::MultiTurn {
-                let (epoch_cur, tok_cur) = {
+                enum EmptyPromptOutcome {
+                    Ready { epoch: i64, instance_token: String },
+                    Aborted,
+                }
+                let ready_outcome = {
                     let mut g = rt.lock().await;
-                    g.active_acp_turn.take();
-                    g.status = WorkspaceStatus::Idle;
-                    g.live_progress_pct = 10;
-                    g.pending_interaction = None;
-                    g.items_runtime_summary
-                        .insert(item.item_id.clone(), (TaskItemStatus::SessionIdle, 10));
-                    let summary = g
-                        .sessions
-                        .get(&session_key)
-                        .map(|s| s.summary("IDLE", Some(item.item_id.clone())));
-                    if let Some(s) = summary {
-                        g.session_summaries.insert(session_key.clone(), s);
+                    if g.epoch != epoch || g.active_acp_turn.is_none() {
+                        if let Some(s) = g.sessions.get(&session_key) {
+                            if Arc::ptr_eq(&s.client, &client) {
+                                g.sessions.remove(&session_key);
+                                g.session_summaries.remove(&session_key);
+                            }
+                        }
+                        for (_, perm) in g.pending_acp_permissions.drain() {
+                            let _ = perm.reply_tx.send(None);
+                        }
+                        EmptyPromptOutcome::Aborted
+                    } else {
+                        g.active_acp_turn.take();
+                        g.status = WorkspaceStatus::Idle;
+                        g.live_progress_pct = 10;
+                        g.pending_interaction = None;
+                        g.items_runtime_summary
+                            .insert(item.item_id.clone(), (TaskItemStatus::SessionIdle, 10));
+                        let summary = g
+                            .sessions
+                            .get(&session_key)
+                            .map(|s| s.summary("IDLE", Some(item.item_id.clone())));
+                        if let Some(s) = summary {
+                            g.session_summaries.insert(session_key.clone(), s);
+                        }
+                        let activity_now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                        g.last_activity_at = activity_now.clone();
+                        g.ring.lock().unwrap().broadcast_control_event(
+                            ConsoleStreamEvent::StateChanged {
+                                workspace_id: g.workspace_id.clone(),
+                                epoch: g.epoch,
+                                workspace_status: WorkspaceStatus::Idle,
+                                active_task_id: Some(task.task_id.clone()),
+                                active_item_id: Some(item.item_id.clone()),
+                                item_status: Some(TaskItemStatus::SessionIdle),
+                                progress_pct: 10,
+                                timestamp: activity_now,
+                            },
+                        );
+                        let _ = write_runtime_state_atomic(
+                            &g.workspace_dir,
+                            &g.runtime_state_file(&config.node_id),
+                        )
+                        .await;
+                        EmptyPromptOutcome::Ready {
+                            epoch: g.epoch,
+                            instance_token: g.instance_token.clone(),
+                        }
                     }
-                    g.last_activity_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-                    let _ = write_runtime_state_atomic(
-                        &g.workspace_dir,
-                        &g.runtime_state_file(&config.node_id),
-                    )
-                    .await;
-                    (g.epoch, g.instance_token.clone())
+                };
+                let (epoch_cur, tok_cur) = match ready_outcome {
+                    EmptyPromptOutcome::Aborted => {
+                        client.terminate().await;
+                        let _ = finished_tx.send(());
+                        return Ok(());
+                    }
+                    EmptyPromptOutcome::Ready {
+                        epoch,
+                        instance_token,
+                    } => (epoch, instance_token),
                 };
                 let _ = post_workspace_status_report(
                     &http,
@@ -3977,29 +4074,46 @@ async fn launch_acp_turn(
                 None => prompt_text,
             };
 
-            let turn_index = {
+            let turn_index_opt = {
                 let mut g = rt.lock().await;
-                let Some(ref mut active_turn) = g.active_acp_turn else {
-                    let _ = finished_tx.send(());
-                    return Ok(());
-                };
-                active_turn.client = Some(client.clone());
-                active_turn.acp_session_id = Some(acp_session_id.clone());
-                let activity_now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-                g.last_activity_at = activity_now.clone();
-                let mut computed_idx = turn_index;
-                let running_summary = if let Some(sess) = g.sessions.get_mut(&session_key) {
-                    sess.last_used_at = Utc::now();
-                    sess.last_prompt_at = Some(activity_now);
-                    computed_idx = sess.turn_count + 1;
-                    Some(sess.summary("RUNNING", Some(item.item_id.clone())))
+                let active_ok = g.epoch == epoch
+                    && g.active_acp_turn
+                        .as_ref()
+                        .is_some_and(|t| t.session_key == session_key);
+                if !active_ok {
+                    if let Some(s) = g.sessions.get(&session_key) {
+                        if Arc::ptr_eq(&s.client, &client) {
+                            g.sessions.remove(&session_key);
+                            g.session_summaries.remove(&session_key);
+                        }
+                    }
+                    None
+                } else if let Some(ref mut active_turn) = g.active_acp_turn {
+                    active_turn.client = Some(client.clone());
+                    active_turn.acp_session_id = Some(acp_session_id.clone());
+                    let activity_now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                    g.last_activity_at = activity_now.clone();
+                    let mut computed_idx = turn_index;
+                    let running_summary = if let Some(sess) = g.sessions.get_mut(&session_key) {
+                        sess.last_used_at = Utc::now();
+                        sess.last_prompt_at = Some(activity_now);
+                        computed_idx = sess.turn_count + 1;
+                        Some(sess.summary("RUNNING", Some(item.item_id.clone())))
+                    } else {
+                        None
+                    };
+                    if let Some(summary) = running_summary {
+                        g.session_summaries.insert(session_key.clone(), summary);
+                    }
+                    Some(computed_idx)
                 } else {
                     None
-                };
-                if let Some(summary) = running_summary {
-                    g.session_summaries.insert(session_key.clone(), summary);
                 }
-                computed_idx
+            };
+            let Some(turn_index) = turn_index_opt else {
+                client.terminate().await;
+                let _ = finished_tx.send(());
+                return Ok(());
             };
 
             let (event_tx, mut event_rx) =
@@ -4398,7 +4512,10 @@ async fn launch_acp_turn(
                 updated_at: now_str,
             };
             if let Ok(meta_bytes) = serde_json::to_vec_pretty(&meta) {
-                let _ = tokio::fs::write(&meta_path, meta_bytes).await;
+                let meta_tmp = meta_path.with_extension("json.tmp");
+                if tokio::fs::write(&meta_tmp, &meta_bytes).await.is_ok() {
+                    let _ = tokio::fs::rename(&meta_tmp, &meta_path).await;
+                }
             }
 
             commit_acp_turn_outcome(
@@ -4594,7 +4711,7 @@ async fn handle_acp_send_turn(
         ));
     }
 
-    let (task, item, acp_cfg, epoch) = {
+    let (task, mut item, acp_cfg, epoch) = {
         let mut g = rt.lock().await;
         if let Some(ack) = check_epoch_and_dedup(&mut g, workspace_id, cmd, false)? {
             return Ok(ack);
@@ -4629,9 +4746,6 @@ async fn handle_acp_send_turn(
         let mut cfg = resolve_acp_item_config(&item);
         cfg.session_key = Some(session_key.to_string());
         cfg.session_mode = SessionMode::MultiTurn;
-        if let Some(ref mut active_item) = g.active_item {
-            active_item.driver_config = Some(serde_json::to_value(&cfg).unwrap_or(Value::Null));
-        }
         (task, item, cfg, g.epoch)
     };
 
@@ -4646,6 +4760,8 @@ async fn handle_acp_send_turn(
             acp_cfg.agent_profile
         )));
     }
+
+    item.driver_config = Some(serde_json::to_value(&acp_cfg).unwrap_or(Value::Null));
 
     launch_acp_turn(
         rt.clone(),
@@ -4786,9 +4902,306 @@ async fn reap_idle_acp_sessions(workspaces: &WorkspaceMap, ttl_secs: u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_resolved_proxy_env, resolve_acp_permission_choice};
+    use super::{
+        HostedWorkspaceRuntime, OutputRingBuffer, SessionSupervisorConfig, StopReason,
+        WorkspaceMap, apply_resolved_proxy_env, handle_acp_send_turn, launch_acp_turn,
+        resolve_acp_permission_choice, stop_active_run,
+    };
+    use crate::{
+        acp_profiles::{AgentProfileConfig, AgentProfileRegistry},
+        git_workspace::{GitWorkspaceFactory, GitWorkspaceService},
+    };
+    use modorch::{
+        ApplicationBuilder, ApplicationHandle, ComponentDescriptor, ComponentRef,
+        DependencyResolution, EventHub, FailurePolicy, FrameworkResult, Lifecycle, Module,
+        ModuleFactory, ServiceHandle, SetupContext, ShutdownContext, ShutdownOptions,
+        TaskScheduler, async_trait, config::CompositionConfig,
+    };
     use serde_json::json;
-    use std::collections::BTreeMap;
+    use std::{
+        collections::{BTreeMap, HashMap, VecDeque},
+        path::Path,
+        sync::{Arc, Mutex as StdMutex},
+        time::Duration,
+    };
+    use taskflow_proto::{
+        AcpDriverConfig, AcpPermissionMode, ConsoleStreamEvent, ExecutionDriverMode,
+        InteractionTimeoutPolicy, SessionMode, TaskItem, TaskItemStatus, TaskPriority, TaskStatus,
+        WorkTask, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceRetentionPolicy,
+        WorkspaceStatus,
+    };
+    use tokio::sync::{Mutex, RwLock};
+
+    #[derive(Clone)]
+    struct TestHarnessDeps {
+        git_handle: ServiceHandle<GitWorkspaceService>,
+        tasks: TaskScheduler,
+        hub: EventHub,
+    }
+
+    fn test_harness_descriptor() -> ComponentDescriptor {
+        let mut desc = ComponentDescriptor::new(ComponentRef::module("test-harness"));
+        desc.requires = vec![ComponentRef::initiator("git-workspace")];
+        desc.failure = FailurePolicy::StopDependents;
+        desc
+    }
+
+    struct TestHarnessFactory {
+        slot: Arc<StdMutex<Option<TestHarnessDeps>>>,
+    }
+
+    impl ModuleFactory for TestHarnessFactory {
+        fn descriptor(&self) -> ComponentDescriptor {
+            test_harness_descriptor()
+        }
+
+        fn create(&self, _config: &modorch::ComponentConfig) -> FrameworkResult<Box<dyn Module>> {
+            Ok(Box::new(TestHarnessModule {
+                slot: self.slot.clone(),
+            }))
+        }
+    }
+
+    struct TestHarnessModule {
+        slot: Arc<StdMutex<Option<TestHarnessDeps>>>,
+    }
+
+    #[async_trait]
+    impl Lifecycle for TestHarnessModule {
+        async fn setup(&mut self, ctx: &SetupContext) -> FrameworkResult<()> {
+            let git_handle = ctx.services.get::<GitWorkspaceService>(
+                &ComponentRef::initiator("git-workspace"),
+                "git-workspace",
+            )?;
+            *self.slot.lock().unwrap() = Some(TestHarnessDeps {
+                git_handle,
+                tasks: ctx.tasks.clone(),
+                hub: ctx.event_hub.clone(),
+            });
+            Ok(())
+        }
+
+        async fn quiesce(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
+            Ok(())
+        }
+
+        async fn teardown(&mut self, _ctx: &ShutdownContext) -> FrameworkResult<()> {
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl Module for TestHarnessModule {
+        fn descriptor(&self) -> ComponentDescriptor {
+            test_harness_descriptor()
+        }
+    }
+
+    async fn start_test_harness(ws_root: &Path) -> (ApplicationHandle, TestHarnessDeps) {
+        let slot = Arc::new(StdMutex::new(None));
+        let root_str = ws_root.to_string_lossy().replace('\\', "/");
+        let toml_text = format!(
+            r#"
+[application]
+name = "test-acp-supervisor"
+
+[initiators.git-workspace]
+enabled = true
+[initiators.git-workspace.config]
+workspace_root = "{root_str}"
+
+[modules.test-harness]
+enabled = true
+"#
+        );
+        let comp = CompositionConfig::parse(&toml_text).unwrap();
+        let mut builder = ApplicationBuilder::new("test-acp-supervisor");
+        builder
+            .register_initiator(GitWorkspaceFactory)
+            .unwrap()
+            .register_module(TestHarnessFactory { slot: slot.clone() })
+            .unwrap();
+        let app = builder
+            .selection(comp.selection().unwrap())
+            .resolve_dependencies(DependencyResolution::RequireSelected)
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        let deps = slot.lock().unwrap().take().expect("harness deps populated");
+        (app, deps)
+    }
+
+    fn write_mock_acp_script(dir: &Path) -> (String, std::path::PathBuf) {
+        let script_path = dir.join("mock_acp_unit.py");
+        let script_body = r#"import json, queue, sys, threading
+
+inbox = queue.Queue()
+def reader():
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            inbox.put(None)
+            break
+        inbox.put(line)
+
+threading.Thread(target=reader, daemon=True).start()
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+while True:
+    raw = inbox.get()
+    if raw is None:
+        break
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "mock-acp", "version": "1.0.0"},
+                "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"resume": True}}
+            }
+        })
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "acp-unit-1"}})
+    elif method == "session/prompt":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#;
+        std::fs::write(&script_path, script_body).unwrap();
+        #[cfg(windows)]
+        let py_bin = "python".to_string();
+        #[cfg(not(windows))]
+        let py_bin = "python3".to_string();
+        (py_bin, script_path)
+    }
+
+    async fn build_mock_profile_registry(
+        py_bin: &str,
+        script_path: &Path,
+        ws_dir: &Path,
+    ) -> Arc<RwLock<AgentProfileRegistry>> {
+        let cfg = AgentProfileConfig {
+            id: "mock-acp".to_string(),
+            name: Some("Mock ACP".to_string()),
+            command: py_bin.to_string(),
+            args: vec!["-u".to_string(), script_path.to_string_lossy().to_string()],
+            env: BTreeMap::new(),
+            default_permission_mode: AcpPermissionMode::AutoInWorkspace,
+            enabled: true,
+        };
+        let registry = AgentProfileRegistry::discover(&[cfg], false, ws_dir).await;
+        Arc::new(RwLock::new(registry))
+    }
+
+    fn make_test_task_and_item(ws_id: &str, driver_cfg: AcpDriverConfig) -> (WorkTask, TaskItem) {
+        let now = "2026-12-06T00:00:00Z".to_string();
+        let task = WorkTask {
+            task_id: "TASK-UNIT-1".to_string(),
+            workspace_id: ws_id.to_string(),
+            seq_order: 1,
+            name: "unit-task".to_string(),
+            goal_description: "test".to_string(),
+            priority: TaskPriority::P1,
+            status: TaskStatus::InProgress,
+            progress_pct: 0,
+            task_params: json!({}),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            completed_at: None,
+        };
+        let item = TaskItem {
+            item_id: "ITEM-UNIT-1".to_string(),
+            task_id: task.task_id.clone(),
+            workspace_id: ws_id.to_string(),
+            step_index: 1,
+            depends_on: Vec::new(),
+            name: "unit-acp-item".to_string(),
+            exec_type: "ACP_AGENT".to_string(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(serde_json::to_value(driver_cfg).unwrap()),
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: true,
+            cross_platform: true,
+            status: TaskItemStatus::Pending,
+            progress_pct: 0,
+            structured_outcome: None,
+            last_error: None,
+            started_at: None,
+            updated_at: now,
+            completed_at: None,
+        };
+        (task, item)
+    }
+
+    fn make_test_runtime(
+        ws_id: &str,
+        ws_dir: &Path,
+        task: Option<WorkTask>,
+        item: Option<TaskItem>,
+        status: WorkspaceStatus,
+    ) -> (Arc<Mutex<HostedWorkspaceRuntime>>, WorkspaceMap) {
+        let ring = Arc::new(StdMutex::new(OutputRingBuffer::new(ws_id, 65536)));
+        let rt = Arc::new(Mutex::new(HostedWorkspaceRuntime {
+            workspace_id: ws_id.to_string(),
+            name: "unit-ws".to_string(),
+            common_goal: "test".to_string(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            epoch: 1,
+            instance_token: "tok-unit-1".to_string(),
+            git_repo_url: String::new(),
+            git_base_ref: "main".to_string(),
+            scoped_git_token: None,
+            workspace_dir: ws_dir.to_path_buf(),
+            context_revision: 1,
+            status,
+            active_task: task,
+            active_item: item,
+            active_stage_name: Some("unit-stage".to_string()),
+            live_progress_pct: 0,
+            session_cursor: json!({}),
+            shared_facts_pending: json!({}),
+            completed_task_refs: BTreeMap::new(),
+            pending_interaction: None,
+            last_ipc_outcome: None,
+            items_runtime_summary: BTreeMap::new(),
+            local_head_sha: None,
+            attempt_counter: 0,
+            last_activity_at: "2026-12-06T00:00:00Z".to_string(),
+            ring,
+            dedup_keys: VecDeque::new(),
+            active_run: None,
+            sessions: HashMap::new(),
+            session_summaries: BTreeMap::new(),
+            active_acp_turn: None,
+            pending_acp_permissions: HashMap::new(),
+        }));
+        let workspaces: WorkspaceMap = Arc::new(RwLock::new(HashMap::from([(
+            ws_id.to_string(),
+            rt.clone(),
+        )])));
+        (rt, workspaces)
+    }
+
+    fn fast_refuse_control_url() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        format!("http://{addr}")
+    }
 
     #[test]
     fn acp_permission_choice_handles_object_and_rejects_unknown_safely() {
@@ -4865,5 +5278,252 @@ mod tests {
             Some("10.0.0.0/8")
         );
         assert!(!env_existing_noproxy.contains_key("no_proxy"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn empty_prompt_multiturn_ready_broadcasts_state_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = tmp.path().join("ws-dir");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        std::fs::create_dir_all(ws_dir.join(".taskflow")).unwrap();
+
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let (py_bin, script_path) = write_mock_acp_script(tmp.path());
+        let profile_registry = build_mock_profile_registry(&py_bin, &script_path, &ws_dir).await;
+
+        let driver_cfg = AcpDriverConfig {
+            agent_profile: "mock-acp".to_string(),
+            session_key: Some("main".to_string()),
+            session_mode: SessionMode::MultiTurn,
+            ..Default::default()
+        };
+        let (task, item) = make_test_task_and_item("WS-STATE-1", driver_cfg);
+        let (rt, workspaces) = make_test_runtime(
+            "WS-STATE-1",
+            &ws_dir,
+            Some(task.clone()),
+            Some(item.clone()),
+            WorkspaceStatus::Active,
+        );
+
+        let mut sub = rt
+            .lock()
+            .await
+            .ring
+            .lock()
+            .unwrap()
+            .subscribe_with_backfill(0);
+
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-unit".to_string(),
+            control_url: fast_refuse_control_url(),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+
+        launch_acp_turn(
+            rt.clone(),
+            workspaces,
+            deps.git_handle,
+            deps.tasks,
+            http,
+            deps.hub,
+            cfg,
+            profile_registry,
+            task,
+            item.clone(),
+            "main".to_string(),
+            "mock-acp".to_string(),
+            AcpPermissionMode::AutoInWorkspace,
+            SessionMode::MultiTurn,
+            String::new(),
+        )
+        .await
+        .expect("empty-prompt multiturn launch should succeed");
+
+        let mut saw_idle_state_changed = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_secs(1), sub.rx.recv()).await {
+                Ok(Ok(ConsoleStreamEvent::StateChanged {
+                    workspace_status,
+                    active_item_id,
+                    item_status,
+                    progress_pct,
+                    ..
+                })) if workspace_status == WorkspaceStatus::Idle
+                    && item_status == Some(TaskItemStatus::SessionIdle) =>
+                {
+                    assert_eq!(active_item_id.as_deref(), Some(item.item_id.as_str()));
+                    assert_eq!(progress_pct, 10);
+                    saw_idle_state_changed = true;
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                _ => break,
+            }
+        }
+        assert!(
+            saw_idle_state_changed,
+            "expected ConsoleStreamEvent::StateChanged(Idle/SessionIdle) on empty-prompt MultiTurn ready"
+        );
+        assert_eq!(rt.lock().await.status, WorkspaceStatus::Idle);
+
+        {
+            let mut g = rt.lock().await;
+            stop_active_run(&mut g, StopReason::Fenced).await;
+        }
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn acp_send_turn_validates_profile_first_and_preserves_updated_driver_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = tmp.path().join("ws-dir");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        std::fs::create_dir_all(ws_dir.join(".taskflow")).unwrap();
+
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let (py_bin, script_path) = write_mock_acp_script(tmp.path());
+        let profile_registry = build_mock_profile_registry(&py_bin, &script_path, &ws_dir).await;
+
+        let missing_cfg = AcpDriverConfig {
+            agent_profile: "missing-profile".to_string(),
+            session_key: Some("main".to_string()),
+            session_mode: SessionMode::MultiTurn,
+            ..Default::default()
+        };
+        let (task, item_missing) = make_test_task_and_item("WS-SEND-1", missing_cfg);
+        let (rt, workspaces) = make_test_runtime(
+            "WS-SEND-1",
+            &ws_dir,
+            Some(task),
+            Some(item_missing.clone()),
+            WorkspaceStatus::Idle,
+        );
+
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-unit".to_string(),
+            control_url: fast_refuse_control_url(),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+
+        let bad_cmd = WorkspaceInputCommand {
+            expected_epoch: 1,
+            idempotency_key: "cmd-invalid-profile".to_string(),
+            payload: WorkspaceInputPayload::SendTurn {
+                session_key: "should-not-stick".to_string(),
+                item_id: Some(item_missing.item_id.clone()),
+                prompt: "hello".to_string(),
+            },
+        };
+        let bad_res = handle_acp_send_turn(
+            &rt,
+            &workspaces,
+            &deps.git_handle,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-SEND-1",
+            &bad_cmd,
+            "should-not-stick",
+            Some(&item_missing.item_id),
+            "hello",
+        )
+        .await;
+        assert!(
+            matches!(
+                bad_res,
+                Err(taskflow_proto::TaskFlowError::InvalidRequest(_))
+            ),
+            "missing profile must fail with InvalidRequest, got: {bad_res:?}"
+        );
+        {
+            let g = rt.lock().await;
+            let cur_cfg = g
+                .active_item
+                .as_ref()
+                .and_then(|i| i.acp_driver_config())
+                .unwrap();
+            assert_eq!(cur_cfg.session_key.as_deref(), Some("main"));
+        }
+
+        // Now use the registered mock-acp profile and verify SendTurn persists updated session_key
+        // through launch_acp_turn without overwriting it back to "main".
+        {
+            let mut g = rt.lock().await;
+            let valid_cfg = AcpDriverConfig {
+                agent_profile: "mock-acp".to_string(),
+                session_key: Some("main".to_string()),
+                session_mode: SessionMode::MultiTurn,
+                ..Default::default()
+            };
+            g.active_item.as_mut().unwrap().driver_config =
+                Some(serde_json::to_value(valid_cfg).unwrap());
+        }
+        let ok_cmd = WorkspaceInputCommand {
+            expected_epoch: 1,
+            idempotency_key: "cmd-valid-send".to_string(),
+            payload: WorkspaceInputPayload::SendTurn {
+                session_key: "branch-2".to_string(),
+                item_id: Some(item_missing.item_id.clone()),
+                prompt: "hello".to_string(),
+            },
+        };
+        let ok_ack = handle_acp_send_turn(
+            &rt,
+            &workspaces,
+            &deps.git_handle,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-SEND-1",
+            &ok_cmd,
+            "branch-2",
+            Some(&item_missing.item_id),
+            "hello",
+        )
+        .await
+        .expect("SendTurn with valid profile must succeed");
+        assert!(ok_ack.accepted);
+
+        {
+            let g = rt.lock().await;
+            let cur_cfg = g
+                .active_item
+                .as_ref()
+                .and_then(|i| i.acp_driver_config())
+                .unwrap();
+            assert_eq!(cur_cfg.session_key.as_deref(), Some("branch-2"));
+        }
+
+        // Wait briefly for background task to settle cleanly, then check again before cleanup.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        {
+            let mut g = rt.lock().await;
+            if let Some(ref ai) = g.active_item {
+                let cur_cfg = ai.acp_driver_config().unwrap();
+                assert_eq!(cur_cfg.session_key.as_deref(), Some("branch-2"));
+            }
+            stop_active_run(&mut g, StopReason::Fenced).await;
+        }
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
     }
 }

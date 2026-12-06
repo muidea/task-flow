@@ -2640,22 +2640,8 @@ async fn get_workspace_session_history(
         if let Some(ref n) = node {
             let dl_path = format!("/agent/v1/workspaces/{}/files/download", ws.workspace_id);
             let mut got_live = false;
-            if let Ok(resp) =
-                agent_files_request_with(&s.int_http, &s.cluster_token, &n.node.endpoint, &dl_path)
-                    .query(&[
-                        ("path", jsonl_rel.clone()),
-                        ("work_dir", ws.work_dir.clone()),
-                    ])
-                    .send()
-                    .await
-            {
-                if resp.status().is_success() {
-                    if let Ok(b) = resp.bytes().await {
-                        jsonl_bytes = Some(b.to_vec());
-                        got_live = true;
-                    }
-                }
-            }
+            // Read meta.json BEFORE .jsonl because the agent appends Turn N's JSONL events
+            // (including TurnCompleted) before writing meta.json with turn_count = N.
             if let Ok(resp) =
                 agent_files_request_with(&s.int_http, &s.cluster_token, &n.node.endpoint, &dl_path)
                     .query(&[
@@ -2668,6 +2654,22 @@ async fn get_workspace_session_history(
                 if resp.status().is_success() {
                     if let Ok(b) = resp.bytes().await {
                         meta_bytes = Some(b.to_vec());
+                        got_live = true;
+                    }
+                }
+            }
+            if let Ok(resp) =
+                agent_files_request_with(&s.int_http, &s.cluster_token, &n.node.endpoint, &dl_path)
+                    .query(&[
+                        ("path", jsonl_rel.clone()),
+                        ("work_dir", ws.work_dir.clone()),
+                    ])
+                    .send()
+                    .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(b) = resp.bytes().await {
+                        jsonl_bytes = Some(b.to_vec());
                         got_live = true;
                     }
                 }
