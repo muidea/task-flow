@@ -2325,6 +2325,22 @@ async fn post_submit_workspace_turn(
         None
     };
 
+    if let Some(check_node_id) = preselected_target_node
+        .as_deref()
+        .or(initial_ws.assigned_node_id.as_deref())
+    {
+        if lease
+            .get_active_update_job(UpdateRole::Agent, check_node_id)
+            .await?
+            .is_some()
+        {
+            return Err(TaskFlowError::NodeBusy(format!(
+                "node {check_node_id} is upgrading; please retry shortly"
+            ))
+            .into());
+        }
+    }
+
     let (task, item, reused_idle) = lease
         .ensure_session_turn_item(
             &ws_id,
@@ -3096,6 +3112,39 @@ async fn get_recovery_context(
         } => (repo_url.clone(), base_ref.clone(), None),
     };
 
+    let workspace_name = Some(ws.name.clone());
+    let head_commit_sha = ws.head_commit_sha.clone();
+    let context_revision = ws.context_revision;
+
+    let (active_task, active_item) = {
+        let lease = s
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let target_item = if let Some(ref iid) = ws.active_item_id {
+            lease.get_task_item(iid).await.ok()
+        } else if ws.status == WorkspaceStatus::Idle {
+            lease
+                .list_workspace_items(&ws.workspace_id)
+                .await
+                .ok()
+                .and_then(|items| {
+                    items.into_iter().find(|it| {
+                        it.driver_mode == taskflow_proto::ExecutionDriverMode::AcpAgent
+                            && it.status == TaskItemStatus::SessionIdle
+                    })
+                })
+        } else {
+            None
+        };
+        if let Some(it) = target_item {
+            let t = lease.get_work_task(&it.task_id).await.ok();
+            (t, Some(it))
+        } else {
+            (None, None)
+        }
+    };
+
     Ok(Json(WorkspaceRecoveryContextResponse {
         workspace_id: ws.workspace_id,
         assigned_node_id: ws.assigned_node_id,
@@ -3105,6 +3154,11 @@ async fn get_recovery_context(
         git_repo_url,
         git_base_ref,
         scoped_git_token,
+        workspace_name,
+        head_commit_sha,
+        context_revision,
+        active_task,
+        active_item,
     }))
 }
 

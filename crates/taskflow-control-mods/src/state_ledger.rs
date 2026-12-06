@@ -13,7 +13,7 @@ use std::{num::NonZeroUsize, time::Duration};
 use taskflow_proto::{
     ActivateWorkspaceRequest, ActivateWorkspaceResponse, AgentWorkspaceActionRequest, CommitReason,
     ExecuteWorkspaceItemRequest, GitRepoSource, MigrateWorkspaceRequest, MigrationMode,
-    NodeHealthStatus, TaskFlowError, TaskItemAction, TaskStatus, WorkspaceAction,
+    NodeHealthStatus, TaskFlowError, TaskItemAction, TaskStatus, UpdateRole, WorkspaceAction,
     WorkspaceRuntimeSpec, WorkspaceStatus,
     topics::{
         CONTROL_ITEMS_ACTION, CONTROL_PROPOSALS_SUBMIT, CONTROL_WORKSPACES_ACTION,
@@ -395,6 +395,29 @@ impl SerialHandler for StateLedgerHandler {
                     Ok(w) => w,
                     Err(e) => return reply_result::<serde_json::Value>(Err(e)),
                 };
+                if matches!(
+                    msg.req.action,
+                    WorkspaceAction::Start | WorkspaceAction::Resume
+                ) {
+                    if let Some(ref node_id) = ws_before.assigned_node_id {
+                        match lease
+                            .get_active_update_job(UpdateRole::Agent, node_id)
+                            .await
+                        {
+                            Ok(Some(_)) => {
+                                return reply_result::<taskflow_proto::Workspace>(Err(
+                                    TaskFlowError::NodeBusy(format!(
+                                        "node {node_id} is upgrading; please retry shortly"
+                                    )),
+                                ));
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                return reply_result::<taskflow_proto::Workspace>(Err(e));
+                            }
+                        }
+                    }
+                }
                 let updated = match lease
                     .apply_workspace_action(
                         &msg.workspace_id,
@@ -607,6 +630,32 @@ impl SerialHandler for StateLedgerHandler {
                 };
                 let was_active_item = ws_before.as_ref().and_then(|w| w.active_item_id.as_deref())
                     == Some(msg.item_id.as_str());
+
+                if matches!(
+                    msg.req.action,
+                    TaskItemAction::Resume | TaskItemAction::Retry
+                ) {
+                    if let Some(ref node_id) =
+                        ws_before.as_ref().and_then(|w| w.assigned_node_id.as_ref())
+                    {
+                        match lease
+                            .get_active_update_job(UpdateRole::Agent, node_id)
+                            .await
+                        {
+                            Ok(Some(_)) => {
+                                return reply_result::<taskflow_proto::TaskItem>(Err(
+                                    TaskFlowError::NodeBusy(format!(
+                                        "node {node_id} is upgrading; please retry shortly"
+                                    )),
+                                ));
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                return reply_result::<taskflow_proto::TaskItem>(Err(e));
+                            }
+                        }
+                    }
+                }
 
                 let res = lease
                     .apply_task_item_action(&msg.item_id, msg.req.action, msg.req.reason.as_deref())
@@ -884,6 +933,15 @@ async fn dispatch_next_runnable_item(
     let Some(ref node_id) = ws.assigned_node_id else {
         return Ok(());
     };
+    if lease
+        .get_active_update_job(UpdateRole::Agent, node_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return Ok(());
+    }
     let Ok(Some((task, item))) = lease
         .next_runnable_item_preferring(workspace_id, preferred_item_id)
         .await

@@ -488,12 +488,21 @@ impl UpdateCoordinator {
             if active_job.is_some() {
                 can_upgrade = false;
                 block_reason = Some("升级正在执行中".to_string());
-            } else if view.hosted_workspace_count > 0 {
+            } else if view.busy_workspace_count > 0 {
                 can_upgrade = false;
                 block_reason = Some(format!(
-                    "节点尚有 {} 个活跃工作空间，需先排空或迁移完成后升级",
+                    "节点尚有 {} 个执行中工作区，需等待空闲或迁移完成后升级",
+                    view.busy_workspace_count
+                ));
+            } else if view.hosted_workspace_count > 0 && !hi.supports_idle_inplace_upgrade {
+                can_upgrade = false;
+                block_reason = Some(format!(
+                    "旧版 Agent 尚托管 {} 个工作区，首次升级需先排空或迁移完成后升级",
                     view.hosted_workspace_count
                 ));
+            } else if view.reserved_slots > 0 {
+                can_upgrade = false;
+                block_reason = Some("节点正在接收迁移工作区，请稍后再试".to_string());
             } else if n.health_status != NodeHealthStatus::Healthy {
                 can_upgrade = false;
                 block_reason = Some(format!("节点健康状态为 {:?}", n.health_status));
@@ -517,6 +526,7 @@ impl UpdateCoordinator {
                 current_version: current_ver,
                 update_available,
                 hosted_task_count: view.hosted_workspace_count,
+                busy_task_count: view.busy_workspace_count,
                 admin_status: n.admin_status.as_str().to_string(),
                 health_status: n.health_status.as_str().to_string(),
                 can_upgrade,
@@ -868,10 +878,15 @@ impl UpdateCoordinator {
         control_base_url: &str,
     ) -> TaskFlowResult<UpdateJob> {
         let view = repo.get_node(node_id).await?;
-        if view.hosted_workspace_count > 0 {
+        let legacy_blocked =
+            view.hosted_workspace_count > 0 && !view.node.host_info.supports_idle_inplace_upgrade;
+        if view.busy_workspace_count > 0 || view.reserved_slots > 0 || legacy_blocked {
             return Err(TaskFlowError::NodeBusy(format!(
-                "node {node_id} still hosts {} active workspaces; drain or migrate them before upgrading",
-                view.hosted_workspace_count
+                "node {node_id} still has {} actively executing workspaces (hosted={}, reserved_slots={}, supports_idle_inplace_upgrade={}); wait for idle or migrate them before upgrading",
+                view.busy_workspace_count,
+                view.hosted_workspace_count,
+                view.reserved_slots,
+                view.node.host_info.supports_idle_inplace_upgrade
             )));
         }
         if view.node.health_status != NodeHealthStatus::Healthy {
@@ -932,7 +947,12 @@ impl UpdateCoordinator {
             .await?;
         }
         let locked_view = repo.get_node(node_id).await?;
-        if locked_view.hosted_workspace_count > 0 {
+        let locked_legacy_blocked = locked_view.hosted_workspace_count > 0
+            && !locked_view.node.host_info.supports_idle_inplace_upgrade;
+        if locked_view.busy_workspace_count > 0
+            || locked_view.reserved_slots > 0
+            || locked_legacy_blocked
+        {
             if prev_admin != NodeAdminStatus::Draining {
                 let _ = repo
                     .patch_node(
@@ -945,8 +965,11 @@ impl UpdateCoordinator {
                     .await;
             }
             return Err(TaskFlowError::NodeBusy(format!(
-                "node {node_id} received {} active workspaces while locking for upgrade",
-                locked_view.hosted_workspace_count
+                "node {node_id} received {} active workspaces (hosted={}, reserved_slots={}, supports_idle_inplace_upgrade={}) while locking for upgrade",
+                locked_view.busy_workspace_count,
+                locked_view.hosted_workspace_count,
+                locked_view.reserved_slots,
+                locked_view.node.host_info.supports_idle_inplace_upgrade
             )));
         }
         let restore_after_success = if prev_admin == NodeAdminStatus::Offline {
@@ -1484,5 +1507,152 @@ mod tests {
                 .and_then(|v| v.as_str()),
             Some("v0.2.0")
         );
+    }
+
+    #[tokio::test]
+    async fn legacy_agent_without_capability_flag_requires_drain_even_when_idle() {
+        use taskflow_proto::{
+            CreateNodeRequest, CreateWorkspaceRequest, GitRepoSource, HostInfo,
+            InteractionTimeoutPolicy, MigrateWorkspaceRequest, MigrationMode, TaskPriority,
+            WorkspaceRetentionPolicy, WorkspaceStatus,
+        };
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let cfg = UpdateCoordinatorConfig {
+            cache_dir: tmp.path().join("cache").to_string_lossy().to_string(),
+            backup_dir: tmp.path().join("backup").to_string_lossy().to_string(),
+            state_dir: tmp.path().join("state").to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let coord = UpdateCoordinator::new(
+            cfg,
+            HostingMode::Manual,
+            None,
+            Arc::new(RestartTrigger::new()),
+        )
+        .unwrap();
+
+        let mk_node = |id: &str, port: u16, supports: bool| CreateNodeRequest {
+            node_id: Some(id.to_string()),
+            name: id.to_string(),
+            endpoint: format!("http://127.0.0.1:{port}"),
+            zone: "AZ-1".into(),
+            capability_tags: vec![],
+            max_slots: 4,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            host_info: Some(HostInfo {
+                os_family: "linux".into(),
+                arch: "x86_64".into(),
+                agent_version: "0.2.0-rc.21".into(),
+                supports_idle_inplace_upgrade: supports,
+                ..Default::default()
+            }),
+        };
+
+        repo.upsert_node(mk_node("n-legacy", 9111, false))
+            .await
+            .unwrap();
+        repo.upsert_node(mk_node("n-modern", 9112, true))
+            .await
+            .unwrap();
+
+        for (ws_id, nid) in [("WS-LEG", "n-legacy"), ("WS-MOD", "n-modern")] {
+            let (ws, _) = repo
+                .create_workspace(
+                    CreateWorkspaceRequest {
+                        workspace_id: Some(ws_id.into()),
+                        name: ws_id.into(),
+                        owner_group: "dev".into(),
+                        common_goal: "test".into(),
+                        retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                        git_source: GitRepoSource::BuiltinManaged {
+                            base_ref: "main".into(),
+                        },
+                        default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                        allow_auto_plan_mutation: false,
+                        priority: TaskPriority::P2,
+                        required_slots: 1,
+                        disk_quota_mb: 256,
+                        affinity_tags: vec![],
+                        assigned_node_id: Some(nid.into()),
+                        work_dir: None,
+                        seed_files: vec![],
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            let ord = repo
+                .create_migration_order(
+                    &ws.workspace_id,
+                    &MigrateWorkspaceRequest {
+                        target_node_id: Some(nid.into()),
+                        mode: MigrationMode::ColdTakeover,
+                        operator: "test".into(),
+                        reason: "bind".into(),
+                        force_takeover: false,
+                    },
+                )
+                .await
+                .unwrap();
+            repo.atomic_handover_epoch(
+                &ws.workspace_id,
+                &ord.order_id,
+                Some(nid),
+                WorkspaceStatus::Idle,
+            )
+            .await
+            .unwrap();
+        }
+
+        // Seed a newer manifest so update_available=true.
+        repo.save_release_cache(&ReleaseManifest {
+            schema_version: "1.0".into(),
+            repo: "muidea/task-flow".into(),
+            tag: "v99.0.0".into(),
+            version: "99.0.0".into(),
+            prerelease: false,
+            published_at: "2026-12-06T00:00:00Z".into(),
+            notes_url: String::new(),
+            notes_summary: String::new(),
+            min_compatible_control_version: "0.2.0-rc.21".into(),
+            artifacts: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+
+        let status = coord.get_status(&repo).await.unwrap();
+        let leg = status
+            .nodes
+            .iter()
+            .find(|n| n.node_id == "n-legacy")
+            .unwrap();
+        assert_eq!(leg.hosted_task_count, 1);
+        assert_eq!(leg.busy_task_count, 0);
+        assert!(!leg.can_upgrade);
+        assert!(leg.block_reason.as_deref().unwrap_or("").contains("旧版"));
+
+        let mod_node = status
+            .nodes
+            .iter()
+            .find(|n| n.node_id == "n-modern")
+            .unwrap();
+        assert_eq!(mod_node.hosted_task_count, 1);
+        assert_eq!(mod_node.busy_task_count, 0);
+        assert!(mod_node.can_upgrade);
+        assert_eq!(mod_node.block_reason, None);
+
+        let err = coord
+            .apply_node_update(
+                &repo,
+                "n-legacy",
+                TriggerNodeUpdateRequest::default(),
+                "http://127.0.0.1:8080",
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TaskFlowError::NodeBusy(_)), "{err:?}");
     }
 }

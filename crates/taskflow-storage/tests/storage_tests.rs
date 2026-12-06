@@ -408,6 +408,7 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
                     active_item_id: Some("ITM-2".into()),
                     local_context_revision: 1,
                     local_head_sha: Some(sha1_hex('a')),
+                    has_active_execution: true,
                 }],
                 host_info: None,
             },
@@ -551,6 +552,7 @@ async fn migration_handover_gc_and_slot_checks() {
                     active_item_id: None,
                     local_context_revision: 0,
                     local_head_sha: None,
+                    has_active_execution: false,
                 }],
                 host_info: None,
             },
@@ -1146,6 +1148,7 @@ async fn heartbeat_completes_activating_migration_even_after_fast_workspace_comp
                     active_item_id: None,
                     local_context_revision: 1,
                     local_head_sha: None,
+                    has_active_execution: false,
                 }],
                 host_info: None,
             },
@@ -2123,4 +2126,187 @@ async fn next_runnable_item_preferring_and_pending_acp_turn_reuse() {
         .unwrap()
         .unwrap();
     assert_eq!(preferred_next.item_id, acp_item2.item_id);
+}
+
+#[tokio::test]
+async fn node_view_distinguishes_hosted_vs_busy_workspaces() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-busy-test".into()),
+        name: "Busy Gate Test Node".into(),
+        endpoint: "http://127.0.0.1:9199".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["acp:agy".into()],
+        max_slots: 8,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo {
+            os_family: "linux".into(),
+            ..Default::default()
+        }),
+    })
+    .await
+    .unwrap();
+
+    // Workspace 1: IDLE (with SessionIdle ACP item)
+    let (ws_idle, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-IDLE-UPG".into()),
+                name: "Idle WS".into(),
+                owner_group: "dev".into(),
+                common_goal: "Idle".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 500,
+                affinity_tags: vec![],
+                assigned_node_id: Some("n-busy-test".into()),
+                work_dir: None,
+                seed_files: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let order = repo
+        .create_migration_order(
+            &ws_idle.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-busy-test".into()),
+                mode: MigrationMode::ColdTakeover,
+                operator: "test".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws_idle, _) = repo
+        .atomic_handover_epoch(
+            &ws_idle.workspace_id,
+            &order.order_id,
+            Some("n-busy-test"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    let tok = ws_idle.instance_token.clone().unwrap();
+    let (_t1, acp_item, _) = repo
+        .ensure_session_turn_item(
+            &ws_idle.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "turn 1",
+        )
+        .await
+        .unwrap();
+    repo.report_workspace_status(
+        &ws_idle.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws_idle.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: None,
+            active_item_id: Some(acp_item.item_id.clone()),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Workspace 2: BLOCKED (not actively running)
+    let (ws_blocked, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-BLK-UPG".into()),
+                name: "Blocked WS".into(),
+                owner_group: "dev".into(),
+                common_goal: "Blocked".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 500,
+                affinity_tags: vec![],
+                assigned_node_id: Some("n-busy-test".into()),
+                work_dir: None,
+                seed_files: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    repo.set_workspace_status(
+        &ws_blocked.workspace_id,
+        WorkspaceStatus::Blocked,
+        Some("failed"),
+    )
+    .await
+    .unwrap();
+    let order_blk = repo
+        .create_migration_order(
+            &ws_blocked.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-busy-test".into()),
+                mode: MigrationMode::ColdTakeover,
+                operator: "test".into(),
+                reason: "bind-blk".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let _ = repo
+        .atomic_handover_epoch(
+            &ws_blocked.workspace_id,
+            &order_blk.order_id,
+            Some("n-busy-test"),
+            WorkspaceStatus::Blocked,
+        )
+        .await
+        .unwrap();
+
+    // Both IDLE and BLOCKED count as hosted (2), while busy_workspace_count MUST be 0.
+    let v0 = repo.get_node("n-busy-test").await.unwrap();
+    assert_eq!(v0.hosted_workspace_count, 2);
+    assert_eq!(v0.busy_workspace_count, 0);
+
+    // Turning one item RUNNING makes busy_workspace_count == 1.
+    repo.report_workspace_status(
+        &ws_idle.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws_idle.current_epoch,
+            instance_token: tok,
+            status: Some(WorkspaceStatus::Active),
+            active_task_id: None,
+            active_item_id: Some(acp_item.item_id),
+            item_status: Some(TaskItemStatus::Running),
+            item_progress_pct: Some(10),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+        },
+    )
+    .await
+    .unwrap();
+    let v1 = repo.get_node("n-busy-test").await.unwrap();
+    assert_eq!(v1.hosted_workspace_count, 2);
+    assert_eq!(v1.busy_workspace_count, 1);
 }

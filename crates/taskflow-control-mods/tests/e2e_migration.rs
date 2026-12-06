@@ -1272,6 +1272,7 @@ async fn e2e_v2_cold_takeover_fencing_node_busy_and_auth_tokens() {
                 active_item_id: Some(item.item_id.clone()),
                 local_context_revision: 0,
                 local_head_sha: None,
+                has_active_execution: true,
             }],
             host_info: None,
         })
@@ -4141,6 +4142,899 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         "workspace last_error must be populated on failed Resume"
     );
 
+    let _ = ctrl_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_inplace_upgrade_gate_allows_idle_blocks_active_and_warm_reattaches() {
+    use taskflow_proto::{
+        AgentUpgradeRequest, HostingMode, SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse,
+        TaskItemAction, TaskItemActionRequest, UpdateJob, UpdateJobStatus, UpdateRole,
+        UpdateStatusResponse, WorkspaceRuntimeStateFile, WorkspaceSessionHistoryResponse,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let ctrl_root = tmp.path().join("control");
+    let ws_a = tmp.path().join("ws-a");
+    let scratch_a = tmp.path().join("scratch-a");
+    std::fs::create_dir_all(&ctrl_root).unwrap();
+    std::fs::create_dir_all(&ws_a).unwrap();
+    std::fs::create_dir_all(&scratch_a).unwrap();
+
+    let mock_script = tmp.path().join("mock_acp_warm_reattach.py");
+    std::fs::write(
+        &mock_script,
+        r#"import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+sessions = {}
+sess_seq = 0
+for raw in iter(sys.stdin.readline, ""):
+    raw = raw.strip()
+    if not raw:
+        continue
+    req = json.loads(raw)
+    method = req.get("method")
+    rid = req.get("id")
+    params = req.get("params", {})
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "mock-acp-warm", "version": "1.0.0"},
+                "agentCapabilities": {"loadSession": False}
+            }
+        })
+    elif method == "session/new":
+        sess_seq += 1
+        sid = f"warm-sid-{sess_seq}"
+        sessions[sid] = 0
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        sessions[sid] = sessions.get(sid, 0) + 1
+        prompt_items = params.get("prompt", [])
+        text = prompt_items[0].get("text", "") if prompt_items else ""
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"OK:{text}"}}
+            }
+        })
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#,
+    )
+    .unwrap();
+
+    let script_toml_path = toml_path(&mock_script);
+    let profiles_a = format!(
+        r#"
+[[modules.session-supervisor.config.agent_profiles]]
+id = "mock-acp"
+name = "Mock ACP Agent"
+command = "python3"
+args = ["-u", "{script_toml_path}"]
+default_permission_mode = "AUTO_IN_WORKSPACE"
+"#
+    );
+
+    let admin_tok = "warm-e2e-admin";
+    let cls_tok = "warm-e2e-cluster";
+    let (ctrl_handle, ctrl_url) = start_control(&ctrl_root, Some(admin_tok), Some(cls_tok)).await;
+    let (agent_a, _url_a) = start_agent_with_acp(
+        "node-a",
+        &ws_a,
+        &scratch_a,
+        &ctrl_url,
+        Some(cls_tok),
+        false,
+        &profiles_a,
+    )
+    .await;
+
+    let client = no_proxy_client();
+    wait_nodes_healthy(&client, &ctrl_url, Some(admin_tok), &["node-a"]).await;
+
+    // 1) Create workspace and execute Turn 1 until SessionIdle + WorkspaceStatus::Idle.
+    let ws1: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(admin_tok)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "Warm Reattach WS".into(),
+            owner_group: "dev".into(),
+            common_goal: "Verify idle upgrade and warm reattach".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            assigned_node_id: None,
+            work_dir: Some("warm-proj".into()),
+            seed_files: vec![],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let t1_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws1.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "TURN_1_IDLE_CHECK".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("mock-acp".into()),
+            permission_mode: None,
+            target_node_id: Some("node-a".into()),
+            idempotency_key: Some("warm-turn-1".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    let t1_status = t1_resp.status();
+    let t1_text = t1_resp.text().await.unwrap();
+    assert!(
+        t1_status.is_success(),
+        "Turn 1 failed ({t1_status}): {t1_text}"
+    );
+    let t1: SubmitWorkspaceTurnResponse = serde_json::from_str(&t1_text).unwrap();
+
+    let mut turn1_idle = false;
+    let mut rev_before_stop = 0i64;
+    let mut ws1_epoch = 0i64;
+    for _ in 0..80 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws1.workspace_id))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.workspace.status == WorkspaceStatus::Idle
+            && d.items
+                .iter()
+                .any(|i| i.item_id == t1.item_id && i.status == TaskItemStatus::SessionIdle)
+        {
+            rev_before_stop = d.workspace.context_revision;
+            ws1_epoch = d.workspace.current_epoch;
+            turn1_idle = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        turn1_idle,
+        "Turn 1 should leave ws1 IDLE with SessionIdle item"
+    );
+
+    // 1b) Create a second workspace that fails immediately into BLOCKED so we verify both
+    //     IDLE + BLOCKED coexist with busy_workspace_count=0 and both warm-reattach cleanly.
+    let (ws_blk, _t_blk, i_blk) = create_ws_with_single_item(
+        &client,
+        &ctrl_url,
+        Some(admin_tok),
+        CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "Blocked Warm Reattach WS".into(),
+            owner_group: "dev".into(),
+            common_goal: "Verify BLOCKED warm reattach".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+        },
+        CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(1),
+            depends_on: vec![],
+            name: "Quick Fail".into(),
+            exec_type: "PTY".into(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
+            exec_command: "exit 1".into(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: false,
+            cross_platform: false,
+        },
+    )
+    .await;
+    let start_blk = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws_blk.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-a".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "e2e".into(),
+            reason: "trigger quick fail to BLOCKED".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(start_blk.status().is_success());
+    let mut blk_ready = false;
+    for _ in 0..80 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}",
+                ws_blk.workspace_id
+            ))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.workspace.status == WorkspaceStatus::Blocked {
+            blk_ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(blk_ready, "ws_blk should reach BLOCKED");
+
+    // 2) Confirm hosted_workspace_count == 2 (ws1 IDLE + ws_blk BLOCKED) while busy_workspace_count == 0
+    //    and updates/status reports no block_reason (supports_idle_inplace_upgrade=true).
+    let mut node_view_ok = false;
+    for _ in 0..40 {
+        let nodes: Vec<WorkerNodeView> = client
+            .get(format!("{ctrl_url}/api/v1/nodes"))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(na) = nodes.iter().find(|n| n.node.node_id == "node-a") {
+            if na.hosted_workspace_count == 2 && na.busy_workspace_count == 0 {
+                assert!(na.node.host_info.supports_idle_inplace_upgrade);
+                node_view_ok = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        node_view_ok,
+        "node-a must report hosted_workspace_count=2, busy_workspace_count=0"
+    );
+
+    let upd_status_idle: UpdateStatusResponse = client
+        .get(format!("{ctrl_url}/api/v1/updates/status"))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let upd_a_idle = upd_status_idle
+        .nodes
+        .iter()
+        .find(|n| n.node_id == "node-a")
+        .expect("node-a must exist in updates/status");
+    assert_eq!(upd_a_idle.hosted_task_count, 2);
+    assert_eq!(upd_a_idle.busy_task_count, 0);
+    assert_eq!(upd_a_idle.block_reason, None);
+
+    // 3) Gracefully shut down agent_a; verify runtime_state.json preserves IDLE & BLOCKED, and clean
+    //    quiesce skips redundant checkpoint commits (context_revision stays unchanged).
+    agent_a
+        .shutdown_checked(ShutdownOptions::default())
+        .await
+        .unwrap();
+    let ws1_dir = ws_a.join("workspaces").join("warm-proj");
+    let state_path = ws1_dir.join(".taskflow").join("runtime_state.json");
+    let state_raw = std::fs::read_to_string(&state_path).expect("runtime_state.json must exist");
+    let persisted: WorkspaceRuntimeStateFile = serde_json::from_str(&state_raw).unwrap();
+    assert_eq!(persisted.status, WorkspaceStatus::Idle);
+
+    let blk_state_path = ws_a
+        .join("workspaces")
+        .join(&ws_blk.workspace_id)
+        .join(".taskflow")
+        .join("runtime_state.json");
+    let blk_state_raw =
+        std::fs::read_to_string(&blk_state_path).expect("ws_blk runtime_state.json must exist");
+    let blk_persisted: WorkspaceRuntimeStateFile = serde_json::from_str(&blk_state_raw).unwrap();
+    assert_eq!(blk_persisted.status, WorkspaceStatus::Blocked);
+
+    let ws1_ctrl_after_stop: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws1.workspace_id))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ws1_ctrl_after_stop.workspace.status, WorkspaceStatus::Idle);
+    assert_eq!(
+        ws1_ctrl_after_stop.workspace.context_revision, rev_before_stop,
+        "clean IDLE workspace shutdown must skip redundant checkpoint commit"
+    );
+
+    // 4) Start a new agent_a2 on same directory and verify immediate Scheme B warm reattach without /activate
+    //    for both ws1 (IDLE) and ws_blk (BLOCKED).
+    let (agent_a2, url_a2) = start_agent_with_acp(
+        "node-a",
+        &ws_a,
+        &scratch_a,
+        &ctrl_url,
+        Some(cls_tok),
+        false,
+        &profiles_a,
+    )
+    .await;
+    wait_nodes_healthy(&client, &ctrl_url, Some(admin_tok), &["node-a"]).await;
+
+    let rt_resp = client
+        .get(format!(
+            "{url_a2}/agent/v1/workspaces/{}/runtime",
+            ws1.workspace_id
+        ))
+        .header("X-TaskFlow-Cluster-Token", cls_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        rt_resp.status(),
+        reqwest::StatusCode::OK,
+        "warm reattach should register ws1 immediately on startup without Control /activate"
+    );
+    let snap: HostedWorkspaceSnapshot = rt_resp.json().await.unwrap();
+    assert_eq!(snap.workspace_status, WorkspaceStatus::Idle);
+    assert!(
+        !snap.sessions.is_empty(),
+        "warm reattach snapshot should include persisted session summaries"
+    );
+
+    let rt_blk_resp = client
+        .get(format!(
+            "{url_a2}/agent/v1/workspaces/{}/runtime",
+            ws_blk.workspace_id
+        ))
+        .header("X-TaskFlow-Cluster-Token", cls_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        rt_blk_resp.status(),
+        reqwest::StatusCode::OK,
+        "warm reattach should register ws_blk immediately on startup without Control /activate"
+    );
+    let snap_blk: HostedWorkspaceSnapshot = rt_blk_resp.json().await.unwrap();
+    assert_eq!(snap_blk.workspace_status, WorkspaceStatus::Blocked);
+
+    // 4b) Verify Control blocks /turns, workspace Resume, item Resume, and /input with 409 ERR_NODE_BUSY
+    //     while an active Agent UpdateJob exists on node-a.
+    let db_url = format!("sqlite://{}", ctrl_root.join("control.db").display());
+    {
+        let repo_tmp = taskflow_storage::TaskFlowRepo::connect(&db_url)
+            .await
+            .unwrap();
+        repo_tmp
+            .create_update_job(&UpdateJob {
+                job_id: "UPD-GUARD-E2E".into(),
+                role: UpdateRole::Agent,
+                target_id: "node-a".into(),
+                from_version: "0.2.0-rc.21".into(),
+                to_version: "99.0.0".into(),
+                platform: "linux-x86_64".into(),
+                hosting_mode: HostingMode::Manual,
+                status: UpdateJobStatus::Restarting,
+                package_sha256: "00".repeat(32),
+                backup_path: None,
+                restore_admin_status: None,
+                error_detail: None,
+                started_at: "2026-12-06T00:00:00Z".into(),
+                finished_at: None,
+            })
+            .await
+            .unwrap();
+        repo_tmp.close().await;
+    }
+
+    for (label, resp) in [
+        (
+            "POST /turns",
+            client
+                .post(format!(
+                    "{ctrl_url}/api/v1/workspaces/{}/turns",
+                    ws1.workspace_id
+                ))
+                .bearer_auth(admin_tok)
+                .json(&SubmitWorkspaceTurnRequest {
+                    prompt: "BLOCKED_BY_UPGRADE".into(),
+                    session_key: Some("main".into()),
+                    agent_profile: Some("mock-acp".into()),
+                    permission_mode: None,
+                    target_node_id: Some("node-a".into()),
+                    idempotency_key: Some("blocked-turn".into()),
+                })
+                .send()
+                .await
+                .unwrap(),
+        ),
+        (
+            "POST /workspaces/actions Resume",
+            client
+                .post(format!(
+                    "{ctrl_url}/api/v1/workspaces/{}/actions",
+                    ws_blk.workspace_id
+                ))
+                .bearer_auth(admin_tok)
+                .json(&WorkspaceActionRequest {
+                    action: WorkspaceAction::Resume,
+                    expected_version: None,
+                    reason: None,
+                })
+                .send()
+                .await
+                .unwrap(),
+        ),
+        (
+            "POST /items/actions Resume",
+            client
+                .post(format!("{ctrl_url}/api/v1/items/{}/actions", i_blk.item_id))
+                .bearer_auth(admin_tok)
+                .json(&TaskItemActionRequest {
+                    action: TaskItemAction::Resume,
+                    reason: None,
+                })
+                .send()
+                .await
+                .unwrap(),
+        ),
+        (
+            "POST /input",
+            client
+                .post(format!(
+                    "{ctrl_url}/api/v1/workspaces/{}/input",
+                    ws1.workspace_id
+                ))
+                .bearer_auth(admin_tok)
+                .json(&WorkspaceInputCommand {
+                    expected_epoch: ws1_epoch,
+                    idempotency_key: "blocked-input".into(),
+                    payload: WorkspaceInputPayload::RawStdin {
+                        item_id: t1.item_id.clone(),
+                        input_text: "hi".into(),
+                        append_newline: false,
+                        close_stdin_eof: false,
+                    },
+                })
+                .send()
+                .await
+                .unwrap(),
+        ),
+    ] {
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::CONFLICT,
+            "{label} must return 409 while node-a is upgrading"
+        );
+        let err_body: ApiErrorBody = resp.json().await.unwrap();
+        assert_eq!(err_body.code, "ERR_NODE_BUSY", "{label}: {err_body:?}");
+    }
+
+    {
+        let repo_tmp = taskflow_storage::TaskFlowRepo::connect(&db_url)
+            .await
+            .unwrap();
+        repo_tmp
+            .update_job_status(
+                "UPD-GUARD-E2E",
+                UpdateJobStatus::Failed,
+                None,
+                Some("end guard test"),
+                true,
+            )
+            .await
+            .unwrap();
+        repo_tmp.close().await;
+    }
+
+    // Turn 2 proceeds directly on the warm-reattached agent_a2.
+    let t2_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws1.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "TURN_2_WARM_REATTACH".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("mock-acp".into()),
+            permission_mode: None,
+            target_node_id: None,
+            idempotency_key: Some("warm-turn-2".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(t2_resp.status().is_success());
+
+    let mut turn2_ok = false;
+    for _ in 0..80 {
+        let hist: WorkspaceSessionHistoryResponse = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/sessions/main/history",
+                ws1.workspace_id
+            ))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let meta_turns = hist
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("turn_count"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if meta_turns >= 2
+            && hist
+                .events
+                .iter()
+                .any(|e| e.payload.to_string().contains("TURN_2_WARM_REATTACH"))
+        {
+            turn2_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(turn2_ok, "Turn 2 must succeed after warm reattach");
+
+    // 5) Launch an active PTY workspace on node-a and verify busy_workspace_count=1 & upgrade 409 ERR_NODE_BUSY.
+    let (ws2, _t2, _i2) = create_ws_with_single_item(
+        &client,
+        &ctrl_url,
+        Some(admin_tok),
+        CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "Active Blocking WS".into(),
+            owner_group: "dev".into(),
+            common_goal: "Verify active workspace blocks upgrade".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+        },
+        CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(1),
+            depends_on: vec![],
+            name: "Long Sleep".into(),
+            exec_type: "PTY".into(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
+            exec_command: "sleep 30".into(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: false,
+            cross_platform: false,
+        },
+    )
+    .await;
+
+    let start_ws2 = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws2.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-a".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "e2e".into(),
+            reason: "start active blocking ws".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(start_ws2.status().is_success());
+
+    let mut ws2_active = false;
+    for _ in 0..80 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws2.workspace_id))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.workspace.status == WorkspaceStatus::Active
+            && d.migrations
+                .iter()
+                .all(|m| m.phase == MigrationPhase::Succeeded)
+        {
+            ws2_active = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        ws2_active,
+        "ws2 must finish migration and reach ACTIVE on node-a"
+    );
+
+    let mut busy_seen = false;
+    for _ in 0..40 {
+        let nodes: Vec<WorkerNodeView> = client
+            .get(format!("{ctrl_url}/api/v1/nodes"))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(na) = nodes.iter().find(|n| n.node.node_id == "node-a") {
+            if na.busy_workspace_count == 1 && na.hosted_workspace_count == 3 {
+                busy_seen = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        busy_seen,
+        "node-a must report hosted=2, busy=1 while ws2 is ACTIVE"
+    );
+
+    let upd_status_busy: UpdateStatusResponse = client
+        .get(format!("{ctrl_url}/api/v1/updates/status"))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let upd_a_busy = upd_status_busy
+        .nodes
+        .iter()
+        .find(|n| n.node_id == "node-a")
+        .unwrap();
+    assert_eq!(upd_a_busy.busy_task_count, 1);
+    assert!(upd_a_busy.block_reason.is_some());
+
+    let upg_busy_resp = client
+        .post(format!("{url_a2}/agent/v1/upgrade"))
+        .header("X-TaskFlow-Cluster-Token", cls_tok)
+        .json(&AgentUpgradeRequest {
+            job_id: "UPD-BUSY-TEST".into(),
+            target_version: "99.0.0".into(),
+            package_url: "http://127.0.0.1:9/pkg".into(),
+            sha256: "00".repeat(32),
+            expected_size_bytes: 0,
+        })
+        .send()
+        .await
+        .unwrap();
+    let upg_busy_status = upg_busy_resp.status();
+    let upg_busy_text = upg_busy_resp.text().await.unwrap();
+    if upg_busy_status != reqwest::StatusCode::CONFLICT {
+        let rt_ws2 = client
+            .get(format!(
+                "{url_a2}/agent/v1/workspaces/{}/runtime",
+                ws2.workspace_id
+            ))
+            .header("X-TaskFlow-Cluster-Token", cls_tok)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let ctrl_ws2 = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws2.workspace_id))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        panic!(
+            "expected 409 ERR_NODE_BUSY, got {upg_busy_status}: {upg_busy_text}\nagent_ws2_runtime={rt_ws2}\nctrl_ws2={ctrl_ws2}"
+        );
+    }
+    let busy_err: ApiErrorBody = serde_json::from_str(&upg_busy_text).unwrap();
+    assert_eq!(busy_err.code, "ERR_NODE_BUSY");
+
+    // Pause ws2 before tearing down agent_a2 so we can test Scheme A fallback cleanly on ws1.
+    let _ = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/actions",
+            ws2.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&WorkspaceActionRequest {
+            action: WorkspaceAction::Pause,
+            expected_version: None,
+            reason: Some("pause active item".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    for _ in 0..40 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws2.workspace_id))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.workspace.status == WorkspaceStatus::Paused {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    agent_a2
+        .shutdown_checked(ShutdownOptions::default())
+        .await
+        .unwrap();
+
+    // 6) Induce HEAD mismatch on ws1 local repo; restart agent_a3 and verify Scheme A lazy fallback.
+    let commit_out = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "local-head-mismatch",
+        ])
+        .current_dir(&ws1_dir)
+        .output()
+        .unwrap();
+    assert!(
+        commit_out.status.success(),
+        "git empty commit failed: {}",
+        String::from_utf8_lossy(&commit_out.stderr)
+    );
+
+    let (agent_a3, url_a3) = start_agent_with_acp(
+        "node-a",
+        &ws_a,
+        &scratch_a,
+        &ctrl_url,
+        Some(cls_tok),
+        false,
+        &profiles_a,
+    )
+    .await;
+    wait_nodes_healthy(&client, &ctrl_url, Some(admin_tok), &["node-a"]).await;
+
+    let rt_after_mismatch = client
+        .get(format!(
+            "{url_a3}/agent/v1/workspaces/{}/runtime",
+            ws1.workspace_id
+        ))
+        .header("X-TaskFlow-Cluster-Token", cls_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        rt_after_mismatch.status(),
+        reqwest::StatusCode::NOT_FOUND,
+        "HEAD mismatch must discard warm reattach and fall back to Scheme A lazy reactivation"
+    );
+    assert!(
+        !state_path.exists(),
+        "runtime_state.json must be removed after HEAD mismatch discard"
+    );
+
+    // Submitting Turn 3 lazily reactivates ws1 via Control /activate -> succeeds!
+    let t3_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws1.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "TURN_3_SCHEME_A_FALLBACK".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("mock-acp".into()),
+            permission_mode: None,
+            target_node_id: None,
+            idempotency_key: Some("warm-turn-3".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(t3_resp.status().is_success());
+
+    let mut turn3_ok = false;
+    for _ in 0..80 {
+        let hist: WorkspaceSessionHistoryResponse = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/sessions/main/history",
+                ws1.workspace_id
+            ))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if hist
+            .events
+            .iter()
+            .any(|e| e.payload.to_string().contains("TURN_3_SCHEME_A_FALLBACK"))
+        {
+            turn3_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        turn3_ok,
+        "Turn 3 must succeed via Scheme A lazy reactivation fallback"
+    );
+
+    let _ = agent_a3.shutdown_checked(ShutdownOptions::default()).await;
     let _ = ctrl_handle
         .shutdown_checked(ShutdownOptions::default())
         .await;

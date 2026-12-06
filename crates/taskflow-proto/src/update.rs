@@ -209,6 +209,8 @@ pub struct NodeUpdateOverview {
     pub current_version: String,
     pub update_available: bool,
     pub hosted_task_count: i64,
+    #[serde(default)]
+    pub busy_task_count: i64,
     pub admin_status: String,
     pub health_status: String,
     pub can_upgrade: bool,

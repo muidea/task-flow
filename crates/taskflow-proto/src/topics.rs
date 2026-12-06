@@ -29,3 +29,4 @@ pub const AGENT_WORKSPACE_ITEM_EXECUTE: &str = "agent/workspace/item/execute/v1"
 pub const AGENT_WORKSPACES_SNAPSHOT: &str = "agent/workspaces/snapshot/v1";
 pub const AGENT_PROFILES_SNAPSHOT: &str = "agent/profiles/snapshot/v1";
 pub const AGENT_HEARTBEAT_TRIGGER: &str = "agent/heartbeat/trigger/v1";
+pub const AGENT_PREPARE_UPGRADE_QUIESCE: &str = "agent/upgrade/prepare-quiesce/v1";

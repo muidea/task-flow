@@ -482,6 +482,51 @@ const NODE_SELECT: &str = r#"
     FROM worker_nodes
 "#;
 
+const BUSY_WORKSPACE_COUNT_SQL: &str = r#"
+    SELECT COUNT(*)
+    FROM workspaces w
+    WHERE w.assigned_node_id = ?
+      AND (
+        w.status IN ('ACTIVE', 'AWAITING_INPUT', 'MIGRATING')
+        OR EXISTS (
+          SELECT 1 FROM task_items ti
+          WHERE ti.workspace_id = w.workspace_id
+            AND ti.status IN ('RUNNING', 'AWAITING_INPUT')
+        )
+      )
+"#;
+
+const RESERVED_SLOTS_SQL: &str = r#"
+    SELECT COALESCE(SUM(w.required_slots), 0)
+    FROM migration_orders m
+    JOIN workspaces w ON m.workspace_id = w.workspace_id
+    WHERE m.target_node_id = ?
+      AND m.phase IN ('PRE_FETCHING', 'QUIESCING_SOURCE', 'ACTIVATING_TARGET')
+      AND (w.assigned_node_id IS NULL OR w.assigned_node_id != ?)
+"#;
+
+fn build_worker_node_view(
+    node: WorkerNode,
+    used_slots: i64,
+    reserved_slots: i64,
+    hosted_count: i64,
+    busy_count: i64,
+) -> WorkerNodeView {
+    let used_i32 = used_slots as i32;
+    let reserved_i32 = reserved_slots as i32;
+    let available_slots = (node.max_slots - used_i32 - reserved_i32).max(0);
+    let disk_free_mb = (node.disk_total_mb - node.disk_used_mb).max(0);
+    WorkerNodeView {
+        node,
+        used_slots: used_i32,
+        reserved_slots: reserved_i32,
+        available_slots,
+        disk_free_mb,
+        hosted_workspace_count: hosted_count,
+        busy_workspace_count: busy_count,
+    }
+}
+
 impl TaskFlowRepo {
     pub async fn connect(database_url: &str) -> TaskFlowResult<Self> {
         let is_memory = database_url == "sqlite::memory:" || database_url.contains(":memory:");
@@ -578,35 +623,28 @@ impl TaskFlowRepo {
         .await
         .map_err(db_err)?;
 
-        let reserved_slots: i64 = sqlx::query_as::<_, (i64,)>(
-            r#"
-            SELECT COALESCE(SUM(w.required_slots), 0)
-            FROM migration_orders m
-            JOIN workspaces w ON m.workspace_id = w.workspace_id
-            WHERE m.target_node_id = ?
-              AND m.phase IN ('PRE_FETCHING', 'QUIESCING_SOURCE', 'ACTIVATING_TARGET')
-              AND (w.assigned_node_id IS NULL OR w.assigned_node_id != ?)
-            "#,
-        )
-        .bind(&node.node_id)
-        .bind(&node.node_id)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(db_err)?
-        .0;
+        let busy_count: i64 = sqlx::query_as::<_, (i64,)>(BUSY_WORKSPACE_COUNT_SQL)
+            .bind(&node.node_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db_err)?
+            .0;
 
-        let used_i32 = used_slots as i32;
-        let reserved_i32 = reserved_slots as i32;
-        let available_slots = (node.max_slots - used_i32 - reserved_i32).max(0);
-        let disk_free_mb = (node.disk_total_mb - node.disk_used_mb).max(0);
-        Ok(WorkerNodeView {
+        let reserved_slots: i64 = sqlx::query_as::<_, (i64,)>(RESERVED_SLOTS_SQL)
+            .bind(&node.node_id)
+            .bind(&node.node_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db_err)?
+            .0;
+
+        Ok(build_worker_node_view(
             node,
-            used_slots: used_i32,
-            reserved_slots: reserved_i32,
-            available_slots,
-            disk_free_mb,
-            hosted_workspace_count: hosted_count,
-        })
+            used_slots,
+            reserved_slots,
+            hosted_count,
+            busy_count,
+        ))
     }
 
     async fn enrich_node_view_tx(
@@ -626,35 +664,28 @@ impl TaskFlowRepo {
         .await
         .map_err(db_err)?;
 
-        let reserved_slots: i64 = sqlx::query_as::<_, (i64,)>(
-            r#"
-            SELECT COALESCE(SUM(w.required_slots), 0)
-            FROM migration_orders m
-            JOIN workspaces w ON m.workspace_id = w.workspace_id
-            WHERE m.target_node_id = ?
-              AND m.phase IN ('PRE_FETCHING', 'QUIESCING_SOURCE', 'ACTIVATING_TARGET')
-              AND (w.assigned_node_id IS NULL OR w.assigned_node_id != ?)
-            "#,
-        )
-        .bind(&node.node_id)
-        .bind(&node.node_id)
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(db_err)?
-        .0;
+        let busy_count: i64 = sqlx::query_as::<_, (i64,)>(BUSY_WORKSPACE_COUNT_SQL)
+            .bind(&node.node_id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(db_err)?
+            .0;
 
-        let used_i32 = used_slots as i32;
-        let reserved_i32 = reserved_slots as i32;
-        let available_slots = (node.max_slots - used_i32 - reserved_i32).max(0);
-        let disk_free_mb = (node.disk_total_mb - node.disk_used_mb).max(0);
-        Ok(WorkerNodeView {
+        let reserved_slots: i64 = sqlx::query_as::<_, (i64,)>(RESERVED_SLOTS_SQL)
+            .bind(&node.node_id)
+            .bind(&node.node_id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(db_err)?
+            .0;
+
+        Ok(build_worker_node_view(
             node,
-            used_slots: used_i32,
-            reserved_slots: reserved_i32,
-            available_slots,
-            disk_free_mb,
-            hosted_workspace_count: hosted_count,
-        })
+            used_slots,
+            reserved_slots,
+            hosted_count,
+            busy_count,
+        ))
     }
 
     pub async fn upsert_node(&self, req: CreateNodeRequest) -> TaskFlowResult<WorkerNodeView> {

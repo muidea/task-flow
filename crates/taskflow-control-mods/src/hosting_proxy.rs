@@ -14,8 +14,8 @@ use std::{
 };
 use taskflow_proto::{
     HostedWorkspaceSnapshot, InteractionPromptKind, PendingInteraction, StreamTicketResponse,
-    TaskFlowError, TaskFlowResult, WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload,
-    WorkspaceStatus,
+    TaskFlowError, TaskFlowResult, UpdateRole, WorkspaceInputAck, WorkspaceInputCommand,
+    WorkspaceInputPayload, WorkspaceStatus,
 };
 use taskflow_storage::TaskFlowRepo;
 use tokio::sync::RwLock;
@@ -462,6 +462,15 @@ impl HostingProxyService {
                 "workspace {workspace_id} is unbound"
             )));
         };
+        if repo
+            .get_active_update_job(UpdateRole::Agent, node_id)
+            .await?
+            .is_some()
+        {
+            return Err(TaskFlowError::NodeBusy(format!(
+                "node {node_id} is upgrading; please retry shortly"
+            )));
+        }
         if !matches!(
             ws.status,
             WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput | WorkspaceStatus::Idle

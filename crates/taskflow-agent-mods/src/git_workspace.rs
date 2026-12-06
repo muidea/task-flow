@@ -937,6 +937,21 @@ impl GitWorkspaceService {
             .and_then(|s| s.trim().parse::<i64>().ok())
     }
 
+    pub async fn read_head_sha(&self, dir: &Path) -> Option<String> {
+        self.run_git(dir, &[], &["rev-parse", "HEAD"])
+            .await
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub async fn is_working_tree_clean(&self, dir: &Path) -> bool {
+        self.run_git(dir, &[], &["status", "--porcelain"])
+            .await
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(false)
+    }
+
     pub async fn read_context_file(dir: &Path) -> TaskFlowResult<WorkspaceContextFile> {
         let path = dir.join(".taskflow/context.json");
         let content = tokio::fs::read_to_string(&path).await.map_err(|e| {

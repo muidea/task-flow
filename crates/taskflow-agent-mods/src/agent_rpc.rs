@@ -1,10 +1,10 @@
 use crate::{
     git_workspace::GitWorkspaceService,
     messages::{
-        WorkspaceActionMsg, WorkspaceActivateMsg, WorkspaceExecuteItemMsg, WorkspaceFencedEvent,
-        WorkspaceGcMsg, WorkspaceInputMsg, WorkspacePrefetchMsg, WorkspaceQuiesceMsg,
-        WorkspaceRuntimeQueryMsg, WorkspaceStreamSubscribeMsg, WorkspaceStreamSubscription,
-        WorkspacesSnapshotMsg, decode_reply,
+        UpgradeQuiesceMsg, WorkspaceActionMsg, WorkspaceActivateMsg, WorkspaceExecuteItemMsg,
+        WorkspaceFencedEvent, WorkspaceGcMsg, WorkspaceInputMsg, WorkspacePrefetchMsg,
+        WorkspaceQuiesceMsg, WorkspaceRuntimeQueryMsg, WorkspaceStreamSubscribeMsg,
+        WorkspaceStreamSubscription, WorkspacesSnapshotMsg, decode_reply,
     },
     session_supervisor::{
         AGENT_WORKSPACE_INPUT, AGENT_WORKSPACE_RUNTIME_QUERY, AGENT_WORKSPACE_STREAM_SUB,
@@ -43,13 +43,13 @@ use taskflow_proto::{
     GcWorkspaceResponse, HostedWorkspaceReport, HostedWorkspaceSnapshot, HostingMode,
     PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, QuiesceWorkspaceRequest,
     QuiesceWorkspaceResponse, RuntimeSnapshotQuery, TaskFlowError, TaskFlowResult, UpdateRole,
-    WorkspaceFileContentQuery, WorkspaceFileContentResponse, WorkspaceFileDownloadQuery,
-    WorkspaceFileSource, WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceInputAck,
-    WorkspaceInputCommand,
+    WorkspaceAction, WorkspaceFileContentQuery, WorkspaceFileContentResponse,
+    WorkspaceFileDownloadQuery, WorkspaceFileSource, WorkspaceFileTreeQuery,
+    WorkspaceFileTreeResponse, WorkspaceInputAck, WorkspaceInputCommand, WorkspaceStatus,
     topics::{
-        AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE, AGENT_WORKSPACE_FENCED,
-        AGENT_WORKSPACE_GC, AGENT_WORKSPACE_ITEM_EXECUTE, AGENT_WORKSPACE_PREFETCH,
-        AGENT_WORKSPACE_QUIESCE, AGENT_WORKSPACES_SNAPSHOT,
+        AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE,
+        AGENT_WORKSPACE_FENCED, AGENT_WORKSPACE_GC, AGENT_WORKSPACE_ITEM_EXECUTE,
+        AGENT_WORKSPACE_PREFETCH, AGENT_WORKSPACE_QUIESCE, AGENT_WORKSPACES_SNAPSHOT,
     },
 };
 use taskflow_updater::{
@@ -410,6 +410,16 @@ fn map_err(e: FrameworkError) -> TaskFlowError {
     TaskFlowError::Internal(format!("agent hub error: {e}"))
 }
 
+fn reject_if_upgrading(flag: &AtomicBool) -> Result<(), RpcHttpError> {
+    if flag.load(Ordering::Acquire) {
+        return Err(TaskFlowError::NodeBusy(
+            "agent upgrade in progress; please retry after restart".into(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
 async fn healthz(State(s): State<AgentRpcState>) -> impl IntoResponse {
     Json(serde_json::json!({
         "status": "ok",
@@ -450,6 +460,7 @@ async fn post_activate(
     Json(req): Json<ActivateWorkspaceRequest>,
 ) -> Result<Json<ActivateWorkspaceResponse>, RpcHttpError> {
     verify_cluster_token(&s.cluster_token, &headers)?;
+    reject_if_upgrading(&s.upgrade_in_progress)?;
     let lane = req.workspace_id.clone();
     let handle = s
         .external
@@ -545,6 +556,9 @@ async fn post_action(
     Json(req): Json<AgentWorkspaceActionRequest>,
 ) -> Result<Json<AgentWorkspaceActionResponse>, RpcHttpError> {
     verify_cluster_token(&s.cluster_token, &headers)?;
+    if matches!(req.action, WorkspaceAction::Start | WorkspaceAction::Resume) {
+        reject_if_upgrading(&s.upgrade_in_progress)?;
+    }
     let handle = s
         .external
         .request::<_, Value>(
@@ -574,6 +588,7 @@ async fn post_execute_item(
     Json(req): Json<ExecuteWorkspaceItemRequest>,
 ) -> Result<Json<ExecuteWorkspaceItemResponse>, RpcHttpError> {
     verify_cluster_token(&s.cluster_token, &headers)?;
+    reject_if_upgrading(&s.upgrade_in_progress)?;
     let handle = s
         .external
         .request::<_, Value>(
@@ -743,6 +758,7 @@ async fn post_input(
     Json(cmd): Json<WorkspaceInputCommand>,
 ) -> Result<Json<WorkspaceInputAck>, RpcHttpError> {
     verify_cluster_token(&s.cluster_token, &headers)?;
+    reject_if_upgrading(&s.upgrade_in_progress)?;
     let handle = s
         .external
         .request::<_, Value>(
@@ -789,10 +805,21 @@ async fn post_upgrade(
         .wait(Duration::from_secs(3))
         .await
         .map_err(map_err)?;
-    if !hosted.is_empty() {
+    let busy_count = hosted
+        .iter()
+        .filter(|h| {
+            h.has_active_execution
+                || matches!(
+                    h.status,
+                    WorkspaceStatus::Active
+                        | WorkspaceStatus::AwaitingInput
+                        | WorkspaceStatus::Migrating
+                )
+        })
+        .count();
+    if busy_count > 0 {
         return Err(TaskFlowError::NodeBusy(format!(
-            "agent still hosts {} active workspace(s)",
-            hosted.len()
+            "agent still has {busy_count} actively executing workspace(s)"
         ))
         .into());
     }
@@ -821,6 +848,26 @@ async fn post_upgrade(
     )
     .await
     .map_err(|e| TaskFlowError::UpdateFailed(format!("download/verify agent package: {e}")))?;
+
+    // Always run live upgrade pre-quiesce even if the pre-download snapshot was empty,
+    // so any in-flight activation that raced with UpgradeFlightGuard::acquire is caught.
+    let q_handle = s
+        .external
+        .request::<_, Value>(
+            AGENT_PREPARE_UPGRADE_QUIESCE,
+            Destination::Component(ComponentRef::module("session-supervisor")),
+            UpgradeQuiesceMsg,
+            MessageOptions {
+                lane_key: Some("__upgrade__".into()),
+                ..Default::default()
+            },
+        )
+        .map_err(map_err)?;
+    let q_reply = q_handle
+        .wait(Duration::from_secs(30))
+        .await
+        .map_err(map_err)?;
+    let _: Value = decode_reply(q_reply)?;
 
     let (_backup_path, plan) = stage_and_swap_binary(
         &staged_path,

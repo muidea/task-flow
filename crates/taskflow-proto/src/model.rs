@@ -1094,6 +1094,8 @@ pub struct HostInfo {
     pub disks: Vec<DiskPartitionInfo>,
     #[serde(default)]
     pub agent_profiles: Vec<AgentProfileInfo>,
+    #[serde(default)]
+    pub supports_idle_inplace_upgrade: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1126,6 +1128,8 @@ pub struct WorkerNodeView {
     pub available_slots: i32,
     pub disk_free_mb: i64,
     pub hosted_workspace_count: i64,
+    #[serde(default)]
+    pub busy_workspace_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1178,4 +1182,6 @@ pub struct HostedWorkspaceReport {
     pub active_item_id: Option<String>,
     pub local_context_revision: i64,
     pub local_head_sha: Option<String>,
+    #[serde(default)]
+    pub has_active_execution: bool,
 }

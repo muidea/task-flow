@@ -68,6 +68,7 @@ pub async fn collect_host_info_once() -> HostInfo {
         hosting_mode: taskflow_updater::detect_hosting_mode(None, false)
             .as_str()
             .to_string(),
+        supports_idle_inplace_upgrade: true,
         ..Default::default()
     };
 
@@ -712,6 +713,7 @@ mod tests {
         assert!(!info.os_family.is_empty());
         assert!(!info.arch.is_empty());
         assert!(!info.agent_version.is_empty());
+        assert!(info.supports_idle_inplace_upgrade);
         assert!(info.cpu_cores >= 1);
     }
 

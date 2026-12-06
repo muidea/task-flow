@@ -3934,7 +3934,7 @@ function renderUpdateStrip() {
 
   let clusterNodeSummaryBadge = '';
   if (outdatedTotal > 0) {
-    clusterNodeSummaryBadge = `<span class="px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 text-[11px]">待升级节点 ${outdatedTotal} 台（空闲可升 ${idleUpgradeable.length} 台）</span>`;
+    clusterNodeSummaryBadge = `<span class="px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 text-[11px]">待升级节点 ${outdatedTotal} 台（可直接升级 ${idleUpgradeable.length} 台）</span>`;
   } else if (legacyNodes.length > 0) {
     clusterNodeSummaryBadge = `<span class="px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 text-[11px]">含 ${legacyNodes.length} 台旧版节点（未上报版本，需手动升级）</span>`;
   } else if (latest) {
@@ -3967,7 +3967,7 @@ function renderUpdateStrip() {
           ${us.control_update_available && latest ? `升级 Control -> v${esc(latest.version)}` : 'Control 已最新'}
         </button>
         <button data-action="upgrade-idle-nodes" type="button" ${idleUpgradeable.length > 0 ? '' : 'disabled'} class="px-3 py-1.5 rounded-lg font-medium ${idleUpgradeable.length > 0 ? 'bg-emerald-600 text-white hover:bg-emerald-700' : 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed'}">
-          升级全部空闲节点 (${idleUpgradeable.length})
+          升级全部可升级节点 (${idleUpgradeable.length})
         </button>
         <button data-action="open-update-drawer" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 font-medium">
           更新记录 (${(us.recent_jobs || []).length})
@@ -4022,20 +4022,35 @@ function renderTopology() {
       ? (UPDATE_JOB_META[updJob.status] || { label: updJob.status, cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' })
       : null;
     const hostedCnt = upd ? (upd.hosted_workspace_count ?? upd.hosted_task_count ?? hosted.length) : hosted.length;
+    const busyCnt = upd ? (upd.busy_task_count ?? n.busy_workspace_count ?? 0) : (n.busy_workspace_count ?? 0);
+    const idleCnt = Math.max(0, hostedCnt - busyCnt);
+    const needsLegacyDrain = !hi.supports_idle_inplace_upgrade && hostedCnt > 0;
 
     let upgradeControlHtml = '';
     if (updJobMeta) {
       upgradeControlHtml = `<span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${updJobMeta.cls}">${esc(updJobMeta.label)} (${esc(updJob.job_id)})</span>`;
     } else if (upd?.update_available && latestVersion) {
       if (upd.can_upgrade) {
-        upgradeControlHtml = `<button data-action="upgrade-node" data-id="${esc(n.node_id)}" type="button" class="px-2.5 py-1 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 text-[11px] font-medium">升级 Agent -> v${esc(latestVersion)}</button>`;
+        const upgradeTitle = idleCnt > 0
+          ? `节点当前无活跃执行任务（含 ${idleCnt} 个空闲工作区），升级将自动静默重启并热恢复`
+          : '节点无活跃执行任务，可直接升级';
+        upgradeControlHtml = `<button data-action="upgrade-node" data-id="${esc(n.node_id)}" type="button" title="${esc(upgradeTitle)}" class="px-2.5 py-1 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 text-[11px] font-medium">升级 Agent -> v${esc(latestVersion)}${idleCnt > 0 ? ` (含 ${idleCnt} 空闲)` : ''}</button>`;
       } else {
-        const reason = upd.block_reason || `节点仍在托管 ${hostedCnt} 个工作区，请先排空`;
+        const reason = upd.block_reason || (busyCnt > 0
+          ? `节点仍有 ${busyCnt} 个执行中的工作区，请等待执行完成或先排空`
+          : needsLegacyDrain
+            ? `旧版 Agent 尚托管 ${hostedCnt} 个工作区，首次升级需先排空`
+            : '节点当前不可升级');
+        const disabledLabel = busyCnt > 0
+          ? `执行中不可升 (${busyCnt})`
+          : needsLegacyDrain
+            ? `旧版需先排空 (${hostedCnt})`
+            : '暂不可升级';
         upgradeControlHtml = `
           <button disabled type="button" title="${esc(reason)}" class="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-400 border border-slate-200 text-[11px] cursor-not-allowed">
-            需先排空 (${hostedCnt})
+            ${disabledLabel}
           </button>
-          ${n.admin_status !== 'DRAINING' && hostedCnt > 0 ? `<button data-action="drain-node" data-id="${esc(n.node_id)}" type="button" class="px-2 py-1 rounded-lg border border-amber-300 bg-amber-50 text-amber-700 hover:bg-amber-100 text-[11px] font-medium">置为排空</button>` : ''}
+          ${n.admin_status !== 'DRAINING' && (busyCnt > 0 || needsLegacyDrain) ? `<button data-action="drain-node" data-id="${esc(n.node_id)}" type="button" class="px-2 py-1 rounded-lg border border-amber-300 bg-amber-50 text-amber-700 hover:bg-amber-100 text-[11px] font-medium">置为排空</button>` : ''}
         `;
       }
     } else if (latestVersion && currentVer) {
@@ -5376,7 +5391,7 @@ document.addEventListener('click', async e => {
       await refreshData();
     } else if (action === 'upgrade-idle-nodes') {
       const res = await api.triggerBatchNodeUpdate({});
-      toast(`已触发 ${res.triggered.length} 台空闲节点升级，跳过 ${res.skipped.length} 台`);
+      toast(`已触发 ${res.triggered.length} 台可升级节点升级，跳过 ${res.skipped.length} 台`);
       await refreshData();
     } else if (action === 'drain-node') {
       await api.patchNode(btn.dataset.id, { admin_status: 'DRAINING' });

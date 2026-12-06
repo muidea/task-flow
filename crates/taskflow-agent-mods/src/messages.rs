@@ -70,6 +70,9 @@ pub struct AgentProfilesSnapshotMsg;
 #[derive(Debug, Clone)]
 pub struct HeartbeatTriggerMsg;
 
+#[derive(Debug, Clone)]
+pub struct UpgradeQuiesceMsg;
+
 pub fn reply_result<T: serde::Serialize + Send + Sync + 'static>(
     res: TaskFlowResult<T>,
 ) -> modorch::FrameworkResult<modorch::HandlerReply> {

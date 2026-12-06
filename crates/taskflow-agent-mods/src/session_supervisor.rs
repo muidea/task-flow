@@ -7,10 +7,10 @@ use crate::{
     git_workspace::{CheckpointPushOutput, GitWorkspaceService},
     ipc_sidecar::IpcSidecarServer,
     messages::{
-        AgentProfilesSnapshotMsg, HeartbeatTriggerMsg, WorkspaceActionMsg, WorkspaceActivateMsg,
-        WorkspaceExecuteItemMsg, WorkspaceFencedEvent, WorkspaceInputMsg, WorkspaceQuiesceMsg,
-        WorkspaceRuntimeQueryMsg, WorkspaceStreamSubscribeMsg, WorkspaceStreamSubscription,
-        reply_result,
+        AgentProfilesSnapshotMsg, HeartbeatTriggerMsg, UpgradeQuiesceMsg, WorkspaceActionMsg,
+        WorkspaceActivateMsg, WorkspaceExecuteItemMsg, WorkspaceFencedEvent, WorkspaceInputMsg,
+        WorkspaceQuiesceMsg, WorkspaceRuntimeQueryMsg, WorkspaceStreamSubscribeMsg,
+        WorkspaceStreamSubscription, reply_result,
     },
     pty_driver::{ProcessHandle, RawProcessOutput, SpawnProcessSpec, build_tokio_shell_command},
 };
@@ -38,9 +38,9 @@ use taskflow_proto::{
     WorkspaceInputPayload, WorkspaceRecoveryContextResponse, WorkspaceRetentionPolicy,
     WorkspaceRuntimeStateFile, WorkspaceStatus, sanitize_session_key,
     topics::{
-        AGENT_HEARTBEAT_TRIGGER, AGENT_PROFILES_SNAPSHOT, AGENT_WORKSPACE_ACTION,
-        AGENT_WORKSPACE_ACTIVATE, AGENT_WORKSPACE_FENCED, AGENT_WORKSPACE_ITEM_EXECUTE,
-        AGENT_WORKSPACE_QUIESCE, AGENT_WORKSPACES_SNAPSHOT,
+        AGENT_HEARTBEAT_TRIGGER, AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_PROFILES_SNAPSHOT,
+        AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE, AGENT_WORKSPACE_FENCED,
+        AGENT_WORKSPACE_ITEM_EXECUTE, AGENT_WORKSPACE_QUIESCE, AGENT_WORKSPACES_SNAPSHOT,
     },
 };
 use tokio::sync::{Mutex, RwLock, broadcast, oneshot};
@@ -436,6 +436,18 @@ impl HostedWorkspaceRuntime {
         self.active_run.is_some() || self.active_acp_turn.is_some()
     }
 
+    fn is_busy_for_upgrade(&self) -> bool {
+        self.has_active_execution()
+            || self.pending_interaction.is_some()
+            || !self.pending_acp_permissions.is_empty()
+            || matches!(
+                self.status,
+                WorkspaceStatus::Active
+                    | WorkspaceStatus::AwaitingInput
+                    | WorkspaceStatus::Migrating
+            )
+    }
+
     fn snapshot(&self, node_id: &str, tail_lines: usize) -> HostedWorkspaceSnapshot {
         let (oldest_buffered_seq, latest_output_seq, recent_output_tail) =
             self.ring.lock().unwrap().tail_chunks(tail_lines);
@@ -479,6 +491,7 @@ impl HostedWorkspaceRuntime {
             active_item_id: self.active_item.as_ref().map(|i| i.item_id.clone()),
             local_context_revision: self.context_revision,
             local_head_sha: self.local_head_sha.clone(),
+            has_active_execution: self.is_busy_for_upgrade(),
         }
     }
 
@@ -633,6 +646,7 @@ impl Lifecycle for SessionSupervisorModule {
                 None,
                 10,
                 CommitReason::NodeQuiesce,
+                true,
             )
             .await;
         }
@@ -689,7 +703,8 @@ impl Module for SessionSupervisorModule {
                 SubscriptionSpec::new(1206, target.clone(), AGENT_WORKSPACE_RUNTIME_QUERY),
                 SubscriptionSpec::new(1207, target.clone(), AGENT_WORKSPACE_INPUT),
                 SubscriptionSpec::new(1208, target.clone(), AGENT_WORKSPACE_STREAM_SUB),
-                SubscriptionSpec::new(1209, target, AGENT_PROFILES_SNAPSHOT),
+                SubscriptionSpec::new(1209, target.clone(), AGENT_PROFILES_SNAPSHOT),
+                SubscriptionSpec::new(1210, target, AGENT_PREPARE_UPGRADE_QUIESCE),
             ],
         }))
     }
@@ -753,6 +768,7 @@ impl Module for SessionSupervisorModule {
         let tasks = ctx.tasks.clone();
         let tasks_for_rec = tasks.clone();
         let hub = ctx.event_hub.clone();
+        let hub_after_recovery = hub.clone();
 
         tasks.spawn(move |_cancel| async move {
             let Ok(git_lease) = git_handle_c.acquire() else {
@@ -773,6 +789,13 @@ impl Module for SessionSupervisorModule {
                 )
                 .await;
             }
+            let _ = hub_after_recovery.publish(
+                AGENT_HEARTBEAT_TRIGGER,
+                Destination::Broadcast,
+                HeartbeatTriggerMsg,
+                MessageOptions::default(),
+                PublishPolicy::DropNewest,
+            );
             Ok(())
         })?;
 
@@ -838,6 +861,7 @@ impl SerialHandler for SessionSupervisorHandler {
                     msg.0.scoped_git_token.as_deref(),
                     msg.0.timeout_sec,
                     CommitReason::PreMigrateFinal,
+                    false,
                 )
                 .await;
                 reply_result(res)
@@ -942,6 +966,13 @@ impl SerialHandler for SessionSupervisorHandler {
                 let _ = message.payload::<AgentProfilesSnapshotMsg>()?;
                 let list: Vec<AgentProfileInfo> = self.profile_registry.read().await.list_infos();
                 Ok(Arc::new(list))
+            }
+            AGENT_PREPARE_UPGRADE_QUIESCE => {
+                let _ = message.payload::<UpgradeQuiesceMsg>()?;
+                let res =
+                    prepare_upgrade_quiesce(&self.workspaces, &git_lease, &self.http, &self.config)
+                        .await;
+                reply_result(res)
             }
             other => Err(FrameworkError::Unroutable(other.to_string())),
         }
@@ -2092,6 +2123,99 @@ async fn stop_active_run(guard: &mut HostedWorkspaceRuntime, reason: StopReason)
     }
 }
 
+async fn prepare_upgrade_quiesce(
+    workspaces: &WorkspaceMap,
+    git_lease: &GitWorkspaceService,
+    http: &reqwest::Client,
+    config: &SessionSupervisorConfig,
+) -> TaskFlowResult<Vec<String>> {
+    let entries: Vec<(String, Arc<Mutex<HostedWorkspaceRuntime>>)> = {
+        let map = workspaces.read().await;
+        map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    };
+
+    // Pass 1: read-only busy check across all hosted workspaces before terminating anything.
+    for (ws_id, rt) in &entries {
+        let g = rt.lock().await;
+        if g.is_busy_for_upgrade() {
+            return Err(TaskFlowError::NodeBusy(format!(
+                "workspace {ws_id} has active execution; cannot upgrade in-place"
+            )));
+        }
+    }
+
+    // Pass 2: quiesce all idle/blocked/paused workspaces (terminating idle ACP subprocesses
+    // and writing checkpoint / runtime_state.json while preserving Idle/Blocked status).
+    let mut quiesced = Vec::with_capacity(entries.len());
+    for (ws_id, _) in &entries {
+        quiesce_workspace_inner(
+            workspaces,
+            git_lease,
+            http,
+            config,
+            ws_id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            10,
+            CommitReason::NodeQuiesce,
+            true,
+        )
+        .await?;
+        quiesced.push(ws_id.clone());
+    }
+
+    // Detach from in-memory map so SessionSupervisorModule::quiesce during shutdown
+    // does not double-commit these workspaces.
+    let mut map = workspaces.write().await;
+    for ws_id in &quiesced {
+        map.remove(ws_id);
+    }
+
+    Ok(quiesced)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn preserve_quiescent_local_state(
+    rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
+    git_lease: &GitWorkspaceService,
+    ws_dir: &Path,
+    node_id: &str,
+    workspace_id: &str,
+    epoch: i64,
+    next_rev: i64,
+    keep_st: WorkspaceStatus,
+    known_head_sha: Option<String>,
+) -> QuiesceWorkspaceResponse {
+    let head_sha = match known_head_sha.filter(|s| !s.is_empty()) {
+        Some(sha) => Some(sha),
+        None => git_lease.read_head_sha(ws_dir).await,
+    };
+    {
+        let mut g = rt.lock().await;
+        g.active_run.take();
+        g.active_acp_turn.take();
+        g.context_revision = g.context_revision.saturating_sub(1);
+        g.status = keep_st;
+        if let Some(ref sha) = head_sha {
+            g.local_head_sha = Some(sha.clone());
+        }
+        let _ = write_runtime_state_atomic(&g.workspace_dir, &g.runtime_state_file(node_id)).await;
+    }
+    QuiesceWorkspaceResponse {
+        workspace_id: workspace_id.to_string(),
+        epoch,
+        git_branch: String::new(),
+        final_commit_sha: head_sha.unwrap_or_default(),
+        context_digest_sha256: String::new(),
+        final_context_revision: next_rev.saturating_sub(1),
+        final_state_id: None,
+        purged_ephemeral_count: 0,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn quiesce_workspace_inner(
     workspaces: &WorkspaceMap,
@@ -2106,6 +2230,7 @@ async fn quiesce_workspace_inner(
     override_scoped_token: Option<&str>,
     timeout_sec: u64,
     reason: CommitReason,
+    preserve_quiescent: bool,
 ) -> TaskFlowResult<QuiesceWorkspaceResponse> {
     let rt = workspaces
         .read()
@@ -2124,8 +2249,8 @@ async fn quiesce_workspace_inner(
         next_rev,
         common_goal,
         retention,
-        repo_url,
-        git_tok,
+        mut repo_url,
+        mut git_tok,
         facts,
         active_exec,
         finished_rx,
@@ -2138,6 +2263,8 @@ async fn quiesce_workspace_inner(
         ws_dir_for_ckpt,
         acp_finished_rx,
         acp_sessions_to_close,
+        preserved_quiescent_status,
+        existing_head_sha,
     ) = {
         let mut g = rt.lock().await;
         if let Some(ep) = expected_epoch {
@@ -2155,6 +2282,10 @@ async fn quiesce_workspace_inner(
                 )));
             }
         }
+        let preserved_quiescent_status = (preserve_quiescent
+            && !g.is_busy_for_upgrade()
+            && matches!(g.status, WorkspaceStatus::Idle | WorkspaceStatus::Blocked))
+        .then_some(g.status);
 
         let mut finished_rx = None;
         let mut acp_finished_rx = None;
@@ -2249,6 +2380,8 @@ async fn quiesce_workspace_inner(
             g.workspace_dir.clone(),
             acp_finished_rx,
             acp_sessions_to_close,
+            preserved_quiescent_status,
+            g.local_head_sha.clone(),
         )
     };
 
@@ -2281,29 +2414,116 @@ async fn quiesce_workspace_inner(
         let _ = tokio::fs::remove_dir_all(sdir).await;
     }
 
-    let ckpt = git_lease
-        .checkpoint_push(
-            workspace_id,
-            &ws_dir_for_ckpt,
-            epoch,
-            next_rev,
-            &common_goal,
-            &retention,
-            Some(&facts),
-            None,
-            active_exec,
-            reason,
-            &repo_url,
-            git_tok.as_deref(),
-        )
-        .await?;
+    if let Some(keep_st) = preserved_quiescent_status {
+        if let Some(head_sha) = existing_head_sha.filter(|s| !s.is_empty()) {
+            if git_lease.is_working_tree_clean(&ws_dir_for_ckpt).await {
+                return Ok(preserve_quiescent_local_state(
+                    &rt,
+                    git_lease,
+                    &ws_dir_for_ckpt,
+                    &config.node_id,
+                    workspace_id,
+                    epoch,
+                    next_rev,
+                    keep_st,
+                    Some(head_sha),
+                )
+                .await);
+            }
+        }
+    }
+
+    let mut ckpt_res = if preserved_quiescent_status.is_some() && repo_url.is_empty() {
+        Err(TaskFlowError::InvalidRequest(
+            "missing git_repo_url on quiesced workspace".into(),
+        ))
+    } else {
+        git_lease
+            .checkpoint_push(
+                workspace_id,
+                &ws_dir_for_ckpt,
+                epoch,
+                next_rev,
+                &common_goal,
+                &retention,
+                Some(&facts),
+                None,
+                active_exec.clone(),
+                reason,
+                &repo_url,
+                git_tok.as_deref(),
+            )
+            .await
+    };
+
+    if ckpt_res.is_err() && preserved_quiescent_status.is_some() {
+        if let RecoveryContextFetch::Ok(ctx_resp) =
+            fetch_recovery_context_with_retry(http, config, workspace_id).await
+        {
+            let ctx_resp = *ctx_resp;
+            if !ctx_resp.git_repo_url.is_empty() {
+                repo_url = ctx_resp.git_repo_url.clone();
+                git_tok = ctx_resp.scoped_git_token.clone();
+                {
+                    let mut g = rt.lock().await;
+                    g.git_repo_url = repo_url.clone();
+                    g.scoped_git_token = git_tok.clone();
+                }
+                ckpt_res = git_lease
+                    .checkpoint_push(
+                        workspace_id,
+                        &ws_dir_for_ckpt,
+                        epoch,
+                        next_rev,
+                        &common_goal,
+                        &retention,
+                        Some(&facts),
+                        None,
+                        active_exec,
+                        reason,
+                        &repo_url,
+                        git_tok.as_deref(),
+                    )
+                    .await;
+            }
+        }
+    }
+
+    let ckpt = match ckpt_res {
+        Ok(c) => c,
+        Err(err) => {
+            if let Some(keep_st) = preserved_quiescent_status {
+                tracing::warn!(
+                    workspace_id = %workspace_id,
+                    status = ?keep_st,
+                    error = %err,
+                    "quiescent workspace checkpoint skipped during upgrade/shutdown; preserving local state for warm reattach"
+                );
+                return Ok(preserve_quiescent_local_state(
+                    &rt,
+                    git_lease,
+                    &ws_dir_for_ckpt,
+                    &config.node_id,
+                    workspace_id,
+                    epoch,
+                    next_rev,
+                    keep_st,
+                    None,
+                )
+                .await);
+            }
+            return Err(err);
+        }
+    };
 
     {
         let mut g = rt.lock().await;
         g.active_run.take();
         g.active_acp_turn.take();
         g.local_head_sha = Some(ckpt.git_commit_sha.clone());
-        if matches!(
+        if let Some(keep_st) = preserved_quiescent_status {
+            g.status = keep_st;
+        } else if matches!(
             reason,
             CommitReason::PreMigrateFinal
                 | CommitReason::NodeQuiesce
@@ -2399,6 +2619,7 @@ async fn handle_workspace_action(
                 req.scoped_git_token.as_deref(),
                 15,
                 CommitReason::NodeQuiesce,
+                false,
             )
             .await?;
             Ok(AgentWorkspaceActionResponse {
@@ -2726,6 +2947,89 @@ async fn handle_workspace_input_inner(
     })
 }
 
+enum RecoveryContextFetch {
+    Ok(Box<WorkspaceRecoveryContextResponse>),
+    NotFound,
+    Unreachable,
+}
+
+async fn fetch_recovery_context_with_retry(
+    http: &reqwest::Client,
+    config: &SessionSupervisorConfig,
+    workspace_id: &str,
+) -> RecoveryContextFetch {
+    let rec_url = format!(
+        "{}/internal/v1/workspaces/{}/recovery-context?node_id={}",
+        config.control_url.trim_end_matches('/'),
+        workspace_id,
+        config.node_id
+    );
+    let backoffs_ms = [300u64, 700, 1500];
+    for (attempt, delay_ms) in backoffs_ms.iter().enumerate() {
+        let mut builder = http.get(&rec_url);
+        if !config.cluster_token.is_empty() {
+            builder = builder.header("X-TaskFlow-Cluster-Token", &config.cluster_token);
+        }
+        match builder.send().await {
+            Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+                return RecoveryContextFetch::NotFound;
+            }
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(ctx_resp) = resp.json::<WorkspaceRecoveryContextResponse>().await {
+                    return RecoveryContextFetch::Ok(Box::new(ctx_resp));
+                }
+                return RecoveryContextFetch::Unreachable;
+            }
+            Ok(resp) if resp.status().is_client_error() => {
+                return RecoveryContextFetch::Unreachable;
+            }
+            _ => {
+                if attempt + 1 < backoffs_ms.len() {
+                    tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
+                }
+            }
+        }
+    }
+    RecoveryContextFetch::Unreachable
+}
+
+async fn scan_persisted_session_summaries(
+    ws_dir: &Path,
+    active_item_id: Option<&str>,
+) -> BTreeMap<String, HostedSessionSummary> {
+    let mut map = BTreeMap::new();
+    let sessions_dir = ws_dir.join(".taskflow").join("sessions");
+    let Ok(mut entries) = tokio::fs::read_dir(&sessions_dir).await else {
+        return map;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".meta.json"))
+        {
+            if let Ok(raw) = tokio::fs::read_to_string(&path).await {
+                if let Ok(meta) = serde_json::from_str::<PersistedSessionMeta>(&raw) {
+                    map.insert(
+                        meta.session_key.clone(),
+                        HostedSessionSummary {
+                            session_key: meta.session_key,
+                            agent_profile: meta.agent_profile,
+                            acp_session_id: Some(meta.acp_session_id),
+                            status: "IDLE".to_string(),
+                            turn_count: meta.turn_count,
+                            active_item_id: active_item_id.map(str::to_string),
+                            last_activity_at: meta.updated_at,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    map
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn recover_workspace_after_restart(
     workspaces: &WorkspaceMap,
@@ -2741,24 +3045,19 @@ async fn recover_workspace_after_restart(
 ) {
     // Query Control internal recovery-context (protected by X-TaskFlow-Cluster-Token)
     // so stale epochs are discarded and fresh git_repo_url + scoped_git_token are supplied.
-    let rec_url = format!(
-        "{}/internal/v1/workspaces/{}/recovery-context?node_id={}",
-        config.control_url.trim_end_matches('/'),
-        rec.workspace_id,
-        config.node_id
-    );
-    let mut builder = http.get(&rec_url);
-    if !config.cluster_token.is_empty() {
-        builder = builder.header("X-TaskFlow-Cluster-Token", &config.cluster_token);
-    }
     let mut confirmed_by_control = false;
     let mut control_status: Option<WorkspaceStatus> = None;
     let mut recovered_git_url = String::new();
     let mut recovered_git_ref = "main".to_string();
     let mut recovered_git_token: Option<String> = None;
+    let mut recovered_workspace_name: Option<String> = None;
+    let mut recovered_head_commit_sha: Option<String> = None;
+    let mut recovered_context_revision: Option<i64> = None;
+    let mut recovered_active_task: Option<WorkTask> = None;
+    let mut recovered_active_item: Option<TaskItem> = None;
 
-    if let Ok(resp) = builder.send().await {
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+    match fetch_recovery_context_with_retry(http, config, &rec.workspace_id).await {
+        RecoveryContextFetch::NotFound => {
             tracing::warn!(
                 workspace_id = %rec.workspace_id,
                 "discarding recovery: workspace no longer exists on control"
@@ -2766,41 +3065,65 @@ async fn recover_workspace_after_restart(
             remove_runtime_state_file(ws_dir).await;
             return;
         }
-        if resp.status().is_success() {
-            if let Ok(ctx_resp) = resp.json::<WorkspaceRecoveryContextResponse>().await {
-                if ctx_resp.assigned_node_id.as_deref() != Some(config.node_id.as_str())
-                    || ctx_resp.current_epoch != rec.epoch
-                {
-                    tracing::warn!(
-                        workspace_id = %rec.workspace_id,
-                        local_epoch = rec.epoch,
-                        ctrl_epoch = ctx_resp.current_epoch,
-                        assigned = ?ctx_resp.assigned_node_id,
-                        "discarding stale runtime_state.json recovery after fencing/reassignment"
-                    );
-                    remove_runtime_state_file(ws_dir).await;
-                    return;
-                }
-                if matches!(
-                    ctx_resp.status,
-                    WorkspaceStatus::Completed
-                        | WorkspaceStatus::Paused
-                        | WorkspaceStatus::Unbound
-                        | WorkspaceStatus::Migrating
-                ) {
-                    tracing::info!(
-                        workspace_id = %rec.workspace_id,
-                        control_status = ?ctx_resp.status,
-                        "discarding recovery: workspace is already in non-active control status"
-                    );
-                    remove_runtime_state_file(ws_dir).await;
-                    return;
-                }
-                confirmed_by_control = true;
-                control_status = Some(ctx_resp.status);
-                recovered_git_url = ctx_resp.git_repo_url;
-                recovered_git_ref = ctx_resp.git_base_ref;
-                recovered_git_token = ctx_resp.scoped_git_token;
+        RecoveryContextFetch::Ok(ctx_resp) => {
+            let ctx_resp = *ctx_resp;
+            if ctx_resp.assigned_node_id.as_deref() != Some(config.node_id.as_str())
+                || ctx_resp.current_epoch != rec.epoch
+            {
+                tracing::warn!(
+                    workspace_id = %rec.workspace_id,
+                    local_epoch = rec.epoch,
+                    ctrl_epoch = ctx_resp.current_epoch,
+                    assigned = ?ctx_resp.assigned_node_id,
+                    "discarding stale runtime_state.json recovery after fencing/reassignment"
+                );
+                remove_runtime_state_file(ws_dir).await;
+                return;
+            }
+            if matches!(
+                ctx_resp.status,
+                WorkspaceStatus::Completed
+                    | WorkspaceStatus::Paused
+                    | WorkspaceStatus::Unbound
+                    | WorkspaceStatus::Migrating
+            ) {
+                tracing::info!(
+                    workspace_id = %rec.workspace_id,
+                    control_status = ?ctx_resp.status,
+                    "discarding recovery: workspace is already in non-active control status"
+                );
+                remove_runtime_state_file(ws_dir).await;
+                return;
+            }
+            confirmed_by_control = true;
+            control_status = Some(ctx_resp.status);
+            recovered_git_url = ctx_resp.git_repo_url;
+            recovered_git_ref = ctx_resp.git_base_ref;
+            recovered_git_token = ctx_resp.scoped_git_token;
+            recovered_workspace_name = ctx_resp.workspace_name;
+            recovered_head_commit_sha = ctx_resp.head_commit_sha;
+            recovered_context_revision = Some(ctx_resp.context_revision);
+            recovered_active_task = ctx_resp.active_task;
+            recovered_active_item = ctx_resp.active_item;
+        }
+        RecoveryContextFetch::Unreachable => {}
+    }
+
+    let local_head = git_lease.read_head_sha(ws_dir).await;
+    if confirmed_by_control {
+        if let Some(exp_head) = recovered_head_commit_sha
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            if local_head.as_deref() != Some(exp_head) {
+                tracing::warn!(
+                    workspace_id = %rec.workspace_id,
+                    local_head = ?local_head,
+                    control_head = %exp_head,
+                    "discarding warm reattach due to git HEAD mismatch; falling back to lazy reactivation"
+                );
+                remove_runtime_state_file(ws_dir).await;
+                return;
             }
         }
     }
@@ -2825,11 +3148,17 @@ async fn recover_workspace_after_restart(
         && (rec.active_item_id.is_none() || is_idle_acp)
         && rec.status == WorkspaceStatus::Idle
         && (control_status == Some(WorkspaceStatus::Idle) || !confirmed_by_control);
+    let keep_blocked = !auto_resume
+        && !keep_idle
+        && rec.status == WorkspaceStatus::Blocked
+        && (control_status == Some(WorkspaceStatus::Blocked) || !confirmed_by_control);
 
     let initial_status = if auto_resume {
         WorkspaceStatus::Active
     } else if keep_idle {
         WorkspaceStatus::Idle
+    } else if keep_blocked {
+        WorkspaceStatus::Blocked
     } else {
         WorkspaceStatus::Paused
     };
@@ -2842,15 +3171,30 @@ async fn recover_workspace_after_restart(
         ring.lock()
             .unwrap()
             .push_system_note("re-attached idle workspace after node restart");
+    } else if keep_blocked {
+        ring.lock()
+            .unwrap()
+            .push_system_note("re-attached blocked workspace after node restart");
     } else {
         ring.lock().unwrap().push_system_note(
             "recovered non-resumable/PTY workspace to PAUSED after node restart; awaiting operator confirmation",
         );
     }
 
+    let session_summaries = scan_persisted_session_summaries(
+        ws_dir,
+        recovered_active_item
+            .as_ref()
+            .map(|i| i.item_id.as_str())
+            .or(rec.active_item_id.as_deref()),
+    )
+    .await;
+
     let rt = Arc::new(Mutex::new(HostedWorkspaceRuntime {
         workspace_id: rec.workspace_id.clone(),
-        name: rec.workspace_id.clone(),
+        name: recovered_workspace_name
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| rec.workspace_id.clone()),
         common_goal: ctx_file
             .as_ref()
             .map(|c| c.common_goal.clone())
@@ -2867,10 +3211,12 @@ async fn recover_workspace_after_restart(
         git_base_ref: recovered_git_ref,
         scoped_git_token: recovered_git_token,
         workspace_dir: ws_dir.to_path_buf(),
-        context_revision: ctx_file.as_ref().map(|c| c.context_revision).unwrap_or(0),
+        context_revision: recovered_context_revision
+            .unwrap_or(0)
+            .max(ctx_file.as_ref().map(|c| c.context_revision).unwrap_or(0)),
         status: initial_status,
-        active_task: None,
-        active_item: None,
+        active_task: recovered_active_task,
+        active_item: recovered_active_item,
         active_stage_name: ctx_file
             .as_ref()
             .and_then(|c| c.active_execution.as_ref())
@@ -2891,14 +3237,14 @@ async fn recover_workspace_after_restart(
             .unwrap_or_default(),
         pending_interaction: None,
         items_runtime_summary: BTreeMap::new(),
-        local_head_sha: None,
+        local_head_sha: local_head,
         attempt_counter: 0,
         last_activity_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         ring,
         dedup_keys: VecDeque::new(),
         active_run: None,
         sessions: HashMap::new(),
-        session_summaries: BTreeMap::new(),
+        session_summaries,
         active_acp_turn: None,
         pending_acp_permissions: HashMap::new(),
         last_ipc_outcome: None,
@@ -2969,6 +3315,7 @@ async fn recover_workspace_after_restart(
             .await;
         }
     } else if !keep_idle
+        && !keep_blocked
         && (confirmed_by_control
             || rec.active_item_id.is_some()
             || matches!(

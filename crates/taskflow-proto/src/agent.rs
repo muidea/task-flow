@@ -169,4 +169,14 @@ pub struct WorkspaceRecoveryContextResponse {
     pub git_repo_url: String,
     pub git_base_ref: String,
     pub scoped_git_token: Option<String>,
+    #[serde(default)]
+    pub workspace_name: Option<String>,
+    #[serde(default)]
+    pub head_commit_sha: Option<String>,
+    #[serde(default)]
+    pub context_revision: i64,
+    #[serde(default)]
+    pub active_task: Option<WorkTask>,
+    #[serde(default)]
+    pub active_item: Option<TaskItem>,
 }
