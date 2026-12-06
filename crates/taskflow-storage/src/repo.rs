@@ -1056,6 +1056,31 @@ impl TaskFlowRepo {
                 fenced_workspace_ids.push(report.workspace_id.clone());
                 continue;
             }
+
+            if status == "ACTIVE"
+                && matches!(
+                    report.status,
+                    WorkspaceStatus::Blocked | WorkspaceStatus::Idle
+                )
+                && !report.has_active_execution
+            {
+                let has_inflight_migration: Option<(i64,)> = sqlx::query_as(
+                    r#"
+                    SELECT 1 FROM migration_orders
+                    WHERE workspace_id = ?
+                      AND phase IN ('PRE_FETCHING', 'QUIESCING_SOURCE', 'ACTIVATING_TARGET')
+                    LIMIT 1
+                    "#,
+                )
+                .bind(&report.workspace_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                if has_inflight_migration.is_none() {
+                    self.recompute_rollup_tx(&mut tx, &report.workspace_id)
+                        .await?;
+                }
+            }
         }
 
         tx.commit().await.map_err(db_err)?;
@@ -3197,19 +3222,10 @@ impl TaskFlowRepo {
                     .any(|i| i.status == TaskItemStatus::AwaitingInput)
                 {
                     WorkspaceStatus::AwaitingInput
-                } else if items.iter().any(|i| i.status == TaskItemStatus::Failed)
-                    && !items.iter().any(|i| {
-                        matches!(
-                            i.status,
-                            TaskItemStatus::Running
-                                | TaskItemStatus::Pending
-                                | TaskItemStatus::Ready
-                        )
-                    })
-                {
-                    WorkspaceStatus::Blocked
                 } else if items.iter().any(|i| i.status == TaskItemStatus::Running) {
                     WorkspaceStatus::Active
+                } else if items.iter().any(|i| i.status == TaskItemStatus::Failed) {
+                    WorkspaceStatus::Blocked
                 } else if assigned_node_id.is_some()
                     && (items.is_empty()
                         || items
@@ -3226,7 +3242,7 @@ impl TaskFlowRepo {
                         WorkspaceStatus::Completed
                     }
                 } else if assigned_node_id.is_some() {
-                    if cur == WorkspaceStatus::Completed {
+                    if matches!(cur, WorkspaceStatus::Completed | WorkspaceStatus::Blocked) {
                         WorkspaceStatus::Idle
                     } else {
                         cur

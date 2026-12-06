@@ -2310,3 +2310,194 @@ async fn node_view_distinguishes_hosted_vs_busy_workspaces() {
     assert_eq!(v1.hosted_workspace_count, 2);
     assert_eq!(v1.busy_workspace_count, 1);
 }
+
+#[tokio::test]
+async fn failed_item_with_ready_sibling_rolls_up_to_blocked_and_heartbeat_heals_stale_active() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-heal".into()),
+        name: "Heal Test Node".into(),
+        endpoint: "http://127.0.0.1:9299".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["acp:agy".into()],
+        max_slots: 8,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo {
+            os_family: "linux".into(),
+            ..Default::default()
+        }),
+    })
+    .await
+    .unwrap();
+
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-HEAL-BLK".into()),
+                name: "Blocked Heal WS".into(),
+                owner_group: "dev".into(),
+                common_goal: "Verify Blocked rollup with coexisting Ready ACP item".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 500,
+                affinity_tags: vec![],
+                assigned_node_id: Some("n-heal".into()),
+                work_dir: None,
+                seed_files: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let t_pty = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "Pty Task".into(),
+                goal_description: "Run command".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let i_pty = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &t_pty.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "Adhoc PTY".into(),
+                exec_type: "PTY".into(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: None,
+                exec_command: "bash -l".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: false,
+                cross_platform: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Coexisting READY ACP item (same combination as WS-20261205-077CC1)
+    let _ = repo
+        .ensure_session_turn_item(
+            &ws.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "idle ready acp",
+        )
+        .await
+        .unwrap();
+
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-heal".into()),
+                mode: MigrationMode::ColdTakeover,
+                operator: "test".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord.order_id,
+            Some("n-heal"),
+            WorkspaceStatus::Active,
+        )
+        .await
+        .unwrap();
+    let tok = ws.instance_token.clone().unwrap();
+
+    // Reporting i_pty as FAILED must roll up workspace status to BLOCKED even though ACP item is READY.
+    let ws_after_fail = repo
+        .report_workspace_status(
+            &ws.workspace_id,
+            ReportWorkspaceStatusRequest {
+                epoch: ws.current_epoch,
+                instance_token: tok.clone(),
+                status: Some(WorkspaceStatus::Active),
+                active_task_id: Some(t_pty.task_id.clone()),
+                active_item_id: Some(i_pty.item_id.clone()),
+                item_status: Some(TaskItemStatus::Failed),
+                item_progress_pct: Some(0),
+                pending_interaction: None,
+                clear_pending_interaction: false,
+                last_error: Some("exit code 1".into()),
+                disk_quota_exceeded: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws_after_fail.status, WorkspaceStatus::Blocked);
+    assert_eq!(
+        repo.get_node("n-heal").await.unwrap().busy_workspace_count,
+        0
+    );
+
+    // Simulate a legacy drifted DB row stuck in ACTIVE while agent reports BLOCKED (has_active_execution=false).
+    repo.set_workspace_status(&ws.workspace_id, WorkspaceStatus::Active, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.get_node("n-heal").await.unwrap().busy_workspace_count,
+        1
+    );
+
+    repo.record_heartbeat(
+        "n-heal",
+        NodeHeartbeatRequest {
+            report_seq: 1,
+            cpu_usage_pct: 5.0,
+            mem_usage_pct: 20.0,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            hosted_workspaces: vec![HostedWorkspaceReport {
+                workspace_id: ws.workspace_id.clone(),
+                epoch: ws.current_epoch,
+                instance_token: tok,
+                status: WorkspaceStatus::Blocked,
+                active_item_id: Some(i_pty.item_id.clone()),
+                local_context_revision: 0,
+                local_head_sha: None,
+                has_active_execution: false,
+            }],
+            host_info: None,
+        },
+    )
+    .await
+    .unwrap();
+    let ws_healed = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(ws_healed.status, WorkspaceStatus::Blocked);
+    assert_eq!(
+        repo.get_node("n-heal").await.unwrap().busy_workspace_count,
+        0
+    );
+
+    // Retrying the failed item clears the failure and transitions BLOCKED -> IDLE (ready for dispatch).
+    repo.apply_task_item_action(&i_pty.item_id, TaskItemAction::Retry, Some("retry"))
+        .await
+        .unwrap();
+    let ws_retried = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(ws_retried.status, WorkspaceStatus::Idle);
+}
