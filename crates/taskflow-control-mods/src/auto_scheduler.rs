@@ -255,6 +255,7 @@ impl SerialHandler for AutoSchedulerHandler {
                                     reason: "initial workspace scheduling".into(),
                                     force_takeover: false,
                                 },
+                                preferred_item_id: None,
                             },
                             MessageOptions {
                                 lane_key: Some(ws.workspace_id),
@@ -346,6 +347,7 @@ impl SerialHandler for AutoSchedulerHandler {
                                                 ),
                                                 force_takeover: true,
                                             },
+                                            preferred_item_id: None,
                                         },
                                         MessageOptions {
                                             lane_key: Some(ws.workspace_id.clone()),

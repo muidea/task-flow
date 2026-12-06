@@ -2594,6 +2594,14 @@ impl TaskFlowRepo {
         &self,
         workspace_id: &str,
     ) -> TaskFlowResult<Option<(WorkTask, TaskItem)>> {
+        self.next_runnable_item_preferring(workspace_id, None).await
+    }
+
+    pub async fn next_runnable_item_preferring(
+        &self,
+        workspace_id: &str,
+        preferred_item_id: Option<&str>,
+    ) -> TaskFlowResult<Option<(WorkTask, TaskItem)>> {
         let items = self.list_workspace_items(workspace_id).await?;
         let active_exists = items.iter().any(|it| {
             matches!(
@@ -2612,6 +2620,20 @@ impl TaskFlowRepo {
             .filter(|it| it.status.is_satisfied_dependency())
             .map(|it| it.item_id.as_str())
             .collect();
+
+        if let Some(pref_id) = preferred_item_id {
+            if let Some(item) = items.iter().find(|it| it.item_id == pref_id) {
+                if matches!(item.status, TaskItemStatus::Pending | TaskItemStatus::Ready)
+                    && item
+                        .depends_on
+                        .iter()
+                        .all(|dep| satisfied.contains(dep.as_str()))
+                {
+                    let task = self.get_work_task(&item.task_id).await?;
+                    return Ok(Some((task, item.clone())));
+                }
+            }
+        }
 
         for item in &items {
             if matches!(item.status, TaskItemStatus::Pending | TaskItemStatus::Ready)
@@ -2682,47 +2704,8 @@ impl TaskFlowRepo {
             .map(TaskItemRow::into_model)
             .collect::<TaskFlowResult<Vec<_>>>()?;
 
-        for it in &existing_items {
-            if matches!(
-                it.status,
-                TaskItemStatus::Running | TaskItemStatus::AwaitingInput
-            ) {
-                return Err(TaskFlowError::Conflict(format!(
-                    "workspace {workspace_id} already has active item {} in {:?}",
-                    it.item_id, it.status
-                )));
-            }
-            if it.status == TaskItemStatus::SessionIdle {
-                let it_key = it
-                    .acp_driver_config()
-                    .and_then(|c| c.session_key)
-                    .unwrap_or_else(|| "main".to_string());
-                if it_key == clean_key {
-                    let t_row: Option<WorkTaskRow> = sqlx::query_as(
-                        r#"
-                        SELECT task_id, workspace_id, seq_order, name, goal_description,
-                               priority, status, progress_pct, task_params_json,
-                               created_at, updated_at, completed_at
-                        FROM work_tasks
-                        WHERE task_id = ?
-                        "#,
-                    )
-                    .bind(&it.task_id)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(db_err)?;
-                    let task = t_row
-                        .ok_or_else(|| {
-                            TaskFlowError::NotFound(format!("work_task {} not found", it.task_id))
-                        })?
-                        .into_model()?;
-                    tx.commit().await.map_err(db_err)?;
-                    return Ok((task, it.clone(), true));
-                }
-            }
-        }
-
-        // Reuse or create the default persistent-session WorkTask on this workspace.
+        // Locate the workspace's default persistent-session WorkTask upfront so we only reuse
+        // queued `MultiTurn` items created under `"ACP 常会话任务"`, never user DAG items.
         let existing_task: Option<WorkTaskRow> = sqlx::query_as(
             r#"
             SELECT task_id, workspace_id, seq_order, name, goal_description,
@@ -2738,8 +2721,94 @@ impl TaskFlowRepo {
         .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?;
+        let existing_session_task_id = existing_task.as_ref().map(|r| r.task_id.as_str());
+
+        let mut session_idle_match: Option<&TaskItem> = None;
+        let mut pending_ready_match: Option<&TaskItem> = None;
+        for it in &existing_items {
+            if matches!(
+                it.status,
+                TaskItemStatus::Running | TaskItemStatus::AwaitingInput
+            ) {
+                return Err(TaskFlowError::Conflict(format!(
+                    "workspace {workspace_id} already has active item {} in {:?}",
+                    it.item_id, it.status
+                )));
+            }
+            if it.driver_mode == ExecutionDriverMode::AcpAgent {
+                let acp_cfg = it.acp_driver_config();
+                let it_key = acp_cfg
+                    .as_ref()
+                    .and_then(|c| c.session_key.as_deref())
+                    .unwrap_or("main");
+                if it_key == clean_key {
+                    if it.status == TaskItemStatus::SessionIdle && session_idle_match.is_none() {
+                        session_idle_match = Some(it);
+                    } else if matches!(it.status, TaskItemStatus::Pending | TaskItemStatus::Ready)
+                        && it.depends_on.is_empty()
+                        && existing_session_task_id == Some(it.task_id.as_str())
+                        && acp_cfg
+                            .as_ref()
+                            .is_some_and(|c| c.session_mode == SessionMode::MultiTurn)
+                        && pending_ready_match.is_none()
+                    {
+                        pending_ready_match = Some(it);
+                    }
+                }
+            }
+        }
+
+        if let Some(it) = session_idle_match {
+            let t_row: Option<WorkTaskRow> = sqlx::query_as(
+                r#"
+                SELECT task_id, workspace_id, seq_order, name, goal_description,
+                       priority, status, progress_pct, task_params_json,
+                       created_at, updated_at, completed_at
+                FROM work_tasks
+                WHERE task_id = ?
+                "#,
+            )
+            .bind(&it.task_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            let task = t_row
+                .ok_or_else(|| {
+                    TaskFlowError::NotFound(format!("work_task {} not found", it.task_id))
+                })?
+                .into_model()?;
+            tx.commit().await.map_err(db_err)?;
+            return Ok((task, it.clone(), true));
+        }
 
         let now = now_utc_str();
+        if let Some(it) = pending_ready_match {
+            let mut cfg = it.acp_driver_config().unwrap_or_default();
+            cfg.agent_profile = clean_profile;
+            cfg.session_key = Some(clean_key);
+            cfg.permission_mode = permission_mode;
+            cfg.prompt = prompt_trimmed.to_string();
+            let cfg_json = serde_json::to_string(&cfg).map_err(|e| {
+                TaskFlowError::Internal(format!("serialize ACP driver_config failed: {e}"))
+            })?;
+            sqlx::query(
+                "UPDATE task_items SET driver_config_json = ?, exec_command = ?, updated_at = ? WHERE item_id = ?",
+            )
+            .bind(&cfg_json)
+            .bind(prompt_trimmed)
+            .bind(&now)
+            .bind(&it.item_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            self.recompute_rollup_tx(&mut tx, workspace_id).await?;
+            tx.commit().await.map_err(db_err)?;
+
+            let task = self.get_work_task(&it.task_id).await?;
+            let updated_item = self.get_task_item(&it.item_id).await?;
+            return Ok((task, updated_item, false));
+        }
+
         let task_id = if let Some(row) = existing_task {
             row.task_id
         } else {

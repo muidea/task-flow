@@ -3752,3 +3752,396 @@ MOCK_ACP_NODE = "node-b"
         .shutdown_checked(ShutdownOptions::default())
         .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_paused_workspace_acp_turn_preferred_over_ready_pty_and_sync_error() {
+    use taskflow_proto::{
+        SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse, WorkspaceAction,
+        WorkspaceActionRequest, WorkspaceSessionHistoryResponse,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let ctrl_root = tmp.path().join("control");
+    let ws_a = tmp.path().join("ws-a");
+    let scratch_a = tmp.path().join("scratch-a");
+    std::fs::create_dir_all(&ctrl_root).unwrap();
+    std::fs::create_dir_all(&ws_a).unwrap();
+    std::fs::create_dir_all(&scratch_a).unwrap();
+
+    let mock_script = tmp.path().join("mock_acp_pref.py");
+    std::fs::write(
+        &mock_script,
+        r#"import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+sessions = {}
+seq = 0
+for raw in iter(sys.stdin.readline, ""):
+    raw = raw.strip()
+    if not raw:
+        continue
+    req = json.loads(raw)
+    method = req.get("method")
+    rid = req.get("id")
+    params = req.get("params", {})
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "mock-acp-pref", "version": "1.0.0"},
+                "agentCapabilities": {"loadSession": False}
+            }
+        })
+    elif method == "session/new":
+        seq += 1
+        sid = f"pref-sess-{seq}"
+        sessions[sid] = True
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        prompt_items = params.get("prompt", [])
+        text = prompt_items[0].get("text", "") if prompt_items else ""
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"ECHO:{text}"}}
+            }
+        })
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#,
+    )
+    .unwrap();
+
+    let script_toml_path = toml_path(&mock_script);
+    let profiles_a = format!(
+        r#"
+[[modules.session-supervisor.config.agent_profiles]]
+id = "mock-acp"
+name = "Mock ACP Agent"
+command = "python3"
+args = ["-u", "{script_toml_path}"]
+default_permission_mode = "AUTO_IN_WORKSPACE"
+"#
+    );
+
+    let admin_tok = "acp-pref-admin";
+    let (ctrl_handle, ctrl_url) = start_control(&ctrl_root, Some(admin_tok), None).await;
+    let (agent_a, _url_a) = start_agent_with_acp(
+        "node-a",
+        &ws_a,
+        &scratch_a,
+        &ctrl_url,
+        None,
+        false,
+        &profiles_a,
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_nodes_healthy(&client, &ctrl_url, Some(admin_tok), &["node-a"]).await;
+
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(admin_tok)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "Paused ACP Preferred Over PTY E2E".into(),
+            owner_group: "qa".into(),
+            common_goal: "Ensure preferred_item_id and sync error propagation work".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            assigned_node_id: Some("node-a".into()),
+            work_dir: None,
+            seed_files: vec![],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Wait for empty workspace to dispatch & settle in IDLE before pausing.
+    let mut ready_to_pause = false;
+    for _ in 0..80 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.workspace.status == WorkspaceStatus::Idle {
+            ready_to_pause = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ready_to_pause, "workspace must become IDLE");
+
+    // Pause workspace before creating an idle-leftover READY PTY item.
+    let pause_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/actions",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&WorkspaceActionRequest {
+            action: WorkspaceAction::Pause,
+            expected_version: None,
+            reason: Some("pause before leftover pty".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(pause_resp.status().is_success());
+
+    let mut paused_ok = false;
+    for _ in 0..40 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.workspace.status == WorkspaceStatus::Paused && d.workspace.context_revision >= 1 {
+            paused_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        paused_ok,
+        "workspace must be PAUSED & quiesced before adding leftover PTY"
+    );
+
+    let task1: WorkTask = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&CreateWorkTaskRequest {
+            task_id: None,
+            seq_order: Some(1),
+            name: "Initial workflow".into(),
+            goal_description: "Seed READY PTY item ahead of ACP turn".into(),
+            priority: TaskPriority::P1,
+            task_params: json!({}),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let pty_leftover: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws.workspace_id, task1.task_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(1),
+            depends_on: vec![],
+            name: "按需终端: leftover".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
+            exec_command: "echo SHOULD_NOT_PREEMPT && sleep 10".into(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pty_leftover.status, TaskItemStatus::Ready);
+
+    // Submitting an ACP turn on the PAUSED workspace must activate the ACP turn item directly,
+    // without being preempted by `pty_leftover`.
+    let t_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "TURN_OVER_READY_PTY".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("mock-acp".into()),
+            permission_mode: None,
+            target_node_id: None,
+            idempotency_key: Some("turn-over-pty-1".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    let t_st = t_resp.status();
+    let t_body = t_resp.text().await.unwrap();
+    assert!(t_st.is_success(), "POST /turns failed ({t_st}): {t_body}");
+    let t_out: SubmitWorkspaceTurnResponse = serde_json::from_str(&t_body).unwrap();
+
+    let mut acp_done = false;
+    for _ in 0..100 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let acp_idle = d
+            .items
+            .iter()
+            .any(|i| i.item_id == t_out.item_id && i.status == TaskItemStatus::SessionIdle);
+        let pty_still_ready = d
+            .items
+            .iter()
+            .any(|i| i.item_id == pty_leftover.item_id && i.status == TaskItemStatus::Ready);
+        if acp_idle && pty_still_ready {
+            acp_done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        acp_done,
+        "ACP turn item must run and reach SESSION_IDLE while earlier READY PTY stays READY"
+    );
+
+    let hist: WorkspaceSessionHistoryResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/sessions/main/history",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        hist.events
+            .iter()
+            .any(|e| e.payload.to_string().contains("ECHO:TURN_OVER_READY_PTY")),
+        "session history must contain ECHO:TURN_OVER_READY_PTY: {:?}",
+        hist.events
+    );
+
+    // Pause workspace again, shut down agent_a so Resume fails, and verify POST /turns
+    // synchronously returns a non-2xx error and rolls back workspace to PAUSED with last_error.
+    let pause2 = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/actions",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&WorkspaceActionRequest {
+            action: WorkspaceAction::Pause,
+            expected_version: None,
+            reason: Some("pause before agent offline error test".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(pause2.status().is_success());
+
+    let mut paused2_ok = false;
+    for _ in 0..40 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.workspace.status == WorkspaceStatus::Paused && d.workspace.context_revision >= 2 {
+            paused2_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        paused2_ok,
+        "workspace must reach PAUSED & quiesced before shutting down agent"
+    );
+
+    let _ = agent_a.shutdown_checked(ShutdownOptions::default()).await;
+
+    let fail_turn_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "SHOULD_FAIL_SYNC".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("mock-acp".into()),
+            permission_mode: None,
+            target_node_id: None,
+            idempotency_key: Some("turn-fail-sync-1".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        fail_turn_resp.status(),
+        reqwest::StatusCode::CONFLICT,
+        "failed Resume reactivation during POST /turns must return 409 instead of fake 200 OK"
+    );
+
+    let detail_after: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail_after.workspace.status, WorkspaceStatus::Paused);
+    assert!(
+        detail_after
+            .workspace
+            .last_error
+            .as_deref()
+            .is_some_and(|e| !e.is_empty()),
+        "workspace last_error must be populated on failed Resume"
+    );
+
+    let _ = ctrl_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await;
+}

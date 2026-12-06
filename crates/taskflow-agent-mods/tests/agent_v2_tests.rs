@@ -842,3 +842,161 @@ fn workspace_path_contained_sandbox_rules() {
         );
     }
 }
+
+#[tokio::test]
+async fn activate_workspace_accepts_legacy_two_line_gitignore_without_digest_mismatch() {
+    use std::collections::BTreeMap;
+    use std::process::Command as StdCommand;
+    use taskflow_proto::{
+        ActivateWorkspaceRequest, MigrationMode, WorkspaceContextFile, WorkspaceRuntimeSpec,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bare_repo = tmp.path().join("remote.git");
+    let seed_repo = tmp.path().join("seed");
+    let agent_root = tmp.path().join("agent_root");
+
+    assert!(
+        StdCommand::new("git")
+            .args(["init", "--bare"])
+            .arg(&bare_repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        StdCommand::new("git")
+            .args(["clone"])
+            .arg(&bare_repo)
+            .arg(&seed_repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        StdCommand::new("git")
+            .current_dir(&seed_repo)
+            .args(["config", "user.name", "Test"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        StdCommand::new("git")
+            .current_dir(&seed_repo)
+            .args(["config", "user.email", "test@localhost"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        StdCommand::new("git")
+            .current_dir(&seed_repo)
+            .args(["checkout", "-b", "ws/WS-LEGACY-01/epoch-3"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // Legacy 2-line .gitignore without `tmp/`.
+    fs::write(
+        seed_repo.join(".gitignore"),
+        ".taskflow/runtime_state.json\n.taskflow/runtime_epoch\n",
+    )
+    .unwrap();
+    fs::create_dir_all(seed_repo.join(".taskflow")).unwrap();
+    let ctx = WorkspaceContextFile {
+        schema_version: "2.0".into(),
+        workspace_id: "WS-LEGACY-01".into(),
+        epoch: 3,
+        context_revision: 2,
+        common_goal: "Verify legacy digest compatibility".into(),
+        retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+        shared_facts: serde_json::json!({}),
+        completed_task_refs: BTreeMap::new(),
+        active_execution: None,
+        retained_files_hashes: BTreeMap::new(),
+        updated_at: "2026-12-05T12:40:36Z".into(),
+    };
+    fs::write(
+        seed_repo.join(".taskflow/context.json"),
+        serde_json::to_vec_pretty(&ctx).unwrap(),
+    )
+    .unwrap();
+    let expected_digest = compute_context_digest(&seed_repo).unwrap();
+
+    assert!(
+        StdCommand::new("git")
+            .current_dir(&seed_repo)
+            .args(["add", "-A"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        StdCommand::new("git")
+            .current_dir(&seed_repo)
+            .args(["commit", "-m", "legacy checkpoint"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let head_sha = String::from_utf8(
+        StdCommand::new("git")
+            .current_dir(&seed_repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    assert!(
+        StdCommand::new("git")
+            .current_dir(&seed_repo)
+            .args(["push", "origin", "HEAD:refs/heads/ws/WS-LEGACY-01/epoch-3"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let git_svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+        workspace_root: agent_root.to_string_lossy().to_string(),
+        scratch_root: None,
+        git_user_name: "Test".into(),
+        git_user_email: "test@localhost".into(),
+    });
+    let req = ActivateWorkspaceRequest {
+        workspace_id: "WS-LEGACY-01".into(),
+        new_epoch: 3,
+        instance_token: "tok-legacy".into(),
+        checkout_sha: Some(head_sha.clone()),
+        expected_context_revision: Some(2),
+        expected_context_digest: Some(expected_digest.clone()),
+        source_branch: Some("ws/WS-LEGACY-01/epoch-3".into()),
+        mode: MigrationMode::LiveCheckpoint,
+        runtime_spec: WorkspaceRuntimeSpec {
+            name: "Legacy WS".into(),
+            work_dir: Some("WS-LEGACY-01".into()),
+            common_goal: "Verify legacy digest compatibility".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_repo_url: bare_repo.to_string_lossy().to_string(),
+            git_base_ref: "main".into(),
+            disk_quota_mb: 1024,
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            active_task: None,
+            active_item: None,
+            completed_task_refs: BTreeMap::new(),
+        },
+        scoped_git_token: None,
+    };
+
+    let out = git_svc.activate_workspace(&req).await.unwrap();
+    assert_eq!(out.checked_out_sha, head_sha);
+    assert_eq!(out.context_digest_sha256, expected_digest);
+    assert!(out.workspace_dir.join("tmp").is_dir());
+    let gi = fs::read_to_string(out.workspace_dir.join(".gitignore")).unwrap();
+    assert!(gi.lines().any(|l| l.trim() == "tmp/"));
+}

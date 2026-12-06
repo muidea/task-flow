@@ -780,7 +780,6 @@ impl GitWorkspaceService {
             }
         }
 
-        Self::ensure_workspace_layout(&dir).await?;
         Self::write_local_epoch_marker(&dir, req.new_epoch).await?;
 
         let has_head = self
@@ -788,6 +787,7 @@ impl GitWorkspaceService {
             .await
             .is_ok();
         if !has_head {
+            Self::ensure_workspace_layout(&dir).await?;
             let init_ctx = WorkspaceContextFile {
                 schema_version: "2.0".to_string(),
                 workspace_id: req.workspace_id.clone(),
@@ -865,6 +865,12 @@ impl GitWorkspaceService {
                     "context_digest_sha256 mismatch: expected {expected_digest}, got {computed_digest}"
                 )));
             }
+        }
+
+        if has_head {
+            // Upgrade workspace layout (e.g. `tmp/` dir and `.gitignore` entry) only after verifying
+            // the committed tree digest so legacy commits remain compatible during reactivation.
+            Self::ensure_workspace_layout(&dir).await?;
         }
 
         Ok(CheckoutWorkspaceOutput {

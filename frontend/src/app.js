@@ -1410,8 +1410,18 @@ function render() {
       state.liveConsole.wsStatus = curWs.status;
       state.liveConsole.epoch = curWs.current_epoch;
       state.liveConsole.activeItemId = curWs.active_item_id || state.liveConsole.activeItemId;
-      syncWorkspaceConsoleHeaderMeta();
-      renderWorkspaceConsoleControls();
+      const turnClosed = reconcileConsoleWorkspaceState(curWs);
+      syncLiveConsoleInteractiveState();
+      if (!state.liveConsole.interactive) {
+        disconnectConsoleSse();
+      }
+      if (turnClosed) {
+        renderConsoleOutput();
+      } else {
+        syncWorkspaceConsoleHeaderMeta();
+        renderWorkspaceConsoleControls();
+        renderConsoleBanner();
+      }
     }
   }
   bindDynamicDragAndDrop();
@@ -2445,14 +2455,29 @@ function ingestSessionUpdate(rec, opts = {}) {
   const payload = rec.payload || {};
 
   if (kind === 'USER_PROMPT') {
+    if (turn.optimisticFailed) {
+      turn.optimisticFailed = false;
+      turn.assistantText = '';
+      turn.completed = false;
+    }
     turn.userText = extractAcpText(payload) || turn.userText;
     turn.timestamp = rec.timestamp || turn.timestamp;
     if (!fromHistory && skey === lc.sessionKey && rec.seq > 0 && !turn.completed) {
       lc.turnStreaming = true;
     }
   } else if (kind === 'AGENT_THOUGHT_CHUNK') {
+    if (turn.optimisticFailed) {
+      turn.optimisticFailed = false;
+      turn.assistantText = '';
+      turn.completed = false;
+    }
     turn.thoughtText += extractAcpText(payload);
   } else if (kind === 'AGENT_MESSAGE_CHUNK') {
+    if (turn.optimisticFailed) {
+      turn.optimisticFailed = false;
+      turn.assistantText = '';
+      turn.completed = false;
+    }
     turn.assistantText += extractAcpText(payload);
   } else if (kind === 'PLAN') {
     if (Array.isArray(payload.entries)) {
@@ -2956,22 +2981,68 @@ function renderConsoleOutput() {
   renderToolsPane();
 }
 
+function reconcileConsoleWorkspaceState(curWs) {
+  const lc = state.liveConsole;
+  const st = curWs?.status || lc.wsStatus || '';
+  if (!['PAUSED', 'BLOCKED', 'COMPLETED', 'UNBOUND'].includes(st)) {
+    return false;
+  }
+  let changed = false;
+  if (lc.turnStreaming) {
+    lc.turnStreaming = false;
+    changed = true;
+  }
+  const b = ensureSessionBucket(lc.sessionKey);
+  const lastIdx = b.turnOrder.at(-1);
+  if (lastIdx && b.turns[lastIdx] && !b.turns[lastIdx].completed) {
+    const t = b.turns[lastIdx];
+    const hadNoAgentOutput =
+      !t.assistantText &&
+      !t.thoughtText &&
+      !(t.planEntries && t.planEntries.length) &&
+      !(t.execIds && t.execIds.length);
+    t.completed = true;
+    if (hadNoAgentOutput) {
+      const errTxt = String(curWs?.last_error || '').trim();
+      t.assistantText = errTxt
+        ? `**执行未启动或已中断**：\`${errTxt.replace(/`/g, "'")}\``
+        : '**工作区已暂停或中断，未能继续输出，请检查状态后重新发送指令。**';
+      t.optimisticFailed = true;
+    }
+    changed = true;
+  }
+  return changed;
+}
+
 function renderConsoleBanner() {
   const lc = state.liveConsole;
   const truncBanner = document.getElementById('wc-truncation-banner');
   if (!truncBanner) return;
-  if (!lc.interactive && lc.wsStatus && lc.wsStatus !== 'IDLE' && lc.wsStatus !== 'UNBOUND') {
+  const w = getConsoleWorkspace();
+  const st = w?.status || lc.wsStatus || '';
+  const wsErr = String(w?.last_error || '').trim();
+  const baseCls = 'px-4 py-2 border-b text-[11px] shrink-0';
+
+  if (wsErr && ['PAUSED', 'BLOCKED'].includes(st)) {
+    const stLabel = WS_STATUS_META[st]?.label || st;
+    truncBanner.className = `${baseCls} bg-rose-50 border-rose-200 text-rose-800`;
+    truncBanner.textContent = `当前工作区状态为「${stLabel}」· 最近错误：${wsErr}`;
+    truncBanner.classList.remove('hidden');
+  } else if (!lc.interactive && lc.wsStatus && lc.wsStatus !== 'IDLE' && lc.wsStatus !== 'UNBOUND') {
     const stLabel = WS_STATUS_META[lc.wsStatus]?.label || lc.wsStatus;
+    truncBanner.className = `${baseCls} bg-amber-50 border-amber-200 text-amber-900`;
     truncBanner.textContent = `当前工作区状态为「${stLabel}」，Agent 上暂无实时流（仍可在 ACP 对话区直接发送指令重新激活）。`;
     truncBanner.classList.remove('hidden');
   } else if (lc.truncationMsg) {
+    truncBanner.className = `${baseCls} bg-amber-50 border-amber-200 text-amber-900`;
     truncBanner.textContent = lc.truncationMsg;
     truncBanner.classList.remove('hidden');
   } else if (lc.oldestBufferedSeq > 1) {
+    truncBanner.className = `${baseCls} bg-amber-50 border-amber-200 text-amber-900`;
     truncBanner.textContent = `历史日志已截断：仅保留自 seq #${lc.oldestBufferedSeq} 起的近期缓冲（2MB 环形缓冲窗口）`;
     truncBanner.classList.remove('hidden');
   } else {
-    truncBanner.classList.add('hidden');
+    truncBanner.className = `hidden ${baseCls} bg-amber-50 border-amber-200 text-amber-900`;
   }
 }
 
@@ -3100,6 +3171,12 @@ function disconnectConsoleSse() {
 
 function scheduleConsoleReconnect(wsId, baseReason) {
   if (state.liveConsole.wsId !== wsId || !state.liveConsole.open) return;
+  const st = getConsoleWorkspace()?.status || state.liveConsole.wsStatus || '';
+  if (['PAUSED', 'COMPLETED', 'UNBOUND', 'MIGRATING'].includes(st)) {
+    disconnectConsoleSse();
+    syncLiveConsoleInteractiveState();
+    return;
+  }
   if (state.liveConsole.reconnectAttempts >= 5) {
     setSseBadge(`${baseReason} (请点击更多->重连)`, 'border-rose-200 bg-rose-50 text-rose-700');
     return;
@@ -3482,20 +3559,37 @@ async function submitAcpWorkspaceTurn(promptText) {
   lc.channel = 'acp';
   lc.turnStreaming = true;
   const bucket = ensureSessionBucket(lc.sessionKey);
-  const nextLocalTurn = (bucket.turnOrder.at(-1) || 0) + 1;
-  if (!bucket.turns[nextLocalTurn]) {
-    bucket.turns[nextLocalTurn] = {
-      turnIndex: nextLocalTurn,
-      userText: txt,
-      thoughtText: '',
-      assistantText: '',
-      planEntries: [],
-      execIds: [],
-      timestamp: new Date().toISOString(),
-      completed: false,
-      stopReason: '',
-    };
-    bucket.turnOrder.push(nextLocalTurn);
+  const lastIdx = bucket.turnOrder.at(-1);
+  const lastTurn = lastIdx ? bucket.turns[lastIdx] : null;
+  let nextLocalTurn;
+  if (lastTurn && lastTurn.optimisticFailed) {
+    nextLocalTurn = lastIdx;
+    lastTurn.userText = txt;
+    lastTurn.thoughtText = '';
+    lastTurn.assistantText = '';
+    lastTurn.planEntries = [];
+    lastTurn.execIds = [];
+    lastTurn.timestamp = new Date().toISOString();
+    lastTurn.completed = false;
+    lastTurn.stopReason = '';
+    lastTurn.optimisticFailed = false;
+  } else {
+    nextLocalTurn = (lastIdx || 0) + 1;
+    if (!bucket.turns[nextLocalTurn]) {
+      bucket.turns[nextLocalTurn] = {
+        turnIndex: nextLocalTurn,
+        userText: txt,
+        thoughtText: '',
+        assistantText: '',
+        planEntries: [],
+        execIds: [],
+        timestamp: new Date().toISOString(),
+        completed: false,
+        stopReason: '',
+        optimisticFailed: false,
+      };
+      bucket.turnOrder.push(nextLocalTurn);
+    }
   }
   renderConsoleOutput();
 
@@ -3516,6 +3610,16 @@ async function submitAcpWorkspaceTurn(promptText) {
     await Promise.all([refreshData(), api.getWorkspaceDetail(wsId).then(d => {
       if (state.liveConsole.wsId === wsId) state.liveConsole.detail = d;
     }).catch(() => {})]);
+    if (state.liveConsole.wsId !== wsId) return;
+    const curWs = getConsoleWorkspace();
+    if (curWs?.status) lc.wsStatus = curWs.status;
+    if (curWs && ['PAUSED', 'BLOCKED', 'COMPLETED', 'UNBOUND'].includes(curWs.status)) {
+      reconcileConsoleWorkspaceState(curWs);
+      syncLiveConsoleInteractiveState();
+      disconnectConsoleSse();
+      renderConsoleOutput();
+      return;
+    }
     if (!lc.sse) {
       await connectConsoleSse();
     } else {
@@ -3527,12 +3631,19 @@ async function submitAcpWorkspaceTurn(promptText) {
     const failedTurn = bucket.turns[nextLocalTurn];
     if (failedTurn) {
       failedTurn.completed = true;
+      failedTurn.optimisticFailed = true;
       if (!failedTurn.assistantText) {
-        failedTurn.assistantText = `**发送失败**：\`${err.message}\``;
+        failedTurn.assistantText = `**发送失败**：\`${String(err.message || err).replace(/`/g, "'")}\``;
       }
     }
     toast(`发送 ACP 对话失败: ${err.message}`, true);
-    renderConsoleOutput();
+    await refreshData().catch(() => {});
+    if (state.liveConsole.wsId === wsId) {
+      const curWs = getConsoleWorkspace();
+      if (curWs?.status) lc.wsStatus = curWs.status;
+      syncLiveConsoleInteractiveState();
+      renderConsoleOutput();
+    }
   }
 }
 

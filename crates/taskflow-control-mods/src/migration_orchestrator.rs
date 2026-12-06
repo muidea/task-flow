@@ -304,6 +304,7 @@ impl Module for MigrationOrchestratorModule {
                                 &ws,
                                 &active_ord,
                                 target_id,
+                                None,
                             )
                             .await;
                         } else {
@@ -363,6 +364,7 @@ impl SerialHandler for MigrationOrchestratorHandler {
                 let cfg = self.config.clone();
                 let order_clone = order.clone();
                 let force_takeover = msg.req.force_takeover;
+                let preferred_item_id = msg.preferred_item_id.clone();
                 let tasks = self.tasks.clone();
 
                 if let Err(err) = self.tasks.spawn(move |_cancel| async move {
@@ -375,6 +377,7 @@ impl SerialHandler for MigrationOrchestratorHandler {
                         cfg,
                         order_clone,
                         force_takeover,
+                        preferred_item_id,
                     )
                     .await;
                     Ok(())
@@ -466,6 +469,7 @@ async fn run_migration_workflow(
     config: MigrationOrchestratorConfig,
     order: MigrationOrder,
     force_takeover: bool,
+    preferred_item_id: Option<String>,
 ) {
     let Ok(lease) = repo_handle.acquire() else {
         return;
@@ -774,6 +778,7 @@ async fn run_migration_workflow(
         &ws_after,
         &updated_order,
         &target_id,
+        preferred_item_id.as_deref(),
     )
     .await;
 }
@@ -788,6 +793,7 @@ async fn activate_on_target(
     ws_after: &Workspace,
     updated_order: &MigrationOrder,
     target_id: &str,
+    preferred_item_id: Option<&str>,
 ) -> TaskFlowResult<()> {
     let lease = repo_handle
         .acquire()
@@ -842,7 +848,10 @@ async fn activate_on_target(
     )
     .await;
 
-    let (active_task, active_item) = match lease.next_runnable_item(&ws_after.workspace_id).await {
+    let (active_task, active_item) = match lease
+        .next_runnable_item_preferring(&ws_after.workspace_id, preferred_item_id)
+        .await
+    {
         Ok(Some((t, i))) => (Some(t), Some(i)),
         _ => (None, None),
     };

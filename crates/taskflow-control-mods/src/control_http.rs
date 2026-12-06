@@ -2015,6 +2015,7 @@ async fn post_workspace_action(
             WorkspaceActionMsg {
                 workspace_id: ws_id.clone(),
                 req,
+                preferred_item_id: None,
             },
             MessageOptions {
                 lane_key: Some(ws_id),
@@ -2023,7 +2024,7 @@ async fn post_workspace_action(
         )
         .map_err(map_hub_err)?;
     let reply = handle
-        .wait(Duration::from_secs(15))
+        .wait(Duration::from_secs(35))
         .await
         .map_err(map_hub_err)?;
     let ws: Workspace = decode_reply(reply)?;
@@ -2045,6 +2046,7 @@ async fn post_migrate_workspace(
             MigrationExecuteMsg {
                 workspace_id: ws_id.clone(),
                 req,
+                preferred_item_id: None,
             },
             MessageOptions {
                 lane_key: Some(ws_id),
@@ -2388,6 +2390,7 @@ async fn post_submit_workspace_turn(
                             reason: "submit ACP turn on target node".into(),
                             force_takeover: false,
                         },
+                        preferred_item_id: Some(updated_item.item_id.clone()),
                     },
                     MessageOptions {
                         lane_key: Some(ws_id.clone()),
@@ -2413,9 +2416,10 @@ async fn post_submit_workspace_turn(
                         workspace_id: ws_id.clone(),
                         req: WorkspaceActionRequest {
                             action,
-                            expected_version: Some(ws.version),
+                            expected_version: None,
                             reason: Some("submit ACP turn".into()),
                         },
+                        preferred_item_id: Some(updated_item.item_id.clone()),
                     },
                     MessageOptions {
                         lane_key: Some(ws_id.clone()),
@@ -2423,7 +2427,7 @@ async fn post_submit_workspace_turn(
                     },
                 )
                 .map_err(map_hub_err)?;
-            let reply = h.wait(Duration::from_secs(15)).await.map_err(map_hub_err)?;
+            let reply = h.wait(Duration::from_secs(35)).await.map_err(map_hub_err)?;
             let updated_ws: Workspace = decode_reply(reply)?;
             updated_ws.current_epoch
         };
@@ -2534,6 +2538,7 @@ async fn post_submit_workspace_turn(
             Destination::Component(ComponentRef::module("state-ledger")),
             WorkspaceDispatchNextMsg {
                 workspace_id: ws_id.clone(),
+                preferred_item_id: Some(item.item_id.clone()),
             },
             MessageOptions {
                 lane_key: Some(ws_id.clone()),
@@ -2541,7 +2546,8 @@ async fn post_submit_workspace_turn(
             },
         )
         .map_err(map_hub_err)?;
-    let _ = h.wait(Duration::from_secs(10)).await.map_err(map_hub_err)?;
+    let reply = h.wait(Duration::from_secs(35)).await.map_err(map_hub_err)?;
+    let _: Value = decode_reply(reply)?;
 
     Ok(Json(SubmitWorkspaceTurnResponse {
         workspace_id: ws_id,
@@ -2605,6 +2611,7 @@ async fn fallback_execute_acp_turn(
                         expected_version: None,
                         reason: Some("reactivate SessionIdle workspace on turn".into()),
                     },
+                    preferred_item_id: Some(updated_item.item_id.clone()),
                 },
                 MessageOptions {
                     lane_key: Some(ws.workspace_id.clone()),
@@ -2612,7 +2619,7 @@ async fn fallback_execute_acp_turn(
                 },
             )
             .map_err(map_hub_err)?;
-        let reply = h.wait(Duration::from_secs(15)).await.map_err(map_hub_err)?;
+        let reply = h.wait(Duration::from_secs(35)).await.map_err(map_hub_err)?;
         let _ws_out: Workspace = decode_reply(reply)?;
         return Ok(());
     }
@@ -2834,6 +2841,7 @@ async fn create_task_item(
                 Destination::Component(ComponentRef::module("state-ledger")),
                 WorkspaceDispatchNextMsg {
                     workspace_id: ws_id.clone(),
+                    preferred_item_id: None,
                 },
                 MessageOptions {
                     lane_key: Some(ws_id),

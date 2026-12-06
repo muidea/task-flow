@@ -4,7 +4,7 @@ use crate::{
         MigrationExecuteMsg, TaskItemActionMsg, WorkspaceActionMsg, WorkspaceContextMutateMsg,
         WorkspaceCreateMsg, WorkspaceDeleteMsg, WorkspaceDispatchNextMsg, WorkspaceHandoverMsg,
         WorkspaceProposalsMsg, WorkspaceReportMsg, WorkspaceSchedulableEvent,
-        WorkspaceStateCommitMsg, extract_payload, reply_result,
+        WorkspaceStateCommitMsg, decode_agent_http_error, extract_payload, reply_result,
     },
 };
 use modorch::{prelude::*, *};
@@ -276,6 +276,7 @@ impl SerialHandler for StateLedgerHandler {
                                             reason: "initial dispatch on create".into(),
                                             force_takeover: false,
                                         },
+                                        preferred_item_id: None,
                                     },
                                     MessageOptions {
                                         lane_key: Some(ws.workspace_id.clone()),
@@ -437,13 +438,127 @@ impl SerialHandler for StateLedgerHandler {
                                         .then_some(repo_url.clone()),
                                     scoped_git_token: scoped_tok.clone(),
                                 };
-                                let http = self.http.clone();
-                                let repo_handle = self.repo_handle.clone();
-                                let git_handle = self.git_handle.clone();
-                                let cluster_token = self.config.cluster_token.clone();
-                                let advertise_url = self.config.control_advertise_url.clone();
                                 let ws_id = updated.workspace_id.clone();
                                 let action = msg.req.action;
+                                let preferred_item_id = msg.preferred_item_id.clone();
+                                let advertise_url = self.config.control_advertise_url.clone();
+                                let cluster_token = self.config.cluster_token.clone();
+
+                                if matches!(
+                                    action,
+                                    WorkspaceAction::Start | WorkspaceAction::Resume
+                                ) {
+                                    let url = format!("{ep}/agent/v1/workspaces/{ws_id}/action");
+                                    let mut b = self.http.post(&url).json(&rpc_req);
+                                    if !cluster_token.trim().is_empty() {
+                                        b = b.header(
+                                            "X-TaskFlow-Cluster-Token",
+                                            cluster_token.trim(),
+                                        );
+                                    }
+                                    match b.send().await {
+                                        Ok(resp) if resp.status().is_success() => {
+                                            if let Err(err) = dispatch_next_runnable_item(
+                                                &self.repo_handle,
+                                                self.git_handle.as_ref(),
+                                                &self.http,
+                                                &cluster_token,
+                                                advertise_url.as_deref(),
+                                                &ws_id,
+                                                preferred_item_id.as_deref(),
+                                            )
+                                            .await
+                                            {
+                                                if let Ok(cur_ws) =
+                                                    lease.get_workspace(&ws_id).await
+                                                {
+                                                    if cur_ws.status == WorkspaceStatus::Active
+                                                        && matches!(
+                                                            ws_before.status,
+                                                            WorkspaceStatus::Paused
+                                                                | WorkspaceStatus::Blocked
+                                                        )
+                                                    {
+                                                        let _ = lease
+                                                            .set_workspace_status(
+                                                                &ws_id,
+                                                                ws_before.status,
+                                                                Some(&err.to_string()),
+                                                            )
+                                                            .await;
+                                                    }
+                                                }
+                                                return reply_result::<taskflow_proto::Workspace>(
+                                                    Err(err),
+                                                );
+                                            }
+                                        }
+                                        Ok(resp)
+                                            if resp.status() == reqwest::StatusCode::NOT_FOUND =>
+                                        {
+                                            if let Err(err) = reactivate_fenced_workspace(
+                                                &self.repo_handle,
+                                                &self.http,
+                                                &cluster_token,
+                                                &ep,
+                                                &ws_id,
+                                                repo_url,
+                                                base_ref,
+                                                scoped_tok,
+                                                preferred_item_id.as_deref(),
+                                            )
+                                            .await
+                                            {
+                                                return reply_result::<taskflow_proto::Workspace>(
+                                                    Err(err),
+                                                );
+                                            }
+                                        }
+                                        Ok(resp) => {
+                                            let st = resp.status();
+                                            let body = resp.text().await.unwrap_or_default();
+                                            let err_msg = format!("{url} returned {st}: {body}");
+                                            tracing::warn!(
+                                                workspace_id = %ws_id,
+                                                action = ?action,
+                                                error = %err_msg,
+                                                "agent workspace start/resume action failed"
+                                            );
+                                            rollback_resume_to_paused(
+                                                &self.repo_handle,
+                                                &ws_id,
+                                                &err_msg,
+                                            )
+                                            .await;
+                                            return reply_result::<taskflow_proto::Workspace>(Err(
+                                                decode_agent_http_error(st, &body, err_msg),
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            let err_msg = format!("{url}: {e}");
+                                            tracing::warn!(
+                                                workspace_id = %ws_id,
+                                                action = ?action,
+                                                error = %err_msg,
+                                                "agent workspace start/resume action failed"
+                                            );
+                                            rollback_resume_to_paused(
+                                                &self.repo_handle,
+                                                &ws_id,
+                                                &err_msg,
+                                            )
+                                            .await;
+                                            return reply_result::<taskflow_proto::Workspace>(Err(
+                                                TaskFlowError::Conflict(err_msg),
+                                            ));
+                                        }
+                                    }
+                                    let latest =
+                                        lease.get_workspace(&ws_id).await.unwrap_or(updated);
+                                    return reply_result(Ok(latest));
+                                }
+
+                                let http = self.http.clone();
                                 let _ = self.tasks.spawn(move |_cancel| async move {
                                     let url = format!("{ep}/agent/v1/workspaces/{ws_id}/action");
                                     let mut b = http.post(&url).json(&rpc_req);
@@ -454,83 +569,24 @@ impl SerialHandler for StateLedgerHandler {
                                         );
                                     }
                                     match b.send().await {
-                                        Ok(resp) if resp.status().is_success() => {
-                                            if matches!(
-                                                action,
-                                                WorkspaceAction::Start | WorkspaceAction::Resume
-                                            ) {
-                                                dispatch_next_runnable_item(
-                                                    &repo_handle,
-                                                    git_handle.as_ref(),
-                                                    &http,
-                                                    &cluster_token,
-                                                    advertise_url.as_deref(),
-                                                    &ws_id,
-                                                )
-                                                .await;
-                                            }
-                                        }
-                                        Ok(resp)
-                                            if resp.status() == reqwest::StatusCode::NOT_FOUND
-                                                && matches!(
-                                                    action,
-                                                    WorkspaceAction::Start
-                                                        | WorkspaceAction::Resume
-                                                ) =>
-                                        {
-                                            reactivate_fenced_workspace(
-                                                &repo_handle,
-                                                &http,
-                                                &cluster_token,
-                                                &ep,
-                                                &ws_id,
-                                                repo_url,
-                                                base_ref,
-                                                scoped_tok,
-                                            )
-                                            .await;
-                                        }
+                                        Ok(resp) if resp.status().is_success() => {}
                                         Ok(resp) => {
                                             let st = resp.status();
                                             let body = resp.text().await.unwrap_or_default();
-                                            let err_msg = format!("{url} returned {st}: {body}");
                                             tracing::warn!(
                                                 workspace_id = %ws_id,
                                                 action = ?action,
-                                                error = %err_msg,
+                                                error = %format!("{url} returned {st}: {body}"),
                                                 "async agent workspace action failed"
                                             );
-                                            if matches!(
-                                                action,
-                                                WorkspaceAction::Start | WorkspaceAction::Resume
-                                            ) {
-                                                rollback_resume_to_paused(
-                                                    &repo_handle,
-                                                    &ws_id,
-                                                    &err_msg,
-                                                )
-                                                .await;
-                                            }
                                         }
                                         Err(e) => {
-                                            let err_msg = format!("{url}: {e}");
                                             tracing::warn!(
                                                 workspace_id = %ws_id,
                                                 action = ?action,
-                                                error = %err_msg,
+                                                error = %format!("{url}: {e}"),
                                                 "async agent workspace action failed"
                                             );
-                                            if matches!(
-                                                action,
-                                                WorkspaceAction::Start | WorkspaceAction::Resume
-                                            ) {
-                                                rollback_resume_to_paused(
-                                                    &repo_handle,
-                                                    &ws_id,
-                                                    &err_msg,
-                                                )
-                                                .await;
-                                            }
                                         }
                                     }
                                     Ok(())
@@ -602,13 +658,14 @@ impl SerialHandler for StateLedgerHandler {
                                             }
                                             let _ = send_ok(b, &url).await;
                                             if is_skip {
-                                                dispatch_next_runnable_item(
+                                                let _ = dispatch_next_runnable_item(
                                                     &repo_handle,
                                                     git_handle.as_ref(),
                                                     &http,
                                                     &cluster_token,
                                                     advertise_url.as_deref(),
                                                     &ws_id,
+                                                    None,
                                                 )
                                                 .await;
                                             }
@@ -627,13 +684,14 @@ impl SerialHandler for StateLedgerHandler {
                             let advertise_url = self.config.control_advertise_url.clone();
                             let ws_id = ws.workspace_id.clone();
                             let _ = self.tasks.spawn(move |_cancel| async move {
-                                dispatch_next_runnable_item(
+                                let _ = dispatch_next_runnable_item(
                                     &repo_handle,
                                     git_handle.as_ref(),
                                     &http,
                                     &cluster_token,
                                     advertise_url.as_deref(),
                                     &ws_id,
+                                    None,
                                 )
                                 .await;
                                 Ok(())
@@ -670,13 +728,14 @@ impl SerialHandler for StateLedgerHandler {
                     let advertise_url = self.config.control_advertise_url.clone();
                     let ws_id = msg.workspace_id.clone();
                     let _ = self.tasks.spawn(move |_cancel| async move {
-                        dispatch_next_runnable_item(
+                        let _ = dispatch_next_runnable_item(
                             &repo_handle,
                             git_handle.as_ref(),
                             &http,
                             &cluster_token,
                             advertise_url.as_deref(),
                             &ws_id,
+                            None,
                         )
                         .await;
                         Ok(())
@@ -730,6 +789,7 @@ impl SerialHandler for StateLedgerHandler {
                                     reason: "interaction timeout unbind".into(),
                                     force_takeover: false,
                                 },
+                                preferred_item_id: None,
                             },
                             MessageOptions {
                                 lane_key: Some(ws.workspace_id.clone()),
@@ -742,25 +802,17 @@ impl SerialHandler for StateLedgerHandler {
             }
             CONTROL_WORKSPACES_DISPATCH_NEXT => {
                 let msg = extract_payload::<WorkspaceDispatchNextMsg>(&message)?;
-                let repo_handle = self.repo_handle.clone();
-                let git_handle = self.git_handle.clone();
-                let http = self.http.clone();
-                let cluster_token = self.config.cluster_token.clone();
-                let advertise_url = self.config.control_advertise_url.clone();
-                let ws_id = msg.workspace_id.clone();
-                let _ = self.tasks.spawn(move |_cancel| async move {
-                    dispatch_next_runnable_item(
-                        &repo_handle,
-                        git_handle.as_ref(),
-                        &http,
-                        &cluster_token,
-                        advertise_url.as_deref(),
-                        &ws_id,
-                    )
-                    .await;
-                    Ok(())
-                });
-                reply_result(Ok(serde_json::json!({ "dispatched": true })))
+                let res = dispatch_next_runnable_item(
+                    &self.repo_handle,
+                    self.git_handle.as_ref(),
+                    &self.http,
+                    &self.config.cluster_token,
+                    self.config.control_advertise_url.as_deref(),
+                    &msg.workspace_id,
+                    msg.preferred_item_id.as_deref(),
+                )
+                .await;
+                reply_result(res.map(|()| serde_json::json!({ "dispatched": true })))
             }
             CONTROL_PROPOSALS_SUBMIT => {
                 let msg = extract_payload::<WorkspaceProposalsMsg>(&message)?;
@@ -818,28 +870,32 @@ async fn dispatch_next_runnable_item(
     cluster_token: &str,
     control_advertise_url: Option<&str>,
     workspace_id: &str,
-) {
+    preferred_item_id: Option<&str>,
+) -> Result<(), TaskFlowError> {
     let Ok(lease) = repo_handle.acquire() else {
-        return;
+        return Ok(());
     };
     let Ok(ws) = lease.get_workspace(workspace_id).await else {
-        return;
+        return Ok(());
     };
     if !matches!(ws.status, WorkspaceStatus::Active | WorkspaceStatus::Idle) {
-        return;
+        return Ok(());
     }
     let Some(ref node_id) = ws.assigned_node_id else {
-        return;
+        return Ok(());
     };
-    let Ok(Some((task, item))) = lease.next_runnable_item(workspace_id).await else {
-        return;
+    let Ok(Some((task, item))) = lease
+        .next_runnable_item_preferring(workspace_id, preferred_item_id)
+        .await
+    else {
+        return Ok(());
     };
     let Ok(node) = lease.get_node(node_id).await else {
-        return;
+        return Ok(());
     };
     let ep = node.node.endpoint.trim_end_matches('/').to_string();
     if ep.starts_with("sim://") || node.node.health_status != NodeHealthStatus::Healthy {
-        return;
+        return Ok(());
     }
     let req = ExecuteWorkspaceItemRequest {
         epoch: ws.current_epoch,
@@ -853,7 +909,7 @@ async fn dispatch_next_runnable_item(
         builder = builder.header("X-TaskFlow-Cluster-Token", cluster_token.trim());
     }
     match builder.send().await {
-        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) if resp.status().is_success() => Ok(()),
         Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
             let (repo_url, base_ref, scoped_tok) = resolve_git_activation_source_async(
                 git_handle,
@@ -874,24 +930,29 @@ async fn dispatch_next_runnable_item(
                 repo_url,
                 base_ref,
                 scoped_tok,
+                preferred_item_id,
             )
-            .await;
+            .await
         }
         Ok(resp) => {
             let st = resp.status();
             let body = resp.text().await.unwrap_or_default();
+            let err_msg = format!("{url} returned {st}: {body}");
             tracing::warn!(
                 workspace_id = %workspace_id,
-                error = %format!("{url} returned {st}: {body}"),
+                error = %err_msg,
                 "failed dispatching next runnable TaskItem to agent"
             );
+            Err(decode_agent_http_error(st, &body, err_msg))
         }
         Err(err) => {
+            let err_msg = format!("{url}: {err}");
             tracing::warn!(
                 workspace_id = %workspace_id,
                 error = %err,
                 "failed dispatching next runnable TaskItem to agent"
             );
+            Err(TaskFlowError::Conflict(err_msg))
         }
     }
 }
@@ -918,14 +979,18 @@ async fn reactivate_fenced_workspace(
     git_repo_url: String,
     git_base_ref: String,
     scoped_git_token: Option<String>,
-) {
+    preferred_item_id: Option<&str>,
+) -> Result<(), TaskFlowError> {
     let Ok(lease) = repo_handle.acquire() else {
-        return;
+        return Err(TaskFlowError::Internal(
+            "storage repo handle unavailable".into(),
+        ));
     };
-    let Ok(ws) = lease.get_workspace(workspace_id).await else {
-        return;
-    };
-    let (active_task, active_item) = match lease.next_runnable_item(workspace_id).await {
+    let ws = lease.get_workspace(workspace_id).await?;
+    let (active_task, active_item) = match lease
+        .next_runnable_item_preferring(workspace_id, preferred_item_id)
+        .await
+    {
         Ok(Some((t, i))) => (Some(t), Some(i)),
         _ => (None, None),
     };
@@ -997,6 +1062,7 @@ async fn reactivate_fenced_workspace(
                     .set_workspace_status(workspace_id, WorkspaceStatus::Idle, None)
                     .await;
             }
+            Ok(())
         }
         Ok(resp) => {
             let st = resp.status();
@@ -1004,11 +1070,13 @@ async fn reactivate_fenced_workspace(
             let err_msg = format!("reactivate workspace {url} returned {st}: {body}");
             tracing::warn!(workspace_id = %workspace_id, error = %err_msg, "failed to reactivate fenced workspace on resume");
             rollback_resume_to_paused(repo_handle, workspace_id, &err_msg).await;
+            Err(decode_agent_http_error(st, &body, err_msg))
         }
         Err(e) => {
             let err_msg = format!("reactivate workspace {url}: {e}");
             tracing::warn!(workspace_id = %workspace_id, error = %err_msg, "failed to reactivate fenced workspace on resume");
             rollback_resume_to_paused(repo_handle, workspace_id, &err_msg).await;
+            Err(TaskFlowError::Conflict(err_msg))
         }
     }
 }

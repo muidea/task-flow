@@ -1973,3 +1973,154 @@ async fn acp_driver_config_persists_and_ensure_session_turn_reuses_idle_item() {
     assert!(!reused3);
     assert_ne!(item3.item_id, item1.item_id);
 }
+
+#[tokio::test]
+async fn next_runnable_item_preferring_and_pending_acp_turn_reuse() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-PREF-01".into()),
+                name: "Preferred item & ACP turn reuse".into(),
+                owner_group: "dev".into(),
+                common_goal: "Ensure ACP turn is preferred over earlier READY PTY item".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                seed_files: vec![],
+                affinity_tags: vec![],
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 1024,
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                assigned_node_id: None,
+                work_dir: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Task 1 (seq_order = 1): earlier READY PTY item (e.g. on-demand shell never opened).
+    let task_pty = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "Initial workflow".into(),
+                goal_description: "Has a READY PTY item".into(),
+                priority: taskflow_proto::TaskPriority::P2,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let pty_item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task_pty.task_id,
+            CreateTaskItemRequest {
+                item_id: Some("ITM-PTY-OLD".into()),
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "按需终端: bash -l".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: None,
+                exec_command: "bash -l".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(pty_item.status, TaskItemStatus::Ready);
+
+    // Also create a user-authored SingleTurn DAG ACP item under task_pty (defaulting to session_key="main")
+    // and ensure ensure_session_turn_item NEVER overwrites or reuses it.
+    let dag_acp_item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task_pty.task_id,
+            CreateTaskItemRequest {
+                item_id: Some("ITM-DAG-ACP".into()),
+                step_index: Some(2),
+                depends_on: vec!["ITM-PTY-OLD".into()],
+                name: "Planned DAG ACP step".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "agent_profile": "agy",
+                    "session_mode": "SINGLE_TURN",
+                    "prompt": "Original DAG prompt"
+                })),
+                exec_command: "Original DAG prompt".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    // 1) First ACP turn allocates a new MultiTurn item under "ACP 常会话任务", leaving the
+    // DAG SingleTurn item untouched.
+    let (acp_task, acp_item1, reused1) = repo
+        .ensure_session_turn_item(
+            &ws.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "First prompt",
+        )
+        .await
+        .unwrap();
+    assert!(!reused1);
+    assert_ne!(acp_item1.item_id, dag_acp_item.item_id);
+    assert_ne!(acp_task.task_id, task_pty.task_id);
+    let unchanged_dag = repo.get_task_item(&dag_acp_item.item_id).await.unwrap();
+    assert_eq!(unchanged_dag.exec_command, "Original DAG prompt");
+
+    // 2) Submitting again while the previous turn item is still PENDING/READY must reuse and
+    // update it in place instead of creating a duplicate item.
+    let (acp_task2, acp_item2, reused2) = repo
+        .ensure_session_turn_item(
+            &ws.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::ApproveWrites,
+            "Retry prompt",
+        )
+        .await
+        .unwrap();
+    assert!(!reused2);
+    assert_eq!(acp_task2.task_id, acp_task.task_id);
+    assert_eq!(acp_item2.item_id, acp_item1.item_id);
+    assert_eq!(acp_item2.exec_command, "Retry prompt");
+    let cfg = acp_item2.acp_driver_config().unwrap();
+    assert_eq!(cfg.prompt, "Retry prompt");
+    assert_eq!(cfg.permission_mode, AcpPermissionMode::ApproveWrites);
+
+    // 3) Generic next_runnable_item picks the older PTY item, while
+    // next_runnable_item_preferring picks the preferred ACP item.
+    let (_, generic_next) = repo
+        .next_runnable_item(&ws.workspace_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(generic_next.item_id, pty_item.item_id);
+
+    let (_, preferred_next) = repo
+        .next_runnable_item_preferring(&ws.workspace_id, Some(&acp_item2.item_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(preferred_next.item_id, acp_item2.item_id);
+}
