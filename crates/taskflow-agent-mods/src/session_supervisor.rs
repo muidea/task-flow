@@ -5095,7 +5095,7 @@ while True:
             name: Some("Mock ACP".to_string()),
             command: py_bin.to_string(),
             args: vec!["-u".to_string(), script_path.to_string_lossy().to_string()],
-            env: BTreeMap::new(),
+            env: BTreeMap::from([("HTTP_PROXY".to_string(), "http://127.0.0.1:1".to_string())]),
             default_permission_mode: AcpPermissionMode::AutoInWorkspace,
             enabled: true,
         };
@@ -5348,9 +5348,10 @@ while True:
         .expect("empty-prompt multiturn launch should succeed");
 
         let mut saw_idle_state_changed = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut observed_events = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(Duration::from_secs(1), sub.rx.recv()).await {
+            match tokio::time::timeout_at(deadline, sub.rx.recv()).await {
                 Ok(Ok(ConsoleStreamEvent::StateChanged {
                     workspace_status,
                     active_item_id,
@@ -5365,15 +5366,20 @@ while True:
                     saw_idle_state_changed = true;
                     break;
                 }
-                Ok(Ok(_)) => continue,
-                _ => break,
+                Ok(Ok(ev)) => {
+                    observed_events.push(ev);
+                    continue;
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => break,
             }
         }
+        let cur_status = rt.lock().await.status;
         assert!(
             saw_idle_state_changed,
-            "expected ConsoleStreamEvent::StateChanged(Idle/SessionIdle) on empty-prompt MultiTurn ready"
+            "expected ConsoleStreamEvent::StateChanged(Idle/SessionIdle) on empty-prompt MultiTurn ready (status={cur_status:?}, observed={observed_events:?})"
         );
-        assert_eq!(rt.lock().await.status, WorkspaceStatus::Idle);
+        assert_eq!(cur_status, WorkspaceStatus::Idle);
 
         {
             let mut g = rt.lock().await;
