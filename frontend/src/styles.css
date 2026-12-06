@@ -316,9 +316,17 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
 
 #wc-main-card.wc-fullscreen {
   position: fixed;
-  inset: 12px;
+  inset: 0;
   z-index: 45;
-  height: calc(100vh - 24px) !important;
+  width: auto !important;
+  height: auto !important;
+  min-height: 0 !important;
+  border-radius: 0 !important;
+  border: none !important;
   margin: 0 !important;
-  box-shadow: 0 25px 50px -12px rgba(15, 23, 42, 0.35);
+  box-shadow: none;
+}
+
+#fe-main-card.fixed {
+  margin: 0 !important;
 }

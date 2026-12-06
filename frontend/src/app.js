@@ -994,6 +994,13 @@ function formatDuration(startedAt, finishedAt) {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
+function syncFullscreenBodyLock() {
+  const anyFs = Boolean(
+    state.liveConsole?.fullscreen || (typeof feState !== 'undefined' && feState.fullscreen)
+  );
+  document.body.classList.toggle('overflow-hidden', anyFs);
+}
+
 function closeMobileSidebar() {
   document.getElementById('sidebar')?.classList.add('-translate-x-full');
   document.getElementById('sidebar-backdrop')?.classList.add('hidden');
@@ -1011,6 +1018,12 @@ function switchTab(tab) {
     state.liveConsole.fullscreen = false;
     disconnectConsoleSse();
   }
+  if (tab !== 'workspace-console') {
+    document.getElementById('wc-main-card')?.classList.remove('wc-fullscreen');
+    document.getElementById('wc-exit-fullscreen-btn')?.classList.add('hidden');
+    document.getElementById('wc-fs-title')?.classList.add('hidden');
+  }
+  syncFullscreenBodyLock();
   document.querySelectorAll('.nav-btn[data-tab]').forEach(b => {
     const match = b.dataset.tab === tab || (tab === 'workspace-console' && b.dataset.tab === 'workspaces');
     b.classList.toggle('active', match);
@@ -2613,8 +2626,17 @@ function syncWorkspaceConsoleHeaderMeta() {
 
   const card = document.getElementById('wc-main-card');
   const fsBtn = document.getElementById('wc-fullscreen-btn');
-  if (card) card.classList.toggle('wc-fullscreen', Boolean(lc.fullscreen));
-  if (fsBtn) fsBtn.textContent = lc.fullscreen ? '✕ 退出全屏' : '⛶ 沉浸全屏';
+  const exitFsBtn = document.getElementById('wc-exit-fullscreen-btn');
+  const fsTitle = document.getElementById('wc-fs-title');
+  const isFs = Boolean(lc.fullscreen);
+  if (card) card.classList.toggle('wc-fullscreen', isFs);
+  if (fsBtn) fsBtn.textContent = isFs ? '✕ 退出全屏' : '⛶ 沉浸全屏';
+  if (exitFsBtn) exitFsBtn.classList.toggle('hidden', !isFs);
+  if (fsTitle) {
+    fsTitle.classList.toggle('hidden', !isFs);
+    fsTitle.textContent = isFs ? `${lc.wsId} · ${wsName}` : '';
+  }
+  syncFullscreenBodyLock();
 }
 
 function renderWorkspaceConsoleControls() {
@@ -4789,6 +4811,10 @@ document.getElementById('wc-fullscreen-btn')?.addEventListener('click', () => {
   state.liveConsole.fullscreen = !state.liveConsole.fullscreen;
   syncWorkspaceConsoleHeaderMeta();
 });
+document.getElementById('wc-exit-fullscreen-btn')?.addEventListener('click', () => {
+  state.liveConsole.fullscreen = false;
+  syncWorkspaceConsoleHeaderMeta();
+});
 document.getElementById('wc-tools-toggle-btn')?.addEventListener('click', () => {
   state.liveConsole.toolsPaneOpen = !state.liveConsole.toolsPaneOpen;
   renderWorkspaceConsoleControls();
@@ -6167,9 +6193,10 @@ function renderWorkspaceFilesView() {
   const card = document.getElementById('fe-main-card');
   if (card) {
     card.className = feState.fullscreen
-      ? 'fixed inset-0 z-50 bg-white flex flex-col overflow-hidden h-screen rounded-none border-none'
+      ? 'fixed inset-0 z-[45] bg-white flex flex-col overflow-hidden rounded-none border-none'
       : 'bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col overflow-hidden h-[calc(100vh-275px)] min-h-[540px]';
   }
+  syncFullscreenBodyLock();
   const treePane = document.getElementById('fe-tree-pane');
   if (treePane) treePane.style.width = `${feState.treeWidth}px`;
   const fsBtn = document.getElementById('fe-fullscreen-btn');
@@ -6723,8 +6750,45 @@ document.getElementById('fe-tree-search')?.addEventListener('input', e => {
 });
 
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape' && state.openRowMenuWsId) {
+  if (e.isComposing || e.keyCode === 229 || e.key !== 'Escape') return;
+  if (state.openRowMenuWsId) {
     closeWsRowMenu();
+    return;
+  }
+  const moreMenu = document.getElementById('wc-more-menu');
+  if (moreMenu && !moreMenu.classList.contains('hidden')) {
+    moreMenu.classList.add('hidden');
+    return;
+  }
+  const newSessionBox = document.getElementById('wc-new-session-box');
+  if (newSessionBox && !newSessionBox.classList.contains('hidden')) {
+    newSessionBox.classList.add('hidden');
+    renderWorkspaceConsoleControls();
+    return;
+  }
+  const overlayIds = [
+    'ws-detail-backdrop',
+    'context-drawer-backdrop',
+    'host-drawer-backdrop',
+    'update-jobs-drawer-backdrop',
+    'admin-auth-modal',
+    'create-workspace-modal',
+    'create-node-modal',
+    'migrate-modal',
+    'states-modal',
+    'patch-workspace-modal',
+    'md-preview-modal',
+    'raw-log-modal',
+  ];
+  if (overlayIds.some(id => !document.getElementById(id)?.classList.contains('hidden'))) {
+    return;
+  }
+  if (state.liveConsole?.fullscreen) {
+    state.liveConsole.fullscreen = false;
+    syncWorkspaceConsoleHeaderMeta();
+  } else if (typeof feState !== 'undefined' && feState.fullscreen) {
+    feState.fullscreen = false;
+    renderWorkspaceFilesView();
   }
 });
 window.addEventListener('resize', () => {
