@@ -783,7 +783,7 @@ mod win_conpty {
                 }
             };
             if read_done_rx
-                .recv_timeout(Duration::from_millis(150))
+                .recv_timeout(Duration::from_millis(50))
                 .is_err()
             {
                 if let Ok(mut wg) = writer_wait.lock() {
@@ -794,7 +794,7 @@ mod win_conpty {
                         std::thread::spawn(move || drop(con));
                     }
                 }
-                let _ = read_done_rx.recv_timeout(Duration::from_secs(1));
+                let _ = read_done_rx.recv_timeout(Duration::from_secs(3));
             }
             let _ = tx.send(RawProcessOutput::Exited(exit_code));
         });

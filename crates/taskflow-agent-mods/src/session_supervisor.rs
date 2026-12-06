@@ -350,6 +350,7 @@ struct PersistentAcpSession {
     acp_session_id: String,
     profile_id: String,
     client: Arc<AcpProcessClient>,
+    available_modes: Vec<String>,
     turn_count: u32,
     last_used_at: DateTime<Utc>,
     last_prompt_at: Option<String>,
@@ -1435,6 +1436,7 @@ async fn spawn_item_into_runtime(
                             ring.lock().unwrap().push_system_note(note);
                         }
                         RawProcessOutput::Exited(code) => {
+                            drain_pending_process_output(&mut out_rx, &ring, &task.task_id, &item.item_id);
                             exit_code = code;
                             break;
                         }
@@ -1727,6 +1729,27 @@ async fn spawn_item_into_runtime(
     .map_err(|e| TaskFlowError::Internal(format!("spawn monitor task failed: {e}")))?;
 
     Ok(pid)
+}
+
+fn drain_pending_process_output(
+    out_rx: &mut tokio::sync::mpsc::UnboundedReceiver<RawProcessOutput>,
+    ring: &Arc<StdMutex<OutputRingBuffer>>,
+    task_id: &str,
+    item_id: &str,
+) {
+    while let Ok(rem) = out_rx.try_recv() {
+        match rem {
+            RawProcessOutput::Chunk(ch, bytes) => {
+                ring.lock()
+                    .unwrap()
+                    .push_raw_bytes(ch, task_id, item_id, &bytes);
+            }
+            RawProcessOutput::SystemNote(note) => {
+                ring.lock().unwrap().push_system_note(note);
+            }
+            RawProcessOutput::Exited(_) => {}
+        }
+    }
 }
 
 async fn handle_ipc_inbound(
@@ -3426,6 +3449,20 @@ async fn inject_acp_outbound_proxy_env(
     }
 }
 
+fn select_acp_server_mode(
+    permission_mode: AcpPermissionMode,
+    available_modes: &[String],
+) -> Option<&'static str> {
+    let candidates: &[&str] = match permission_mode {
+        AcpPermissionMode::AutoInWorkspace => &["accept-edits", "acceptEdits", "auto"],
+        AcpPermissionMode::ApproveWrites | AcpPermissionMode::ApproveAll => &["default"],
+    };
+    candidates
+        .iter()
+        .copied()
+        .find(|cand| available_modes.iter().any(|m| m == cand))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn ensure_persistent_acp_session(
     rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
@@ -3523,11 +3560,11 @@ async fn ensure_persistent_acp_session(
     let mut bootstrap_context: Option<String> = None;
     let mut prior_turn_count: u32 = 0;
 
-    let acp_session_id_res: TaskFlowResult<String> =
+    let acp_session_res: TaskFlowResult<(String, Vec<String>)> =
         if let Ok(meta_bytes) = tokio::fs::read(&meta_path).await {
             if let Ok(meta) = serde_json::from_slice::<PersistedSessionMeta>(&meta_bytes) {
                 prior_turn_count = meta.turn_count;
-                let resumed = if _init_info.resume_session || _init_info.load_session {
+                let resumed_modes = if _init_info.resume_session || _init_info.load_session {
                     client
                         .session_resume_or_load(
                             &meta.acp_session_id,
@@ -3535,24 +3572,24 @@ async fn ensure_persistent_acp_session(
                             _init_info.load_session,
                         )
                         .await
-                        .is_ok()
+                        .ok()
                 } else {
-                    false
+                    None
                 };
-                if resumed {
-                    Ok(meta.acp_session_id)
+                if let Some(modes) = resumed_modes {
+                    Ok((meta.acp_session_id, modes))
                 } else {
                     bootstrap_context = load_session_bootstrap_summary(&jsonl_path).await;
-                    client.session_new().await
+                    client.session_new_with_modes().await
                 }
             } else {
-                client.session_new().await
+                client.session_new_with_modes().await
             }
         } else {
-            client.session_new().await
+            client.session_new_with_modes().await
         };
-    let acp_session_id = match acp_session_id_res {
-        Ok(sid) => sid,
+    let (acp_session_id, available_modes) = match acp_session_res {
+        Ok(res) => res,
         Err(e) => {
             client.terminate().await;
             return Err(e);
@@ -3566,6 +3603,7 @@ async fn ensure_persistent_acp_session(
         acp_session_id: acp_session_id.clone(),
         profile_id: profile_id.to_string(),
         client: client.clone(),
+        available_modes,
         turn_count: prior_turn_count,
         last_used_at: now,
         last_prompt_at: None,
@@ -4094,10 +4132,12 @@ async fn launch_acp_turn(
                     let activity_now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
                     g.last_activity_at = activity_now.clone();
                     let mut computed_idx = turn_index;
+                    let mut modes = Vec::new();
                     let running_summary = if let Some(sess) = g.sessions.get_mut(&session_key) {
                         sess.last_used_at = Utc::now();
                         sess.last_prompt_at = Some(activity_now);
                         computed_idx = sess.turn_count + 1;
+                        modes = sess.available_modes.clone();
                         Some(sess.summary("RUNNING", Some(item.item_id.clone())))
                     } else {
                         None
@@ -4105,16 +4145,20 @@ async fn launch_acp_turn(
                     if let Some(summary) = running_summary {
                         g.session_summaries.insert(session_key.clone(), summary);
                     }
-                    Some(computed_idx)
+                    Some((computed_idx, modes))
                 } else {
                     None
                 }
             };
-            let Some(turn_index) = turn_index_opt else {
+            let Some((turn_index, available_modes)) = turn_index_opt else {
                 client.terminate().await;
                 let _ = finished_tx.send(());
                 return Ok(());
             };
+
+            if let Some(target_mode) = select_acp_server_mode(permission_mode, &available_modes) {
+                let _ = client.session_set_mode(&acp_session_id, target_mode).await;
+            }
 
             let (event_tx, mut event_rx) =
                 tokio::sync::mpsc::unbounded_channel::<AcpNotificationEvent>();
@@ -4904,9 +4948,10 @@ async fn reap_idle_acp_sessions(workspaces: &WorkspaceMap, ttl_secs: u64) {
 mod tests {
     use super::{
         HostedWorkspaceRuntime, OutputRingBuffer, SessionSupervisorConfig, StopReason,
-        WorkspaceMap, apply_resolved_proxy_env, handle_acp_send_turn, launch_acp_turn,
-        resolve_acp_permission_choice, stop_active_run,
+        WorkspaceMap, apply_resolved_proxy_env, drain_pending_process_output, handle_acp_send_turn,
+        launch_acp_turn, resolve_acp_permission_choice, stop_active_run,
     };
+    use crate::pty_driver::RawProcessOutput;
     use crate::{
         acp_profiles::{AgentProfileConfig, AgentProfileRegistry},
         git_workspace::{GitWorkspaceFactory, GitWorkspaceService},
@@ -4924,6 +4969,7 @@ mod tests {
         sync::{Arc, Mutex as StdMutex},
         time::Duration,
     };
+    use taskflow_proto::OutputStreamChannel;
     use taskflow_proto::{
         AcpDriverConfig, AcpPermissionMode, ConsoleStreamEvent, ExecutionDriverMode,
         InteractionTimeoutPolicy, SessionMode, TaskItem, TaskItemStatus, TaskPriority, TaskStatus,
@@ -5531,5 +5577,35 @@ while True:
             stop_active_run(&mut g, StopReason::Fenced).await;
         }
         let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[test]
+    fn drain_pending_process_output_flushes_chunks_queued_behind_exit() {
+        let ring = Arc::new(StdMutex::new(OutputRingBuffer::new("WS-DRAIN-1", 65536)));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(RawProcessOutput::Exited(Some(0))).unwrap();
+        tx.send(RawProcessOutput::Chunk(
+            OutputStreamChannel::Stdout,
+            b"WIN_PTY_E2E_OK\r\n".to_vec(),
+        ))
+        .unwrap();
+        tx.send(RawProcessOutput::SystemNote("tail note".to_string()))
+            .unwrap();
+
+        match rx.try_recv().unwrap() {
+            RawProcessOutput::Exited(code) => {
+                assert_eq!(code, Some(0));
+                drain_pending_process_output(&mut rx, &ring, "T1", "I1");
+            }
+            other => panic!("unexpected first event: {other:?}"),
+        }
+
+        let (_oldest, latest, chunks) = ring.lock().unwrap().tail_chunks(20);
+        assert!(latest >= 2);
+        let text: String = chunks.into_iter().map(|c| c.text).collect();
+        assert!(
+            text.contains("WIN_PTY_E2E_OK"),
+            "tail missing chunk: {text:?}"
+        );
     }
 }

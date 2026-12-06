@@ -1942,6 +1942,9 @@ async fn acp_driver_config_persists_and_ensure_session_turn_reuses_idle_item() {
     .await
     .unwrap();
 
+    let ws2_idle = repo.get_workspace(&ws2.workspace_id).await.unwrap();
+    assert_eq!(ws2_idle.status, WorkspaceStatus::Idle);
+
     let (task2, item2, reused2) = repo
         .ensure_session_turn_item(
             &ws2.workspace_id,

@@ -525,7 +525,19 @@ while True:
             }
         })
     elif method == "session/new":
-        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "acp-sess-1"}})
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "sessionId": "acp-sess-1",
+                "modes": {
+                    "currentModeId": "default",
+                    "availableModes": [{"id": "default"}, {"id": "accept-edits"}]
+                }
+            }
+        })
+    elif method == "session/set_mode":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"modeId": params.get("modeId")}})
     elif method == "session/cancel":
         cancelled = True
     elif method == "session/prompt":
@@ -581,6 +593,10 @@ while True:
                 "options": [{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}, {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}]
             })
             send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": p_res["result"]["outcome"].get("optionId", "cancelled")}})
+        elif text == "direct_write_perm_check":
+            w_rej = rpc_client("fs/write_text_file", {"sessionId": "acp-sess-1", "path": "artifacts/blocked_direct.txt", "content": "nope"})
+            w_ok = rpc_client("fs/write_text_file", {"sessionId": "acp-sess-1", "path": "artifacts/allowed_direct.txt", "content": "yep"})
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": f"rej={'error' in w_rej}_ok={'result' in w_ok}"}})
         elif text == "slow_turn":
             for _ in range(30):
                 try:
@@ -619,8 +635,13 @@ while True:
     assert!(init.resume_session);
     assert!(init.embedded_context);
 
-    let sid = client.session_new().await.unwrap();
+    let (sid, modes) = client.session_new_with_modes().await.unwrap();
     assert_eq!(sid, "acp-sess-1");
+    assert_eq!(
+        modes,
+        vec!["default".to_string(), "accept-edits".to_string()]
+    );
+    client.session_set_mode(&sid, "accept-edits").await.unwrap();
 
     // 1) AutoInWorkspace + fs sandbox + streaming updates
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -681,6 +702,35 @@ while True:
     assert!(prompt_msg.option_labels.contains(&"Allow once".to_string()));
     let _ = reply_tx.send(Some("Allow once".to_string()));
     assert_eq!(prompt_fut.await.unwrap().unwrap(), "allow_once");
+
+    // 2b) Direct fs/write_text_file under ApproveWrites enforces permission bridge even without session/request_permission
+    let c_direct = client.clone();
+    let sid_direct = sid.clone();
+    let direct_fut = tokio::spawn(async move {
+        c_direct
+            .session_prompt(&sid_direct, "direct_write_perm_check")
+            .await
+    });
+    let (p_rej, _opts_r, r_tx) = tokio::time::timeout(Duration::from_secs(5), perm_rx2.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(p_rej.message.contains("artifacts/blocked_direct.txt"));
+    let _ = r_tx.send(Some("Reject once".to_string()));
+
+    let (p_allow, _opts_a, a_tx) = tokio::time::timeout(Duration::from_secs(5), perm_rx2.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(p_allow.message.contains("artifacts/allowed_direct.txt"));
+    let _ = a_tx.send(Some("Allow once".to_string()));
+
+    assert_eq!(direct_fut.await.unwrap().unwrap(), "rej=True_ok=True");
+    assert!(!ws_dir.join("artifacts/blocked_direct.txt").exists());
+    assert_eq!(
+        fs::read_to_string(ws_dir.join("artifacts/allowed_direct.txt")).unwrap(),
+        "yep"
+    );
 
     // 3) session/cancel stops slow_turn cleanly
     let c_clone2 = client.clone();

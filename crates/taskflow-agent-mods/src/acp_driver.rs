@@ -393,6 +393,10 @@ impl AcpProcessClient {
     }
 
     pub async fn session_new(&self) -> TaskFlowResult<String> {
+        self.session_new_with_modes().await.map(|(sid, _)| sid)
+    }
+
+    pub async fn session_new_with_modes(&self) -> TaskFlowResult<(String, Vec<String>)> {
         let params = json!({
             "cwd": self.workspace_dir.to_string_lossy().to_string(),
             "mcpServers": [],
@@ -400,9 +404,11 @@ impl AcpProcessClient {
         let res = self
             .call("session/new", params, Duration::from_secs(30))
             .await?;
-        extract_session_id(&res).ok_or_else(|| {
+        let sid = extract_session_id(&res).ok_or_else(|| {
             TaskFlowError::Internal(format!("ACP session/new missing sessionId in {res}"))
-        })
+        })?;
+        let modes = extract_available_modes(&res);
+        Ok((sid, modes))
     }
 
     pub async fn session_resume_or_load(
@@ -410,28 +416,43 @@ impl AcpProcessClient {
         acp_session_id: &str,
         prefer_resume: bool,
         allow_load: bool,
-    ) -> TaskFlowResult<()> {
+    ) -> TaskFlowResult<Vec<String>> {
         let params = json!({
             "sessionId": acp_session_id,
             "cwd": self.workspace_dir.to_string_lossy().to_string(),
             "mcpServers": [],
         });
-        if prefer_resume
-            && self
+        if prefer_resume {
+            if let Ok(res) = self
                 .call("session/resume", params.clone(), Duration::from_secs(20))
                 .await
-                .is_ok()
-        {
-            return Ok(());
+            {
+                return Ok(extract_available_modes(&res));
+            }
         }
         if allow_load {
-            self.call("session/load", params, Duration::from_secs(20))
+            let res = self
+                .call("session/load", params, Duration::from_secs(20))
                 .await?;
-            return Ok(());
+            return Ok(extract_available_modes(&res));
         }
         Err(TaskFlowError::Internal(
             "ACP server does not support session resume/load".into(),
         ))
+    }
+
+    pub async fn session_set_mode(
+        &self,
+        acp_session_id: &str,
+        mode_id: &str,
+    ) -> TaskFlowResult<()> {
+        let params = json!({
+            "sessionId": acp_session_id,
+            "modeId": mode_id,
+        });
+        self.call("session/set_mode", params, Duration::from_secs(10))
+            .await?;
+        Ok(())
     }
 
     pub async fn session_prompt(
@@ -503,6 +524,19 @@ fn extract_session_id(val: &Value) -> Option<String> {
         .or_else(|| val.get("session_id"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
+}
+
+fn extract_available_modes(val: &Value) -> Vec<String> {
+    let Some(arr) = val
+        .get("modes")
+        .and_then(|m| m.get("availableModes").or_else(|| m.get("available_modes")))
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(str::to_string))
+        .collect()
 }
 
 fn parse_init_info(val: &Value) -> AcpServerInitInfo {
@@ -662,6 +696,7 @@ async fn handle_server_request(
                     return Err((-32001, format!("path '{clean}' escapes workspace root")));
                 }
             }
+            authorize_client_tool_action(bridge_slot, "edit", &format!("write {clean}")).await?;
             tokio::fs::write(&full, content.as_bytes())
                 .await
                 .map_err(|e| (-32001, format!("write '{clean}' failed: {e}")))?;
@@ -704,6 +739,13 @@ async fn handle_server_request(
                 .get("outputByteLimit")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(512 * 1024) as usize;
+            let cmd_summary = if args.is_empty() {
+                command.to_string()
+            } else {
+                format!("{command} {}", args.join(" "))
+            };
+            authorize_client_tool_action(bridge_slot, "execute", &format!("run {cmd_summary}"))
+                .await?;
 
             let mut cmd = if args.is_empty() {
                 #[cfg(windows)]
@@ -1030,5 +1072,61 @@ async fn handle_permission_request(
             }
         }
         _ => Ok(json!({ "outcome": { "outcome": "cancelled" } })),
+    }
+}
+
+async fn authorize_client_tool_action(
+    bridge_slot: &BridgeSlot,
+    kind: &str,
+    title: &str,
+) -> Result<(), (i64, String)> {
+    let Some(bridge) = bridge_slot.read().await.clone() else {
+        return Err((-32001, "no active ACP turn bridge".to_string()));
+    };
+    if bridge.permission_mode == AcpPermissionMode::AutoInWorkspace {
+        return Ok(());
+    }
+    let cache_key = format!("{}:{}", kind.to_lowercase(), title);
+    if bridge.allow_always_keys.lock().await.contains(&cache_key) {
+        return Ok(());
+    }
+
+    let label_pairs = vec![
+        ("Allow once".to_string(), "allow_once".to_string()),
+        ("Allow always".to_string(), "allow_always".to_string()),
+        ("Reject once".to_string(), "reject_once".to_string()),
+    ];
+    let option_labels: Vec<String> = label_pairs.iter().map(|(l, _)| l.clone()).collect();
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let prompt = AcpPermissionPrompt {
+        interaction_id: format!("PERM-{}", &Uuid::new_v4().simple().to_string()[..8]),
+        message: format!("ACP 请求执行 [{kind}]: {title}"),
+        option_labels,
+        default_option: Some("Allow once".to_string()),
+    };
+    if bridge
+        .permission_tx
+        .send((prompt, label_pairs.clone(), reply_tx))
+        .is_err()
+    {
+        return Err((-32001, "permission bridge closed".to_string()));
+    }
+
+    match reply_rx.await {
+        Ok(Some(chosen)) => {
+            if let Some((_, opt_id)) = label_pairs
+                .iter()
+                .find(|(label, id)| *label == chosen || *id == chosen)
+            {
+                if opt_id == "allow_always" {
+                    bridge.allow_always_keys.lock().await.insert(cache_key);
+                }
+                if opt_id.starts_with("allow") {
+                    return Ok(());
+                }
+            }
+            Err((-32001, format!("user rejected {kind}: {title}")))
+        }
+        _ => Err((-32001, format!("permission cancelled for {kind}: {title}"))),
     }
 }

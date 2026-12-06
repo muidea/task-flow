@@ -3108,14 +3108,14 @@ impl TaskFlowRepo {
                     })
                 {
                     WorkspaceStatus::Blocked
-                } else if items.iter().any(|i| {
-                    matches!(
-                        i.status,
-                        TaskItemStatus::Running | TaskItemStatus::SessionIdle
-                    )
-                }) {
+                } else if items.iter().any(|i| i.status == TaskItemStatus::Running) {
                     WorkspaceStatus::Active
-                } else if assigned_node_id.is_some() && items.is_empty() {
+                } else if assigned_node_id.is_some()
+                    && (items.is_empty()
+                        || items
+                            .iter()
+                            .any(|i| i.status == TaskItemStatus::SessionIdle))
+                {
                     WorkspaceStatus::Idle
                 } else if assigned_node_id.is_some()
                     && items.iter().all(|i| i.status.is_satisfied_dependency())
