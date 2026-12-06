@@ -1220,34 +1220,34 @@ fn detect_wsl_windows_host_proxy(target_scheme: &str, target_host: &str) -> Opti
         }
     }
     if let Some(pac_url) = pac_opt {
-        let probe_url = format!("{target_scheme}://{target_host}/");
-        match detect_wsl_pac_via_powershell(&probe_url) {
-            Some(Some(raw_proxy)) => return wsl_resolve_proxy_reachability(&raw_proxy),
-            Some(None) => return None,
-            None => {
-                let mut pac_js = fetch_http_text_direct(&pac_url, Duration::from_secs(3));
-                if pac_js.is_none() {
-                    let (_pac_scheme, pac_host, pac_port) = parse_port_from_proxy_url(&pac_url);
-                    if is_loopback_host(&pac_host) {
-                        if let Some(gw) = wsl_default_gateway_ipv4() {
-                            if let Some(rest) = pac_url
-                                .strip_prefix("http://")
-                                .or_else(|| pac_url.strip_prefix("HTTP://"))
-                            {
-                                let path_part =
-                                    rest.find('/').map(|idx| &rest[idx..]).unwrap_or("/");
-                                let rewritten = format!("http://{gw}:{pac_port}{path_part}");
-                                pac_js = fetch_http_text_direct(&rewritten, Duration::from_secs(3));
-                            }
-                        }
-                    }
-                }
-                if let Some(pac_js) = pac_js {
-                    if let Some(raw_proxy) = parse_pac_script_proxy(&pac_js) {
-                        return wsl_resolve_proxy_reachability(&raw_proxy);
+        let mut pac_js = fetch_http_text_direct(&pac_url, Duration::from_secs(2));
+        if pac_js.is_none() {
+            let (_pac_scheme, pac_host, pac_port) = parse_port_from_proxy_url(&pac_url);
+            if is_loopback_host(&pac_host) {
+                if let Some(gw) = wsl_default_gateway_ipv4() {
+                    if let Some(rest) = pac_url
+                        .strip_prefix("http://")
+                        .or_else(|| pac_url.strip_prefix("HTTP://"))
+                    {
+                        let path_part = rest.find('/').map(|idx| &rest[idx..]).unwrap_or("/");
+                        let rewritten = format!("http://{gw}:{pac_port}{path_part}");
+                        pac_js = fetch_http_text_direct(&rewritten, Duration::from_secs(2));
                     }
                 }
             }
+        }
+        if let Some(pac_js) = pac_js {
+            if let Some(raw_proxy) = parse_pac_script_proxy(&pac_js) {
+                if let Some(resolved) = wsl_resolve_proxy_reachability(&raw_proxy) {
+                    return Some(resolved);
+                }
+            }
+        }
+
+        let probe_url = format!("{target_scheme}://{target_host}/");
+        match detect_wsl_pac_via_powershell(&probe_url) {
+            Some(Some(raw_proxy)) => return wsl_resolve_proxy_reachability(&raw_proxy),
+            Some(None) | None => return None,
         }
     }
     None
