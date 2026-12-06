@@ -23,37 +23,36 @@
         <div class="flex items-center gap-2.5 min-w-0">
           <img src="./favicon.svg" alt="TaskFlow" class="w-8 h-8 rounded-lg shadow-sm shrink-0" />
           <div class="sb-label truncate">
-            <div class="font-bold text-sm text-white leading-tight">TaskFlow v2.0</div>
-            <div id="sidebar-console-version" class="text-[11px] text-slate-400 leading-tight">Control Console</div>
+            <div class="font-bold text-sm text-white leading-tight">TaskFlow</div>
+            <div id="sidebar-console-version" class="text-[11px] text-slate-400 leading-tight">控制台</div>
           </div>
         </div>
-        <button id="close-mobile-sidebar" type="button" class="lg:hidden text-slate-400 hover:text-white px-2 py-1 rounded">✕</button>
+        <button id="close-mobile-sidebar" type="button" class="lg:hidden text-slate-400 hover:text-white px-2 py-1 rounded">×</button>
       </div>
 
       <nav class="flex-1 px-2.5 py-4 space-y-1.5 overflow-y-auto">
         <button data-tab="overview" type="button" class="nav-btn active w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition">
-          <span class="text-sm shrink-0">📊</span>
+          <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
           <span class="sb-label flex-1 text-left">监控总览</span>
+          <span id="nav-overview-badge" class="sb-label hidden px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-rose-600 text-white">0</span>
         </button>
         <button data-tab="workspaces" type="button" class="nav-btn w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition">
-          <span class="text-sm shrink-0">🗂️</span>
-          <span class="sb-label flex-1 text-left">工作区与任务</span>
+          <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
+          <span class="sb-label flex-1 text-left">工作区管理</span>
+          <span id="nav-workspaces-alert" class="sb-label hidden px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-rose-600 text-white" title="存在阻塞或待响应工作区">0</span>
           <span id="nav-workspaces-count" class="sb-label px-2 py-0.5 text-[10px] font-semibold rounded-full bg-slate-800 text-slate-300">0</span>
         </button>
         <button data-tab="topology" type="button" class="nav-btn w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition">
-          <span class="text-sm shrink-0">🖥️</span>
+          <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="7" rx="1.5"/><rect x="2" y="14" width="20" height="7" rx="1.5"/><circle cx="6" cy="6.5" r="1"/><circle cx="6" cy="17.5" r="1"/></svg>
           <span class="sb-label flex-1 text-left">节点与迁移</span>
+          <span id="nav-nodes-warn" class="sb-label hidden px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-amber-600 text-white" title="有可用更新或待维护节点">!</span>
           <span id="nav-nodes-count" class="sb-label px-2 py-0.5 text-[10px] font-semibold rounded-full bg-slate-800 text-slate-300">0</span>
-        </button>
-        <button data-tab="audit" type="button" class="nav-btn w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition">
-          <span class="text-sm shrink-0">🕘</span>
-          <span class="sb-label flex-1 text-left">迁移记录</span>
         </button>
       </nav>
 
       <div class="p-3 border-t border-slate-800 flex items-center justify-between gap-2">
-        <div id="conn-badge" class="sb-label px-2.5 py-1 rounded-full text-[11px] font-medium bg-slate-800 text-slate-300 truncate">正在连接服务...</div>
-        <button id="collapse-sidebar-btn" type="button" title="收起/展开侧边栏" class="hidden lg:inline-flex items-center justify-center w-8 h-8 rounded-lg bg-slate-800/70 hover:bg-slate-800 text-slate-300 shrink-0">
+        <div id="conn-badge" class="sb-label px-2.5 py-1 rounded-full text-[11px] font-medium bg-slate-800 text-slate-300 truncate">正在连接服务</div>
+        <button id="collapse-sidebar-btn" type="button" title="收起或展开侧边栏" class="hidden lg:inline-flex items-center justify-center w-8 h-8 rounded-lg bg-slate-800/70 hover:bg-slate-800 text-slate-300 shrink-0">
           <span id="collapse-icon" class="text-xs transition-transform">◀</span>
         </button>
       </div>
@@ -64,20 +63,22 @@
       <header class="bg-white/95 backdrop-blur border-b border-slate-200 px-4 sm:px-6 xl:px-8 py-3 sticky top-0 z-30">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div class="flex items-center gap-3 min-w-0">
-            <button id="open-mobile-sidebar" type="button" class="lg:hidden inline-flex items-center justify-center w-9 h-9 rounded-lg border border-slate-200 bg-white text-slate-700" aria-label="打开导航">☰</button>
+            <button id="open-mobile-sidebar" type="button" class="lg:hidden inline-flex items-center justify-center w-9 h-9 rounded-lg border border-slate-200 bg-white text-slate-700" aria-label="打开导航">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" class="w-4 h-4"><path d="M2.5 4h11M2.5 8h11M2.5 12h11"/></svg>
+            </button>
             <div class="min-w-0">
               <div class="flex items-center gap-2">
                 <h1 id="page-title" class="text-base sm:text-lg font-bold tracking-tight truncate">监控总览</h1>
-                <span id="header-version-badge" class="px-2 py-0.5 text-[11px] font-semibold rounded bg-indigo-50 text-indigo-700 border border-indigo-200">--</span>
+                <button id="header-version-badge" type="button" class="px-2 py-0.5 text-[11px] font-semibold rounded bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100" title="查看版本发布与升级记录">--</button>
                 <button id="admin-auth-btn" type="button" class="px-2 py-0.5 text-[11px] font-medium rounded border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100">免密模式</button>
               </div>
-              <p id="page-subtitle" class="text-xs text-slate-500 truncate">Workspace → WorkTask → TaskItem 串行编排 · Live Console 与跨节点状态迁移</p>
+              <p id="page-subtitle" class="text-xs text-slate-500 truncate">集群运行状态、节点资源与异常告警</p>
             </div>
           </div>
 
           <div class="flex flex-wrap items-center gap-2 text-xs">
             <button id="open-create-node-btn" type="button" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white font-medium hover:bg-slate-800">+ 接入节点</button>
-            <button id="open-create-workspace-btn" type="button" class="px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-medium hover:bg-indigo-700">+ 创建工作区</button>
+            <button id="open-create-workspace-btn" type="button" class="px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-medium hover:bg-indigo-700">+ 新建工作区</button>
           </div>
         </div>
       </header>
@@ -85,24 +86,58 @@
       <main class="w-full px-4 sm:px-6 xl:px-8 py-5 space-y-5 flex-1">
         <!-- TAB 1: Overview Dashboard -->
         <section id="tab-overview" class="tab-panel space-y-5">
+          <div id="overview-update-banner" class="hidden p-3.5 rounded-2xl border border-indigo-200 bg-indigo-50/70 text-xs"></div>
+
           <div class="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3.5">
-            <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm"><div class="text-xs text-slate-500">纳管工作区</div><div id="kpi-total" class="text-2xl font-bold mt-1">0</div></div>
-            <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm"><div class="text-xs text-slate-500">运行中 / 等待输入</div><div id="kpi-running" class="text-2xl font-bold text-emerald-600 mt-1">0 / 0</div></div>
-            <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm"><div class="text-xs text-slate-500">迁移中</div><div id="kpi-migrating" class="text-2xl font-bold text-indigo-600 mt-1">0</div></div>
-            <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm"><div class="text-xs text-slate-500">待调度 / 异常阻塞</div><div id="kpi-pending" class="text-2xl font-bold text-amber-600 mt-1">0 / 0</div></div>
-            <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm"><div class="text-xs text-slate-500">可调度健康节点</div><div id="kpi-nodes" class="text-2xl font-bold mt-1">0 / 0</div></div>
-            <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm"><div class="text-xs text-slate-500">并发槽位占用</div><div id="kpi-slots" class="text-2xl font-bold text-slate-800 mt-1">0 / 0</div></div>
+            <button type="button" data-kpi-tab="workspaces" data-kpi-filter="all" class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm text-left hover:border-indigo-300 hover:shadow-md transition">
+              <div class="text-xs text-slate-500 flex items-center justify-between"><span>纳管工作区</span><span>↗</span></div>
+              <div id="kpi-total" class="text-2xl font-bold mt-1">0</div>
+              <div class="text-[11px] text-slate-500 mt-1">全部工作区</div>
+            </button>
+            <button type="button" data-kpi-tab="workspaces" data-kpi-filter="ACTIVE" class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm text-left hover:border-indigo-300 hover:shadow-md transition">
+              <div class="text-xs text-slate-500 flex items-center justify-between"><span>活跃工作区</span><span>↗</span></div>
+              <div id="kpi-running" class="text-2xl font-bold text-indigo-600 mt-1">0</div>
+              <div id="kpi-running-sub" class="text-[11px] text-slate-500 mt-1">运行与待响应</div>
+            </button>
+            <button type="button" data-kpi-tab="workspaces" data-kpi-filter="BLOCKED" class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm text-left hover:border-indigo-300 hover:shadow-md transition">
+              <div class="text-xs text-slate-500 flex items-center justify-between"><span>阻塞工作区</span><span>↗</span></div>
+              <div id="kpi-blocked" class="text-2xl font-bold text-rose-600 mt-1">0</div>
+              <div class="text-[11px] text-slate-500 mt-1">需排查处理</div>
+            </button>
+            <button type="button" data-kpi-tab="workspaces" data-kpi-filter="UNBOUND" class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm text-left hover:border-indigo-300 hover:shadow-md transition">
+              <div class="text-xs text-slate-500 flex items-center justify-between"><span>待调度池</span><span>↗</span></div>
+              <div id="kpi-pending" class="text-2xl font-bold text-amber-600 mt-1">0</div>
+              <div id="kpi-migrating-sub" class="text-[11px] text-slate-500 mt-1">等待派发节点</div>
+            </button>
+            <button type="button" data-kpi-tab="topology" class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm text-left hover:border-indigo-300 hover:shadow-md transition">
+              <div class="text-xs text-slate-500 flex items-center justify-between"><span>健康节点</span><span>↗</span></div>
+              <div id="kpi-nodes" class="text-2xl font-bold text-emerald-600 mt-1">0 / 0</div>
+              <div class="text-[11px] text-slate-500 mt-1">在线可调度</div>
+            </button>
+            <button type="button" data-kpi-tab="topology" class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm text-left hover:border-indigo-300 hover:shadow-md transition">
+              <div class="text-xs text-slate-500 flex items-center justify-between"><span>槽位占用</span><span>↗</span></div>
+              <div id="kpi-slots" class="text-2xl font-bold text-sky-600 mt-1">0 / 0</div>
+              <div id="kpi-slots-sub" class="text-[11px] text-slate-500 mt-1">当前负载 0%</div>
+            </button>
           </div>
 
-          <div id="overview-alerts" class="grid grid-cols-1 lg:grid-cols-2 gap-4"></div>
+          <div id="overview-alerts" class="grid grid-cols-1 lg:grid-cols-3 gap-4"></div>
+
+          <div id="overview-runtime-strip" class="grid grid-cols-1 lg:grid-cols-2 gap-4"></div>
 
           <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
             <div class="lg:col-span-8 bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
-              <h2 class="text-sm font-semibold mb-3">节点槽位与磁盘使用率 (%)</h2>
+              <div class="flex items-center justify-between mb-3">
+                <h2 class="text-sm font-semibold">节点资源分布</h2>
+                <span class="text-xs text-slate-500">槽位与负载概览</span>
+              </div>
               <div class="h-64"><canvas id="chart-nodes"></canvas></div>
             </div>
             <div class="lg:col-span-4 bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
-              <h2 class="text-sm font-semibold mb-3">工作区状态分布</h2>
+              <div class="flex items-center justify-between mb-3">
+                <h2 class="text-sm font-semibold">工作区状态分布</h2>
+                <span class="text-xs text-slate-500">按状态分组统计</span>
+              </div>
               <div class="h-64"><canvas id="chart-status"></canvas></div>
             </div>
           </div>
@@ -112,17 +147,17 @@
         <section id="tab-workspaces" class="tab-panel hidden space-y-4">
           <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-3">
             <div class="flex flex-wrap items-center gap-2 text-xs">
-              <input id="filter-q" placeholder="搜索工作区 ID / 名称 / 目标..." class="px-3 py-1.5 border border-slate-200 rounded-lg w-60" />
+              <input id="filter-q" placeholder="搜索名称、ID 或目标..." class="px-3 py-1.5 border border-slate-200 rounded-lg w-56" />
               <select id="filter-status" class="px-3 py-1.5 border border-slate-200 rounded-lg bg-white">
                 <option value="all">全部状态</option>
                 <option value="UNBOUND">待调度</option>
                 <option value="ACTIVE">运行中</option>
-                <option value="AWAITING_INPUT">等待交互输入</option>
-                <option value="IDLE">空闲常驻</option>
+                <option value="AWAITING_INPUT">待响应</option>
+                <option value="IDLE">空闲中</option>
                 <option value="MIGRATING">迁移中</option>
                 <option value="PAUSED">已暂停</option>
                 <option value="COMPLETED">已完成</option>
-                <option value="BLOCKED">异常阻塞</option>
+                <option value="BLOCKED">已阻塞</option>
               </select>
               <select id="filter-priority" class="px-3 py-1.5 border border-slate-200 rounded-lg bg-white">
                 <option value="all">全部优先级</option>
@@ -134,10 +169,20 @@
               <select id="filter-node" class="px-3 py-1.5 border border-slate-200 rounded-lg bg-white">
                 <option value="all">全部节点</option>
               </select>
+              <select id="filter-group" class="px-3 py-1.5 border border-slate-200 rounded-lg bg-white">
+                <option value="all">全部分组</option>
+              </select>
+              <button id="filter-reset-btn" type="button" class="hidden px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600">重置</button>
             </div>
-            <div class="flex items-center gap-1 text-xs">
-              <button id="view-table-btn" type="button" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white font-medium">表格视图</button>
-              <button id="view-kanban-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white">看板视图</button>
+            <div class="flex flex-wrap items-center gap-2 text-xs">
+              <label id="kanban-hide-empty-wrap" class="hidden inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-white cursor-pointer select-none text-slate-600">
+                <input id="kanban-hide-empty-chk" type="checkbox" class="rounded border-slate-300" />
+                <span>隐藏空列</span>
+              </label>
+              <div class="flex items-center gap-1">
+                <button id="view-table-btn" type="button" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white font-medium">表格视图</button>
+                <button id="view-kanban-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white">看板视图</button>
+              </div>
             </div>
           </div>
 
@@ -146,11 +191,11 @@
               <table class="w-full text-left">
                 <thead class="bg-slate-50 text-xs text-slate-600 border-b border-slate-200">
                   <tr>
-                    <th class="py-2.5 px-4">工作区 / 目标 / 仓库来源</th>
-                    <th class="py-2.5 px-3 whitespace-nowrap">优先级与 Epoch</th>
-                    <th class="py-2.5 px-3 whitespace-nowrap">状态与交互模式</th>
+                    <th class="py-2.5 px-4">工作区</th>
+                    <th class="py-2.5 px-3 whitespace-nowrap">分组与版本</th>
+                    <th class="py-2.5 px-3 whitespace-nowrap">状态与进度</th>
                     <th class="py-2.5 px-3 whitespace-nowrap">托管节点</th>
-                    <th class="hidden xl:table-cell py-2.5 px-3 whitespace-nowrap">检查点摘要</th>
+                    <th class="hidden xl:table-cell py-2.5 px-3 whitespace-nowrap">检查点</th>
                     <th class="py-2.5 px-4 text-right whitespace-nowrap w-[1%]">操作</th>
                   </tr>
                 </thead>
@@ -159,61 +204,90 @@
             </div>
           </div>
 
-          <div id="workspaces-kanban-wrap" class="hidden grid grid-cols-1 md:grid-cols-4 xl:grid-cols-8 gap-3"></div>
+          <div id="workspaces-kanban-wrap" class="hidden kanban-scroll"></div>
         </section>
 
-        <!-- TAB 3: Node Topology & Drag-and-Drop Migration -->
+        <!-- TAB 3: Node Topology, Drag-and-Drop Migration & Integrated Migration Audit Sub-View -->
         <section id="tab-topology" class="tab-panel hidden space-y-5">
-          <!-- Cluster Version & Online Update Strip -->
-          <div id="cluster-update-strip" class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm"></div>
-
-          <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
-            <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
-              <div>
-                <h2 class="text-sm font-semibold">待调度工作区池（可拖拽至下方节点派发）</h2>
-                <p class="text-xs text-slate-500">支持全宽多列网格自动扩展，拖动工作区卡片至任意在线节点即可执行派发或跨节点迁移</p>
-              </div>
-              <span id="pool-count" class="text-xs px-2.5 py-1 rounded-full bg-slate-100 text-slate-600 font-medium">0 个待派发工作区</span>
+          <div class="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div class="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5">
+              <button id="topo-view-nodes-btn" type="button" class="seg-pill active px-3 py-1.5 rounded-md font-semibold">节点拓扑</button>
+              <button id="topo-view-migrations-btn" type="button" class="seg-pill px-3 py-1.5 rounded-md font-semibold text-slate-600">迁移记录 (<span id="topo-migrations-count">0</span>)</button>
             </div>
-            <div id="pending-pool-grid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-2.5"></div>
+            <span id="topo-subview-hint" class="text-slate-500">拖拽工作区卡片跨节点迁移或拖回释放解绑</span>
           </div>
 
-          <div class="space-y-3">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <h2 class="text-sm font-semibold">计算节点拓扑（支持拖拽工作区跨节点迁移 · 点击“主机配置”查看硬件档案）</h2>
-            </div>
-            <div id="nodes-grid" class="grid grid-cols-1 lg:grid-cols-2 2xl:grid-cols-3 gap-4"></div>
-          </div>
-        </section>
+          <div id="topology-nodes-view" class="space-y-5">
+            <!-- Cluster Version & Online Update Strip -->
+            <div id="cluster-update-strip" class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm"></div>
 
-        <!-- TAB 4: Migration Orders & Audit -->
-        <section id="tab-audit" class="tab-panel hidden space-y-4">
-          <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
-            <div class="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 class="text-sm font-semibold">迁移记录与审计</h2>
-                <p class="text-xs text-slate-500">记录工作区派发与跨节点三摘要迁移工单的执行过程、耗时与状态校验</p>
+            <div id="pending-pool-dropzone" class="pool-dropzone bg-white p-4 rounded-2xl shadow-sm">
+              <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+                <div>
+                  <h2 class="text-sm font-semibold">待调度工作区</h2>
+                  <p class="text-xs text-slate-500">拖出卡片派发至节点，或拖回此处释放解绑</p>
+                </div>
+                <span id="pool-count" class="text-xs px-2.5 py-1 rounded-full bg-slate-100 text-slate-600 font-medium">0 个工作区</span>
               </div>
-              <div class="flex gap-2 text-xs">
-                <button id="export-json-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50">导出 JSON</button>
-                <button id="export-csv-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50">导出 CSV</button>
-              </div>
+              <div id="pending-pool-grid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-2.5"></div>
             </div>
-            <div class="overflow-x-auto">
-              <table class="w-full text-left">
-                <thead class="bg-slate-50 text-xs text-slate-600 border-b border-slate-200">
-                  <tr>
-                    <th class="py-2.5 px-4">工单编号 / 时间</th>
-                    <th class="py-2.5 px-3">类型与模式</th>
-                    <th class="py-2.5 px-3">工作区与 Epoch</th>
-                    <th class="py-2.5 px-3">迁移路径</th>
-                    <th class="py-2.5 px-3">执行阶段</th>
-                    <th class="py-2.5 px-3">耗时与提交</th>
-                    <th class="py-2.5 px-4">原因 / 说明</th>
-                  </tr>
-                </thead>
-                <tbody id="migrations-tbody"></tbody>
-              </table>
+
+            <div class="space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <h2 class="text-sm font-semibold">计算节点</h2>
+                <span class="text-xs text-slate-500">支持跨节点拖拽迁移</span>
+              </div>
+              <div id="nodes-grid" class="grid grid-cols-1 lg:grid-cols-2 2xl:grid-cols-3 gap-4"></div>
+            </div>
+          </div>
+
+          <div id="topology-migrations-view" class="hidden space-y-4">
+            <div id="audit-stats-strip" class="grid grid-cols-2 lg:grid-cols-4 gap-4"></div>
+            <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+              <div class="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 class="text-sm font-semibold">迁移工单</h2>
+                  <p class="text-xs text-slate-500">记录派发、跨节点迁移与解绑的执行过程及校验摘要</p>
+                </div>
+                <div class="flex flex-wrap items-center gap-2 text-xs">
+                  <input id="audit-filter-q" placeholder="搜索工单、工作区或原因..." class="px-3 py-1.5 border border-slate-200 rounded-lg w-48" />
+                  <select id="audit-filter-action" class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+                    <option value="all">全部类型</option>
+                    <option value="DISPATCH">节点派发</option>
+                    <option value="MIGRATE">节点迁移</option>
+                    <option value="UNBIND">释放解绑</option>
+                  </select>
+                  <select id="audit-filter-phase" class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+                    <option value="all">全部状态</option>
+                    <option value="SUCCEEDED">已完成</option>
+                    <option value="FAILED">已失败</option>
+                    <option value="ROLLED_BACK">已回滚</option>
+                    <option value="IN_PROGRESS">进行中</option>
+                  </select>
+                  <select id="audit-filter-node" class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+                    <option value="all">全部节点</option>
+                  </select>
+                  <button id="export-json-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50">导出 JSON</button>
+                  <button id="export-csv-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50">导出 CSV</button>
+                </div>
+              </div>
+              <div class="overflow-x-auto">
+                <table class="w-full text-left">
+                  <thead class="bg-slate-50 text-xs text-slate-600 border-b border-slate-200">
+                    <tr>
+                      <th class="py-2.5 px-4">工单与时间</th>
+                      <th class="py-2.5 px-3">类型与操作人</th>
+                      <th class="py-2.5 px-3">工作区与版本</th>
+                      <th class="py-2.5 px-3">迁移路径</th>
+                      <th class="py-2.5 px-3">状态</th>
+                      <th class="py-2.5 px-3">耗时与提交</th>
+                      <th class="py-2.5 px-4">原因</th>
+                    </tr>
+                  </thead>
+                  <tbody id="migrations-tbody"></tbody>
+                </table>
+              </div>
+              <div id="audit-pagination" class="px-4 py-3 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500"></div>
             </div>
           </div>
         </section>
@@ -223,31 +297,31 @@
           <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-4 space-y-3 text-xs">
             <div class="flex flex-wrap items-center justify-between gap-3">
               <div class="flex flex-wrap items-center gap-2 min-w-0">
-                <button id="fe-back-to-list-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 font-semibold shrink-0">← 返回工作区列表</button>
+                <button id="fe-back-to-list-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 font-semibold shrink-0">← 返回列表</button>
                 <div class="flex items-center gap-1.5 min-w-0">
-                  <span class="text-base shrink-0">📂</span>
                   <select id="fe-ws-switcher" aria-label="切换工作区" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-bold text-slate-900 max-w-xs sm:max-w-sm truncate focus:outline-none focus:border-indigo-500"></select>
                 </div>
                 <span id="fe-ws-status" class="px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-slate-100 text-slate-700">--</span>
-                <span class="px-2 py-0.5 rounded-full border border-slate-200 bg-slate-100 text-slate-700 text-[11px] font-semibold">🔒 只读 · Read-Only</span>
+                <span class="px-2 py-0.5 rounded-full border border-slate-200 bg-slate-100 text-slate-700 text-[11px] font-semibold">只读</span>
                 <span id="fe-source-badge" class="px-2 py-0.5 rounded-full border text-[11px] font-semibold bg-emerald-50 text-emerald-700 border-emerald-200">--</span>
               </div>
 
               <div class="flex flex-wrap items-center gap-1.5 shrink-0">
-                <span class="text-[11px] text-slate-400 mr-0.5 hidden xl:inline">切换查看其他功能：</span>
-                <button id="fe-act-detail" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">🧩 任务编排</button>
-                <button id="fe-act-console" type="button" class="px-2.5 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800 font-medium">🖥️ 终端接管</button>
-                <button id="fe-act-context" type="button" class="px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-medium">🧬 上下文与产物</button>
-                <button id="fe-act-states" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">🕘 检查点</button>
-                <button id="fe-act-patch" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">⚙️ 设置</button>
-                <button id="fe-act-migrate" type="button" class="px-2.5 py-1.5 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 font-medium">⇄ 派发 / 迁移</button>
+                <input id="fe-upload-md-input" type="file" accept=".md,.markdown,text/markdown" multiple class="hidden" />
+                <button id="fe-upload-md-btn" type="button" class="hidden px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-medium">+ 上传文档</button>
+                <button id="fe-act-detail" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">任务编排</button>
+                <button id="fe-act-console" type="button" class="px-2.5 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800 font-medium">交互工作台</button>
+                <button id="fe-act-context" type="button" class="px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-medium">上下文</button>
+                <button id="fe-act-states" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">检查点</button>
+                <button id="fe-act-patch" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">设置</button>
+                <button id="fe-act-migrate" type="button" class="px-2.5 py-1.5 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 font-medium">迁移</button>
               </div>
             </div>
 
             <div class="pt-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
               <div class="flex flex-wrap items-center gap-3 min-w-0">
-                <span>固定目录：<code id="fe-rel-root" class="badge-mono px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-900 font-semibold">--</code></span>
-                <span>映射位置：<code id="fe-abs-root" class="badge-mono px-1.5 py-0.5 rounded bg-slate-50 border border-slate-200 text-slate-700 break-all">--</code></span>
+                <span>目录：<code id="fe-rel-root" class="badge-mono px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-900 font-semibold">--</code></span>
+                <span>位置：<code id="fe-abs-root" class="badge-mono px-1.5 py-0.5 rounded bg-slate-50 border border-slate-200 text-slate-700 break-all">--</code></span>
               </div>
               <div id="fe-meta-summary" class="flex flex-wrap items-center gap-3 badge-mono text-[11px] text-slate-500"></div>
             </div>
@@ -257,16 +331,20 @@
             <div class="px-4 py-2.5 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
               <div id="fe-jump-bar" class="flex flex-wrap items-center gap-1.5 text-[11px]"></div>
               <div class="flex flex-wrap items-center gap-2">
-                <div id="fe-source-switch-wrap" class="inline-flex p-0.5 rounded-lg bg-slate-200/80 border border-slate-200 gap-0.5" title="在线绑定节点时可切换对比实时磁盘与最近 Git 检查点">
-                  <button type="button" data-fe-source="live" class="seg-pill active px-2.5 py-1 rounded-md font-semibold">Agent 实时磁盘</button>
-                  <button type="button" data-fe-source="git" class="seg-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">Git 检查点快照</button>
+                <div id="fe-source-switch-wrap" class="inline-flex p-0.5 rounded-lg bg-slate-200/80 border border-slate-200 gap-0.5" title="切换实时磁盘与最近 Git 检查点">
+                  <button type="button" data-fe-source="live" class="seg-pill active px-2.5 py-1 rounded-md font-semibold">实时磁盘</button>
+                  <button type="button" data-fe-source="git" class="seg-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">Git 快照</button>
                 </div>
                 <label class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-white cursor-pointer select-none text-[11px] font-medium">
                   <input id="fe-hidden-chk" type="checkbox" class="rounded border-slate-300" />
-                  <span>显示隐藏文件</span>
+                  <span>隐藏文件</span>
                 </label>
-                <button id="fe-refresh-btn" type="button" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-medium">🔄 刷新</button>
-                <button id="fe-fullscreen-btn" type="button" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-medium">⛶ 沉浸全屏</button>
+                <label class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-white cursor-pointer select-none text-[11px] font-medium">
+                  <input id="fe-autorefresh-chk" type="checkbox" class="rounded border-slate-300" />
+                  <span>自动刷新</span>
+                </label>
+                <button id="fe-refresh-btn" type="button" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-medium">刷新</button>
+                <button id="fe-fullscreen-btn" type="button" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-medium">全屏</button>
               </div>
             </div>
 
@@ -275,7 +353,7 @@
             <div id="fe-split-container" class="flex-1 min-h-0 flex overflow-hidden">
               <aside id="fe-tree-pane" style="width:300px;" class="min-w-[220px] max-w-[540px] shrink-0 bg-slate-50/50 border-r border-slate-200 flex flex-col min-h-0">
                 <div class="p-2.5 border-b border-slate-200 flex items-center gap-1.5 text-xs">
-                  <input id="fe-tree-search" type="search" placeholder="筛选文件名或路径..." class="flex-1 min-w-0 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-500" />
+                  <input id="fe-tree-search" type="search" placeholder="搜索文件或路径..." class="flex-1 min-w-0 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-500" />
                   <button id="fe-expand-all" type="button" class="px-2 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-medium">展开</button>
                   <button id="fe-collapse-all" type="button" class="px-2 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-medium">折叠</button>
                 </div>
@@ -289,8 +367,8 @@
                 <div class="px-4 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
                   <div id="fe-breadcrumbs" class="flex flex-wrap items-center gap-1"></div>
                   <div class="flex items-center gap-2 text-[11px] text-slate-400">
-                    <span class="hidden lg:inline">⌨️ <code class="badge-mono">↑↓←→</code> 浏览 · 始终隐藏 <code class="badge-mono">.git/</code></span>
-                    <button id="fe-copy-path-btn" type="button" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium">📋 复制相对路径</button>
+                    <span class="hidden lg:inline">方向键导航 · 隐藏 .git 目录</span>
+                    <button id="fe-copy-path-btn" type="button" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium">复制路径</button>
                   </div>
                 </div>
                 <div id="fe-content-scroll" class="flex-1 overflow-y-auto p-4 space-y-3 text-xs"></div>
@@ -304,9 +382,8 @@
           <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-3.5 space-y-2.5 text-xs">
             <div class="flex flex-wrap items-center justify-between gap-3">
               <div class="flex flex-wrap items-center gap-2 min-w-0">
-                <button id="wc-back-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 font-semibold shrink-0">← 返回工作区列表</button>
+                <button id="wc-back-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 font-semibold shrink-0">← 返回列表</button>
                 <div class="flex items-center gap-1.5 min-w-0">
-                  <span class="text-base shrink-0">💬</span>
                   <select id="wc-ws-switcher" aria-label="切换工作区" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-bold text-slate-900 max-w-xs sm:max-w-sm truncate focus:outline-none focus:border-indigo-500"></select>
                 </div>
                 <span id="wc-ws-status" class="px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-slate-100 text-slate-700">--</span>
@@ -315,14 +392,14 @@
               </div>
 
               <div class="flex flex-wrap items-center gap-1.5 shrink-0">
-                <span class="text-[11px] text-slate-400 mr-0.5 hidden xl:inline">切换工作区能力：</span>
-                <button id="wc-act-detail" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">🧩 任务编排</button>
-                <button id="wc-act-files" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">📂 文件主视图</button>
-                <button id="wc-act-context" type="button" class="px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-medium">🧬 上下文与产物</button>
-                <button id="wc-act-states" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">🕘 检查点</button>
-                <button id="wc-act-patch" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">⚙️ 设置</button>
-                <button id="wc-act-migrate" type="button" class="px-2.5 py-1.5 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 font-medium">⇄ 派发 / 迁移</button>
-                <button id="wc-fullscreen-btn" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">⛶ 沉浸全屏</button>
+                <span id="wc-lifecycle-actions" class="inline-flex items-center gap-1.5"></span>
+                <button id="wc-act-detail" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">任务编排</button>
+                <button id="wc-act-files" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">文件浏览</button>
+                <button id="wc-act-context" type="button" class="px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-medium">上下文</button>
+                <button id="wc-act-states" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">检查点</button>
+                <button id="wc-act-patch" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">设置</button>
+                <button id="wc-act-migrate" type="button" class="px-2.5 py-1.5 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 font-medium">迁移</button>
+                <button id="wc-fullscreen-btn" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">全屏</button>
               </div>
             </div>
 
@@ -345,23 +422,28 @@
                     <select id="wc-session-select" class="px-2 py-1 rounded-lg border border-slate-200 bg-white font-mono text-slate-900 font-semibold"></select>
                   </label>
                   <div id="wc-new-session-box" class="hidden inline-flex items-center gap-1">
-                    <input id="wc-new-session-input" type="text" placeholder="新 session_key" class="w-28 px-2 py-1 rounded-lg border border-indigo-300 bg-white font-mono" />
+                    <input id="wc-new-session-input" type="text" placeholder="会话标识" class="w-28 px-2 py-1 rounded-lg border border-indigo-300 bg-white font-mono" />
                     <button id="wc-new-session-ok" type="button" class="px-2 py-1 rounded-lg bg-indigo-600 text-white font-semibold">创建</button>
-                    <button id="wc-new-session-cancel" type="button" class="px-1.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-500">✕</button>
+                    <button id="wc-new-session-cancel" type="button" class="px-1.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-500">取消</button>
                   </div>
                   <label class="inline-flex items-center gap-1 text-slate-600">
-                    <span>Profile</span>
+                    <span>智能体</span>
                     <select id="wc-profile-select" class="px-2 py-1 rounded-lg border border-slate-200 bg-white font-mono text-slate-800"></select>
                   </label>
+                  <span id="wc-profile-compat-warn" class="hidden px-2 py-0.5 rounded-full border border-amber-200 bg-amber-50 text-amber-800 text-[10px] font-semibold">当前节点不支持</span>
                 </div>
 
-                <div id="wc-pty-controls" class="hidden flex flex-wrap items-center gap-2">
+                <div id="wc-pty-controls" class="hidden flex flex-wrap items-center gap-1.5">
                   <select id="wc-pty-size" class="px-2 py-1 rounded-lg border border-slate-200 bg-white font-mono text-[11px]">
                     <option value="120x36">120x36</option>
                     <option value="160x48">160x48</option>
                     <option value="80x24">80x24</option>
                   </select>
-                  <button id="wc-pty-ctrlc-btn" type="button" class="px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 font-semibold">发送 Ctrl+C</button>
+                  <button id="wc-pty-ctrlc-btn" type="button" class="px-2 py-1 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 font-semibold text-[11px]">Ctrl+C</button>
+                  <button id="wc-pty-ctrld-btn" type="button" class="px-2 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 font-medium text-[11px]">Ctrl+D</button>
+                  <button id="wc-pty-clear-btn" type="button" class="px-2 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 font-medium text-[11px]">清屏</button>
+                  <button id="wc-pty-download-btn" type="button" class="px-2 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 font-medium text-[11px]">下载日志</button>
+                  <button id="wc-pty-quick-launch-btn" type="button" class="hidden px-2.5 py-1 rounded-lg bg-slate-900 text-white hover:bg-slate-800 font-semibold text-[11px]">启动终端</button>
                   <label class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-white cursor-pointer select-none text-[11px]">
                     <input id="wc-autoscroll" type="checkbox" checked class="rounded border-slate-300" />
                     <span>自动滚屏</span>
@@ -372,55 +454,56 @@
               <div class="flex flex-wrap items-center gap-2 shrink-0">
                 <button id="wc-tools-toggle-btn" type="button" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 font-semibold text-slate-800">
                   <span id="wc-tools-dot" class="hidden w-2 h-2 rounded-full bg-emerald-500 acp-pulse-dot"></span>
-                  <span>⚡ 命令与工具</span>
+                  <span>命令与工具</span>
                   <span id="wc-tools-badge" class="px-1.5 py-0.5 rounded-full text-[10px] bg-slate-100 text-slate-700">0</span>
                 </button>
 
-                <button id="wc-complete-session-btn" type="button" class="hidden px-2.5 py-1 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 font-semibold">✓ 结束常会话</button>
+                <button id="wc-complete-session-btn" type="button" class="hidden px-2.5 py-1 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 font-semibold">结束会话</button>
 
                 <div class="relative">
-                  <button id="wc-more-btn" type="button" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-medium">⚙️ 更多 ▾</button>
-                  <div id="wc-more-menu" class="hidden absolute right-0 mt-1.5 w-64 rounded-xl border border-slate-200 bg-white shadow-xl p-2 space-y-2 z-40 text-xs">
+                  <button id="wc-more-btn" type="button" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-medium">更多 ▾</button>
+                  <div id="wc-more-menu" class="hidden absolute right-0 mt-1.5 w-60 rounded-xl border border-slate-200 bg-white shadow-xl p-2 space-y-2 z-40 text-xs">
                     <div class="px-2 py-1">
-                      <label class="block text-[11px] font-semibold text-slate-500 mb-1">ACP 权限策略</label>
+                      <label class="block text-[11px] font-semibold text-slate-500 mb-1">权限策略</label>
                       <select id="wc-perm-select" class="w-full px-2 py-1 rounded-lg border border-slate-200 bg-slate-50 font-mono text-[11px]">
-                        <option value="AUTO_IN_WORKSPACE" selected>AUTO_IN_WORKSPACE (默认)</option>
-                        <option value="APPROVE_WRITES">APPROVE_WRITES (写入前审批)</option>
-                        <option value="APPROVE_ALL">APPROVE_ALL (全量审批)</option>
+                        <option value="AUTO_IN_WORKSPACE" selected>工作区内自动</option>
+                        <option value="APPROVE_WRITES">写入前审批</option>
+                        <option value="APPROVE_ALL">全量审批</option>
                       </select>
                     </div>
                     <div class="border-t border-slate-100 pt-1 space-y-0.5">
-                      <button type="button" id="wc-more-switch-pty" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50">🖥️ 切换为托管终端 (PTY)</button>
-                      <button type="button" id="wc-more-switch-acp" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50">💬 切换为 ACP 对话</button>
-                      <button type="button" id="wc-more-reconnect" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50">🔄 重连流 / 刷新快照</button>
-                      <button type="button" id="wc-more-raw-logs" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50">📜 查看原始 SSE / 终端日志</button>
-                      <button type="button" id="wc-more-release-host" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-amber-50 text-amber-800">⏸ 释放节点托管 (UNBIND)</button>
+                      <button type="button" id="wc-more-switch-pty" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50">切换 PTY 终端</button>
+                      <button type="button" id="wc-more-switch-acp" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50">切换 ACP 对话</button>
+                      <button type="button" id="wc-more-reconnect" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50">重连数据流</button>
+                      <button type="button" id="wc-more-raw-logs" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50">原始事件日志</button>
+                      <button type="button" id="wc-more-release-host" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-rose-50 text-rose-600">释放节点托管</button>
                     </div>
                   </div>
                 </div>
-                <button id="wc-exit-fullscreen-btn" type="button" class="hidden px-2.5 py-1 rounded-lg bg-slate-900 text-white hover:bg-slate-800 font-semibold">✕ 退出全屏</button>
+                <button id="wc-exit-fullscreen-btn" type="button" class="hidden px-2.5 py-1 rounded-lg bg-slate-900 text-white hover:bg-slate-800 font-semibold">退出全屏</button>
               </div>
             </div>
 
             <div id="wc-truncation-banner" class="hidden px-4 py-2 bg-amber-50 border-b border-amber-200 text-amber-900 text-[11px] shrink-0"></div>
             <div id="wc-interaction-bar" class="hidden px-4 py-3 bg-violet-50 border-b border-violet-200 space-y-2 shrink-0"></div>
 
-            <div class="flex-1 min-h-0 flex overflow-hidden">
-              <div class="flex-1 min-w-0 flex flex-col min-h-0">
+            <div class="flex-1 min-h-0 flex overflow-hidden relative">
+              <div class="flex-1 min-w-0 flex flex-col min-h-0 relative">
                 <div id="wc-primary-viewport" class="flex-1 overflow-y-auto min-h-0"></div>
+                <button id="wc-jump-bottom-btn" type="button" class="jump-bottom-btn hidden">↓ 回到底部</button>
 
-                <form id="wc-composer-form" class="px-4 py-3 border-t border-slate-200 bg-slate-50 flex items-center gap-2 shrink-0">
-                  <span id="wc-composer-prefix" class="badge-mono text-indigo-600 font-bold shrink-0">ACP &gt;</span>
-                  <input id="wc-composer-input" type="text" autocomplete="off" placeholder="输入指令开启或继续 ACP 对话（后台命令运行中也不锁输入）..." class="flex-1 min-w-0 px-3 py-2 border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-500 text-xs" />
-                  <button id="wc-stop-turn-btn" type="button" class="hidden px-3 py-2 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 font-semibold shrink-0">⏹ 停止当前轮</button>
-                  <button id="wc-composer-submit" type="submit" class="px-4 py-2 rounded-lg bg-slate-900 text-white font-semibold hover:bg-slate-800 shrink-0">发送</button>
+                <form id="wc-composer-form" class="px-4 py-2.5 border-t border-slate-200 bg-slate-50 flex items-end gap-2 shrink-0">
+                  <span id="wc-composer-prefix" class="badge-mono text-indigo-600 font-bold shrink-0 pb-2">ACP &gt;</span>
+                  <textarea id="wc-composer-input" rows="1" autocomplete="off" placeholder="输入指令（Enter 发送，Shift+Enter 换行）" class="composer-ta flex-1 min-w-0 px-3 py-2 border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-500 text-xs"></textarea>
+                  <button id="wc-stop-turn-btn" type="button" class="hidden px-3 py-2 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 font-semibold shrink-0">停止</button>
+                  <button id="wc-composer-submit" type="submit" class="px-4 py-2 rounded-lg bg-slate-900 text-white font-semibold hover:bg-slate-800 shrink-0 h-9">发送</button>
                 </form>
               </div>
 
               <aside id="wc-tools-pane" class="hidden w-[400px] max-w-[46%] shrink-0 border-l border-slate-200 bg-white flex flex-col min-h-0">
                 <div class="px-3.5 py-2.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-2 shrink-0">
                   <div class="font-bold text-slate-800 text-xs flex items-center gap-1.5">
-                    <span>⚡ 命令与工具执行</span>
+                    <span>命令与工具</span>
                     <span id="wc-tools-pane-count" class="text-[11px] font-normal text-slate-500"></span>
                   </div>
                   <button id="wc-tools-close-btn" type="button" class="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 text-[11px]">收起</button>
@@ -454,10 +537,10 @@
           <p id="ws-detail-sub" class="text-xs text-slate-500 mt-0.5 truncate">--</p>
         </div>
         <div class="flex flex-wrap items-center gap-1.5 shrink-0 text-xs">
-          <button id="ws-detail-console-btn" type="button" class="px-3 py-1 rounded-lg bg-slate-900 text-white font-medium hover:bg-slate-800">终端接管</button>
-          <button id="ws-detail-files-btn" type="button" class="px-3 py-1 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 font-medium hover:bg-emerald-100">📂 文件主视图</button>
-          <button id="ws-detail-context-btn" type="button" class="px-3 py-1 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 font-medium hover:bg-indigo-100">上下文与产物</button>
-          <button id="ws-detail-patch-btn" type="button" class="px-3 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">设置 (PATCH)</button>
+          <button id="ws-detail-console-btn" type="button" class="px-3 py-1 rounded-lg bg-slate-900 text-white font-medium hover:bg-slate-800">控制台</button>
+          <button id="ws-detail-files-btn" type="button" class="px-3 py-1 rounded-lg border border-slate-200 bg-white text-slate-700 font-medium hover:bg-slate-50">文件浏览</button>
+          <button id="ws-detail-context-btn" type="button" class="px-3 py-1 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 font-medium hover:bg-indigo-100">上下文</button>
+          <button id="ws-detail-patch-btn" type="button" class="px-3 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">设置</button>
           <button id="ws-detail-states-btn" type="button" class="px-3 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">检查点</button>
           <button id="close-ws-detail" type="button" class="px-3 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">关闭</button>
         </div>
@@ -473,11 +556,11 @@
     <div class="w-full max-w-3xl h-full bg-white shadow-2xl border-l border-slate-200 flex flex-col">
       <div class="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-3">
         <div class="min-w-0">
-          <h3 id="ctx-drawer-title" class="text-base font-bold text-slate-900 truncate">上下文与产出浏览器</h3>
+          <h3 id="ctx-drawer-title" class="text-base font-bold text-slate-900 truncate">上下文与产物</h3>
           <p id="ctx-drawer-sub" class="text-xs text-slate-500 mt-0.5 truncate">--</p>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
-          <button id="ctx-open-files-btn" type="button" class="px-3 py-1 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 text-xs font-medium hover:bg-emerald-100">📂 进入文件主视图</button>
+          <button id="ctx-open-files-btn" type="button" class="px-3 py-1 rounded-lg border border-slate-200 bg-white text-slate-700 text-xs font-medium hover:bg-slate-50">文件浏览</button>
           <button id="close-context-drawer" type="button" class="px-3 py-1 rounded-lg border border-slate-200 text-xs hover:bg-slate-50">关闭</button>
         </div>
       </div>
@@ -491,7 +574,7 @@
       <div class="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-3">
         <div class="min-w-0">
           <div class="flex flex-wrap items-center gap-2">
-            <h3 id="host-drawer-title" class="text-base font-bold text-slate-900 truncate">主机配置详情</h3>
+            <h3 id="host-drawer-title" class="text-base font-bold text-slate-900 truncate">节点详情</h3>
             <span id="host-drawer-status" class="px-2 py-0.5 rounded-full border text-[11px] font-semibold bg-slate-100 text-slate-700">--</span>
           </div>
           <p id="host-drawer-sub" class="text-xs text-slate-500 mt-0.5 truncate">--</p>
@@ -507,8 +590,8 @@
     <div id="update-drawer-panel" class="w-full max-w-2xl h-full bg-white shadow-2xl border-l border-slate-200 flex flex-col">
       <div class="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-3">
         <div class="min-w-0">
-          <h3 class="text-base font-bold text-slate-900 truncate">版本发布与升级审计记录</h3>
-          <p class="text-xs text-slate-500 mt-0.5 truncate">GitHub Releases 缓存包校验、Control SQLite 自动备份与 Agent 重启状态追踪</p>
+          <h3 class="text-base font-bold text-slate-900 truncate">版本与升级</h3>
+          <p class="text-xs text-slate-500 mt-0.5 truncate">版本发布说明与升级记录</p>
         </div>
         <button id="close-update-drawer" type="button" class="px-3 py-1 rounded-lg border border-slate-200 text-xs hover:bg-slate-50 shrink-0">关闭</button>
       </div>
@@ -516,21 +599,42 @@
     </div>
   </div>
 
+  <!-- Unified Confirm Modal -->
+  <div id="confirm-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-[60]">
+    <div class="bg-white rounded-2xl max-w-md w-full overflow-hidden shadow-2xl text-xs">
+      <div class="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-2">
+        <div>
+          <h3 id="confirm-modal-title" class="text-sm font-bold text-slate-900">确认操作</h3>
+          <p id="confirm-modal-sub" class="text-[11px] text-slate-500 mt-0.5">请确认以下操作</p>
+        </div>
+        <button type="button" data-close-modal="confirm-modal" class="px-2 py-1 rounded border border-slate-200">×</button>
+      </div>
+      <div class="p-5 space-y-3">
+        <p id="confirm-modal-msg" class="text-slate-700 leading-relaxed"></p>
+        <div id="confirm-modal-target" class="px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 font-mono text-[11px] text-slate-800 break-all"></div>
+      </div>
+      <div class="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2">
+        <button type="button" data-close-modal="confirm-modal" class="px-4 py-2 rounded-lg border border-slate-200 bg-white">取消</button>
+        <button type="button" id="confirm-modal-ok" class="px-4 py-2 rounded-lg bg-rose-600 text-white font-semibold hover:bg-rose-700">确认</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Admin Bearer Token Modal -->
   <div id="admin-auth-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-50">
     <form id="admin-auth-form" class="bg-white rounded-2xl max-w-md w-full p-5 space-y-3 text-xs">
       <div class="flex items-center justify-between">
-        <h3 class="text-sm font-bold">控制台管理鉴权 (Admin Bearer Token)</h3>
-        <button type="button" data-close-modal="admin-auth-modal" class="px-2 py-1 rounded border border-slate-200">✕</button>
+        <h3 class="text-sm font-bold">管理鉴权</h3>
+        <button type="button" data-close-modal="admin-auth-modal" class="px-2 py-1 rounded border border-slate-200">×</button>
       </div>
-      <p class="text-slate-500">当 Control 配置了 <code class="font-mono">admin_api_token</code> 时，此处配置的 Bearer Token 会自动附加到所有 <code class="font-mono">/api/v1/*</code> 请求及 SSE Ticket 签发中。</p>
+      <p class="text-slate-500">配置后将自动附加到全部管理请求；留空则切换为免密模式。</p>
       <div>
-        <label class="block font-medium mb-1">Bearer Token（留空清除本地凭据）</label>
-        <input id="admin-token-input" type="password" placeholder="输入 admin_api_token" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
+        <label class="block font-medium mb-1">管理令牌</label>
+        <input id="admin-token-input" type="password" placeholder="输入访问令牌" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
       </div>
       <div class="flex justify-end gap-2 pt-2">
         <button type="button" data-close-modal="admin-auth-modal" class="px-4 py-2 rounded-lg border border-slate-200">取消</button>
-        <button type="submit" class="px-4 py-2 rounded-lg bg-indigo-600 text-white font-medium">保存凭据</button>
+        <button type="submit" class="px-4 py-2 rounded-lg bg-indigo-600 text-white font-medium">保存</button>
       </div>
     </form>
   </div>
@@ -540,10 +644,10 @@
     <form id="new-workspace-form" class="bg-white rounded-2xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl text-xs">
       <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
         <div>
-          <h3 class="text-sm font-bold text-slate-900">创建工作区 (Workspace)</h3>
-          <p class="text-[11px] text-slate-500 mt-0.5">默认仅需填写工作区名称与目标即可创建；可按需附加 .md 补充文档，高级选项按需展开</p>
+          <h3 class="text-sm font-bold text-slate-900">新建工作区</h3>
+          <p class="text-[11px] text-slate-500 mt-0.5">填写名称与目标即可创建；可按需附加补充文档或展开高级设置</p>
         </div>
-        <button type="button" data-close-modal="create-workspace-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">✕</button>
+        <button type="button" data-close-modal="create-workspace-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">×</button>
       </div>
 
       <div class="p-5 overflow-y-auto space-y-3.5">
@@ -553,7 +657,7 @@
         </div>
 
         <div>
-          <label class="block font-semibold text-slate-700 mb-1">工作区目标 (Goal) <span class="text-rose-600">*</span></label>
+          <label class="block font-semibold text-slate-700 mb-1">工作区目标 <span class="text-rose-600">*</span></label>
           <textarea id="cw-goal" name="goal" rows="2" required placeholder="清晰描述终态交付目标，用于写入 .taskflow/context.json 与语义检索..." class="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-500"></textarea>
         </div>
 
@@ -564,7 +668,7 @@
               <button type="button" data-cw-git="BUILTIN_MANAGED" class="seg-pill active px-3 py-1 rounded-md font-semibold">内置 Git（默认·零配置）</button>
               <button type="button" data-cw-git="EXTERNAL" class="seg-pill px-3 py-1 rounded-md font-semibold text-slate-600">外部 Git 仓库</button>
             </div>
-            <span id="cw-git-hint" class="text-[11px] text-slate-500">由 Control Builtin Git 托管上下文与代码（main）</span>
+            <span id="cw-git-hint" class="text-[11px] text-slate-500">由内置仓库托管上下文与代码（main）</span>
           </div>
           <div id="ws-ext-git-fields" class="hidden grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
             <div class="sm:col-span-2">
@@ -588,7 +692,7 @@
               <button type="button" id="cw-md-clear-btn" class="hidden text-[11px] text-rose-600 hover:underline">清空附件</button>
             </div>
             <div id="cw-md-ext-note" class="hidden text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
-              外部 Git 仓库模式不会由 Control 写入 <code class="font-mono">seed_files</code>；上传的 <code class="font-mono">.md</code> 仅可用于手动点「应用到表单」提取文本。
+              外部仓库模式不支持自动写入补充文档；上传后仅可点击「应用到表单」提取文本。
             </div>
             <div id="cw-md-loaded-wrap" class="hidden space-y-1.5">
               <div id="cw-md-summary" class="flex flex-wrap items-center justify-between gap-2"></div>
@@ -598,10 +702,10 @@
         </div>
 
         <div>
-          <label class="block font-semibold text-slate-700 mb-1">初始执行命令（可选，留空先创建空工作区，稍后再编排任务）</label>
-          <input id="cw-cmd" name="exec_command" placeholder="例如：python3 agent_runner.py --workspace  或留空先建立空 Workspace" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono focus:outline-none focus:border-indigo-500" />
+          <label class="block font-semibold text-slate-700 mb-1">初始执行命令（可选，留空先创建工作区）</label>
+          <input id="cw-cmd" name="exec_command" placeholder="例如：python3 agent_runner.py --workspace  或留空" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono focus:outline-none focus:border-indigo-500" />
           <div id="cw-cmd-extra" class="hidden flex items-center gap-2 mt-2">
-            <span class="text-[11px] text-slate-500 shrink-0">初始任务项名称：</span>
+            <span class="text-[11px] text-slate-500 shrink-0">初始步骤名称：</span>
             <input id="cw-item-name" name="initial_item_name" value="初始执行步骤" class="flex-1 px-2.5 py-1.5 border border-slate-200 rounded-lg" />
           </div>
         </div>
@@ -634,7 +738,7 @@
                   </select>
                 </div>
                 <div>
-                  <label class="block font-medium text-slate-600 mb-1">并发槽位 (required_slots)</label>
+                  <label class="block font-medium text-slate-600 mb-1">并发槽位</label>
                   <input id="cw-slots" name="required_slots" type="number" min="1" max="32" value="1" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
                 </div>
                 <div>
@@ -646,16 +750,16 @@
                   <input id="cw-tags" name="affinity_tags" placeholder="Process,Git-Sync" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
                 </div>
                 <div>
-                  <label class="block font-medium text-slate-600 mb-1">分组 / 自定义 ID（可选）</label>
+                  <label class="block font-medium text-slate-600 mb-1">分组 / 自定义编号（可选）</label>
                   <div class="flex gap-1.5">
                     <input id="cw-group" name="owner_group" value="default" placeholder="分组" class="w-1/2 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
                     <input id="cw-id" name="workspace_id" placeholder="WS-..." class="w-1/2 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
                   </div>
                 </div>
                 <div class="sm:col-span-2">
-                  <label class="block font-medium text-slate-600 mb-1">固定工作目录名（work_dir，可选，默认使用 Workspace ID）</label>
-                  <input id="cw-work-dir" name="work_dir" placeholder="例如 proj-a（Agent 实际路径 <workspace_root>/workspaces/proj-a）" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
-                  <p class="text-[11px] text-slate-500 mt-1">各 Agent 自动准备 <code class="font-mono">tmp/</code>（<code class="font-mono">$TASKFLOW_TMP_DIR</code>，仅节点本地持久保留，不入 Git）与 <code class="font-mono">artifacts/</code>（<code class="font-mono">$TASKFLOW_ARTIFACTS_DIR</code>，默认随 Git 保留并跨节点迁移）。</p>
+                  <label class="block font-medium text-slate-600 mb-1">工作目录名称（可选，默认使用工作区编号）</label>
+                  <input id="cw-work-dir" name="work_dir" placeholder="例如 proj-a（实际路径为 workspaces/proj-a）" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+                  <p class="text-[11px] text-slate-500 mt-1">节点自动挂载 <code class="font-mono">tmp/</code>（本地临时目录）与 <code class="font-mono">artifacts/</code>（同步成果目录）。</p>
                 </div>
               </div>
               <div id="cw-node-compat" class="text-[11px]"></div>
@@ -663,25 +767,25 @@
 
             <div class="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
               <div class="flex items-center justify-between">
-                <span class="font-bold text-slate-700">上下文与产物净化保留策略</span>
+                <span class="font-bold text-slate-700">上下文与产物保留策略</span>
                 <button type="button" id="cw-dryrun-btn" class="text-[11px] font-semibold text-indigo-600 hover:underline">试算路径匹配 ▾</button>
               </div>
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <div>
-                  <label class="block font-medium text-slate-600 mb-1">保留模式</label>
+                  <label class="block font-medium text-slate-600 mb-1">保留策略</label>
                   <select id="cw-ret-mode" name="retention_mode" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
-                    <option value="GOAL_DECLARED_FILES" selected>按白名单保留产物 (GOAL_DECLARED_FILES)</option>
-                    <option value="CONTEXT_ONLY">仅保留 .taskflow 与 artifacts/ (CONTEXT_ONLY)</option>
+                    <option value="GOAL_DECLARED_FILES" selected>白名单保留</option>
+                    <option value="CONTEXT_ONLY">仅保留上下文</option>
                   </select>
                 </div>
                 <div id="cw-allow-wrap">
-                  <label class="block font-medium text-slate-600 mb-1">allow_globs（逗号分隔）</label>
+                  <label class="block font-medium text-slate-600 mb-1">保留白名单（逗号分隔）</label>
                   <input id="cw-allow-globs" name="goal_declared_files" value="docs/**,src/**,outcomes/**,*.md" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
                 </div>
               </div>
               <div id="cw-ret-extra" class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <div>
-                  <label class="block font-medium text-slate-600 mb-1">deny_globs（排除规则）</label>
+                  <label class="block font-medium text-slate-600 mb-1">排除规则（逗号分隔）</label>
                   <input id="cw-deny-globs" name="deny_globs" value="**/*.tmp,**/target/**" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
                 </div>
                 <div>
@@ -691,37 +795,37 @@
               </div>
               <div id="cw-dryrun-box" class="hidden pt-2 border-t border-dashed border-slate-300 space-y-2">
                 <div class="flex gap-2">
-                  <input id="cw-test-path" placeholder="输入工作区相对路径即时测算，如 docs/plan.md" class="flex-1 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+                  <input id="cw-test-path" placeholder="输入相对路径试算，如 docs/plan.md" class="flex-1 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
                   <button type="button" id="cw-test-path-btn" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium">试算</button>
                 </div>
                 <table class="w-full text-left text-[11px] bg-white rounded-lg overflow-hidden border border-slate-200">
-                  <thead class="bg-slate-100 text-slate-600"><tr><th class="py-1.5 px-2.5">工作区相对路径</th><th class="py-1.5 px-2.5">判定</th><th class="py-1.5 px-2.5">命中规则</th></tr></thead>
+                  <thead class="bg-slate-100 text-slate-600"><tr><th class="py-1.5 px-2.5">路径</th><th class="py-1.5 px-2.5">判定</th><th class="py-1.5 px-2.5">命中规则</th></tr></thead>
                   <tbody id="cw-dryrun-tbody"></tbody>
                 </table>
               </div>
             </div>
 
             <div class="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
-              <div class="font-bold text-slate-700">交互治理与初始任务微调</div>
+              <div class="font-bold text-slate-700">交互策略与初始执行</div>
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <div>
                   <label class="block font-medium text-slate-600 mb-1">交互超时策略</label>
                   <select id="cw-timeout-policy" name="timeout_policy" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
-                    <option value="KEEP_WAITING" selected>持续等待人工响应 (KEEP_WAITING)</option>
+                    <option value="KEEP_WAITING" selected>持续等待人工响应</option>
                     <option value="AUTO_SELECT_DEFAULT">超时自动采用默认选项</option>
                     <option value="PAUSE_AND_UNBIND">超时暂停并释放节点</option>
                   </select>
                 </div>
                 <div id="cw-timeout-secs-wrap" class="hidden">
-                  <label class="block font-medium text-slate-600 mb-1">超时秒数 (after_secs)</label>
+                  <label class="block font-medium text-slate-600 mb-1">超时时间（秒）</label>
                   <input id="cw-timeout-secs" name="timeout_after_secs" type="number" min="10" value="1800" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
                 </div>
                 <div>
-                  <label class="block font-medium text-slate-600 mb-1">初始任务驱动模式</label>
+                  <label class="block font-medium text-slate-600 mb-1">交互驱动模式</label>
                   <select id="cw-driver-mode" name="interaction_mode" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
-                    <option value="PTY_CONSOLE" selected>PTY 实时终端 (PTY_CONSOLE)</option>
-                    <option value="STRUCTURED_IPC">结构化 NDJSON 侧信道 (STRUCTURED_IPC)</option>
-                    <option value="ACP_AGENT">ACP 智能体会话 (ACP_AGENT)</option>
+                    <option value="PTY_CONSOLE" selected>PTY 实时终端</option>
+                    <option value="STRUCTURED_IPC">结构化会话通道</option>
+                    <option value="ACP_AGENT">ACP 智能体会话</option>
                   </select>
                 </div>
                 <div>
@@ -731,47 +835,47 @@
               </div>
               <div id="cw-acp-fields" class="hidden grid grid-cols-1 sm:grid-cols-2 gap-2.5 p-2.5 rounded-xl border border-indigo-200 bg-indigo-50/40">
                 <div>
-                  <label class="block font-medium text-slate-600 mb-1">ACP Profile</label>
+                  <label class="block font-medium text-slate-600 mb-1">智能体配置</label>
                   <select id="cw-acp-profile" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono">
                     <option value="agy" selected>agy (默认)</option>
                   </select>
                 </div>
                 <div>
-                  <label class="block font-medium text-slate-600 mb-1">会话模式 (SessionMode)</label>
+                  <label class="block font-medium text-slate-600 mb-1">会话模式</label>
                   <select id="cw-acp-session-mode" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
-                    <option value="MULTI_TURN" selected>MULTI_TURN (常会话多轮复用)</option>
-                    <option value="SINGLE_TURN">SINGLE_TURN (单次执行)</option>
+                    <option value="MULTI_TURN" selected>多轮复用</option>
+                    <option value="SINGLE_TURN">单轮执行</option>
                   </select>
                 </div>
                 <div>
-                  <label class="block font-medium text-slate-600 mb-1">会话键 (session_key)</label>
+                  <label class="block font-medium text-slate-600 mb-1">会话通道</label>
                   <input id="cw-acp-session-key" value="main" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
                 </div>
                 <div>
-                  <label class="block font-medium text-slate-600 mb-1">权限治理策略</label>
+                  <label class="block font-medium text-slate-600 mb-1">权限策略</label>
                   <select id="cw-acp-perm" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono">
-                    <option value="AUTO_IN_WORKSPACE" selected>AUTO_IN_WORKSPACE (默认)</option>
-                    <option value="APPROVE_WRITES">APPROVE_WRITES (写入前审批)</option>
-                    <option value="APPROVE_ALL">APPROVE_ALL (全量审批)</option>
+                    <option value="AUTO_IN_WORKSPACE" selected>工作区内自动放行</option>
+                    <option value="APPROVE_WRITES">写入前审批</option>
+                    <option value="APPROVE_ALL">全量审批</option>
                   </select>
                 </div>
               </div>
               <div class="flex flex-wrap items-center gap-4 pt-1 text-slate-700">
                 <label class="flex items-center gap-1.5 cursor-pointer">
                   <input id="cw-open-console-after" type="checkbox" class="rounded border-slate-300" />
-                  <span>创建后立即进入「交互工作台」</span>
+                  <span>创建后直接进入控制台</span>
                 </label>
                 <label class="flex items-center gap-1.5 cursor-pointer">
                   <input id="cw-auto-plan" name="allow_auto_plan_mutation" type="checkbox" class="rounded border-slate-300" />
-                  <span>允许 Agent 运行中提议追加任务 (<code class="font-mono">PROPOSE_ITEMS</code>)</span>
+                  <span>允许智能体运行中提议追加任务</span>
                 </label>
                 <label class="flex items-center gap-1.5 cursor-pointer">
                   <input id="cw-resumable" name="resumable" type="checkbox" checked class="rounded border-slate-300" />
-                  <span>支持断点续跑 (<code class="font-mono">resumable</code>)</span>
+                  <span>支持断点续跑</span>
                 </label>
                 <label class="flex items-center gap-1.5 cursor-pointer">
                   <input id="cw-cross-platform" name="cross_platform" type="checkbox" class="rounded border-slate-300" />
-                  <span>声明可跨 OS 迁移</span>
+                  <span>支持跨平台迁移</span>
                 </label>
               </div>
             </div>
@@ -792,9 +896,9 @@
       <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2">
         <div>
           <h3 class="text-sm font-bold">接入计算节点</h3>
-          <p class="text-slate-500 mt-0.5">安装或启动 Agent 时直接指定 Control 地址即可自动注册并上报主机 HostInfo</p>
+          <p class="text-slate-500 mt-0.5">安装或启动客户端并指向控制面地址即可自动注册并上报主机信息</p>
         </div>
-        <button type="button" data-close-modal="create-node-modal" class="px-2.5 py-1 rounded-lg border border-slate-200">✕</button>
+        <button type="button" data-close-modal="create-node-modal" class="px-2.5 py-1 rounded-lg border border-slate-200">×</button>
       </div>
 
       <div class="p-5 overflow-y-auto space-y-4">
@@ -899,7 +1003,7 @@
             </div>
             <div>
               <label class="block font-medium mb-1">Control 服务地址</label>
-              <input id="un-control-url" type="text" placeholder="http://192.168.10.10:8080" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
+              <input id="un-control-url" type="text" placeholder="http://192.168.10.10:19080" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
             </div>
             <div>
               <label class="block font-medium mb-1">节点 ID（可选，Agent 注销用）</label>
@@ -1015,11 +1119,8 @@
   <div id="patch-workspace-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-50">
     <form id="patch-workspace-form" class="bg-white rounded-2xl max-w-xl w-full max-h-[88vh] flex flex-col overflow-hidden shadow-2xl text-xs">
       <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2">
-        <div>
-          <h3 id="pm-title" class="text-sm font-bold text-slate-900">Workspace 设置</h3>
-          <p class="text-[11px] text-slate-500 mt-0.5">对应 <code class="font-mono">PATCH /api/v1/workspaces/{id}</code></p>
-        </div>
-        <button type="button" data-close-modal="patch-workspace-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">✕</button>
+        <h3 id="pm-title" class="text-sm font-bold text-slate-900">工作区设置</h3>
+        <button type="button" data-close-modal="patch-workspace-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">×</button>
       </div>
       <div class="p-5 overflow-y-auto space-y-3">
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1038,57 +1139,74 @@
           </div>
         </div>
         <div>
-          <label class="block font-medium text-slate-700 mb-1">工作区目标 (common_goal)</label>
+          <label class="block font-medium text-slate-700 mb-1">工作区目标</label>
           <textarea id="pm-goal" rows="2" required class="w-full px-3 py-2 border border-slate-200 rounded-lg"></textarea>
         </div>
         <div>
-          <label class="block font-medium text-slate-700 mb-1">固定工作目录名 (work_dir)</label>
+          <label class="block font-medium text-slate-700 mb-1">工作目录名</label>
           <input id="pm-work-dir" type="text" placeholder="相对目录名，如 proj-a" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono disabled:bg-slate-100 disabled:text-slate-500" />
-          <p id="pm-work-dir-hint" class="text-[11px] text-slate-500 mt-0.5">仅未绑定节点前可修改；对应 Agent 目录 <code class="font-mono">&lt;workspace_root&gt;/workspaces/&lt;work_dir&gt;</code>。</p>
+          <p id="pm-work-dir-hint" class="text-[11px] text-slate-500 mt-0.5">仅未绑定节点前可修改。</p>
         </div>
         <div>
           <label class="block font-medium text-slate-700 mb-1">亲和标签（逗号分隔）</label>
           <input id="pm-tags" type="text" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
         </div>
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <div>
-            <label class="block font-medium text-slate-700 mb-1">产物保留模式</label>
+            <label class="block font-medium text-slate-700 mb-1">保留策略</label>
             <select id="pm-ret-mode" class="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white">
-              <option value="GOAL_DECLARED_FILES">GOAL_DECLARED_FILES</option>
-              <option value="CONTEXT_ONLY">CONTEXT_ONLY</option>
+              <option value="GOAL_DECLARED_FILES">白名单保留</option>
+              <option value="CONTEXT_ONLY">仅保留上下文</option>
             </select>
           </div>
           <div id="pm-allow-wrap">
-            <label class="block font-medium text-slate-700 mb-1">allow_globs（逗号分隔）</label>
+            <label class="block font-medium text-slate-700 mb-1">保留白名单</label>
             <input id="pm-allow" type="text" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
+          </div>
+          <div id="pm-max-mb-wrap">
+            <label class="block font-medium text-slate-700 mb-1">单文件上限 (MB)</label>
+            <input id="pm-max-mb" type="number" min="1" placeholder="不限" class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
           </div>
         </div>
         <div id="pm-deny-wrap">
-          <label class="block font-medium text-slate-700 mb-1">deny_globs（逗号分隔）</label>
+          <label class="block font-medium text-slate-700 mb-1">排除规则</label>
           <input id="pm-deny" type="text" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
+        </div>
+        <div id="pm-dryrun-box" class="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2">
+          <div class="flex items-center justify-between gap-2">
+            <span class="font-semibold text-slate-700">保留规则试算</span>
+            <div class="flex gap-1.5">
+              <input id="pm-test-path" placeholder="输入路径试算，如 src/lib.rs" class="px-2.5 py-1 border border-slate-200 rounded-lg bg-white font-mono w-48" />
+              <button type="button" id="pm-test-btn" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 font-medium">试算</button>
+            </div>
+          </div>
+          <table class="w-full text-left text-[11px] bg-white rounded-lg overflow-hidden border border-slate-200">
+            <thead class="bg-slate-100 text-slate-600"><tr><th class="py-1.5 px-2.5">路径</th><th class="py-1.5 px-2.5">判定</th><th class="py-1.5 px-2.5">命中规则</th></tr></thead>
+            <tbody id="pm-dryrun-tbody"></tbody>
+          </table>
         </div>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
             <label class="block font-medium text-slate-700 mb-1">交互超时策略</label>
             <select id="pm-timeout" class="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white">
-              <option value="KEEP_WAITING">KEEP_WAITING</option>
-              <option value="AUTO_SELECT_DEFAULT">AUTO_SELECT_DEFAULT</option>
-              <option value="PAUSE_AND_UNBIND">PAUSE_AND_UNBIND</option>
+              <option value="KEEP_WAITING">持续等待人工响应</option>
+              <option value="AUTO_SELECT_DEFAULT">超时自动采用默认选项</option>
+              <option value="PAUSE_AND_UNBIND">超时暂停并释放节点</option>
             </select>
           </div>
           <div id="pm-timeout-secs-wrap" class="hidden">
-            <label class="block font-medium text-slate-700 mb-1">超时秒数 (after_secs)</label>
+            <label class="block font-medium text-slate-700 mb-1">超时秒数</label>
             <input id="pm-timeout-secs" type="number" min="10" value="1800" class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
           </div>
         </div>
         <label class="flex items-center gap-2 text-slate-700 cursor-pointer pt-1">
           <input id="pm-auto-plan" type="checkbox" class="rounded border-slate-300" />
-          <span>允许 Agent 运行中通过 <code class="font-mono">PROPOSE_ITEMS</code> 提议追加任务</span>
+          <span>允许智能体运行中提议追加任务</span>
         </label>
       </div>
       <div class="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2">
         <button type="button" data-close-modal="patch-workspace-modal" class="px-4 py-2 rounded-lg border border-slate-200 bg-white">取消</button>
-        <button type="submit" class="px-4 py-2 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">保存更改 (PATCH)</button>
+        <button type="submit" class="px-4 py-2 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">保存</button>
       </div>
     </form>
   </div>
@@ -1111,10 +1229,13 @@
     <div class="bg-white rounded-2xl max-w-3xl w-full max-h-[82vh] flex flex-col overflow-hidden shadow-2xl text-xs">
       <div class="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50">
         <div class="min-w-0">
-          <h3 class="text-sm font-bold text-slate-900">底层 SSE / 终端原始事件日志</h3>
+          <h3 class="text-sm font-bold text-slate-900">原始事件日志</h3>
           <p id="raw-log-sub" class="text-[11px] text-slate-500 mt-0.5 truncate">--</p>
         </div>
-        <button type="button" data-close-modal="raw-log-modal" class="px-3 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50">关闭</button>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button type="button" id="raw-log-copy-btn" class="px-3 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium">复制</button>
+          <button type="button" data-close-modal="raw-log-modal" class="px-3 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50">关闭</button>
+        </div>
       </div>
       <pre id="raw-log-body" class="console-screen flex-1 overflow-y-auto p-4 text-[11px] whitespace-pre-wrap break-words"></pre>
     </div>

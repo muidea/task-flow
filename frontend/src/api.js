@@ -348,6 +348,34 @@ export class TaskFlowApiClient {
     return this._request(`/workspaces/${encodeURIComponent(wsId)}/files/content?${qs.toString()}`);
   }
 
+  async fetchWorkspaceFileBlob(wsId, path, { source = 'auto' } = {}) {
+    const qs = new URLSearchParams();
+    qs.set('path', path);
+    if (source) qs.set('source', source);
+    const headers = {};
+    if (this.adminToken) {
+      headers.Authorization = `Bearer ${this.adminToken}`;
+    }
+    const res = await fetch(
+      `${this.baseUrl}/workspaces/${encodeURIComponent(wsId)}/files/download?${qs.toString()}`,
+      { headers }
+    );
+    if (!res.ok) {
+      if (res.status === 401 && typeof this.onAuthRequired === 'function') {
+        this.onAuthRequired();
+      }
+      let msg = `HTTP ${res.status}`;
+      try {
+        const body = await res.json();
+        if (body && body.code && body.message) msg = `[${body.code}] ${body.message}`;
+        else if (body && body.message) msg = body.message;
+      } catch (_) {}
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    return { blob, contentType: res.headers.get('Content-Type') || blob.type || '' };
+  }
+
   async downloadWorkspaceFile(wsId, path, { source = 'auto' } = {}) {
     const qs = new URLSearchParams();
     qs.set('path', path);

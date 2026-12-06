@@ -330,3 +330,113 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
 #fe-main-card.fixed {
   margin: 0 !important;
 }
+
+.dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  display: inline-block;
+  flex-shrink: 0;
+  background-color: currentColor;
+}
+
+.drop-eligible {
+  border-color: #4f46e5 !important;
+  background-color: rgba(238, 242, 255, 0.38) !important;
+}
+
+.drop-eligible.drop-zone-active {
+  border-color: #4338ca !important;
+  background-color: #eef2ff !important;
+  transform: translateY(-2px);
+}
+
+.drop-ineligible {
+  border-color: #fecdd3 !important;
+  background-color: rgba(255, 241, 242, 0.45) !important;
+  opacity: 0.72;
+}
+
+.pool-dropzone {
+  border: 2px dashed #e2e8f0;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.pool-dropzone.drop-eligible {
+  border-color: #d97706 !important;
+  background-color: #fffbeb !important;
+}
+
+.kanban-scroll {
+  display: flex;
+  gap: 12px;
+  overflow-x: auto;
+  padding-bottom: 8px;
+  align-items: stretch;
+}
+
+.kanban-scroll .kanban-col {
+  min-width: 265px;
+  max-width: 280px;
+  flex: 0 0 265px;
+}
+
+.composer-ta {
+  resize: none;
+  min-height: 36px;
+  max-height: 150px;
+  line-height: 1.45;
+}
+
+.jump-bottom-btn {
+  position: absolute;
+  bottom: 14px;
+  right: 18px;
+  z-index: 10;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background-color: #0f172a;
+  color: #ffffff;
+  border: 1px solid #334155;
+  font-size: 11px;
+  font-weight: 600;
+  box-shadow: 0 6px 16px rgba(15, 23, 42, 0.25);
+}
+
+@keyframes highlightPulse {
+  0% { box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.45); background-color: #eef2ff; }
+  100% { box-shadow: 0 0 0 0 rgba(79, 70, 229, 0); }
+}
+
+.highlight-pulse {
+  animation: highlightPulse 1.6s ease;
+}
+
+.fe-md-view a,
+.acp-msg-prose a {
+  color: #4f46e5;
+  text-decoration: underline;
+}
+
+.fe-md-view pre,
+.acp-msg-prose pre {
+  position: relative;
+}
+
+.md-copy-code {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background-color: #1e293b;
+  color: #e2e8f0;
+  border: 1px solid #334155;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.md-copy-code:hover {
+  background-color: #334155;
+}
