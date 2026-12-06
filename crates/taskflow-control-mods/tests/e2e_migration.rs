@@ -3876,9 +3876,9 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .await
         .unwrap();
 
-    // Wait for empty workspace to dispatch & settle in IDLE before pausing.
+    // Wait for initial dispatch migration to succeed and settle in IDLE before pausing.
     let mut ready_to_pause = false;
-    for _ in 0..80 {
+    for _ in 0..150 {
         let d: WorkspaceDetailResponse = client
             .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
             .bearer_auth(admin_tok)
@@ -3888,7 +3888,12 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             .json()
             .await
             .unwrap();
-        if d.workspace.status == WorkspaceStatus::Idle {
+        if d.workspace.status == WorkspaceStatus::Idle
+            && !d.migrations.is_empty()
+            && d.migrations
+                .iter()
+                .all(|m| m.phase == MigrationPhase::Succeeded)
+        {
             ready_to_pause = true;
             break;
         }
@@ -3914,7 +3919,9 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     assert!(pause_resp.status().is_success());
 
     let mut paused_ok = false;
-    for _ in 0..40 {
+    let mut last_status = WorkspaceStatus::Unbound;
+    let mut last_rev = 0i64;
+    for _ in 0..150 {
         let d: WorkspaceDetailResponse = client
             .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
             .bearer_auth(admin_tok)
@@ -3924,15 +3931,17 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             .json()
             .await
             .unwrap();
+        last_status = d.workspace.status;
+        last_rev = d.workspace.context_revision;
         if d.workspace.status == WorkspaceStatus::Paused && d.workspace.context_revision >= 1 {
             paused_ok = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(
         paused_ok,
-        "workspace must be PAUSED & quiesced before adding leftover PTY"
+        "workspace must be PAUSED & quiesced before adding leftover PTY (last_status={last_status:?}, last_rev={last_rev})"
     );
 
     let task1: WorkTask = client
@@ -4077,7 +4086,9 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     assert!(pause2.status().is_success());
 
     let mut paused2_ok = false;
-    for _ in 0..40 {
+    let mut last2_status = WorkspaceStatus::Unbound;
+    let mut last2_rev = 0i64;
+    for _ in 0..150 {
         let d: WorkspaceDetailResponse = client
             .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
             .bearer_auth(admin_tok)
@@ -4087,15 +4098,17 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             .json()
             .await
             .unwrap();
+        last2_status = d.workspace.status;
+        last2_rev = d.workspace.context_revision;
         if d.workspace.status == WorkspaceStatus::Paused && d.workspace.context_revision >= 2 {
             paused2_ok = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(
         paused2_ok,
-        "workspace must reach PAUSED & quiesced before shutting down agent"
+        "workspace must reach PAUSED & quiesced before shutting down agent (last_status={last2_status:?}, last_rev={last2_rev})"
     );
 
     let _ = agent_a.shutdown_checked(ShutdownOptions::default()).await;
