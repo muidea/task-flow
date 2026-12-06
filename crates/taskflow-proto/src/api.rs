@@ -422,6 +422,9 @@ pub struct CreateTaskItemRequest {
     pub exec_type: String,
     #[serde(default)]
     pub driver_mode: ExecutionDriverMode,
+    #[serde(default)]
+    pub driver_config: Option<Value>,
+    #[serde(default)]
     pub exec_command: String,
     #[serde(default)]
     pub quiesce_hook_cmd: Option<String>,
@@ -443,11 +446,62 @@ pub struct PatchTaskItemRequest {
     pub depends_on: Option<Vec<String>>,
     pub name: Option<String>,
     pub driver_mode: Option<ExecutionDriverMode>,
+    #[serde(default)]
+    pub driver_config: Option<Value>,
     pub exec_command: Option<String>,
     pub quiesce_hook_cmd: Option<String>,
     pub env_overrides: Option<BTreeMap<String, String>>,
     pub resumable: Option<bool>,
     pub cross_platform: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubmitWorkspaceTurnRequest {
+    pub prompt: String,
+    #[serde(default)]
+    pub session_key: Option<String>,
+    #[serde(default)]
+    pub agent_profile: Option<String>,
+    #[serde(default)]
+    pub permission_mode: Option<AcpPermissionMode>,
+    #[serde(default)]
+    pub target_node_id: Option<String>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubmitWorkspaceTurnResponse {
+    pub workspace_id: String,
+    pub task_id: String,
+    pub item_id: String,
+    pub session_key: String,
+    pub dispatched_action: String,
+    pub epoch: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceSessionHistoryResponse {
+    pub workspace_id: String,
+    pub session_key: String,
+    pub source: WorkspaceFileSource,
+    #[serde(default)]
+    pub meta: Option<Value>,
+    #[serde(default)]
+    pub events: Vec<SessionUpdateRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterAgentProfileView {
+    pub profile: AgentProfileInfo,
+    #[serde(default)]
+    pub node_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterAgentProfilesResponse {
+    #[serde(default)]
+    pub profiles: Vec<ClusterAgentProfileView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1047,5 +1101,41 @@ mod tests {
             zh.contains("%E5%AF%B9%E8%B4%A6%E6%8A%A5%E5%91%8A.md"),
             "{zh}"
         );
+    }
+
+    #[test]
+    fn acp_driver_config_defaults_and_session_update_serde_roundtrip() {
+        let cfg = AcpDriverConfig::default();
+        assert_eq!(cfg.agent_profile, "agy");
+        assert_eq!(cfg.permission_mode, AcpPermissionMode::AutoInWorkspace);
+        assert_eq!(cfg.session_mode, SessionMode::SingleTurn);
+        assert_eq!(sanitize_session_key(""), "main");
+        assert_eq!(sanitize_session_key(" ../bad key!* "), "badkey");
+        assert_eq!(sanitize_session_key("review_1-a"), "review_1-a");
+
+        let ev = ConsoleStreamEvent::SessionUpdate {
+            update: SessionUpdateRecord {
+                seq: 42,
+                workspace_id: "WS-1".into(),
+                task_id: "TSK-1".into(),
+                item_id: "ITM-1".into(),
+                session_key: "main".into(),
+                turn_index: 2,
+                kind: SessionUpdateKind::AgentMessageChunk,
+                payload: serde_json::json!({"text": "hello acp"}),
+                timestamp: "2026-12-06T00:00:00Z".into(),
+            },
+        };
+        let encoded = serde_json::to_string(&ev).unwrap();
+        assert!(encoded.contains("\"event\":\"SESSION_UPDATE\""));
+        let decoded: ConsoleStreamEvent = serde_json::from_str(&encoded).unwrap();
+        match decoded {
+            ConsoleStreamEvent::SessionUpdate { update } => {
+                assert_eq!(update.seq, 42);
+                assert_eq!(update.turn_index, 2);
+                assert_eq!(update.kind, SessionUpdateKind::AgentMessageChunk);
+            }
+            other => panic!("unexpected event variant: {other:?}"),
+        }
     }
 }

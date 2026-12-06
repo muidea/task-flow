@@ -280,3 +280,45 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
   margin: 4px 0;
   border-top: 1px solid #f1f5f9;
 }
+
+/* Unified Workspace Console & ACP Dialogue Workbench */
+.acp-msg-prose p { margin: 4px 0; }
+.acp-msg-prose p:first-child { margin-top: 0; }
+.acp-msg-prose p:last-child { margin-bottom: 0; }
+.acp-msg-prose ul { margin: 4px 0; padding-left: 18px; list-style: disc; }
+.acp-msg-prose ol { margin: 4px 0; padding-left: 18px; list-style: decimal; }
+.acp-msg-prose li { margin: 2px 0; }
+.acp-msg-prose code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  background-color: #f1f5f9;
+  padding: 1px 4px;
+  border-radius: 4px;
+  color: #0f172a;
+}
+.acp-msg-prose pre {
+  background-color: #0b1120;
+  color: #e2e8f0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  overflow-x: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  margin: 6px 0;
+}
+.acp-msg-prose pre code { background: transparent; color: inherit; padding: 0; }
+
+@keyframes acpPulseDot {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.3; }
+}
+.acp-pulse-dot { animation: acpPulseDot 1.15s ease-in-out infinite; }
+
+#wc-main-card.wc-fullscreen {
+  position: fixed;
+  inset: 12px;
+  z-index: 45;
+  height: calc(100vh - 24px) !important;
+  margin: 0 !important;
+  box-shadow: 0 25px 50px -12px rgba(15, 23, 42, 0.35);
+}

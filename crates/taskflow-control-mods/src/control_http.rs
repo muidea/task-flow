@@ -37,23 +37,26 @@ use std::{
 };
 use taskflow_proto::{
     ApiErrorBody, AuthoritativeWorkspaceState, BatchNodeUpdateRequest, BatchNodeUpdateResponse,
-    CommitWorkspaceStateRequest, ContextInspectorQuery, ContextInspectorResponse,
-    CreateNodeRequest, CreateTaskItemRequest, CreateWorkTaskRequest, CreateWorkspaceRequest,
-    GcWorkspaceRequest, GitRepoSource, HostedWorkspaceSnapshot, HostingMode,
-    MigrateWorkspaceRequest, MigrationOrder, NodeAdminStatus, NodeHealthStatus,
-    NodeHeartbeatRequest, NodeHeartbeatResponse, PatchNodeRequest, PatchTaskItemRequest,
-    PatchWorkTaskRequest, PatchWorkspaceRequest, ReleaseManifest, ReportWorkspaceStatusRequest,
-    RuntimeSnapshotQuery, StreamTicketResponse, SubmitProposalsRequest, TaskFlowError, TaskItem,
-    TaskItemActionRequest, TriggerControlUpdateRequest, TriggerNodeUpdateRequest,
-    UpdateCheckRequest, UpdateJob, UpdateRole, UpdateStatusResponse,
-    UpsertWorkspaceContextFilesRequest, WorkTask, WorkerNodeView, Workspace,
-    WorkspaceActionRequest, WorkspaceContextFile, WorkspaceDetailResponse,
-    WorkspaceFileContentQuery, WorkspaceFileContentResponse, WorkspaceFileDownloadQuery,
-    WorkspaceFileEntry, WorkspaceFileSource, WorkspaceFileTreeQuery, WorkspaceFileTreeResponse,
-    WorkspaceFileZone, WorkspaceInputAck, WorkspaceInputCommand, WorkspaceListQuery,
-    WorkspaceRecoveryContextResponse, WorkspaceStatus, build_content_disposition_attachment,
+    ClusterAgentProfileView, ClusterAgentProfilesResponse, CommitWorkspaceStateRequest,
+    ContextInspectorQuery, ContextInspectorResponse, CreateNodeRequest, CreateTaskItemRequest,
+    CreateWorkTaskRequest, CreateWorkspaceRequest, ExecuteWorkspaceItemRequest, GcWorkspaceRequest,
+    GitRepoSource, HostedWorkspaceSnapshot, HostingMode, MigrateWorkspaceRequest, MigrationMode,
+    MigrationOrder, NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest, NodeHeartbeatResponse,
+    PatchNodeRequest, PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest,
+    ReleaseManifest, ReportWorkspaceStatusRequest, RuntimeSnapshotQuery, SessionUpdateRecord,
+    StreamTicketResponse, SubmitProposalsRequest, SubmitWorkspaceTurnRequest,
+    SubmitWorkspaceTurnResponse, TaskFlowError, TaskItem, TaskItemAction, TaskItemActionRequest,
+    TaskItemStatus, TriggerControlUpdateRequest, TriggerNodeUpdateRequest, UpdateCheckRequest,
+    UpdateJob, UpdateRole, UpdateStatusResponse, UpsertWorkspaceContextFilesRequest, WorkTask,
+    WorkerNodeView, Workspace, WorkspaceAction, WorkspaceActionRequest, WorkspaceContextFile,
+    WorkspaceDetailResponse, WorkspaceFileContentQuery, WorkspaceFileContentResponse,
+    WorkspaceFileDownloadQuery, WorkspaceFileEntry, WorkspaceFileSource, WorkspaceFileTreeQuery,
+    WorkspaceFileTreeResponse, WorkspaceFileZone, WorkspaceInputAck, WorkspaceInputCommand,
+    WorkspaceInputPayload, WorkspaceListQuery, WorkspaceRecoveryContextResponse,
+    WorkspaceSessionHistoryResponse, WorkspaceStatus, build_content_disposition_attachment,
     classify_workspace_file_zone, decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
     normalize_and_validate_workspace_file_path, resolve_preview_mode_and_limit,
+    sanitize_session_key,
     topics::{
         CONTROL_ITEMS_ACTION, CONTROL_NODES_HEARTBEAT, CONTROL_NODES_PATCH, CONTROL_NODES_REGISTER,
         CONTROL_PROPOSALS_SUBMIT, CONTROL_WORKSPACES_ACTION, CONTROL_WORKSPACES_REPORT,
@@ -434,6 +437,7 @@ fn build_router(state: HttpState) -> Router {
         .route("/healthz", get(healthz))
         .route("/api/v1/auth/status", get(get_auth_status))
         .route("/api/v1/overview", get(get_overview))
+        .route("/api/v1/agent-profiles", get(get_cluster_agent_profiles))
         .route("/api/v1/nodes", get(list_nodes).post(create_node_admin))
         .route(
             "/api/v1/nodes/{node_id}",
@@ -501,6 +505,14 @@ fn build_router(state: HttpState) -> Router {
         .route(
             "/api/v1/workspaces/{ws_id}/input",
             post(post_workspace_input),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/turns",
+            post(post_submit_workspace_turn),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/sessions/{session_key}/history",
+            get(get_workspace_session_history),
         )
         .route(
             "/api/v1/workspaces/{ws_id}/tasks",
@@ -2192,6 +2204,528 @@ async fn post_workspace_input(
         .await
         .map_err(map_hub_err)?;
     Ok(Json(decode_reply(reply)?))
+}
+
+async fn get_cluster_agent_profiles(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+) -> Result<Json<ClusterAgentProfilesResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let nodes = lease.list_nodes().await?;
+
+    let mut by_id: BTreeMap<String, ClusterAgentProfileView> = BTreeMap::new();
+    for nv in nodes {
+        let online = nv.node.admin_status == NodeAdminStatus::Online
+            && nv.node.health_status == NodeHealthStatus::Healthy;
+        for ap in &nv.node.host_info.agent_profiles {
+            let entry = by_id
+                .entry(ap.id.clone())
+                .or_insert_with(|| ClusterAgentProfileView {
+                    profile: ap.clone(),
+                    node_ids: Vec::new(),
+                });
+            if !entry.profile.available && ap.available {
+                entry.profile = ap.clone();
+            }
+            if online && ap.available && !entry.node_ids.contains(&nv.node.node_id) {
+                entry.node_ids.push(nv.node.node_id.clone());
+            }
+        }
+    }
+
+    Ok(Json(ClusterAgentProfilesResponse {
+        profiles: by_id.into_values().collect(),
+    }))
+}
+
+async fn post_submit_workspace_turn(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Json(req): Json<SubmitWorkspaceTurnRequest>,
+) -> Result<Json<SubmitWorkspaceTurnResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let prompt_trimmed = req.prompt.trim().to_string();
+    if prompt_trimmed.is_empty() {
+        return Err(TaskFlowError::InvalidRequest("prompt cannot be empty".into()).into());
+    }
+    let session_key = sanitize_session_key(req.session_key.as_deref().unwrap_or("main"));
+    let agent_profile = req
+        .agent_profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("agy")
+        .to_string();
+    let permission_mode = req.permission_mode.unwrap_or_default();
+
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let initial_ws = lease.get_workspace(&ws_id).await?;
+    if initial_ws.status == WorkspaceStatus::Migrating {
+        return Err(
+            TaskFlowError::Conflict(format!("workspace {ws_id} is currently migrating")).into(),
+        );
+    }
+    let target_change = req
+        .target_node_id
+        .as_deref()
+        .is_some_and(|t| initial_ws.assigned_node_id.as_deref() != Some(t));
+    let preselected_target_node = if initial_ws.status == WorkspaceStatus::Unbound
+        || initial_ws.assigned_node_id.is_none()
+        || target_change
+    {
+        if let Some(t) = req.target_node_id.clone() {
+            Some(t)
+        } else if let Some(a) = initial_ws.assigned_node_id.clone() {
+            Some(a)
+        } else {
+            let req_tag = format!("acp:{agent_profile}");
+            let chosen = lease
+                .list_nodes()
+                .await?
+                .into_iter()
+                .filter(|n| {
+                    n.node.admin_status == NodeAdminStatus::Online
+                        && n.node.health_status == NodeHealthStatus::Healthy
+                        && n.available_slots >= initial_ws.required_slots as i32
+                        && n.disk_free_mb >= initial_ws.disk_quota_mb as i64
+                        && (n.node.capability_tags.contains(&req_tag)
+                            || n.node
+                                .host_info
+                                .agent_profiles
+                                .iter()
+                                .any(|ap| ap.id == agent_profile && ap.available))
+                })
+                .max_by_key(|n| {
+                    let tag_hits = initial_ws
+                        .affinity_tags
+                        .iter()
+                        .filter(|t| n.node.capability_tags.contains(*t))
+                        .count();
+                    (tag_hits, n.available_slots)
+                })
+                .map(|n| n.node.node_id)
+                .ok_or_else(|| {
+                    TaskFlowError::Conflict(format!(
+                        "no online healthy node available for ACP profile '{agent_profile}'"
+                    ))
+                })?;
+            Some(chosen)
+        }
+    } else {
+        None
+    };
+
+    let (task, item, reused_idle) = lease
+        .ensure_session_turn_item(
+            &ws_id,
+            &session_key,
+            &agent_profile,
+            permission_mode,
+            &prompt_trimmed,
+        )
+        .await?;
+    let ws = lease.get_workspace(&ws_id).await?;
+
+    let needs_start_or_resume = ws.status == WorkspaceStatus::Unbound
+        || ws.assigned_node_id.is_none()
+        || matches!(
+            ws.status,
+            WorkspaceStatus::Paused | WorkspaceStatus::Blocked
+        )
+        || target_change;
+
+    if needs_start_or_resume {
+        let mut updated_item = item.clone();
+        if reused_idle {
+            let mut cfg = item
+                .acp_driver_config()
+                .unwrap_or_else(taskflow_proto::AcpDriverConfig::default);
+            cfg.agent_profile = agent_profile.clone();
+            cfg.session_key = Some(session_key.clone());
+            cfg.permission_mode = permission_mode;
+            cfg.prompt = prompt_trimmed.clone();
+            updated_item = lease
+                .patch_task_item(
+                    &item.item_id,
+                    PatchTaskItemRequest {
+                        driver_config: serde_json::to_value(&cfg).ok(),
+                        exec_command: Some(prompt_trimmed.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            if updated_item.status == TaskItemStatus::SessionIdle {
+                let _ = lease
+                    .apply_task_item_action(&updated_item.item_id, TaskItemAction::Pause, None)
+                    .await;
+                let _ = lease
+                    .apply_task_item_action(&updated_item.item_id, TaskItemAction::Resume, None)
+                    .await;
+            }
+        }
+        let ws = lease.get_workspace(&ws_id).await?;
+
+        let epoch = if let Some(target) = preselected_target_node {
+            let h = s
+                .external
+                .request::<_, Value>(
+                    MIGRATION_EXECUTE,
+                    Destination::Component(ComponentRef::module("migration-orchestrator")),
+                    MigrationExecuteMsg {
+                        workspace_id: ws_id.clone(),
+                        req: MigrateWorkspaceRequest {
+                            target_node_id: Some(target),
+                            mode: MigrationMode::LiveCheckpoint,
+                            operator: "user".into(),
+                            reason: "submit ACP turn on target node".into(),
+                            force_takeover: false,
+                        },
+                    },
+                    MessageOptions {
+                        lane_key: Some(ws_id.clone()),
+                        ..Default::default()
+                    },
+                )
+                .map_err(map_hub_err)?;
+            let reply = h.wait(Duration::from_secs(15)).await.map_err(map_hub_err)?;
+            let _order: MigrationOrder = decode_reply(reply)?;
+            lease.get_workspace(&ws_id).await?.current_epoch
+        } else {
+            let action = if ws.status == WorkspaceStatus::Blocked {
+                WorkspaceAction::Start
+            } else {
+                WorkspaceAction::Resume
+            };
+            let h = s
+                .external
+                .request::<_, Value>(
+                    CONTROL_WORKSPACES_ACTION,
+                    Destination::Component(ComponentRef::module("state-ledger")),
+                    WorkspaceActionMsg {
+                        workspace_id: ws_id.clone(),
+                        req: WorkspaceActionRequest {
+                            action,
+                            expected_version: Some(ws.version),
+                            reason: Some("submit ACP turn".into()),
+                        },
+                    },
+                    MessageOptions {
+                        lane_key: Some(ws_id.clone()),
+                        ..Default::default()
+                    },
+                )
+                .map_err(map_hub_err)?;
+            let reply = h.wait(Duration::from_secs(15)).await.map_err(map_hub_err)?;
+            let updated_ws: Workspace = decode_reply(reply)?;
+            updated_ws.current_epoch
+        };
+
+        return Ok(Json(SubmitWorkspaceTurnResponse {
+            workspace_id: ws_id,
+            task_id: task.task_id,
+            item_id: updated_item.item_id,
+            session_key,
+            dispatched_action: "START_OR_RESUME".to_string(),
+            epoch,
+        }));
+    }
+
+    if reused_idle {
+        let mut cfg = item
+            .acp_driver_config()
+            .unwrap_or_else(taskflow_proto::AcpDriverConfig::default);
+        cfg.agent_profile = agent_profile.clone();
+        cfg.session_key = Some(session_key.clone());
+        cfg.permission_mode = permission_mode;
+        cfg.prompt = prompt_trimmed.clone();
+        let updated_item = lease
+            .patch_task_item(
+                &item.item_id,
+                PatchTaskItemRequest {
+                    driver_config: serde_json::to_value(&cfg).ok(),
+                    exec_command: Some(prompt_trimmed.clone()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        let idem = req
+            .idempotency_key
+            .unwrap_or_else(|| format!("turn-{}", uuid::Uuid::new_v4().simple()));
+        let cmd = WorkspaceInputCommand {
+            expected_epoch: ws.current_epoch,
+            idempotency_key: idem,
+            payload: WorkspaceInputPayload::SendTurn {
+                session_key: session_key.clone(),
+                item_id: Some(updated_item.item_id.clone()),
+                prompt: prompt_trimmed.clone(),
+            },
+        };
+        let input_res: Result<WorkspaceInputAck, AppHttpError> =
+            match s.external.request::<_, Value>(
+                HOSTING_PROXY_INPUT,
+                Destination::Component(ComponentRef::module("hosting-proxy")),
+                ProxyInputMsg {
+                    workspace_id: ws_id.clone(),
+                    cmd,
+                },
+                MessageOptions::default(),
+            ) {
+                Ok(h) => match h.wait(Duration::from_secs(15)).await {
+                    Ok(reply) => decode_reply::<WorkspaceInputAck>(reply).map_err(AppHttpError),
+                    Err(e) => Err(AppHttpError(map_hub_err(e))),
+                },
+                Err(e) => Err(AppHttpError(map_hub_err(e))),
+            };
+
+        match input_res {
+            Ok(_) => {
+                return Ok(Json(SubmitWorkspaceTurnResponse {
+                    workspace_id: ws_id,
+                    task_id: task.task_id,
+                    item_id: updated_item.item_id,
+                    session_key,
+                    dispatched_action: "SEND_TURN".to_string(),
+                    epoch: ws.current_epoch,
+                }));
+            }
+            Err(AppHttpError(TaskFlowError::Conflict(_)))
+            | Err(AppHttpError(TaskFlowError::NotFound(_))) => {
+                // Handled below via execute fallback.
+                fallback_execute_acp_turn(&s, &lease, &ws, &task, &updated_item).await?;
+                return Ok(Json(SubmitWorkspaceTurnResponse {
+                    workspace_id: ws_id,
+                    task_id: task.task_id,
+                    item_id: updated_item.item_id,
+                    session_key,
+                    dispatched_action: "SEND_TURN".to_string(),
+                    epoch: ws.current_epoch,
+                }));
+            }
+            Err(AppHttpError(TaskFlowError::EpochFenced(ref msg)))
+                if msg.contains("no active") || msg.contains("not hosted") =>
+            {
+                fallback_execute_acp_turn(&s, &lease, &ws, &task, &updated_item).await?;
+                return Ok(Json(SubmitWorkspaceTurnResponse {
+                    workspace_id: ws_id,
+                    task_id: task.task_id,
+                    item_id: updated_item.item_id,
+                    session_key,
+                    dispatched_action: "SEND_TURN".to_string(),
+                    epoch: ws.current_epoch,
+                }));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    let h = s
+        .external
+        .request::<_, Value>(
+            CONTROL_WORKSPACES_DISPATCH_NEXT,
+            Destination::Component(ComponentRef::module("state-ledger")),
+            WorkspaceDispatchNextMsg {
+                workspace_id: ws_id.clone(),
+            },
+            MessageOptions {
+                lane_key: Some(ws_id.clone()),
+                ..Default::default()
+            },
+        )
+        .map_err(map_hub_err)?;
+    let _ = h.wait(Duration::from_secs(10)).await.map_err(map_hub_err)?;
+
+    Ok(Json(SubmitWorkspaceTurnResponse {
+        workspace_id: ws_id,
+        task_id: task.task_id,
+        item_id: item.item_id,
+        session_key,
+        dispatched_action: "DISPATCH_ITEM".to_string(),
+        epoch: ws.current_epoch,
+    }))
+}
+
+async fn fallback_execute_acp_turn(
+    s: &HttpState,
+    lease: &TaskFlowRepo,
+    ws: &Workspace,
+    task: &WorkTask,
+    updated_item: &TaskItem,
+) -> Result<(), AppHttpError> {
+    let Some(ref nid) = ws.assigned_node_id else {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace {} has no assigned node",
+            ws.workspace_id
+        ))
+        .into());
+    };
+    let nv = lease.get_node(nid).await?;
+    let ep = nv.node.endpoint.trim_end_matches('/');
+    let exec_url = format!("{ep}/agent/v1/workspaces/{}/items/execute", ws.workspace_id);
+    let exec_req = ExecuteWorkspaceItemRequest {
+        epoch: ws.current_epoch,
+        instance_token: ws.instance_token.clone().unwrap_or_default(),
+        task: task.clone(),
+        item: updated_item.clone(),
+    };
+    let mut b = s.int_http.post(&exec_url).json(&exec_req);
+    if !s.cluster_token.trim().is_empty() {
+        b = b.header("X-TaskFlow-Cluster-Token", s.cluster_token.trim());
+    }
+    let resp = b.send().await.map_err(|e| {
+        TaskFlowError::Internal(format!("agent execute RPC {exec_url} failed: {e}"))
+    })?;
+    if resp.status().is_success() {
+        return Ok(());
+    }
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        let _ = lease
+            .apply_task_item_action(&updated_item.item_id, TaskItemAction::Pause, None)
+            .await;
+        let _ = lease
+            .apply_task_item_action(&updated_item.item_id, TaskItemAction::Resume, None)
+            .await;
+        let h = s
+            .external
+            .request::<_, Value>(
+                CONTROL_WORKSPACES_ACTION,
+                Destination::Component(ComponentRef::module("state-ledger")),
+                WorkspaceActionMsg {
+                    workspace_id: ws.workspace_id.clone(),
+                    req: WorkspaceActionRequest {
+                        action: WorkspaceAction::Resume,
+                        expected_version: None,
+                        reason: Some("reactivate SessionIdle workspace on turn".into()),
+                    },
+                },
+                MessageOptions {
+                    lane_key: Some(ws.workspace_id.clone()),
+                    ..Default::default()
+                },
+            )
+            .map_err(map_hub_err)?;
+        let reply = h.wait(Duration::from_secs(15)).await.map_err(map_hub_err)?;
+        let _ws_out: Workspace = decode_reply(reply)?;
+        return Ok(());
+    }
+    let status = resp.status();
+    let body_bytes = resp.bytes().await.unwrap_or_default();
+    Err(decode_agent_err(status, &body_bytes).await)
+}
+
+async fn get_workspace_session_history(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path((ws_id, session_key)): Path<(String, String)>,
+) -> Result<Json<WorkspaceSessionHistoryResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let clean_key = sanitize_session_key(&session_key);
+    let meta_rel = format!(".taskflow/sessions/{clean_key}.meta.json");
+    let jsonl_rel = format!(".taskflow/sessions/{clean_key}.jsonl");
+    let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
+
+    let mut source = WorkspaceFileSource::ControlGitSnapshot;
+    let mut meta_bytes: Option<Vec<u8>> = None;
+    let mut jsonl_bytes: Option<Vec<u8>> = None;
+
+    if can_live {
+        if let Some(ref n) = node {
+            let dl_path = format!("/agent/v1/workspaces/{}/files/download", ws.workspace_id);
+            let mut got_live = false;
+            if let Ok(resp) =
+                agent_files_request_with(&s.int_http, &s.cluster_token, &n.node.endpoint, &dl_path)
+                    .query(&[
+                        ("path", jsonl_rel.clone()),
+                        ("work_dir", ws.work_dir.clone()),
+                    ])
+                    .send()
+                    .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(b) = resp.bytes().await {
+                        jsonl_bytes = Some(b.to_vec());
+                        got_live = true;
+                    }
+                }
+            }
+            if let Ok(resp) =
+                agent_files_request_with(&s.int_http, &s.cluster_token, &n.node.endpoint, &dl_path)
+                    .query(&[
+                        ("path", meta_rel.clone()),
+                        ("work_dir", ws.work_dir.clone()),
+                    ])
+                    .send()
+                    .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(b) = resp.bytes().await {
+                        meta_bytes = Some(b.to_vec());
+                        got_live = true;
+                    }
+                }
+            }
+            if got_live {
+                source = WorkspaceFileSource::AgentLive;
+            }
+        }
+    }
+
+    if source != WorkspaceFileSource::AgentLive {
+        if let Some(ref sha) = ws.head_commit_sha {
+            if let Ok(gl) = s.git_handle.acquire() {
+                if jsonl_bytes.is_none() {
+                    jsonl_bytes = gl
+                        .read_file_at_commit(&ws.workspace_id, sha, &jsonl_rel)
+                        .await
+                        .ok()
+                        .flatten();
+                }
+                if meta_bytes.is_none() {
+                    meta_bytes = gl
+                        .read_file_at_commit(&ws.workspace_id, sha, &meta_rel)
+                        .await
+                        .ok()
+                        .flatten();
+                }
+            }
+        }
+    }
+
+    const MAX_HISTORY_EVENTS: usize = 2000;
+    let meta = meta_bytes.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let mut events = Vec::new();
+    if let Some(raw) = jsonl_bytes {
+        let text = String::from_utf8_lossy(&raw);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(rec) = serde_json::from_str::<SessionUpdateRecord>(trimmed) {
+                events.push(rec);
+            }
+        }
+    }
+    if events.len() > MAX_HISTORY_EVENTS {
+        let drop_cnt = events.len() - MAX_HISTORY_EVENTS;
+        events.drain(..drop_cnt);
+    }
+
+    Ok(Json(WorkspaceSessionHistoryResponse {
+        workspace_id: ws_id,
+        session_key: clean_key,
+        source,
+        meta,
+        events,
+    }))
 }
 
 async fn list_work_tasks(

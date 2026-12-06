@@ -713,6 +713,7 @@ async fn get_stream(
 fn event_seq(ev: &ConsoleStreamEvent) -> Option<u64> {
     match ev {
         ConsoleStreamEvent::Output { chunk } => Some(chunk.seq),
+        ConsoleStreamEvent::SessionUpdate { update } => Some(update.seq),
         ConsoleStreamEvent::SystemEvent { seq, .. } => Some(*seq),
         _ => None,
     }
@@ -721,6 +722,7 @@ fn event_seq(ev: &ConsoleStreamEvent) -> Option<u64> {
 fn to_sse_event(ev: &ConsoleStreamEvent) -> Event {
     let name = match ev {
         ConsoleStreamEvent::Output { .. } => "output",
+        ConsoleStreamEvent::SessionUpdate { .. } => "session_update",
         ConsoleStreamEvent::StateChanged { .. } => "state_changed",
         ConsoleStreamEvent::AwaitingInput { .. } => "awaiting_input",
         ConsoleStreamEvent::ProposedItems { .. } => "proposed_items",

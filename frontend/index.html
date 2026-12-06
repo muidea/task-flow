@@ -298,6 +298,144 @@
             </div>
           </div>
         </section>
+
+        <!-- TAB 6 (Sub-View): Unified Workspace Console & ACP Dialogue Workbench -->
+        <section id="tab-workspace-console" class="tab-panel hidden space-y-3">
+          <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-3.5 space-y-2.5 text-xs">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+              <div class="flex flex-wrap items-center gap-2 min-w-0">
+                <button id="wc-back-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 font-semibold shrink-0">← 返回工作区列表</button>
+                <div class="flex items-center gap-1.5 min-w-0">
+                  <span class="text-base shrink-0">💬</span>
+                  <select id="wc-ws-switcher" aria-label="切换工作区" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-bold text-slate-900 max-w-xs sm:max-w-sm truncate focus:outline-none focus:border-indigo-500"></select>
+                </div>
+                <span id="wc-ws-status" class="px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-slate-100 text-slate-700">--</span>
+                <span id="wc-hosting-badge" class="px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-slate-100 text-slate-700">--</span>
+                <span id="wc-sse-badge" class="px-2 py-0.5 rounded-full border border-slate-200 bg-white text-slate-600 text-[11px]">未连接</span>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+                <span class="text-[11px] text-slate-400 mr-0.5 hidden xl:inline">切换工作区能力：</span>
+                <button id="wc-act-detail" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">🧩 任务编排</button>
+                <button id="wc-act-files" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">📂 文件主视图</button>
+                <button id="wc-act-context" type="button" class="px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-medium">🧬 上下文与产物</button>
+                <button id="wc-act-states" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">🕘 检查点</button>
+                <button id="wc-act-patch" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">⚙️ 设置</button>
+                <button id="wc-act-migrate" type="button" class="px-2.5 py-1.5 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 font-medium">⇄ 派发 / 迁移</button>
+                <button id="wc-fullscreen-btn" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">⛶ 沉浸全屏</button>
+              </div>
+            </div>
+
+            <div class="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+              <div id="wc-ws-goal" class="truncate min-w-0 flex-1">--</div>
+              <div id="wc-ws-meta" class="badge-mono text-slate-500 shrink-0">--</div>
+            </div>
+          </div>
+
+          <div id="wc-main-card" class="bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col overflow-hidden h-[calc(100vh-250px)] min-h-[540px]">
+            <!-- Concise High-Frequency Toolbar -->
+            <div class="px-4 py-2.5 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+              <div class="flex flex-wrap items-center gap-2 min-w-0">
+                <span id="wc-channel-pill" class="px-2.5 py-1 rounded-lg border text-[11px] font-semibold bg-white text-slate-700">--</span>
+
+                <div id="wc-acp-controls" class="flex flex-wrap items-center gap-2">
+                  <label class="inline-flex items-center gap-1 text-slate-600">
+                    <span>会话</span>
+                    <select id="wc-session-select" class="px-2 py-1 rounded-lg border border-slate-200 bg-white font-mono text-slate-900 font-semibold"></select>
+                  </label>
+                  <div id="wc-new-session-box" class="hidden inline-flex items-center gap-1">
+                    <input id="wc-new-session-input" type="text" placeholder="新 session_key" class="w-28 px-2 py-1 rounded-lg border border-indigo-300 bg-white font-mono" />
+                    <button id="wc-new-session-ok" type="button" class="px-2 py-1 rounded-lg bg-indigo-600 text-white font-semibold">创建</button>
+                    <button id="wc-new-session-cancel" type="button" class="px-1.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-500">✕</button>
+                  </div>
+                  <label class="inline-flex items-center gap-1 text-slate-600">
+                    <span>Profile</span>
+                    <select id="wc-profile-select" class="px-2 py-1 rounded-lg border border-slate-200 bg-white font-mono text-slate-800"></select>
+                  </label>
+                </div>
+
+                <div id="wc-pty-controls" class="hidden flex flex-wrap items-center gap-2">
+                  <select id="wc-pty-size" class="px-2 py-1 rounded-lg border border-slate-200 bg-white font-mono text-[11px]">
+                    <option value="120x36">120x36</option>
+                    <option value="160x48">160x48</option>
+                    <option value="80x24">80x24</option>
+                  </select>
+                  <button id="wc-pty-ctrlc-btn" type="button" class="px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 font-semibold">发送 Ctrl+C</button>
+                  <label class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-white cursor-pointer select-none text-[11px]">
+                    <input id="wc-autoscroll" type="checkbox" checked class="rounded border-slate-300" />
+                    <span>自动滚屏</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-2 shrink-0">
+                <button id="wc-tools-toggle-btn" type="button" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 font-semibold text-slate-800">
+                  <span id="wc-tools-dot" class="hidden w-2 h-2 rounded-full bg-emerald-500 acp-pulse-dot"></span>
+                  <span>⚡ 命令与工具</span>
+                  <span id="wc-tools-badge" class="px-1.5 py-0.5 rounded-full text-[10px] bg-slate-100 text-slate-700">0</span>
+                </button>
+
+                <button id="wc-complete-session-btn" type="button" class="hidden px-2.5 py-1 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 font-semibold">✓ 结束常会话</button>
+
+                <div class="relative">
+                  <button id="wc-more-btn" type="button" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-medium">⚙️ 更多 ▾</button>
+                  <div id="wc-more-menu" class="hidden absolute right-0 mt-1.5 w-64 rounded-xl border border-slate-200 bg-white shadow-xl p-2 space-y-2 z-40 text-xs">
+                    <div class="px-2 py-1">
+                      <label class="block text-[11px] font-semibold text-slate-500 mb-1">ACP 权限策略</label>
+                      <select id="wc-perm-select" class="w-full px-2 py-1 rounded-lg border border-slate-200 bg-slate-50 font-mono text-[11px]">
+                        <option value="AUTO_IN_WORKSPACE" selected>AUTO_IN_WORKSPACE (默认)</option>
+                        <option value="APPROVE_WRITES">APPROVE_WRITES (写入前审批)</option>
+                        <option value="APPROVE_ALL">APPROVE_ALL (全量审批)</option>
+                      </select>
+                    </div>
+                    <div class="border-t border-slate-100 pt-1 space-y-0.5">
+                      <button type="button" id="wc-more-switch-pty" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50">🖥️ 切换为托管终端 (PTY)</button>
+                      <button type="button" id="wc-more-switch-acp" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50">💬 切换为 ACP 对话</button>
+                      <button type="button" id="wc-more-reconnect" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50">🔄 重连流 / 刷新快照</button>
+                      <button type="button" id="wc-more-raw-logs" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50">📜 查看原始 SSE / 终端日志</button>
+                      <button type="button" id="wc-more-release-host" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-amber-50 text-amber-800">⏸ 释放节点托管 (UNBIND)</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div id="wc-truncation-banner" class="hidden px-4 py-2 bg-amber-50 border-b border-amber-200 text-amber-900 text-[11px] shrink-0"></div>
+            <div id="wc-interaction-bar" class="hidden px-4 py-3 bg-violet-50 border-b border-violet-200 space-y-2 shrink-0"></div>
+
+            <div class="flex-1 min-h-0 flex overflow-hidden">
+              <div class="flex-1 min-w-0 flex flex-col min-h-0">
+                <div id="wc-primary-viewport" class="flex-1 overflow-y-auto min-h-0"></div>
+
+                <form id="wc-composer-form" class="px-4 py-3 border-t border-slate-200 bg-slate-50 flex items-center gap-2 shrink-0">
+                  <span id="wc-composer-prefix" class="badge-mono text-indigo-600 font-bold shrink-0">ACP &gt;</span>
+                  <input id="wc-composer-input" type="text" autocomplete="off" placeholder="输入指令开启或继续 ACP 对话（后台命令运行中也不锁输入）..." class="flex-1 min-w-0 px-3 py-2 border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-500 text-xs" />
+                  <button id="wc-stop-turn-btn" type="button" class="hidden px-3 py-2 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 font-semibold shrink-0">⏹ 停止当前轮</button>
+                  <button id="wc-composer-submit" type="submit" class="px-4 py-2 rounded-lg bg-slate-900 text-white font-semibold hover:bg-slate-800 shrink-0">发送</button>
+                </form>
+              </div>
+
+              <aside id="wc-tools-pane" class="hidden w-[400px] max-w-[46%] shrink-0 border-l border-slate-200 bg-white flex flex-col min-h-0">
+                <div class="px-3.5 py-2.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-2 shrink-0">
+                  <div class="font-bold text-slate-800 text-xs flex items-center gap-1.5">
+                    <span>⚡ 命令与工具执行</span>
+                    <span id="wc-tools-pane-count" class="text-[11px] font-normal text-slate-500"></span>
+                  </div>
+                  <button id="wc-tools-close-btn" type="button" class="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 text-[11px]">收起</button>
+                </div>
+
+                <div class="px-3 py-2 border-b border-slate-100 flex items-center gap-1 text-[11px] shrink-0">
+                  <button type="button" data-tools-filter="all" class="wc-tf-btn px-2 py-1 rounded-md font-semibold bg-slate-900 text-white">全部</button>
+                  <button type="button" data-tools-filter="running" class="wc-tf-btn px-2 py-1 rounded-md font-medium text-slate-600 hover:bg-slate-100">运行中</button>
+                  <button type="button" data-tools-filter="approval" class="wc-tf-btn px-2 py-1 rounded-md font-medium text-slate-600 hover:bg-slate-100">待审批</button>
+                </div>
+
+                <div id="wc-tools-list" class="max-h-[42%] overflow-y-auto divide-y divide-slate-100 border-b border-slate-200 text-xs"></div>
+                <div id="wc-tool-detail" class="flex-1 min-h-0 flex flex-col bg-slate-50/50"></div>
+              </aside>
+            </div>
+          </div>
+        </section>
       </main>
     </div>
   </div>
@@ -326,48 +464,7 @@
     </div>
   </div>
 
-  <!-- Live Attach Console Modal (PTY / Structured IPC + SSE) -->
-  <div id="live-console-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/60 p-3 sm:p-5 z-50">
-    <div class="bg-white rounded-2xl max-w-5xl w-full h-[88vh] flex flex-col overflow-hidden shadow-2xl text-xs">
-      <div class="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-slate-50">
-        <div class="min-w-0">
-          <div class="flex flex-wrap items-center gap-2">
-            <h3 id="lc-title" class="text-sm font-bold text-slate-900 truncate">Live Attach Console</h3>
-            <span id="lc-ws-badge" class="badge-mono px-2 py-0.5 rounded bg-slate-200 text-slate-800">--</span>
-            <span id="lc-sse-badge" class="px-2 py-0.5 rounded-full border border-slate-200 bg-white text-slate-600 text-[11px]">未连接</span>
-            <span id="lc-mode-badge" class="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[11px]">--</span>
-          </div>
-          <p id="lc-sub" class="text-[11px] text-slate-500 mt-0.5 truncate">实时 PTY / 结构化侧信道流式控制台</p>
-        </div>
-        <div class="flex flex-wrap items-center gap-2">
-          <label class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-white cursor-pointer select-none">
-            <input id="lc-autoscroll" type="checkbox" checked class="rounded border-slate-300" />
-            <span>自动滚屏</span>
-          </label>
-          <select id="lc-pty-size" class="px-2 py-1 rounded-lg border border-slate-200 bg-white font-mono text-[11px]">
-            <option value="120x36">120x36</option>
-            <option value="160x48">160x48</option>
-            <option value="80x24">80x24</option>
-          </select>
-          <button id="lc-interrupt-btn" type="button" class="px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 font-semibold">发送 Ctrl+C</button>
-          <button id="lc-reconnect-btn" type="button" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50">重连流</button>
-          <button id="close-live-console" type="button" class="px-3 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50">关闭</button>
-        </div>
-      </div>
-
-      <div id="lc-truncation-banner" class="hidden px-4 py-2 bg-amber-50 border-b border-amber-200 text-amber-900 text-[11px]"></div>
-
-      <div id="lc-interaction-bar" class="hidden px-4 py-3 bg-violet-50 border-b border-violet-200 space-y-2"></div>
-
-      <div id="lc-output" class="console-screen flex-1 overflow-y-auto p-4 whitespace-pre-wrap break-words text-[12px]"></div>
-
-      <form id="lc-stdin-form" class="px-4 py-3 border-t border-slate-200 bg-slate-50 flex items-center gap-2">
-        <span class="badge-mono text-slate-400 font-bold">&gt;</span>
-        <input id="lc-stdin-input" type="text" autocomplete="off" placeholder="输入文本并回车发送至当前活跃任务的标准输入 / PTY..." class="flex-1 px-3 py-2 border border-slate-200 rounded-lg bg-white font-mono" />
-        <button type="submit" class="px-4 py-2 rounded-lg bg-slate-900 text-white font-semibold hover:bg-slate-800">发送</button>
-      </form>
-    </div>
-  </div>
+  <!-- Workspace Console Replaced Modal -> Tab Sub-View (#tab-workspace-console) -->
 
   <!-- Context & Artifacts Inspector Slide-Over Drawer -->
   <div id="context-drawer-backdrop" class="fixed inset-0 hidden justify-end bg-slate-900/50 z-50">
@@ -622,6 +719,7 @@
                   <select id="cw-driver-mode" name="interaction_mode" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
                     <option value="PTY_CONSOLE" selected>PTY 实时终端 (PTY_CONSOLE)</option>
                     <option value="STRUCTURED_IPC">结构化 NDJSON 侧信道 (STRUCTURED_IPC)</option>
+                    <option value="ACP_AGENT">ACP 智能体会话 (ACP_AGENT)</option>
                   </select>
                 </div>
                 <div>
@@ -629,7 +727,38 @@
                   <input id="cw-task-title" name="initial_task_title" value="主执行序列" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
                 </div>
               </div>
+              <div id="cw-acp-fields" class="hidden grid grid-cols-1 sm:grid-cols-2 gap-2.5 p-2.5 rounded-xl border border-indigo-200 bg-indigo-50/40">
+                <div>
+                  <label class="block font-medium text-slate-600 mb-1">ACP Profile</label>
+                  <select id="cw-acp-profile" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono">
+                    <option value="agy" selected>agy (默认)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="block font-medium text-slate-600 mb-1">会话模式 (SessionMode)</label>
+                  <select id="cw-acp-session-mode" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+                    <option value="MULTI_TURN" selected>MULTI_TURN (常会话多轮复用)</option>
+                    <option value="SINGLE_TURN">SINGLE_TURN (单次执行)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="block font-medium text-slate-600 mb-1">会话键 (session_key)</label>
+                  <input id="cw-acp-session-key" value="main" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+                </div>
+                <div>
+                  <label class="block font-medium text-slate-600 mb-1">权限治理策略</label>
+                  <select id="cw-acp-perm" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono">
+                    <option value="AUTO_IN_WORKSPACE" selected>AUTO_IN_WORKSPACE (默认)</option>
+                    <option value="APPROVE_WRITES">APPROVE_WRITES (写入前审批)</option>
+                    <option value="APPROVE_ALL">APPROVE_ALL (全量审批)</option>
+                  </select>
+                </div>
+              </div>
               <div class="flex flex-wrap items-center gap-4 pt-1 text-slate-700">
+                <label class="flex items-center gap-1.5 cursor-pointer">
+                  <input id="cw-open-console-after" type="checkbox" class="rounded border-slate-300" />
+                  <span>创建后立即进入「交互工作台」</span>
+                </label>
                 <label class="flex items-center gap-1.5 cursor-pointer">
                   <input id="cw-auto-plan" name="allow_auto_plan_mutation" type="checkbox" class="rounded border-slate-300" />
                   <span>允许 Agent 运行中提议追加任务 (<code class="font-mono">PROPOSE_ITEMS</code>)</span>
@@ -972,6 +1101,20 @@
       <div class="p-5 overflow-y-auto">
         <pre id="md-preview-body" class="bg-slate-900 text-slate-100 p-4 rounded-xl font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words"></pre>
       </div>
+    </div>
+  </div>
+
+  <!-- Raw SSE / Terminal Log Modal -->
+  <div id="raw-log-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-50">
+    <div class="bg-white rounded-2xl max-w-3xl w-full max-h-[82vh] flex flex-col overflow-hidden shadow-2xl text-xs">
+      <div class="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50">
+        <div class="min-w-0">
+          <h3 class="text-sm font-bold text-slate-900">底层 SSE / 终端原始事件日志</h3>
+          <p id="raw-log-sub" class="text-[11px] text-slate-500 mt-0.5 truncate">--</p>
+        </div>
+        <button type="button" data-close-modal="raw-log-modal" class="px-3 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50">关闭</button>
+      </div>
+      <pre id="raw-log-body" class="console-screen flex-1 overflow-y-auto p-4 text-[11px] whitespace-pre-wrap break-words"></pre>
     </div>
   </div>
 

@@ -1,15 +1,15 @@
 use serde_json::json;
 use std::collections::BTreeMap;
 use taskflow_proto::{
-    ArtifactEntry, CommitReason, CommitWorkspaceStateRequest, CreateNodeRequest,
+    AcpPermissionMode, ArtifactEntry, CommitReason, CommitWorkspaceStateRequest, CreateNodeRequest,
     CreateTaskItemRequest, CreateWorkTaskRequest, CreateWorkspaceRequest, DiskPartitionInfo,
     ExecutionDriverMode, GitRepoSource, HostInfo, HostedWorkspaceReport, HostingMode,
     InteractionPromptKind, InteractionTimeoutPolicy, MigrateWorkspaceRequest, MigrationMode,
     MigrationPhase, NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest, PatchNodeRequest,
     PatchWorkspaceRequest, PendingInteraction, PlatformArtifacts, ProposedTaskItem,
-    ReleaseManifest, ReportWorkspaceStatusRequest, TaskFlowError, TaskItemAction, TaskItemStatus,
-    TaskPriority, TaskStatus, UpdateJob, UpdateJobStatus, UpdateRole, WorkspaceAction,
-    WorkspaceRetentionPolicy, WorkspaceStatus,
+    ReleaseManifest, ReportWorkspaceStatusRequest, SessionMode, TaskFlowError, TaskItemAction,
+    TaskItemStatus, TaskPriority, TaskStatus, UpdateJob, UpdateJobStatus, UpdateRole,
+    WorkspaceAction, WorkspaceRetentionPolicy, WorkspaceStatus,
 };
 use taskflow_storage::TaskFlowRepo;
 
@@ -179,6 +179,7 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
                 name: "Init step".into(),
                 exec_type: "PROCESS".into(),
                 driver_mode: ExecutionDriverMode::StructuredIpc,
+                driver_config: None,
                 exec_command: "step1".into(),
                 quiesce_hook_cmd: None,
                 env_overrides: BTreeMap::new(),
@@ -201,6 +202,7 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
                 name: "Run benchmark".into(),
                 exec_type: "PROCESS".into(),
                 driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: None,
                 exec_command: "step2".into(),
                 quiesce_hook_cmd: None,
                 env_overrides: BTreeMap::new(),
@@ -336,6 +338,7 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
                     name: "Extra Verification".into(),
                     exec_command: "verify_extra".into(),
                     driver_mode: ExecutionDriverMode::PtyConsole,
+                    driver_config: None,
                     depends_on: vec!["ITM-2".into()],
                     reason: "Recommended".into(),
                     resumable: false,
@@ -362,6 +365,7 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
                 name: "Extra Verification".into(),
                 exec_command: "verify_extra".into(),
                 driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: None,
                 depends_on: vec!["ITM-2".into()],
                 reason: "Recommended".into(),
                 resumable: false,
@@ -774,6 +778,7 @@ async fn accept_proposed_items_idempotent_compensation_and_skip_from_running() {
                 name: "Step 1".into(),
                 exec_type: "PROCESS".into(),
                 driver_mode: ExecutionDriverMode::StructuredIpc,
+                driver_config: None,
                 exec_command: "echo step1".into(),
                 quiesce_hook_cmd: None,
                 env_overrides: BTreeMap::new(),
@@ -840,6 +845,7 @@ async fn accept_proposed_items_idempotent_compensation_and_skip_from_running() {
                 name: "Skip Running Item".into(),
                 exec_type: "PROCESS".into(),
                 driver_mode: ExecutionDriverMode::StructuredIpc,
+                driver_config: None,
                 exec_command: "echo skip_me".into(),
                 quiesce_hook_cmd: None,
                 env_overrides: BTreeMap::new(),
@@ -884,6 +890,7 @@ async fn accept_proposed_items_idempotent_compensation_and_skip_from_running() {
             name: "Proposed Step A".into(),
             exec_command: "echo a".into(),
             driver_mode: ExecutionDriverMode::StructuredIpc,
+            driver_config: None,
             depends_on: vec![],
             reason: "extra check".into(),
             resumable: false,
@@ -895,6 +902,7 @@ async fn accept_proposed_items_idempotent_compensation_and_skip_from_running() {
             name: "Proposed Step B".into(),
             exec_command: "echo b".into(),
             driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
             depends_on: vec![],
             reason: "rejected check".into(),
             resumable: false,
@@ -1235,6 +1243,7 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
                         name: "I1".into(),
                         exec_type: "PROCESS".into(),
                         driver_mode: ExecutionDriverMode::PtyConsole,
+                        driver_config: None,
                         exec_command: "echo ok".into(),
                         quiesce_hook_cmd: None,
                         env_overrides: BTreeMap::new(),
@@ -1572,6 +1581,7 @@ async fn pause_resume_reconciles_completed_and_resets_paused_items() {
                 name: "I1".into(),
                 exec_type: "PROCESS".into(),
                 driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: None,
                 exec_command: "sleep 1".into(),
                 quiesce_hook_cmd: None,
                 env_overrides: Default::default(),
@@ -1680,6 +1690,7 @@ async fn pause_resume_reconciles_completed_and_resets_paused_items() {
                 name: "I2".into(),
                 exec_type: "PROCESS".into(),
                 driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: None,
                 exec_command: "echo ok".into(),
                 quiesce_hook_cmd: None,
                 env_overrides: Default::default(),
@@ -1736,4 +1747,226 @@ async fn pause_resume_reconciles_completed_and_resets_paused_items() {
         .unwrap();
     assert_eq!(resumed2.status, WorkspaceStatus::Completed);
     assert!(resumed2.last_error.is_none());
+}
+
+#[tokio::test]
+async fn acp_driver_config_persists_and_ensure_session_turn_reuses_idle_item() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-acp".into()),
+        name: "ACP Node".into(),
+        endpoint: "http://127.0.0.1:9010".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["acp:agy".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo {
+            os_family: "linux".into(),
+            ..Default::default()
+        }),
+    })
+    .await
+    .unwrap();
+
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: None,
+                name: "ACP Workspace".into(),
+                owner_group: "dev".into(),
+                common_goal: "Test ACP items".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 500,
+                affinity_tags: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let t = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "T-ACP".into(),
+                goal_description: "Run ACP item".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Empty exec_command is allowed for AcpAgent when driver_config provides prompt.
+    let created = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &t.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "ACP Step 1".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "agent_profile": "agy",
+                    "session_key": "dev-main",
+                    "session_mode": "MULTI_TURN",
+                    "permission_mode": "AUTO_IN_WORKSPACE",
+                    "prompt": "Analyze workspace structure"
+                })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    let fetched = repo.get_task_item(&created.item_id).await.unwrap();
+    assert_eq!(fetched.driver_mode, ExecutionDriverMode::AcpAgent);
+    let parsed_cfg = fetched.acp_driver_config().unwrap();
+    assert_eq!(parsed_cfg.agent_profile, "agy");
+    assert_eq!(parsed_cfg.session_key.as_deref(), Some("dev-main"));
+    assert_eq!(parsed_cfg.session_mode, SessionMode::MultiTurn);
+    assert_eq!(
+        parsed_cfg.permission_mode,
+        AcpPermissionMode::AutoInWorkspace
+    );
+    assert_eq!(parsed_cfg.prompt, "Analyze workspace structure");
+
+    // Create a second workspace to test ensure_session_turn_item end-to-end.
+    let (ws2, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: None,
+                name: "ACP Turn WS".into(),
+                owner_group: "dev".into(),
+                common_goal: "Multi-turn".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 500,
+                affinity_tags: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let (task1, item1, reused1) = repo
+        .ensure_session_turn_item(
+            &ws2.workspace_id,
+            "chat-1",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "Turn 1 prompt",
+        )
+        .await
+        .unwrap();
+    assert!(!reused1);
+    assert_eq!(item1.status, TaskItemStatus::Ready);
+    assert_eq!(
+        item1.acp_driver_config().unwrap().session_mode,
+        SessionMode::MultiTurn
+    );
+
+    // Move workspace onto n-acp and transition item1 to SESSION_IDLE.
+    let ord = repo
+        .create_migration_order(
+            &ws2.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-acp".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "admin".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws2_act, _) = repo
+        .atomic_handover_epoch(
+            &ws2.workspace_id,
+            &ord.order_id,
+            Some("n-acp"),
+            WorkspaceStatus::Active,
+        )
+        .await
+        .unwrap();
+    let tok = ws2_act.instance_token.unwrap();
+    repo.commit_authoritative_state(
+        &ws2.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws2_act.current_epoch,
+            context_revision: 1,
+            instance_token: tok,
+            git_branch: "ws/ep1".into(),
+            git_commit_sha: sha1_hex('c'),
+            context_digest_sha256: sha256_hex('d'),
+            trigger_task_id: Some(task1.task_id.clone()),
+            trigger_item_id: Some(item1.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("n-acp".into()),
+            commit_reason: CommitReason::IdleSuspend,
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(50),
+            structured_outcome: None,
+            item_error: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let (task2, item2, reused2) = repo
+        .ensure_session_turn_item(
+            &ws2.workspace_id,
+            "chat-1",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "Turn 2 follow-up",
+        )
+        .await
+        .unwrap();
+    assert!(reused2);
+    assert_eq!(task2.task_id, task1.task_id);
+    assert_eq!(item2.item_id, item1.item_id);
+
+    // A different session_key allocates a separate item.
+    let (_task3, item3, reused3) = repo
+        .ensure_session_turn_item(
+            &ws2.workspace_id,
+            "chat-2",
+            "agy",
+            AcpPermissionMode::ApproveWrites,
+            "Separate session",
+        )
+        .await
+        .unwrap();
+    assert!(!reused3);
+    assert_ne!(item3.item_id, item1.item_id);
 }

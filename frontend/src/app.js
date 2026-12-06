@@ -48,6 +48,7 @@ const ITEM_STATUS_META = {
 const DRIVER_MODE_META = {
   PTY_CONSOLE: 'PTY 终端',
   STRUCTURED_IPC: '结构化 IPC',
+  ACP_AGENT: 'ACP 智能体',
 };
 
 const ADMIN_META = {
@@ -128,6 +129,10 @@ const TAB_HEADERS = {
     title: '迁移记录',
     subtitle: '工作区派发与跨节点三摘要迁移工单审计日志，支持 JSON/CSV 导出',
   },
+  'workspace-console': {
+    title: '工作区交互工作台',
+    subtitle: '按需托管终端与 ACP 对话主视图 · 并发命令/工具可观测且不阻塞对话输入',
+  },
 };
 
 const state = {
@@ -158,18 +163,36 @@ const state = {
   cwSubmitting: false,
   patchWsId: null,
   openRowMenuWsId: null,
+  clusterProfiles: [],
   liveConsole: {
+    open: false,
     wsId: null,
     wsStatus: '',
     interactive: false,
     epoch: 1,
     activeItemId: null,
     driverMode: 'PTY_CONSOLE',
+    channel: 'idle', // 'acp' | 'pty' | 'idle'
+    sessionKey: 'main',
+    agentProfile: 'agy',
+    permissionMode: 'AUTO_IN_WORKSPACE',
+    sessionKeys: ['main'],
+    turnsBySession: {}, // { [sessionKey]: { turns: [], seenSeqs: Set, events: [] } }
+    executions: [],
+    toolsPaneOpen: false,
+    toolsFilter: 'all',
+    selectedExecId: null,
+    fullscreen: false,
+    turnStreaming: false,
+    queuedPrompts: [],
     pendingInteraction: null,
     chunks: [],
+    rawEvents: [],
     lastSeq: 0,
     oldestBufferedSeq: 0,
     truncationMsg: '',
+    detail: null,
+    snapshot: null,
     sse: null,
     reconnectTimer: null,
     reconnectAttempts: 0,
@@ -728,6 +751,32 @@ function updateCreateDefaultsUI() {
   if (state.cwDryRunOpen) renderCwDryRun();
 
   const hasCmd = Boolean(cmdEl?.value.trim());
+  const cwDriver = document.getElementById('cw-driver-mode')?.value || 'PTY_CONSOLE';
+  const isAcpCw = cwDriver === 'ACP_AGENT';
+  document.getElementById('cw-acp-fields')?.classList.toggle('hidden', !isAcpCw);
+  if (cmdEl) {
+    cmdEl.placeholder = isAcpCw
+      ? '首轮 Prompt（可选；留空可创建后直接进工作台对话）'
+      : '例如：python3 agent_runner.py --workspace  或留空先建立空 Workspace';
+  }
+  const acpProfSel = document.getElementById('cw-acp-profile');
+  if (acpProfSel && state.clusterProfiles.length) {
+    const prevProf = acpProfSel.value || 'agy';
+    const opts = state.clusterProfiles
+      .filter(v => v?.profile?.id)
+      .map(v => {
+        const p = v.profile;
+        const ver = p.version ? ` v${p.version}` : '';
+        const avail = p.available ? '' : ' [不可用]';
+        return `<option value="${esc(p.id)}" ${p.available ? '' : 'disabled'}>${esc(p.id)}${esc(ver)}${avail}</option>`;
+      });
+    if (opts.length) {
+      acpProfSel.innerHTML = opts.join('');
+      if ([...acpProfSel.options].some(o => o.value === prevProf && !o.disabled)) {
+        acpProfSel.value = prevProf;
+      }
+    }
+  }
   document.getElementById('cw-cmd-extra')?.classList.toggle('hidden', !hasCmd);
   const submitBtn = document.getElementById('cw-submit-btn');
   if (submitBtn && !state.cwSubmitting) {
@@ -957,8 +1006,14 @@ function switchTab(tab) {
     feState.fullscreen = false;
     feRevokeSvgUrl();
   }
+  if (tab !== 'workspace-console' && state.liveConsole?.open) {
+    state.liveConsole.open = false;
+    state.liveConsole.fullscreen = false;
+    disconnectConsoleSse();
+  }
   document.querySelectorAll('.nav-btn[data-tab]').forEach(b => {
-    b.classList.toggle('active', b.dataset.tab === tab);
+    const match = b.dataset.tab === tab || (tab === 'workspace-console' && b.dataset.tab === 'workspaces');
+    b.classList.toggle('active', match);
   });
   document.querySelectorAll('.tab-panel').forEach(p => {
     p.classList.toggle('hidden', p.id !== `tab-${tab}`);
@@ -1275,13 +1330,14 @@ async function refreshData() {
     const nodeId = document.getElementById('filter-node')?.value || 'all';
     const q = document.getElementById('filter-q')?.value || '';
 
-    const [overview, nodes, workspaces, allWorkspaces, migrations, updateStatus] = await Promise.all([
+    const [overview, nodes, workspaces, allWorkspaces, migrations, updateStatus, profilesResp] = await Promise.all([
       api.getOverview(),
       api.getNodes(),
       api.getWorkspaces({ status, priority, node_id: nodeId, q }),
       api.getWorkspaces(),
       api.getMigrations(),
       api.getUpdateStatus().catch(() => null),
+      api.getClusterAgentProfiles().catch(() => null),
     ]);
 
     state.overview = overview;
@@ -1291,6 +1347,9 @@ async function refreshData() {
     state.migrations = migrations;
     if (updateStatus) {
       state.updateStatus = updateStatus;
+    }
+    if (profilesResp && Array.isArray(profilesResp.profiles)) {
+      state.clusterProfiles = profilesResp.profiles;
     }
 
     if (state.openWsId) {
@@ -1344,6 +1403,16 @@ function render() {
   }
   if (typeof feState !== 'undefined' && feState.open) {
     syncWorkspaceFilesHeaderMeta();
+  }
+  if (state.liveConsole?.open && state.liveConsole.wsId) {
+    const curWs = state.allWorkspaces.find(w => w.workspace_id === state.liveConsole.wsId);
+    if (curWs) {
+      state.liveConsole.wsStatus = curWs.status;
+      state.liveConsole.epoch = curWs.current_epoch;
+      state.liveConsole.activeItemId = curWs.active_item_id || state.liveConsole.activeItemId;
+      syncWorkspaceConsoleHeaderMeta();
+      renderWorkspaceConsoleControls();
+    }
   }
   bindDynamicDragAndDrop();
 }
@@ -1486,28 +1555,22 @@ function resolvePrimaryWsAction(w) {
       html: `<button type="button" data-action="open-console" data-id="${esc(w.workspace_id)}" class="ws-act-btn inline-flex bg-violet-600 text-white hover:bg-violet-700 font-semibold">终端响应</button>`,
     };
   }
-  if (w.status === 'UNBOUND') {
-    return {
-      kind: 'dispatch',
-      html: `<button type="button" data-action="open-migrate" data-id="${esc(w.workspace_id)}" class="ws-act-btn inline-flex bg-indigo-600 text-white hover:bg-indigo-700 font-semibold">派发</button>`,
-    };
-  }
   if (w.status === 'PAUSED') {
     return {
       kind: 'resume',
       html: `<button type="button" data-action="ws-action" data-act="RESUME" data-ver="${ver}" data-id="${esc(w.workspace_id)}" class="ws-act-btn inline-flex bg-emerald-600 text-white hover:bg-emerald-700 font-semibold">恢复</button>`,
     };
   }
-  if (w.status === 'IDLE' || w.status === 'BLOCKED') {
+  if (w.status === 'BLOCKED') {
     return {
       kind: 'start',
       html: `<button type="button" data-action="ws-action" data-act="START" data-ver="${ver}" data-id="${esc(w.workspace_id)}" class="ws-act-btn inline-flex bg-emerald-600 text-white hover:bg-emerald-700 font-semibold">启动</button>`,
     };
   }
-  if (w.status === 'ACTIVE' && w.assigned_node_id) {
+  if (w.status === 'ACTIVE' || w.status === 'IDLE' || w.status === 'UNBOUND') {
     return {
       kind: 'console',
-      html: `<button type="button" data-action="open-console" data-id="${esc(w.workspace_id)}" class="ws-act-btn inline-flex bg-slate-900 text-white hover:bg-slate-800 font-semibold">终端</button>`,
+      html: `<button type="button" data-action="open-console" data-id="${esc(w.workspace_id)}" class="ws-act-btn inline-flex bg-slate-900 text-white hover:bg-slate-800 font-semibold">${w.status === 'UNBOUND' ? '按需交互' : '交互台'}</button>`,
     };
   }
   return {
@@ -1569,12 +1632,10 @@ function buildWsRowMenuHtml(w) {
     `<button type="button" role="menuitem" data-action="open-context" data-id="${idAttr}" class="ws-menu-item"><span>📜 上下文与产物</span></button>`,
     `<button type="button" role="menuitem" data-action="view-states" data-id="${idAttr}" class="ws-menu-item"><span>🔖 检查点谱系</span></button>`,
   ];
-  if (w.assigned_node_id) {
-    const consoleLabel = ['ACTIVE', 'AWAITING_INPUT', 'IDLE'].includes(w.status)
-      ? '⌨ 实时终端接管'
-      : '⌨ 查看终端快照';
-    items.push(`<button type="button" role="menuitem" data-action="open-console" data-id="${idAttr}" class="ws-menu-item"><span>${consoleLabel}</span></button>`);
-  }
+  const consoleLabel = w.assigned_node_id
+    ? (['ACTIVE', 'AWAITING_INPUT', 'IDLE'].includes(w.status) ? '💬 交互工作台 (ACP / 终端)' : '💬 工作台快照与历史')
+    : '💬 交互工作台 (按需托管)';
+  items.push(`<button type="button" role="menuitem" data-action="open-console" data-id="${idAttr}" class="ws-menu-item"><span>${consoleLabel}</span></button>`);
   items.push('<div class="ws-menu-divider"></div>');
   items.push('<div class="ws-menu-header">生命周期与调度</div>');
   if (w.status === 'IDLE' || w.status === 'BLOCKED') {
@@ -1692,7 +1753,7 @@ function renderWorkspaces() {
                 <div class="flex gap-1 pt-1">
                   <button data-action="open-files" data-id="${esc(w.workspace_id)}" class="flex-1 py-1 rounded border border-emerald-200 bg-emerald-50 text-emerald-700 text-[11px] font-medium">文件</button>
                   <button data-action="open-detail" data-id="${esc(w.workspace_id)}" class="flex-1 py-1 rounded border border-slate-200 text-[11px]">编排</button>
-                  ${w.assigned_node_id ? `<button data-action="open-console" data-id="${esc(w.workspace_id)}" class="flex-1 py-1 rounded bg-slate-900 text-white text-[11px]">终端</button>` : `<button data-action="open-migrate" data-id="${esc(w.workspace_id)}" class="flex-1 py-1 rounded bg-indigo-50 text-indigo-700 text-[11px] font-medium">派发</button>`}
+                  <button data-action="open-console" data-id="${esc(w.workspace_id)}" class="flex-1 py-1 rounded bg-slate-900 text-white text-[11px]">${w.status === 'AWAITING_INPUT' ? '响应' : '交互台'}</button>
                 </div>
               </div>
             `).join('') || '<div class="text-[11px] text-slate-400 text-center py-4">空</div>'}
@@ -1774,7 +1835,11 @@ function renderWsDetail(opts = {}) {
   stBadge.className = `px-2 py-0.5 rounded-full border text-[11px] font-semibold ${sm.badge}`;
   stBadge.textContent = sm.label;
   document.getElementById('ws-detail-sub').textContent = `节点 ${w.assigned_node_id || '待调度池'} · 目录 workspaces/${w.work_dir || w.workspace_id} · Epoch ${w.current_epoch} · Context Rev ${w.context_revision} · Goal: ${w.common_goal}`;
-  document.getElementById('ws-detail-console-btn')?.classList.toggle('hidden', !w.assigned_node_id);
+  const detailConBtn = document.getElementById('ws-detail-console-btn');
+  if (detailConBtn) {
+    detailConBtn.classList.remove('hidden');
+    detailConBtn.textContent = w.status === 'AWAITING_INPUT' ? '终端响应' : '交互工作台';
+  }
 
   const body = document.getElementById('ws-detail-body');
   if (!body) return;
@@ -1795,6 +1860,10 @@ function renderWsDetail(opts = {}) {
       qtCmd: body.querySelector('#qt-cmd')?.value ?? '',
       qtTaskSelect: body.querySelector('#qt-task-select')?.value ?? '',
       qtDriver: body.querySelector('#qt-driver')?.value ?? 'PTY_CONSOLE',
+      qtAcpProfile: body.querySelector('#qt-acp-profile')?.value ?? 'agy',
+      qtAcpMode: body.querySelector('#qt-acp-mode')?.value ?? 'MULTI_TURN',
+      qtAcpKey: body.querySelector('#qt-acp-key')?.value ?? 'main',
+      qtAcpPerm: body.querySelector('#qt-acp-perm')?.value ?? 'AUTO_IN_WORKSPACE',
       qtHook: body.querySelector('#qt-hook')?.value ?? '',
       qtResumable: body.querySelector('#qt-resumable')?.checked ?? true,
       qtCross: body.querySelector('#qt-cross')?.checked ?? false,
@@ -1816,6 +1885,12 @@ function renderWsDetail(opts = {}) {
   );
   const defaultTask =
     [...tasks].reverse().find(t => t.status !== 'COMPLETED') || tasks[tasks.length - 1];
+  const existingSessionKeys = [...new Set(
+    items
+      .filter(it => it.driver_mode === 'ACP_AGENT')
+      .map(it => it.driver_config?.session_key || 'main')
+      .concat(['main'])
+  )];
 
   const tasksHtml = tasks.map(t => {
     const tm = TASK_STATUS_META[t.status] || { label: t.status, cls: 'bg-slate-100' };
@@ -1823,6 +1898,7 @@ function renderWsDetail(opts = {}) {
     const itemsHtml = tItems.map(it => {
       const im = ITEM_STATUS_META[it.status] || { label: it.status, cls: 'bg-slate-100' };
       const driver = DRIVER_MODE_META[it.driver_mode] || it.driver_mode;
+      const acpCfg = it.driver_mode === 'ACP_AGENT' ? (it.driver_config || {}) : null;
       const outcomeStr = it.structured_outcome ? JSON.stringify(it.structured_outcome) : '';
       return `
         <div class="p-2.5 rounded-xl border border-slate-200 bg-white space-y-1.5">
@@ -1832,10 +1908,14 @@ function renderWsDetail(opts = {}) {
               <span class="font-semibold text-slate-900">${esc(it.name)}</span>
               <span class="px-1.5 py-0.5 rounded-full border text-[10px] font-semibold ${im.cls}">${esc(im.label)} (${it.progress_pct}%)</span>
               <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px]">${esc(driver)}</span>
+              ${acpCfg ? `<span class="badge-mono px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px]">${esc(acpCfg.agent_profile || 'agy')} · ${esc(acpCfg.session_key || 'main')} · ${esc(acpCfg.permission_mode || 'AUTO_IN_WORKSPACE')}</span>` : ''}
               ${it.cross_platform ? '<span class="px-1.5 py-0.5 rounded bg-cyan-50 text-cyan-700 border border-cyan-200 text-[10px]">跨平台</span>' : ''}
               ${it.resumable ? '<span class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px]">可续跑</span>' : ''}
             </div>
-            <div class="flex flex-wrap gap-1 text-[11px]">${itemActionsHtml(it)}</div>
+            <div class="flex flex-wrap gap-1 text-[11px]">
+              ${acpCfg ? `<button type="button" data-action="open-console" data-id="${esc(w.workspace_id)}" data-session="${esc(acpCfg.session_key || 'main')}" class="px-1.5 py-0.5 rounded bg-slate-900 text-white font-medium">进入对话</button>` : ''}
+              ${itemActionsHtml(it)}
+            </div>
           </div>
           <div class="badge-mono text-[11px] text-slate-600 bg-slate-50 px-2 py-1 rounded border border-slate-100 break-all">$ ${esc(it.exec_command)}</div>
           ${it.depends_on?.length ? `<div class="text-[10px] text-slate-500">前置依赖: <span class="badge-mono">${esc(it.depends_on.join(', '))}</span></div>` : ''}
@@ -1950,6 +2030,35 @@ function renderWsDetail(opts = {}) {
             <select id="qt-driver" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
               <option value="PTY_CONSOLE" selected>PTY 实时终端 (PTY_CONSOLE)</option>
               <option value="STRUCTURED_IPC">结构化 NDJSON 侧信道 (STRUCTURED_IPC)</option>
+              <option value="ACP_AGENT">ACP 智能体会话 (ACP_AGENT)</option>
+            </select>
+          </div>
+        </div>
+        <div id="qt-acp-box" class="hidden grid grid-cols-2 sm:grid-cols-4 gap-2 p-2.5 rounded-xl border border-indigo-200 bg-indigo-50/40">
+          <div>
+            <label class="block text-[11px] font-medium text-slate-600 mb-1">Agent Profile</label>
+            <select id="qt-acp-profile" class="w-full px-2 py-1 border border-slate-200 rounded-lg bg-white font-mono">
+              ${(state.clusterProfiles.length ? state.clusterProfiles.map(v => v.profile).filter(Boolean) : [{ id: 'agy', available: true }]).map(p => `<option value="${esc(p.id)}" ${p.available ? '' : 'disabled'}>${esc(p.id)}${p.version ? ` v${esc(p.version)}` : ''}</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label class="block text-[11px] font-medium text-slate-600 mb-1">SessionMode</label>
+            <select id="qt-acp-mode" class="w-full px-2 py-1 border border-slate-200 rounded-lg bg-white">
+              <option value="MULTI_TURN" selected>MULTI_TURN (常会话)</option>
+              <option value="SINGLE_TURN">SINGLE_TURN (单轮)</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-[11px] font-medium text-slate-600 mb-1">session_key</label>
+            <input id="qt-acp-key" list="qt-session-list" value="main" class="w-full px-2 py-1 border border-slate-200 rounded-lg bg-white font-mono" />
+            <datalist id="qt-session-list">${existingSessionKeys.map(k => `<option value="${esc(k)}"></option>`).join('')}</datalist>
+          </div>
+          <div>
+            <label class="block text-[11px] font-medium text-slate-600 mb-1">权限策略</label>
+            <select id="qt-acp-perm" class="w-full px-2 py-1 border border-slate-200 rounded-lg bg-white font-mono">
+              <option value="AUTO_IN_WORKSPACE" selected>AUTO_IN_WORKSPACE</option>
+              <option value="APPROVE_WRITES">APPROVE_WRITES</option>
+              <option value="APPROVE_ALL">APPROVE_ALL</option>
             </select>
           </div>
         </div>
@@ -2020,6 +2129,10 @@ function renderWsDetail(opts = {}) {
       qts.value = savedForm.qtTaskSelect;
     }
     if (qd) qd.value = savedForm.qtDriver;
+    if (body.querySelector('#qt-acp-profile')) body.querySelector('#qt-acp-profile').value = savedForm.qtAcpProfile;
+    if (body.querySelector('#qt-acp-mode')) body.querySelector('#qt-acp-mode').value = savedForm.qtAcpMode;
+    if (body.querySelector('#qt-acp-key')) body.querySelector('#qt-acp-key').value = savedForm.qtAcpKey;
+    if (body.querySelector('#qt-acp-perm')) body.querySelector('#qt-acp-perm').value = savedForm.qtAcpPerm;
     if (qh) qh.value = savedForm.qtHook;
     if (qr) qr.checked = savedForm.qtResumable;
     if (qcr) qcr.checked = savedForm.qtCross;
@@ -2063,6 +2176,18 @@ function renderWsDetail(opts = {}) {
     state.wdDagOpen = !state.wdDagOpen;
     renderWsDetail();
   });
+  const syncQtDriverUi = () => {
+    const isAcp = body.querySelector('#qt-driver')?.value === 'ACP_AGENT';
+    body.querySelector('#qt-acp-box')?.classList.toggle('hidden', !isAcp);
+    const cmdInp = body.querySelector('#qt-cmd');
+    if (cmdInp) {
+      cmdInp.placeholder = isAcp
+        ? '首轮 Prompt / 指令 *，如 请排查 auth 中间件问题'
+        : '执行命令 (exec_command) *，如 pytest -q';
+    }
+  };
+  body.querySelector('#qt-driver')?.addEventListener('change', syncQtDriverUi);
+  syncQtDriverUi();
   body.querySelector('#qt-new-stage-btn')?.addEventListener('click', () => {
     body.querySelector('#qt-new-stage-box')?.classList.toggle('hidden');
   });
@@ -2170,43 +2295,674 @@ function renderAnsiHtml(rawText) {
 }
 
 function setSseBadge(label, cls) {
-  const el = document.getElementById('lc-sse-badge');
+  const el = document.getElementById('wc-sse-badge');
   if (!el) return;
   el.textContent = label;
   el.className = `px-2 py-0.5 rounded-full border text-[11px] font-semibold ${cls}`;
 }
 
+function getConsoleWorkspace() {
+  const lc = state.liveConsole;
+  if (!lc.wsId) return null;
+  return (
+    state.allWorkspaces.find(w => w.workspace_id === lc.wsId) ||
+    state.workspaces.find(w => w.workspace_id === lc.wsId) ||
+    lc.detail?.workspace ||
+    null
+  );
+}
+
+function ensureSessionBucket(sessionKey) {
+  const lc = state.liveConsole;
+  const key = String(sessionKey || lc.sessionKey || 'main').trim() || 'main';
+  if (!lc.turnsBySession[key]) {
+    lc.turnsBySession[key] = {
+      turns: {},
+      turnOrder: [],
+      seenSeqs: new Set(),
+      seenContentKeys: new Set(),
+      events: [],
+    };
+  }
+  if (!lc.sessionKeys.includes(key)) {
+    lc.sessionKeys.push(key);
+  }
+  return lc.turnsBySession[key];
+}
+
+function selectBestNodeForPty(ws) {
+  const reqSlots = Number(ws?.required_slots || 1);
+  const reqDisk = Number(ws?.disk_quota_mb || 0);
+  const candidates = (state.nodes || []).filter(n => {
+    if (n.admin_status !== 'ONLINE' || n.health_status !== 'HEALTHY') return false;
+    if (n.available_slots != null && n.available_slots < reqSlots) return false;
+    if (n.disk_free_mb != null && reqDisk > 0 && n.disk_free_mb < reqDisk) return false;
+    return true;
+  });
+  candidates.sort((a, b) => (b.available_slots ?? 0) - (a.available_slots ?? 0));
+  return candidates[0] || null;
+}
+
+function resolveDefaultPtyCommand(ws) {
+  const assignedId = ws?.assigned_node_id || state.liveConsole?.snapshot?.node_id || null;
+  const targetNode = assignedId
+    ? (state.nodes || []).find(n => n.node_id === assignedId)
+    : selectBestNodeForPty(ws);
+  const osFamily = String(targetNode?.host_info?.os_family || '').toLowerCase();
+  return osFamily === 'windows' ? 'powershell' : 'bash -l';
+}
+
+function extractAcpText(payload) {
+  if (!payload || typeof payload !== 'object') return '';
+  if (typeof payload.prompt === 'string') return payload.prompt;
+  if (typeof payload.text === 'string') return payload.text;
+  if (typeof payload.delta === 'string') return payload.delta;
+  if (typeof payload.thought === 'string') return payload.thought;
+  if (payload.content && typeof payload.content === 'object') {
+    if (typeof payload.content.text === 'string') return payload.content.text;
+  }
+  if (Array.isArray(payload.content)) {
+    return payload.content
+      .map(c => (c && typeof c.text === 'string' ? c.text : ''))
+      .filter(Boolean)
+      .join('');
+  }
+  return '';
+}
+
+function normalizeExecStatus(raw) {
+  const s = String(raw || '').toLowerCase();
+  if (!s || s === 'pending' || s === 'in_progress' || s === 'running' || s === 'started') {
+    return 'running';
+  }
+  if (s.includes('await') || s.includes('approval')) return 'awaiting_approval';
+  if (s.includes('sandbox') || s.includes('block') || s.includes('denied')) return 'blocked';
+  if (s === 'cancelled' || s === 'canceled' || s === 'stopped') return 'stopped';
+  if (s === 'failed' || s === 'error') return 'failed';
+  return 'completed';
+}
+
+function formatToolOutputText(payload) {
+  if (!payload || typeof payload !== 'object') return '';
+  const parts = [];
+  if (typeof payload.rawOutput === 'string' && payload.rawOutput) {
+    parts.push(payload.rawOutput);
+  } else if (payload.rawOutput && typeof payload.rawOutput === 'object') {
+    parts.push(JSON.stringify(payload.rawOutput, null, 2));
+  }
+  if (Array.isArray(payload.content)) {
+    payload.content.forEach(item => {
+      if (item?.content?.text) parts.push(item.content.text);
+      else if (typeof item?.text === 'string') parts.push(item.text);
+    });
+  }
+  if (!parts.length && payload.rawInput) {
+    parts.push(typeof payload.rawInput === 'string' ? payload.rawInput : JSON.stringify(payload.rawInput, null, 2));
+  }
+  return parts.join('\n');
+}
+
+function ingestSessionUpdate(rec, opts = {}) {
+  if (!rec || typeof rec !== 'object') return;
+  const fromHistory = Boolean(opts.fromHistory);
+  const lc = state.liveConsole;
+  const skey = rec.session_key || lc.sessionKey || 'main';
+  const bucket = ensureSessionBucket(skey);
+  const contentKey = `${rec.turn_index ?? 0}:${rec.kind || ''}:${rec.seq ?? 0}:${rec.timestamp || ''}`;
+  if (bucket.seenContentKeys.has(contentKey)) return;
+  bucket.seenContentKeys.add(contentKey);
+
+  if (!fromHistory && typeof rec.seq === 'number' && rec.seq > 0) {
+    const liveSeqKey = `live:${lc.epoch || 0}:${rec.seq}`;
+    if (bucket.seenSeqs.has(liveSeqKey)) return;
+    bucket.seenSeqs.add(liveSeqKey);
+    if (rec.seq > lc.lastSeq) lc.lastSeq = rec.seq;
+  }
+  bucket.events.push(rec);
+  lc.rawEvents.push(
+    `[SESSION_UPDATE seq=${rec.seq ?? '-'} session=${skey} turn=${rec.turn_index ?? 0} kind=${rec.kind}] ${JSON.stringify(rec.payload || {})}`
+  );
+  if (lc.rawEvents.length > 600) lc.rawEvents.splice(0, lc.rawEvents.length - 600);
+
+  const turnIdx = Number(rec.turn_index || 1);
+  if (!bucket.turns[turnIdx]) {
+    bucket.turns[turnIdx] = {
+      turnIndex: turnIdx,
+      userText: '',
+      thoughtText: '',
+      assistantText: '',
+      planEntries: [],
+      execIds: [],
+      timestamp: rec.timestamp || '',
+      completed: fromHistory,
+      stopReason: '',
+    };
+    bucket.turnOrder.push(turnIdx);
+    bucket.turnOrder.sort((a, b) => a - b);
+  }
+  const turn = bucket.turns[turnIdx];
+  const kind = String(rec.kind || '');
+  const payload = rec.payload || {};
+
+  if (kind === 'USER_PROMPT') {
+    turn.userText = extractAcpText(payload) || turn.userText;
+    turn.timestamp = rec.timestamp || turn.timestamp;
+    if (!fromHistory && skey === lc.sessionKey && rec.seq > 0 && !turn.completed) {
+      lc.turnStreaming = true;
+    }
+  } else if (kind === 'AGENT_THOUGHT_CHUNK') {
+    turn.thoughtText += extractAcpText(payload);
+  } else if (kind === 'AGENT_MESSAGE_CHUNK') {
+    turn.assistantText += extractAcpText(payload);
+  } else if (kind === 'PLAN') {
+    if (Array.isArray(payload.entries)) {
+      turn.planEntries = payload.entries;
+    }
+  } else if (kind === 'TOOL_CALL' || kind === 'TOOL_CALL_UPDATE') {
+    const execId = String(payload.toolCallId || payload.id || `exec-${rec.seq || makeKey('t')}`);
+    let ex = lc.executions.find(x => x.exec_id === execId);
+    if (!ex) {
+      const targetLoc = Array.isArray(payload.locations) && payload.locations[0]?.path
+        ? payload.locations[0].path
+        : (payload.rawInput?.path || payload.rawInput?.command || '');
+      ex = {
+        exec_id: execId,
+        session_key: skey,
+        kind: String(payload.kind || '').toLowerCase() === 'execute' ? 'command' : 'tool',
+        name: payload.title || payload.name || payload.toolName || 'tool_call',
+        target: targetLoc,
+        status: normalizeExecStatus(payload.status),
+        timestamp: rec.timestamp || '',
+        turn: turnIdx,
+        output: formatToolOutputText(payload),
+        detail: payload.kind ? `type=${payload.kind}` : '',
+      };
+      lc.executions.unshift(ex);
+    } else {
+      if (payload.title) ex.name = payload.title;
+      if (payload.status) ex.status = normalizeExecStatus(payload.status);
+      const nextOut = formatToolOutputText(payload);
+      if (nextOut) ex.output = nextOut;
+    }
+    if (!turn.execIds.includes(execId)) {
+      turn.execIds.push(execId);
+    }
+    if (!lc.selectedExecId) lc.selectedExecId = execId;
+  } else if (kind === 'PERMISSION_REQUEST') {
+    const reqId = String(payload.toolCall?.toolCallId || payload.requestId || `perm-${rec.seq || makeKey('p')}`);
+    let ex = lc.executions.find(x => x.exec_id === reqId);
+    if (!ex) {
+      ex = {
+        exec_id: reqId,
+        session_key: skey,
+        kind: 'tool',
+        name: payload.toolCall?.title || payload.tool || 'permission_request',
+        target: payload.toolCall?.rawInput?.path || '',
+        status: 'awaiting_approval',
+        timestamp: rec.timestamp || '',
+        turn: turnIdx,
+        output: JSON.stringify(payload, null, 2),
+        detail: '等待权限审批',
+      };
+      lc.executions.unshift(ex);
+    } else {
+      ex.status = 'awaiting_approval';
+    }
+    if (!turn.execIds.includes(reqId)) turn.execIds.push(reqId);
+  } else if (kind === 'TURN_COMPLETED') {
+    turn.completed = true;
+    turn.stopReason = payload.stop_reason || 'end_turn';
+    if (payload.error && !turn.assistantText) {
+      turn.assistantText = `**执行失败**：\`${payload.error}\``;
+    }
+    if (!fromHistory && skey === lc.sessionKey) {
+      lc.turnStreaming = false;
+      lc.executions.forEach(ex => {
+        if (ex.session_key === skey && ex.turn === turnIdx && ex.status === 'running') {
+          ex.status = payload.error ? 'failed' : 'completed';
+        }
+      });
+    }
+  } else if (kind === 'SESSION_CLOSED') {
+    turn.completed = true;
+    if (!fromHistory && skey === lc.sessionKey) {
+      lc.turnStreaming = false;
+    }
+  }
+}
+
+function syncWorkspaceConsoleHeaderMeta() {
+  const lc = state.liveConsole;
+  if (!lc.open || !lc.wsId) return;
+  const w = getConsoleWorkspace();
+  const switcher = document.getElementById('wc-ws-switcher');
+  if (switcher && state.allWorkspaces.length) {
+    const sig = state.allWorkspaces.map(x => `${x.workspace_id}:${x.status}`).join('|');
+    if (switcher.dataset.sig !== sig) {
+      switcher.dataset.sig = sig;
+      switcher.innerHTML = state.allWorkspaces
+        .map(x => `<option value="${esc(x.workspace_id)}">${esc(x.workspace_id)} · ${esc(x.name)}</option>`)
+        .join('');
+    }
+    switcher.value = lc.wsId;
+  }
+
+  const wsName = w?.name || lc.wsId;
+  const st = w?.status || lc.wsStatus || '';
+  const sm = WS_STATUS_META[st] || { label: st || '--', badge: 'bg-slate-100 text-slate-700 border-slate-200' };
+  const titleEl = document.getElementById('page-title');
+  const subEl = document.getElementById('page-subtitle');
+  if (titleEl) titleEl.textContent = `工作区交互工作台 · ${wsName}`;
+  if (subEl) subEl.textContent = `${lc.wsId} · 按需托管终端与 ACP 对话主视图 · 并发命令/工具可观测且不阻塞对话输入`;
+
+  const stEl = document.getElementById('wc-ws-status');
+  if (stEl) {
+    stEl.className = `px-2.5 py-0.5 rounded-full border text-[11px] font-semibold ${sm.badge}`;
+    stEl.textContent = sm.label;
+  }
+
+  const nodeId = w?.assigned_node_id || lc.snapshot?.node_id || null;
+  const epoch = w?.current_epoch ?? lc.epoch ?? 1;
+  const hostEl = document.getElementById('wc-hosting-badge');
+  if (hostEl) {
+    if (nodeId) {
+      hostEl.className = 'px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-emerald-50 text-emerald-700 border-emerald-200';
+      hostEl.textContent = `● 已托管 @ ${nodeId} (Epoch ${epoch})`;
+    } else {
+      hostEl.className = 'px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-slate-100 text-slate-700 border-slate-200';
+      hostEl.textContent = '○ 未托管 (按需调度)';
+    }
+  }
+
+  const migBtn = document.getElementById('wc-act-migrate');
+  if (migBtn) migBtn.textContent = st === 'UNBOUND' ? '🚀 派发节点' : '⇄ 跨节点迁移';
+
+  const goalEl = document.getElementById('wc-ws-goal');
+  if (goalEl) goalEl.textContent = `目标：${w?.common_goal || '--'}`;
+  const metaEl = document.getElementById('wc-ws-meta');
+  if (metaEl) {
+    const rev = w?.context_revision ?? 0;
+    const sha = (w?.head_commit_sha || '--').slice(0, 8);
+    metaEl.textContent = `workspaces/${w?.work_dir || lc.wsId} · Epoch ${epoch} · Rev ${rev} · SHA ${sha}`;
+  }
+
+  const card = document.getElementById('wc-main-card');
+  const fsBtn = document.getElementById('wc-fullscreen-btn');
+  if (card) card.classList.toggle('wc-fullscreen', Boolean(lc.fullscreen));
+  if (fsBtn) fsBtn.textContent = lc.fullscreen ? '✕ 退出全屏' : '⛶ 沉浸全屏';
+}
+
+function renderWorkspaceConsoleControls() {
+  const lc = state.liveConsole;
+  if (!lc.open) return;
+  const chPill = document.getElementById('wc-channel-pill');
+  const acpCtrl = document.getElementById('wc-acp-controls');
+  const ptyCtrl = document.getElementById('wc-pty-controls');
+
+  if (chPill) {
+    if (lc.channel === 'pty') {
+      chPill.className = 'px-2.5 py-1 rounded-lg border border-slate-800 bg-slate-900 text-white text-[11px] font-semibold';
+      chPill.textContent = `🖥️ 主通道：${DRIVER_MODE_META[lc.driverMode] || '托管终端'}`;
+    } else if (lc.channel === 'acp') {
+      chPill.className = 'px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-800 text-[11px] font-semibold';
+      const bucket = ensureSessionBucket(lc.sessionKey);
+      chPill.textContent = `💬 主通道：ACP 对话 (${bucket.turnOrder.length} 轮)`;
+    } else {
+      chPill.className = 'px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-700 text-[11px] font-semibold';
+      chPill.textContent = '⏸ 主通道：按需待选';
+    }
+  }
+  acpCtrl?.classList.toggle('hidden', lc.channel === 'pty');
+  ptyCtrl?.classList.toggle('hidden', lc.channel !== 'pty');
+
+  const sessSel = document.getElementById('wc-session-select');
+  if (sessSel) {
+    const opts = lc.sessionKeys.map(k => {
+      const cnt = lc.turnsBySession[k]?.turnOrder?.length || 0;
+      return `<option value="${esc(k)}">${esc(k)}${cnt ? ` (${cnt}轮)` : ''}</option>`;
+    }).join('') + '<option value="__new__">+ 新建会话...</option>';
+    sessSel.innerHTML = opts;
+    sessSel.value = lc.sessionKey;
+  }
+
+  const profSel = document.getElementById('wc-profile-select');
+  if (profSel) {
+    const profiles = state.clusterProfiles.length
+      ? state.clusterProfiles.map(v => v.profile).filter(Boolean)
+      : [{ id: 'agy', available: true }];
+    profSel.innerHTML = profiles
+      .map(p => `<option value="${esc(p.id)}" ${p.available ? '' : 'disabled'}>${esc(p.id)}${p.version ? ` v${esc(p.version)}` : ''}</option>`)
+      .join('');
+    if ([...profSel.options].some(o => o.value === lc.agentProfile && !o.disabled)) {
+      profSel.value = lc.agentProfile;
+    }
+  }
+
+  const permSel = document.getElementById('wc-perm-select');
+  if (permSel) permSel.value = lc.permissionMode || 'AUTO_IN_WORKSPACE';
+
+  const items = lc.detail?.items || [];
+  const activeIdleItem = items.find(
+    it =>
+      it.driver_mode === 'ACP_AGENT' &&
+      it.status === 'SESSION_IDLE' &&
+      (it.driver_config?.session_key || 'main') === lc.sessionKey
+  );
+  document.getElementById('wc-complete-session-btn')?.classList.toggle(
+    'hidden',
+    !(lc.channel === 'acp' && activeIdleItem && lc.interactive)
+  );
+
+  // Tools button & count badge
+  const runCnt = lc.executions.filter(e => e.status === 'running').length;
+  const appCnt = lc.executions.filter(e => e.status === 'awaiting_approval').length;
+  document.getElementById('wc-tools-dot')?.classList.toggle('hidden', runCnt === 0);
+  const badgeEl = document.getElementById('wc-tools-badge');
+  if (badgeEl) {
+    if (appCnt > 0) {
+      badgeEl.className = 'px-1.5 py-0.5 rounded-full text-[10px] bg-violet-600 text-white font-semibold';
+      badgeEl.textContent = `待审批 ${appCnt}`;
+    } else if (runCnt > 0) {
+      badgeEl.className = 'px-1.5 py-0.5 rounded-full text-[10px] bg-emerald-600 text-white font-semibold';
+      badgeEl.textContent = `运行中 ${runCnt}`;
+    } else {
+      badgeEl.className = 'px-1.5 py-0.5 rounded-full text-[10px] bg-slate-100 text-slate-600';
+      badgeEl.textContent = String(lc.executions.length);
+    }
+  }
+  const toggleBtn = document.getElementById('wc-tools-toggle-btn');
+  if (toggleBtn) {
+    toggleBtn.classList.toggle('ring-2', lc.toolsPaneOpen);
+    toggleBtn.classList.toggle('ring-indigo-500', lc.toolsPaneOpen);
+  }
+
+  // Composer state (never locked during concurrent tools/commands or streaming in ACP mode)
+  const prefixEl = document.getElementById('wc-composer-prefix');
+  const inpEl = document.getElementById('wc-composer-input');
+  const submitBtn = document.getElementById('wc-composer-submit');
+  const stopBtn = document.getElementById('wc-stop-turn-btn');
+  if (lc.channel === 'pty') {
+    if (prefixEl) {
+      prefixEl.textContent = 'PTY >';
+      prefixEl.className = 'badge-mono text-slate-600 font-bold shrink-0';
+    }
+    if (inpEl) {
+      inpEl.disabled = !lc.interactive;
+      inpEl.placeholder = lc.interactive
+        ? '输入文本并回车发送至当前托管终端 stdin...'
+        : '当前工作区暂无运行中的 PTY 终端，可先在上方“切换/启动托管终端”';
+    }
+    if (submitBtn) {
+      submitBtn.disabled = !lc.interactive;
+      submitBtn.textContent = '写入 stdin';
+    }
+    stopBtn?.classList.add('hidden');
+  } else {
+    if (prefixEl) {
+      prefixEl.textContent = 'ACP >';
+      prefixEl.className = 'badge-mono text-indigo-600 font-bold shrink-0';
+    }
+    const isMigrating = lc.wsStatus === 'MIGRATING';
+    if (inpEl) {
+      inpEl.disabled = isMigrating;
+      inpEl.placeholder = isMigrating
+        ? '工作区正在迁移中，请稍候...'
+        : lc.turnStreaming
+          ? 'Agent 正在回复，你仍可随时输入下一句（自动排队衔接）...'
+          : runCnt > 0
+            ? `后台有 ${runCnt} 条工具/命令运行中，输入不受阻（Enter 发送 ACP 对话）...`
+            : `输入指令与 ${lc.agentProfile} 对话（会话 ${lc.sessionKey} · 未托管时将自动按需调度）...`;
+    }
+    if (submitBtn) {
+      submitBtn.disabled = isMigrating;
+      submitBtn.textContent = lc.turnStreaming ? '排队发送' : '发送';
+    }
+    stopBtn?.classList.toggle('hidden', !(lc.channel === 'acp' && lc.turnStreaming && lc.interactive));
+  }
+}
+
+function renderToolsPane() {
+  const lc = state.liveConsole;
+  const pane = document.getElementById('wc-tools-pane');
+  if (!pane) return;
+  pane.classList.toggle('hidden', !lc.toolsPaneOpen);
+  if (!lc.toolsPaneOpen) return;
+
+  const listAll = lc.executions || [];
+  const filtered = listAll.filter(ex => {
+    if (lc.toolsFilter === 'running') return ex.status === 'running';
+    if (lc.toolsFilter === 'approval') return ex.status === 'awaiting_approval';
+    return true;
+  });
+
+  document.querySelectorAll('.wc-tf-btn').forEach(b => {
+    const act = b.dataset.toolsFilter === lc.toolsFilter;
+    b.className = act
+      ? 'wc-tf-btn px-2 py-1 rounded-md font-semibold bg-slate-900 text-white'
+      : 'wc-tf-btn px-2 py-1 rounded-md font-medium text-slate-600 hover:bg-slate-100';
+  });
+
+  const runCnt = listAll.filter(e => e.status === 'running').length;
+  const cntEl = document.getElementById('wc-tools-pane-count');
+  if (cntEl) cntEl.textContent = `(${runCnt} 运行 / 共 ${listAll.length})`;
+
+  if (!filtered.some(e => e.exec_id === lc.selectedExecId)) {
+    lc.selectedExecId = filtered[0]?.exec_id || null;
+  }
+
+  const listEl = document.getElementById('wc-tools-list');
+  if (listEl) {
+    listEl.innerHTML = filtered.length
+      ? filtered.map(ex => {
+          const sel = ex.exec_id === lc.selectedExecId;
+          const badge = ex.status === 'running'
+            ? '<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 font-semibold text-[10px]">● 运行中</span>'
+            : ex.status === 'awaiting_approval'
+              ? '<span class="px-1.5 py-0.5 rounded bg-violet-100 text-violet-700 font-semibold text-[10px]">⏳ 待审批</span>'
+              : ex.status === 'blocked'
+                ? '<span class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 font-semibold text-[10px]">🚫 拦截</span>'
+                : ex.status === 'stopped' || ex.status === 'failed'
+                  ? `<span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold text-[10px]">${ex.status === 'failed' ? '✕ 失败' : '⏹ 已停止'}</span>`
+                  : '<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold text-[10px]">✓ 完成</span>';
+          return `
+            <div data-select-exec="${esc(ex.exec_id)}" class="p-2.5 cursor-pointer hover:bg-slate-50 flex items-center justify-between gap-2 ${sel ? 'bg-indigo-50/70 border-l-2 border-indigo-600' : ''}">
+              <div class="min-w-0">
+                <div class="flex items-center gap-1.5">
+                  <span class="text-[11px]">${ex.kind === 'command' ? '⚙️' : '🔧'}</span>
+                  <span class="badge-mono font-semibold text-slate-800 truncate">${esc(ex.name)}</span>
+                </div>
+                <div class="text-[10px] text-slate-500 truncate mt-0.5">${esc(ex.target || ex.detail || ex.timestamp || '')}</div>
+              </div>
+              <div class="shrink-0">${badge}</div>
+            </div>
+          `;
+        }).join('')
+      : '<div class="p-4 text-center text-slate-400">当前无命令或工具记录</div>';
+  }
+
+  const detailEl = document.getElementById('wc-tool-detail');
+  if (!detailEl) return;
+  const selEx = listAll.find(e => e.exec_id === lc.selectedExecId);
+  if (!selEx) {
+    detailEl.innerHTML = '<div class="flex-1 flex items-center justify-center text-slate-400 p-4">选择上方命令或工具查看实时输出与详情</div>';
+    return;
+  }
+  const outputText = selEx.output || (lc.channel === 'pty' && selEx.kind === 'command'
+    ? lc.chunks.map(c => c.text).join('')
+    : '(暂无输出内容)');
+  detailEl.innerHTML = `
+    <div class="px-3.5 py-2 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0">
+      <div class="min-w-0">
+        <div class="badge-mono font-bold text-slate-900 truncate">${esc(selEx.name)}</div>
+        <div class="text-slate-500 truncate">${esc(selEx.target || selEx.detail || '')} · Turn #${selEx.turn || 0}</div>
+      </div>
+      ${selEx.status === 'running' && lc.interactive ? '<button type="button" data-action="wc-interrupt-turn" class="px-2 py-1 rounded bg-rose-600 text-white font-semibold shrink-0">中断执行</button>' : ''}
+    </div>
+    <pre class="console-screen flex-1 overflow-y-auto p-3 text-[11px] whitespace-pre-wrap break-words">${esc(outputText)}</pre>
+  `;
+}
+
+function renderAcpTurnCard(turn) {
+  const lc = state.liveConsole;
+  const userHtml = turn.userText ? `
+    <div class="flex justify-end">
+      <div class="max-w-[82%] space-y-1">
+        <div class="text-right text-[10px] text-slate-400 badge-mono">你 · Turn #${turn.turnIndex} · ${esc(lc.sessionKey)} ${turn.timestamp ? `· ${esc(turn.timestamp)}` : ''}</div>
+        <div class="px-3.5 py-2.5 rounded-2xl rounded-tr-sm bg-indigo-600 text-white shadow-sm leading-relaxed whitespace-pre-wrap">${esc(turn.userText)}</div>
+      </div>
+    </div>
+  ` : '';
+
+  const thoughtHtml = turn.thoughtText ? `
+    <details class="rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-[11px] text-slate-600">
+      <summary class="cursor-pointer font-medium select-none text-slate-700">💭 思考过程 (thought)</summary>
+      <div class="mt-1.5 pt-1.5 border-t border-slate-200 leading-relaxed whitespace-pre-wrap">${esc(turn.thoughtText)}</div>
+    </details>
+  ` : '';
+
+  const planHtml = (turn.planEntries && turn.planEntries.length) ? `
+    <div class="rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-[11px] space-y-1">
+      <div class="font-semibold text-slate-700">📋 执行计划</div>
+      ${turn.planEntries.map(p => {
+        const st = String(p.status || '').toLowerCase();
+        const mark = st === 'completed' ? '<span class="text-emerald-600">✓</span>' : st === 'in_progress' ? '<span class="text-indigo-600">●</span>' : '<span class="text-amber-600">○</span>';
+        return `<div class="flex items-center gap-1.5">${mark}<span>${esc(p.content || p.title || '')}</span></div>`;
+      }).join('')}
+    </div>
+  ` : '';
+
+  const execRefs = (turn.execIds || []).map(id => lc.executions.find(e => e.exec_id === id)).filter(Boolean);
+  const execHtml = execRefs.length ? `
+    <div class="flex flex-wrap gap-1.5">
+      ${execRefs.map(ex => {
+        const stBadge = ex.status === 'running'
+          ? '<span class="text-emerald-700 font-semibold">● 运行中</span>'
+          : ex.status === 'awaiting_approval'
+            ? '<span class="text-violet-700 font-semibold">⏳ 待审批</span>'
+            : ex.status === 'blocked'
+              ? '<span class="text-rose-700 font-semibold">🚫 拦截</span>'
+              : ex.status === 'failed' || ex.status === 'stopped'
+                ? '<span class="text-amber-700 font-semibold">✕ 中止</span>'
+                : '<span class="text-emerald-700 font-semibold">✓ 完成</span>';
+        return `
+          <button type="button" data-open-exec="${esc(ex.exec_id)}" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-indigo-50 hover:border-indigo-200 text-[11px] text-left transition">
+            <span>${ex.kind === 'command' ? '⚙️' : '🔧'}</span>
+            <span class="badge-mono font-semibold text-slate-800 max-w-[240px] truncate">${esc(ex.name)}</span>
+            ${ex.target ? `<code class="badge-mono text-slate-500 max-w-[160px] truncate">${esc(ex.target)}</code>` : ''}
+            ${stBadge}
+          </button>
+        `;
+      }).join('')}
+    </div>
+  ` : '';
+
+  const hasAssistantBody = Boolean(turn.thoughtText || turn.planEntries?.length || execRefs.length || turn.assistantText || !turn.completed);
+  const assistantHtml = hasAssistantBody ? `
+    <div class="flex justify-start">
+      <div class="max-w-[92%] w-full sm:w-auto sm:min-w-[380px] space-y-1">
+        <div class="flex items-center gap-1.5 text-[10px] text-slate-500 badge-mono">
+          <span class="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-semibold">${esc(lc.agentProfile)}</span>
+          <span>Turn #${turn.turnIndex}</span>
+          ${!turn.completed ? '<span class="text-emerald-600 font-semibold acp-pulse-dot">● 输出中</span>' : ''}
+        </div>
+        <div class="p-3.5 rounded-2xl rounded-tl-sm bg-white border border-slate-200 shadow-sm space-y-2.5">
+          ${thoughtHtml}
+          ${planHtml}
+          ${execHtml}
+          <div class="acp-msg-prose text-slate-800 leading-relaxed">${turn.assistantText ? feRenderMarkdownSafe(turn.assistantText) : '<span class="text-slate-400">正在等待 Agent 响应...</span>'}</div>
+        </div>
+      </div>
+    </div>
+  ` : '';
+
+  return userHtml + assistantHtml;
+}
+
 function renderConsoleOutput() {
   const lc = state.liveConsole;
-  const container = document.getElementById('lc-output');
-  if (!container) return;
-
-  const html = lc.chunks.map(c => {
-    if (c.channel === 'SYSTEM_EVENT') {
-      return `<div class="text-amber-300 text-[11px] my-1">[系统] ${esc(c.text)}</div>`;
-    }
-    if (c.channel === 'STDERR') {
-      return `<span class="text-rose-300">${renderAnsiHtml(c.text)}</span>`;
-    }
-    return `<span>${renderAnsiHtml(c.text)}</span>`;
-  }).join('');
-
-  container.innerHTML = html || '<span class="text-slate-500">等待任务输出流...</span>';
-
+  if (!lc.open) return;
+  syncWorkspaceConsoleHeaderMeta();
+  renderWorkspaceConsoleControls();
   renderConsoleBanner();
 
-  if (document.getElementById('lc-autoscroll')?.checked) {
-    container.scrollTop = container.scrollHeight;
+  const vp = document.getElementById('wc-primary-viewport');
+  if (vp) {
+    if (lc.channel === 'pty') {
+      vp.className = 'console-screen flex-1 overflow-y-auto p-4 whitespace-pre-wrap break-words text-[12px]';
+      const html = lc.chunks.map(c => {
+        if (c.channel === 'SYSTEM_EVENT') return `<div class="text-amber-300 text-[11px] my-1">[系统] ${esc(c.text)}</div>`;
+        if (c.channel === 'STDERR') return `<span class="text-rose-300">${renderAnsiHtml(c.text)}</span>`;
+        return `<span>${renderAnsiHtml(c.text)}</span>`;
+      }).join('');
+      vp.innerHTML = html || '<span class="text-slate-500">等待托管终端输出流...</span>';
+      if (document.getElementById('wc-autoscroll')?.checked !== false) {
+        vp.scrollTop = vp.scrollHeight;
+      }
+    } else if (lc.channel === 'acp') {
+      vp.className = 'flex-1 overflow-y-auto bg-slate-50/70 p-4 space-y-3 text-[12px]';
+      const bucket = ensureSessionBucket(lc.sessionKey);
+      const turnsHtml = bucket.turnOrder.map(idx => renderAcpTurnCard(bucket.turns[idx])).join('');
+      const queuedHtml = (lc.queuedPrompts || []).map((q, idx) => `
+        <div class="flex justify-end">
+          <div class="max-w-[80%] space-y-1">
+            <div class="text-right text-[10px] text-amber-700 badge-mono">⏳ 已排队待发 (#${idx + 1})</div>
+            <div class="px-3.5 py-2 rounded-2xl rounded-tr-sm bg-indigo-50 border border-indigo-200 text-indigo-950">${esc(q)}</div>
+          </div>
+        </div>
+      `).join('');
+      vp.innerHTML = turnsHtml + queuedHtml || `
+        <div class="h-full flex items-center justify-center text-slate-400 text-xs">
+          当前会话 (${esc(lc.sessionKey)}) 暂无历史记录，请在下方直接输入指令开始对话
+        </div>
+      `;
+      vp.scrollTop = vp.scrollHeight;
+    } else {
+      const w = getConsoleWorkspace();
+      const nodeId = w?.assigned_node_id || null;
+      vp.className = 'flex-1 overflow-y-auto bg-slate-50/60 p-6 flex items-center justify-center';
+      vp.innerHTML = `
+        <div class="max-w-xl w-full bg-white rounded-2xl border border-slate-200 shadow-sm p-6 space-y-4 text-xs">
+          <div>
+            <div class="font-bold text-sm text-slate-900">${nodeId ? `工作区当前空闲（已托管于 ${esc(nodeId)}）` : '工作区当前未托管（按需调度）'}</div>
+            <p class="text-slate-500 mt-1 leading-relaxed">
+              ${nodeId
+                ? '你可以按需选择下方的推进方式：开启 ACP 多轮对话，或拉起交互式托管终端 (PTY Shell)。'
+                : '当前工作区未占用节点槽位。在下方输入发送首句 ACP 对话，或点击启动托管终端时，系统将自动按需调度兼容节点并激活工作区。'}
+            </p>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <button type="button" data-action="wc-start-acp" class="p-4 rounded-xl border-2 border-indigo-200 bg-indigo-50/50 hover:bg-indigo-50 text-left space-y-1 transition">
+              <div class="font-bold text-indigo-900 text-xs">💬 开启 ACP 对话 (${esc(lc.agentProfile)})</div>
+              <div class="text-[11px] text-indigo-700">进入多轮对话流，工具与命令并发可见且不锁输入</div>
+            </button>
+            <button type="button" data-action="wc-start-pty-prompt" class="p-4 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-left space-y-1 transition">
+              <div class="font-bold text-slate-900 text-xs">🖥️ 启动托管终端 (PTY Shell)</div>
+              <div class="text-[11px] text-slate-600">按需拉起交互终端，可随时查看实时流与输入 stdin</div>
+            </button>
+          </div>
+          <div id="wc-pty-launch-box" class="hidden p-3 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
+            <label class="block font-semibold text-slate-700">启动托管终端命令</label>
+            <div class="flex gap-2">
+              <input id="wc-pty-launch-cmd" type="text" value="${esc(resolveDefaultPtyCommand(w))}" class="flex-1 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+              <button type="button" data-action="wc-confirm-start-pty" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white font-semibold">启动并进入</button>
+            </div>
+          </div>
+          <div class="text-[11px] text-slate-400 text-center">提示：直接在最下方输入框提问按 Enter 也会自动按需托管并开启 ACP 对话</div>
+        </div>
+      `;
+    }
   }
+
+  renderToolsPane();
 }
 
 function renderConsoleBanner() {
   const lc = state.liveConsole;
-  const truncBanner = document.getElementById('lc-truncation-banner');
+  const truncBanner = document.getElementById('wc-truncation-banner');
   if (!truncBanner) return;
-  if (!lc.interactive && lc.wsStatus) {
+  if (!lc.interactive && lc.wsStatus && lc.wsStatus !== 'IDLE' && lc.wsStatus !== 'UNBOUND') {
     const stLabel = WS_STATUS_META[lc.wsStatus]?.label || lc.wsStatus;
-    truncBanner.textContent = `当前工作区状态为「${stLabel}」，Agent 无运行中的托管进程，仅展示历史/数据库快照；如需交互请先恢复或启动工作区。`;
+    truncBanner.textContent = `当前工作区状态为「${stLabel}」，Agent 上暂无实时流（仍可在 ACP 对话区直接发送指令重新激活）。`;
     truncBanner.classList.remove('hidden');
   } else if (lc.truncationMsg) {
     truncBanner.textContent = lc.truncationMsg;
@@ -2221,7 +2977,7 @@ function renderConsoleBanner() {
 
 function ensureLiveConsoleInteractive() {
   if (state.liveConsole.interactive) return true;
-  toast('当前工作区无活跃托管会话，请先恢复或启动后再操作', true);
+  toast('当前工作区无活跃实时连接，请先发起对话或启动终端', true);
   return false;
 }
 
@@ -2229,37 +2985,18 @@ function syncLiveConsoleInteractiveState() {
   const lc = state.liveConsole;
   const nonHostedStates = ['PAUSED', 'COMPLETED', 'UNBOUND', 'MIGRATING'];
   const st = lc.wsStatus || '';
-  const isHosted = !st || !nonHostedStates.includes(st);
+  const isHosted = Boolean(lc.wsId) && !nonHostedStates.includes(st) && Boolean(getConsoleWorkspace()?.assigned_node_id || lc.snapshot?.node_id);
   lc.interactive = isHosted;
   const stLabel = WS_STATUS_META[st]?.label || st || '未托管';
-
-  const inp = document.getElementById('lc-stdin-input');
-  const sendBtn = document.querySelector('#lc-stdin-form button[type="submit"]');
-  const intBtn = document.getElementById('lc-interrupt-btn');
-  const ptySel = document.getElementById('lc-pty-size');
-  const reconnBtn = document.getElementById('lc-reconnect-btn');
-  [inp, sendBtn, intBtn, ptySel].forEach(el => {
-    if (!el) return;
-    el.disabled = !isHosted;
-    el.classList.toggle('opacity-50', !isHosted);
-    el.classList.toggle('cursor-not-allowed', !isHosted);
-  });
-  if (reconnBtn) {
-    reconnBtn.textContent = isHosted ? '重连流' : '刷新状态';
-  }
-  if (inp) {
-    inp.placeholder = isHosted
-      ? '输入文本并回车发送至当前活跃任务的标准输入 / PTY...'
-      : `当前工作区处于「${stLabel}」状态，Agent 上无活跃托管会话，已禁用输入`;
-  }
   if (!isHosted) {
-    setSseBadge(`无活跃会话 (${stLabel})`, 'border-slate-200 bg-slate-100 text-slate-600');
+    setSseBadge(st === 'UNBOUND' ? '未托管 · 按需连接' : `离线快照 (${stLabel})`, 'border-slate-200 bg-slate-100 text-slate-600');
   }
+  renderWorkspaceConsoleControls();
   renderConsoleBanner();
 }
 
 function renderConsoleInteraction() {
-  const bar = document.getElementById('lc-interaction-bar');
+  const bar = document.getElementById('wc-interaction-bar');
   if (!bar) return;
   const inter = state.liveConsole.pendingInteraction;
   if (!inter) {
@@ -2326,7 +3063,7 @@ function renderConsoleInteraction() {
 
   bar.innerHTML = `
     <div class="flex flex-wrap items-center justify-between gap-2">
-      <div class="font-bold text-violet-900">⚡ 等待交互响应 (${esc(inter.item_id)})</div>
+      <div class="font-bold text-violet-900">⚡ 等待交互响应 / 权限审批 (${esc(inter.item_id)})</div>
       <span class="badge-mono text-[10px] text-violet-600">interaction: ${esc(inter.interaction_id)}</span>
     </div>
     <div class="text-slate-800 font-medium">${esc(inter.prompt_message)}</div>
@@ -2342,8 +3079,10 @@ function appendConsoleChunk(chunk) {
   if (lc.chunks.length > 1500) {
     lc.chunks.splice(0, lc.chunks.length - 1500);
   }
+  lc.rawEvents.push(`[${chunk.channel || 'STDOUT'} seq=${chunk.seq}] ${String(chunk.text || '').trimEnd()}`);
+  if (lc.rawEvents.length > 600) lc.rawEvents.splice(0, lc.rawEvents.length - 600);
   if (chunk.seq > lc.lastSeq) lc.lastSeq = chunk.seq;
-  renderConsoleOutput();
+  if (lc.open) renderConsoleOutput();
 }
 
 function disconnectConsoleSse() {
@@ -2360,9 +3099,9 @@ function disconnectConsoleSse() {
 }
 
 function scheduleConsoleReconnect(wsId, baseReason) {
-  if (state.liveConsole.wsId !== wsId) return;
+  if (state.liveConsole.wsId !== wsId || !state.liveConsole.open) return;
   if (state.liveConsole.reconnectAttempts >= 5) {
-    setSseBadge(`${baseReason} (请点击重连)`, 'border-rose-200 bg-rose-50 text-rose-700');
+    setSseBadge(`${baseReason} (请点击更多->重连)`, 'border-rose-200 bg-rose-50 text-rose-700');
     return;
   }
   state.liveConsole.reconnectAttempts += 1;
@@ -2371,29 +3110,28 @@ function scheduleConsoleReconnect(wsId, baseReason) {
   setSseBadge(`${baseReason}，${(delayMs / 1000).toFixed(1)}s 后重连 (${attempt}/5)...`, 'border-amber-200 bg-amber-50 text-amber-700');
   state.liveConsole.reconnectTimer = setTimeout(() => {
     state.liveConsole.reconnectTimer = null;
-    if (state.liveConsole.wsId === wsId) {
+    if (state.liveConsole.wsId === wsId && state.liveConsole.open) {
       connectConsoleSse(true);
     }
   }, delayMs);
 }
 
 async function connectConsoleSse(isRetry = false) {
-  const wsId = state.liveConsole.wsId;
-  if (!wsId) return;
-  if (!state.liveConsole.interactive) {
+  const lc = state.liveConsole;
+  const wsId = lc.wsId;
+  if (!wsId || !lc.open) return;
+  if (!lc.interactive) {
     disconnectConsoleSse();
     syncLiveConsoleInteractiveState();
     return;
   }
   disconnectConsoleSse();
-  if (!isRetry) {
-    state.liveConsole.reconnectAttempts = 0;
-  }
+  if (!isRetry) lc.reconnectAttempts = 0;
   setSseBadge('签发 Ticket...', 'border-amber-200 bg-amber-50 text-amber-700');
 
   try {
     const { ticket } = await api.issueStreamTicket(wsId);
-    if (state.liveConsole.wsId !== wsId) return;
+    if (state.liveConsole.wsId !== wsId || !state.liveConsole.open) return;
 
     const url = api.buildStreamUrl(wsId, ticket, state.liveConsole.lastSeq);
     const es = new EventSource(url);
@@ -2412,6 +3150,27 @@ async function connectConsoleSse(isRetry = false) {
       } catch (_) {}
     });
 
+    es.addEventListener('session_update', ev => {
+      try {
+        const data = JSON.parse(ev.data);
+        const upd = data?.update || data;
+        if (!upd) return;
+        const wasStreaming = state.liveConsole.turnStreaming;
+        ingestSessionUpdate(upd);
+        if (upd.session_key && state.liveConsole.channel === 'idle') {
+          state.liveConsole.channel = 'acp';
+        }
+        renderConsoleOutput();
+        if (upd.kind === 'TURN_COMPLETED') {
+          refreshConsoleDetailAsync(wsId);
+        }
+        if (wasStreaming && !state.liveConsole.turnStreaming && state.liveConsole.queuedPrompts.length > 0) {
+          const nextPrompt = state.liveConsole.queuedPrompts.shift();
+          setTimeout(() => submitAcpWorkspaceTurn(nextPrompt), 120);
+        }
+      } catch (_) {}
+    });
+
     es.addEventListener('state_changed', ev => {
       try {
         const data = JSON.parse(ev.data);
@@ -2422,11 +3181,36 @@ async function connectConsoleSse(isRetry = false) {
           state.liveConsole.pendingInteraction = null;
           renderConsoleInteraction();
         }
+        if (
+          data.item_status === 'SESSION_IDLE' ||
+          data.workspace_status === 'IDLE' ||
+          ['BLOCKED', 'PAUSED', 'COMPLETED'].includes(data.workspace_status) ||
+          ['FAILED', 'PAUSED', 'COMPLETED', 'SKIPPED'].includes(data.item_status)
+        ) {
+          state.liveConsole.turnStreaming = false;
+          if (
+            ['BLOCKED', 'PAUSED', 'COMPLETED'].includes(data.workspace_status) ||
+            ['FAILED', 'PAUSED', 'COMPLETED', 'SKIPPED'].includes(data.item_status)
+          ) {
+            const b = ensureSessionBucket(state.liveConsole.sessionKey);
+            const lastIdx = b.turnOrder.at(-1);
+            if (lastIdx && b.turns[lastIdx] && !b.turns[lastIdx].completed) {
+              b.turns[lastIdx].completed = true;
+              if (
+                !b.turns[lastIdx].assistantText &&
+                (data.workspace_status === 'BLOCKED' || data.item_status === 'FAILED')
+              ) {
+                b.turns[lastIdx].assistantText = '**当前轮执行失败或已阻断，请查看右侧工具输出或重新发送指令。**';
+              }
+            }
+          }
+          refreshConsoleDetailAsync(wsId);
+        }
         syncLiveConsoleInteractiveState();
         if (!state.liveConsole.interactive) {
           disconnectConsoleSse();
         }
-        document.getElementById('lc-ws-badge').textContent = `${wsId} · Epoch ${state.liveConsole.epoch} · ${data.workspace_status || ''}`;
+        renderConsoleOutput();
         refreshData();
       } catch (_) {}
     });
@@ -2437,6 +3221,7 @@ async function connectConsoleSse(isRetry = false) {
         if (data?.interaction) {
           state.liveConsole.pendingInteraction = data.interaction;
           renderConsoleInteraction();
+          renderWorkspaceConsoleControls();
         }
       } catch (_) {}
     });
@@ -2485,64 +3270,173 @@ async function connectConsoleSse(isRetry = false) {
   }
 }
 
-async function openLiveConsole(wsId) {
-  const ws = state.allWorkspaces.find(w => w.workspace_id === wsId) || state.wsDetail?.workspace;
+async function loadSessionHistoryIntoConsole(wsId, sessionKey) {
+  try {
+    const hist = await api.getWorkspaceSessionHistory(wsId, sessionKey);
+    if (state.liveConsole.wsId !== wsId) return null;
+    if (Array.isArray(hist?.events)) {
+      hist.events.forEach(ev => ingestSessionUpdate(ev, { fromHistory: true }));
+    }
+    return hist;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function openLiveConsole(wsId, opts = {}) {
+  closeWsDetail();
+  closeContextDrawer();
+  closeHostDrawer();
+  disconnectConsoleSse();
+
+  const ws = state.allWorkspaces.find(w => w.workspace_id === wsId) || state.workspaces.find(w => w.workspace_id === wsId);
+  const prevOpenSameWs = state.liveConsole.wsId === wsId;
+  const defaultProf = state.clusterProfiles.find(v => v?.profile?.available)?.profile?.id || 'agy';
+
   state.liveConsole = {
+    open: true,
     wsId,
     wsStatus: ws?.status || '',
     interactive: false,
     epoch: ws?.current_epoch || 1,
     activeItemId: ws?.active_item_id || null,
     driverMode: 'PTY_CONSOLE',
+    channel: opts.channel || (prevOpenSameWs ? state.liveConsole.channel : 'idle'),
+    sessionKey: opts.sessionKey || 'main',
+    agentProfile: opts.agentProfile || defaultProf,
+    permissionMode: opts.permissionMode || 'AUTO_IN_WORKSPACE',
+    sessionKeys: ['main'],
+    turnsBySession: {},
+    executions: [],
+    toolsPaneOpen: opts.toolsPaneOpen !== undefined ? opts.toolsPaneOpen : false,
+    toolsFilter: 'all',
+    selectedExecId: null,
+    fullscreen: false,
+    turnStreaming: false,
+    queuedPrompts: [],
     pendingInteraction: ws?.pending_interaction || null,
     chunks: [],
+    rawEvents: [],
     lastSeq: 0,
     oldestBufferedSeq: 0,
     truncationMsg: '',
+    detail: null,
+    snapshot: null,
     sse: null,
     reconnectTimer: null,
     reconnectAttempts: 0,
   };
-  document.getElementById('lc-title').textContent = `Live Attach Console · ${ws?.name || wsId}`;
-  document.getElementById('lc-ws-badge').textContent = `${wsId} · Epoch ${state.liveConsole.epoch}`;
-  document.getElementById('lc-mode-badge').textContent = '同步快照中...';
-  openModal('live-console-modal');
-  syncLiveConsoleInteractiveState();
+
+  state.activeTab = 'workspace-console';
+  document.querySelectorAll('.nav-btn[data-tab]').forEach(b => {
+    b.classList.toggle('active', b.dataset.tab === 'workspaces');
+  });
+  document.querySelectorAll('.tab-panel').forEach(p => {
+    p.classList.toggle('hidden', p.id !== 'tab-workspace-console');
+  });
+  closeMobileSidebar();
+
+  setSseBadge('加载工作区状态...', 'border-amber-200 bg-amber-50 text-amber-700');
   renderConsoleOutput();
   renderConsoleInteraction();
+  window.scrollTo({ top: 0, behavior: 'smooth' });
 
-  try {
-    const snap = await api.getWorkspaceRuntime(wsId, 200);
-    if (state.liveConsole.wsId !== wsId) return;
+  const [detailRes, snapRes] = await Promise.allSettled([
+    api.getWorkspaceDetail(wsId),
+    api.getWorkspaceRuntime(wsId, 200),
+  ]);
+  if (state.liveConsole.wsId !== wsId || !state.liveConsole.open) return;
+
+  const detail = detailRes.status === 'fulfilled' ? detailRes.value : null;
+  const snap = snapRes.status === 'fulfilled' ? snapRes.value : null;
+  state.liveConsole.detail = detail;
+  state.liveConsole.snapshot = snap;
+
+  if (detail?.workspace) {
+    state.liveConsole.wsStatus = detail.workspace.status;
+    state.liveConsole.epoch = detail.workspace.current_epoch;
+    state.liveConsole.activeItemId = detail.workspace.active_item_id || state.liveConsole.activeItemId;
+  }
+
+  const items = detail?.items || [];
+  const acpItems = items.filter(it => it.driver_mode === 'ACP_AGENT');
+  acpItems.forEach(it => {
+    const sk = it.driver_config?.session_key || 'main';
+    ensureSessionBucket(sk);
+  });
+  if (Array.isArray(snap?.sessions)) {
+    snap.sessions.forEach(s => {
+      if (s.session_key) ensureSessionBucket(s.session_key);
+    });
+  }
+
+  if (!opts.sessionKey) {
+    const activeAcp = acpItems.find(it => it.item_id === state.liveConsole.activeItemId)
+      || acpItems.find(it => ['RUNNING', 'AWAITING_INPUT', 'SESSION_IDLE'].includes(it.status))
+      || acpItems.at(-1);
+    if (activeAcp) {
+      state.liveConsole.sessionKey = activeAcp.driver_config?.session_key || 'main';
+      state.liveConsole.agentProfile = activeAcp.driver_config?.agent_profile || state.liveConsole.agentProfile;
+      state.liveConsole.permissionMode = activeAcp.driver_config?.permission_mode || state.liveConsole.permissionMode;
+    } else if (snap?.sessions?.[0]?.session_key) {
+      state.liveConsole.sessionKey = snap.sessions[0].session_key;
+      state.liveConsole.agentProfile = snap.sessions[0].agent_profile || state.liveConsole.agentProfile;
+    }
+  }
+
+  if (snap) {
     state.liveConsole.wsStatus = snap.workspace_status || state.liveConsole.wsStatus;
     state.liveConsole.epoch = snap.epoch || state.liveConsole.epoch;
     state.liveConsole.activeItemId = snap.active_item_id || state.liveConsole.activeItemId;
-    state.liveConsole.driverMode = snap.driver_mode || 'PTY_CONSOLE';
+    state.liveConsole.driverMode = snap.driver_mode || state.liveConsole.driverMode;
     state.liveConsole.oldestBufferedSeq = snap.oldest_buffered_seq || 0;
     state.liveConsole.chunks = Array.isArray(snap.recent_output_tail) ? [...snap.recent_output_tail] : [];
     state.liveConsole.lastSeq = snap.latest_output_seq || (state.liveConsole.chunks.at(-1)?.seq || 0);
     state.liveConsole.pendingInteraction = snap.pending_interaction || state.liveConsole.pendingInteraction;
+    state.liveConsole.chunks.forEach(c => {
+      state.liveConsole.rawEvents.push(`[${c.channel || 'STDOUT'} seq=${c.seq}] ${String(c.text || '').trimEnd()}`);
+    });
+  }
 
-    document.getElementById('lc-ws-badge').textContent = `${wsId} · Epoch ${state.liveConsole.epoch} · 节点 ${snap.node_id}`;
-    document.getElementById('lc-mode-badge').textContent = DRIVER_MODE_META[state.liveConsole.driverMode] || state.liveConsole.driverMode;
-    syncLiveConsoleInteractiveState();
-    renderConsoleOutput();
-    renderConsoleInteraction();
-    if (state.liveConsole.interactive) {
-      await connectConsoleSse();
+  const hist = await loadSessionHistoryIntoConsole(wsId, state.liveConsole.sessionKey);
+  if (state.liveConsole.wsId !== wsId || !state.liveConsole.open) return;
+
+  if (!opts.channel) {
+    const activeItemObj = items.find(it => it.item_id === state.liveConsole.activeItemId);
+    const hasHistory = Boolean(hist?.events?.length);
+    if (
+      (snap?.driver_mode === 'PTY_CONSOLE' || snap?.driver_mode === 'STRUCTURED_IPC') &&
+      ['ACTIVE', 'AWAITING_INPUT'].includes(state.liveConsole.wsStatus)
+    ) {
+      state.liveConsole.channel = 'pty';
+    } else if (
+      snap?.driver_mode === 'ACP_AGENT' ||
+      activeItemObj?.driver_mode === 'ACP_AGENT' ||
+      acpItems.some(it => ['RUNNING', 'AWAITING_INPUT', 'SESSION_IDLE'].includes(it.status)) ||
+      hasHistory
+    ) {
+      state.liveConsole.channel = 'acp';
+    } else if (state.liveConsole.wsStatus === 'ACTIVE' && snap) {
+      state.liveConsole.channel = 'pty';
+    } else {
+      state.liveConsole.channel = 'idle';
     }
-  } catch (err) {
-    syncLiveConsoleInteractiveState();
-    if (state.liveConsole.interactive) {
-      setSseBadge(`运行时未就绪: ${err.message}`, 'border-amber-200 bg-amber-50 text-amber-700');
-    }
+  }
+
+  syncLiveConsoleInteractiveState();
+  renderConsoleOutput();
+  renderConsoleInteraction();
+  if (state.liveConsole.interactive) {
+    await connectConsoleSse();
   }
 }
 
 function closeLiveConsole() {
   disconnectConsoleSse();
+  state.liveConsole.open = false;
+  state.liveConsole.fullscreen = false;
   state.liveConsole.wsId = null;
-  closeModal('live-console-modal');
+  switchTab('workspaces');
 }
 
 async function sendConsoleCommand(payload) {
@@ -2553,6 +3447,173 @@ async function sendConsoleCommand(payload) {
     idempotency_key: makeKey('inp'),
     payload,
   });
+}
+
+function refreshConsoleDetailAsync(wsId) {
+  if (!wsId) return;
+  api.getWorkspaceDetail(wsId)
+    .then(detail => {
+      if (state.liveConsole.wsId !== wsId || !state.liveConsole.open) return;
+      state.liveConsole.detail = detail;
+      if (detail?.workspace) {
+        state.liveConsole.wsStatus = detail.workspace.status;
+        state.liveConsole.epoch = detail.workspace.current_epoch;
+        state.liveConsole.activeItemId = detail.workspace.active_item_id || state.liveConsole.activeItemId;
+      }
+      renderWorkspaceConsoleControls();
+      syncWorkspaceConsoleHeaderMeta();
+    })
+    .catch(() => {});
+}
+
+async function submitAcpWorkspaceTurn(promptText) {
+  const lc = state.liveConsole;
+  const txt = String(promptText || '').trim();
+  if (!lc.wsId || !txt) return;
+
+  if (lc.turnStreaming) {
+    lc.queuedPrompts.push(txt);
+    renderConsoleOutput();
+    toast('当前轮正在输出，已加入对话队列');
+    return;
+  }
+
+  const wsId = lc.wsId;
+  lc.channel = 'acp';
+  lc.turnStreaming = true;
+  const bucket = ensureSessionBucket(lc.sessionKey);
+  const nextLocalTurn = (bucket.turnOrder.at(-1) || 0) + 1;
+  if (!bucket.turns[nextLocalTurn]) {
+    bucket.turns[nextLocalTurn] = {
+      turnIndex: nextLocalTurn,
+      userText: txt,
+      thoughtText: '',
+      assistantText: '',
+      planEntries: [],
+      execIds: [],
+      timestamp: new Date().toISOString(),
+      completed: false,
+      stopReason: '',
+    };
+    bucket.turnOrder.push(nextLocalTurn);
+  }
+  renderConsoleOutput();
+
+  try {
+    const resp = await api.submitWorkspaceTurn(wsId, {
+      prompt: txt,
+      session_key: lc.sessionKey,
+      agent_profile: lc.agentProfile,
+      permission_mode: lc.permissionMode,
+      idempotency_key: makeKey('turn'),
+    });
+    if (state.liveConsole.wsId !== wsId) return;
+    if (resp?.epoch) lc.epoch = resp.epoch;
+    if (resp?.item_id) lc.activeItemId = resp.item_id;
+    lc.driverMode = 'ACP_AGENT';
+    lc.wsStatus = 'ACTIVE';
+    lc.interactive = true;
+    await Promise.all([refreshData(), api.getWorkspaceDetail(wsId).then(d => {
+      if (state.liveConsole.wsId === wsId) state.liveConsole.detail = d;
+    }).catch(() => {})]);
+    if (!lc.sse) {
+      await connectConsoleSse();
+    } else {
+      syncLiveConsoleInteractiveState();
+      renderConsoleOutput();
+    }
+  } catch (err) {
+    lc.turnStreaming = false;
+    const failedTurn = bucket.turns[nextLocalTurn];
+    if (failedTurn) {
+      failedTurn.completed = true;
+      if (!failedTurn.assistantText) {
+        failedTurn.assistantText = `**发送失败**：\`${err.message}\``;
+      }
+    }
+    toast(`发送 ACP 对话失败: ${err.message}`, true);
+    renderConsoleOutput();
+  }
+}
+
+async function launchOnDemandPtyShell(commandText) {
+  const lc = state.liveConsole;
+  const wsId = lc.wsId;
+  const ws = getConsoleWorkspace();
+  const cmd = String(commandText || '').trim() || resolveDefaultPtyCommand(ws);
+  if (!wsId) return;
+
+  try {
+    if (ws && !ws.assigned_node_id) {
+      const targetNode = selectBestNodeForPty(ws);
+      if (!targetNode) {
+        toast('没有满足槽位与磁盘配额的在线健康节点可按需调度', true);
+        return;
+      }
+      await api.migrateWorkspace(wsId, {
+        target_node_id: targetNode.node_id,
+        mode: 'LIVE_CHECKPOINT',
+        operator: 'workbench-user',
+        reason: '按需启动托管终端自动调度',
+        force_takeover: false,
+      });
+    }
+
+    const detail = await api.getWorkspaceDetail(wsId);
+    let taskId = detail.tasks?.at(-1)?.task_id;
+    if (!taskId) {
+      const createdTask = await api.createWorkTask(wsId, {
+        name: '按需交互终端序列',
+        goal_description: detail.workspace?.common_goal || '',
+        priority: detail.workspace?.priority || 'P1',
+      });
+      taskId = createdTask.task_id;
+    }
+
+    const item = await api.createTaskItem(wsId, taskId, {
+      name: `按需终端: ${cmd.slice(0, 32)}`,
+      driver_mode: 'PTY_CONSOLE',
+      exec_command: cmd,
+      resumable: true,
+    });
+
+    const latestDetail = await api.getWorkspaceDetail(wsId);
+    const curWs = latestDetail.workspace;
+    if (curWs.status === 'IDLE' || curWs.status === 'BLOCKED') {
+      await api.postWorkspaceAction(wsId, { action: 'START', expected_version: curWs.version, reason: '按需启动托管终端' });
+    } else if (curWs.status === 'PAUSED') {
+      await api.postWorkspaceAction(wsId, { action: 'RESUME', expected_version: curWs.version, reason: '按需恢复托管终端' });
+    }
+
+    await refreshData();
+    await openLiveConsole(wsId, { channel: 'pty' });
+    if (item?.item_id) state.liveConsole.activeItemId = item.item_id;
+    toast(`已启动托管终端 (${cmd})`);
+  } catch (err) {
+    toast(`启动托管终端失败: ${err.message}`, true);
+  }
+}
+
+async function releaseWorkspaceHost() {
+  const lc = state.liveConsole;
+  if (!lc.wsId) return;
+  try {
+    await api.migrateWorkspace(lc.wsId, {
+      target_node_id: null,
+      mode: 'LIVE_CHECKPOINT',
+      operator: 'workbench-user',
+      reason: '工作台按需释放节点托管',
+      force_takeover: false,
+    });
+    lc.channel = 'idle';
+    lc.turnStreaming = false;
+    disconnectConsoleSse();
+    await refreshData();
+    await openLiveConsole(lc.wsId, { channel: 'idle' });
+    toast(`已释放 ${lc.wsId} 节点托管，回到未托管按需态`);
+  } catch (err) {
+    toast(`释放托管失败: ${err.message}`, true);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2862,7 +3923,10 @@ function renderTopology() {
             </div>
             <div class="badge-mono text-[11px] text-slate-500 mt-0.5 truncate">${esc(n.endpoint)} · ${esc(n.zone)}</div>
             <div class="flex flex-wrap gap-1 mt-1.5">
-              ${(n.capability_tags || []).map(tag => `<span class="px-1.5 py-0.5 rounded bg-slate-100 text-[10px] text-slate-600">${esc(tag)}</span>`).join('')}
+              ${(n.capability_tags || []).map(tag => {
+                const isAcp = String(tag).startsWith('acp:');
+                return `<span class="px-1.5 py-0.5 rounded text-[10px] ${isAcp ? 'badge-mono bg-indigo-50 text-indigo-700 border border-indigo-200 font-semibold' : 'bg-slate-100 text-slate-600'}">${esc(tag)}</span>`;
+              }).join('')}
             </div>
           </div>
           <div class="flex flex-wrap items-center gap-1.5 shrink-0">
@@ -3051,9 +4115,44 @@ function renderHostDrawer(nodeId) {
       <div>
         <div class="text-[11px] text-slate-500 mb-1">能力标签</div>
         <div class="flex flex-wrap gap-1.5">
-          ${(node.capability_tags || []).map(t => `<span class="px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-700">${esc(t)}</span>`).join('') || '<span class="text-slate-400">无标签</span>'}
+          ${(node.capability_tags || []).map(t => `<span class="px-2 py-0.5 rounded bg-white border ${String(t).startsWith('acp:') ? 'border-indigo-200 bg-indigo-50 text-indigo-700 badge-mono font-semibold' : 'border-slate-200 text-slate-700'}">${esc(t)}</span>`).join('') || '<span class="text-slate-400">无标签</span>'}
         </div>
       </div>
+    </div>
+
+    <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
+      <div class="flex items-center justify-between">
+        <span class="font-bold text-slate-800">已探测 ACP Agent Profiles</span>
+        <span class="text-[11px] text-slate-500">来自 agent.toml + 自动探测</span>
+      </div>
+      ${Array.isArray(hi.agent_profiles) && hi.agent_profiles.length ? `
+        <div class="border border-slate-200 rounded-lg overflow-hidden bg-white">
+          <table class="w-full text-left text-[11px]">
+            <thead class="bg-slate-100 text-slate-600 border-b border-slate-200">
+              <tr><th class="py-1.5 px-2.5">Profile</th><th class="py-1.5 px-2.5">版本 / 来源</th><th class="py-1.5 px-2.5">状态</th></tr>
+            </thead>
+            <tbody>
+              ${hi.agent_profiles.map(p => `
+                <tr class="border-b border-slate-100 last:border-b-0">
+                  <td class="py-1.5 px-2.5">
+                    <div class="badge-mono font-bold text-indigo-700">${esc(p.id)}</div>
+                    <div class="text-[10px] text-slate-500">${esc(p.name || p.driver || 'ACP_AGENT')}</div>
+                  </td>
+                  <td class="py-1.5 px-2.5 badge-mono text-slate-700">
+                    <div>${esc(p.version ? `v${p.version}` : '--')}</div>
+                    <div class="text-[10px] text-slate-400">${esc(p.source || '--')} · ${esc(p.default_permission_mode || 'AUTO_IN_WORKSPACE')}</div>
+                  </td>
+                  <td class="py-1.5 px-2.5">
+                    ${p.available
+                      ? '<span class="px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold text-[10px]">available</span>'
+                      : '<span class="px-1.5 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200 font-semibold text-[10px]">unavailable</span>'}
+                  </td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      ` : '<div class="text-[11px] text-slate-400">当前节点尚未上报 ACP Agent Profiles</div>'}
     </div>
 
     <div class="p-3.5 rounded-xl border border-rose-200 bg-rose-50/40 space-y-2">
@@ -3450,6 +4549,7 @@ document.getElementById('cw-timeout-policy')?.addEventListener('change', e => {
   'cw-allow-globs',
   'cw-deny-globs',
   'cw-cmd',
+  'cw-driver-mode',
 ].forEach(id => {
   const el = document.getElementById(id);
   el?.addEventListener('input', updateCreateDefaultsUI);
@@ -3551,17 +4651,147 @@ document.getElementById('context-drawer-backdrop')?.addEventListener('click', e 
   if (e.target === document.getElementById('context-drawer-backdrop')) closeContextDrawer();
 });
 
-document.getElementById('close-live-console')?.addEventListener('click', closeLiveConsole);
-document.getElementById('lc-reconnect-btn')?.addEventListener('click', async () => {
+// Workspace Console Sub-View Listeners
+document.getElementById('wc-back-btn')?.addEventListener('click', closeLiveConsole);
+document.getElementById('wc-ws-switcher')?.addEventListener('change', e => {
+  if (e.target.value) openLiveConsole(e.target.value);
+});
+document.getElementById('wc-act-detail')?.addEventListener('click', () => {
+  if (state.liveConsole.wsId) openWsDetail(state.liveConsole.wsId);
+});
+document.getElementById('wc-act-files')?.addEventListener('click', () => {
+  if (state.liveConsole.wsId) openWorkspaceFilesView(state.liveConsole.wsId);
+});
+document.getElementById('wc-act-context')?.addEventListener('click', () => {
+  if (state.liveConsole.wsId) openContextDrawer(state.liveConsole.wsId);
+});
+document.getElementById('wc-act-states')?.addEventListener('click', () => {
+  if (state.liveConsole.wsId) openStatesModal(state.liveConsole.wsId);
+});
+document.getElementById('wc-act-patch')?.addEventListener('click', () => {
+  if (state.liveConsole.wsId) openPatchWorkspaceModal(state.liveConsole.wsId);
+});
+document.getElementById('wc-act-migrate')?.addEventListener('click', () => {
+  if (state.liveConsole.wsId) openMigrateDialog(state.liveConsole.wsId);
+});
+document.getElementById('wc-fullscreen-btn')?.addEventListener('click', () => {
+  state.liveConsole.fullscreen = !state.liveConsole.fullscreen;
+  syncWorkspaceConsoleHeaderMeta();
+});
+document.getElementById('wc-tools-toggle-btn')?.addEventListener('click', () => {
+  state.liveConsole.toolsPaneOpen = !state.liveConsole.toolsPaneOpen;
+  renderWorkspaceConsoleControls();
+  renderToolsPane();
+});
+document.getElementById('wc-tools-close-btn')?.addEventListener('click', () => {
+  state.liveConsole.toolsPaneOpen = false;
+  renderWorkspaceConsoleControls();
+  renderToolsPane();
+});
+document.getElementById('wc-more-btn')?.addEventListener('click', () => {
+  document.getElementById('wc-more-menu')?.classList.toggle('hidden');
+});
+document.getElementById('wc-session-select')?.addEventListener('change', async e => {
+  const val = e.target.value;
+  const box = document.getElementById('wc-new-session-box');
+  if (val === '__new__') {
+    box?.classList.remove('hidden');
+    document.getElementById('wc-new-session-input')?.focus();
+    return;
+  }
+  box?.classList.add('hidden');
+  state.liveConsole.sessionKey = val;
+  ensureSessionBucket(val);
+  if (state.liveConsole.wsId) {
+    await loadSessionHistoryIntoConsole(state.liveConsole.wsId, val);
+  }
+  renderConsoleOutput();
+});
+document.getElementById('wc-new-session-ok')?.addEventListener('click', async () => {
+  const inp = document.getElementById('wc-new-session-input');
+  const k = (inp?.value || '').trim().replace(/[^a-zA-Z0-9_-]/g, '-');
+  if (!k) return;
+  if (inp) inp.value = '';
+  document.getElementById('wc-new-session-box')?.classList.add('hidden');
+  state.liveConsole.sessionKey = k;
+  ensureSessionBucket(k);
+  if (state.liveConsole.channel === 'idle') state.liveConsole.channel = 'acp';
+  if (state.liveConsole.wsId) {
+    await loadSessionHistoryIntoConsole(state.liveConsole.wsId, k);
+  }
+  renderConsoleOutput();
+  toast(`已切换到会话 ${k}`);
+});
+document.getElementById('wc-new-session-cancel')?.addEventListener('click', () => {
+  document.getElementById('wc-new-session-box')?.classList.add('hidden');
+  renderWorkspaceConsoleControls();
+});
+document.getElementById('wc-profile-select')?.addEventListener('change', e => {
+  state.liveConsole.agentProfile = e.target.value;
+});
+document.getElementById('wc-perm-select')?.addEventListener('change', e => {
+  state.liveConsole.permissionMode = e.target.value;
+  toast(`ACP 权限策略已设为 ${e.target.value}`);
+});
+document.getElementById('wc-complete-session-btn')?.addEventListener('click', async () => {
+  const lc = state.liveConsole;
+  if (!ensureLiveConsoleInteractive()) return;
+  const items = lc.detail?.items || [];
+  const idleItem = items.find(
+    it =>
+      it.driver_mode === 'ACP_AGENT' &&
+      it.status === 'SESSION_IDLE' &&
+      (it.driver_config?.session_key || 'main') === lc.sessionKey
+  );
+  if (!idleItem) {
+    toast('未找到当前会话挂起的 ACP 执行项', true);
+    return;
+  }
+  try {
+    await sendConsoleCommand({
+      action: 'COMPLETE_SESSION_TURN',
+      session_key: lc.sessionKey,
+      item_id: idleItem.item_id,
+    });
+    toast(`已结束常会话 ${lc.sessionKey}`);
+    await refreshData();
+    await openLiveConsole(lc.wsId, { sessionKey: lc.sessionKey, channel: 'acp' });
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+document.getElementById('wc-more-switch-pty')?.addEventListener('click', () => {
+  document.getElementById('wc-more-menu')?.classList.add('hidden');
+  state.liveConsole.channel = 'pty';
+  renderConsoleOutput();
+});
+document.getElementById('wc-more-switch-acp')?.addEventListener('click', () => {
+  document.getElementById('wc-more-menu')?.classList.add('hidden');
+  state.liveConsole.channel = 'acp';
+  renderConsoleOutput();
+});
+document.getElementById('wc-more-reconnect')?.addEventListener('click', async () => {
+  document.getElementById('wc-more-menu')?.classList.add('hidden');
   if (!state.liveConsole.interactive) {
-    if (state.liveConsole.wsId) {
-      await openLiveConsole(state.liveConsole.wsId);
-    }
+    if (state.liveConsole.wsId) await openLiveConsole(state.liveConsole.wsId);
     return;
   }
   connectConsoleSse();
 });
-document.getElementById('lc-interrupt-btn')?.addEventListener('click', async () => {
+document.getElementById('wc-more-raw-logs')?.addEventListener('click', () => {
+  document.getElementById('wc-more-menu')?.classList.add('hidden');
+  const lc = state.liveConsole;
+  const subEl = document.getElementById('raw-log-sub');
+  const bodyEl = document.getElementById('raw-log-body');
+  if (subEl) subEl.textContent = `${lc.wsId || '--'} · session=${lc.sessionKey}`;
+  if (bodyEl) bodyEl.textContent = (lc.rawEvents || []).join('\n') || '(暂无原始事件日志)';
+  openModal('raw-log-modal');
+});
+document.getElementById('wc-more-release-host')?.addEventListener('click', async () => {
+  document.getElementById('wc-more-menu')?.classList.add('hidden');
+  await releaseWorkspaceHost();
+});
+document.getElementById('wc-pty-ctrlc-btn')?.addEventListener('click', async () => {
   if (!ensureLiveConsoleInteractive()) return;
   try {
     await sendConsoleCommand({ action: 'INTERRUPT', item_id: state.liveConsole.activeItemId });
@@ -3570,7 +4800,20 @@ document.getElementById('lc-interrupt-btn')?.addEventListener('click', async () 
     toast(err.message, true);
   }
 });
-document.getElementById('lc-pty-size')?.addEventListener('change', async e => {
+document.getElementById('wc-stop-turn-btn')?.addEventListener('click', async () => {
+  if (!ensureLiveConsoleInteractive()) return;
+  try {
+    await sendConsoleCommand({ action: 'INTERRUPT', item_id: state.liveConsole.activeItemId });
+    if (!state.liveConsole.sse) {
+      state.liveConsole.turnStreaming = false;
+      renderWorkspaceConsoleControls();
+    }
+    toast('已发送中断信号 (session/cancel)，等待当前轮收尾');
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+document.getElementById('wc-pty-size')?.addEventListener('change', async e => {
   if (!ensureLiveConsoleInteractive()) return;
   const [cols, rows] = String(e.target.value || '120x36').split('x').map(Number);
   try {
@@ -3579,27 +4822,33 @@ document.getElementById('lc-pty-size')?.addEventListener('change', async e => {
     toast(err.message, true);
   }
 });
-document.getElementById('lc-stdin-form')?.addEventListener('submit', async e => {
+document.getElementById('wc-composer-form')?.addEventListener('submit', async e => {
   e.preventDefault();
-  if (!ensureLiveConsoleInteractive()) return;
-  const inp = document.getElementById('lc-stdin-input');
+  const inp = document.getElementById('wc-composer-input');
   const txt = inp?.value ?? '';
-  if (!state.liveConsole.activeItemId) {
-    toast('当前没有运行中的执行项', true);
+  if (!txt.trim() && state.liveConsole.channel !== 'pty') return;
+  if (state.liveConsole.channel === 'pty') {
+    if (!ensureLiveConsoleInteractive()) return;
+    if (!state.liveConsole.activeItemId) {
+      toast('当前没有运行中的 PTY 执行项', true);
+      return;
+    }
+    try {
+      await sendConsoleCommand({
+        action: 'RAW_STDIN',
+        item_id: state.liveConsole.activeItemId,
+        input_text: txt,
+        append_newline: true,
+        close_stdin_eof: false,
+      });
+      if (inp) inp.value = '';
+    } catch (err) {
+      toast(err.message, true);
+    }
     return;
   }
-  try {
-    await sendConsoleCommand({
-      action: 'RAW_STDIN',
-      item_id: state.liveConsole.activeItemId,
-      input_text: txt,
-      append_newline: true,
-      close_stdin_eof: false,
-    });
-    if (inp) inp.value = '';
-  } catch (err) {
-    toast(err.message, true);
-  }
+  if (inp) inp.value = '';
+  await submitAcpWorkspaceTurn(txt);
 });
 
 document.getElementById('close-host-drawer')?.addEventListener('click', closeHostDrawer);
@@ -3770,10 +5019,21 @@ document.addEventListener('submit', async e => {
         });
         taskId = createdTask.task_id;
       }
+      let driverConfig = null;
+      if (driverMode === 'ACP_AGENT') {
+        driverConfig = {
+          agent_profile: document.getElementById('qt-acp-profile')?.value || 'agy',
+          session_mode: document.getElementById('qt-acp-mode')?.value || 'MULTI_TURN',
+          session_key: (document.getElementById('qt-acp-key')?.value || 'main').trim() || 'main',
+          permission_mode: document.getElementById('qt-acp-perm')?.value || 'AUTO_IN_WORKSPACE',
+          prompt: cmd,
+        };
+      }
       await api.createTaskItem(wsId, taskId, {
         name,
         exec_command: cmd,
         driver_mode: driverMode,
+        ...(driverConfig ? { driver_config: driverConfig } : {}),
         depends_on: deps,
         quiesce_hook_cmd: hook,
         resumable,
@@ -3795,6 +5055,29 @@ document.addEventListener('click', async e => {
   if (closeBtn) {
     closeWsRowMenu();
     closeModal(closeBtn.dataset.closeModal);
+    return;
+  }
+  if (!e.target.closest('#wc-more-menu') && !e.target.closest('#wc-more-btn')) {
+    document.getElementById('wc-more-menu')?.classList.add('hidden');
+  }
+  const openExecEl = e.target.closest('[data-open-exec]');
+  if (openExecEl) {
+    state.liveConsole.selectedExecId = openExecEl.dataset.openExec;
+    state.liveConsole.toolsPaneOpen = true;
+    renderWorkspaceConsoleControls();
+    renderToolsPane();
+    return;
+  }
+  const selExecEl = e.target.closest('[data-select-exec]');
+  if (selExecEl) {
+    state.liveConsole.selectedExecId = selExecEl.dataset.selectExec;
+    renderToolsPane();
+    return;
+  }
+  const tfBtn = e.target.closest('[data-tools-filter]');
+  if (tfBtn) {
+    state.liveConsole.toolsFilter = tfBtn.dataset.toolsFilter;
+    renderToolsPane();
     return;
   }
   const btn = e.target.closest('[data-action]');
@@ -3821,7 +5104,21 @@ document.addEventListener('click', async e => {
     } else if (action === 'open-files') {
       await openWorkspaceFilesView(btn.dataset.id);
     } else if (action === 'open-console') {
-      await openLiveConsole(btn.dataset.id);
+      await openLiveConsole(btn.dataset.id, btn.dataset.session ? { sessionKey: btn.dataset.session, channel: 'acp' } : {});
+    } else if (action === 'wc-start-acp') {
+      state.liveConsole.channel = 'acp';
+      renderConsoleOutput();
+      document.getElementById('wc-composer-input')?.focus();
+    } else if (action === 'wc-start-pty-prompt') {
+      document.getElementById('wc-pty-launch-box')?.classList.remove('hidden');
+      document.getElementById('wc-pty-launch-cmd')?.focus();
+    } else if (action === 'wc-confirm-start-pty') {
+      const cmd = document.getElementById('wc-pty-launch-cmd')?.value || resolveDefaultPtyCommand(getConsoleWorkspace());
+      await launchOnDemandPtyShell(cmd);
+    } else if (action === 'wc-interrupt-turn') {
+      if (!ensureLiveConsoleInteractive()) return;
+      await sendConsoleCommand({ action: 'INTERRUPT', item_id: state.liveConsole.activeItemId });
+      toast('已发送中断信号');
     } else if (action === 'open-context') {
       await openContextDrawer(btn.dataset.id);
     } else if (action === 'preview-ctx-file') {
@@ -3886,7 +5183,15 @@ document.addEventListener('click', async e => {
         response: { choice: btn.dataset.choice },
       });
       state.liveConsole.pendingInteraction = null;
+      const decisionLower = String(btn.dataset.choice || '').toLowerCase();
+      state.liveConsole.executions.forEach(ex => {
+        if (ex.status === 'awaiting_approval') {
+          ex.status = decisionLower.includes('reject') || decisionLower.includes('拒绝') ? 'stopped' : 'completed';
+        }
+      });
       renderConsoleInteraction();
+      renderWorkspaceConsoleControls();
+      renderToolsPane();
       toast(`已选择: ${btn.dataset.choice}`);
     } else if (action === 'lc-approve-proposals') {
       if (!ensureLiveConsoleInteractive()) return;
@@ -4070,6 +5375,12 @@ document.getElementById('new-workspace-form')?.addEventListener('submit', async 
   const resumable = Boolean(document.getElementById('cw-resumable')?.checked);
   const crossPlatform = Boolean(document.getElementById('cw-cross-platform')?.checked);
 
+  const cwOpenConsoleAfter = Boolean(document.getElementById('cw-open-console-after')?.checked);
+  const cwAcpProfile = document.getElementById('cw-acp-profile')?.value || 'agy';
+  const cwAcpSessionMode = document.getElementById('cw-acp-session-mode')?.value || 'MULTI_TURN';
+  const cwAcpSessionKey = (document.getElementById('cw-acp-session-key')?.value || 'main').trim() || 'main';
+  const cwAcpPerm = document.getElementById('cw-acp-perm')?.value || 'AUTO_IN_WORKSPACE';
+
   const seedFiles = !isExt
     ? state.cwSeedFiles.map(f => ({ path: f.targetPath, content: f.content }))
     : [];
@@ -4111,9 +5422,19 @@ document.getElementById('new-workspace-form')?.addEventListener('submit', async 
           goal_description: goal,
           priority,
         });
+        const driverConfig = driverMode === 'ACP_AGENT'
+          ? {
+              agent_profile: cwAcpProfile,
+              session_mode: cwAcpSessionMode,
+              session_key: cwAcpSessionKey,
+              permission_mode: cwAcpPerm,
+              prompt: cmd,
+            }
+          : null;
         await api.createTaskItem(createdWs.workspace_id, task.task_id, {
           name: itemName,
           driver_mode: driverMode,
+          ...(driverConfig ? { driver_config: driverConfig } : {}),
           exec_command: cmd,
           resumable,
           cross_platform: crossPlatform,
@@ -4147,7 +5468,16 @@ document.getElementById('new-workspace-form')?.addEventListener('submit', async 
       toast(`已创建工作区 ${createdWs.workspace_id}`);
     }
     await refreshData();
-    await openWsDetail(createdWs.workspace_id);
+    if (cwOpenConsoleAfter) {
+      await openLiveConsole(createdWs.workspace_id, {
+        channel: driverMode === 'ACP_AGENT' ? 'acp' : driverMode === 'PTY_CONSOLE' ? 'pty' : undefined,
+        sessionKey: cwAcpSessionKey,
+        agentProfile: cwAcpProfile,
+        permissionMode: cwAcpPerm,
+      });
+    } else {
+      await openWsDetail(createdWs.workspace_id);
+    }
   } catch (err) {
     toast(err.message, true);
   } finally {
@@ -4496,6 +5826,9 @@ function feRenderMarkdownSafe(mdText) {
   });
   flushList();
   flushTable();
+  if (inCode) {
+    html.push(`<pre><code>${esc(codeLines.join('\n'))}</code></pre>`);
+  }
   return html.join('\n');
 }
 
@@ -4570,15 +5903,15 @@ function syncWorkspaceFilesHeaderMeta() {
 
   const consoleBtn = document.getElementById('fe-act-console');
   if (consoleBtn) {
-    consoleBtn.classList.toggle('hidden', !w.assigned_node_id);
+    consoleBtn.classList.remove('hidden');
     if (w.status === 'AWAITING_INPUT') {
       consoleBtn.className =
         'px-2.5 py-1.5 rounded-lg bg-violet-600 text-white hover:bg-violet-700 font-semibold';
-      consoleBtn.textContent = '⚡ 终端接管 (待确认)';
+      consoleBtn.textContent = '⚡ 交互台 (待审批)';
     } else {
       consoleBtn.className =
         'px-2.5 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800 font-medium';
-      consoleBtn.textContent = '🖥️ 终端接管';
+      consoleBtn.textContent = '💬 交互工作台';
     }
   }
   const migrateBtn = document.getElementById('fe-act-migrate');

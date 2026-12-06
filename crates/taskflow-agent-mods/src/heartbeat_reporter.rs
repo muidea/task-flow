@@ -14,8 +14,12 @@ use std::{
     time::Duration,
 };
 use taskflow_proto::{
-    CreateNodeRequest, HostedWorkspaceReport, NodeHeartbeatRequest, NodeHeartbeatResponse,
-    topics::{AGENT_HEARTBEAT_TRIGGER, AGENT_WORKSPACE_FENCED, AGENT_WORKSPACES_SNAPSHOT},
+    AgentProfileInfo, CreateNodeRequest, HostedWorkspaceReport, NodeHeartbeatRequest,
+    NodeHeartbeatResponse,
+    topics::{
+        AGENT_HEARTBEAT_TRIGGER, AGENT_PROFILES_SNAPSHOT, AGENT_WORKSPACE_FENCED,
+        AGENT_WORKSPACES_SNAPSHOT,
+    },
 };
 use tokio::sync::Mutex;
 
@@ -233,6 +237,7 @@ impl Module for HeartbeatReporterModule {
         if cfg.auto_register {
             if let Err(err) = register_self(
                 &http,
+                &hub,
                 &cfg,
                 &registered,
                 &host_info_collector,
@@ -331,8 +336,28 @@ impl SerialHandler for HeartbeatTriggerHandler {
     }
 }
 
+async fn query_agent_profiles(hub: &EventHub) -> Vec<AgentProfileInfo> {
+    match hub.request::<_, Vec<AgentProfileInfo>>(
+        AGENT_PROFILES_SNAPSHOT,
+        Destination::Component(ComponentRef::module("session-supervisor")),
+        crate::messages::AgentProfilesSnapshotMsg,
+        MessageOptions {
+            lane_key: Some("__profiles__".into()),
+            ..Default::default()
+        },
+    ) {
+        Ok(h) => h
+            .wait(Duration::from_secs(2))
+            .await
+            .map(|r| (*r).clone())
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+}
+
 async fn register_self(
     http: &reqwest::Client,
+    hub: &EventHub,
     cfg: &HeartbeatReporterConfig,
     registered: &Arc<AtomicBool>,
     host_info_collector: &Arc<Mutex<HostInfoCollector>>,
@@ -354,6 +379,17 @@ async fn register_self(
             host_info.hosting_mode = mode.trim().to_string();
         }
     }
+    let profiles = query_agent_profiles(hub).await;
+    let mut tags = cfg.capability_tags.clone();
+    for p in &profiles {
+        if p.available {
+            let tag = format!("acp:{}", p.id);
+            if !tags.contains(&tag) {
+                tags.push(tag);
+            }
+        }
+    }
+    host_info.agent_profiles = profiles;
 
     let url = format!(
         "{}/internal/v1/nodes",
@@ -364,7 +400,7 @@ async fn register_self(
         name: cfg.node_name.clone(),
         endpoint: cfg.advertise_endpoint.clone(),
         zone: cfg.zone.clone(),
-        capability_tags: cfg.capability_tags.clone(),
+        capability_tags: tags,
         max_slots: cfg.max_slots,
         disk_total_mb: metrics.disk_total_mb,
         disk_used_mb: metrics.disk_used_mb,
@@ -407,7 +443,7 @@ async fn send_heartbeat_once(
 ) -> Result<(), String> {
     if cfg.auto_register && !registered.load(Ordering::SeqCst) {
         if let Err(err) =
-            register_self(http, cfg, registered, host_info_collector, git_handle).await
+            register_self(http, hub, cfg, registered, host_info_collector, git_handle).await
         {
             tracing::warn!(node_id = %cfg.node_id, error = %err, "auto_register before heartbeat failed");
             return Err(err);
@@ -433,6 +469,7 @@ async fn send_heartbeat_once(
             host_info.hosting_mode = mode.trim().to_string();
         }
     }
+    host_info.agent_profiles = query_agent_profiles(hub).await;
 
     let hosted_workspaces: Vec<HostedWorkspaceReport> = match hub
         .request::<_, Vec<HostedWorkspaceReport>>(
@@ -477,7 +514,7 @@ async fn send_heartbeat_once(
     if resp.status().as_u16() == 404 && cfg.auto_register {
         registered.store(false, Ordering::SeqCst);
         tracing::warn!(node_id = %cfg.node_id, "heartbeat returned 404; attempting self-healing re-registration");
-        register_self(http, cfg, registered, host_info_collector, git_handle).await?;
+        register_self(http, hub, cfg, registered, host_info_collector, git_handle).await?;
         let mut retry_builder = http.post(&url).json(&payload);
         if !cfg.cluster_token.is_empty() {
             retry_builder = retry_builder.header("X-TaskFlow-Cluster-Token", &cfg.cluster_token);

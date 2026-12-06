@@ -6,8 +6,8 @@ use modorch::{prelude::*, *};
 use serde::Deserialize;
 use std::{collections::HashMap, sync::Arc};
 use taskflow_proto::{
-    MigrateWorkspaceRequest, MigrationMode, NodeAdminStatus, NodeHealthStatus, WorkspaceListQuery,
-    WorkspaceStatus,
+    ExecutionDriverMode, MigrateWorkspaceRequest, MigrationMode, NodeAdminStatus, NodeHealthStatus,
+    WorkerNodeView, WorkspaceListQuery, WorkspaceStatus,
     topics::{MIGRATION_EXECUTE, NODE_HEALTH_CHANGED, WORKSPACE_SCHEDULABLE},
 };
 use taskflow_storage::TaskFlowRepo;
@@ -211,8 +211,15 @@ impl SerialHandler for AutoSchedulerHandler {
                 {
                     return Ok(Arc::new(()));
                 }
-                let Ok(Some(_)) = lease.next_runnable_item(&ws.workspace_id).await else {
+                let Ok(Some((_, next_item))) = lease.next_runnable_item(&ws.workspace_id).await
+                else {
                     return Ok(Arc::new(()));
+                };
+                let required_acp_profile = if next_item.driver_mode == ExecutionDriverMode::AcpAgent
+                {
+                    next_item.acp_driver_config().map(|c| c.agent_profile)
+                } else {
+                    None
                 };
 
                 if let Ok(nodes) = lease.list_nodes().await {
@@ -223,6 +230,9 @@ impl SerialHandler for AutoSchedulerHandler {
                                 && n.node.health_status == NodeHealthStatus::Healthy
                                 && n.available_slots >= ws.required_slots as i32
                                 && n.disk_free_mb >= ws.disk_quota_mb as i64
+                                && required_acp_profile
+                                    .as_deref()
+                                    .is_none_or(|p| node_supports_acp_profile(n, p))
                         })
                         .max_by_key(|n| {
                             let tag_hits = ws
@@ -289,6 +299,13 @@ impl SerialHandler for AutoSchedulerHandler {
                                 let needs_same_os = items.iter().any(|i| {
                                     !i.status.is_satisfied_dependency() && !i.cross_platform
                                 });
+                                let required_acp_profile = items
+                                    .iter()
+                                    .find(|i| {
+                                        !i.status.is_satisfied_dependency()
+                                            && i.driver_mode == ExecutionDriverMode::AcpAgent
+                                    })
+                                    .and_then(|i| i.acp_driver_config().map(|c| c.agent_profile));
 
                                 if let Some(target) = nodes.iter().find(|n| {
                                     let dst_os =
@@ -301,7 +318,11 @@ impl SerialHandler for AutoSchedulerHandler {
                                     } else {
                                         true
                                     };
+                                    let acp_ok = required_acp_profile
+                                        .as_deref()
+                                        .is_none_or(|p| node_supports_acp_profile(n, p));
                                     os_ok
+                                        && acp_ok
                                         && n.node.node_id != ev.node_id
                                         && n.node.admin_status == NodeAdminStatus::Online
                                         && n.node.health_status == NodeHealthStatus::Healthy
@@ -341,4 +362,15 @@ impl SerialHandler for AutoSchedulerHandler {
         }
         Ok(Arc::new(()))
     }
+}
+
+fn node_supports_acp_profile(node: &WorkerNodeView, profile_id: &str) -> bool {
+    let required_tag = format!("acp:{profile_id}");
+    node.node.capability_tags.contains(&required_tag)
+        || node
+            .node
+            .host_info
+            .agent_profiles
+            .iter()
+            .any(|ap| ap.id == profile_id && ap.available)
 }

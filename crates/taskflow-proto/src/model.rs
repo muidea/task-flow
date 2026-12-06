@@ -267,6 +267,7 @@ pub enum ExecutionDriverMode {
     #[default]
     PtyConsole,
     StructuredIpc,
+    AcpAgent,
 }
 
 impl ExecutionDriverMode {
@@ -274,6 +275,7 @@ impl ExecutionDriverMode {
         match self {
             Self::PtyConsole => "PTY_CONSOLE",
             Self::StructuredIpc => "STRUCTURED_IPC",
+            Self::AcpAgent => "ACP_AGENT",
         }
     }
 
@@ -281,9 +283,111 @@ impl ExecutionDriverMode {
         match s {
             "PTY_CONSOLE" => Some(Self::PtyConsole),
             "STRUCTURED_IPC" => Some(Self::StructuredIpc),
+            "ACP_AGENT" => Some(Self::AcpAgent),
             _ => None,
         }
     }
+}
+
+/// Permission governance mode for ACP agent tool calls and filesystem writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AcpPermissionMode {
+    #[default]
+    AutoInWorkspace,
+    ApproveWrites,
+    ApproveAll,
+}
+
+/// Session lifecycle mode for a TaskItem backed by an ACP persistent session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SessionMode {
+    #[default]
+    SingleTurn,
+    MultiTurn,
+}
+
+/// Per-TaskItem configuration for `ExecutionDriverMode::AcpAgent`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpDriverConfig {
+    #[serde(default = "default_acp_profile_id")]
+    pub agent_profile: String,
+    #[serde(default)]
+    pub session_key: Option<String>,
+    #[serde(default)]
+    pub session_mode: SessionMode,
+    #[serde(default)]
+    pub permission_mode: AcpPermissionMode,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub agent_name: Option<String>,
+}
+
+fn default_acp_profile_id() -> String {
+    "agy".to_string()
+}
+
+impl Default for AcpDriverConfig {
+    fn default() -> Self {
+        Self {
+            agent_profile: default_acp_profile_id(),
+            session_key: None,
+            session_mode: SessionMode::SingleTurn,
+            permission_mode: AcpPermissionMode::AutoInWorkspace,
+            prompt: String::new(),
+            extra_args: Vec::new(),
+            model: None,
+            agent_name: None,
+        }
+    }
+}
+
+/// Sanitize a persistent session key into a safe `[A-Za-z0-9_-]{1,48}` filename stem.
+pub fn sanitize_session_key(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    if cleaned.is_empty() {
+        "main".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Advertised ACP agent profile capability reported by a worker node.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct AgentProfileInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_acp_driver_label")]
+    pub driver: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub default_permission_mode: AcpPermissionMode,
+    #[serde(default)]
+    pub load_session: bool,
+    #[serde(default)]
+    pub resume_session: bool,
+    #[serde(default)]
+    pub embedded_context: bool,
+}
+
+fn default_acp_driver_label() -> String {
+    "ACP_AGENT".to_string()
 }
 
 /// Interaction timeout governance policy when a TaskItem awaits input.
@@ -561,6 +665,8 @@ pub struct TaskItem {
     pub name: String,
     pub exec_type: String,
     pub driver_mode: ExecutionDriverMode,
+    #[serde(default)]
+    pub driver_config: Option<Value>,
     pub exec_command: String,
     pub quiesce_hook_cmd: Option<String>,
     pub env_overrides: BTreeMap<String, String>,
@@ -575,6 +681,30 @@ pub struct TaskItem {
     pub completed_at: Option<String>,
 }
 
+impl TaskItem {
+    /// Parse `driver_config` into an `AcpDriverConfig` when `driver_mode == AcpAgent`.
+    pub fn acp_driver_config(&self) -> Option<AcpDriverConfig> {
+        if self.driver_mode != ExecutionDriverMode::AcpAgent {
+            return None;
+        }
+        let mut cfg = self
+            .driver_config
+            .as_ref()
+            .and_then(|v| serde_json::from_value::<AcpDriverConfig>(v.clone()).ok())
+            .unwrap_or_default();
+        if cfg.prompt.trim().is_empty() && !self.exec_command.trim().is_empty() {
+            cfg.prompt = self.exec_command.clone();
+        }
+        if cfg.agent_profile.trim().is_empty() {
+            cfg.agent_profile = "agy".to_string();
+        }
+        cfg.session_key = Some(sanitize_session_key(
+            cfg.session_key.as_deref().unwrap_or("main"),
+        ));
+        Some(cfg)
+    }
+}
+
 /// Dynamic follow-up TaskItem proposal (shown & approved in `ApproveProposedItems` UI).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProposedTaskItem {
@@ -585,6 +715,8 @@ pub struct ProposedTaskItem {
     pub exec_command: String,
     #[serde(default)]
     pub driver_mode: ExecutionDriverMode,
+    #[serde(default)]
+    pub driver_config: Option<Value>,
     #[serde(default)]
     pub depends_on: Vec<String>,
     #[serde(default)]
@@ -651,12 +783,55 @@ pub struct OutputChunk {
     pub text: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SessionUpdateKind {
+    UserPrompt,
+    AgentMessageChunk,
+    AgentThoughtChunk,
+    ToolCall,
+    ToolCallUpdate,
+    Plan,
+    PermissionRequest,
+    TurnCompleted,
+    SessionClosed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionUpdateRecord {
+    pub seq: u64,
+    pub workspace_id: String,
+    pub task_id: String,
+    pub item_id: String,
+    pub session_key: String,
+    pub turn_index: u32,
+    pub kind: SessionUpdateKind,
+    pub payload: Value,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct HostedSessionSummary {
+    pub session_key: String,
+    pub agent_profile: String,
+    #[serde(default)]
+    pub acp_session_id: Option<String>,
+    pub status: String,
+    pub turn_count: u32,
+    #[serde(default)]
+    pub active_item_id: Option<String>,
+    pub last_activity_at: String,
+}
+
 /// SSE stream event emitted by Agent `/stream` and proxied by Control `HostingProxyModule`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ConsoleStreamEvent {
     Output {
         chunk: OutputChunk,
+    },
+    SessionUpdate {
+        update: SessionUpdateRecord,
     },
     StateChanged {
         workspace_id: String,
@@ -702,6 +877,8 @@ pub struct HostedWorkspaceSnapshot {
     pub recent_output_tail: Vec<OutputChunk>,
     pub pending_interaction: Option<PendingInteraction>,
     pub items_runtime_summary: BTreeMap<String, (TaskItemStatus, u8)>,
+    #[serde(default)]
+    pub sessions: Vec<HostedSessionSummary>,
     pub last_activity_at: String,
 }
 
@@ -731,6 +908,16 @@ pub enum WorkspaceInputPayload {
     ApproveProposal {
         interaction_id: String,
         approved_proposal_keys: Vec<String>,
+    },
+    SendTurn {
+        session_key: String,
+        #[serde(default)]
+        item_id: Option<String>,
+        prompt: String,
+    },
+    CompleteSessionTurn {
+        session_key: String,
+        item_id: String,
     },
     ResizePty {
         cols: u16,
@@ -905,6 +1092,8 @@ pub struct HostInfo {
     pub hosting_mode: String,
     #[serde(default)]
     pub disks: Vec<DiskPartitionInfo>,
+    #[serde(default)]
+    pub agent_profiles: Vec<AgentProfileInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

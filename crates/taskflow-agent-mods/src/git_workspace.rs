@@ -260,6 +260,118 @@ fn is_allowed_taskflow_file(rel: &str) -> bool {
         || rel == ".taskflow/runtime_state.json"
         || rel == ".taskflow/runtime_epoch"
         || (rel.starts_with(".taskflow/outcomes/") && rel.ends_with(".json"))
+        || (rel.starts_with(".taskflow/sessions/")
+            && (rel.ends_with(".json") || rel.ends_with(".jsonl")))
+}
+
+fn normalize_path_for_prefix_cmp(p: &Path) -> PathBuf {
+    let raw = p.to_string_lossy();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+    #[cfg(windows)]
+    {
+        PathBuf::from(stripped.to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(stripped)
+    }
+}
+
+fn strip_contained_prefix(target: &Path, root: &Path) -> Option<String> {
+    if let Ok(rel) = target.strip_prefix(root) {
+        return Some(rel.to_string_lossy().replace('\\', "/"));
+    }
+    let norm_target = normalize_path_for_prefix_cmp(target);
+    let norm_root = normalize_path_for_prefix_cmp(root);
+    if let Ok(norm_rel) = norm_target.strip_prefix(&norm_root) {
+        let comp_count = norm_root.components().count();
+        let rel_from_orig: PathBuf = target.components().skip(comp_count).collect();
+        let _ = norm_rel;
+        return Some(rel_from_orig.to_string_lossy().replace('\\', "/"));
+    }
+    None
+}
+
+/// Validates and resolves an arbitrary (relative or absolute-within-workspace) file path inside
+/// `ws_dir`, blocking `.git`, path traversal, and any existing symlink segments.
+pub fn resolve_workspace_path_contained(
+    ws_dir: &Path,
+    raw_path: &str,
+) -> TaskFlowResult<(String, PathBuf)> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err(TaskFlowError::InvalidRequest(
+            "workspace file path cannot be empty".into(),
+        ));
+    }
+    let canon_root = fs::canonicalize(ws_dir).map_err(|e| {
+        TaskFlowError::NotFound(format!("workspace dir {:?} unavailable: {e}", ws_dir))
+    })?;
+    let p = Path::new(trimmed);
+    let rel_str = if p.is_absolute() {
+        if let Some(rel) =
+            strip_contained_prefix(p, &canon_root).or_else(|| strip_contained_prefix(p, ws_dir))
+        {
+            rel
+        } else {
+            // Walk up ancestors so absolute paths to not-yet-created files still resolve safely.
+            let mut tail_parts: Vec<std::ffi::OsString> = Vec::new();
+            let mut cursor = Some(p);
+            let mut matched_rel: Option<String> = None;
+            while let Some(cur) = cursor {
+                if fs::symlink_metadata(cur).is_ok() {
+                    if let Ok(canon_anc) = fs::canonicalize(cur) {
+                        if let Some(anc_rel) = strip_contained_prefix(&canon_anc, &canon_root) {
+                            let mut combined = if anc_rel.is_empty() {
+                                PathBuf::new()
+                            } else {
+                                PathBuf::from(anc_rel)
+                            };
+                            for part in tail_parts.iter().rev() {
+                                combined.push(part);
+                            }
+                            matched_rel = Some(combined.to_string_lossy().replace('\\', "/"));
+                        }
+                    }
+                    break;
+                }
+                if let Some(name) = cur.file_name() {
+                    tail_parts.push(name.to_os_string());
+                } else {
+                    break;
+                }
+                cursor = cur.parent();
+            }
+            matched_rel.ok_or_else(|| {
+                TaskFlowError::InvalidRequest(format!(
+                    "absolute path '{trimmed}' escapes workspace root"
+                ))
+            })?
+        }
+    } else {
+        trimmed.to_string()
+    };
+
+    let clean = normalize_and_validate_workspace_file_path(&rel_str)
+        .map_err(TaskFlowError::InvalidRequest)?;
+    let mut candidate = canon_root.clone();
+    for seg in clean.split('/') {
+        candidate.push(seg);
+        if let Ok(meta) = fs::symlink_metadata(&candidate) {
+            if meta.file_type().is_symlink() {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "symlink access is not permitted: '{clean}'"
+                )));
+            }
+        }
+    }
+    Ok((clean, candidate))
 }
 
 fn remove_symlink_or_entry(path: &Path) -> TaskFlowResult<()> {

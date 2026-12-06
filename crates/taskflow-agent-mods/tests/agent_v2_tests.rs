@@ -444,3 +444,351 @@ async fn remove_runtime_state_file_cleans_primary_and_tmp_markers() {
     assert!(!tmp.exists());
     assert!(keep.exists());
 }
+
+#[tokio::test]
+async fn acp_driver_sandbox_permissions_streaming_and_sanitizer_session_retention() {
+    use std::collections::{BTreeMap, HashSet};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use taskflow_agent_mods::acp_driver::{AcpProcessClient, ActiveTurnBridge};
+    use taskflow_proto::{AcpPermissionMode, SessionUpdateKind};
+    use tokio::sync::Mutex;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws_dir = tmp.path().join("workspace");
+    let outside_path = tmp.path().join("outside-secret.txt");
+    fs::create_dir_all(ws_dir.join(".git")).unwrap();
+    fs::write(ws_dir.join(".git/config"), "[core]\n").unwrap();
+    fs::write(&outside_path, "SECRET_DO_NOT_READ").unwrap();
+
+    let script_path = tmp.path().join("mock_acp_agent.py");
+    let script_body = r#"import json, queue, sys, threading
+
+inbox = queue.Queue()
+
+def _stdin_reader():
+    for line in iter(sys.stdin.readline, ""):
+        inbox.put(line)
+    inbox.put(None)
+
+threading.Thread(target=_stdin_reader, daemon=True).start()
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def read_msg():
+    while True:
+        line = inbox.get()
+        if line is None:
+            return None
+        line = line.strip()
+        if not line:
+            continue
+        return json.loads(line)
+
+next_cid = 100
+def rpc_client(method, params):
+    global next_cid
+    cid = next_cid
+    next_cid += 1
+    send({"jsonrpc": "2.0", "id": cid, "method": method, "params": params})
+    while True:
+        msg = read_msg()
+        if msg is None:
+            raise RuntimeError("EOF waiting client reply")
+        if msg.get("id") == cid:
+            return msg
+
+cancelled = False
+
+while True:
+    req = read_msg()
+    if req is None:
+        break
+    method = req.get("method")
+    rid = req.get("id")
+    params = req.get("params", {})
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "mock-acp", "version": "0.1.0"},
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "sessionCapabilities": {"resume": {}},
+                    "promptCapabilities": {"embeddedContext": True}
+                }
+            }
+        })
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "acp-sess-1"}})
+    elif method == "session/cancel":
+        cancelled = True
+    elif method == "session/prompt":
+        cancelled = False
+        prompt_items = params.get("prompt", [])
+        text = prompt_items[0].get("text", "") if prompt_items else ""
+
+        if text == "write_and_escape":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": "acp-sess-1", "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "thinking"}}}
+            })
+            w_res = rpc_client("fs/write_text_file", {"sessionId": "acp-sess-1", "path": "artifacts/hello.txt", "content": "hello_acp"})
+            assert "result" in w_res, w_res
+            r_res = rpc_client("fs/read_text_file", {"sessionId": "acp-sess-1", "path": "artifacts/hello.txt"})
+            assert r_res["result"]["content"] == "hello_acp", r_res
+
+            # Blocked traversal, .git access & .taskflow control metadata writes
+            esc_res = rpc_client("fs/read_text_file", {"sessionId": "acp-sess-1", "path": "../outside-secret.txt"})
+            assert "error" in esc_res, esc_res
+            git_res = rpc_client("fs/write_text_file", {"sessionId": "acp-sess-1", "path": ".git/config", "content": "bad"})
+            assert "error" in git_res, git_res
+            tf_res = rpc_client("fs/write_text_file", {"sessionId": "acp-sess-1", "path": ".taskflow/runtime_state.json", "content": "bad"})
+            assert "error" in tf_res, tf_res
+
+            # In-workspace edit permission auto-approved under AUTO_IN_WORKSPACE
+            p_in = rpc_client("session/request_permission", {
+                "sessionId": "acp-sess-1",
+                "toolCall": {"toolCallId": "tc-1", "title": "Write artifact", "kind": "edit", "locations": [{"path": "artifacts/hello.txt"}]},
+                "options": [{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}, {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}]
+            })
+            assert p_in["result"]["outcome"]["optionId"] == "allow_once", p_in
+
+            # Out-of-workspace location forced rejected even under AUTO_IN_WORKSPACE
+            p_out = rpc_client("session/request_permission", {
+                "sessionId": "acp-sess-1",
+                "toolCall": {"toolCallId": "tc-2", "title": "Escape write", "kind": "edit", "locations": [{"path": "../outside-secret.txt"}]},
+                "options": [{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}, {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}]
+            })
+            assert p_out["result"]["outcome"]["optionId"] == "reject_once", p_out
+
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": "acp-sess-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "done_write"}}}
+            })
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        elif text == "ask_write_perm":
+            p_res = rpc_client("session/request_permission", {
+                "sessionId": "acp-sess-1",
+                "toolCall": {"toolCallId": "tc-3", "title": "Edit config", "kind": "edit", "locations": [{"path": "artifacts/edited.txt"}]},
+                "options": [{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}, {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}]
+            })
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": p_res["result"]["outcome"].get("optionId", "cancelled")}})
+        elif text == "slow_turn":
+            for _ in range(30):
+                try:
+                    line2 = inbox.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                if line2 is None:
+                    break
+                line2 = line2.strip()
+                if line2:
+                    m2 = json.loads(line2)
+                    if m2.get("method") == "session/cancel":
+                        cancelled = True
+                        break
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled" if cancelled else "end_turn"}})
+"#;
+    fs::write(&script_path, script_body).unwrap();
+
+    #[cfg(windows)]
+    let py_bin = "python";
+    #[cfg(not(windows))]
+    let py_bin = "python3";
+
+    let client = AcpProcessClient::spawn(
+        py_bin,
+        &["-u".into(), script_path.to_string_lossy().to_string()],
+        &ws_dir,
+        &BTreeMap::new(),
+    )
+    .await
+    .unwrap();
+
+    let init = client.initialize().await.unwrap();
+    assert_eq!(init.protocol_version, 1);
+    assert!(init.load_session);
+    assert!(init.resume_session);
+    assert!(init.embedded_context);
+
+    let sid = client.session_new().await.unwrap();
+    assert_eq!(sid, "acp-sess-1");
+
+    // 1) AutoInWorkspace + fs sandbox + streaming updates
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (stderr_tx, _stderr_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (perm_tx, mut perm_rx) = tokio::sync::mpsc::unbounded_channel();
+    let bridge = Arc::new(ActiveTurnBridge {
+        permission_mode: AcpPermissionMode::AutoInWorkspace,
+        allow_always_keys: Arc::new(Mutex::new(HashSet::new())),
+        event_tx,
+        stderr_tx,
+        permission_tx: perm_tx,
+    });
+    client.set_turn_bridge(Some(bridge)).await;
+    let stop_reason = client
+        .session_prompt(&sid, "write_and_escape")
+        .await
+        .unwrap();
+    assert_eq!(stop_reason, "end_turn");
+    assert_eq!(
+        fs::read_to_string(ws_dir.join("artifacts/hello.txt")).unwrap(),
+        "hello_acp"
+    );
+    assert!(
+        perm_rx.try_recv().is_err(),
+        "AutoInWorkspace should not prompt"
+    );
+
+    let mut kinds = Vec::new();
+    while let Ok(ev) = event_rx.try_recv() {
+        kinds.push(ev.kind);
+    }
+    assert!(kinds.contains(&SessionUpdateKind::AgentThoughtChunk));
+    assert!(kinds.contains(&SessionUpdateKind::AgentMessageChunk));
+
+    // 2) ApproveWrites prompts over ActiveTurnBridge
+    let (event_tx2, _event_rx2) = tokio::sync::mpsc::unbounded_channel();
+    let (stderr_tx2, _stderr_rx2) = tokio::sync::mpsc::unbounded_channel();
+    let (perm_tx2, mut perm_rx2) = tokio::sync::mpsc::unbounded_channel();
+    client
+        .set_turn_bridge(Some(Arc::new(ActiveTurnBridge {
+            permission_mode: AcpPermissionMode::ApproveWrites,
+            allow_always_keys: Arc::new(Mutex::new(HashSet::new())),
+            event_tx: event_tx2,
+            stderr_tx: stderr_tx2,
+            permission_tx: perm_tx2,
+        })))
+        .await;
+    let client = Arc::new(client);
+    let c_clone = client.clone();
+    let sid_clone = sid.clone();
+    let prompt_fut =
+        tokio::spawn(async move { c_clone.session_prompt(&sid_clone, "ask_write_perm").await });
+    let (prompt_msg, _opts, reply_tx) =
+        tokio::time::timeout(Duration::from_secs(5), perm_rx2.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(prompt_msg.option_labels.contains(&"Allow once".to_string()));
+    let _ = reply_tx.send(Some("Allow once".to_string()));
+    assert_eq!(prompt_fut.await.unwrap().unwrap(), "allow_once");
+
+    // 3) session/cancel stops slow_turn cleanly
+    let c_clone2 = client.clone();
+    let sid_clone2 = sid.clone();
+    let slow_fut =
+        tokio::spawn(async move { c_clone2.session_prompt(&sid_clone2, "slow_turn").await });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    client.session_cancel(&sid).unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), slow_fut)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        "cancelled"
+    );
+    client.terminate().await;
+
+    // 4) WorkspaceSanitizer retains .taskflow/sessions/*.{json,jsonl} under ContextOnly
+    fs::create_dir_all(ws_dir.join(".taskflow/sessions")).unwrap();
+    fs::write(ws_dir.join(".taskflow/context.json"), r#"{"epoch":1}"#).unwrap();
+    fs::write(
+        ws_dir.join(".taskflow/sessions/main.meta.json"),
+        r#"{"turn_count":2}"#,
+    )
+    .unwrap();
+    fs::write(
+        ws_dir.join(".taskflow/sessions/main.jsonl"),
+        "{\"seq\":1}\n",
+    )
+    .unwrap();
+    let stats =
+        WorkspaceSanitizer::enforce(&ws_dir, &WorkspaceRetentionPolicy::ContextOnly).unwrap();
+    assert!(ws_dir.join(".taskflow/sessions/main.meta.json").exists());
+    assert!(ws_dir.join(".taskflow/sessions/main.jsonl").exists());
+    assert!(
+        stats
+            .retained_files_hashes
+            .contains_key("artifacts/hello.txt")
+    );
+    let digest_before = compute_context_digest(&ws_dir).unwrap();
+    fs::write(
+        ws_dir.join(".taskflow/sessions/main.jsonl"),
+        "{\"seq\":1}\n{\"seq\":2}\n",
+    )
+    .unwrap();
+    let digest_after = compute_context_digest(&ws_dir).unwrap();
+    assert_ne!(digest_before, digest_after);
+}
+
+#[tokio::test]
+async fn probe_local_agy_acp_if_installed() {
+    use std::collections::BTreeMap;
+    use taskflow_agent_mods::{acp_driver::probe_acp_server, acp_profiles::detect_executable_path};
+
+    let Some(agy_path) = detect_executable_path("agy") else {
+        // Optional binary on CI hosts without agy CLI installed.
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let info = probe_acp_server(
+        &agy_path.to_string_lossy(),
+        &["acp".to_string()],
+        tmp.path(),
+        &BTreeMap::new(),
+    )
+    .await
+    .expect("agy acp initialize handshake should succeed");
+    assert!(info.protocol_version >= 1);
+    assert!(info.load_session);
+    assert!(info.resume_session);
+}
+
+#[test]
+fn workspace_path_contained_sandbox_rules() {
+    use taskflow_agent_mods::git_workspace::resolve_workspace_path_contained;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    // Non-existent nested file via absolute path inside ws must succeed.
+    let new_abs = ws.join("nested").join("dir").join("new_file.txt");
+    let (clean, resolved) =
+        resolve_workspace_path_contained(&ws, &new_abs.to_string_lossy()).unwrap();
+    assert_eq!(clean, "nested/dir/new_file.txt");
+    assert!(
+        resolved.ends_with(
+            std::path::Path::new("nested")
+                .join("dir")
+                .join("new_file.txt")
+        )
+    );
+
+    // Traversal and .git are blocked.
+    assert!(resolve_workspace_path_contained(&ws, "../outside/secret.txt").is_err());
+    assert!(resolve_workspace_path_contained(&ws, ".git/config").is_err());
+
+    // Symlink escaping outside workspace is blocked.
+    #[cfg(unix)]
+    {
+        let link = ws.join("escape_link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(resolve_workspace_path_contained(&ws, "escape_link/new.txt").is_err());
+        assert!(
+            resolve_workspace_path_contained(&ws, &link.join("new.txt").to_string_lossy()).is_err()
+        );
+    }
+}

@@ -219,6 +219,23 @@ export class TaskFlowApiClient {
     });
   }
 
+  getClusterAgentProfiles() {
+    return this._request('/agent-profiles');
+  }
+
+  submitWorkspaceTurn(wsId, payload) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/turns`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  getWorkspaceSessionHistory(wsId, sessionKey) {
+    return this._request(
+      `/workspaces/${encodeURIComponent(wsId)}/sessions/${encodeURIComponent(sessionKey)}/history`
+    );
+  }
+
   getWorkTasks(wsId) {
     return this._request(`/workspaces/${encodeURIComponent(wsId)}/tasks`);
   }

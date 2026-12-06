@@ -65,6 +65,9 @@ pub struct WorkspaceStreamSubscription {
 pub struct WorkspacesSnapshotMsg;
 
 #[derive(Debug, Clone)]
+pub struct AgentProfilesSnapshotMsg;
+
+#[derive(Debug, Clone)]
 pub struct HeartbeatTriggerMsg;
 
 pub fn reply_result<T: serde::Serialize + Send + Sync + 'static>(

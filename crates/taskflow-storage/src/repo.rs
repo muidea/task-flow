@@ -9,17 +9,18 @@ use std::{
     sync::Arc,
 };
 use taskflow_proto::{
-    AuthoritativeWorkspaceState, CommitReason, CommitWorkspaceStateRequest, CreateNodeRequest,
-    CreateTaskItemRequest, CreateWorkTaskRequest, CreateWorkspaceRequest, ExecutionDriverMode,
-    GitRepoSource, HostInfo, HostingMode, InteractionTimeoutPolicy, MigrateWorkspaceRequest,
-    MigrationActionType, MigrationMode, MigrationOrder, MigrationPhase, ModorchRuntimeSummary,
-    NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest, NodeHeartbeatResponse,
-    OverviewAlertWorkspace, OverviewResponse, PatchNodeRequest, PatchTaskItemRequest,
-    PatchWorkTaskRequest, PatchWorkspaceRequest, PendingInteraction, ProposedTaskItem,
-    ReleaseManifest, ReportWorkspaceStatusRequest, TaskFlowError, TaskFlowResult, TaskItem,
-    TaskItemAction, TaskItemStatus, TaskPriority, TaskStatus, UpdateJob, UpdateJobStatus,
-    UpdateRole, WorkTask, WorkerNode, WorkerNodeView, Workspace, WorkspaceAction,
-    WorkspaceListQuery, WorkspaceRetentionPolicy, WorkspaceStatus, normalize_and_validate_work_dir,
+    AcpDriverConfig, AcpPermissionMode, AuthoritativeWorkspaceState, CommitReason,
+    CommitWorkspaceStateRequest, CreateNodeRequest, CreateTaskItemRequest, CreateWorkTaskRequest,
+    CreateWorkspaceRequest, ExecutionDriverMode, GitRepoSource, HostInfo, HostingMode,
+    InteractionTimeoutPolicy, MigrateWorkspaceRequest, MigrationActionType, MigrationMode,
+    MigrationOrder, MigrationPhase, ModorchRuntimeSummary, NodeAdminStatus, NodeHealthStatus,
+    NodeHeartbeatRequest, NodeHeartbeatResponse, OverviewAlertWorkspace, OverviewResponse,
+    PatchNodeRequest, PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest,
+    PendingInteraction, ProposedTaskItem, ReleaseManifest, ReportWorkspaceStatusRequest,
+    SessionMode, TaskFlowError, TaskFlowResult, TaskItem, TaskItemAction, TaskItemStatus,
+    TaskPriority, TaskStatus, UpdateJob, UpdateJobStatus, UpdateRole, WorkTask, WorkerNode,
+    WorkerNodeView, Workspace, WorkspaceAction, WorkspaceListQuery, WorkspaceRetentionPolicy,
+    WorkspaceStatus, normalize_and_validate_work_dir, sanitize_session_key,
     validate_seed_files_batch,
 };
 use tokio::sync::Mutex;
@@ -130,6 +131,7 @@ struct TaskItemRow {
     name: String,
     exec_type: String,
     driver_mode: String,
+    driver_config_json: Option<String>,
     exec_command: String,
     quiesce_hook_cmd: Option<String>,
     env_overrides_json: String,
@@ -366,6 +368,10 @@ impl TaskItemRow {
             serde_json::from_str(&self.depends_on_json).unwrap_or_default();
         let driver_mode = ExecutionDriverMode::parse(&self.driver_mode)
             .unwrap_or(ExecutionDriverMode::PtyConsole);
+        let driver_config = self
+            .driver_config_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
         let env_overrides: BTreeMap<String, String> =
             serde_json::from_str(&self.env_overrides_json).unwrap_or_default();
         let status = TaskItemStatus::parse(&self.status).ok_or_else(|| {
@@ -384,6 +390,7 @@ impl TaskItemRow {
             name: self.name,
             exec_type: self.exec_type,
             driver_mode,
+            driver_config,
             exec_command: self.exec_command,
             quiesce_hook_cmd: self.quiesce_hook_cmd,
             env_overrides,
@@ -1529,7 +1536,9 @@ impl TaskFlowRepo {
                     r#"
                     UPDATE task_items
                     SET status = 'READY', updated_at = ?
-                    WHERE workspace_id = ? AND status IN ('PAUSED', 'RUNNING', 'SESSION_IDLE', 'AWAITING_INPUT')
+                    WHERE workspace_id = ?
+                      AND (status IN ('PAUSED', 'RUNNING', 'AWAITING_INPUT')
+                           OR (status = 'SESSION_IDLE' AND driver_mode != 'ACP_AGENT'))
                     "#,
                 )
                 .bind(&now)
@@ -2015,7 +2024,7 @@ impl TaskFlowRepo {
         let rows: Vec<TaskItemRow> = sqlx::query_as(
             r#"
             SELECT i.item_id, i.task_id, i.workspace_id, i.step_index, i.depends_on_json,
-                   i.name, i.exec_type, i.driver_mode, i.exec_command, i.quiesce_hook_cmd,
+                   i.name, i.exec_type, i.driver_mode, i.driver_config_json, i.exec_command, i.quiesce_hook_cmd,
                    i.env_overrides_json, i.resumable, i.cross_platform, i.status, i.progress_pct,
                    i.structured_outcome_json, i.last_error, i.started_at, i.updated_at, i.completed_at
             FROM task_items i
@@ -2036,7 +2045,7 @@ impl TaskFlowRepo {
         let rows: Vec<TaskItemRow> = sqlx::query_as(
             r#"
             SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
-                   name, exec_type, driver_mode, exec_command, quiesce_hook_cmd,
+                   name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                    env_overrides_json, resumable, cross_platform, status, progress_pct,
                    structured_outcome_json, last_error, started_at, updated_at, completed_at
             FROM task_items
@@ -2055,7 +2064,7 @@ impl TaskFlowRepo {
         let row: Option<TaskItemRow> = sqlx::query_as(
             r#"
             SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
-                   name, exec_type, driver_mode, exec_command, quiesce_hook_cmd,
+                   name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                    env_overrides_json, resumable, cross_platform, status, progress_pct,
                    structured_outcome_json, last_error, started_at, updated_at, completed_at
             FROM task_items
@@ -2076,9 +2085,15 @@ impl TaskFlowRepo {
         task_id: &str,
         req: CreateTaskItemRequest,
     ) -> TaskFlowResult<TaskItem> {
-        if req.name.trim().is_empty() || req.exec_command.trim().is_empty() {
+        let has_acp_prompt = req.driver_mode == ExecutionDriverMode::AcpAgent
+            && req
+                .driver_config
+                .as_ref()
+                .and_then(|v| v.get("prompt").and_then(|p| p.as_str()))
+                .is_some_and(|p| !p.trim().is_empty());
+        if req.name.trim().is_empty() || (req.exec_command.trim().is_empty() && !has_acp_prompt) {
             return Err(TaskFlowError::InvalidRequest(
-                "task_item name and exec_command are required".into(),
+                "task_item name and exec_command (or ACP prompt) are required".into(),
             ));
         }
 
@@ -2116,15 +2131,19 @@ impl TaskFlowRepo {
 
         let deps_json = serde_json::to_string(&req.depends_on).unwrap_or_else(|_| "[]".into());
         let env_json = serde_json::to_string(&req.env_overrides).unwrap_or_else(|_| "{}".into());
+        let driver_config_json = req
+            .driver_config
+            .as_ref()
+            .and_then(|v| serde_json::to_string(v).ok());
         let now = now_utc_str();
 
         sqlx::query(
             r#"
             INSERT INTO task_items (
                 item_id, task_id, workspace_id, step_index, depends_on_json,
-                name, exec_type, driver_mode, exec_command, quiesce_hook_cmd,
+                name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                 env_overrides_json, resumable, cross_platform, status, progress_pct, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, ?)
             "#,
         )
         .bind(&item_id)
@@ -2135,6 +2154,7 @@ impl TaskFlowRepo {
         .bind(&req.name)
         .bind(&req.exec_type)
         .bind(req.driver_mode.as_str())
+        .bind(&driver_config_json)
         .bind(&req.exec_command)
         .bind(&req.quiesce_hook_cmd)
         .bind(&env_json)
@@ -2173,6 +2193,10 @@ impl TaskFlowRepo {
         let step_index = req.step_index.unwrap_or(item.step_index);
         let name = req.name.unwrap_or(item.name);
         let driver_mode = req.driver_mode.unwrap_or(item.driver_mode);
+        let driver_config = req.driver_config.or(item.driver_config);
+        let driver_config_json = driver_config
+            .as_ref()
+            .and_then(|v| serde_json::to_string(v).ok());
         let exec_command = req.exec_command.unwrap_or(item.exec_command);
         let quiesce_hook_cmd = req.quiesce_hook_cmd.or(item.quiesce_hook_cmd);
         let env_overrides = req.env_overrides.unwrap_or(item.env_overrides);
@@ -2184,7 +2208,7 @@ impl TaskFlowRepo {
             r#"
             UPDATE task_items
             SET step_index = ?, depends_on_json = ?, name = ?, driver_mode = ?,
-                exec_command = ?, quiesce_hook_cmd = ?, env_overrides_json = ?,
+                driver_config_json = ?, exec_command = ?, quiesce_hook_cmd = ?, env_overrides_json = ?,
                 resumable = ?, cross_platform = ?, updated_at = ?
             WHERE item_id = ?
             "#,
@@ -2193,6 +2217,7 @@ impl TaskFlowRepo {
         .bind(serde_json::to_string(&depends_on).unwrap_or_else(|_| "[]".into()))
         .bind(&name)
         .bind(driver_mode.as_str())
+        .bind(&driver_config_json)
         .bind(&exec_command)
         .bind(&quiesce_hook_cmd)
         .bind(serde_json::to_string(&env_overrides).unwrap_or_else(|_| "{}".into()))
@@ -2419,13 +2444,17 @@ impl TaskFlowRepo {
             )
             .await?;
 
+            let prop_driver_cfg = proposal
+                .driver_config
+                .as_ref()
+                .and_then(|v| serde_json::to_string(v).ok());
             sqlx::query(
                 r#"
                 INSERT INTO task_items (
                     item_id, task_id, workspace_id, step_index, depends_on_json,
-                    name, exec_type, driver_mode, exec_command, quiesce_hook_cmd,
+                    name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                     env_overrides_json, resumable, cross_platform, status, progress_pct, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'PROCESS', ?, ?, NULL, '{}', ?, ?, 'PENDING', 0, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, 'PROCESS', ?, ?, ?, NULL, '{}', ?, ?, 'PENDING', 0, ?)
                 "#,
             )
             .bind(&item_id)
@@ -2435,6 +2464,7 @@ impl TaskFlowRepo {
             .bind(serde_json::to_string(&proposal.depends_on).unwrap_or_else(|_| "[]".into()))
             .bind(&proposal.name)
             .bind(proposal.driver_mode.as_str())
+            .bind(&prop_driver_cfg)
             .bind(&proposal.exec_command)
             .bind(if proposal.resumable { 1 } else { 0 })
             .bind(if proposal.cross_platform { 1 } else { 0 })
@@ -2597,6 +2627,207 @@ impl TaskFlowRepo {
         Ok(None)
     }
 
+    /// Find an existing `SESSION_IDLE` ACP item for `(workspace_id, session_key)` or create a
+    /// new `MULTI_TURN` `ACP_AGENT` `TaskItem` under `"ACP 常会话任务"`.
+    pub async fn ensure_session_turn_item(
+        &self,
+        workspace_id: &str,
+        session_key: &str,
+        agent_profile: &str,
+        permission_mode: AcpPermissionMode,
+        prompt: &str,
+    ) -> TaskFlowResult<(WorkTask, TaskItem, bool)> {
+        let prompt_trimmed = prompt.trim();
+        if prompt_trimmed.is_empty() {
+            return Err(TaskFlowError::InvalidRequest(
+                "turn prompt cannot be empty".into(),
+            ));
+        }
+        let clean_key = sanitize_session_key(session_key);
+        let clean_profile = if agent_profile.trim().is_empty() {
+            "agy".to_string()
+        } else {
+            agent_profile.trim().to_string()
+        };
+
+        let mut tx = self.begin_write().await?;
+        let ws_row: Option<WorkspaceRow> =
+            sqlx::query_as(&format!("{WORKSPACE_SELECT} WHERE workspace_id = ?"))
+                .bind(workspace_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let _ws = ws_row
+            .ok_or_else(|| TaskFlowError::NotFound(format!("workspace {workspace_id} not found")))?
+            .into_model()?;
+
+        let item_rows: Vec<TaskItemRow> = sqlx::query_as(
+            r#"
+            SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
+                   name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
+                   env_overrides_json, resumable, cross_platform, status, progress_pct,
+                   structured_outcome_json, last_error, started_at, updated_at, completed_at
+            FROM task_items
+            WHERE workspace_id = ?
+            ORDER BY step_index ASC, item_id ASC
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let existing_items: Vec<TaskItem> = item_rows
+            .into_iter()
+            .map(TaskItemRow::into_model)
+            .collect::<TaskFlowResult<Vec<_>>>()?;
+
+        for it in &existing_items {
+            if matches!(
+                it.status,
+                TaskItemStatus::Running | TaskItemStatus::AwaitingInput
+            ) {
+                return Err(TaskFlowError::Conflict(format!(
+                    "workspace {workspace_id} already has active item {} in {:?}",
+                    it.item_id, it.status
+                )));
+            }
+            if it.status == TaskItemStatus::SessionIdle {
+                let it_key = it
+                    .acp_driver_config()
+                    .and_then(|c| c.session_key)
+                    .unwrap_or_else(|| "main".to_string());
+                if it_key == clean_key {
+                    let t_row: Option<WorkTaskRow> = sqlx::query_as(
+                        r#"
+                        SELECT task_id, workspace_id, seq_order, name, goal_description,
+                               priority, status, progress_pct, task_params_json,
+                               created_at, updated_at, completed_at
+                        FROM work_tasks
+                        WHERE task_id = ?
+                        "#,
+                    )
+                    .bind(&it.task_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                    let task = t_row
+                        .ok_or_else(|| {
+                            TaskFlowError::NotFound(format!("work_task {} not found", it.task_id))
+                        })?
+                        .into_model()?;
+                    tx.commit().await.map_err(db_err)?;
+                    return Ok((task, it.clone(), true));
+                }
+            }
+        }
+
+        // Reuse or create the default persistent-session WorkTask on this workspace.
+        let existing_task: Option<WorkTaskRow> = sqlx::query_as(
+            r#"
+            SELECT task_id, workspace_id, seq_order, name, goal_description,
+                   priority, status, progress_pct, task_params_json,
+                   created_at, updated_at, completed_at
+            FROM work_tasks
+            WHERE workspace_id = ? AND name = 'ACP 常会话任务'
+            ORDER BY seq_order ASC
+            LIMIT 1
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let now = now_utc_str();
+        let task_id = if let Some(row) = existing_task {
+            row.task_id
+        } else {
+            let max_seq: (i64,) = sqlx::query_as(
+                "SELECT COALESCE(MAX(seq_order), 0) FROM work_tasks WHERE workspace_id = ?",
+            )
+            .bind(workspace_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            let tid = format!(
+                "TSK-{}",
+                Uuid::new_v4().simple().to_string()[..8].to_uppercase()
+            );
+            sqlx::query(
+                r#"
+                INSERT INTO work_tasks (
+                    task_id, workspace_id, seq_order, name, goal_description,
+                    priority, status, progress_pct, task_params_json, created_at, updated_at
+                ) VALUES (?, ?, ?, 'ACP 常会话任务', '通过 ACP 常会话持续多轮交互执行工作区任务', 'P2', 'PENDING', 0, '{}', ?, ?)
+                "#,
+            )
+            .bind(&tid)
+            .bind(workspace_id)
+            .bind((max_seq.0 + 1) as i32)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            tid
+        };
+
+        let max_step: (i64,) =
+            sqlx::query_as("SELECT COALESCE(MAX(step_index), 0) FROM task_items WHERE task_id = ?")
+                .bind(&task_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let item_id = format!(
+            "ITM-{}",
+            Uuid::new_v4().simple().to_string()[..8].to_uppercase()
+        );
+        let cfg = AcpDriverConfig {
+            agent_profile: clean_profile,
+            session_key: Some(clean_key.clone()),
+            session_mode: SessionMode::MultiTurn,
+            permission_mode,
+            prompt: prompt_trimmed.to_string(),
+            extra_args: Vec::new(),
+            model: None,
+            agent_name: None,
+        };
+        let cfg_json = serde_json::to_string(&cfg).map_err(|e| {
+            TaskFlowError::Internal(format!("serialize ACP driver_config failed: {e}"))
+        })?;
+        let item_name = format!("ACP 会话 ({clean_key})");
+
+        sqlx::query(
+            r#"
+            INSERT INTO task_items (
+                item_id, task_id, workspace_id, step_index, depends_on_json,
+                name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
+                env_overrides_json, resumable, cross_platform, status, progress_pct, updated_at
+            ) VALUES (?, ?, ?, ?, '[]', ?, 'PROCESS', ?, ?, ?, NULL, '{}', 1, 1, 'PENDING', 0, ?)
+            "#,
+        )
+        .bind(&item_id)
+        .bind(&task_id)
+        .bind(workspace_id)
+        .bind((max_step.0 + 1) as i32)
+        .bind(&item_name)
+        .bind(ExecutionDriverMode::AcpAgent.as_str())
+        .bind(&cfg_json)
+        .bind(prompt_trimmed)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        self.recompute_rollup_tx(&mut tx, workspace_id).await?;
+        tx.commit().await.map_err(db_err)?;
+
+        let task = self.get_work_task(&task_id).await?;
+        let item = self.get_task_item(&item_id).await?;
+        Ok((task, item, false))
+    }
+
     pub async fn has_runnable_item_for_handover(&self, workspace_id: &str) -> TaskFlowResult<bool> {
         let items = self.list_workspace_items(workspace_id).await?;
         let satisfied: HashSet<&str> = items
@@ -2606,17 +2837,19 @@ impl TaskFlowRepo {
             .collect();
 
         Ok(items.iter().any(|item| {
-            matches!(
+            let runnable_status = matches!(
                 item.status,
                 TaskItemStatus::Pending
                     | TaskItemStatus::Ready
                     | TaskItemStatus::Running
-                    | TaskItemStatus::SessionIdle
                     | TaskItemStatus::AwaitingInput
-            ) && item
-                .depends_on
-                .iter()
-                .all(|dep| satisfied.contains(dep.as_str()))
+            ) || (item.status == TaskItemStatus::SessionIdle
+                && item.driver_mode != ExecutionDriverMode::AcpAgent);
+            runnable_status
+                && item
+                    .depends_on
+                    .iter()
+                    .all(|dep| satisfied.contains(dep.as_str()))
         }))
     }
 
@@ -2627,7 +2860,7 @@ impl TaskFlowRepo {
         let row: Option<TaskItemRow> = sqlx::query_as(
             r#"
             SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
-                   name, exec_type, driver_mode, exec_command, quiesce_hook_cmd,
+                   name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                    env_overrides_json, resumable, cross_platform, status, progress_pct,
                    structured_outcome_json, last_error, started_at, updated_at, completed_at
             FROM task_items
@@ -2731,7 +2964,7 @@ impl TaskFlowRepo {
         let item_rows: Vec<TaskItemRow> = sqlx::query_as(
             r#"
             SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
-                   name, exec_type, driver_mode, exec_command, quiesce_hook_cmd,
+                   name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                    env_overrides_json, resumable, cross_platform, status, progress_pct,
                    structured_outcome_json, last_error, started_at, updated_at, completed_at
             FROM task_items
@@ -3546,7 +3779,7 @@ impl TaskFlowRepo {
         let now = now_utc_str();
 
         sqlx::query(
-            "UPDATE task_items SET status = 'READY', updated_at = ? WHERE workspace_id = ? AND status IN ('RUNNING', 'SESSION_IDLE', 'AWAITING_INPUT')",
+            "UPDATE task_items SET status = 'READY', updated_at = ? WHERE workspace_id = ? AND (status IN ('RUNNING', 'AWAITING_INPUT') OR (status = 'SESSION_IDLE' AND driver_mode != 'ACP_AGENT'))",
         )
         .bind(&now)
         .bind(workspace_id)

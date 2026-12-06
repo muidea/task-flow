@@ -1,0 +1,1034 @@
+use crate::git_workspace::resolve_workspace_path_contained;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use taskflow_proto::{AcpPermissionMode, SessionUpdateKind, TaskFlowError, TaskFlowResult};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, Command},
+    sync::{Mutex, RwLock, oneshot},
+};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Default)]
+pub struct AcpServerInitInfo {
+    pub protocol_version: u64,
+    pub server_name: Option<String>,
+    pub server_version: Option<String>,
+    pub load_session: bool,
+    pub resume_session: bool,
+    pub embedded_context: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct AcpNotificationEvent {
+    pub kind: SessionUpdateKind,
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct AcpPermissionPrompt {
+    pub interaction_id: String,
+    pub message: String,
+    pub option_labels: Vec<String>,
+    pub default_option: Option<String>,
+}
+
+pub type PermissionReplyTx = oneshot::Sender<Option<String>>;
+pub type PermissionRequestItem = (
+    AcpPermissionPrompt,
+    Vec<(String, String)>,
+    PermissionReplyTx,
+);
+
+pub struct ActiveTurnBridge {
+    pub permission_mode: AcpPermissionMode,
+    pub allow_always_keys: Arc<Mutex<HashSet<String>>>,
+    pub event_tx: tokio::sync::mpsc::UnboundedSender<AcpNotificationEvent>,
+    pub stderr_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    pub permission_tx: tokio::sync::mpsc::UnboundedSender<PermissionRequestItem>,
+}
+
+// Note: keeping callbacks channel-driven avoids async trait crate overhead.
+type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, Value>>>>>;
+type BridgeSlot = Arc<RwLock<Option<Arc<ActiveTurnBridge>>>>;
+type TerminalMap = Arc<Mutex<HashMap<String, Arc<Mutex<ManagedTerminal>>>>>;
+
+struct ManagedTerminal {
+    child: Child,
+    output: Arc<Mutex<TerminalBuffer>>,
+    exit_code: Option<i32>,
+    signal: Option<String>,
+    exited: bool,
+}
+
+struct TerminalBuffer {
+    bytes: Vec<u8>,
+    max_bytes: usize,
+    truncated: bool,
+}
+
+impl TerminalBuffer {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            max_bytes: max_bytes.clamp(4096, 2 * 1024 * 1024),
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        self.bytes.extend_from_slice(chunk);
+        if self.bytes.len() > self.max_bytes {
+            let drop_len = self.bytes.len() - self.max_bytes;
+            self.bytes.drain(..drop_len);
+            self.truncated = true;
+        }
+    }
+}
+
+pub struct AcpProcessClient {
+    command: String,
+    workspace_dir: PathBuf,
+    writer_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    next_id: AtomicU64,
+    pending: PendingMap,
+    bridge: BridgeSlot,
+    terminals: TerminalMap,
+    child: Arc<Mutex<Option<Child>>>,
+    reader_task: tokio::task::JoinHandle<()>,
+    stderr_task: tokio::task::JoinHandle<()>,
+    writer_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for AcpProcessClient {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+        self.stderr_task.abort();
+        self.writer_task.abort();
+        if let Ok(mut guard) = self.child.try_lock() {
+            if let Some(mut c) = guard.take() {
+                let _ = c.start_kill();
+            }
+        }
+    }
+}
+
+impl AcpProcessClient {
+    pub async fn spawn(
+        command: &str,
+        args: &[String],
+        workspace_dir: &Path,
+        env: &BTreeMap<String, String>,
+    ) -> TaskFlowResult<Self> {
+        let mut cmd = Command::new(command);
+        cmd.args(args)
+            .current_dir(workspace_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+
+        let mut child = cmd.spawn().map_err(|e| {
+            TaskFlowError::Internal(format!("spawn ACP command '{command}' failed: {e}"))
+        })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| TaskFlowError::Internal("ACP child missing stdin".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| TaskFlowError::Internal("ACP child missing stdout".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| TaskFlowError::Internal("ACP child missing stderr".into()))?;
+
+        let (writer_tx, mut writer_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let bridge: BridgeSlot = Arc::new(RwLock::new(None));
+        let terminals: TerminalMap = Arc::new(Mutex::new(HashMap::new()));
+
+        let writer_task = tokio::spawn(async move {
+            let mut stdin = stdin;
+            while let Some(line) = writer_rx.recv().await {
+                if stdin.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+                if stdin.write_all(b"\n").await.is_err() {
+                    break;
+                }
+                let _ = stdin.flush().await;
+            }
+        });
+
+        let stderr_bridge = bridge.clone();
+        let stderr_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(ref b) = *stderr_bridge.read().await {
+                    let _ = b.stderr_tx.send(line);
+                }
+            }
+        });
+
+        let reader_pending = pending.clone();
+        let reader_bridge = bridge.clone();
+        let reader_writer = writer_tx.clone();
+        let reader_ws_dir = workspace_dir.to_path_buf();
+        let reader_env = env.clone();
+        let reader_terms = terminals.clone();
+
+        let reader_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                    if let Some(ref b) = *reader_bridge.read().await {
+                        let _ = b.stderr_tx.send(format!("[acp non-json] {trimmed}"));
+                    }
+                    continue;
+                };
+
+                let method = msg.get("method").and_then(|v| v.as_str());
+                let id_val = msg.get("id").cloned();
+
+                match (method, id_val) {
+                    (None, Some(id)) => {
+                        if let Some(num_id) = id.as_u64() {
+                            if let Some(tx) = reader_pending.lock().await.remove(&num_id) {
+                                if let Some(err) = msg.get("error") {
+                                    let _ = tx.send(Err(err.clone()));
+                                } else {
+                                    let res = msg.get("result").cloned().unwrap_or(Value::Null);
+                                    let _ = tx.send(Ok(res));
+                                }
+                            }
+                        }
+                    }
+                    (Some(m), None) => {
+                        if m == "session/update" {
+                            if let Some(params) = msg.get("params") {
+                                let ev = parse_session_update(params);
+                                if let Some(ref b) = *reader_bridge.read().await {
+                                    let _ = b.event_tx.send(ev);
+                                }
+                            }
+                        }
+                    }
+                    (Some(m), Some(req_id)) => {
+                        let m_owned = m.to_string();
+                        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                        let b_slot = reader_bridge.clone();
+                        let w_tx = reader_writer.clone();
+                        let ws_dir = reader_ws_dir.clone();
+                        let env_map = reader_env.clone();
+                        let terms = reader_terms.clone();
+                        tokio::spawn(async move {
+                            let reply = handle_server_request(
+                                &m_owned, &params, &ws_dir, &env_map, &b_slot, &terms,
+                            )
+                            .await;
+                            let resp_json = match reply {
+                                Ok(result) => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "result": result,
+                                }),
+                                Err((code, message)) => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "error": { "code": code, "message": message },
+                                }),
+                            };
+                            if let Ok(text) = serde_json::to_string(&resp_json) {
+                                let _ = w_tx.send(text);
+                            }
+                        });
+                    }
+                    _ => {}
+                }
+            }
+
+            // Fail any in-flight RPC calls cleanly when stdout reaches EOF.
+            let mut pend = reader_pending.lock().await;
+            for (_, tx) in pend.drain() {
+                let _ = tx.send(Err(json!({
+                    "code": -32000,
+                    "message": "ACP server process exited unexpectedly"
+                })));
+            }
+        });
+
+        Ok(Self {
+            command: command.to_string(),
+            workspace_dir: workspace_dir.to_path_buf(),
+            writer_tx,
+            next_id: AtomicU64::new(1),
+            pending,
+            bridge,
+            terminals,
+            child: Arc::new(Mutex::new(Some(child))),
+            reader_task,
+            stderr_task,
+            writer_task,
+        })
+    }
+
+    pub async fn set_turn_bridge(&self, active: Option<Arc<ActiveTurnBridge>>) {
+        *self.bridge.write().await = active;
+    }
+
+    pub async fn is_alive(&self) -> bool {
+        let mut guard = self.child.lock().await;
+        match guard.as_mut() {
+            Some(c) => matches!(c.try_wait(), Ok(None)),
+            None => false,
+        }
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.child
+            .try_lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|c| c.id()))
+    }
+
+    async fn call(&self, method: &str, params: Value, timeout: Duration) -> TaskFlowResult<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(id, tx);
+
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let text = serde_json::to_string(&payload)
+            .map_err(|e| TaskFlowError::Internal(format!("encode ACP request '{method}': {e}")))?;
+        if self.writer_tx.send(text).is_err() {
+            self.pending.lock().await.remove(&id);
+            return Err(TaskFlowError::Internal(format!(
+                "ACP process '{}' closed stdin before '{method}'",
+                self.command
+            )));
+        }
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(Ok(res))) => Ok(res),
+            Ok(Ok(Err(err_val))) => {
+                let msg = err_val
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| err_val.to_string());
+                Err(TaskFlowError::Internal(format!(
+                    "ACP '{method}' error: {msg}"
+                )))
+            }
+            Ok(Err(_)) => Err(TaskFlowError::Internal(format!(
+                "ACP '{method}' cancelled unexpectedly"
+            ))),
+            Err(_) => {
+                self.pending.lock().await.remove(&id);
+                Err(TaskFlowError::Internal(format!(
+                    "ACP '{method}' timed out after {}s",
+                    timeout.as_secs()
+                )))
+            }
+        }
+    }
+
+    fn notify(&self, method: &str, params: Value) -> TaskFlowResult<()> {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        let text = serde_json::to_string(&payload)
+            .map_err(|e| TaskFlowError::Internal(format!("encode ACP notify '{method}': {e}")))?;
+        self.writer_tx.send(text).map_err(|_| {
+            TaskFlowError::Internal(format!(
+                "ACP '{}' stdin closed for '{method}'",
+                self.command
+            ))
+        })
+    }
+
+    pub async fn initialize(&self) -> TaskFlowResult<AcpServerInitInfo> {
+        let params = json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {
+                "fs": {
+                    "readTextFile": true,
+                    "writeTextFile": true
+                },
+                "terminal": true
+            },
+            "clientInfo": {
+                "name": "taskflow-agent",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        });
+        let res = self
+            .call("initialize", params, Duration::from_secs(15))
+            .await?;
+        Ok(parse_init_info(&res))
+    }
+
+    pub async fn session_new(&self) -> TaskFlowResult<String> {
+        let params = json!({
+            "cwd": self.workspace_dir.to_string_lossy().to_string(),
+            "mcpServers": [],
+        });
+        let res = self
+            .call("session/new", params, Duration::from_secs(30))
+            .await?;
+        extract_session_id(&res).ok_or_else(|| {
+            TaskFlowError::Internal(format!("ACP session/new missing sessionId in {res}"))
+        })
+    }
+
+    pub async fn session_resume_or_load(
+        &self,
+        acp_session_id: &str,
+        prefer_resume: bool,
+        allow_load: bool,
+    ) -> TaskFlowResult<()> {
+        let params = json!({
+            "sessionId": acp_session_id,
+            "cwd": self.workspace_dir.to_string_lossy().to_string(),
+            "mcpServers": [],
+        });
+        if prefer_resume
+            && self
+                .call("session/resume", params.clone(), Duration::from_secs(20))
+                .await
+                .is_ok()
+        {
+            return Ok(());
+        }
+        if allow_load {
+            self.call("session/load", params, Duration::from_secs(20))
+                .await?;
+            return Ok(());
+        }
+        Err(TaskFlowError::Internal(
+            "ACP server does not support session resume/load".into(),
+        ))
+    }
+
+    pub async fn session_prompt(
+        &self,
+        acp_session_id: &str,
+        prompt_text: &str,
+    ) -> TaskFlowResult<String> {
+        let params = json!({
+            "sessionId": acp_session_id,
+            "prompt": [{
+                "type": "text",
+                "text": prompt_text
+            }]
+        });
+        let res = self
+            .call("session/prompt", params, Duration::from_secs(3600))
+            .await?;
+        Ok(res
+            .get("stopReason")
+            .or_else(|| res.get("stop_reason"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("end_turn")
+            .to_string())
+    }
+
+    pub fn session_cancel(&self, acp_session_id: &str) -> TaskFlowResult<()> {
+        self.notify("session/cancel", json!({ "sessionId": acp_session_id }))
+    }
+
+    pub async fn terminate(&self) {
+        self.set_turn_bridge(None).await;
+        let term_handles: Vec<Arc<Mutex<ManagedTerminal>>> = {
+            let mut guard = self.terminals.lock().await;
+            guard.drain().map(|(_, v)| v).collect()
+        };
+        for th in term_handles {
+            let mut tg = th.lock().await;
+            let _ = tg.child.kill().await;
+        }
+        if let Some(mut c) = self.child.lock().await.take() {
+            let _ = c.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), c.wait()).await;
+        }
+    }
+}
+
+/// Runs a quick bounded `initialize` handshake against a candidate ACP command to discover
+/// server metadata and capabilities without keeping the process running.
+pub async fn probe_acp_server(
+    command: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<AcpServerInitInfo, String> {
+    let client = AcpProcessClient::spawn(command, args, cwd, env)
+        .await
+        .map_err(|e| e.to_string())?;
+    let res = tokio::time::timeout(Duration::from_secs(8), client.initialize()).await;
+    client.terminate().await;
+    match res {
+        Ok(Ok(info)) => Ok(info),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("ACP initialize probe timed out".into()),
+    }
+}
+
+fn extract_session_id(val: &Value) -> Option<String> {
+    val.get("sessionId")
+        .or_else(|| val.get("session_id"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+}
+
+fn parse_init_info(val: &Value) -> AcpServerInitInfo {
+    let protocol_version = val
+        .get("protocolVersion")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1);
+    let agent_info = val.get("agentInfo");
+    let server_name = agent_info
+        .and_then(|a| a.get("name"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let server_version = agent_info
+        .and_then(|a| a.get("version"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let caps = val.get("agentCapabilities");
+    let load_session = caps
+        .and_then(|c| c.get("loadSession").or_else(|| c.get("load_session")))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || caps
+            .and_then(|c| c.get("sessionCapabilities"))
+            .and_then(|sc| sc.get("load"))
+            .is_some();
+    let resume_session = caps
+        .and_then(|c| {
+            c.get("sessionCapabilities")
+                .or_else(|| c.get("session_capabilities"))
+        })
+        .and_then(|sc| sc.get("resume"))
+        .is_some();
+    let embedded_context = caps
+        .and_then(|c| c.get("promptCapabilities"))
+        .and_then(|pc| pc.get("embeddedContext"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    AcpServerInitInfo {
+        protocol_version,
+        server_name,
+        server_version,
+        load_session,
+        resume_session,
+        embedded_context,
+    }
+}
+
+fn parse_session_update(params: &Value) -> AcpNotificationEvent {
+    let update = params.get("update").unwrap_or(params);
+    let tag = update
+        .get("sessionUpdate")
+        .or_else(|| update.get("type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let kind = match tag {
+        "agent_thought_chunk" | "thought" => SessionUpdateKind::AgentThoughtChunk,
+        "tool_call" => SessionUpdateKind::ToolCall,
+        "tool_call_update" => SessionUpdateKind::ToolCallUpdate,
+        "plan" => SessionUpdateKind::Plan,
+        _ => SessionUpdateKind::AgentMessageChunk,
+    };
+    AcpNotificationEvent {
+        kind,
+        payload: update.clone(),
+    }
+}
+
+const MAX_ACP_READ_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_MANAGED_TERMINALS: usize = 32;
+
+async fn handle_server_request(
+    method: &str,
+    params: &Value,
+    ws_dir: &Path,
+    ws_env: &BTreeMap<String, String>,
+    bridge_slot: &BridgeSlot,
+    terminals: &TerminalMap,
+) -> Result<Value, (i64, String)> {
+    match method {
+        "fs/read_text_file" => {
+            let raw_path = params
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "missing 'path'".to_string()))?;
+            let (clean, full) = resolve_workspace_path_contained(ws_dir, raw_path)
+                .map_err(|e| (-32001, e.to_string()))?;
+            let meta = tokio::fs::metadata(&full)
+                .await
+                .map_err(|e| (-32001, format!("stat '{clean}' failed: {e}")))?;
+            if meta.len() > MAX_ACP_READ_FILE_BYTES {
+                return Err((-32001, "file exceeds 4 MiB ACP read limit".to_string()));
+            }
+            let text = tokio::fs::read_to_string(&full)
+                .await
+                .map_err(|e| (-32001, format!("read '{clean}' failed: {e}")))?;
+            let start_line = params
+                .get("line")
+                .and_then(|v| v.as_u64())
+                .map(|l| l.saturating_sub(1) as usize)
+                .unwrap_or(0);
+            let limit = params
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|l| l as usize);
+            let content = if start_line > 0 || limit.is_some() {
+                let mut lines: Vec<&str> = text.lines().skip(start_line).collect();
+                if let Some(lim) = limit {
+                    lines.truncate(lim);
+                }
+                lines.join("\n")
+            } else {
+                text
+            };
+            Ok(json!({ "content": content }))
+        }
+        "fs/write_text_file" => {
+            let raw_path = params
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "missing 'path'".to_string()))?;
+            let content = params
+                .get("content")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "missing 'content'".to_string()))?;
+            let (clean, full) = resolve_workspace_path_contained(ws_dir, raw_path)
+                .map_err(|e| (-32001, e.to_string()))?;
+            if clean == ".taskflow" || clean.starts_with(".taskflow/") {
+                return Err((
+                    -32001,
+                    "writing to '.taskflow' control metadata is not permitted".to_string(),
+                ));
+            }
+            if let Some(parent) = full.parent() {
+                let canon_root = std::fs::canonicalize(ws_dir)
+                    .map_err(|e| (-32001, format!("canonicalize root: {e}")))?;
+                // Verify the deepest existing ancestor stays inside canon_root before mkdir.
+                let mut existing = Some(parent);
+                while let Some(cur) = existing {
+                    if cur.exists() {
+                        let canon_anc = std::fs::canonicalize(cur).map_err(|e| {
+                            (-32001, format!("canonicalize parent for '{clean}': {e}"))
+                        })?;
+                        if !canon_anc.starts_with(&canon_root) {
+                            return Err((-32001, format!("path '{clean}' escapes workspace root")));
+                        }
+                        break;
+                    }
+                    existing = cur.parent();
+                }
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .map_err(|e| (-32001, format!("mkdir parent for '{clean}': {e}")))?;
+                let canon_parent = std::fs::canonicalize(parent)
+                    .map_err(|e| (-32001, format!("canonicalize parent for '{clean}': {e}")))?;
+                if !canon_parent.starts_with(&canon_root) {
+                    return Err((-32001, format!("path '{clean}' escapes workspace root")));
+                }
+            }
+            tokio::fs::write(&full, content.as_bytes())
+                .await
+                .map_err(|e| (-32001, format!("write '{clean}' failed: {e}")))?;
+            Ok(json!({}))
+        }
+        "terminal/create" => {
+            let command = params
+                .get("command")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "missing 'command'".to_string()))?;
+            let args: Vec<String> = params
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let cwd = if let Some(raw_cwd) = params.get("cwd").and_then(|v| v.as_str()) {
+                let t = raw_cwd.trim();
+                if t.is_empty() || t == "." {
+                    ws_dir.to_path_buf()
+                } else {
+                    let canon_ws = std::fs::canonicalize(ws_dir)
+                        .map_err(|e| (-32001, format!("workspace unavailable: {e}")))?;
+                    let canon_target = std::fs::canonicalize(Path::new(t)).ok();
+                    if canon_target.as_ref() == Some(&canon_ws) {
+                        canon_ws
+                    } else {
+                        let (_, resolved) = resolve_workspace_path_contained(ws_dir, t)
+                            .map_err(|e| (-32001, e.to_string()))?;
+                        resolved
+                    }
+                }
+            } else {
+                ws_dir.to_path_buf()
+            };
+            let byte_limit = params
+                .get("outputByteLimit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(512 * 1024) as usize;
+
+            let mut cmd = if args.is_empty() {
+                #[cfg(windows)]
+                {
+                    let mut c = Command::new("cmd");
+                    c.args(["/C", command]);
+                    c
+                }
+                #[cfg(not(windows))]
+                {
+                    let mut c = Command::new("sh");
+                    c.args(["-c", command]);
+                    c
+                }
+            } else {
+                let mut c = Command::new(command);
+                c.args(&args);
+                c
+            };
+            cmd.current_dir(&cwd)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            for (k, v) in ws_env {
+                cmd.env(k, v);
+            }
+            if let Some(arr) = params.get("env").and_then(|v| v.as_array()) {
+                for entry in arr {
+                    if let (Some(k), Some(v)) = (
+                        entry.get("name").and_then(|x| x.as_str()),
+                        entry.get("value").and_then(|x| x.as_str()),
+                    ) {
+                        cmd.env(k, v);
+                    }
+                }
+            }
+
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| (-32001, format!("terminal spawn failed: {e}")))?;
+            let out_buf = Arc::new(Mutex::new(TerminalBuffer::new(byte_limit)));
+            if let Some(mut stdout) = child.stdout.take() {
+                let buf = out_buf.clone();
+                tokio::spawn(async move {
+                    use tokio::io::AsyncReadExt;
+                    let mut chunk = [0u8; 4096];
+                    while let Ok(n) = stdout.read(&mut chunk).await {
+                        if n == 0 {
+                            break;
+                        }
+                        buf.lock().await.push(&chunk[..n]);
+                    }
+                });
+            }
+            if let Some(mut stderr) = child.stderr.take() {
+                let buf = out_buf.clone();
+                tokio::spawn(async move {
+                    use tokio::io::AsyncReadExt;
+                    let mut chunk = [0u8; 4096];
+                    while let Ok(n) = stderr.read(&mut chunk).await {
+                        if n == 0 {
+                            break;
+                        }
+                        buf.lock().await.push(&chunk[..n]);
+                    }
+                });
+            }
+
+            {
+                let mut map = terminals.lock().await;
+                if map.len() >= MAX_MANAGED_TERMINALS / 2 {
+                    map.retain(|_, th| {
+                        if let Ok(mut tg) = th.try_lock() {
+                            poll_terminal_exit(&mut tg);
+                            !tg.exited
+                        } else {
+                            true
+                        }
+                    });
+                }
+                if map.len() >= MAX_MANAGED_TERMINALS {
+                    drop(map);
+                    let _ = child.kill().await;
+                    return Err((-32001, "too many active ACP terminals".to_string()));
+                }
+            }
+
+            let term_id = format!("term_{}", &Uuid::new_v4().simple().to_string()[..10]);
+            terminals.lock().await.insert(
+                term_id.clone(),
+                Arc::new(Mutex::new(ManagedTerminal {
+                    child,
+                    output: out_buf,
+                    exit_code: None,
+                    signal: None,
+                    exited: false,
+                })),
+            );
+            Ok(json!({ "terminalId": term_id }))
+        }
+        "terminal/output" => {
+            let term_id = params
+                .get("terminalId")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "missing 'terminalId'".to_string()))?;
+            let handle = terminals
+                .lock()
+                .await
+                .get(term_id)
+                .cloned()
+                .ok_or((-32002, format!("terminal '{term_id}' not found")))?;
+            let mut tg = handle.lock().await;
+            poll_terminal_exit(&mut tg);
+            let buf = tg.output.lock().await;
+            let text = String::from_utf8_lossy(&buf.bytes).to_string();
+            let truncated = buf.truncated;
+            let exit_status = if tg.exited {
+                Some(json!({ "exitCode": tg.exit_code, "signal": tg.signal }))
+            } else {
+                None
+            };
+            Ok(json!({
+                "output": text,
+                "truncated": truncated,
+                "exitStatus": exit_status
+            }))
+        }
+        "terminal/wait_for_exit" => {
+            let term_id = params
+                .get("terminalId")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "missing 'terminalId'".to_string()))?;
+            let handle = terminals
+                .lock()
+                .await
+                .get(term_id)
+                .cloned()
+                .ok_or((-32002, format!("terminal '{term_id}' not found")))?;
+            let mut tg = handle.lock().await;
+            if !tg.exited {
+                if let Ok(st) = tg.child.wait().await {
+                    tg.exited = true;
+                    tg.exit_code = st.code();
+                }
+            }
+            Ok(json!({ "exitCode": tg.exit_code, "signal": tg.signal }))
+        }
+        "terminal/kill" => {
+            let term_id = params
+                .get("terminalId")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "missing 'terminalId'".to_string()))?;
+            if let Some(handle) = terminals.lock().await.get(term_id).cloned() {
+                let mut tg = handle.lock().await;
+                let _ = tg.child.kill().await;
+            }
+            Ok(json!({}))
+        }
+        "terminal/release" => {
+            let term_id = params
+                .get("terminalId")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "missing 'terminalId'".to_string()))?;
+            if let Some(handle) = terminals.lock().await.remove(term_id) {
+                let mut tg = handle.lock().await;
+                if !tg.exited {
+                    let _ = tg.child.kill().await;
+                }
+            }
+            Ok(json!({}))
+        }
+        "session/request_permission" => {
+            handle_permission_request(params, ws_dir, bridge_slot).await
+        }
+        other => Err((-32601, format!("unsupported ACP client method '{other}'"))),
+    }
+}
+
+fn poll_terminal_exit(tg: &mut ManagedTerminal) {
+    if tg.exited {
+        return;
+    }
+    if let Ok(Some(st)) = tg.child.try_wait() {
+        tg.exited = true;
+        tg.exit_code = st.code();
+    }
+}
+
+async fn handle_permission_request(
+    params: &Value,
+    ws_dir: &Path,
+    bridge_slot: &BridgeSlot,
+) -> Result<Value, (i64, String)> {
+    let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
+    let kind_str = tool_call
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("other");
+    let title = tool_call
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Tool Execution");
+
+    let mut options: Vec<(String, String, String)> = Vec::new(); // (id, name, kind)
+    if let Some(arr) = params.get("options").and_then(|v| v.as_array()) {
+        for opt in arr {
+            if let Some(id) = opt.get("optionId").and_then(|v| v.as_str()) {
+                let name = opt
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(id)
+                    .to_string();
+                let okind = opt
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                options.push((id.to_string(), name, okind));
+            }
+        }
+    }
+
+    // 1) Strictly reject any tool call targeting a path outside workspace_dir or `.git`.
+    if let Some(locs) = tool_call.get("locations").and_then(|v| v.as_array()) {
+        for loc in locs {
+            if let Some(path) = loc.get("path").and_then(|v| v.as_str()) {
+                if resolve_workspace_path_contained(ws_dir, path).is_err() {
+                    let reject_opt = options
+                        .iter()
+                        .find(|(_, _, k)| k.starts_with("reject"))
+                        .map(|(id, _, _)| id.clone());
+                    return Ok(match reject_opt {
+                        Some(id) => json!({ "outcome": { "outcome": "selected", "optionId": id } }),
+                        None => json!({ "outcome": { "outcome": "cancelled" } }),
+                    });
+                }
+            }
+        }
+    }
+
+    let allow_once_id = options
+        .iter()
+        .find(|(_, _, k)| k == "allow_once" || k.starts_with("allow"))
+        .or_else(|| options.first())
+        .map(|(id, _, _)| id.clone());
+    let allow_always_id = options
+        .iter()
+        .find(|(_, _, k)| k == "allow_always")
+        .map(|(id, _, _)| id.clone());
+
+    let Some(bridge) = bridge_slot.read().await.clone() else {
+        return Ok(json!({ "outcome": { "outcome": "cancelled" } }));
+    };
+
+    let cache_key = format!("{}:{}", kind_str.to_lowercase(), title);
+    let already_allowed_always = bridge.allow_always_keys.lock().await.contains(&cache_key);
+    let is_readonly_kind = matches!(
+        kind_str.to_ascii_lowercase().as_str(),
+        "read" | "search" | "think" | "fetch"
+    );
+
+    let auto_approve = already_allowed_always
+        || match bridge.permission_mode {
+            AcpPermissionMode::AutoInWorkspace => true,
+            AcpPermissionMode::ApproveWrites => is_readonly_kind,
+            AcpPermissionMode::ApproveAll => false,
+        };
+
+    if auto_approve {
+        let chosen = if already_allowed_always {
+            allow_always_id.or(allow_once_id)
+        } else {
+            allow_once_id
+        };
+        return Ok(match chosen {
+            Some(id) => json!({ "outcome": { "outcome": "selected", "optionId": id } }),
+            None => json!({ "outcome": { "outcome": "cancelled" } }),
+        });
+    }
+
+    // Delegate interactive approval via TaskFlow PendingInteraction bridge.
+    if options.is_empty() {
+        return Ok(json!({ "outcome": { "outcome": "cancelled" } }));
+    }
+    let interaction_id = format!("PERM-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    let label_pairs: Vec<(String, String)> = options
+        .iter()
+        .map(|(id, name, _)| (name.clone(), id.clone()))
+        .collect();
+    let option_labels: Vec<String> = label_pairs.iter().map(|(l, _)| l.clone()).collect();
+    let default_option = options
+        .iter()
+        .find(|(_, _, k)| k.starts_with("allow"))
+        .map(|(_, name, _)| name.clone());
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let prompt = AcpPermissionPrompt {
+        interaction_id,
+        message: format!("ACP 请求工具权限 [{kind_str}]: {title}"),
+        option_labels,
+        default_option,
+    };
+    if bridge
+        .permission_tx
+        .send((prompt, label_pairs.clone(), reply_tx))
+        .is_err()
+    {
+        return Ok(json!({ "outcome": { "outcome": "cancelled" } }));
+    }
+
+    match reply_rx.await {
+        Ok(Some(chosen_label)) => {
+            if let Some((opt_id, _, opt_kind)) = options
+                .iter()
+                .find(|(id, name, _)| *name == chosen_label || *id == chosen_label)
+            {
+                if opt_kind == "allow_always" {
+                    bridge.allow_always_keys.lock().await.insert(cache_key);
+                }
+                Ok(json!({ "outcome": { "outcome": "selected", "optionId": opt_id } }))
+            } else {
+                Ok(json!({ "outcome": { "outcome": "cancelled" } }))
+            }
+        }
+        _ => Ok(json!({ "outcome": { "outcome": "cancelled" } })),
+    }
+}

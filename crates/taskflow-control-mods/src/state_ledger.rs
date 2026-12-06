@@ -414,35 +414,17 @@ impl SerialHandler for StateLedgerHandler {
                             if !ep.starts_with("sim://")
                                 && node_view.node.health_status != NodeHealthStatus::Unreachable
                             {
-                                let (repo_url, base_ref, scoped_tok) = match &updated.git_source {
-                                    GitRepoSource::BuiltinManaged { base_ref } => {
-                                        if let Some(ref gh) = self.git_handle {
-                                            if let Ok(gl) = gh.acquire() {
-                                                let url = gl.resolve_git_repo_url(
-                                                    &updated.workspace_id,
-                                                    self.config.control_advertise_url.as_deref(),
-                                                    &ep,
-                                                );
-                                                let tok = gl
-                                                    .issue_scoped_token(
-                                                        &updated.workspace_id,
-                                                        node_id,
-                                                        updated.current_epoch,
-                                                        Some(600),
-                                                    )
-                                                    .await;
-                                                (Some(url), base_ref.clone(), Some(tok))
-                                            } else {
-                                                (None, base_ref.clone(), None)
-                                            }
-                                        } else {
-                                            (None, base_ref.clone(), None)
-                                        }
-                                    }
-                                    GitRepoSource::External {
-                                        repo_url, base_ref, ..
-                                    } => (Some(repo_url.clone()), base_ref.clone(), None),
-                                };
+                                let (repo_url, base_ref, scoped_tok) =
+                                    resolve_git_activation_source_async(
+                                        self.git_handle.as_ref(),
+                                        &updated.git_source,
+                                        &updated.workspace_id,
+                                        node_id,
+                                        updated.current_epoch,
+                                        self.config.control_advertise_url.as_deref(),
+                                        &ep,
+                                    )
+                                    .await;
                                 let rpc_req = AgentWorkspaceActionRequest {
                                     epoch: updated.current_epoch,
                                     instance_token: updated
@@ -451,12 +433,15 @@ impl SerialHandler for StateLedgerHandler {
                                         .unwrap_or_default(),
                                     action: msg.req.action,
                                     retention_policy: Some(updated.retention_policy.clone()),
-                                    git_repo_url: repo_url.clone(),
+                                    git_repo_url: (!repo_url.is_empty())
+                                        .then_some(repo_url.clone()),
                                     scoped_git_token: scoped_tok.clone(),
                                 };
                                 let http = self.http.clone();
                                 let repo_handle = self.repo_handle.clone();
+                                let git_handle = self.git_handle.clone();
                                 let cluster_token = self.config.cluster_token.clone();
+                                let advertise_url = self.config.control_advertise_url.clone();
                                 let ws_id = updated.workspace_id.clone();
                                 let action = msg.req.action;
                                 let _ = self.tasks.spawn(move |_cancel| async move {
@@ -476,8 +461,10 @@ impl SerialHandler for StateLedgerHandler {
                                             ) {
                                                 dispatch_next_runnable_item(
                                                     &repo_handle,
+                                                    git_handle.as_ref(),
                                                     &http,
                                                     &cluster_token,
+                                                    advertise_url.as_deref(),
                                                     &ws_id,
                                                 )
                                                 .await;
@@ -497,7 +484,7 @@ impl SerialHandler for StateLedgerHandler {
                                                 &cluster_token,
                                                 &ep,
                                                 &ws_id,
-                                                repo_url.unwrap_or_default(),
+                                                repo_url,
                                                 base_ref,
                                                 scoped_tok,
                                             )
@@ -597,7 +584,10 @@ impl SerialHandler for StateLedgerHandler {
                                         };
                                         let http = self.http.clone();
                                         let repo_handle = self.repo_handle.clone();
+                                        let git_handle = self.git_handle.clone();
                                         let cluster_token = self.config.cluster_token.clone();
+                                        let advertise_url =
+                                            self.config.control_advertise_url.clone();
                                         let ws_id = ws.workspace_id.clone();
                                         let is_skip = msg.req.action == TaskItemAction::Skip;
                                         let _ = self.tasks.spawn(move |_cancel| async move {
@@ -614,8 +604,10 @@ impl SerialHandler for StateLedgerHandler {
                                             if is_skip {
                                                 dispatch_next_runnable_item(
                                                     &repo_handle,
+                                                    git_handle.as_ref(),
                                                     &http,
                                                     &cluster_token,
+                                                    advertise_url.as_deref(),
                                                     &ws_id,
                                                 )
                                                 .await;
@@ -629,14 +621,18 @@ impl SerialHandler for StateLedgerHandler {
                             || ws.status == WorkspaceStatus::Idle
                         {
                             let repo_handle = self.repo_handle.clone();
+                            let git_handle = self.git_handle.clone();
                             let http = self.http.clone();
                             let cluster_token = self.config.cluster_token.clone();
+                            let advertise_url = self.config.control_advertise_url.clone();
                             let ws_id = ws.workspace_id.clone();
                             let _ = self.tasks.spawn(move |_cancel| async move {
                                 dispatch_next_runnable_item(
                                     &repo_handle,
+                                    git_handle.as_ref(),
                                     &http,
                                     &cluster_token,
+                                    advertise_url.as_deref(),
                                     &ws_id,
                                 )
                                 .await;
@@ -668,12 +664,21 @@ impl SerialHandler for StateLedgerHandler {
                     .await;
                 if res.is_ok() && item_done {
                     let repo_handle = self.repo_handle.clone();
+                    let git_handle = self.git_handle.clone();
                     let http = self.http.clone();
                     let cluster_token = self.config.cluster_token.clone();
+                    let advertise_url = self.config.control_advertise_url.clone();
                     let ws_id = msg.workspace_id.clone();
                     let _ = self.tasks.spawn(move |_cancel| async move {
-                        dispatch_next_runnable_item(&repo_handle, &http, &cluster_token, &ws_id)
-                            .await;
+                        dispatch_next_runnable_item(
+                            &repo_handle,
+                            git_handle.as_ref(),
+                            &http,
+                            &cluster_token,
+                            advertise_url.as_deref(),
+                            &ws_id,
+                        )
+                        .await;
                         Ok(())
                     });
                 }
@@ -738,11 +743,21 @@ impl SerialHandler for StateLedgerHandler {
             CONTROL_WORKSPACES_DISPATCH_NEXT => {
                 let msg = extract_payload::<WorkspaceDispatchNextMsg>(&message)?;
                 let repo_handle = self.repo_handle.clone();
+                let git_handle = self.git_handle.clone();
                 let http = self.http.clone();
                 let cluster_token = self.config.cluster_token.clone();
+                let advertise_url = self.config.control_advertise_url.clone();
                 let ws_id = msg.workspace_id.clone();
                 let _ = self.tasks.spawn(move |_cancel| async move {
-                    dispatch_next_runnable_item(&repo_handle, &http, &cluster_token, &ws_id).await;
+                    dispatch_next_runnable_item(
+                        &repo_handle,
+                        git_handle.as_ref(),
+                        &http,
+                        &cluster_token,
+                        advertise_url.as_deref(),
+                        &ws_id,
+                    )
+                    .await;
                     Ok(())
                 });
                 reply_result(Ok(serde_json::json!({ "dispatched": true })))
@@ -764,10 +779,44 @@ impl SerialHandler for StateLedgerHandler {
     }
 }
 
+async fn resolve_git_activation_source_async(
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    git_source: &GitRepoSource,
+    workspace_id: &str,
+    node_id: &str,
+    epoch: i64,
+    control_advertise_url: Option<&str>,
+    agent_endpoint: &str,
+) -> (String, String, Option<String>) {
+    match git_source {
+        GitRepoSource::BuiltinManaged { base_ref } => {
+            if let Some(gh) = git_handle {
+                if let Ok(gl) = gh.acquire() {
+                    let url = gl.resolve_git_repo_url(
+                        workspace_id,
+                        control_advertise_url,
+                        agent_endpoint,
+                    );
+                    let tok = gl
+                        .issue_scoped_token(workspace_id, node_id, epoch, Some(600))
+                        .await;
+                    return (url, base_ref.clone(), Some(tok));
+                }
+            }
+            (String::new(), base_ref.clone(), None)
+        }
+        GitRepoSource::External {
+            repo_url, base_ref, ..
+        } => (repo_url.clone(), base_ref.clone(), None),
+    }
+}
+
 async fn dispatch_next_runnable_item(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
     http: &reqwest::Client,
     cluster_token: &str,
+    control_advertise_url: Option<&str>,
     workspace_id: &str,
 ) {
     let Ok(lease) = repo_handle.acquire() else {
@@ -788,7 +837,7 @@ async fn dispatch_next_runnable_item(
     let Ok(node) = lease.get_node(node_id).await else {
         return;
     };
-    let ep = node.node.endpoint.trim_end_matches('/');
+    let ep = node.node.endpoint.trim_end_matches('/').to_string();
     if ep.starts_with("sim://") || node.node.health_status != NodeHealthStatus::Healthy {
         return;
     }
@@ -803,12 +852,47 @@ async fn dispatch_next_runnable_item(
     if !cluster_token.trim().is_empty() {
         builder = builder.header("X-TaskFlow-Cluster-Token", cluster_token.trim());
     }
-    if let Err(err) = send_ok(builder, &url).await {
-        tracing::warn!(
-            workspace_id = %workspace_id,
-            error = %err,
-            "failed dispatching next runnable TaskItem to agent"
-        );
+    match builder.send().await {
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+            let (repo_url, base_ref, scoped_tok) = resolve_git_activation_source_async(
+                git_handle,
+                &ws.git_source,
+                workspace_id,
+                node_id,
+                ws.current_epoch,
+                control_advertise_url,
+                &ep,
+            )
+            .await;
+            reactivate_fenced_workspace(
+                repo_handle,
+                http,
+                cluster_token,
+                &ep,
+                workspace_id,
+                repo_url,
+                base_ref,
+                scoped_tok,
+            )
+            .await;
+        }
+        Ok(resp) => {
+            let st = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            tracing::warn!(
+                workspace_id = %workspace_id,
+                error = %format!("{url} returned {st}: {body}"),
+                "failed dispatching next runnable TaskItem to agent"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                workspace_id = %workspace_id,
+                error = %err,
+                "failed dispatching next runnable TaskItem to agent"
+            );
+        }
     }
 }
 

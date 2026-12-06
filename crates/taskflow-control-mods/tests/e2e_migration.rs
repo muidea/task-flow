@@ -177,6 +177,27 @@ async fn start_agent(
     control_url: &str,
     cluster_token: Option<&str>,
 ) -> (ApplicationHandle, String) {
+    start_agent_with_acp(
+        node_id,
+        workspace_root,
+        scratch_root,
+        control_url,
+        cluster_token,
+        false,
+        "",
+    )
+    .await
+}
+
+async fn start_agent_with_acp(
+    node_id: &str,
+    workspace_root: &Path,
+    scratch_root: &Path,
+    control_url: &str,
+    cluster_token: Option<&str>,
+    auto_detect_acp_agents: bool,
+    agent_profiles_toml: &str,
+) -> (ApplicationHandle, String) {
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = probe.local_addr().unwrap().port();
     drop(probe);
@@ -202,7 +223,9 @@ enabled = true
 node_id = "{node_id}"
 control_url = "{control_url}"
 safepoint_interval_secs = 2
+auto_detect_acp_agents = {auto_detect_acp_agents}
 {cls_line}
+{agent_profiles_toml}
 
 [modules.heartbeat-reporter]
 enabled = true
@@ -476,6 +499,7 @@ async fn e2e_v2_workspace_sanitizer_sse_live_migration_and_bounce_back_gc() {
             name: "Generate report & emit telemetry".to_string(),
             exec_type: "PROCESS".to_string(),
             driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
             exec_command: cmd.to_string(),
             quiesce_hook_cmd: None,
             env_overrides: Default::default(),
@@ -812,6 +836,7 @@ print("IPC item finished cleanly", flush=True)
             name: "IPC Producer Item".to_string(),
             exec_type: "PROCESS".to_string(),
             driver_mode: ExecutionDriverMode::StructuredIpc,
+            driver_config: None,
             exec_command: format!("python3 '{}'", script_path.display()),
             quiesce_hook_cmd: None,
             env_overrides: Default::default(),
@@ -1107,6 +1132,7 @@ async fn e2e_v2_cold_takeover_fencing_node_busy_and_auth_tokens() {
             name: "Long Session".to_string(),
             exec_type: "PROCESS".to_string(),
             driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
             exec_command: "printf 'running-on-host\\n' > marker.txt && sleep 30".to_string(),
             quiesce_hook_cmd: None,
             env_overrides: Default::default(),
@@ -1455,6 +1481,7 @@ time.sleep(30)
             name: "Idle-Dispatched IPC Item With Quiesce Hook".to_string(),
             exec_type: "PROCESS".to_string(),
             driver_mode: ExecutionDriverMode::StructuredIpc,
+            driver_config: None,
             exec_command: format!("python3 '{}'", ipc_script.display()),
             quiesce_hook_cmd: Some(
                 "sh -c 'sleep 1 && mkdir -p out && echo quiesce_hook_ok > out/quiesce_hook.txt'"
@@ -1737,6 +1764,7 @@ async fn e2e_supplemental_seed_files_create_mutate_delete_and_dispatch() {
             name: "Consume seed md".to_string(),
             exec_type: "PROCESS".to_string(),
             driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
             exec_command: cmd.to_string(),
             quiesce_hook_cmd: None,
             env_overrides: Default::default(),
@@ -1912,6 +1940,7 @@ async fn e2e_fixed_work_dir_tmp_artifacts_and_running_status_sync() {
             name: "Item 1: Write tmp & artifacts".to_string(),
             exec_type: "PROCESS".to_string(),
             driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
             exec_command: "set -eu; case \"$TASKFLOW_WORKSPACE_DIR\" in */workspaces/custom-proj) ;; *) exit 11;; esac; test -d \"$TASKFLOW_TMP_DIR\"; test -d \"$TASKFLOW_ARTIFACTS_DIR\"; printf 'node-a-cache\\n' > \"$TASKFLOW_TMP_DIR/local.cache\"; printf 'artifact-v1\\n' > \"$TASKFLOW_ARTIFACTS_DIR/report.txt\"; sleep 2".to_string(),
             quiesce_hook_cmd: None,
             env_overrides: Default::default(),
@@ -1938,6 +1967,7 @@ async fn e2e_fixed_work_dir_tmp_artifacts_and_running_status_sync() {
             name: "Item 2: Verify tmp on A then migrate to B".to_string(),
             exec_type: "PROCESS".to_string(),
             driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
             exec_command: "set -eu; grep -q 'artifact-v1' artifacts/report.txt; if [ \"$TASKFLOW_EPOCH\" = \"1\" ]; then grep -q 'node-a-cache' \"$TASKFLOW_TMP_DIR/local.cache\"; printf 'EPOCH1_ITEM2_READY\\n'; sleep 20; else test ! -e \"$TASKFLOW_TMP_DIR/local.cache\"; grep -q 'artifact-v1' \"$TASKFLOW_ARTIFACTS_DIR/report.txt\"; printf 'artifact-v2\\n' > \"$TASKFLOW_ARTIFACTS_DIR/final.txt\"; fi".to_string(),
             quiesce_hook_cmd: None,
             env_overrides: Default::default(),
@@ -2217,6 +2247,7 @@ async fn e2e_readonly_workspace_file_explorer_live_and_git_snapshot() {
             name: "Emit files".to_string(),
             exec_type: "PROCESS".to_string(),
             driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
             exec_command: "set -eu; printf '# Summary\\nOK\\n' > \"$TASKFLOW_ARTIFACTS_DIR/summary.md\"; printf '# 中文报告\\n内容正常\\n' > \"$TASKFLOW_ARTIFACTS_DIR/对账报告.md\"; printf '\\000\\001\\002\\377BIN' > \"$TASKFLOW_ARTIFACTS_DIR/payload.bin\"; printf 'LOG_HEAD\\n' > \"$TASKFLOW_TMP_DIR/run.log\"; i=0; while [ \"$i\" -lt 120 ]; do printf 'line-%03d-padding-data-0123456789\\n' \"$i\" >> \"$TASKFLOW_TMP_DIR/run.log\"; i=$((i+1)); done; printf 'LOG_TAIL_OK\\n' >> \"$TASKFLOW_TMP_DIR/run.log\"".to_string(),
             quiesce_hook_cmd: None,
             env_overrides: Default::default(),
@@ -2514,6 +2545,7 @@ async fn e2e_paused_and_completed_workspace_input_and_migration_guards() {
             name: "Quick Step".to_string(),
             exec_type: "PROCESS".to_string(),
             driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
             exec_command: "echo done > artifacts/out.txt".to_string(),
             quiesce_hook_cmd: None,
             env_overrides: Default::default(),
@@ -2655,6 +2687,7 @@ async fn e2e_paused_and_completed_workspace_input_and_migration_guards() {
             name: "Pause & Migrate Step".to_string(),
             exec_type: "PROCESS".to_string(),
             driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
             exec_command: "sleep 15".to_string(),
             quiesce_hook_cmd: None,
             env_overrides: Default::default(),
@@ -2873,6 +2906,7 @@ async fn e2e_paused_and_completed_workspace_input_and_migration_guards() {
             name: "Resumable Short Step".to_string(),
             exec_type: "PROCESS".to_string(),
             driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
             exec_command: "sleep 2 && echo resumed_ok > artifacts/resumed.txt".to_string(),
             quiesce_hook_cmd: None,
             env_overrides: Default::default(),
@@ -3081,6 +3115,639 @@ async fn e2e_paused_and_completed_workspace_input_and_migration_guards() {
 
     let _ = agent_b.shutdown_checked(ShutdownOptions::default()).await;
     let _ = agent_a2.shutdown_checked(ShutdownOptions::default()).await;
+    let _ = ctrl_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_acp_persistent_session_multi_turn_cross_item_and_migration() {
+    use taskflow_proto::{
+        ClusterAgentProfilesResponse, SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse,
+        WorkspaceSessionHistoryResponse,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let ctrl_root = tmp.path().join("control");
+    let ws_a = tmp.path().join("ws-a");
+    let scratch_a = tmp.path().join("scratch-a");
+    let ws_b = tmp.path().join("ws-b");
+    let scratch_b = tmp.path().join("scratch-b");
+    std::fs::create_dir_all(&ws_a).unwrap();
+    std::fs::create_dir_all(&scratch_a).unwrap();
+    std::fs::create_dir_all(&ws_b).unwrap();
+    std::fs::create_dir_all(&scratch_b).unwrap();
+
+    let mock_script = tmp.path().join("mock_acp_e2e.py");
+    std::fs::write(
+        &mock_script,
+        r#"import json, os, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def read_msg():
+    line = sys.stdin.readline()
+    return json.loads(line) if line else None
+
+next_cid = 100
+def rpc_client(method, params):
+    global next_cid
+    cid = next_cid
+    next_cid += 1
+    send({"jsonrpc": "2.0", "id": cid, "method": method, "params": params})
+    while True:
+        msg = read_msg()
+        if msg is None:
+            raise RuntimeError("EOF")
+        if msg.get("id") == cid:
+            return msg
+
+node_id = os.environ.get("MOCK_ACP_NODE", "unknown")
+pid = os.getpid()
+sess_seq = 0
+sessions = {}
+
+for raw in iter(sys.stdin.readline, ""):
+    raw = raw.strip()
+    if not raw:
+        continue
+    req = json.loads(raw)
+    method = req.get("method")
+    rid = req.get("id")
+    params = req.get("params", {})
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "mock-acp-e2e", "version": "1.0.0"},
+                "agentCapabilities": {
+                    "loadSession": False,
+                    "promptCapabilities": {"embeddedContext": True}
+                }
+            }
+        })
+    elif method == "session/new":
+        sess_seq += 1
+        sid = f"mock-acp-{node_id}-{pid}-{sess_seq}"
+        sessions[sid] = {"turns": 0}
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        st = sessions.setdefault(sid, {"turns": 0})
+        st["turns"] += 1
+        tnum = st["turns"]
+        prompt_items = params.get("prompt", [])
+        text = prompt_items[0].get("text", "") if prompt_items else ""
+        has_resume = "[TaskFlow Migrated Session Resume Context]" in text
+        msg_text = f"node={node_id} pid={pid} sid={sid} mem_turn={tnum} has_resume={has_resume} prompt={text}"
+        w_res = rpc_client("fs/write_text_file", {
+            "sessionId": sid,
+            "path": f"artifacts/acp_turn_{pid}_{tnum}.txt",
+            "content": msg_text,
+        })
+        assert "result" in w_res, w_res
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": msg_text}}
+            }
+        })
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#,
+    )
+    .unwrap();
+
+    let script_toml_path = toml_path(&mock_script);
+    let profiles_a = format!(
+        r#"
+[[modules.session-supervisor.config.agent_profiles]]
+id = "mock-acp"
+name = "Mock ACP Agent"
+command = "python3"
+args = ["-u", "{script_toml_path}"]
+default_permission_mode = "AUTO_IN_WORKSPACE"
+[modules.session-supervisor.config.agent_profiles.env]
+MOCK_ACP_NODE = "node-a"
+"#
+    );
+    let profiles_b = format!(
+        r#"
+[[modules.session-supervisor.config.agent_profiles]]
+id = "mock-acp"
+name = "Mock ACP Agent"
+command = "python3"
+args = ["-u", "{script_toml_path}"]
+default_permission_mode = "AUTO_IN_WORKSPACE"
+[modules.session-supervisor.config.agent_profiles.env]
+MOCK_ACP_NODE = "node-b"
+"#
+    );
+
+    let admin_tok = "acp-e2e-admin";
+    let (ctrl_handle, ctrl_url) = start_control(&ctrl_root, Some(admin_tok), None).await;
+    let (agent_a, _url_a) = start_agent_with_acp(
+        "node-a",
+        &ws_a,
+        &scratch_a,
+        &ctrl_url,
+        None,
+        false,
+        &profiles_a,
+    )
+    .await;
+    let (agent_b, _url_b) = start_agent_with_acp(
+        "node-b",
+        &ws_b,
+        &scratch_b,
+        &ctrl_url,
+        None,
+        false,
+        &profiles_b,
+    )
+    .await;
+
+    let client = no_proxy_client();
+    wait_nodes_healthy(&client, &ctrl_url, Some(admin_tok), &["node-a", "node-b"]).await;
+
+    // 1) Verify GET /api/v1/agent-profiles aggregates both nodes.
+    let prof_resp: ClusterAgentProfilesResponse = client
+        .get(format!("{ctrl_url}/api/v1/agent-profiles"))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mock_prof = prof_resp
+        .profiles
+        .iter()
+        .find(|p| p.profile.id == "mock-acp")
+        .expect("mock-acp profile should be registered");
+    assert!(mock_prof.profile.available);
+    assert!(mock_prof.node_ids.contains(&"node-a".to_string()));
+    assert!(mock_prof.node_ids.contains(&"node-b".to_string()));
+
+    // 2) Create workspace
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(admin_tok)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "ACP Persistent Session WS".into(),
+            owner_group: "dev".into(),
+            common_goal: "Verify multi-turn and migration".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            assigned_node_id: None,
+            work_dir: Some("acp-proj".into()),
+            seed_files: vec![],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 3) Turn 1 via POST /turns -> SESSION_IDLE
+    let t1_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "TURN_1_ALPHA".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("mock-acp".into()),
+            permission_mode: None,
+            target_node_id: Some("node-a".into()),
+            idempotency_key: Some("turn-1-key".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    let t1_status = t1_resp.status();
+    let t1_text = t1_resp.text().await.unwrap();
+    assert!(
+        t1_status.is_success(),
+        "Turn 1 failed ({t1_status}): {t1_text}"
+    );
+    let t1: SubmitWorkspaceTurnResponse = serde_json::from_str(&t1_text).unwrap();
+    assert_eq!(t1.session_key, "main");
+
+    let mut turn1_history = None;
+    for _ in 0..100 {
+        let hist: WorkspaceSessionHistoryResponse = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/sessions/main/history",
+                ws.workspace_id
+            ))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let meta_turns = hist
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("turn_count"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if meta_turns >= 1 {
+            let detail: WorkspaceDetailResponse = client
+                .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+                .bearer_auth(admin_tok)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if detail
+                .items
+                .iter()
+                .any(|i| i.item_id == t1.item_id && i.status == TaskItemStatus::SessionIdle)
+            {
+                turn1_history = Some(hist);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let h1 = turn1_history.expect("Turn 1 must complete into SESSION_IDLE");
+    let sid1 = h1.meta.as_ref().unwrap()["acp_session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        h1.events
+            .iter()
+            .any(|e| format!("{:?}", e.kind) == "UserPrompt"),
+        "expected UserPrompt event"
+    );
+    assert!(
+        h1.events
+            .iter()
+            .any(|e| format!("{:?}", e.kind) == "TurnCompleted"),
+        "expected TurnCompleted event"
+    );
+
+    // 4) Turn 2 via POST /turns on same MultiTurn item -> reuses exact same live ACP process & sid1
+    let t2: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "TURN_2_BETA".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("mock-acp".into()),
+            permission_mode: None,
+            target_node_id: None,
+            idempotency_key: Some("turn-2-key".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(t2.item_id, t1.item_id);
+
+    let mut h2_opt = None;
+    for _ in 0..100 {
+        let hist: WorkspaceSessionHistoryResponse = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/sessions/main/history",
+                ws.workspace_id
+            ))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let meta_turns = hist
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("turn_count"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if meta_turns >= 2 {
+            let detail: WorkspaceDetailResponse = client
+                .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+                .bearer_auth(admin_tok)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if detail
+                .items
+                .iter()
+                .any(|i| i.item_id == t1.item_id && i.status == TaskItemStatus::SessionIdle)
+            {
+                h2_opt = Some(hist);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let h2 = h2_opt.expect("Turn 2 must finish into SESSION_IDLE");
+    assert_eq!(
+        h2.meta.as_ref().unwrap()["acp_session_id"]
+            .as_str()
+            .unwrap(),
+        sid1,
+        "Turn 2 must reuse same live ACP session"
+    );
+    assert!(
+        h2.events
+            .iter()
+            .any(|e| e.payload.to_string().contains("mem_turn=2")),
+        "Turn 2 must run in same live process (mem_turn=2): {:?}",
+        h2.events
+    );
+
+    // 5) Complete the MultiTurn item, then run a SingleTurn item sharing session_key="main"
+    let detail_now: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cur_epoch = detail_now.workspace.current_epoch;
+
+    // 5) Create item3 (depending on item1) BEFORE completing item1 so workspace stays active
+    //    and auto-dispatches item3 onto the same persistent ACP session on node-a.
+    let item3: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws.workspace_id, t1.task_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(2),
+            depends_on: vec![t1.item_id.clone()],
+            name: "MultiTurn Cross-Item Reuse".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(json!({
+                "agent_profile": "mock-acp",
+                "session_key": "main",
+                "session_mode": "MULTI_TURN",
+                "permission_mode": "AUTO_IN_WORKSPACE",
+                "prompt": "TURN_3_CROSS_ITEM"
+            })),
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let complete_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/input",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&WorkspaceInputCommand {
+            expected_epoch: cur_epoch,
+            idempotency_key: "complete-multiturn".into(),
+            payload: WorkspaceInputPayload::CompleteSessionTurn {
+                session_key: "main".into(),
+                item_id: t1.item_id.clone(),
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(complete_resp.status().is_success());
+
+    let mut h3_opt = None;
+    for _ in 0..100 {
+        let hist: WorkspaceSessionHistoryResponse = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/sessions/main/history",
+                ws.workspace_id
+            ))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let meta_turns = hist
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("turn_count"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if meta_turns >= 3 {
+            let d: WorkspaceDetailResponse = client
+                .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+                .bearer_auth(admin_tok)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let item1_done = d
+                .items
+                .iter()
+                .any(|i| i.item_id == t1.item_id && i.status == TaskItemStatus::Completed);
+            let item3_idle = d
+                .items
+                .iter()
+                .any(|i| i.item_id == item3.item_id && i.status == TaskItemStatus::SessionIdle);
+            if item1_done && item3_idle {
+                h3_opt = Some(hist);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let h3 =
+        h3_opt.expect("item1 must COMPLETE and Turn 3 cross-item ACP step must reach SESSION_IDLE");
+    assert_eq!(
+        h3.meta.as_ref().unwrap()["acp_session_id"]
+            .as_str()
+            .unwrap(),
+        sid1,
+        "Turn 3 item must reuse same persistent ACP session"
+    );
+    assert!(
+        h3.events
+            .iter()
+            .any(|e| e.payload.to_string().contains("mem_turn=3")),
+        "Turn 3 must keep in-memory session state across TaskItems"
+    );
+
+    // 6) Migrate workspace node-a -> node-b and run Turn 4 with Bootstrap Resume Context!
+    let ord: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-b".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "e2e".into(),
+            reason: "migrate persistent ACP session".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mut migrated_ok = false;
+    for _ in 0..100 {
+        let cur: MigrationOrder = client
+            .get(format!("{ctrl_url}/api/v1/migrations/{}", ord.order_id))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if cur.phase == MigrationPhase::Succeeded {
+            migrated_ok = true;
+            break;
+        }
+        assert_ne!(
+            cur.phase,
+            MigrationPhase::Failed,
+            "migration failed: {cur:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(migrated_ok, "workspace migration to node-b must complete");
+
+    let t4_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "TURN_4_AFTER_MIGRATE".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("mock-acp".into()),
+            permission_mode: None,
+            target_node_id: None,
+            idempotency_key: Some("turn-4-key".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    let t4_status = t4_resp.status();
+    let t4_text = t4_resp.text().await.unwrap();
+    assert!(
+        t4_status.is_success(),
+        "Turn 4 failed ({t4_status}): {t4_text}"
+    );
+    let t4: SubmitWorkspaceTurnResponse = serde_json::from_str(&t4_text).unwrap();
+    assert_eq!(t4.item_id, item3.item_id);
+
+    let mut h4_opt = None;
+    for _ in 0..120 {
+        let hist: WorkspaceSessionHistoryResponse = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/sessions/main/history",
+                ws.workspace_id
+            ))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let meta_turns = hist
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("turn_count"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if meta_turns >= 4 {
+            let d: WorkspaceDetailResponse = client
+                .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+                .bearer_auth(admin_tok)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if d.items
+                .iter()
+                .any(|i| i.item_id == t4.item_id && i.status == TaskItemStatus::SessionIdle)
+            {
+                h4_opt = Some(hist);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let h4 = h4_opt.expect("Turn 4 after migration to node-b must complete into SESSION_IDLE");
+    assert!(
+        h4.events.iter().any(|e| {
+            let s = e.payload.to_string();
+            s.contains("node=node-b") && s.contains("has_resume=True")
+        }),
+        "Turn 4 on node-b must bootstrap migrated transcript summary: {:?}",
+        h4.events
+    );
+    assert!(
+        h4.events
+            .iter()
+            .any(|e| e.payload.to_string().contains("TURN_1_ALPHA")),
+        "history after migration must retain Turn 1 events from git-synced .taskflow/sessions/main.jsonl"
+    );
+
+    let _ = agent_a.shutdown_checked(ShutdownOptions::default()).await;
+    let _ = agent_b.shutdown_checked(ShutdownOptions::default()).await;
     let _ = ctrl_handle
         .shutdown_checked(ShutdownOptions::default())
         .await;

@@ -1,5 +1,7 @@
 //! Worker-agent `modorch` components for TaskFlow (`taskflow-agent`).
 
+pub mod acp_driver;
+pub mod acp_profiles;
 pub mod agent_rpc;
 pub mod bootstrap;
 pub mod git_workspace;
