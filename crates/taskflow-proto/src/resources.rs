@@ -1,0 +1,1290 @@
+use crate::error::{TaskFlowError, TaskFlowResult};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CredentialKind {
+    Password,
+    ApiToken,
+    SshKey,
+    KvSecret,
+}
+
+impl CredentialKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Password => "PASSWORD",
+            Self::ApiToken => "API_TOKEN",
+            Self::SshKey => "SSH_KEY",
+            Self::KvSecret => "KV_SECRET",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "PASSWORD" => Some(Self::Password),
+            "API_TOKEN" => Some(Self::ApiToken),
+            "SSH_KEY" => Some(Self::SshKey),
+            "KV_SECRET" => Some(Self::KvSecret),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CredentialSummary {
+    pub credential_id: String,
+    pub name: String,
+    pub kind: CredentialKind,
+    pub owner_group: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub description: String,
+    pub masked_preview: String,
+    #[serde(default)]
+    pub header_name: Option<String>,
+    #[serde(default)]
+    pub scheme: Option<String>,
+    pub revision: i64,
+    #[serde(default)]
+    pub reference_count: u64,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub rotated_at: Option<String>,
+}
+
+fn default_token_scheme() -> String {
+    "Bearer".to_string()
+}
+
+fn default_auth_header() -> String {
+    "Authorization".to_string()
+}
+
+/// Write-only secret payload accepted on creation/rotation; NEVER returned in GET responses.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CredentialSecretPayload {
+    Password {
+        username: String,
+        password: String,
+    },
+    ApiToken {
+        token: String,
+        #[serde(default = "default_token_scheme")]
+        scheme: String,
+        #[serde(default = "default_auth_header")]
+        header_name: String,
+        #[serde(default)]
+        endpoint_hint: Option<String>,
+    },
+    SshKey {
+        username: String,
+        private_key: String,
+        #[serde(default)]
+        passphrase: Option<String>,
+    },
+    KvSecret {
+        entries: BTreeMap<String, String>,
+    },
+}
+
+impl std::fmt::Debug for CredentialSecretPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Password { username, .. } => f
+                .debug_struct("Password")
+                .field("username", username)
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::ApiToken {
+                scheme,
+                header_name,
+                endpoint_hint,
+                ..
+            } => f
+                .debug_struct("ApiToken")
+                .field("token", &"[REDACTED]")
+                .field("scheme", scheme)
+                .field("header_name", header_name)
+                .field("endpoint_hint", endpoint_hint)
+                .finish(),
+            Self::SshKey {
+                username,
+                passphrase,
+                ..
+            } => f
+                .debug_struct("SshKey")
+                .field("username", username)
+                .field("private_key", &"[REDACTED]")
+                .field("passphrase", &passphrase.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            Self::KvSecret { entries } => f
+                .debug_struct("KvSecret")
+                .field("keys", &entries.keys().collect::<Vec<_>>())
+                .finish(),
+        }
+    }
+}
+
+fn mask_tail(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 4 {
+        "****".to_string()
+    } else {
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("****{tail}")
+    }
+}
+
+impl CredentialSecretPayload {
+    pub fn kind(&self) -> CredentialKind {
+        match self {
+            Self::Password { .. } => CredentialKind::Password,
+            Self::ApiToken { .. } => CredentialKind::ApiToken,
+            Self::SshKey { .. } => CredentialKind::SshKey,
+            Self::KvSecret { .. } => CredentialKind::KvSecret,
+        }
+    }
+
+    pub fn header_name(&self) -> Option<String> {
+        match self {
+            Self::ApiToken { header_name, .. } => {
+                let h = header_name.trim();
+                (!h.is_empty()).then(|| h.to_string())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn scheme(&self) -> Option<String> {
+        match self {
+            Self::ApiToken { scheme, .. } => {
+                let s = scheme.trim();
+                (!s.is_empty()).then(|| s.to_string())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn masked_preview(&self) -> String {
+        match self {
+            Self::Password { username, password } => {
+                format!("user: {} | {}", username.trim(), mask_tail(password))
+            }
+            Self::ApiToken { token, scheme, .. } => {
+                let sch = if scheme.trim().is_empty() {
+                    "Bearer"
+                } else {
+                    scheme.trim()
+                };
+                format!("{sch} · {}", mask_tail(token))
+            }
+            Self::SshKey {
+                username,
+                private_key,
+                ..
+            } => {
+                format!(
+                    "user: {} | SSH key ({} bytes)",
+                    username.trim(),
+                    private_key.len()
+                )
+            }
+            Self::KvSecret { entries } => {
+                let keys: Vec<&str> = entries.keys().map(String::as_str).take(3).collect();
+                let suffix = if entries.len() > 3 { ", ..." } else { "" };
+                format!("{} keys: {}{}", entries.len(), keys.join(", "), suffix)
+            }
+        }
+    }
+
+    pub fn validate(&self) -> TaskFlowResult<()> {
+        match self {
+            Self::Password { username, password } => {
+                validate_credential_username(username)?;
+                if password.is_empty() || password.contains('\0') {
+                    return Err(TaskFlowError::InvalidRequest(
+                        "password credential password cannot be empty or contain NUL".into(),
+                    ));
+                }
+            }
+            Self::ApiToken {
+                token,
+                scheme,
+                header_name,
+                endpoint_hint,
+            } => {
+                if token.trim().is_empty() || contains_control_chars(token) {
+                    return Err(TaskFlowError::InvalidRequest(
+                        "api_token token cannot be empty or contain control characters".into(),
+                    ));
+                }
+                if contains_control_chars(scheme) || contains_control_chars(header_name) {
+                    return Err(TaskFlowError::InvalidRequest(
+                        "api_token scheme/header_name cannot contain control characters".into(),
+                    ));
+                }
+                let sch = scheme.trim();
+                let hdr = header_name.trim();
+                if sch.is_empty()
+                    || sch.chars().any(char::is_whitespace)
+                    || contains_control_chars(sch)
+                {
+                    return Err(TaskFlowError::InvalidRequest(
+                        "api_token scheme is invalid".into(),
+                    ));
+                }
+                if hdr.is_empty()
+                    || hdr.contains(':')
+                    || hdr.chars().any(char::is_whitespace)
+                    || contains_control_chars(hdr)
+                {
+                    return Err(TaskFlowError::InvalidRequest(
+                        "api_token header_name is invalid".into(),
+                    ));
+                }
+                if let Some(ep) = endpoint_hint
+                    && contains_control_chars(ep)
+                {
+                    return Err(TaskFlowError::InvalidRequest(
+                        "api_token endpoint_hint cannot contain control characters".into(),
+                    ));
+                }
+            }
+            Self::SshKey {
+                username,
+                private_key,
+                passphrase,
+            } => {
+                validate_credential_username(username)?;
+                if private_key.trim().is_empty() || private_key.contains('\0') {
+                    return Err(TaskFlowError::InvalidRequest(
+                        "ssh_key private_key cannot be empty or contain NUL".into(),
+                    ));
+                }
+                if let Some(pp) = passphrase
+                    && pp.contains('\0')
+                {
+                    return Err(TaskFlowError::InvalidRequest(
+                        "ssh_key passphrase cannot contain NUL".into(),
+                    ));
+                }
+            }
+            Self::KvSecret { entries } => {
+                if entries.is_empty() {
+                    return Err(TaskFlowError::InvalidRequest(
+                        "kv_secret entries cannot be empty".into(),
+                    ));
+                }
+                let mut normalized_seen = std::collections::HashSet::new();
+                for (k, v) in entries {
+                    validate_env_segment_source(k, "kv_secret key")?;
+                    let norm = normalize_env_segment(k);
+                    if !normalized_seen.insert(norm.clone()) {
+                        return Err(TaskFlowError::InvalidRequest(format!(
+                            "kv_secret keys collide after env normalization at '{norm}'"
+                        )));
+                    }
+                    if v.is_empty() || v.contains('\0') {
+                        return Err(TaskFlowError::InvalidRequest(format!(
+                            "kv_secret value for key '{k}' cannot be empty or contain NUL"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SharedResourceKind {
+    Server,
+    Endpoint,
+    KvConfig,
+}
+
+impl SharedResourceKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Server => "SERVER",
+            Self::Endpoint => "ENDPOINT",
+            Self::KvConfig => "KV_CONFIG",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "SERVER" => Some(Self::Server),
+            "ENDPOINT" => Some(Self::Endpoint),
+            "KV_CONFIG" => Some(Self::KvConfig),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceCredentialSlot {
+    pub role: String,
+    pub credential_id: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SharedResourceSpec {
+    Server {
+        host: String,
+        #[serde(default = "default_ssh_port")]
+        port: u16,
+        #[serde(default)]
+        os_family: Option<String>,
+        #[serde(default)]
+        arch: Option<String>,
+        #[serde(default)]
+        environment: Option<String>,
+        #[serde(default)]
+        bastion_resource_id: Option<String>,
+        #[serde(default)]
+        credential_slots: Vec<ResourceCredentialSlot>,
+        #[serde(default)]
+        extra_meta: BTreeMap<String, String>,
+    },
+    Endpoint {
+        protocol: String,
+        endpoint_url: String,
+        #[serde(default)]
+        environment: Option<String>,
+        #[serde(default)]
+        credential_slots: Vec<ResourceCredentialSlot>,
+        #[serde(default)]
+        extra_meta: BTreeMap<String, String>,
+    },
+    KvConfig {
+        #[serde(default)]
+        entries: BTreeMap<String, String>,
+    },
+}
+
+impl SharedResourceSpec {
+    pub fn kind(&self) -> SharedResourceKind {
+        match self {
+            Self::Server { .. } => SharedResourceKind::Server,
+            Self::Endpoint { .. } => SharedResourceKind::Endpoint,
+            Self::KvConfig { .. } => SharedResourceKind::KvConfig,
+        }
+    }
+
+    pub fn credential_slots(&self) -> &[ResourceCredentialSlot] {
+        match self {
+            Self::Server {
+                credential_slots, ..
+            }
+            | Self::Endpoint {
+                credential_slots, ..
+            } => credential_slots,
+            Self::KvConfig { .. } => &[],
+        }
+    }
+
+    pub fn bastion_resource_id(&self) -> Option<&str> {
+        match self {
+            Self::Server {
+                bastion_resource_id,
+                ..
+            } => bastion_resource_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedResource {
+    pub resource_id: String,
+    pub name: String,
+    pub default_alias: String,
+    pub owner_group: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub description: String,
+    pub spec: SharedResourceSpec,
+    pub revision: i64,
+    #[serde(default)]
+    pub bound_workspace_count: u64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ResourceBindingTarget {
+    DirectResource {
+        resource_id: String,
+        #[serde(default)]
+        alias_override: Option<String>,
+        #[serde(default)]
+        env_aliases: BTreeMap<String, String>,
+    },
+    DirectCredential {
+        credential_id: String,
+        alias: String,
+        #[serde(default)]
+        env_aliases: BTreeMap<String, String>,
+    },
+    ResourceSelector {
+        #[serde(default)]
+        owner_group: Option<String>,
+        #[serde(default)]
+        required_tags: Vec<String>,
+        #[serde(default)]
+        kinds: Vec<SharedResourceKind>,
+        #[serde(default)]
+        alias_prefix: Option<String>,
+    },
+}
+
+impl ResourceBindingTarget {
+    pub fn mode_str(&self) -> &'static str {
+        match self {
+            Self::DirectResource { .. } => "DIRECT_RESOURCE",
+            Self::DirectCredential { .. } => "DIRECT_CREDENTIAL",
+            Self::ResourceSelector { .. } => "RESOURCE_SELECTOR",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceResourceBinding {
+    pub binding_id: String,
+    pub workspace_id: String,
+    pub target: ResourceBindingTarget,
+    #[serde(default)]
+    pub read_only_notice: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceResourceBindingInput {
+    #[serde(default)]
+    pub binding_id: Option<String>,
+    pub target: ResourceBindingTarget,
+    #[serde(default)]
+    pub read_only_notice: Option<String>,
+}
+
+// ============================================================
+// Control HTTP Requests / Responses
+// ============================================================
+
+fn default_group() -> String {
+    "default".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateCredentialRequest {
+    #[serde(default)]
+    pub credential_id: Option<String>,
+    pub name: String,
+    #[serde(default = "default_group")]
+    pub owner_group: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub description: String,
+    pub payload: CredentialSecretPayload,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PatchCredentialRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub owner_group: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RotateCredentialRequest {
+    pub payload: CredentialSecretPayload,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CredentialListQuery {
+    pub kind: Option<String>,
+    pub group: Option<String>,
+    pub q: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CredentialReferenceItem {
+    pub target_kind: String, // "SHARED_RESOURCE" | "WORKSPACE_BINDING" | "WORKSPACE_GIT" | "WORKSPACE_PDS"
+    pub target_id: String,
+    pub target_name: String,
+    #[serde(default)]
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CredentialReferencesResponse {
+    pub credential_id: String,
+    pub reference_count: u64,
+    pub references: Vec<CredentialReferenceItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RotateCredentialResponse {
+    pub credential: CredentialSummary,
+    #[serde(default)]
+    pub affected_workspace_ids: Vec<String>,
+    pub dispatched_count: usize,
+    pub pending_sync_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateSharedResourceRequest {
+    #[serde(default)]
+    pub resource_id: Option<String>,
+    pub name: String,
+    pub default_alias: String,
+    #[serde(default = "default_group")]
+    pub owner_group: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub description: String,
+    pub spec: SharedResourceSpec,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PatchSharedResourceRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub default_alias: Option<String>,
+    #[serde(default)]
+    pub owner_group: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub spec: Option<SharedResourceSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SharedResourceListQuery {
+    pub kind: Option<String>,
+    pub group: Option<String>,
+    pub tag: Option<String>,
+    pub q: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedResourceReferenceItem {
+    pub target_kind: String, // "WORKSPACE_DIRECT" | "WORKSPACE_SELECTOR" | "SERVER_BASTION"
+    pub target_id: String,
+    pub target_name: String,
+    #[serde(default)]
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedResourceReferencesResponse {
+    pub resource_id: String,
+    pub direct_reference_count: u64,
+    pub selector_match_count: u64,
+    pub references: Vec<SharedResourceReferenceItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedResourceMutationResponse {
+    pub resource: SharedResource,
+    #[serde(default)]
+    pub affected_workspace_ids: Vec<String>,
+    pub dispatched_count: usize,
+    pub pending_sync_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteSharedResourceResponse {
+    pub deleted: bool,
+    pub resource_id: String,
+    #[serde(default)]
+    pub affected_workspace_ids: Vec<String>,
+    pub dispatched_count: usize,
+    pub pending_sync_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PutWorkspaceResourcesRequest {
+    #[serde(default)]
+    pub bindings: Vec<WorkspaceResourceBindingInput>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PreviewWorkspaceResourcesRequest {
+    #[serde(default)]
+    pub bindings: Vec<WorkspaceResourceBindingInput>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SyncWorkspaceResourcesApiRequest {
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedSlotRefView {
+    pub role: String,
+    pub credential_id: String,
+    pub credential_name: String,
+    pub kind: CredentialKind,
+    pub masked_preview: String,
+    #[serde(default)]
+    pub env_vars: Vec<String>,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedServerView {
+    pub resource_id: String,
+    pub name: String,
+    pub alias: String,
+    pub host: String,
+    pub port: u16,
+    pub owner_group: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub environment: Option<String>,
+    #[serde(default)]
+    pub os_family: Option<String>,
+    #[serde(default)]
+    pub bastion_alias: Option<String>,
+    pub source_mode: String, // "DIRECT_RESOURCE" | "RESOURCE_SELECTOR" | "BASTION_AUTO"
+    #[serde(default)]
+    pub slots: Vec<ResolvedSlotRefView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedEndpointView {
+    pub resource_id: String,
+    pub name: String,
+    pub alias: String,
+    pub protocol: String,
+    pub endpoint_url: String,
+    pub owner_group: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub environment: Option<String>,
+    pub source_mode: String,
+    #[serde(default)]
+    pub slots: Vec<ResolvedSlotRefView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedDirectCredentialView {
+    pub credential_id: String,
+    pub name: String,
+    pub alias: String,
+    pub kind: CredentialKind,
+    pub owner_group: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub masked_preview: String,
+    #[serde(default)]
+    pub header_name: Option<String>,
+    #[serde(default)]
+    pub scheme: Option<String>,
+    #[serde(default)]
+    pub env_vars: Vec<String>,
+    #[serde(default)]
+    pub env_aliases: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedKvConfigView {
+    pub resource_id: String,
+    pub name: String,
+    pub alias: String,
+    pub owner_group: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub source_mode: String,
+    #[serde(default)]
+    pub entries: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedEnvVarView {
+    pub name: String,
+    pub source_kind: String, // "SERVER" | "ENDPOINT" | "CREDENTIAL" | "KV_CONFIG" | "INDEX"
+    pub source_alias: String,
+    pub sensitive: bool,
+    pub is_custom_alias: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResourceConflictDetail {
+    pub kind: String, // "ALIAS_COLLISION" | "ENV_ALIAS_COLLISION" | "RESERVED_ENV_NAME" | "MISSING_TARGET" | "INVALID_ALIAS"
+    pub key: String,
+    #[serde(default)]
+    pub sources: Vec<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceResourcesView {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub bindings: Vec<WorkspaceResourceBinding>,
+    #[serde(default)]
+    pub servers: Vec<ResolvedServerView>,
+    #[serde(default)]
+    pub endpoints: Vec<ResolvedEndpointView>,
+    #[serde(default)]
+    pub credentials: Vec<ResolvedDirectCredentialView>,
+    #[serde(default)]
+    pub kv_configs: Vec<ResolvedKvConfigView>,
+    #[serde(default)]
+    pub env_vars: Vec<ResolvedEnvVarView>,
+    #[serde(default)]
+    pub conflicts: Vec<ResourceConflictDetail>,
+    #[serde(default)]
+    pub notes: Vec<String>,
+    pub resources_json_preview: Value,
+    pub ssh_config_preview: String,
+    #[serde(default)]
+    pub resource_bundle_digest: Option<String>,
+    #[serde(default)]
+    pub node_synced_resource_digest: Option<String>,
+    #[serde(default)]
+    pub pending_sync: bool,
+    #[serde(default)]
+    pub dispatched: bool,
+}
+
+// ============================================================
+// Agent Internal RPC Payload
+// ============================================================
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResolvedSecretEntry {
+    pub alias: String,
+    pub value: String,
+}
+
+impl std::fmt::Debug for ResolvedSecretEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedSecretEntry")
+            .field("alias", &self.alias)
+            .field("value", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResolvedSshKeyMaterial {
+    pub file_name: String,
+    pub private_key: String,
+    #[serde(default)]
+    pub passphrase: Option<String>,
+}
+
+impl std::fmt::Debug for ResolvedSshKeyMaterial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedSshKeyMaterial")
+            .field("file_name", &self.file_name)
+            .field("private_key", &"[REDACTED]")
+            .field(
+                "passphrase",
+                &self.passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ResolvedWorkspaceResourcesPayload {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub bundle_digest: Option<String>,
+    pub resources_manifest: Value,
+    #[serde(default)]
+    pub ssh_config: String,
+    #[serde(default)]
+    pub ssh_keys: Vec<ResolvedSshKeyMaterial>,
+    #[serde(default)]
+    pub env_vars: BTreeMap<String, String>,
+    #[serde(default)]
+    pub managed_env_keys: Vec<String>,
+    #[serde(default)]
+    pub redaction_secrets: Vec<ResolvedSecretEntry>,
+}
+
+impl std::fmt::Debug for ResolvedWorkspaceResourcesPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedWorkspaceResourcesPayload")
+            .field("workspace_id", &self.workspace_id)
+            .field("bundle_digest", &self.bundle_digest)
+            .field("ssh_key_count", &self.ssh_keys.len())
+            .field("env_var_count", &self.env_vars.len())
+            .field("redaction_secret_count", &self.redaction_secrets.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SyncWorkspaceResourcesRequest {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub work_dir: Option<String>,
+    pub epoch: i64,
+    pub instance_token: String,
+    pub payload: ResolvedWorkspaceResourcesPayload,
+}
+
+impl std::fmt::Debug for SyncWorkspaceResourcesRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncWorkspaceResourcesRequest")
+            .field("workspace_id", &self.workspace_id)
+            .field("work_dir", &self.work_dir)
+            .field("epoch", &self.epoch)
+            .field("payload", &self.payload)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncWorkspaceResourcesResponse {
+    pub workspace_id: String,
+    pub epoch: i64,
+    #[serde(default)]
+    pub synced_resource_digest: Option<String>,
+    #[serde(default)]
+    pub materialized_files: Vec<String>,
+    #[serde(default)]
+    pub redactor_rule_count: usize,
+}
+
+// ============================================================
+// Validators & Helpers
+// ============================================================
+
+pub fn normalize_env_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_underscore = false;
+    for ch in raw.chars() {
+        let up = ch.to_ascii_uppercase();
+        if up.is_ascii_alphanumeric() {
+            out.push(up);
+            prev_underscore = false;
+        } else if !prev_underscore && !out.is_empty() {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    out
+}
+
+fn validate_env_segment_source(raw: &str, label: &str) -> TaskFlowResult<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{label} '{trimmed}' must be 1..=64 chars"
+        )));
+    }
+    if normalize_env_segment(trimmed).is_empty() {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{label} '{trimmed}' must contain at least one ASCII alphanumeric char"
+        )));
+    }
+    Ok(())
+}
+
+fn contains_control_chars(raw: &str) -> bool {
+    raw.chars().any(char::is_control)
+}
+
+/// Validates user-supplied entity IDs (`credential_id` / `resource_id`) for URL path safety.
+pub fn validate_entity_id(id: &str, label: &str) -> TaskFlowResult<()> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{label} '{trimmed}' must be 1..=64 characters"
+        )));
+    }
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{label} cannot be empty"
+        )));
+    };
+    if !first.is_ascii_alphanumeric() {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{label} '{trimmed}' must start with an ASCII letter or digit"
+        )));
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{label} '{trimmed}' may only contain ASCII letters, digits, '.', '_', '-'"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates `Server.host` against OpenSSH config directive injection, whitespace, and control chars.
+pub fn validate_server_host(host: &str) -> TaskFlowResult<()> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err(TaskFlowError::InvalidRequest(
+            "server host must be 1..=253 characters".into(),
+        ));
+    }
+    if trimmed.starts_with('-')
+        || trimmed.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '#' | '%' | ';' | '\\')
+        })
+    {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "server host '{}' contains forbidden characters",
+            trimmed
+        )));
+    }
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if inner.is_empty()
+        || !inner
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+    {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "server host '{}' is not a valid hostname or IP address",
+            trimmed
+        )));
+    }
+    Ok(())
+}
+
+/// Validates SSH / Password credential usernames against OpenSSH directive / shell / header delimiter injection.
+pub fn validate_credential_username(username: &str) -> TaskFlowResult<()> {
+    if contains_control_chars(username) {
+        return Err(TaskFlowError::InvalidRequest(
+            "credential username cannot contain control characters".into(),
+        ));
+    }
+    let trimmed = username.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(TaskFlowError::InvalidRequest(
+            "credential username must be 1..=128 characters".into(),
+        ));
+    }
+    if trimmed.starts_with('-')
+        || trimmed.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '#' | '%' | '|' | ';' | '\\' | '\0' | ':' | '`' | '$'
+                )
+        })
+    {
+        return Err(TaskFlowError::InvalidRequest(
+            "credential username contains forbidden characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Resource / credential binding alias: `^[a-zA-Z][a-zA-Z0-9_]{0,63}$`.
+pub fn validate_resource_alias(alias: &str) -> TaskFlowResult<()> {
+    let trimmed = alias.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "resource alias '{trimmed}' must be 1..=64 characters"
+        )));
+    }
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return Err(TaskFlowError::InvalidRequest(
+            "resource alias cannot be empty".into(),
+        ));
+    };
+    if !first.is_ascii_alphabetic() {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "resource alias '{trimmed}' must start with an ASCII letter"
+        )));
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "resource alias '{trimmed}' may only contain ASCII letters, digits, and '_'"
+        )));
+    }
+    Ok(())
+}
+
+/// Slot role identifier: `^[a-z][a-z0-9_]{0,31}$`.
+pub fn validate_slot_role(role: &str) -> TaskFlowResult<()> {
+    let trimmed = role.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "credential slot role '{trimmed}' must be 1..=32 characters"
+        )));
+    }
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return Err(TaskFlowError::InvalidRequest(
+            "credential slot role cannot be empty".into(),
+        ));
+    };
+    if !first.is_ascii_lowercase() {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "credential slot role '{trimmed}' must start with a lowercase ASCII letter"
+        )));
+    }
+    if !chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "credential slot role '{trimmed}' may only contain lowercase letters, digits, and '_'"
+        )));
+    }
+    Ok(())
+}
+
+const RESERVED_ENV_PREFIXES: &[&str] = &[
+    "TASKFLOW_",
+    "TF_SRV_",
+    "TF_EP_",
+    "TF_CFG_",
+    "TF_CRED_",
+    "LD_",
+    "DYLD_",
+    "GIT_",
+];
+
+const RESERVED_ENV_NAMES: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "SHELL",
+    "PWD",
+    "TMP",
+    "TEMP",
+    "TMPDIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "BASH_ENV",
+    "ENV",
+    "ZDOTDIR",
+    "SSH_ASKPASS",
+    "SSH_AUTH_SOCK",
+    "NODE_OPTIONS",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "JAVA_TOOL_OPTIONS",
+    "COMSPEC",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "PSMODULEPATH",
+];
+
+/// Validates user-specified `env_aliases` target names against syntax and system reserved variables.
+pub fn validate_env_alias_name(name: &str) -> TaskFlowResult<()> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "env variable alias '{trimmed}' must be 1..=128 characters"
+        )));
+    }
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return Err(TaskFlowError::InvalidRequest(
+            "env variable alias cannot be empty".into(),
+        ));
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "env variable alias '{trimmed}' must start with ASCII letter or '_'"
+        )));
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "env variable alias '{trimmed}' may only contain ASCII letters, digits, and '_'"
+        )));
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    for prefix in RESERVED_ENV_PREFIXES {
+        if upper.starts_with(prefix) {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "env variable '{trimmed}' uses reserved prefix '{prefix}'"
+            )));
+        }
+    }
+    if RESERVED_ENV_NAMES.contains(&upper.as_str()) {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "env variable '{trimmed}' is a system-reserved name"
+        )));
+    }
+    Ok(())
+}
+
+/// Parses `cred:<credential_id>` references used by `GitRepoSource::External` and `ProcessDataStoreConfig`.
+pub fn parse_credential_ref_id(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("cred:")
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alias_role_and_reserved_env_validators_work() {
+        assert!(validate_resource_alias("prod_web_01").is_ok());
+        assert!(validate_resource_alias("A1").is_ok());
+        assert!(validate_resource_alias("01bad").is_err());
+        assert!(validate_resource_alias("bad-dash").is_err());
+
+        assert!(validate_slot_role("ssh").is_ok());
+        assert!(validate_slot_role("service_api_2").is_ok());
+        assert!(validate_slot_role("SSH").is_err());
+        assert!(validate_slot_role("1role").is_err());
+
+        assert!(validate_env_alias_name("CLOUDFLARE_API_TOKEN").is_ok());
+        assert!(validate_env_alias_name("TASKFLOW_SSH_CONFIG").is_err());
+        assert!(validate_env_alias_name("TF_CRED_X").is_err());
+        assert!(validate_env_alias_name("PATH").is_err());
+        assert!(validate_env_alias_name("LD_PRELOAD").is_err());
+        assert!(validate_env_alias_name("git_askpass").is_err());
+        assert!(validate_env_alias_name("https_proxy").is_err());
+        assert!(validate_env_alias_name("BASH_ENV").is_err());
+        assert!(validate_env_alias_name("NODE_OPTIONS").is_err());
+        assert!(validate_env_alias_name("SSH_ASKPASS").is_err());
+
+        assert!(validate_entity_id("CRED-01_prod.v1", "credential_id").is_ok());
+        assert!(validate_entity_id("../bad", "credential_id").is_err());
+        assert!(validate_entity_id("bad/id", "credential_id").is_err());
+
+        assert!(validate_server_host("10.0.1.11").is_ok());
+        assert!(validate_server_host("[::1]").is_ok());
+        assert!(validate_server_host("10.0.1.11\nProxyCommand sh -c id").is_err());
+        assert!(validate_server_host("-oProxyCommand=id").is_err());
+
+        assert!(
+            CredentialSecretPayload::SshKey {
+                username: "ops\nLocalCommand id".into(),
+                private_key: "key".into(),
+                passphrase: None,
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            CredentialSecretPayload::ApiToken {
+                token: "tok\r\nX-Evil: 1".into(),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: None,
+            }
+            .validate()
+            .is_err()
+        );
+
+        let dbg = format!(
+            "{:?}",
+            CredentialSecretPayload::Password {
+                username: "ops".into(),
+                password: "very-secret-pw".into(),
+            }
+        );
+        assert!(!dbg.contains("very-secret-pw"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        assert_eq!(normalize_env_segment("prod-web.01"), "PROD_WEB_01");
+        assert_eq!(parse_credential_ref_id(" cred:CRED-123 "), Some("CRED-123"));
+        assert_eq!(parse_credential_ref_id("cred:   "), None);
+        assert_eq!(parse_credential_ref_id("raw-token-abc"), None);
+    }
+
+    #[test]
+    fn masked_preview_never_exposes_full_secret() {
+        let pw = CredentialSecretPayload::Password {
+            username: "ops".into(),
+            password: "super-secret-password-9f2a".into(),
+        };
+        let preview = pw.masked_preview();
+        assert!(preview.contains("ops"));
+        assert!(preview.contains("****9f2a"));
+        assert!(!preview.contains("super-secret"));
+
+        let short_tok = CredentialSecretPayload::ApiToken {
+            token: "abcd".into(),
+            scheme: "Bearer".into(),
+            header_name: "Authorization".into(),
+            endpoint_hint: None,
+        };
+        assert_eq!(short_tok.masked_preview(), "Bearer · ****");
+    }
+
+    #[test]
+    fn serde_roundtrips_spec_and_binding_targets() {
+        let spec = SharedResourceSpec::Server {
+            host: "10.0.1.11".into(),
+            port: 2222,
+            os_family: Some("linux".into()),
+            arch: Some("x86_64".into()),
+            environment: Some("prod".into()),
+            bastion_resource_id: Some("SRV-JUMP".into()),
+            credential_slots: vec![ResourceCredentialSlot {
+                role: "ssh".into(),
+                credential_id: "CRED-1".into(),
+                note: "primary".into(),
+            }],
+            extra_meta: BTreeMap::new(),
+        };
+        let s_json = serde_json::to_string(&spec).unwrap();
+        let s_back: SharedResourceSpec = serde_json::from_str(&s_json).unwrap();
+        assert_eq!(spec, s_back);
+
+        let target = ResourceBindingTarget::ResourceSelector {
+            owner_group: Some("cloud-prod".into()),
+            required_tags: vec!["env:prod".into()],
+            kinds: vec![SharedResourceKind::Server],
+            alias_prefix: Some("prod_".into()),
+        };
+        let t_json = serde_json::to_string(&target).unwrap();
+        let t_back: ResourceBindingTarget = serde_json::from_str(&t_json).unwrap();
+        assert_eq!(target, t_back);
+    }
+}

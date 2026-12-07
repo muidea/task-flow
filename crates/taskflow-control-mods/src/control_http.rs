@@ -39,17 +39,23 @@ use taskflow_proto::{
     ApiErrorBody, AuthoritativeWorkspaceState, BatchNodeUpdateRequest, BatchNodeUpdateResponse,
     BatchWorkspaceFilesRequest, ClusterAgentProfileView, ClusterAgentProfilesResponse,
     CommitReason, CommitWorkspaceStateRequest, ContextInspectorQuery, ContextInspectorResponse,
-    CreateNodeRequest, CreateTaskItemRequest, CreateWorkTaskRequest, CreateWorkspaceRequest,
-    DataRepoStatusSummary, DeleteWorkspaceFileQuery, DispatchWorkspaceFilesRequest,
+    CreateCredentialRequest, CreateNodeRequest, CreateSharedResourceRequest, CreateTaskItemRequest,
+    CreateWorkTaskRequest, CreateWorkspaceRequest, CredentialListQuery,
+    CredentialReferencesResponse, CredentialSummary, DataRepoStatusSummary,
+    DeleteSharedResourceResponse, DeleteWorkspaceFileQuery, DispatchWorkspaceFilesRequest,
     ExecuteWorkspaceItemRequest, GcWorkspaceRequest, GitRepoSource, HostedWorkspaceSnapshot,
     HostingMode, MigrateWorkspaceRequest, MigrationMode, MigrationOrder, MkdirWorkspaceFileRequest,
     NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest, NodeHeartbeatResponse,
-    PatchNodeRequest, PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest,
+    PatchCredentialRequest, PatchNodeRequest, PatchSharedResourceRequest, PatchTaskItemRequest,
+    PatchWorkTaskRequest, PatchWorkspaceRequest, PreviewWorkspaceResourcesRequest,
     ProcessDataStoreConfig, PushDataRepoRequest, PushDataRepoResponse,
-    PutWorkspaceFileContentRequest, ReleaseManifest, RenameWorkspaceFileRequest,
-    ReportWorkspaceStatusRequest, RuntimeSnapshotQuery, SessionUpdateRecord, StreamTicketResponse,
-    SubmitProposalsRequest, SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse,
-    SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, TaskFlowError, TaskItem, TaskItemAction,
+    PutWorkspaceFileContentRequest, PutWorkspaceResourcesRequest, ReleaseManifest,
+    RenameWorkspaceFileRequest, ReportWorkspaceStatusRequest, RotateCredentialRequest,
+    RotateCredentialResponse, RuntimeSnapshotQuery, SessionUpdateRecord, SharedResource,
+    SharedResourceListQuery, SharedResourceMutationResponse, SharedResourceReferencesResponse,
+    StreamTicketResponse, SubmitProposalsRequest, SubmitWorkspaceTurnRequest,
+    SubmitWorkspaceTurnResponse, SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse,
+    SyncWorkspaceResourcesApiRequest, TaskFlowError, TaskItem, TaskItemAction,
     TaskItemActionRequest, TaskItemStatus, TriggerControlUpdateRequest, TriggerNodeUpdateRequest,
     UpdateCheckRequest, UpdateJob, UpdateRole, UpdateStatusResponse,
     UpsertWorkspaceContextFilesRequest, WorkTask, WorkerNodeView, Workspace, WorkspaceAction,
@@ -59,8 +65,8 @@ use taskflow_proto::{
     WorkspaceFileScope, WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
     WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceFileZone, WorkspaceInputAck,
     WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceListQuery,
-    WorkspaceRecoveryContextResponse, WorkspaceSessionHistoryResponse, WorkspaceStatus,
-    build_content_disposition_attachment, classify_workspace_file_zone,
+    WorkspaceRecoveryContextResponse, WorkspaceResourcesView, WorkspaceSessionHistoryResponse,
+    WorkspaceStatus, build_content_disposition_attachment, classify_workspace_file_zone,
     decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
     normalize_and_validate_dir_path, normalize_and_validate_workspace_file_path,
     resolve_preview_mode_and_limit, sanitize_session_key,
@@ -571,6 +577,47 @@ fn build_router(state: HttpState) -> Router {
         .route("/api/v1/items/{item_id}/actions", post(post_item_action))
         .route("/api/v1/migrations", get(list_migrations))
         .route("/api/v1/migrations/{order_id}", get(get_migration))
+        // v2.2 Shared Resources & Credentials
+        .route(
+            "/api/v1/credentials",
+            get(list_credentials).post(create_credential),
+        )
+        .route(
+            "/api/v1/credentials/{cred_id}",
+            patch(patch_credential).delete(delete_credential),
+        )
+        .route(
+            "/api/v1/credentials/{cred_id}/rotate",
+            post(rotate_credential),
+        )
+        .route(
+            "/api/v1/credentials/{cred_id}/references",
+            get(get_credential_references),
+        )
+        .route(
+            "/api/v1/resources",
+            get(list_shared_resources).post(create_shared_resource),
+        )
+        .route(
+            "/api/v1/resources/{res_id}",
+            patch(patch_shared_resource).delete(delete_shared_resource),
+        )
+        .route(
+            "/api/v1/resources/{res_id}/references",
+            get(get_shared_resource_references),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/resources",
+            get(get_workspace_resources).put(put_workspace_resources),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/resources/preview",
+            post(preview_workspace_resources),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/resources/sync",
+            post(post_sync_workspace_resources),
+        )
         // Online Version Update routes
         .route("/api/v1/updates/status", get(get_update_status))
         .route("/api/v1/updates/check", post(post_check_updates))
@@ -2254,6 +2301,49 @@ async fn get_workspace_files_search(
     }))
 }
 
+fn reject_blocked_workspace_runtime_path(
+    scope: WorkspaceFileScope,
+    rel_path: &str,
+) -> Result<(), AppHttpError> {
+    if scope != WorkspaceFileScope::Workspace {
+        return Ok(());
+    }
+    let clean = rel_path
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if clean == ".taskflow/runtime_state.json" {
+        return Err(TaskFlowError::InvalidRequest(
+            "access to '.taskflow/runtime_state.json' is forbidden".into(),
+        )
+        .into());
+    }
+    if clean == "tmp/.taskflow-runtime.staging"
+        || clean.starts_with("tmp/.taskflow-runtime.staging/")
+    {
+        return Err(TaskFlowError::InvalidRequest(
+            "access to runtime staging directory is forbidden".into(),
+        )
+        .into());
+    }
+    if let Some(rest) = clean.strip_prefix("tmp/.taskflow-runtime/") {
+        if rest != "resources.json" && rest != "ssh/config" {
+            return Err(TaskFlowError::InvalidRequest(
+                "access to runtime SSH private key or secret file is forbidden".into(),
+            )
+            .into());
+        }
+    } else if clean == "tmp/.taskflow-runtime" || clean == "tmp/.taskflow-runtime/ssh" {
+        return Err(TaskFlowError::InvalidRequest(
+            "path is a runtime directory, not a regular file".into(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
 async fn get_workspace_file_content(
     State(s): State<HttpState>,
     headers: HeaderMap,
@@ -2261,8 +2351,9 @@ async fn get_workspace_file_content(
     Query(q): Query<WorkspaceFileContentQuery>,
 ) -> Result<Json<WorkspaceFileContentResponse>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
-    let _ = normalize_and_validate_workspace_file_path(&q.path)
+    let clean_rel = normalize_and_validate_workspace_file_path(&q.path)
         .map_err(TaskFlowError::InvalidRequest)?;
+    reject_blocked_workspace_runtime_path(q.scope, &clean_rel)?;
     let mode = parse_file_source_mode(q.source.as_deref())?;
     let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
 
@@ -2330,6 +2421,7 @@ async fn get_workspace_file_download(
     check_admin_auth(&s, &headers)?;
     let clean_rel = normalize_and_validate_workspace_file_path(&q.path)
         .map_err(TaskFlowError::InvalidRequest)?;
+    reject_blocked_workspace_runtime_path(q.scope, &clean_rel)?;
     let mode = parse_file_source_mode(q.source.as_deref())?;
     let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
 
@@ -2915,12 +3007,21 @@ async fn post_push_workspace_data_repo(
         .and_then(|v| v.get("message"))
         .and_then(Value::as_str)
         .map(str::to_string);
+    let resolved_pds = {
+        let lease = s
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        crate::resource_sync::resolve_workspace_pds_for_agent(&lease, Some(&pds))
+            .await
+            .unwrap_or(pds)
+    };
     let agent_req = PushDataRepoRequest {
         workspace_id: ws.workspace_id.clone(),
         work_dir: Some(ws.work_dir.clone()),
         epoch: ws.current_epoch,
         instance_token: ws.instance_token.clone().unwrap_or_default(),
-        process_data_store: pds,
+        process_data_store: resolved_pds,
         message: msg,
     };
     let url_path = format!("/agent/v1/workspaces/{}/data-repo/push", ws.workspace_id);
@@ -3434,6 +3535,32 @@ async fn post_submit_workspace_turn(
                 },
             )
             .await?;
+
+        if ws.resource_bundle_digest != ws.node_synced_resource_digest
+            && let Some(ref node_id) = ws.assigned_node_id
+            && let Ok(node_view) = lease.get_node(node_id).await
+        {
+            let ep = node_view.node.endpoint.trim();
+            if !ep.is_empty()
+                && !ep.starts_with("sim://")
+                && node_view.node.admin_status != NodeAdminStatus::Offline
+                && node_view.node.health_status != NodeHealthStatus::Unreachable
+                && let Err(err) = crate::resource_sync::sync_workspace_resources_to_node(
+                    &lease,
+                    &s.int_http,
+                    &s.cluster_token,
+                    &ws,
+                    ep,
+                )
+                .await
+            {
+                tracing::warn!(
+                    workspace_id = %ws.workspace_id,
+                    error = %err,
+                    "pre-turn resources/sync failed; proceeding with turn"
+                );
+            }
+        }
 
         let idem = req
             .idempotency_key
@@ -4067,14 +4194,21 @@ async fn get_recovery_context(
         }
         GitRepoSource::External {
             repo_url, base_ref, ..
-        } => (repo_url.clone(), base_ref.clone(), None),
+        } => {
+            let tok = if let Ok(lease) = s.repo_handle.acquire() {
+                crate::resource_sync::resolve_external_git_token(&lease, &ws.git_source, None).await
+            } else {
+                None
+            };
+            (repo_url.clone(), base_ref.clone(), tok)
+        }
     };
 
     let workspace_name = Some(ws.name.clone());
     let head_commit_sha = ws.head_commit_sha.clone();
     let context_revision = ws.context_revision;
 
-    let (active_task, active_item) = {
+    let (active_task, active_item, process_data_store, resolved_resources) = {
         let lease = s
             .repo_handle
             .acquire()
@@ -4095,12 +4229,26 @@ async fn get_recovery_context(
         } else {
             None
         };
-        if let Some(it) = target_item {
+        let (active_task, active_item) = if let Some(it) = target_item {
             let t = lease.get_work_task(&it.task_id).await.ok();
             (t, Some(it))
         } else {
             (None, None)
-        }
+        };
+        let resolved_pds = crate::resource_sync::resolve_workspace_pds_for_agent(
+            &lease,
+            ws.process_data_store.as_ref(),
+        )
+        .await;
+        let resolved_res = if ws.resource_bundle_digest.is_some() {
+            lease
+                .build_workspace_resources_payload(&ws.workspace_id)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        (active_task, active_item, resolved_pds, resolved_res)
     };
 
     Ok(Json(WorkspaceRecoveryContextResponse {
@@ -4117,6 +4265,8 @@ async fn get_recovery_context(
         context_revision,
         active_task,
         active_item,
+        process_data_store,
+        resolved_resources,
     }))
 }
 
@@ -4150,6 +4300,340 @@ async fn post_submit_proposals(
         .map_err(map_hub_err)?;
     let ws: Workspace = decode_reply(reply)?;
     Ok(Json(ws))
+}
+
+// ============================================================
+// v2.2 Shared Resources & Credentials Handlers
+// ============================================================
+
+async fn list_credentials(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Query(q): Query<CredentialListQuery>,
+) -> Result<Json<Vec<CredentialSummary>>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(lease.list_credentials(&q).await?))
+}
+
+async fn create_credential(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateCredentialRequest>,
+) -> Result<(StatusCode, Json<CredentialSummary>), AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let created = lease.create_credential(req).await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn patch_credential(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(cred_id): Path<String>,
+    Json(req): Json<PatchCredentialRequest>,
+) -> Result<Json<CredentialSummary>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(lease.patch_credential(&cred_id, req).await?))
+}
+
+async fn rotate_credential(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(cred_id): Path<String>,
+    Json(req): Json<RotateCredentialRequest>,
+) -> Result<Json<RotateCredentialResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let (credential, affected_workspace_ids) = lease.rotate_credential(&cred_id, req).await?;
+    let (dispatched_count, pending_sync_count) =
+        crate::resource_sync::propagate_workspace_resource_updates(
+            &lease,
+            &s.int_http,
+            &s.cluster_token,
+            &affected_workspace_ids,
+        )
+        .await;
+    Ok(Json(RotateCredentialResponse {
+        credential,
+        affected_workspace_ids,
+        dispatched_count,
+        pending_sync_count,
+    }))
+}
+
+async fn get_credential_references(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(cred_id): Path<String>,
+) -> Result<Json<CredentialReferencesResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(lease.get_credential_references(&cred_id).await?))
+}
+
+async fn delete_credential(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(cred_id): Path<String>,
+) -> Result<StatusCode, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    lease.delete_credential(&cred_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_shared_resources(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Query(q): Query<SharedResourceListQuery>,
+) -> Result<Json<Vec<SharedResource>>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(lease.list_shared_resources(&q).await?))
+}
+
+async fn create_shared_resource(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateSharedResourceRequest>,
+) -> Result<(StatusCode, Json<SharedResourceMutationResponse>), AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let (resource, affected_workspace_ids) = lease.create_shared_resource(req).await?;
+    let (dispatched_count, pending_sync_count) =
+        crate::resource_sync::propagate_workspace_resource_updates(
+            &lease,
+            &s.int_http,
+            &s.cluster_token,
+            &affected_workspace_ids,
+        )
+        .await;
+    Ok((
+        StatusCode::CREATED,
+        Json(SharedResourceMutationResponse {
+            resource,
+            affected_workspace_ids,
+            dispatched_count,
+            pending_sync_count,
+        }),
+    ))
+}
+
+async fn patch_shared_resource(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(res_id): Path<String>,
+    Json(req): Json<PatchSharedResourceRequest>,
+) -> Result<Json<SharedResourceMutationResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let (resource, affected_workspace_ids) = lease.patch_shared_resource(&res_id, req).await?;
+    let (dispatched_count, pending_sync_count) =
+        crate::resource_sync::propagate_workspace_resource_updates(
+            &lease,
+            &s.int_http,
+            &s.cluster_token,
+            &affected_workspace_ids,
+        )
+        .await;
+    Ok(Json(SharedResourceMutationResponse {
+        resource,
+        affected_workspace_ids,
+        dispatched_count,
+        pending_sync_count,
+    }))
+}
+
+async fn get_shared_resource_references(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(res_id): Path<String>,
+) -> Result<Json<SharedResourceReferencesResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(lease.get_shared_resource_references(&res_id).await?))
+}
+
+async fn delete_shared_resource(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(res_id): Path<String>,
+) -> Result<Json<DeleteSharedResourceResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let affected_workspace_ids = lease.delete_shared_resource(&res_id).await?;
+    let (dispatched_count, pending_sync_count) =
+        crate::resource_sync::propagate_workspace_resource_updates(
+            &lease,
+            &s.int_http,
+            &s.cluster_token,
+            &affected_workspace_ids,
+        )
+        .await;
+    Ok(Json(DeleteSharedResourceResponse {
+        deleted: true,
+        resource_id: res_id,
+        affected_workspace_ids,
+        dispatched_count,
+        pending_sync_count,
+    }))
+}
+
+async fn get_workspace_resources(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+) -> Result<Json<WorkspaceResourcesView>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(lease.get_workspace_resources_view(&ws_id).await?))
+}
+
+async fn preview_workspace_resources(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Json(req): Json<PreviewWorkspaceResourcesRequest>,
+) -> Result<Json<WorkspaceResourcesView>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(
+        lease
+            .preview_workspace_resources(&ws_id, req.bindings)
+            .await?,
+    ))
+}
+
+async fn put_workspace_resources(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Json(req): Json<PutWorkspaceResourcesRequest>,
+) -> Result<Json<WorkspaceResourcesView>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    lease.put_workspace_resources(&ws_id, req.bindings).await?;
+    let (dispatched_count, _) = crate::resource_sync::propagate_workspace_resource_updates(
+        &lease,
+        &s.int_http,
+        &s.cluster_token,
+        std::slice::from_ref(&ws_id),
+    )
+    .await;
+    let mut view = lease.get_workspace_resources_view(&ws_id).await?;
+    view.dispatched = dispatched_count > 0;
+    Ok(Json(view))
+}
+
+async fn post_sync_workspace_resources(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    body: Option<Json<SyncWorkspaceResourcesApiRequest>>,
+) -> Result<Json<WorkspaceResourcesView>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let force = body.map(|b| b.0.force).unwrap_or(false);
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let ws = lease.get_workspace(&ws_id).await?;
+    if matches!(
+        ws.status,
+        WorkspaceStatus::Unbound | WorkspaceStatus::Completed | WorkspaceStatus::Paused
+    ) {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace '{}' in status {:?} cannot sync resources directly",
+            ws.workspace_id, ws.status
+        ))
+        .into());
+    }
+    if matches!(
+        ws.status,
+        WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput
+    ) && !force
+    {
+        return Err(TaskFlowError::Conflict(
+            "workspace is currently ACTIVE or AWAITING_INPUT; wait for next item/idle or confirm force=true"
+                .into(),
+        )
+        .into());
+    }
+    let Some(ref node_id) = ws.assigned_node_id else {
+        return Err(
+            TaskFlowError::Conflict("workspace is not hosted on an assigned node".into()).into(),
+        );
+    };
+    if ws.status == WorkspaceStatus::Migrating {
+        return Err(TaskFlowError::Conflict(
+            "workspace is migrating; wait for migration completion".into(),
+        )
+        .into());
+    }
+    let node_view = lease.get_node(node_id).await?;
+    if node_view.node.admin_status == NodeAdminStatus::Offline
+        || node_view.node.health_status == NodeHealthStatus::Unreachable
+    {
+        return Err(TaskFlowError::Conflict(format!(
+            "hosted node '{node_id}' is offline or unreachable"
+        ))
+        .into());
+    }
+    crate::resource_sync::sync_workspace_resources_to_node(
+        &lease,
+        &s.int_http,
+        &s.cluster_token,
+        &ws,
+        &node_view.node.endpoint,
+    )
+    .await?;
+    let mut view = lease.get_workspace_resources_view(&ws_id).await?;
+    view.dispatched = true;
+    Ok(Json(view))
 }
 
 #[cfg(test)]

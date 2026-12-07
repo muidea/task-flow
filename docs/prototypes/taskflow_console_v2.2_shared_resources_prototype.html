@@ -1,0 +1,2812 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TaskFlow v2.2 — 通用共享基础数据与多凭证托管原型</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234f46e5'/%3E%3Cpath d='M8 10h16M8 16h10M8 22h13' stroke='%23fff' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E" />
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-alt: #f1f5f9;
+      --sidebar: #0f172a;
+      --sidebar-border: #1e293b;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text: #0f172a;
+      --text-muted: #475569;
+      --text-soft: #64748b;
+      --text-faint: #94a3b8;
+      --indigo: #4f46e5;
+      --indigo-dark: #4338ca;
+      --indigo-soft: #eef2ff;
+      --indigo-border: #c7d2fe;
+      --emerald: #059669;
+      --emerald-soft: #ecfdf5;
+      --emerald-border: #a7f3d0;
+      --amber: #d97706;
+      --amber-soft: #fffbeb;
+      --amber-border: #fde68a;
+      --rose: #e11d48;
+      --rose-soft: #fff1f2;
+      --rose-border: #fecdd3;
+      --violet: #7c3aed;
+      --violet-soft: #f5f3ff;
+      --violet-border: #ddd6fe;
+      --sky: #0284c7;
+      --sky-soft: #f0f9ff;
+      --sky-border: #bae6fd;
+      --cyan-soft: #ecfeff;
+      --cyan-border: #a5f3fc;
+      --cyan-text: #0e7490;
+      --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+      --shadow-lg: 0 24px 48px -12px rgba(15, 23, 42, 0.28);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0;
+      background: var(--bg); color: var(--text);
+      font-family: var(--sans); font-size: 13px; line-height: 1.5;
+    }
+    button, input, select, textarea { font-family: inherit; font-size: 12px; }
+    button { cursor: pointer; }
+    .mono { font-family: var(--mono); }
+    .hidden { display: none !important; }
+    .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .break-all { word-break: break-all; }
+    .min-w-0 { min-width: 0; }
+
+    /* Shell */
+    .shell { min-height: 100vh; display: flex; position: relative; }
+    .sidebar {
+      width: 236px; background: var(--sidebar); color: #e2e8f0;
+      border-right: 1px solid var(--sidebar-border);
+      display: flex; flex-direction: column; flex-shrink: 0;
+      position: sticky; top: 0; height: 100vh; z-index: 40;
+      transition: width 180ms ease;
+    }
+    .sidebar.collapsed { width: 68px; }
+    .sidebar.collapsed .sb-label { display: none; }
+    .sidebar.collapsed .nav-btn { justify-content: center; padding: 10px 8px; }
+    .sb-head {
+      height: 56px; padding: 0 14px; border-bottom: 1px solid var(--sidebar-border);
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    }
+    .sb-logo { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .sb-badge {
+      width: 32px; height: 32px; border-radius: 9px;
+      background: linear-gradient(135deg, #4f46e5, #6366f1);
+      color: #fff; font-weight: 800; font-size: 13px;
+      display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+    }
+    .sb-nav { flex: 1; padding: 14px 10px; display: flex; flex-direction: column; gap: 5px; overflow-y: auto; }
+    .nav-btn {
+      width: 100%; display: flex; align-items: center; gap: 10px;
+      padding: 9px 11px; border-radius: 10px; border: none;
+      background: transparent; color: #cbd5e1; font-weight: 500; text-align: left;
+      transition: background 120ms, color 120ms;
+    }
+    .nav-btn:hover { background: #1e293b; color: #fff; }
+    .nav-btn.active { background: var(--indigo); color: #fff; font-weight: 600; }
+    .nav-btn svg { width: 16px; height: 16px; flex-shrink: 0; }
+    .nav-count {
+      margin-left: auto; font-size: 10px; font-weight: 700;
+      padding: 1px 7px; border-radius: 999px;
+      background: rgba(255,255,255,0.12); color: #e2e8f0;
+    }
+    .nav-btn.active .nav-count { background: rgba(255,255,255,0.22); color: #fff; }
+    .sb-foot {
+      padding: 10px 12px; border-top: 1px solid var(--sidebar-border);
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    }
+    .conn-pill {
+      padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 600;
+      background: rgba(16, 185, 129, 0.16); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.3);
+    }
+    .icon-sq-btn {
+      width: 30px; height: 30px; border-radius: 8px; border: 1px solid #334155;
+      background: #1e293b; color: #cbd5e1; display: inline-flex; align-items: center; justify-content: center;
+    }
+    .icon-sq-btn:hover { color: #fff; border-color: #475569; }
+
+    /* Main */
+    .main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+    .topbar {
+      background: rgba(255,255,255,0.95); backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border); padding: 11px 24px;
+      position: sticky; top: 0; z-index: 30;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    }
+    .topbar-title { margin: 0; font-size: 17px; font-weight: 700; letter-spacing: -0.01em; }
+    .topbar-sub { margin: 1px 0 0; font-size: 11.5px; color: var(--text-soft); }
+    .content { padding: 20px 24px 36px; display: flex; flex-direction: column; gap: 16px; }
+
+    /* Controls */
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 6px 12px; border-radius: 9px; border: 1px solid var(--border);
+      background: var(--surface); color: var(--text); font-weight: 500;
+      transition: background 120ms, border-color 120ms;
+    }
+    .btn:hover { background: var(--surface-alt); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-primary { background: var(--indigo); color: #fff; border-color: var(--indigo); font-weight: 600; }
+    .btn-primary:hover { background: var(--indigo-dark); border-color: var(--indigo-dark); }
+    .btn-dark { background: #0f172a; color: #fff; border-color: #0f172a; font-weight: 600; }
+    .btn-dark:hover { background: #1e293b; }
+    .btn-amber { background: var(--amber); color: #fff; border-color: var(--amber); font-weight: 600; }
+    .btn-amber:hover { background: #b45309; }
+    .btn-danger { background: var(--rose-soft); color: var(--rose); border-color: var(--rose-border); font-weight: 600; }
+    .btn-danger:hover { background: #ffe4e6; }
+    .btn-danger-solid { background: var(--rose); color: #fff; border-color: var(--rose); font-weight: 600; }
+    .btn-danger-solid:hover { background: #be123c; }
+    .btn-sm { padding: 4px 9px; border-radius: 7px; font-size: 11px; }
+
+    .input, .select, .textarea {
+      width: 100%; padding: 7px 10px; border-radius: 9px;
+      border: 1px solid var(--border); background: #fff; color: var(--text);
+      outline: none; transition: border-color 120ms;
+    }
+    .input:focus, .select:focus, .textarea:focus { border-color: var(--indigo); }
+    .field-label { display: block; font-size: 11.5px; font-weight: 600; color: #334155; margin-bottom: 4px; }
+
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 16px; box-shadow: var(--shadow);
+    }
+    .card-pad { padding: 16px; }
+    .card-title { margin: 0; font-size: 13.5px; font-weight: 700; }
+    .card-sub { margin: 2px 0 0; font-size: 11.5px; color: var(--text-soft); }
+
+    .pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 2px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 600;
+      border: 1px solid transparent; white-space: nowrap;
+    }
+    .pill-indigo { background: var(--indigo-soft); color: var(--indigo-dark); border-color: var(--indigo-border); }
+    .pill-emerald { background: var(--emerald-soft); color: #065f46; border-color: var(--emerald-border); }
+    .pill-amber { background: var(--amber-soft); color: #92400e; border-color: var(--amber-border); }
+    .pill-rose { background: var(--rose-soft); color: #9f1239; border-color: var(--rose-border); }
+    .pill-violet { background: var(--violet-soft); color: #5b21b6; border-color: var(--violet-border); }
+    .pill-cyan { background: var(--cyan-soft); color: var(--cyan-text); border-color: var(--cyan-border); }
+    .pill-slate { background: var(--surface-alt); color: var(--text-muted); border-color: var(--border); }
+
+    .seg-group {
+      display: inline-flex; padding: 3px; border-radius: 10px;
+      background: var(--surface-alt); border: 1px solid var(--border); gap: 3px;
+    }
+    .seg-btn {
+      border: none; background: transparent; color: var(--text-muted);
+      padding: 5px 12px; border-radius: 7px; font-weight: 600; font-size: 11.5px;
+    }
+    .seg-btn.active { background: #fff; color: var(--indigo); box-shadow: 0 1px 2px rgba(15,23,42,0.08); }
+
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+    .res-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+    .form-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .form-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+    .col-span-2 { grid-column: span 2; }
+    .col-span-full { grid-column: 1 / -1; }
+    @media (max-width: 1200px) { .res-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 780px) {
+      .kpi-grid, .res-grid, .form-grid-2, .form-grid-3 { grid-template-columns: 1fr; }
+      .col-span-2 { grid-column: auto; }
+    }
+
+    .toolbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      padding: 12px 14px; border-radius: 14px; background: #fff; border: 1px solid var(--border);
+    }
+    .toolbar-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex: 1; min-width: 240px; }
+
+    /* Tables */
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th {
+      text-align: left; padding: 9px 12px; font-size: 11px; font-weight: 600;
+      color: var(--text-soft); background: #f8fafc; border-bottom: 1px solid var(--border);
+    }
+    td { padding: 10px 12px; border-bottom: 1px solid #f1f5f9; vertical-align: middle; }
+    tr:hover td { background: #fafbff; }
+
+    /* Resource Card */
+    .res-card {
+      background: #fff; border: 1px solid var(--border); border-radius: 14px;
+      padding: 14px; display: flex; flex-direction: column; gap: 10px;
+      box-shadow: var(--shadow); transition: border-color 120ms, box-shadow 120ms;
+    }
+    .res-card:hover { border-color: var(--indigo-border); box-shadow: 0 6px 18px rgba(15, 23, 42, 0.06); }
+    .slot-box {
+      padding: 7px 9px; border-radius: 10px; border: 1px solid var(--border); background: #f8fafc;
+      display: flex; flex-direction: column; gap: 5px;
+    }
+    .slot-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      font-size: 11px;
+    }
+
+    /* Drawers & Modals */
+    .overlay {
+      position: fixed; inset: 0; background: rgba(15, 23, 42, 0.5);
+      z-index: 60; display: flex; align-items: center; justify-content: center; padding: 16px;
+    }
+    .drawer-wrap {
+      position: fixed; inset: 0; background: rgba(15, 23, 42, 0.48);
+      z-index: 55; display: flex; justify-content: flex-end;
+    }
+    .drawer-panel {
+      width: min(760px, 100%); height: 100vh; background: #fff;
+      display: flex; flex-direction: column; box-shadow: var(--shadow-lg);
+      border-left: 1px solid var(--border);
+    }
+    .modal-panel {
+      width: min(760px, 100%); max-height: 90vh; background: #fff; border-radius: 18px;
+      display: flex; flex-direction: column; overflow: hidden; box-shadow: var(--shadow-lg);
+    }
+    .modal-panel.narrow { width: min(520px, 100%); }
+    .modal-panel.wide { width: min(920px, 100%); }
+    .modal-head, .drawer-head {
+      padding: 14px 18px; border-bottom: 1px solid var(--border);
+      display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+    }
+    .modal-body, .drawer-body {
+      padding: 16px 18px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 14px;
+    }
+    .modal-foot {
+      padding: 12px 18px; border-top: 1px solid var(--border); background: #f8fafc;
+      display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap;
+    }
+    .pre-dark {
+      margin: 0; padding: 12px 14px; border-radius: 12px;
+      background: #0f172a; color: #e2e8f0; font-family: var(--mono); font-size: 11px;
+      line-height: 1.55; overflow: auto; max-height: 320px; white-space: pre-wrap; word-break: break-all;
+    }
+    .banner {
+      padding: 10px 14px; border-radius: 12px; border: 1px solid;
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      font-size: 11.5px;
+    }
+    .banner-amber { background: var(--amber-soft); border-color: var(--amber-border); color: #78350f; }
+    .banner-cyan { background: var(--cyan-soft); border-color: var(--cyan-border); color: #164e63; }
+    .banner-rose { background: var(--rose-soft); border-color: var(--rose-border); color: #881337; }
+    .banner-emerald { background: var(--emerald-soft); border-color: var(--emerald-border); color: #064e3b; }
+
+    /* Toast */
+    .toast-box {
+      position: fixed; right: 20px; bottom: 20px; z-index: 90;
+      display: flex; flex-direction: column; gap: 8px; pointer-events: none;
+    }
+    .toast-item {
+      pointer-events: auto; padding: 10px 14px; border-radius: 12px;
+      background: #0f172a; color: #fff; font-size: 12px; font-weight: 500;
+      box-shadow: var(--shadow-lg); max-width: 420px;
+    }
+    .toast-item.error { background: #be123c; }
+    .row-flex { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .between { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .note-box {
+      padding: 10px 12px; border-radius: 11px; background: #f8fafc;
+      border: 1px dashed var(--border-strong); color: var(--text-muted); font-size: 11.5px;
+    }
+    .tag-chk {
+      display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px;
+      border-radius: 8px; border: 1px solid var(--border); background: #fff; cursor: pointer; font-size: 11px;
+    }
+    .tag-chk input { margin: 0; }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <!-- Sidebar -->
+    <aside id="sidebar" class="sidebar">
+      <div class="sb-head">
+        <div class="sb-logo">
+          <div class="sb-badge">TF</div>
+          <div class="sb-label truncate">
+            <div style="font-weight:700;color:#fff;font-size:13.5px;line-height:1.2;">TaskFlow</div>
+            <div style="font-size:11px;color:#94a3b8;line-height:1.2;">v2.2 共享基础数据原型</div>
+          </div>
+        </div>
+      </div>
+
+      <nav class="sb-nav">
+        <button type="button" class="nav-btn" data-tab="overview">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+          <span class="sb-label">监控总览</span>
+        </button>
+        <button type="button" class="nav-btn" data-tab="workspaces">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
+          <span class="sb-label">工作区管理</span>
+          <span id="nav-ws-count" class="sb-label nav-count">0</span>
+        </button>
+        <button type="button" class="nav-btn active" data-tab="resources">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg>
+          <span class="sb-label">基础数据</span>
+          <span id="nav-res-count" class="sb-label nav-count">0</span>
+        </button>
+        <button type="button" class="nav-btn" data-tab="nodes">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="3" width="20" height="7" rx="1.5"/><rect x="2" y="14" width="20" height="7" rx="1.5"/><circle cx="6" cy="6.5" r="1"/><circle cx="6" cy="17.5" r="1"/></svg>
+          <span class="sb-label">节点与迁移</span>
+          <span class="sb-label nav-count">2</span>
+        </button>
+      </nav>
+
+      <div class="sb-foot">
+        <span class="sb-label conn-pill">原型沙箱 · 本地状态</span>
+        <button id="collapse-sidebar-btn" type="button" class="icon-sq-btn" title="收起/展开侧边栏">◀</button>
+      </div>
+    </aside>
+
+    <!-- Main Area -->
+    <div class="main">
+      <header class="topbar">
+        <div>
+          <div class="row-flex">
+            <h1 id="page-title" class="topbar-title">基础数据</h1>
+            <span class="pill pill-indigo">v2.2 交互原型</span>
+            <span class="pill pill-slate">AEAD 加密托管 · 永不回显明文</span>
+          </div>
+          <p id="page-subtitle" class="topbar-sub">统一管理可共享服务器列表、服务端点、多类型访问凭据与 Workspace 动态挂载</p>
+        </div>
+        <div class="row-flex">
+          <button id="top-new-cred-btn" type="button" class="btn">+ 新建凭据</button>
+          <button id="top-new-res-btn" type="button" class="btn btn-dark">+ 新建共享资产</button>
+          <button id="top-new-ws-btn" type="button" class="btn btn-primary">+ 新建工作区</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- TAB: OVERVIEW -->
+        <section id="tab-overview" class="hidden" style="display:flex;flex-direction:column;gap:14px;">
+          <div id="ov-kpis" class="kpi-grid"></div>
+          <div class="card card-pad">
+            <h2 class="card-title">v2.2 核心业务闭环快捷验证入口</h2>
+            <p class="card-sub">可在下方直接跳转关键交互场景，验证账号密码 / API Token / 多凭据共存 / 按组标签一键挂载与动态同步。</p>
+            <div class="row-flex" style="margin-top:12px;">
+              <button type="button" class="btn btn-primary" data-jump-res="catalog">1. 查看多凭据服务器与端点目录</button>
+              <button type="button" class="btn" data-jump-res="credentials">2. 轮换凭据密文观察运行中工作区同步状态</button>
+              <button type="button" class="btn" id="ov-open-ws-cloud">3. 打开 WS-CLOUD-CFG 检查多凭据注入与脱敏预览</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB: WORKSPACES -->
+        <section id="tab-workspaces" class="hidden" style="display:flex;flex-direction:column;gap:14px;">
+          <div id="ws-pending-global-banner" class="hidden banner banner-amber"></div>
+          <div class="card">
+            <div class="between" style="padding:13px 16px;border-bottom:1px solid var(--border);">
+              <div>
+                <h2 class="card-title">工作区列表</h2>
+                <p class="card-sub">展示各工作区挂载的共享资产数、绑定模式及当前节点运行时资源同步状态</p>
+              </div>
+              <button type="button" id="ws-tab-create-btn" class="btn btn-primary btn-sm">+ 新建工作区</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>工作区</th>
+                    <th>状态与节点</th>
+                    <th>已挂载共享资产 / 独立凭据</th>
+                    <th>基础数据同步状态</th>
+                    <th style="text-align:right;">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="ws-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB: SHARED RESOURCES & CREDENTIALS -->
+        <section id="tab-resources" style="display:flex;flex-direction:column;gap:14px;">
+          <div id="res-kpis" class="kpi-grid"></div>
+
+          <div class="between">
+            <div class="seg-group" id="res-subtabs">
+              <button type="button" class="seg-btn active" data-res-sub="catalog">共享资产目录（服务器 / 端点 / 配置）</button>
+              <button type="button" class="seg-btn" data-res-sub="credentials">访问凭据库（密码 / API Token / SSH 密钥 / KV 秘钥）</button>
+            </div>
+            <div class="row-flex" style="font-size:11px;color:var(--text-soft);">
+              <span>提示：点击任意资产或凭据上的「被 N 个工作区使用」可反查引用与删除保护。</span>
+            </div>
+          </div>
+
+          <!-- Sub-view 1: Shared Resource Catalog -->
+          <div id="subview-catalog" style="display:flex;flex-direction:column;gap:12px;">
+            <div class="toolbar">
+              <div class="toolbar-left">
+                <div class="seg-group" id="res-kind-filter">
+                  <button type="button" class="seg-btn active" data-kind="ALL">全部</button>
+                  <button type="button" class="seg-btn" data-kind="SERVER">服务器 (SERVER)</button>
+                  <button type="button" class="seg-btn" data-kind="ENDPOINT">服务端点 (ENDPOINT)</button>
+                  <button type="button" class="seg-btn" data-kind="KV_CONFIG">通用配置 (KV_CONFIG)</button>
+                </div>
+                <select id="res-group-filter" class="select" style="width:150px;"></select>
+                <select id="res-tag-filter" class="select" style="width:150px;"></select>
+                <input id="res-search-input" class="input" style="max-width:220px;" placeholder="搜索名称、别名、IP 或标签..." />
+              </div>
+              <button type="button" id="btn-create-res" class="btn btn-dark">+ 新增资产</button>
+            </div>
+            <div id="res-cards-grid" class="res-grid"></div>
+          </div>
+
+          <!-- Sub-view 2: Credentials Vault -->
+          <div id="subview-credentials" class="hidden" style="display:flex;flex-direction:column;gap:12px;">
+            <div class="banner banner-cyan">
+              <div>
+                <strong>零明文回显策略</strong>：所有账号密码、API Token、SSH 私钥均经控制面本地主密钥 AEAD 加密落盘。列表与读取接口仅展示掩码摘要，仅在任务激活或同步时下发至承载节点的隔离临时目录 <span class="mono">tmp/.taskflow-runtime/</span>。
+              </div>
+              <button type="button" id="btn-create-cred" class="btn btn-primary btn-sm">+ 录入新凭据</button>
+            </div>
+            <div class="toolbar">
+              <div class="toolbar-left">
+                <div class="seg-group" id="cred-kind-filter">
+                  <button type="button" class="seg-btn active" data-ckind="ALL">全部类型</button>
+                  <button type="button" class="seg-btn" data-ckind="PASSWORD">账号密码</button>
+                  <button type="button" class="seg-btn" data-ckind="API_TOKEN">API Token</button>
+                  <button type="button" class="seg-btn" data-ckind="SSH_KEY">SSH 私钥</button>
+                  <button type="button" class="seg-btn" data-ckind="KV_SECRET">组合秘钥包</button>
+                </div>
+                <select id="cred-group-filter" class="select" style="width:150px;"></select>
+                <input id="cred-search-input" class="input" style="max-width:220px;" placeholder="搜索凭据名称、ID 或标签..." />
+              </div>
+            </div>
+            <div class="card">
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>凭据名称 / ID</th>
+                      <th>类型与认证头</th>
+                      <th>掩码摘要（不回显明文）</th>
+                      <th>分组与标签</th>
+                      <th>版本与轮换</th>
+                      <th>引用保护</th>
+                      <th style="text-align:right;">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="cred-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB: NODES -->
+        <section id="tab-nodes" class="hidden" style="display:flex;flex-direction:column;gap:14px;">
+          <div class="card card-pad">
+            <h2 class="card-title">在线节点与运行时边界说明</h2>
+            <p class="card-sub">节点仅持有处于本机托管且未停机的工作区的瞬态运行文件，不包含全局凭据库备份。</p>
+            <div class="form-grid-2" style="margin-top:12px;">
+              <div class="slot-box">
+                <div class="between"><strong>node-linux-wsl</strong><span class="pill pill-emerald">ONLINE · HEALTHY</span></div>
+                <div class="mono" style="font-size:11px;color:var(--text-muted);">tmp/.taskflow-runtime/resources.json ($TASKFLOW_RESOURCES_FILE)</div>
+                <div class="mono" style="font-size:11px;color:var(--text-muted);">tmp/.taskflow-runtime/ssh/config ($TASKFLOW_SSH_CONFIG) · chmod 0600</div>
+              </div>
+              <div class="slot-box">
+                <div class="between"><strong>node-win-01</strong><span class="pill pill-emerald">ONLINE · HEALTHY</span></div>
+                <div class="mono" style="font-size:11px;color:var(--text-muted);">tmp/.taskflow-runtime/ssh/*.key 通过 icacls 锁定当前账户可读</div>
+                <div class="mono" style="font-size:11px;color:var(--text-muted);">quiesce / GC 时立即擦除所有运行时凭证目录</div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Workspace Detail & Runtime Resource Inspector Drawer -->
+  <div id="ws-drawer" class="drawer-wrap hidden">
+    <div class="drawer-panel">
+      <div class="drawer-head">
+        <div class="min-w-0">
+          <div class="row-flex">
+            <h3 id="wd-title" class="card-title" style="font-size:15.5px;">--</h3>
+            <span id="wd-status-pill" class="pill pill-slate">--</span>
+            <span id="wd-node-pill" class="pill pill-slate">--</span>
+          </div>
+          <p id="wd-sub" class="card-sub">--</p>
+        </div>
+        <div class="row-flex">
+          <button type="button" id="wd-toggle-status-btn" class="btn btn-sm" title="切换工作区运行状态，演示空闲自动同步与运行中暂挂差异">切换运行/空闲态</button>
+          <button type="button" id="wd-bind-btn" class="btn btn-primary btn-sm">配置绑定资产/凭据</button>
+          <button type="button" id="wd-close-btn" class="btn btn-sm">关闭</button>
+        </div>
+      </div>
+      <div id="wd-body" class="drawer-body"></div>
+    </div>
+  </div>
+
+  <!-- Reference Usage Drawer -->
+  <div id="ref-drawer" class="drawer-wrap hidden">
+    <div class="drawer-panel" style="width:min(540px,100%);">
+      <div class="drawer-head">
+        <div>
+          <h3 id="rd-title" class="card-title" style="font-size:15px;">引用关系排查</h3>
+          <p id="rd-sub" class="card-sub">--</p>
+        </div>
+        <button type="button" id="rd-close-btn" class="btn btn-sm">关闭</button>
+      </div>
+      <div id="rd-body" class="drawer-body"></div>
+    </div>
+  </div>
+
+  <!-- Create/Edit Shared Resource Modal -->
+  <div id="res-modal" class="overlay hidden">
+    <form id="res-form" novalidate class="modal-panel">
+      <div class="modal-head">
+        <div>
+          <h3 id="rm-title" class="card-title" style="font-size:15px;">新增共享资产</h3>
+          <p class="card-sub">服务器与服务端点支持绑定多份按用途（role）隔离的访问凭据</p>
+        </div>
+        <button type="button" data-close="res-modal" class="btn btn-sm">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-grid-3">
+          <div>
+            <label class="field-label">资产类型 *</label>
+            <select id="rm-kind" class="select">
+              <option value="SERVER">服务器 (SERVER)</option>
+              <option value="ENDPOINT">服务端点 (ENDPOINT)</option>
+              <option value="KV_CONFIG">通用配置 (KV_CONFIG)</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label">展示名称 *</label>
+            <input id="rm-name" class="input" placeholder="如：生产 Web 节点 01" />
+          </div>
+          <div>
+            <label class="field-label">默认别名 (default_alias) *</label>
+            <input id="rm-alias" class="input mono" placeholder="prod_web_01" />
+          </div>
+          <div>
+            <label class="field-label">资产分组 (owner_group)</label>
+            <input id="rm-group" class="input" value="cloud-prod" placeholder="cloud-prod" />
+          </div>
+          <div class="col-span-2">
+            <label class="field-label">环境与角色标签（逗号分隔，可用于一键挂载）</label>
+            <input id="rm-tags" class="input mono" placeholder="env:prod,role:web,region:cn-hz" />
+          </div>
+        </div>
+
+        <!-- SERVER fields -->
+        <div id="rm-server-fields" class="slot-box" style="padding:12px;">
+          <div style="font-weight:700;font-size:12px;">服务器网络与跳板机</div>
+          <div class="form-grid-3">
+            <div>
+              <label class="field-label">主机 / IP *</label>
+              <input id="rm-srv-host" class="input mono" placeholder="10.0.1.11" />
+            </div>
+            <div>
+              <label class="field-label">SSH 端口</label>
+              <input id="rm-srv-port" type="number" min="1" max="65535" value="22" class="input mono" />
+            </div>
+            <div>
+              <label class="field-label">跳板机（可选）</label>
+              <select id="rm-srv-bastion" class="select"></select>
+            </div>
+          </div>
+        </div>
+
+        <!-- ENDPOINT fields -->
+        <div id="rm-endpoint-fields" class="slot-box hidden" style="padding:12px;">
+          <div style="font-weight:700;font-size:12px;">服务端点连接信息</div>
+          <div class="form-grid-3">
+            <div>
+              <label class="field-label">协议类型 *</label>
+              <input id="rm-ep-proto" class="input mono" placeholder="https / postgres / mysql / s3" />
+            </div>
+            <div class="col-span-2">
+              <label class="field-label">访问地址 URL *</label>
+              <input id="rm-ep-url" class="input mono" placeholder="https://registry.example.com" />
+            </div>
+          </div>
+        </div>
+
+        <!-- Multi-credential slots (for SERVER / ENDPOINT) -->
+        <div id="rm-slots-section" class="slot-box" style="padding:12px;">
+          <div class="between">
+            <div>
+              <strong style="font-size:12px;">多凭据槽位配置（同一资产可同时使用多份凭证）</strong>
+              <div style="font-size:11px;color:var(--text-soft);">例如服务器可分别配置 <span class="mono">ssh</span> 登录凭据、<span class="mono">sudo</span> 提权密码、<span class="mono">service_api</span> Token</div>
+            </div>
+            <button type="button" id="rm-add-slot-btn" class="btn btn-sm">+ 添加凭据槽位</button>
+          </div>
+          <div id="rm-slots-list" style="display:flex;flex-direction:column;gap:8px;margin-top:6px;"></div>
+        </div>
+
+        <!-- KV_CONFIG fields -->
+        <div id="rm-kv-section" class="slot-box hidden" style="padding:12px;">
+          <div class="between">
+            <strong style="font-size:12px;">非敏感配置键值对（禁止填写密码/私钥）</strong>
+            <button type="button" id="rm-add-kv-btn" class="btn btn-sm">+ 添加键值</button>
+          </div>
+          <div id="rm-kv-list" style="display:flex;flex-direction:column;gap:8px;margin-top:6px;"></div>
+        </div>
+
+        <div>
+          <label class="field-label">备注用途</label>
+          <input id="rm-desc" class="input" placeholder="如：面向外网入口 Nginx 与静态发布节点" />
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" data-close="res-modal" class="btn">取消</button>
+        <button type="submit" class="btn btn-primary">保存共享资产</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Create / Rotate Credential Modal -->
+  <div id="cred-modal" class="overlay hidden">
+    <form id="cred-form" novalidate class="modal-panel narrow">
+      <div class="modal-head">
+        <div>
+          <h3 id="cm-title" class="card-title" style="font-size:15px;">录入新访问凭据</h3>
+          <p id="cm-sub" class="card-sub">密文保存后在控制台仅显示脱敏摘要</p>
+        </div>
+        <button type="button" data-close="cred-modal" class="btn btn-sm">×</button>
+      </div>
+      <div class="modal-body">
+        <div id="cm-meta-fields" class="form-grid-2">
+          <div>
+            <label class="field-label">凭据名称 *</label>
+            <input id="cm-name" class="input" placeholder="如：Cloudflare DNS API Token" />
+          </div>
+          <div>
+            <label class="field-label">凭据类型 *</label>
+            <select id="cm-kind" class="select">
+              <option value="PASSWORD">账号密码 (PASSWORD)</option>
+              <option value="API_TOKEN">API Token (API_TOKEN)</option>
+              <option value="SSH_KEY">SSH 私钥 (SSH_KEY)</option>
+              <option value="KV_SECRET">组合秘钥包 (KV_SECRET)</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label">分组</label>
+            <input id="cm-group" class="input" value="cloud-prod" />
+          </div>
+          <div>
+            <label class="field-label">标签（逗号分隔）</label>
+            <input id="cm-tags" class="input mono" placeholder="cloud,dns,prod" />
+          </div>
+        </div>
+
+        <div id="cm-rotate-notice" class="hidden banner banner-amber">
+          <span>正在执行密钥轮换（不修改既有凭据类型与 ID）；提交后将自动重算并触发关联工作区同步。</span>
+        </div>
+
+        <!-- Secret payload blocks by kind -->
+        <div id="cm-sec-password" class="slot-box" style="padding:12px;">
+          <div class="form-grid-2">
+            <div>
+              <label class="field-label">账号 / 用户名 *</label>
+              <input id="cm-pw-user" class="input mono" placeholder="deploy_bot" />
+            </div>
+            <div>
+              <label class="field-label">密码 *</label>
+              <input id="cm-pw-pass" type="password" class="input mono" placeholder="输入新密码（加密存储）" />
+            </div>
+          </div>
+        </div>
+
+        <div id="cm-sec-token" class="slot-box hidden" style="padding:12px;">
+          <div>
+            <label class="field-label">API Token / Bearer 密文 *</label>
+            <input id="cm-tk-val" type="password" class="input mono" placeholder="cf_live_..." />
+          </div>
+          <div class="form-grid-2">
+            <div>
+              <label class="field-label">认证方式 (Scheme)</label>
+              <select id="cm-tk-scheme" class="select mono">
+                <option value="Bearer">Bearer</option>
+                <option value="Token">Token</option>
+                <option value="Basic">Basic</option>
+                <option value="Raw">Raw</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label">Header 名称</label>
+              <input id="cm-tk-header" class="input mono" value="Authorization" />
+            </div>
+          </div>
+        </div>
+
+        <div id="cm-sec-ssh" class="slot-box hidden" style="padding:12px;">
+          <div class="form-grid-2">
+            <div>
+              <label class="field-label">SSH 登录用户名 *</label>
+              <input id="cm-ssh-user" class="input mono" placeholder="ops" />
+            </div>
+            <div>
+              <label class="field-label">私钥口令 Passphrase（可选）</label>
+              <input id="cm-ssh-passphrase" type="password" class="input mono" />
+            </div>
+          </div>
+          <div>
+            <label class="field-label">私钥 PEM 内容 *</label>
+            <textarea id="cm-ssh-key" rows="3" class="textarea mono" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
+          </div>
+        </div>
+
+        <div id="cm-sec-kv" class="slot-box hidden" style="padding:12px;">
+          <div class="between">
+            <strong style="font-size:12px;">多字段组合秘钥（如 ACCESS_KEY_ID / SECRET）</strong>
+            <button type="button" id="cm-add-kv-btn" class="btn btn-sm">+ 添加秘钥键</button>
+          </div>
+          <div id="cm-kv-list" style="display:flex;flex-direction:column;gap:8px;margin-top:6px;"></div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" data-close="cred-modal" class="btn">取消</button>
+        <button type="submit" id="cm-submit-btn" class="btn btn-primary">加密保存凭据</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Workspace Resource & Selector Binding Modal -->
+  <div id="bind-modal" class="overlay hidden">
+    <div class="modal-panel wide">
+      <div class="modal-head">
+        <div>
+          <h3 id="bm-title" class="card-title" style="font-size:15px;">配置工作区共享资产与多凭证挂载</h3>
+          <p class="card-sub">支持「按资产组 / 环境标签一键挂载」与「显式逐条挂载资产 / 独立凭据」，自动检查环境变量撞名</p>
+        </div>
+        <button type="button" data-close="bind-modal" class="btn btn-sm">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="between">
+          <div class="seg-group" id="bm-mode-tabs">
+            <button type="button" class="seg-btn active" data-bmode="selector">方式 A：按资产组 / 环境标签一键挂载</button>
+            <button type="button" class="seg-btn" data-bmode="direct_res">方式 B：逐条挂载服务器 / 端点 / 配置</button>
+            <button type="button" class="seg-btn" data-bmode="direct_cred">方式 C：直接挂载多份独立凭据（API Token / 账密）</button>
+          </div>
+          <span id="bm-ws-hint" class="pill pill-indigo">--</span>
+        </div>
+
+        <!-- Mode A: Selector -->
+        <div id="bm-panel-selector" class="slot-box" style="padding:12px;">
+          <div style="font-weight:700;">按资产组 / 环境标签一键动态挂载</div>
+          <div class="form-grid-3">
+            <div>
+              <label class="field-label">限定资产分组 (owner_group)</label>
+              <select id="bm-sel-group" class="select"></select>
+            </div>
+            <div>
+              <label class="field-label">别名前缀（可选，防冲突）</label>
+              <input id="bm-sel-prefix" class="input mono" placeholder="如 prod_" />
+            </div>
+            <div>
+              <label class="field-label">限定资产类型</label>
+              <select id="bm-sel-kind" class="select">
+                <option value="">全部资产类型</option>
+                <option value="SERVER">仅服务器 (SERVER)</option>
+                <option value="ENDPOINT">仅服务端点 (ENDPOINT)</option>
+                <option value="KV_CONFIG">仅通用配置 (KV_CONFIG)</option>
+              </select>
+            </div>
+          </div>
+          <div>
+            <label class="field-label">必须同时命中的标签 (required_tags，AND 匹配)</label>
+            <div id="bm-sel-tags-wrap" class="row-flex" style="margin-top:4px;"></div>
+          </div>
+          <div id="bm-sel-preview" class="note-box"></div>
+          <div style="display:flex;justify-content:flex-end;">
+            <button type="button" id="bm-add-selector-btn" class="btn btn-primary btn-sm">+ 添加该动态选择规则</button>
+          </div>
+        </div>
+
+        <!-- Mode B: Direct Resource -->
+        <div id="bm-panel-direct-res" class="slot-box hidden" style="padding:12px;">
+          <div class="form-grid-3">
+            <div>
+              <label class="field-label">选择共享资产</label>
+              <select id="bm-dr-select" class="select"></select>
+            </div>
+            <div>
+              <label class="field-label">工作区内别名覆盖（可选）</label>
+              <input id="bm-dr-alias" class="input mono" placeholder="留空使用 default_alias" />
+            </div>
+            <div>
+              <label class="field-label">自定义标准环境变量映射（可选）</label>
+              <input id="bm-dr-env" class="input mono" placeholder="如 ssh.password=PROD_SSH_PASS" />
+            </div>
+          </div>
+          <div style="display:flex;justify-content:flex-end;">
+            <button type="button" id="bm-add-dr-btn" class="btn btn-primary btn-sm">+ 挂载所选资产</button>
+          </div>
+        </div>
+
+        <!-- Mode C: Direct Credential -->
+        <div id="bm-panel-direct-cred" class="slot-box hidden" style="padding:12px;">
+          <div class="form-grid-3">
+            <div>
+              <label class="field-label">选择访问凭据</label>
+              <select id="bm-dc-select" class="select"></select>
+            </div>
+            <div>
+              <label class="field-label">工作区内唯一别名 (alias) *</label>
+              <input id="bm-dc-alias" class="input mono" placeholder="如 cloudflare / github_bot" />
+            </div>
+            <div>
+              <label class="field-label">自定义 CLI 变量映射（逗号分隔，可选）</label>
+              <input id="bm-dc-env" class="input mono" placeholder="如 TOKEN=CLOUDFLARE_API_TOKEN" />
+            </div>
+          </div>
+          <div style="display:flex;justify-content:flex-end;">
+            <button type="button" id="bm-add-dc-btn" class="btn btn-primary btn-sm">+ 挂载该独立凭据</button>
+          </div>
+        </div>
+
+        <!-- Draft Bindings & Live Conflict Verification -->
+        <div>
+          <div class="between" style="margin-bottom:6px;">
+            <strong style="font-size:12.5px;">当前工作区绑定清单（含实时展开冲突检测）</strong>
+            <span id="bm-collision-badge" class="pill pill-emerald">0 个变量冲突</span>
+          </div>
+          <div id="bm-conflict-alert" class="hidden banner banner-rose" style="margin-bottom:8px;"></div>
+          <div class="card">
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>绑定模式</th>
+                    <th>目标资产 / 规则</th>
+                    <th>别名 / 环境变量映射</th>
+                    <th>实时命中生效条目</th>
+                    <th style="text-align:right;">移除</th>
+                  </tr>
+                </thead>
+                <tbody id="bm-draft-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" data-close="bind-modal" class="btn">取消</button>
+        <button type="button" id="bm-save-btn" class="btn btn-primary">保存绑定并校验同步</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Create Workspace Modal (Demonstrating cred:<id> + Shared Resource Integration) -->
+  <div id="cw-modal" class="overlay hidden">
+    <form id="cw-form" novalidate class="modal-panel">
+      <div class="modal-head">
+        <div>
+          <h3 class="card-title" style="font-size:15px;">新建工作区（集成共享基础数据选择）</h3>
+          <p class="card-sub">验证：默认 `#cw-disk` 为 `step="1" value="2048"` 且折叠内不再静默拦截；支持选择已有凭据引用与资产组一键挂载</p>
+        </div>
+        <button type="button" data-close="cw-modal" class="btn btn-sm">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-grid-2">
+          <div>
+            <label class="field-label">工作区名称 *</label>
+            <input id="cw-name" class="input" placeholder="如：云上生产集群巡检工程" />
+          </div>
+          <div>
+            <label class="field-label">初始节点</label>
+            <select id="cw-node" class="select">
+              <option value="node-linux-wsl">node-linux-wsl (空闲)</option>
+              <option value="node-win-01">node-win-01 (空闲)</option>
+              <option value="">待调度池 (UNBOUND)</option>
+            </select>
+          </div>
+        </div>
+        <div>
+          <label class="field-label">工作区目标 *</label>
+          <textarea id="cw-goal" rows="2" class="textarea" placeholder="描述任务交付目标..."></textarea>
+        </div>
+        <div class="slot-box" style="padding:12px;">
+          <strong style="font-size:12px;">一键绑定共享基础数据（按资产组/标签 + 独立凭据）</strong>
+          <div class="form-grid-2">
+            <div>
+              <label class="field-label">挂载环境标签选择器（可选）</label>
+              <select id="cw-bind-tag" class="select">
+                <option value="">不挂载环境组</option>
+                <option value="env:prod">所有带 env:prod 标签资产</option>
+                <option value="env:staging">所有带 env:staging 标签资产</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label">附加中间数据仓库 Git 凭据引用（cred:&lt;id&gt;）</label>
+              <select id="cw-pds-cred" class="select mono"></select>
+            </div>
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div>
+            <label class="field-label">磁盘配额 (MB)</label>
+            <input id="cw-disk" type="number" min="128" step="1" value="2048" class="input" />
+          </div>
+          <div>
+            <label class="field-label">工作区初始状态</label>
+            <select id="cw-status" class="select">
+              <option value="IDLE">IDLE（已绑定可立即自动同步）</option>
+              <option value="ACTIVE">ACTIVE（运行中，更新时提示待同步）</option>
+            </select>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" data-close="cw-modal" class="btn">取消</button>
+        <button type="submit" class="btn btn-primary">创建工作区</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Confirm Modal -->
+  <div id="confirm-modal" class="overlay hidden">
+    <div class="modal-panel narrow">
+      <div class="modal-head">
+        <div>
+          <h3 id="cf-title" class="card-title" style="font-size:15px;">确认操作</h3>
+          <p id="cf-sub" class="card-sub">--</p>
+        </div>
+        <button type="button" data-close="confirm-modal" class="btn btn-sm">×</button>
+      </div>
+      <div class="modal-body">
+        <div id="cf-msg" style="font-size:12.5px;color:#334155;"></div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" data-close="confirm-modal" class="btn">取消</button>
+        <button type="button" id="cf-ok-btn" class="btn btn-danger-solid">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-box" class="toast-box"></div>
+
+  <script>
+    const KIND_LABELS = {
+      SERVER: '服务器',
+      ENDPOINT: '服务端点',
+      KV_CONFIG: '通用配置',
+      PASSWORD: '账号密码',
+      API_TOKEN: 'API Token',
+      SSH_KEY: 'SSH 私钥',
+      KV_SECRET: '组合秘钥包',
+    };
+
+    const RESERVED_PREFIXES = ['TASKFLOW_', 'TF_SRV_', 'TF_EP_', 'TF_CFG_', 'TF_CRED_', 'GIT_', 'LD_', 'DYLD_'];
+    const RESERVED_EXACT = new Set([
+      'PATH', 'HOME', 'USERPROFILE', 'SHELL', 'PWD', 'TMP', 'TEMP', 'TMPDIR',
+      'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
+    ]);
+
+    const state = {
+      activeTab: 'resources',
+      resSubTab: 'catalog',
+      resKindFilter: 'ALL',
+      resGroupFilter: 'ALL',
+      resTagFilter: 'ALL',
+      resSearch: '',
+      credKindFilter: 'ALL',
+      credGroupFilter: 'ALL',
+      credSearch: '',
+      openWsId: null,
+      wsDrawerTab: 'summary', // summary | json | ssh
+      redactSimText: '',
+      editingResId: null,
+      editingCredId: null,
+      credModalMode: 'create', // create | rotate
+      bindWsId: null,
+      bindMode: 'selector',
+      bindDraft: [],
+      confirmCb: null,
+      seqCounter: 100,
+
+      credentials: [
+        {
+          credential_id: 'CRED-PROD-SSH',
+          name: '生产机房运维 SSH 私钥',
+          kind: 'SSH_KEY',
+          owner_group: 'cloud-prod',
+          tags: ['env:prod', 'ssh'],
+          description: '统一免密登录阿里云杭州可用区主机',
+          masked_preview: 'user: ops | SHA256:8xK2...vQ9m',
+          header_name: null,
+          scheme: null,
+          revision: 3,
+          secret_mock: { username: 'ops', private_key: '-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAA...\n-----END OPENSSH PRIVATE KEY-----' },
+          updated_at: '2026-12-07 14:20',
+          rotated_at: '2026-12-06 18:00',
+        },
+        {
+          credential_id: 'CRED-PROD-SUDO',
+          name: '生产节点 Sudo 提权密码',
+          kind: 'PASSWORD',
+          owner_group: 'cloud-prod',
+          tags: ['env:prod', 'sudo'],
+          description: '供 Ansible / 部署脚本执行 systemctl 重载',
+          masked_preview: 'user: ops | ********9k3M',
+          header_name: null,
+          scheme: null,
+          revision: 2,
+          secret_mock: { username: 'ops', password: 'SuperSecretSudo!9k3M' },
+          updated_at: '2026-12-06 10:15',
+          rotated_at: '2026-12-06 10:15',
+        },
+        {
+          credential_id: 'CRED-CF-TOKEN',
+          name: 'Cloudflare DNS 管理 Token',
+          kind: 'API_TOKEN',
+          owner_group: 'cloud-prod',
+          tags: ['cloud', 'dns', 'env:prod'],
+          description: '管理业务域名解析与 Edge 路由切换',
+          masked_preview: 'Bearer | ****c48f',
+          header_name: 'Authorization',
+          scheme: 'Bearer',
+          revision: 4,
+          secret_mock: { token: 'cf_live_9812abcd_token_c48f', scheme: 'Bearer', header_name: 'Authorization' },
+          updated_at: '2026-12-07 09:40',
+          rotated_at: '2026-12-07 09:40',
+        },
+        {
+          credential_id: 'CRED-HARBOR-BOT',
+          name: 'Harbor 镜像仓库机器人账号',
+          kind: 'PASSWORD',
+          owner_group: 'cloud-prod',
+          tags: ['registry', 'docker'],
+          description: '推送和拉取私有容器镜像',
+          masked_preview: 'user: robot$tf-ci | ********77Xp',
+          header_name: null,
+          scheme: null,
+          revision: 1,
+          secret_mock: { username: 'robot$tf-ci', password: 'HarborBotPassword#77Xp' },
+          updated_at: '2026-12-04 16:00',
+          rotated_at: null,
+        },
+        {
+          credential_id: 'CRED-NODE-API',
+          name: 'Web 网关内部管理 API Token',
+          kind: 'API_TOKEN',
+          owner_group: 'cloud-prod',
+          tags: ['env:prod', 'gateway'],
+          description: '查询和重载服务器上的 Nginx 上游状态',
+          masked_preview: 'X-Admin-Token | ****a910',
+          header_name: 'X-Admin-Token',
+          scheme: 'Raw',
+          revision: 1,
+          secret_mock: { token: 'gw_adm_secret_2026_a910', scheme: 'Raw', header_name: 'X-Admin-Token' },
+          updated_at: '2026-12-05 11:20',
+          rotated_at: null,
+        },
+        {
+          credential_id: 'CRED-ALIYUN-RAM',
+          name: '阿里云 RAM 只读与 SLB 配置 AK/SK',
+          kind: 'KV_SECRET',
+          owner_group: 'cloud-staging',
+          tags: ['cloud:aliyun', 'ram'],
+          description: '同时包含 ACCESS_KEY_ID 与 ACCESS_KEY_SECRET',
+          masked_preview: '2 个秘钥键 (ACCESS_KEY_ID, ACCESS_KEY_SECRET)',
+          header_name: null,
+          scheme: null,
+          revision: 1,
+          secret_mock: { ACCESS_KEY_ID: 'LTAI5tMockKeyId991', ACCESS_KEY_SECRET: 'MockAliyunSecret991XYz' },
+          updated_at: '2026-12-03 19:10',
+          rotated_at: null,
+        },
+      ],
+
+      resources: [
+        {
+          resource_id: 'SRV-JUMP-HZ',
+          name: '杭州生产跳板机',
+          kind: 'SERVER',
+          default_alias: 'jump_hz',
+          owner_group: 'cloud-prod',
+          tags: ['env:prod', 'role:bastion', 'region:cn-hz'],
+          description: '外网唯一 SSH 接入跳板',
+          revision: 2,
+          spec: {
+            kind: 'SERVER',
+            host: '47.98.10.2',
+            port: 2222,
+            bastion_resource_id: '',
+            credential_slots: [
+              { role: 'ssh', credential_id: 'CRED-PROD-SSH', note: 'SSH 登录私钥' },
+            ],
+          },
+        },
+        {
+          resource_id: 'SRV-PROD-WEB-01',
+          name: '生产 Web 网关 01',
+          kind: 'SERVER',
+          default_alias: 'prod_web_01',
+          owner_group: 'cloud-prod',
+          tags: ['env:prod', 'role:web', 'region:cn-hz'],
+          description: 'Nginx 入口与 TLS 证书宿主（同时挂载 3 份不同凭证）',
+          revision: 3,
+          spec: {
+            kind: 'SERVER',
+            host: '10.0.1.11',
+            port: 22,
+            bastion_resource_id: 'SRV-JUMP-HZ',
+            credential_slots: [
+              { role: 'ssh', credential_id: 'CRED-PROD-SSH', note: '登录密钥' },
+              { role: 'sudo', credential_id: 'CRED-PROD-SUDO', note: 'systemctl 提权密码' },
+              { role: 'service_api', credential_id: 'CRED-NODE-API', note: '本地网关管理 Token' },
+            ],
+          },
+        },
+        {
+          resource_id: 'SRV-PROD-WEB-02',
+          name: '生产 Web 网关 02',
+          kind: 'SERVER',
+          default_alias: 'prod_web_02',
+          owner_group: 'cloud-prod',
+          tags: ['env:prod', 'role:web', 'region:cn-hz'],
+          description: '备用入口网关（密码 + Sudo 双凭据）',
+          revision: 1,
+          spec: {
+            kind: 'SERVER',
+            host: '10.0.1.12',
+            port: 22,
+            bastion_resource_id: 'SRV-JUMP-HZ',
+            credential_slots: [
+              { role: 'ssh', credential_id: 'CRED-PROD-SUDO', note: '账号密码直连' },
+            ],
+          },
+        },
+        {
+          resource_id: 'SRV-STG-APP-01',
+          name: '预发测试应用机 01',
+          kind: 'SERVER',
+          default_alias: 'stg_app_01',
+          owner_group: 'cloud-staging',
+          tags: ['env:staging', 'role:app', 'region:cn-hz'],
+          description: 'Staging 验证环境主机',
+          revision: 1,
+          spec: {
+            kind: 'SERVER',
+            host: '10.0.8.21',
+            port: 22,
+            bastion_resource_id: '',
+            credential_slots: [
+              { role: 'ssh', credential_id: 'CRED-PROD-SSH', note: '运维私钥' },
+            ],
+          },
+        },
+        {
+          resource_id: 'EP-HARBOR',
+          name: '企业私有 Harbor 仓库',
+          kind: 'ENDPOINT',
+          default_alias: 'harbor',
+          owner_group: 'cloud-prod',
+          tags: ['env:prod', 'registry'],
+          description: '生产及预发共用镜像源',
+          revision: 1,
+          spec: {
+            kind: 'ENDPOINT',
+            protocol: 'https',
+            endpoint_url: 'https://registry.example.com',
+            credential_slots: [
+              { role: 'auth', credential_id: 'CRED-HARBOR-BOT', note: 'Docker 登录账号密码' },
+            ],
+          },
+        },
+        {
+          resource_id: 'CFG-CLOUD-VARS',
+          name: '杭州生产集群公共配置',
+          kind: 'KV_CONFIG',
+          default_alias: 'cluster_vars',
+          owner_group: 'cloud-prod',
+          tags: ['env:prod', 'config'],
+          description: '非敏感 VPC / 可用区 / 集群基础变量',
+          revision: 1,
+          spec: {
+            kind: 'KV_CONFIG',
+            entries: { REGION: 'cn-hangzhou', VPC_ID: 'vpc-bp1xyz998', DOMAIN_ROOT: 'example.com' },
+          },
+        },
+      ],
+
+      workspaces: [
+        {
+          workspace_id: 'WS-CLOUD-CFG',
+          name: '管理和维护云上配置',
+          goal: '维护杭州生产 Web 网关、DNS 路由与镜像仓库部署清单',
+          status: 'ACTIVE',
+          assigned_node_id: 'node-linux-wsl',
+          pds_cred_ref: 'cred:CRED-CF-TOKEN',
+          bindings: [
+            {
+              binding_id: 'BND-1',
+              mode: 'RESOURCE_SELECTOR',
+              target: { owner_group: 'cloud-prod', required_tags: ['env:prod'], kinds: [], alias_prefix: '' },
+            },
+            {
+              binding_id: 'BND-2',
+              mode: 'DIRECT_CREDENTIAL',
+              target: {
+                credential_id: 'CRED-CF-TOKEN',
+                alias: 'cloudflare',
+                env_aliases: { TOKEN: 'CLOUDFLARE_API_TOKEN' },
+              },
+            },
+            {
+              binding_id: 'BND-3',
+              mode: 'DIRECT_CREDENTIAL',
+              target: {
+                credential_id: 'CRED-ALIYUN-RAM',
+                alias: 'aliyun_ram',
+                env_aliases: {},
+              },
+            },
+          ],
+          node_synced_resource_digest: null,
+        },
+        {
+          workspace_id: 'WS-API-DEPLOY',
+          name: '网关发布与回归流水线',
+          goal: '构建镜像推送 Harbor 并滚动发布到预发与生产网关',
+          status: 'IDLE',
+          assigned_node_id: 'node-linux-wsl',
+          pds_cred_ref: '',
+          bindings: [
+            {
+              binding_id: 'BND-4',
+              mode: 'DIRECT_RESOURCE',
+              target: { resource_id: 'SRV-PROD-WEB-01', alias_override: '', env_aliases: {} },
+            },
+            {
+              binding_id: 'BND-5',
+              mode: 'DIRECT_RESOURCE',
+              target: { resource_id: 'EP-HARBOR', alias_override: '', env_aliases: {} },
+            },
+          ],
+          node_synced_resource_digest: null,
+        },
+        {
+          workspace_id: 'WS-STG-CHECK',
+          name: '预发环境基线巡检',
+          goal: '检查 Staging 主机与阿里云 SLB 状态',
+          status: 'UNBOUND',
+          assigned_node_id: null,
+          pds_cred_ref: '',
+          bindings: [
+            {
+              binding_id: 'BND-6',
+              mode: 'RESOURCE_SELECTOR',
+              target: { owner_group: 'cloud-staging', required_tags: ['env:staging'], kinds: ['SERVER'], alias_prefix: 'stg_' },
+            },
+          ],
+          node_synced_resource_digest: null,
+        },
+      ],
+    };
+
+    // Helpers
+    function esc(s) {
+      return String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function normEnvPart(s) {
+      return String(s || '')
+        .trim()
+        .toUpperCase()
+        .replace(/[^A-Z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '') || 'ITEM';
+    }
+
+    function fnvHash(str) {
+      let h = 2166136261;
+      for (let i = 0; i < str.length; i++) {
+        h ^= str.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      return (h >>> 0).toString(16).padStart(8, '0');
+    }
+
+    function toast(msg, isErr = false) {
+      const box = document.getElementById('toast-box');
+      const item = document.createElement('div');
+      item.className = `toast-item${isErr ? ' error' : ''}`;
+      item.textContent = msg;
+      box.appendChild(item);
+      setTimeout(() => item.remove(), 3400);
+    }
+
+    function openModal(id) {
+      document.getElementById(id)?.classList.remove('hidden');
+    }
+    function closeModal(id) {
+      document.getElementById(id)?.classList.add('hidden');
+    }
+
+    function openConfirm({ title, sub, message, confirmText = '确认', onConfirm }) {
+      document.getElementById('cf-title').textContent = title;
+      document.getElementById('cf-sub').textContent = sub || '';
+      document.getElementById('cf-msg').innerHTML = message;
+      document.getElementById('cf-ok-btn').textContent = confirmText;
+      state.confirmCb = onConfirm;
+      openModal('confirm-modal');
+    }
+
+    function findCred(id) {
+      return state.credentials.find(c => c.credential_id === id);
+    }
+    function findRes(id) {
+      return state.resources.find(r => r.resource_id === id);
+    }
+
+    function matchSelector(selector, res) {
+      const grp = (selector.owner_group || '').trim();
+      if (grp && res.owner_group !== grp) return false;
+      const reqTags = selector.required_tags || [];
+      for (const t of reqTags) {
+        if (!res.tags.includes(t)) return false;
+      }
+      const kinds = selector.kinds || [];
+      if (kinds.length && !kinds.includes(res.kind)) return false;
+      return true;
+    }
+
+    // Resolve Workspace Bindings -> Effective servers/endpoints/configs/credentials + env vars + collisions
+    function resolveWorkspaceBindings(ws, customBindings = null) {
+      const bindings = customBindings || ws.bindings || [];
+      const seenAliases = new Map();
+      const envMap = new Map(); // envName -> sourceLabel
+      const conflicts = [];
+      const resolvedItems = [];
+      const servers = [];
+      const endpoints = [];
+      const kvConfigs = [];
+      const standaloneCreds = [];
+      const secretsForRedaction = [];
+
+      const registerEnv = (envName, sourceLabel, secretVal = null) => {
+        if (RESERVED_EXACT.has(envName) || RESERVED_PREFIXES.some(p => envName.startsWith(p) && !sourceLabel.startsWith('auto:'))) {
+          // Only user-supplied aliases are blocked on reserved names
+          if (!sourceLabel.startsWith('auto:')) {
+            conflicts.push(`环境变量 ${envName} 为系统保留名称（来源：${sourceLabel}）`);
+            return;
+          }
+        }
+        if (envMap.has(envName)) {
+          conflicts.push(`环境变量 ${envName} 冲突：同时被「${envMap.get(envName)}」与「${sourceLabel}」占用`);
+          return;
+        }
+        envMap.set(envName, sourceLabel);
+        if (secretVal && String(secretVal).length >= 6) {
+          secretsForRedaction.push({ alias: sourceLabel, value: String(secretVal) });
+        }
+      };
+
+      const expandSlot = (prefix, resAlias, slot) => {
+        const cred = findCred(slot.credential_id);
+        if (!cred) return { role: slot.role, missing: true };
+        const rNorm = normEnvPart(slot.role);
+        const envVars = {};
+        if (cred.kind === 'PASSWORD') {
+          const u = `${prefix}_${rNorm}_USER`;
+          const p = `${prefix}_${rNorm}_PASS`;
+          registerEnv(u, `auto:${resAlias}.${slot.role}`, cred.secret_mock.username);
+          registerEnv(p, `auto:${resAlias}.${slot.role}`, cred.secret_mock.password);
+          envVars.username_env = u;
+          envVars.password_env = p;
+        } else if (cred.kind === 'API_TOKEN') {
+          const t = `${prefix}_${rNorm}_TOKEN`;
+          const h = `${prefix}_${rNorm}_HEADER`;
+          const s = `${prefix}_${rNorm}_SCHEME`;
+          registerEnv(t, `auto:${resAlias}.${slot.role}`, cred.secret_mock.token);
+          registerEnv(h, `auto:${resAlias}.${slot.role}`);
+          registerEnv(s, `auto:${resAlias}.${slot.role}`);
+          envVars.token_env = t;
+          envVars.header_name = cred.header_name;
+          envVars.scheme = cred.scheme;
+        } else if (cred.kind === 'SSH_KEY') {
+          const u = `${prefix}_${rNorm}_USER`;
+          const kf = `${prefix}_${rNorm}_KEY_FILE`;
+          registerEnv(u, `auto:${resAlias}.${slot.role}`);
+          registerEnv(kf, `auto:${resAlias}.${slot.role}`);
+          secretsForRedaction.push({ alias: `${resAlias}.${slot.role}`, value: cred.secret_mock.private_key });
+          envVars.username_env = u;
+          envVars.key_file = `tmp/.taskflow-runtime/ssh/${resAlias}_${slot.role}.key`;
+        } else if (cred.kind === 'KV_SECRET') {
+          const keys = Object.keys(cred.secret_mock || {});
+          keys.forEach(k => {
+            const ek = `${prefix}_${rNorm}_${normEnvPart(k)}`;
+            registerEnv(ek, `auto:${resAlias}.${slot.role}`, cred.secret_mock[k]);
+          });
+          envVars.keys = keys;
+        }
+        return { credential_id: cred.credential_id, name: cred.name, kind: cred.kind, ...envVars };
+      };
+
+      const addResource = (res, rawAlias, origin, envAliases = {}) => {
+        let alias = rawAlias || res.default_alias;
+        if (seenAliases.has(alias)) {
+          if (origin === '直绑') {
+            conflicts.push(`别名「${alias}」存在重复，请修改 alias_override`);
+            return;
+          }
+          // Selector suffix fallback if same alias already occupied
+          let idx = 2;
+          while (seenAliases.has(`${alias}_${idx}`)) idx++;
+          alias = `${alias}_${idx}`;
+        }
+        seenAliases.set(alias, res.resource_id);
+        const aNorm = normEnvPart(alias);
+
+        if (res.spec.kind === 'SERVER') {
+          const prefix = `TF_SRV_${aNorm}`;
+          registerEnv(`${prefix}_HOST`, `auto:${alias}`);
+          registerEnv(`${prefix}_PORT`, `auto:${alias}`);
+          const credOut = {};
+          const slotEnvList = [`${prefix}_HOST`, `${prefix}_PORT`];
+          (res.spec.credential_slots || []).forEach(slot => {
+            const resSlot = expandSlot(prefix, alias, slot);
+            credOut[slot.role] = resSlot;
+            Object.values(resSlot).forEach(v => {
+              if (typeof v === 'string' && v.startsWith('TF_')) slotEnvList.push(v);
+            });
+          });
+          Object.entries(envAliases).forEach(([slotKey, customVar]) => {
+            registerEnv(customVar, `${alias} (${slotKey})`);
+            slotEnvList.push(customVar);
+          });
+          const bastionRes = res.spec.bastion_resource_id ? findRes(res.spec.bastion_resource_id) : null;
+          const srvObj = {
+            alias,
+            resource_id: res.resource_id,
+            name: res.name,
+            origin,
+            host: res.spec.host,
+            port: res.spec.port,
+            tags: res.tags,
+            ssh_host_alias: alias,
+            bastion_alias: bastionRes ? bastionRes.default_alias : null,
+            credentials: credOut,
+          };
+          servers.push(srvObj);
+          resolvedItems.push({ alias, resource_id: res.resource_id, kind: 'SERVER', origin, summary: `${res.spec.host}:${res.spec.port}`, envNames: slotEnvList, credCount: (res.spec.credential_slots || []).length });
+        } else if (res.spec.kind === 'ENDPOINT') {
+          const prefix = `TF_EP_${aNorm}`;
+          registerEnv(`${prefix}_URL`, `auto:${alias}`);
+          const credOut = {};
+          const slotEnvList = [`${prefix}_URL`];
+          (res.spec.credential_slots || []).forEach(slot => {
+            const resSlot = expandSlot(prefix, alias, slot);
+            credOut[slot.role] = resSlot;
+            Object.values(resSlot).forEach(v => {
+              if (typeof v === 'string' && v.startsWith('TF_')) slotEnvList.push(v);
+            });
+          });
+          Object.entries(envAliases).forEach(([slotKey, customVar]) => {
+            registerEnv(customVar, `${alias} (${slotKey})`);
+            slotEnvList.push(customVar);
+          });
+          endpoints.push({
+            alias,
+            resource_id: res.resource_id,
+            protocol: res.spec.protocol,
+            endpoint_url: res.spec.endpoint_url,
+            credentials: credOut,
+          });
+          resolvedItems.push({ alias, resource_id: res.resource_id, kind: 'ENDPOINT', origin, summary: res.spec.endpoint_url, envNames: slotEnvList, credCount: (res.spec.credential_slots || []).length });
+        } else if (res.spec.kind === 'KV_CONFIG') {
+          const prefix = `TF_CFG_${aNorm}`;
+          const envList = [];
+          Object.keys(res.spec.entries || {}).forEach(k => {
+            const en = `${prefix}_${normEnvPart(k)}`;
+            registerEnv(en, `auto:${alias}`);
+            envList.push(en);
+          });
+          kvConfigs.push({ alias, resource_id: res.resource_id, entries: res.spec.entries });
+          resolvedItems.push({ alias, resource_id: res.resource_id, kind: 'KV_CONFIG', origin, summary: `${Object.keys(res.spec.entries || {}).length} 项配置`, envNames: envList, credCount: 0 });
+        }
+      };
+
+      // Pass 1: DirectResource & DirectCredential first (priority)
+      const directResIdsSeen = new Set();
+      bindings.forEach(b => {
+        if (b.mode === 'DIRECT_RESOURCE') {
+          const r = findRes(b.target.resource_id);
+          if (r) {
+            directResIdsSeen.add(r.resource_id);
+            addResource(r, b.target.alias_override || r.default_alias, '直绑', b.target.env_aliases || {});
+          }
+        } else if (b.mode === 'DIRECT_CREDENTIAL') {
+          const c = findCred(b.target.credential_id);
+          if (!c) return;
+          const alias = b.target.alias;
+          if (seenAliases.has(alias)) {
+            conflicts.push(`凭据别名「${alias}」与其他绑定冲突`);
+            return;
+          }
+          seenAliases.set(alias, c.credential_id);
+          const prefix = `TF_CRED_${normEnvPart(alias)}`;
+          const envList = [];
+          const out = { alias, credential_id: c.credential_id, name: c.name, kind: c.kind };
+          if (c.kind === 'PASSWORD') {
+            registerEnv(`${prefix}_USER`, `auto:${alias}`, c.secret_mock.username);
+            registerEnv(`${prefix}_PASS`, `auto:${alias}`, c.secret_mock.password);
+            out.username_env = `${prefix}_USER`;
+            out.password_env = `${prefix}_PASS`;
+            envList.push(`${prefix}_USER`, `${prefix}_PASS`);
+          } else if (c.kind === 'API_TOKEN') {
+            registerEnv(`${prefix}_TOKEN`, `auto:${alias}`, c.secret_mock.token);
+            registerEnv(`${prefix}_HEADER`, `auto:${alias}`);
+            registerEnv(`${prefix}_SCHEME`, `auto:${alias}`);
+            out.token_env = `${prefix}_TOKEN`;
+            out.header_name = c.header_name;
+            out.scheme = c.scheme;
+            envList.push(`${prefix}_TOKEN`, `${prefix}_HEADER`, `${prefix}_SCHEME`);
+          } else if (c.kind === 'SSH_KEY') {
+            registerEnv(`${prefix}_USER`, `auto:${alias}`);
+            registerEnv(`${prefix}_KEY_FILE`, `auto:${alias}`);
+            out.username_env = `${prefix}_USER`;
+            out.key_file = `tmp/.taskflow-runtime/ssh/${alias}.key`;
+            envList.push(`${prefix}_USER`, `${prefix}_KEY_FILE`);
+          } else if (c.kind === 'KV_SECRET') {
+            Object.keys(c.secret_mock || {}).forEach(k => {
+              const ek = `${prefix}_${normEnvPart(k)}`;
+              registerEnv(ek, `auto:${alias}`, c.secret_mock[k]);
+              envList.push(ek);
+            });
+            out.keys = Object.keys(c.secret_mock || {});
+            out.env_prefix = `${prefix}_`;
+          }
+          const customs = b.target.env_aliases || {};
+          if (Object.keys(customs).length) {
+            out.env_aliases = Object.values(customs);
+            Object.entries(customs).forEach(([k, v]) => {
+              registerEnv(v, `${alias}.${k}`);
+              envList.push(v);
+            });
+          }
+          standaloneCreds.push(out);
+          resolvedItems.push({ alias, resource_id: c.credential_id, kind: c.kind, origin: '独立凭据', summary: c.masked_preview, envNames: envList, credCount: 1 });
+        }
+      });
+
+      // Pass 2: ResourceSelector bindings (dynamically expand matching resources not already directly bound)
+      bindings.forEach(b => {
+        if (b.mode !== 'RESOURCE_SELECTOR') return;
+        const matched = state.resources.filter(r => matchSelector(b.target, r));
+        matched.forEach(r => {
+          if (directResIdsSeen.has(r.resource_id)) return;
+          directResIdsSeen.add(r.resource_id);
+          const pref = b.target.alias_prefix || '';
+          addResource(r, `${pref}${r.default_alias}`, '组/标签选择器', {});
+        });
+      });
+
+      // Compute deterministic bundle digest
+      const digestInput = JSON.stringify({
+        bindings,
+        items: resolvedItems.map(i => ({ a: i.alias, id: i.resource_id, r: findRes(i.resource_id)?.revision || findCred(i.resource_id)?.revision })),
+        credRevs: state.credentials.map(c => `${c.credential_id}:${c.revision}`),
+      });
+      const bundle_digest = fnvHash(digestInput);
+
+      const jsonDoc = {
+        schema_version: '2.2',
+        workspace_id: ws.workspace_id,
+        bundle_digest,
+        servers,
+        endpoints,
+        credentials: standaloneCreds,
+        kv_configs: kvConfigs,
+      };
+
+      const sshBlocks = servers.map(s => {
+        const sshSlot = s.credentials?.ssh;
+        const lines = [
+          `Host ${s.ssh_host_alias}`,
+          `  HostName ${s.host}`,
+          `  Port ${s.port}`,
+        ];
+        if (sshSlot && !sshSlot.missing) {
+          const cred = findCred(sshSlot.credential_id);
+          lines.push(`  User ${cred?.secret_mock?.username || 'ops'}`);
+          if (s.bastion_alias) lines.push(`  ProxyJump ${s.bastion_alias}`);
+          if (sshSlot.kind === 'SSH_KEY') {
+            lines.push(`  IdentityFile "tmp/.taskflow-runtime/ssh/${s.alias}_ssh.key"`);
+            lines.push(`  IdentitiesOnly yes`);
+          } else if (sshSlot.kind === 'PASSWORD') {
+            lines.push(`  PreferredAuthentications password,keyboard-interactive`);
+            lines.push(`  # Password injected via $${sshSlot.password_env}`);
+          }
+        }
+        lines.push(`  StrictHostKeyChecking accept-new`);
+        return lines.join('\n');
+      }).join('\n\n');
+
+      return { resolvedItems, conflicts, bundle_digest, jsonDoc, sshConfig: sshBlocks || '# 未绑定服务器资产', secretsForRedaction };
+    }
+
+    // Initialize synced digests to match initial bundle on startup
+    state.workspaces.forEach(w => {
+      if (w.assigned_node_id) {
+        w.node_synced_resource_digest = resolveWorkspaceBindings(w).bundle_digest;
+      }
+    });
+
+    function getCredentialUsage(credId) {
+      const viaRes = state.resources.filter(r =>
+        (r.spec.credential_slots || []).some(s => s.credential_id === credId)
+      );
+      const viaWsDirect = state.workspaces.filter(w =>
+        (w.bindings || []).some(b => b.mode === 'DIRECT_CREDENTIAL' && b.target.credential_id === credId)
+      );
+      const viaWsGit = state.workspaces.filter(w => w.pds_cred_ref === `cred:${credId}`);
+      const viaWsRes = state.workspaces.filter(w => {
+        const res = resolveWorkspaceBindings(w);
+        return res.resolvedItems.some(i => viaRes.some(vr => vr.resource_id === i.resource_id));
+      });
+      return { viaRes, viaWsDirect, viaWsGit, viaWsRes, totalDirectCount: viaRes.length + viaWsDirect.length + viaWsGit.length };
+    }
+
+    function getResourceUsage(resId) {
+      const bastionConsumers = state.resources.filter(r => r.spec.bastion_resource_id === resId);
+      const directWs = state.workspaces.filter(w =>
+        (w.bindings || []).some(b => b.mode === 'DIRECT_RESOURCE' && b.target.resource_id === resId)
+      );
+      const selectorWs = state.workspaces.filter(w => {
+        if (directWs.includes(w)) return false;
+        const r = findRes(resId);
+        return r && (w.bindings || []).some(b => b.mode === 'RESOURCE_SELECTOR' && matchSelector(b.target, r));
+      });
+      return { bastionConsumers, directWs, selectorWs, totalBlockingCount: bastionConsumers.length + directWs.length };
+    }
+
+    // Propagate updates after any Credential or SharedResource mutation
+    function syncWorkspacesAfterGlobalChange(actionDesc) {
+      let autoCount = 0;
+      let pendingCount = 0;
+      state.workspaces.forEach(w => {
+        if (!w.assigned_node_id) return;
+        const { bundle_digest } = resolveWorkspaceBindings(w);
+        if (w.node_synced_resource_digest !== bundle_digest) {
+          if (w.status === 'IDLE' || w.status === 'BLOCKED' || w.status === 'PAUSED') {
+            w.node_synced_resource_digest = bundle_digest;
+            autoCount++;
+          } else if (w.status === 'ACTIVE') {
+            pendingCount++;
+          }
+        }
+      });
+      toast(`${actionDesc}：${autoCount} 个空闲工作区已自动同步${pendingCount > 0 ? `，${pendingCount} 个运行中工作区标记为「基础数据待同步」` : ''}`);
+    }
+
+    // Navigation & Renders
+    function switchMainTab(tab) {
+      state.activeTab = tab;
+      document.querySelectorAll('.nav-btn[data-tab]').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.tab === tab);
+      });
+      ['overview', 'workspaces', 'resources', 'nodes'].forEach(t => {
+        document.getElementById(`tab-${t}`)?.classList.toggle('hidden', t !== tab);
+      });
+      const titles = {
+        overview: ['监控总览', '集群状态与 v2.2 基础数据同步态势'],
+        workspaces: ['工作区管理', '工作区绑定清单、按组动态挂载与同步状态跟踪'],
+        resources: ['基础数据', '统一管理可共享服务器列表、服务端点、多类型访问凭据与 Workspace 动态挂载'],
+        nodes: ['节点与迁移', '节点运行时沙箱物化与生命周期清理状态'],
+      };
+      const [t, s] = titles[tab] || titles.resources;
+      document.getElementById('page-title').textContent = t;
+      document.getElementById('page-subtitle').textContent = s;
+      renderAll();
+    }
+
+    function renderAll() {
+      document.getElementById('nav-ws-count').textContent = String(state.workspaces.length);
+      document.getElementById('nav-res-count').textContent = String(state.resources.length + state.credentials.length);
+      renderOverview();
+      renderWorkspacesTab();
+      renderResourcesTab();
+      if (state.openWsId) renderWsDrawer();
+    }
+
+    function renderOverview() {
+      const pendingSyncWs = state.workspaces.filter(w => {
+        if (!w.assigned_node_id) return false;
+        const { bundle_digest } = resolveWorkspaceBindings(w);
+        return w.node_synced_resource_digest !== bundle_digest;
+      }).length;
+      const srvCount = state.resources.filter(r => r.kind === 'SERVER').length;
+      document.getElementById('ov-kpis').innerHTML = `
+        <div class="card card-pad"><div style="font-size:11.5px;color:var(--text-soft);">纳管工作区</div><div style="font-size:24px;font-weight:800;margin-top:4px;">${state.workspaces.length}</div><div style="font-size:11px;color:var(--text-soft);">含多凭据与资产组挂载</div></div>
+        <div class="card card-pad"><div style="font-size:11.5px;color:var(--text-soft);">共享服务器 / 资产</div><div style="font-size:24px;font-weight:800;color:var(--indigo);margin-top:4px;">${srvCount} / ${state.resources.length}</div><div style="font-size:11px;color:var(--text-soft);">支持单机多凭据槽位</div></div>
+        <div class="card card-pad"><div style="font-size:11.5px;color:var(--text-soft);">加密托管凭据</div><div style="font-size:24px;font-weight:800;color:var(--emerald);margin-top:4px;">${state.credentials.length}</div><div style="font-size:11px;color:var(--text-soft);">密码 / Token / SSH / KV</div></div>
+        <div class="card card-pad"><div style="font-size:11.5px;color:var(--text-soft);">基础数据待同步</div><div style="font-size:24px;font-weight:800;color:${pendingSyncWs > 0 ? 'var(--amber)' : 'var(--emerald)'};margin-top:4px;">${pendingSyncWs}</div><div style="font-size:11px;color:var(--text-soft);">${pendingSyncWs > 0 ? '运行中工作区未被打断' : '全部已就绪'}</div></div>
+      `;
+    }
+
+    function renderWorkspacesTab() {
+      const pendingList = state.workspaces.filter(w => {
+        if (!w.assigned_node_id) return false;
+        return w.node_synced_resource_digest !== resolveWorkspaceBindings(w).bundle_digest;
+      });
+      const gBan = document.getElementById('ws-pending-global-banner');
+      gBan.classList.toggle('hidden', pendingList.length === 0);
+      if (pendingList.length > 0) {
+        gBan.innerHTML = `<div><strong>检测到 ${pendingList.length} 个工作区基础数据待同步</strong>：由于工作区正在运行任务（ACTIVE），全局凭据轮换或资产变更未强杀进程；点击进入详情可按需手动刷新或等待下一执行项启动前自动刷新。</div>`;
+      }
+
+      document.getElementById('ws-tbody').innerHTML = state.workspaces.map(w => {
+        const resolved = resolveWorkspaceBindings(w);
+        const pending = w.assigned_node_id && w.node_synced_resource_digest !== resolved.bundle_digest;
+        const statusPill = w.status === 'ACTIVE'
+          ? '<span class="pill pill-indigo">ACTIVE · 运行中</span>'
+          : w.status === 'IDLE'
+            ? '<span class="pill pill-emerald">IDLE · 空闲</span>'
+            : '<span class="pill pill-slate">UNBOUND · 待调度</span>';
+        const syncPill = !w.assigned_node_id
+          ? '<span class="pill pill-slate">未绑节点（调度时下发）</span>'
+          : pending
+            ? `<span class="pill pill-amber">待同步 (${resolved.bundle_digest} != ${(w.node_synced_resource_digest || '--')})</span>`
+            : `<span class="pill pill-emerald">已同步 (${resolved.bundle_digest})</span>`;
+        const bindTags = (w.bindings || []).map(b => {
+          if (b.mode === 'RESOURCE_SELECTOR') {
+            const tags = (b.target.required_tags || []).join(' & ');
+            return `<span class="pill pill-cyan">组:${esc(b.target.owner_group || '*')} [${esc(tags || '全量')}]</span>`;
+          }
+          if (b.mode === 'DIRECT_CREDENTIAL') {
+            return `<span class="pill pill-violet">凭据:${esc(b.target.alias)}</span>`;
+          }
+          const r = findRes(b.target.resource_id);
+          return `<span class="pill pill-slate">${esc(b.target.alias_override || r?.default_alias || b.target.resource_id)}</span>`;
+        }).join(' ');
+        return `
+          <tr>
+            <td>
+              <div style="font-weight:700;">${esc(w.name)}</div>
+              <div class="mono" style="font-size:11px;color:var(--text-soft);">${esc(w.workspace_id)}${w.pds_cred_ref ? ` · PDS=${esc(w.pds_cred_ref)}` : ''}</div>
+            </td>
+            <td><div class="row-flex">${statusPill}<span class="mono" style="font-size:11px;color:var(--text-muted);">${esc(w.assigned_node_id || '待调度池')}</span></div></td>
+            <td>
+              <div class="row-flex" style="margin-bottom:4px;">${bindTags || '<span style="color:var(--text-soft);">未绑定共享数据</span>'}</div>
+              <div style="font-size:11px;color:var(--text-soft);">共解析出 ${resolved.resolvedItems.length} 项（${resolved.resolvedItems.filter(i => i.kind === 'SERVER').length} 台服务器 · ${resolved.secretsForRedaction.length} 处密文自动脱敏）</div>
+            </td>
+            <td>${syncPill}</td>
+            <td style="text-align:right;">
+              <div class="row-flex" style="justify-content:flex-end;">
+                <button type="button" class="btn btn-sm" data-open-ws="${esc(w.workspace_id)}">详情与环境变量预览</button>
+                <button type="button" class="btn btn-primary btn-sm" data-bind-ws="${esc(w.workspace_id)}">配置挂载</button>
+              </div>
+            </td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    function renderResourcesTab() {
+      const pendingSyncWs = state.workspaces.filter(w => w.assigned_node_id && w.node_synced_resource_digest !== resolveWorkspaceBindings(w).bundle_digest).length;
+      const srvCount = state.resources.filter(r => r.kind === 'SERVER').length;
+      const multiCredServers = state.resources.filter(r => (r.spec.credential_slots || []).length > 1).length;
+      document.getElementById('res-kpis').innerHTML = `
+        <div class="card card-pad"><div style="font-size:11.5px;color:var(--text-soft);">服务器资产 (SERVER)</div><div style="font-size:22px;font-weight:800;margin-top:2px;">${srvCount}</div><div style="font-size:11px;color:var(--text-soft);">其中 ${multiCredServers} 台配置了多凭据槽位</div></div>
+        <div class="card card-pad"><div style="font-size:11.5px;color:var(--text-soft);">服务端点 / 通用配置</div><div style="font-size:22px;font-weight:800;color:var(--indigo);margin-top:2px;">${state.resources.length - srvCount}</div><div style="font-size:11px;color:var(--text-soft);">Harbor / 数据库 / 集群环境变量</div></div>
+        <div class="card card-pad"><div style="font-size:11.5px;color:var(--text-soft);">访问凭据库条目</div><div style="font-size:22px;font-weight:800;color:var(--emerald);margin-top:2px;">${state.credentials.length}</div><div style="font-size:11px;color:var(--text-soft);">密码 / API Token / SSH / KV 秘钥</div></div>
+        <div class="card card-pad"><div style="font-size:11.5px;color:var(--text-soft);">工作区动态同步状态</div><div style="font-size:22px;font-weight:800;color:${pendingSyncWs ? 'var(--amber)' : 'var(--emerald)'};margin-top:2px;">${pendingSyncWs ? `${pendingSyncWs} 待同步` : '全量一致'}</div><div style="font-size:11px;color:var(--text-soft);">空闲自动同步 · 运行态暂挂</div></div>
+      `;
+
+      document.getElementById('subview-catalog').classList.toggle('hidden', state.resSubTab !== 'catalog');
+      document.getElementById('subview-credentials').classList.toggle('hidden', state.resSubTab !== 'credentials');
+      document.querySelectorAll('#res-subtabs [data-res-sub]').forEach(b => {
+        b.classList.toggle('active', b.dataset.resSub === state.resSubTab);
+      });
+
+      // Populate group/tag filters
+      const allGroups = [...new Set([...state.resources.map(r => r.owner_group), ...state.credentials.map(c => c.owner_group)])];
+      const allTags = [...new Set(state.resources.flatMap(r => r.tags))];
+      const rgSel = document.getElementById('res-group-filter');
+      rgSel.innerHTML = `<option value="ALL">全部分组 (${allGroups.length})</option>` + allGroups.map(g => `<option value="${esc(g)}" ${state.resGroupFilter === g ? 'selected' : ''}>分组: ${esc(g)}</option>`).join('');
+      const rtSel = document.getElementById('res-tag-filter');
+      rtSel.innerHTML = `<option value="ALL">全部标签 (${allTags.length})</option>` + allTags.map(t => `<option value="${esc(t)}" ${state.resTagFilter === t ? 'selected' : ''}>标签: ${esc(t)}</option>`).join('');
+      const cgSel = document.getElementById('cred-group-filter');
+      cgSel.innerHTML = `<option value="ALL">全部分组</option>` + allGroups.map(g => `<option value="${esc(g)}" ${state.credGroupFilter === g ? 'selected' : ''}>分组: ${esc(g)}</option>`).join('');
+
+      // Render resource cards
+      const q = state.resSearch.trim().toLowerCase();
+      const filteredRes = state.resources.filter(r => {
+        if (state.resKindFilter !== 'ALL' && r.kind !== state.resKindFilter) return false;
+        if (state.resGroupFilter !== 'ALL' && r.owner_group !== state.resGroupFilter) return false;
+        if (state.resTagFilter !== 'ALL' && !r.tags.includes(state.resTagFilter)) return false;
+        if (q) {
+          const hay = `${r.name} ${r.default_alias} ${r.resource_id} ${r.spec.host || ''} ${r.spec.endpoint_url || ''} ${r.tags.join(' ')}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      document.getElementById('res-cards-grid').innerHTML = filteredRes.map(r => {
+        const kindBadge = r.kind === 'SERVER'
+          ? '<span class="pill pill-indigo">SERVER</span>'
+          : r.kind === 'ENDPOINT'
+            ? '<span class="pill pill-violet">ENDPOINT</span>'
+            : '<span class="pill pill-cyan">KV_CONFIG</span>';
+        const usage = getResourceUsage(r.resource_id);
+        const totalWsCount = usage.directWs.length + usage.selectorWs.length;
+        const addrLine = r.spec.kind === 'SERVER'
+          ? `${r.spec.host}:${r.spec.port}${r.spec.bastion_resource_id ? ` · 经由 ${findRes(r.spec.bastion_resource_id)?.default_alias || r.spec.bastion_resource_id}` : ''}`
+          : r.spec.kind === 'ENDPOINT'
+            ? r.spec.endpoint_url
+            : `${Object.keys(r.spec.entries || {}).length} 项非敏感键值`;
+
+        const slotsHtml = (r.spec.credential_slots || []).length
+          ? `<div class="slot-box">${(r.spec.credential_slots || []).map(sl => {
+              const cred = findCred(sl.credential_id);
+              return `<div class="slot-row">
+                <div class="row-flex"><span class="pill pill-slate mono">${esc(sl.role)}</span><span style="font-weight:600;">${esc(cred?.name || sl.credential_id)}</span></div>
+                <span class="pill pill-emerald">${esc(KIND_LABELS[cred?.kind] || '--')}</span>
+              </div>`;
+            }).join('')}</div>`
+          : r.spec.kind === 'KV_CONFIG'
+            ? `<div class="slot-box">${Object.entries(r.spec.entries || {}).map(([k, v]) => `<div class="slot-row"><span class="mono" style="font-weight:600;">${esc(k)}</span><span class="mono" style="color:var(--text-soft);">${esc(v)}</span></div>`).join('')}</div>`
+            : `<div class="slot-box" style="color:var(--text-soft);font-size:11px;">尚未关联访问凭据</div>`;
+
+        return `
+          <div class="res-card">
+            <div class="between" style="align-items:flex-start;">
+              <div class="min-w-0">
+                <div class="row-flex">${kindBadge}<span style="font-weight:700;font-size:13.5px;">${esc(r.name)}</span></div>
+                <div class="mono" style="font-size:11px;color:var(--text-soft);margin-top:2px;">alias: <b>${esc(r.default_alias)}</b> · v${r.revision}</div>
+              </div>
+              <button type="button" class="btn btn-sm" data-ref-res="${esc(r.resource_id)}" title="查看引用详情">被 ${totalWsCount} 个工作区使用</button>
+            </div>
+            <div class="mono" style="font-size:11.5px;color:var(--text-muted);background:#f8fafc;padding:5px 8px;border-radius:8px;border:1px solid var(--border);">${esc(addrLine)}</div>
+            <div class="row-flex">
+              <span class="pill pill-slate">组:${esc(r.owner_group)}</span>
+              ${r.tags.map(t => `<span class="pill pill-cyan">${esc(t)}</span>`).join('')}
+            </div>
+            ${slotsHtml}
+            ${r.description ? `<div style="font-size:11px;color:var(--text-soft);">${esc(r.description)}</div>` : ''}
+            <div class="between" style="padding-top:6px;border-top:1px solid #f1f5f9;">
+              <span class="mono" style="font-size:10.5px;color:var(--text-faint);">${esc(r.resource_id)}</span>
+              <div class="row-flex">
+                <button type="button" class="btn btn-sm" data-edit-res="${esc(r.resource_id)}">编辑</button>
+                <button type="button" class="btn btn-danger btn-sm" data-del-res="${esc(r.resource_id)}">删除</button>
+              </div>
+            </div>
+          </div>
+        `;
+      }).join('') || '<div class="card card-pad col-span-full" style="text-align:center;color:var(--text-soft);">无匹配共享资产</div>';
+
+      // Render credentials table
+      const cq = state.credSearch.trim().toLowerCase();
+      const filteredCreds = state.credentials.filter(c => {
+        if (state.credKindFilter !== 'ALL' && c.kind !== state.credKindFilter) return false;
+        if (state.credGroupFilter !== 'ALL' && c.owner_group !== state.credGroupFilter) return false;
+        if (cq) {
+          const hay = `${c.name} ${c.credential_id} ${c.tags.join(' ')} ${c.description}`.toLowerCase();
+          if (!hay.includes(cq)) return false;
+        }
+        return true;
+      });
+
+      document.getElementById('cred-tbody').innerHTML = filteredCreds.map(c => {
+        const u = getCredentialUsage(c.credential_id);
+        const totalRef = u.viaRes.length + u.viaWsDirect.length + u.viaWsGit.length;
+        const pillCls = c.kind === 'API_TOKEN' ? 'pill-violet' : c.kind === 'PASSWORD' ? 'pill-amber' : c.kind === 'SSH_KEY' ? 'pill-indigo' : 'pill-cyan';
+        return `
+          <tr>
+            <td>
+              <div style="font-weight:700;">${esc(c.name)}</div>
+              <div class="mono" style="font-size:11px;color:var(--text-soft);">${esc(c.credential_id)}</div>
+            </td>
+            <td>
+              <span class="pill ${pillCls}">${esc(KIND_LABELS[c.kind])}</span>
+              ${c.header_name ? `<div class="mono" style="font-size:10.5px;color:var(--text-soft);margin-top:3px;">${esc(c.header_name)} (${esc(c.scheme)})</div>` : ''}
+            </td>
+            <td><span class="mono" style="font-size:11px;background:#f8fafc;padding:3px 7px;border-radius:6px;border:1px solid var(--border);">${esc(c.masked_preview)}</span></td>
+            <td>
+              <div class="row-flex">
+                <span class="pill pill-slate">组:${esc(c.owner_group)}</span>
+                ${c.tags.map(t => `<span class="pill pill-cyan">${esc(t)}</span>`).join('')}
+              </div>
+            </td>
+            <td>
+              <div><span style="font-weight:600;">v${c.revision}</span></div>
+              <div style="font-size:10.5px;color:var(--text-soft);">${esc(c.rotated_at ? `轮换: ${c.rotated_at}` : `创建: ${c.updated_at}`)}</div>
+            </td>
+            <td>
+              <button type="button" class="btn btn-sm" data-ref-cred="${esc(c.credential_id)}">引用 ${totalRef} 处</button>
+            </td>
+            <td style="text-align:right;">
+              <div class="row-flex" style="justify-content:flex-end;">
+                <button type="button" class="btn btn-amber btn-sm" data-rotate-cred="${esc(c.credential_id)}">轮换密文</button>
+                <button type="button" class="btn btn-danger btn-sm" data-del-cred="${esc(c.credential_id)}">删除</button>
+              </div>
+            </td>
+          </tr>
+        `;
+      }).join('') || '<tr><td colspan="7" style="text-align:center;color:var(--text-soft);padding:24px;">无匹配访问凭据</td></tr>';
+    }
+
+    function openWsDrawer(wsId) {
+      state.openWsId = wsId;
+      state.wsDrawerTab = 'summary';
+      state.redactSimText = '';
+      document.getElementById('ws-drawer').classList.remove('hidden');
+      renderWsDrawer();
+    }
+
+    function renderWsDrawer() {
+      const ws = state.workspaces.find(w => w.workspace_id === state.openWsId);
+      if (!ws) return;
+      const resolved = resolveWorkspaceBindings(ws);
+      const pending = ws.assigned_node_id && ws.node_synced_resource_digest !== resolved.bundle_digest;
+
+      document.getElementById('wd-title').textContent = `${ws.name} (${ws.workspace_id})`;
+      document.getElementById('wd-sub').textContent = ws.goal;
+      const sp = document.getElementById('wd-status-pill');
+      sp.className = `pill ${ws.status === 'ACTIVE' ? 'pill-indigo' : ws.status === 'IDLE' ? 'pill-emerald' : 'pill-slate'}`;
+      sp.textContent = ws.status;
+      document.getElementById('wd-node-pill').textContent = ws.assigned_node_id || '待调度池';
+      document.getElementById('wd-toggle-status-btn').textContent = ws.status === 'ACTIVE' ? '切换为空闲 (IDLE)' : '切换为运行中 (ACTIVE)';
+
+      const syncBanner = !ws.assigned_node_id
+        ? `<div class="banner banner-cyan"><div>当前工作区尚未调度到节点，待派发激活时将即时解密并下发全部 ${resolved.resolvedItems.length} 项绑定资产。</div></div>`
+        : pending
+          ? `<div class="banner banner-amber">
+              <div><strong>基础数据待同步</strong>：控制面最新摘要 <code class="mono">${resolved.bundle_digest}</code> 与节点当前生效摘要 <code class="mono">${ws.node_synced_resource_digest || '--'}</code> 不一致（${ws.status === 'ACTIVE' ? '当前正在运行任务，未强制中断' : '等待下发'}）。</div>
+              <button type="button" id="wd-sync-now-btn" class="btn btn-amber btn-sm">立即同步到节点</button>
+            </div>`
+          : `<div class="banner banner-emerald"><div><strong>运行时基础数据已同步</strong>：摘要 <code class="mono">${resolved.bundle_digest}</code> 已写入节点 <code class="mono">tmp/.taskflow-runtime/</code>（仅本机暂存，不随 Git 迁移）。</div></div>`;
+
+      const tabsHtml = `
+        <div class="seg-group" id="wd-preview-tabs">
+          <button type="button" class="seg-btn ${state.wsDrawerTab === 'summary' ? 'active' : ''}" data-wdtab="summary">挂载清单与环境变量速查 (${resolved.resolvedItems.length})</button>
+          <button type="button" class="seg-btn ${state.wsDrawerTab === 'json' ? 'active' : ''}" data-wdtab="json">$TASKFLOW_RESOURCES_FILE</button>
+          <button type="button" class="seg-btn ${state.wsDrawerTab === 'ssh' ? 'active' : ''}" data-wdtab="ssh">$TASKFLOW_SSH_CONFIG & 多凭据脱敏模拟</button>
+        </div>
+      `;
+
+      let tabBody = '';
+      if (state.wsDrawerTab === 'summary') {
+        tabBody = `
+          <div class="card">
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>工作区内别名</th><th>来源 / 类型</th><th>目标信息</th><th>自动注入环境变量名（脱敏可读）</th></tr>
+                </thead>
+                <tbody>
+                  ${resolved.resolvedItems.map(it => `
+                    <tr>
+                      <td><span class="mono" style="font-weight:700;">${esc(it.alias)}</span></td>
+                      <td><div class="row-flex"><span class="pill pill-indigo">${esc(it.kind)}</span><span class="pill pill-slate">${esc(it.origin)}</span></div></td>
+                      <td class="mono" style="font-size:11px;color:var(--text-muted);">${esc(it.summary)}</td>
+                      <td>
+                        <div class="row-flex">${it.envNames.map(en => `<button type="button" class="btn btn-sm mono" data-copy-env="${esc(en)}" title="点击复制">$${esc(en)}</button>`).join('')}</div>
+                      </td>
+                    </tr>
+                  `).join('') || '<tr><td colspan="4" style="text-align:center;color:var(--text-soft);padding:20px;">尚未挂载共享资产或凭据，点击右上角「配置绑定资产/凭据」</td></tr>'}
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div class="note-box">
+            <strong>智能体提示词建议</strong>：脚本或 ACP 智能体可直接读取 <code class="mono">$TASKFLOW_RESOURCES_FILE</code> 发现全部服务器、端口与应消费的变量名；SSH 连接请执行 <code class="mono">ssh -F "$TASKFLOW_SSH_CONFIG" &lt;alias&gt;</code>，避免接触私钥原文。
+          </div>
+        `;
+      } else if (state.wsDrawerTab === 'json') {
+        tabBody = `
+          <div class="between"><strong style="font-size:12px;">tmp/.taskflow-runtime/resources.json（不含任何明文密码/Token/私钥）</strong><span class="pill pill-emerald">只读 · 不进 Git</span></div>
+          <pre class="pre-dark">${esc(JSON.stringify(resolved.jsonDoc, null, 2))}</pre>
+        `;
+      } else {
+        const sampleCmdOut = state.redactSimText || (() => {
+          const lines = ['# 模拟 PTY / ACP 输出日志中的敏感信息实时脱敏：'];
+          resolved.secretsForRedaction.slice(0, 5).forEach(s => {
+            lines.push(`debug print ${s.alias}: secret=${s.value}`);
+          });
+          return lines.join('\n');
+        })();
+        let redacted = sampleCmdOut;
+        [...resolved.secretsForRedaction]
+          .sort((a, b) => b.value.length - a.value.length)
+          .forEach(s => {
+            redacted = redacted.split(s.value).join(`[REDACTED:${s.alias}]`);
+          });
+        tabBody = `
+          <div>
+            <div class="between" style="margin-bottom:6px;"><strong style="font-size:12px;">自动生成的 OpenSSH 配置（$TASKFLOW_SSH_CONFIG，含 ProxyJump 与 IdentitiesOnly）</strong><span class="pill pill-slate">chmod 0600</span></div>
+            <pre class="pre-dark">${esc(resolved.sshConfig)}</pre>
+          </div>
+          <div class="slot-box" style="padding:12px;">
+            <div class="between"><strong style="font-size:12px;">多凭据输出流实时脱敏模拟（SecretRedactor，共保护 ${resolved.secretsForRedaction.length} 处密文）</strong><button type="button" id="wd-fill-secret-btn" class="btn btn-sm">填入含真实模拟密文的测试日志</button></div>
+            <textarea id="wd-redact-input" rows="3" class="textarea mono" placeholder="在此输入任意日志观察多凭据脱敏效果...">${esc(sampleCmdOut)}</textarea>
+            <div style="font-size:11px;font-weight:600;color:var(--emerald);">脱敏后展示输出（SSE / 终端环 / 审计日志）：</div>
+            <pre class="pre-dark">${esc(redacted)}</pre>
+          </div>
+        `;
+      }
+
+      document.getElementById('wd-body').innerHTML = `${syncBanner}${tabsHtml}${tabBody}`;
+    }
+
+    function openRefDrawer(type, id) {
+      const drawer = document.getElementById('ref-drawer');
+      drawer.classList.remove('hidden');
+      const body = document.getElementById('rd-body');
+      if (type === 'cred') {
+        const c = findCred(id);
+        const u = getCredentialUsage(id);
+        document.getElementById('rd-title').textContent = `凭据引用排查：${c?.name || id}`;
+        document.getElementById('rd-sub').textContent = `${id} · ${c?.masked_preview || ''}`;
+        body.innerHTML = `
+          <div class="slot-box" style="padding:12px;">
+            <strong>1. 引用此凭据的共享资产槽位（${u.viaRes.length}）</strong>
+            ${u.viaRes.map(r => `<div class="between" style="padding:4px 0;border-bottom:1px solid var(--border);"><span>${esc(r.name)} (<span class="mono">${esc(r.default_alias)}</span>)</span><span class="pill pill-indigo">${esc(r.kind)}</span></div>`).join('') || '<div style="color:var(--text-soft);">无</div>'}
+          </div>
+          <div class="slot-box" style="padding:12px;">
+            <strong>2. 直接挂载此独立凭据的 Workspace（${u.viaWsDirect.length}）</strong>
+            ${u.viaWsDirect.map(w => `<div class="between" style="padding:4px 0;"><span>${esc(w.name)} (<span class="mono">${esc(w.workspace_id)}</span>)</span><button type="button" class="btn btn-sm" data-open-ws="${esc(w.workspace_id)}">打开工作区</button></div>`).join('') || '<div style="color:var(--text-soft);">无</div>'}
+          </div>
+          <div class="slot-box" style="padding:12px;">
+            <strong>3. 作为中间数据/外部 Git 仓库凭据引用的 Workspace（${u.viaWsGit.length}）</strong>
+            ${u.viaWsGit.map(w => `<div class="between" style="padding:4px 0;"><span>${esc(w.name)} (<span class="mono">${esc(w.pds_cred_ref)}</span>)</span><button type="button" class="btn btn-sm" data-open-ws="${esc(w.workspace_id)}">打开工作区</button></div>`).join('') || '<div style="color:var(--text-soft);">无</div>'}
+          </div>
+        `;
+      } else {
+        const r = findRes(id);
+        const u = getResourceUsage(id);
+        document.getElementById('rd-title').textContent = `资产引用排查：${r?.name || id}`;
+        document.getElementById('rd-sub').textContent = `${id} · alias=${r?.default_alias}`;
+        body.innerHTML = `
+          <div class="slot-box" style="padding:12px;">
+            <strong>1. 将此机器设为跳板机的服务器（${u.bastionConsumers.length}）</strong>
+            ${u.bastionConsumers.map(c => `<div class="between" style="padding:4px 0;"><span>${esc(c.name)} (<span class="mono">${esc(c.default_alias)}</span>)</span><span class="pill pill-indigo">SERVER</span></div>`).join('') || '<div style="color:var(--text-soft);">无</div>'}
+          </div>
+          <div class="slot-box" style="padding:12px;">
+            <strong>2. 显式直绑此资产的 Workspace（${u.directWs.length}）</strong>
+            ${u.directWs.map(w => `<div class="between" style="padding:4px 0;"><span>${esc(w.name)} (${esc(w.workspace_id)})</span><button type="button" class="btn btn-sm" data-open-ws="${esc(w.workspace_id)}">打开工作区</button></div>`).join('') || '<div style="color:var(--text-soft);">无</div>'}
+          </div>
+          <div class="slot-box" style="padding:12px;">
+            <strong>3. 通过「资产组/标签选择器」动态命中的 Workspace（${u.selectorWs.length}）</strong>
+            ${u.selectorWs.map(w => `<div class="between" style="padding:4px 0;"><span>${esc(w.name)} (${esc(w.workspace_id)})</span><button type="button" class="btn btn-sm" data-open-ws="${esc(w.workspace_id)}">打开工作区</button></div>`).join('') || '<div style="color:var(--text-soft);">无</div>'}
+          </div>
+        `;
+      }
+    }
+
+    // Resource Modal Logic
+    function syncResModalKind() {
+      const k = document.getElementById('rm-kind').value;
+      document.getElementById('rm-server-fields').classList.toggle('hidden', k !== 'SERVER');
+      document.getElementById('rm-endpoint-fields').classList.toggle('hidden', k !== 'ENDPOINT');
+      document.getElementById('rm-slots-section').classList.toggle('hidden', k === 'KV_CONFIG');
+      document.getElementById('rm-kv-section').classList.toggle('hidden', k !== 'KV_CONFIG');
+    }
+
+    function appendResSlotRow(role = 'ssh', credId = '') {
+      const row = document.createElement('div');
+      row.className = 'form-grid-3';
+      row.style.alignItems = 'center';
+      const credOpts = state.credentials.map(c => `<option value="${esc(c.credential_id)}" ${c.credential_id === credId ? 'selected' : ''}>${esc(c.name)} (${esc(KIND_LABELS[c.kind])})</option>`).join('');
+      row.innerHTML = `
+        <input class="input mono rm-slot-role" value="${esc(role)}" placeholder="角色如 ssh / sudo / api" />
+        <select class="select rm-slot-cred">${credOpts}</select>
+        <button type="button" class="btn btn-danger btn-sm rm-slot-del">移除</button>
+      `;
+      row.querySelector('.rm-slot-del').onclick = () => row.remove();
+      document.getElementById('rm-slots-list').appendChild(row);
+    }
+
+    function appendResKvRow(k = '', v = '') {
+      const row = document.createElement('div');
+      row.className = 'form-grid-3';
+      row.innerHTML = `
+        <input class="input mono rm-kv-k" value="${esc(k)}" placeholder="KEY" />
+        <input class="input mono rm-kv-v" value="${esc(v)}" placeholder="VALUE" />
+        <button type="button" class="btn btn-danger btn-sm rm-kv-del">移除</button>
+      `;
+      row.querySelector('.rm-kv-del').onclick = () => row.remove();
+      document.getElementById('rm-kv-list').appendChild(row);
+    }
+
+    function openResourceModal(resId = null) {
+      state.editingResId = resId;
+      const r = resId ? findRes(resId) : null;
+      document.getElementById('rm-title').textContent = r ? `编辑共享资产：${r.name}` : '新增共享资产';
+      document.getElementById('rm-kind').value = r?.kind || 'SERVER';
+      document.getElementById('rm-kind').disabled = Boolean(r);
+      document.getElementById('rm-name').value = r?.name || '';
+      document.getElementById('rm-alias').value = r?.default_alias || '';
+      document.getElementById('rm-group').value = r?.owner_group || 'cloud-prod';
+      document.getElementById('rm-tags').value = (r?.tags || []).join(',');
+      document.getElementById('rm-desc').value = r?.description || '';
+
+      const bastionSel = document.getElementById('rm-srv-bastion');
+      const serverChoices = state.resources.filter(x => x.kind === 'SERVER' && x.resource_id !== resId);
+      bastionSel.innerHTML = `<option value="">直连（无跳板机）</option>` + serverChoices.map(x => `<option value="${esc(x.resource_id)}">${esc(x.name)} (${esc(x.default_alias)})</option>`).join('');
+      document.getElementById('rm-srv-host').value = r?.spec?.host || '';
+      document.getElementById('rm-srv-port').value = String(r?.spec?.port || 22);
+      bastionSel.value = r?.spec?.bastion_resource_id || '';
+
+      document.getElementById('rm-ep-proto').value = r?.spec?.protocol || 'https';
+      document.getElementById('rm-ep-url').value = r?.spec?.endpoint_url || '';
+
+      document.getElementById('rm-slots-list').innerHTML = '';
+      if (r && (r.spec.credential_slots || []).length) {
+        r.spec.credential_slots.forEach(s => appendResSlotRow(s.role, s.credential_id));
+      } else if (!r || r.kind !== 'KV_CONFIG') {
+        appendResSlotRow('ssh', state.credentials[0]?.credential_id || '');
+      }
+
+      document.getElementById('rm-kv-list').innerHTML = '';
+      if (r?.spec?.kind === 'KV_CONFIG') {
+        Object.entries(r.spec.entries || {}).forEach(([k, v]) => appendResKvRow(k, v));
+      } else {
+        appendResKvRow('REGION', 'cn-hangzhou');
+      }
+
+      syncResModalKind();
+      openModal('res-modal');
+    }
+
+    // Credential Modal Logic
+    function syncCredModalKind() {
+      const k = document.getElementById('cm-kind').value;
+      document.getElementById('cm-sec-password').classList.toggle('hidden', k !== 'PASSWORD');
+      document.getElementById('cm-sec-token').classList.toggle('hidden', k !== 'API_TOKEN');
+      document.getElementById('cm-sec-ssh').classList.toggle('hidden', k !== 'SSH_KEY');
+      document.getElementById('cm-sec-kv').classList.toggle('hidden', k !== 'KV_SECRET');
+    }
+
+    function appendCredKvRow(k = '', v = '') {
+      const row = document.createElement('div');
+      row.className = 'form-grid-3';
+      row.innerHTML = `
+        <input class="input mono cm-kv-k" value="${esc(k)}" placeholder="KEY，如 ACCESS_KEY_ID" />
+        <input type="password" class="input mono cm-kv-v" value="${esc(v)}" placeholder="秘钥值" />
+        <button type="button" class="btn btn-danger btn-sm cm-kv-del">移除</button>
+      `;
+      row.querySelector('.cm-kv-del').onclick = () => row.remove();
+      document.getElementById('cm-kv-list').appendChild(row);
+    }
+
+    function openCredModal(mode = 'create', credId = null) {
+      state.credModalMode = mode;
+      state.editingCredId = credId;
+      const c = credId ? findCred(credId) : null;
+      document.getElementById('cm-title').textContent = mode === 'rotate' ? `轮换凭据密文：${c?.name}` : '录入新访问凭据';
+      document.getElementById('cm-sub').textContent = mode === 'rotate' ? '仅写入新密文，不回显旧密文，提交后自动同步关联工作区' : '支持账号密码、API Token、SSH 私钥与组合秘钥包';
+      document.getElementById('cm-meta-fields').classList.toggle('hidden', mode === 'rotate');
+      document.getElementById('cm-rotate-notice').classList.toggle('hidden', mode !== 'rotate');
+      document.getElementById('cm-kind').value = c?.kind || 'API_TOKEN';
+      document.getElementById('cm-name').value = c?.name || '';
+      document.getElementById('cm-group').value = c?.owner_group || 'cloud-prod';
+      document.getElementById('cm-tags').value = (c?.tags || []).join(',');
+      document.getElementById('cm-pw-user').value = '';
+      document.getElementById('cm-pw-pass').value = '';
+      document.getElementById('cm-tk-val').value = '';
+      document.getElementById('cm-tk-scheme').value = c?.scheme || 'Bearer';
+      document.getElementById('cm-tk-header').value = c?.header_name || 'Authorization';
+      document.getElementById('cm-ssh-user').value = '';
+      document.getElementById('cm-ssh-passphrase').value = '';
+      document.getElementById('cm-ssh-key').value = '';
+      document.getElementById('cm-kv-list').innerHTML = '';
+      appendCredKvRow('ACCESS_KEY_ID', '');
+      appendCredKvRow('ACCESS_KEY_SECRET', '');
+      document.getElementById('cm-submit-btn').textContent = mode === 'rotate' ? '确认轮换密文并同步' : '加密保存凭据';
+      syncCredModalKind();
+      openModal('cred-modal');
+    }
+
+    // Binding Modal Logic
+    function parseEnvAliasesStr(raw) {
+      const map = {};
+      String(raw || '').split(',').map(s => s.trim()).filter(Boolean).forEach(pair => {
+        const idx = pair.indexOf('=');
+        if (idx > 0) {
+          const k = pair.slice(0, idx).trim();
+          const v = pair.slice(idx + 1).trim();
+          if (k && v) map[k] = v;
+        }
+      });
+      return map;
+    }
+
+    function updateSelectorPreview() {
+      const group = document.getElementById('bm-sel-group').value;
+      const kind = document.getElementById('bm-sel-kind').value;
+      const prefix = document.getElementById('bm-sel-prefix').value.trim();
+      const tags = Array.from(document.querySelectorAll('#bm-sel-tags-wrap input:checked')).map(c => c.value);
+      const sel = { owner_group: group, required_tags: tags, kinds: kind ? [kind] : [], alias_prefix: prefix };
+      const matched = state.resources.filter(r => matchSelector(sel, r));
+      document.getElementById('bm-sel-preview').innerHTML = matched.length
+        ? `<strong>实时命中预览（${matched.length} 项）</strong>：${matched.map(r => `<span class="pill pill-indigo mono">${esc(prefix + r.default_alias)} (${esc(r.name)})</span>`).join(' ')}`
+        : '<span style="color:var(--rose);">当前过滤条件未命中任何共享资产</span>';
+    }
+
+    function renderBindDraft() {
+      const ws = state.workspaces.find(w => w.workspace_id === state.bindWsId);
+      if (!ws) return;
+      const sim = resolveWorkspaceBindings(ws, state.bindDraft);
+      const colBadge = document.getElementById('bm-collision-badge');
+      const colAlert = document.getElementById('bm-conflict-alert');
+      if (sim.conflicts.length) {
+        colBadge.className = 'pill pill-rose';
+        colBadge.textContent = `${sim.conflicts.length} 个冲突`;
+        colAlert.classList.remove('hidden');
+        colAlert.innerHTML = `<div><strong>检测到变量/别名冲突（禁止保存）：</strong>${sim.conflicts.map(esc).join('；')}</div>`;
+      } else {
+        colBadge.className = 'pill pill-emerald';
+        colBadge.textContent = `无冲突 · 生效 ${sim.resolvedItems.length} 项`;
+        colAlert.classList.add('hidden');
+      }
+
+      document.getElementById('bm-draft-tbody').innerHTML = state.bindDraft.map((b, idx) => {
+        if (b.mode === 'RESOURCE_SELECTOR') {
+          const hits = state.resources.filter(r => matchSelector(b.target, r));
+          return `
+            <tr>
+              <td><span class="pill pill-cyan">组/标签选择器</span></td>
+              <td>分组=${esc(b.target.owner_group || '任意')} · 标签=[${esc((b.target.required_tags || []).join(', '))}]</td>
+              <td class="mono">prefix=${esc(b.target.alias_prefix || '(无)')}</td>
+              <td>${hits.map(h => `<span class="pill pill-slate mono">${esc((b.target.alias_prefix || '') + h.default_alias)}</span>`).join(' ') || '0 项'}</td>
+              <td style="text-align:right;"><button type="button" class="btn btn-danger btn-sm" data-rm-bind="${idx}">移除</button></td>
+            </tr>
+          `;
+        }
+        if (b.mode === 'DIRECT_CREDENTIAL') {
+          const c = findCred(b.target.credential_id);
+          const envs = Object.entries(b.target.env_aliases || {}).map(([k, v]) => `${k}->${v}`).join(', ');
+          return `
+            <tr>
+              <td><span class="pill pill-violet">独立凭据</span></td>
+              <td>${esc(c?.name || b.target.credential_id)}</td>
+              <td class="mono">alias=<b>${esc(b.target.alias)}</b>${envs ? `<div style="font-size:10.5px;">${esc(envs)}</div>` : ''}</td>
+              <td><span class="pill pill-emerald">1 份独立密文</span></td>
+              <td style="text-align:right;"><button type="button" class="btn btn-danger btn-sm" data-rm-bind="${idx}">移除</button></td>
+            </tr>
+          `;
+        }
+        const r = findRes(b.target.resource_id);
+        const envs = Object.entries(b.target.env_aliases || {}).map(([k, v]) => `${k}->${v}`).join(', ');
+        return `
+          <tr>
+            <td><span class="pill pill-indigo">直绑资产</span></td>
+            <td>${esc(r?.name || b.target.resource_id)}</td>
+            <td class="mono">${esc(b.target.alias_override || r?.default_alias)}${envs ? `<div style="font-size:10.5px;">${esc(envs)}</div>` : ''}</td>
+            <td><span class="pill pill-slate">${(r?.spec?.credential_slots || []).length} 个凭据槽位</span></td>
+            <td style="text-align:right;"><button type="button" class="btn btn-danger btn-sm" data-rm-bind="${idx}">移除</button></td>
+          </tr>
+        `;
+      }).join('') || '<tr><td colspan="5" style="text-align:center;color:var(--text-soft);padding:16px;">暂无绑定条目</td></tr>';
+    }
+
+    function openBindModal(wsId) {
+      const ws = state.workspaces.find(w => w.workspace_id === wsId);
+      if (!ws) return;
+      state.bindWsId = wsId;
+      state.bindDraft = JSON.parse(JSON.stringify(ws.bindings || []));
+      document.getElementById('bm-title').textContent = `配置绑定资产与多凭证：${ws.name}`;
+      document.getElementById('bm-ws-hint').textContent = `${ws.status} · ${ws.assigned_node_id || '待调度'}`;
+
+      const groups = [...new Set(state.resources.map(r => r.owner_group))];
+      document.getElementById('bm-sel-group').innerHTML = `<option value="">不限分组（仅按标签）</option>` + groups.map(g => `<option value="${esc(g)}">${esc(g)}</option>`).join('');
+      const allTags = [...new Set(state.resources.flatMap(r => r.tags))];
+      document.getElementById('bm-sel-tags-wrap').innerHTML = allTags.map(t => `<label class="tag-chk"><input type="checkbox" value="${esc(t)}" /><span>${esc(t)}</span></label>`).join('');
+
+      document.getElementById('bm-dr-select').innerHTML = state.resources.map(r => `<option value="${esc(r.resource_id)}">${esc(r.name)} (${esc(r.default_alias)} · ${esc(r.kind)})</option>`).join('');
+      document.getElementById('bm-dc-select').innerHTML = state.credentials.map(c => `<option value="${esc(c.credential_id)}">${esc(c.name)} (${esc(KIND_LABELS[c.kind])})</option>`).join('');
+
+      updateSelectorPreview();
+      renderBindDraft();
+      openModal('bind-modal');
+    }
+
+    // Event Wiring
+    document.getElementById('collapse-sidebar-btn').onclick = () => {
+      const sb = document.getElementById('sidebar');
+      sb.classList.toggle('collapsed');
+      document.getElementById('collapse-sidebar-btn').textContent = sb.classList.contains('collapsed') ? '▶' : '◀';
+    };
+
+    document.querySelectorAll('.nav-btn[data-tab]').forEach(btn => {
+      btn.onclick = () => switchMainTab(btn.dataset.tab);
+    });
+    document.querySelectorAll('[data-jump-res]').forEach(btn => {
+      btn.onclick = () => {
+        state.resSubTab = btn.dataset.jumpRes;
+        switchMainTab('resources');
+      };
+    });
+    document.getElementById('ov-open-ws-cloud').onclick = () => {
+      switchMainTab('workspaces');
+      openWsDrawer('WS-CLOUD-CFG');
+    };
+
+    document.querySelectorAll('#res-subtabs [data-res-sub]').forEach(btn => {
+      btn.onclick = () => { state.resSubTab = btn.dataset.resSub; renderResourcesTab(); };
+    });
+    document.querySelectorAll('#res-kind-filter [data-kind]').forEach(btn => {
+      btn.onclick = () => {
+        state.resKindFilter = btn.dataset.kind;
+        document.querySelectorAll('#res-kind-filter [data-kind]').forEach(b => b.classList.toggle('active', b === btn));
+        renderResourcesTab();
+      };
+    });
+    document.getElementById('res-group-filter').onchange = e => { state.resGroupFilter = e.target.value; renderResourcesTab(); };
+    document.getElementById('res-tag-filter').onchange = e => { state.resTagFilter = e.target.value; renderResourcesTab(); };
+    document.getElementById('res-search-input').oninput = e => { state.resSearch = e.target.value; renderResourcesTab(); };
+
+    document.querySelectorAll('#cred-kind-filter [data-ckind]').forEach(btn => {
+      btn.onclick = () => {
+        state.credKindFilter = btn.dataset.ckind;
+        document.querySelectorAll('#cred-kind-filter [data-ckind]').forEach(b => b.classList.toggle('active', b === btn));
+        renderResourcesTab();
+      };
+    });
+    document.getElementById('cred-group-filter').onchange = e => { state.credGroupFilter = e.target.value; renderResourcesTab(); };
+    document.getElementById('cred-search-input').oninput = e => { state.credSearch = e.target.value; renderResourcesTab(); };
+
+    document.getElementById('top-new-res-btn').onclick = () => openResourceModal(null);
+    document.getElementById('btn-create-res').onclick = () => openResourceModal(null);
+    document.getElementById('top-new-cred-btn').onclick = () => openCredModal('create', null);
+    document.getElementById('btn-create-cred').onclick = () => openCredModal('create', null);
+
+    const openCreateWsModal = () => {
+      const sel = document.getElementById('cw-pds-cred');
+      sel.innerHTML = `<option value="">不使用凭据库引用</option>` + state.credentials.map(c => `<option value="cred:${esc(c.credential_id)}">cred:${esc(c.credential_id)} (${esc(c.name)})</option>`).join('');
+      openModal('cw-modal');
+    };
+    document.getElementById('top-new-ws-btn').onclick = openCreateWsModal;
+    document.getElementById('ws-tab-create-btn').onclick = openCreateWsModal;
+
+    document.getElementById('rm-kind').onchange = syncResModalKind;
+    document.getElementById('rm-add-slot-btn').onclick = () => appendResSlotRow('service_api', state.credentials[0]?.credential_id || '');
+    document.getElementById('rm-add-kv-btn').onclick = () => appendResKvRow('', '');
+    document.getElementById('cm-kind').onchange = syncCredModalKind;
+    document.getElementById('cm-add-kv-btn').onclick = () => appendCredKvRow('', '');
+
+    document.getElementById('res-form').onsubmit = e => {
+      e.preventDefault();
+      const kind = document.getElementById('rm-kind').value;
+      const name = document.getElementById('rm-name').value.trim();
+      const alias = document.getElementById('rm-alias').value.trim();
+      if (!name || !alias) { toast('请填写资产名称与默认别名', true); return; }
+      if (!/^[a-zA-Z][a-zA-Z0-9_]*$/.test(alias)) { toast('别名须为字母开头的字母/数字/下划线', true); return; }
+      const dupAlias = state.resources.find(x => x.default_alias === alias && x.resource_id !== state.editingResId);
+      if (dupAlias) { toast(`默认别名「${alias}」已被 ${dupAlias.name} 占用`, true); return; }
+
+      let spec;
+      if (kind === 'SERVER') {
+        const host = document.getElementById('rm-srv-host').value.trim();
+        const port = Number(document.getElementById('rm-srv-port').value || 22);
+        if (!host) { toast('请填写服务器主机 / IP', true); return; }
+        const slots = Array.from(document.querySelectorAll('#rm-slots-list > div')).map(row => ({
+          role: row.querySelector('.rm-slot-role').value.trim(),
+          credential_id: row.querySelector('.rm-slot-cred').value,
+          note: '',
+        })).filter(s => s.role && s.credential_id);
+        const roleSet = new Set();
+        for (const s of slots) {
+          if (roleSet.has(s.role)) { toast(`凭据槽位角色「${s.role}」重复`, true); return; }
+          roleSet.add(s.role);
+        }
+        spec = { kind: 'SERVER', host, port, bastion_resource_id: document.getElementById('rm-srv-bastion').value, credential_slots: slots };
+      } else if (kind === 'ENDPOINT') {
+        const protocol = document.getElementById('rm-ep-proto').value.trim() || 'https';
+        const endpoint_url = document.getElementById('rm-ep-url').value.trim();
+        if (!endpoint_url) { toast('请填写服务端点 URL', true); return; }
+        const slots = Array.from(document.querySelectorAll('#rm-slots-list > div')).map(row => ({
+          role: row.querySelector('.rm-slot-role').value.trim(),
+          credential_id: row.querySelector('.rm-slot-cred').value,
+          note: '',
+        })).filter(s => s.role && s.credential_id);
+        spec = { kind: 'ENDPOINT', protocol, endpoint_url, credential_slots: slots };
+      } else {
+        const entries = {};
+        document.querySelectorAll('#rm-kv-list > div').forEach(row => {
+          const k = row.querySelector('.rm-kv-k').value.trim();
+          const v = row.querySelector('.rm-kv-v').value;
+          if (k) entries[k] = v;
+        });
+        spec = { kind: 'KV_CONFIG', entries };
+      }
+
+      const group = document.getElementById('rm-group').value.trim() || 'default';
+      const tags = document.getElementById('rm-tags').value.split(',').map(s => s.trim()).filter(Boolean);
+      const description = document.getElementById('rm-desc').value.trim();
+
+      if (state.editingResId) {
+        const r = findRes(state.editingResId);
+        Object.assign(r, { name, default_alias: alias, owner_group: group, tags, description, spec, revision: r.revision + 1 });
+        closeModal('res-modal');
+        syncWorkspacesAfterGlobalChange(`已更新资产 ${r.name}`);
+      } else {
+        const id = `${kind === 'SERVER' ? 'SRV' : kind === 'ENDPOINT' ? 'EP' : 'CFG'}-${++state.seqCounter}`;
+        state.resources.unshift({ resource_id: id, name, kind, default_alias: alias, owner_group: group, tags, description, revision: 1, spec });
+        closeModal('res-modal');
+        syncWorkspacesAfterGlobalChange(`已新增资产 ${name}`);
+      }
+      renderAll();
+    };
+
+    document.getElementById('cred-form').onsubmit = e => {
+      e.preventDefault();
+      const kind = document.getElementById('cm-kind').value;
+      let secret_mock = {};
+      let masked_preview = '';
+      let header_name = null;
+      let scheme = null;
+
+      if (kind === 'PASSWORD') {
+        const username = document.getElementById('cm-pw-user').value.trim();
+        const password = document.getElementById('cm-pw-pass').value;
+        if (!username || !password) { toast('请填写账号与密码', true); return; }
+        secret_mock = { username, password };
+        masked_preview = `user: ${username} | ****${password.slice(-4)}`;
+      } else if (kind === 'API_TOKEN') {
+        const token = document.getElementById('cm-tk-val').value.trim();
+        if (!token) { toast('请填写 API Token 密文', true); return; }
+        scheme = document.getElementById('cm-tk-scheme').value;
+        header_name = document.getElementById('cm-tk-header').value.trim() || 'Authorization';
+        secret_mock = { token, scheme, header_name };
+        masked_preview = `${header_name} | ****${token.slice(-4)}`;
+      } else if (kind === 'SSH_KEY') {
+        const username = document.getElementById('cm-ssh-user').value.trim();
+        const private_key = document.getElementById('cm-ssh-key').value.trim();
+        if (!username || !private_key) { toast('请填写 SSH 用户名与私钥', true); return; }
+        secret_mock = { username, private_key };
+        masked_preview = `user: ${username} | SHA256:${fnvHash(private_key)}`;
+      } else {
+        document.querySelectorAll('#cm-kv-list > div').forEach(row => {
+          const k = row.querySelector('.cm-kv-k').value.trim();
+          const v = row.querySelector('.cm-kv-v').value;
+          if (k && v) secret_mock[k] = v;
+        });
+        const keys = Object.keys(secret_mock);
+        if (!keys.length) { toast('请至少录入一个秘钥键值', true); return; }
+        masked_preview = `${keys.length} 个秘钥键 (${keys.join(', ')})`;
+      }
+
+      const nowStr = '2026-12-07 15:55';
+      if (state.credModalMode === 'rotate' && state.editingCredId) {
+        const c = findCred(state.editingCredId);
+        c.secret_mock = secret_mock;
+        c.masked_preview = masked_preview;
+        if (header_name) c.header_name = header_name;
+        if (scheme) c.scheme = scheme;
+        c.revision += 1;
+        c.rotated_at = nowStr;
+        closeModal('cred-modal');
+        syncWorkspacesAfterGlobalChange(`凭据 ${c.name} 已轮换至 v${c.revision}`);
+      } else {
+        const name = document.getElementById('cm-name').value.trim();
+        if (!name) { toast('请填写凭据名称', true); return; }
+        const id = `CRED-${++state.seqCounter}`;
+        state.credentials.unshift({
+          credential_id: id,
+          name,
+          kind,
+          owner_group: document.getElementById('cm-group').value.trim() || 'default',
+          tags: document.getElementById('cm-tags').value.split(',').map(s => s.trim()).filter(Boolean),
+          description: '',
+          masked_preview,
+          header_name,
+          scheme,
+          revision: 1,
+          secret_mock,
+          updated_at: nowStr,
+          rotated_at: null,
+        });
+        closeModal('cred-modal');
+        toast(`已加密保存凭据 ${name} (${id})`);
+      }
+      renderAll();
+    };
+
+    document.getElementById('cw-form').onsubmit = e => {
+      e.preventDefault();
+      const name = document.getElementById('cw-name').value.trim();
+      const goal = document.getElementById('cw-goal').value.trim();
+      const disk = Number(document.getElementById('cw-disk').value || 2048);
+      if (!name) { toast('请填写工作区名称', true); return; }
+      if (!goal) { toast('请填写工作区目标', true); return; }
+      if (!Number.isFinite(disk) || disk < 128) { toast('磁盘配额不能小于 128 MB', true); return; }
+
+      const node = document.getElementById('cw-node').value || null;
+      const tagSel = document.getElementById('cw-bind-tag').value;
+      const bindings = tagSel ? [{
+        binding_id: `BND-${++state.seqCounter}`,
+        mode: 'RESOURCE_SELECTOR',
+        target: { owner_group: '', required_tags: [tagSel], kinds: [], alias_prefix: '' },
+      }] : [];
+      const ws = {
+        workspace_id: `WS-NEW-${++state.seqCounter}`,
+        name,
+        goal,
+        status: node ? document.getElementById('cw-status').value : 'UNBOUND',
+        assigned_node_id: node,
+        pds_cred_ref: document.getElementById('cw-pds-cred').value || '',
+        bindings,
+        node_synced_resource_digest: null,
+      };
+      if (ws.assigned_node_id) {
+        ws.node_synced_resource_digest = resolveWorkspaceBindings(ws).bundle_digest;
+      }
+      state.workspaces.unshift(ws);
+      closeModal('cw-modal');
+      e.target.reset();
+      document.getElementById('cw-disk').value = '2048';
+      toast(`已创建工作区 ${ws.workspace_id}`);
+      switchMainTab('workspaces');
+      openWsDrawer(ws.workspace_id);
+    };
+
+    // Binding modal interactions
+    document.querySelectorAll('#bm-mode-tabs [data-bmode]').forEach(btn => {
+      btn.onclick = () => {
+        state.bindMode = btn.dataset.bmode;
+        document.querySelectorAll('#bm-mode-tabs [data-bmode]').forEach(b => b.classList.toggle('active', b === btn));
+        document.getElementById('bm-panel-selector').classList.toggle('hidden', state.bindMode !== 'selector');
+        document.getElementById('bm-panel-direct-res').classList.toggle('hidden', state.bindMode !== 'direct_res');
+        document.getElementById('bm-panel-direct-cred').classList.toggle('hidden', state.bindMode !== 'direct_cred');
+      };
+    });
+    ['bm-sel-group', 'bm-sel-kind', 'bm-sel-prefix'].forEach(id => {
+      document.getElementById(id).oninput = updateSelectorPreview;
+      document.getElementById(id).onchange = updateSelectorPreview;
+    });
+    document.getElementById('bm-sel-tags-wrap').onchange = updateSelectorPreview;
+
+    document.getElementById('bm-add-selector-btn').onclick = () => {
+      const owner_group = document.getElementById('bm-sel-group').value;
+      const kind = document.getElementById('bm-sel-kind').value;
+      const alias_prefix = document.getElementById('bm-sel-prefix').value.trim();
+      const required_tags = Array.from(document.querySelectorAll('#bm-sel-tags-wrap input:checked')).map(c => c.value);
+      if (!owner_group && !required_tags.length) {
+        toast('请至少选择一个分组或一个环境标签', true);
+        return;
+      }
+      state.bindDraft.push({
+        binding_id: `BND-${++state.seqCounter}`,
+        mode: 'RESOURCE_SELECTOR',
+        target: { owner_group, required_tags, kinds: kind ? [kind] : [], alias_prefix },
+      });
+      renderBindDraft();
+    };
+
+    document.getElementById('bm-add-dr-btn').onclick = () => {
+      const resource_id = document.getElementById('bm-dr-select').value;
+      if (!resource_id) return;
+      state.bindDraft.push({
+        binding_id: `BND-${++state.seqCounter}`,
+        mode: 'DIRECT_RESOURCE',
+        target: {
+          resource_id,
+          alias_override: document.getElementById('bm-dr-alias').value.trim(),
+          env_aliases: parseEnvAliasesStr(document.getElementById('bm-dr-env').value),
+        },
+      });
+      renderBindDraft();
+    };
+
+    document.getElementById('bm-add-dc-btn').onclick = () => {
+      const credential_id = document.getElementById('bm-dc-select').value;
+      const alias = document.getElementById('bm-dc-alias').value.trim();
+      if (!alias) { toast('请填写独立凭据在工作区内的唯一别名', true); return; }
+      state.bindDraft.push({
+        binding_id: `BND-${++state.seqCounter}`,
+        mode: 'DIRECT_CREDENTIAL',
+        target: {
+          credential_id,
+          alias,
+          env_aliases: parseEnvAliasesStr(document.getElementById('bm-dc-env').value),
+        },
+      });
+      document.getElementById('bm-dc-alias').value = '';
+      document.getElementById('bm-dc-env').value = '';
+      renderBindDraft();
+    };
+
+    document.getElementById('bm-save-btn').onclick = () => {
+      const ws = state.workspaces.find(w => w.workspace_id === state.bindWsId);
+      if (!ws) return;
+      const sim = resolveWorkspaceBindings(ws, state.bindDraft);
+      if (sim.conflicts.length) {
+        toast(`存在 ${sim.conflicts.length} 个环境变量或别名冲突，请先消除后再保存`, true);
+        return;
+      }
+      ws.bindings = JSON.parse(JSON.stringify(state.bindDraft));
+      if (ws.assigned_node_id && ws.status !== 'ACTIVE') {
+        ws.node_synced_resource_digest = sim.bundle_digest;
+        toast(`已保存绑定并自动同步最新资源摘要 ${sim.bundle_digest} 到 ${ws.assigned_node_id}`);
+      } else if (ws.assigned_node_id) {
+        toast('已保存绑定；工作区正在运行任务，已标记为「基础数据待同步」');
+      } else {
+        toast('已保存绑定，待派发节点时下发');
+      }
+      closeModal('bind-modal');
+      renderAll();
+    };
+
+    // Delegated clicks
+    document.addEventListener('click', e => {
+      const closeTarget = e.target.closest('[data-close]');
+      if (closeTarget) { closeModal(closeTarget.dataset.close); return; }
+
+      const rmBind = e.target.closest('[data-rm-bind]');
+      if (rmBind) {
+        state.bindDraft.splice(Number(rmBind.dataset.rmBind), 1);
+        renderBindDraft();
+        return;
+      }
+
+      const openWs = e.target.closest('[data-open-ws]');
+      if (openWs) {
+        document.getElementById('ref-drawer').classList.add('hidden');
+        switchMainTab('workspaces');
+        openWsDrawer(openWs.dataset.openWs);
+        return;
+      }
+
+      const bindWs = e.target.closest('[data-bind-ws]');
+      if (bindWs) { openBindModal(bindWs.dataset.bindWs); return; }
+
+      const editRes = e.target.closest('[data-edit-res]');
+      if (editRes) { openResourceModal(editRes.dataset.editRes); return; }
+
+      const refRes = e.target.closest('[data-ref-res]');
+      if (refRes) { openRefDrawer('res', refRes.dataset.refRes); return; }
+
+      const refCred = e.target.closest('[data-ref-cred]');
+      if (refCred) { openRefDrawer('cred', refCred.dataset.refCred); return; }
+
+      const rotCred = e.target.closest('[data-rotate-cred]');
+      if (rotCred) { openCredModal('rotate', rotCred.dataset.rotateCred); return; }
+
+      const delRes = e.target.closest('[data-del-res]');
+      if (delRes) {
+        const id = delRes.dataset.delRes;
+        const r = findRes(id);
+        const u = getResourceUsage(id);
+        if (u.totalBlockingCount > 0) {
+          toast(`拒绝删除 (409 Conflict)：共有 ${u.bastionConsumers.length} 台下级服务器、${u.directWs.length} 个工作区显式依赖「${r.name}」`, true);
+          openRefDrawer('res', id);
+          return;
+        }
+        openConfirm({
+          title: '删除共享资产',
+          sub: r.name,
+          message: u.selectorWs.length
+            ? `该资产当前被 ${u.selectorWs.length} 个工作区的动态选择器命中；删除后这些工作区将自动移除该项并同步。确认删除？`
+            : `确认删除共享资产「${r.name}」？`,
+          confirmText: '确认删除',
+          onConfirm: () => {
+            state.resources = state.resources.filter(x => x.resource_id !== id);
+            syncWorkspacesAfterGlobalChange(`已删除资产 ${r.name}`);
+            renderAll();
+          },
+        });
+        return;
+      }
+
+      const delCred = e.target.closest('[data-del-cred]');
+      if (delCred) {
+        const id = delCred.dataset.delCred;
+        const c = findCred(id);
+        const u = getCredentialUsage(id);
+        if (u.totalDirectCount > 0) {
+          toast(`拒绝删除 (409 Conflict)：凭据「${c.name}」仍被 ${u.totalDirectCount} 处资产/工作区引用`, true);
+          openRefDrawer('cred', id);
+          return;
+        }
+        openConfirm({
+          title: '删除访问凭据',
+          sub: c.name,
+          message: `确认彻底销毁加密凭据「${c.name}」？此操作不可恢复。`,
+          confirmText: '确认销毁',
+          onConfirm: () => {
+            state.credentials = state.credentials.filter(x => x.credential_id !== id);
+            toast(`已删除凭据 ${c.name}`);
+            renderAll();
+          },
+        });
+        return;
+      }
+
+      const wdTab = e.target.closest('[data-wdtab]');
+      if (wdTab) {
+        state.wsDrawerTab = wdTab.dataset.wdtab;
+        renderWsDrawer();
+        return;
+      }
+
+      const copyEnv = e.target.closest('[data-copy-env]');
+      if (copyEnv) {
+        const v = `$${copyEnv.dataset.copyEnv}`;
+        if (navigator.clipboard) navigator.clipboard.writeText(v).catch(() => {});
+        toast(`已复制环境变量名：${v}`);
+        return;
+      }
+
+      if (e.target.id === 'wd-sync-now-btn') {
+        const ws = state.workspaces.find(w => w.workspace_id === state.openWsId);
+        if (!ws) return;
+        const doSync = () => {
+          ws.node_synced_resource_digest = resolveWorkspaceBindings(ws).bundle_digest;
+          toast(`已将最新基础数据下发至节点 ${ws.assigned_node_id}`);
+          renderAll();
+        };
+        if (ws.status === 'ACTIVE') {
+          openConfirm({
+            title: '立即同步基础数据到运行中工作区？',
+            sub: ws.name,
+            message: '运行中的子进程不会自动重读旧环境变量（已写入 <code class="mono">resources.json</code> 与 <code class="mono">ssh/config</code> 即刻生效，新环境变量在下一轮执行项生效）。是否立即下发？',
+            confirmText: '立即下发同步',
+            onConfirm: doSync,
+          });
+        } else {
+          doSync();
+        }
+      }
+
+      if (e.target.id === 'wd-fill-secret-btn') {
+        const ws = state.workspaces.find(w => w.workspace_id === state.openWsId);
+        if (!ws) return;
+        const res = resolveWorkspaceBindings(ws);
+        state.redactSimText = res.secretsForRedaction.map(s => `[STDOUT] calling with ${s.alias} secret=${s.value}`).join('\n');
+        renderWsDrawer();
+      }
+    });
+
+    document.addEventListener('input', e => {
+      if (e.target.id === 'wd-redact-input') {
+        state.redactSimText = e.target.value;
+        const pre = e.target.parentElement.querySelector('pre.pre-dark');
+        const ws = state.workspaces.find(w => w.workspace_id === state.openWsId);
+        if (pre && ws) {
+          let redacted = state.redactSimText;
+          [...resolveWorkspaceBindings(ws).secretsForRedaction]
+            .sort((a, b) => b.value.length - a.value.length)
+            .forEach(s => { redacted = redacted.split(s.value).join(`[REDACTED:${s.alias}]`); });
+          pre.textContent = redacted;
+        }
+      }
+    });
+
+    document.getElementById('wd-close-btn').onclick = () => {
+      state.openWsId = null;
+      document.getElementById('ws-drawer').classList.add('hidden');
+    };
+    document.getElementById('rd-close-btn').onclick = () => {
+      document.getElementById('ref-drawer').classList.add('hidden');
+    };
+    document.getElementById('wd-bind-btn').onclick = () => {
+      if (state.openWsId) openBindModal(state.openWsId);
+    };
+    document.getElementById('wd-toggle-status-btn').onclick = () => {
+      const ws = state.workspaces.find(w => w.workspace_id === state.openWsId);
+      if (!ws) return;
+      ws.status = ws.status === 'ACTIVE' ? 'IDLE' : 'ACTIVE';
+      if (ws.status === 'IDLE' && ws.assigned_node_id) {
+        ws.node_synced_resource_digest = resolveWorkspaceBindings(ws).bundle_digest;
+        toast('工作区已切回空闲，控制面已自动补齐同步最新基础数据');
+      }
+      renderAll();
+    };
+    document.getElementById('cf-ok-btn').onclick = () => {
+      closeModal('confirm-modal');
+      if (typeof state.confirmCb === 'function') {
+        const fn = state.confirmCb;
+        state.confirmCb = null;
+        fn();
+      }
+    };
+
+    renderAll();
+  </script>
+</body>
+</html>

@@ -535,4 +535,106 @@ export class TaskFlowApiClient {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     return { filename, sizeBytes: blob.size };
   }
+
+  // ============================================================
+  // v2.2 Shared Resources & Credentials
+  // ============================================================
+
+  getCredentials(params = {}) {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v && v !== 'all') qs.set(k, v);
+    });
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this._request(`/credentials${suffix}`);
+  }
+
+  createCredential(payload) {
+    return this._request('/credentials', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  patchCredential(credId, payload) {
+    return this._request(`/credentials/${encodeURIComponent(credId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  rotateCredential(credId, payload) {
+    return this._request(`/credentials/${encodeURIComponent(credId)}/rotate`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  getCredentialReferences(credId) {
+    return this._request(`/credentials/${encodeURIComponent(credId)}/references`);
+  }
+
+  deleteCredential(credId) {
+    return this._request(`/credentials/${encodeURIComponent(credId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  getResources(params = {}) {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v && v !== 'all') qs.set(k, v);
+    });
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this._request(`/resources${suffix}`);
+  }
+
+  createResource(payload) {
+    return this._request('/resources', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  patchResource(resId, payload) {
+    return this._request(`/resources/${encodeURIComponent(resId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  getResourceReferences(resId) {
+    return this._request(`/resources/${encodeURIComponent(resId)}/references`);
+  }
+
+  deleteResource(resId) {
+    return this._request(`/resources/${encodeURIComponent(resId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  getWorkspaceResources(wsId) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/resources`);
+  }
+
+  putWorkspaceResources(wsId, bindings) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/resources`, {
+      method: 'PUT',
+      body: JSON.stringify({ bindings }),
+    });
+  }
+
+  previewWorkspaceResources(wsId, bindings) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/resources/preview`, {
+      method: 'POST',
+      body: JSON.stringify({ bindings }),
+    });
+  }
+
+  syncWorkspaceResources(wsId, { force = false } = {}) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/resources/sync`, {
+      method: 'POST',
+      body: JSON.stringify({ force }),
+    });
+  }
 }

@@ -419,6 +419,7 @@ impl SerialHandler for MigrationOrchestratorHandler {
 }
 
 async fn resolve_git_access(
+    repo: &TaskFlowRepo,
     git_handle: &ServiceHandle<BuiltinGitService>,
     ws: &Workspace,
     node_id: &str,
@@ -446,7 +447,7 @@ async fn resolve_git_access(
         GitRepoSource::External {
             repo_url, base_ref, ..
         } => {
-            let tok = config
+            let fallback = config
                 .git_scoped_token
                 .clone()
                 .filter(|s| !s.is_empty())
@@ -455,6 +456,9 @@ async fn resolve_git_access(
                         .ok()
                         .filter(|s| !s.is_empty())
                 });
+            let tok =
+                crate::resource_sync::resolve_external_git_token(repo, &ws.git_source, fallback)
+                    .await;
             (repo_url.clone(), base_ref.clone(), tok)
         }
     }
@@ -504,12 +508,18 @@ async fn run_migration_workflow(
                 let ep = target_node.node.endpoint.trim_end_matches('/');
                 if !ep.starts_with("sim://") {
                     let (repo_url, _, tok) = resolve_git_access(
+                        &lease,
                         &git_handle,
                         &ws_before,
                         target_id,
                         order.to_epoch,
                         &config,
                         ep,
+                    )
+                    .await;
+                    let resolved_pds = crate::resource_sync::resolve_workspace_pds_for_agent(
+                        &lease,
+                        ws_before.process_data_store.as_ref(),
                     )
                     .await;
                     let req = PrefetchWorkspaceRequest {
@@ -519,7 +529,7 @@ async fn run_migration_workflow(
                         source_branch: base_state.git_branch.clone(),
                         target_sha: base_state.git_commit_sha.clone(),
                         scoped_git_token: tok,
-                        process_data_store: ws_before.process_data_store.clone(),
+                        process_data_store: resolved_pds,
                         target_data_branch: ws_before.data_repo_branch.clone(),
                         target_data_sha: ws_before.data_repo_head_sha.clone(),
                     };
@@ -585,12 +595,18 @@ async fn run_migration_workflow(
                     );
                     if reachable && has_runtime {
                         let (repo_url, _, tok) = resolve_git_access(
+                            &lease,
                             &git_handle,
                             &ws_before,
                             src_id,
                             ws_before.current_epoch,
                             &config,
                             ep,
+                        )
+                        .await;
+                        let resolved_pds = crate::resource_sync::resolve_workspace_pds_for_agent(
+                            &lease,
+                            ws_before.process_data_store.as_ref(),
                         )
                         .await;
                         let q_req = QuiesceWorkspaceRequest {
@@ -603,7 +619,7 @@ async fn run_migration_workflow(
                             scoped_git_token: tok,
                             timeout_sec: config.quiesce_timeout_secs,
                             reason: Some(order.reason.clone()),
-                            process_data_store: ws_before.process_data_store.clone(),
+                            process_data_store: resolved_pds,
                         };
                         match agent_post_json::<_, QuiesceWorkspaceResponse>(
                             &http,
@@ -678,12 +694,18 @@ async fn run_migration_workflow(
                         && pds.enabled
                         && pds.sync_policy != DataRepoSyncPolicy::ManualPushOnly
                     {
+                        let resolved_pds = crate::resource_sync::resolve_workspace_pds_for_agent(
+                            &lease,
+                            Some(pds),
+                        )
+                        .await
+                        .unwrap_or_else(|| pds.clone());
                         let push_req = PushDataRepoRequest {
                             workspace_id: ws_before.workspace_id.clone(),
                             work_dir: Some(ws_before.work_dir.clone()),
                             epoch: ws_before.current_epoch,
                             instance_token: ws_before.instance_token.clone().unwrap_or_default(),
-                            process_data_store: pds.clone(),
+                            process_data_store: resolved_pds,
                             message: Some(format!("pre-migrate paused flush ({})", order.reason)),
                         };
                         match agent_post_json::<_, PushDataRepoResponse>(
@@ -969,6 +991,7 @@ async fn activate_on_target(
     }
 
     let (repo_url, base_ref, scoped_tok) = resolve_git_access(
+        &lease,
         git_handle,
         ws_after,
         target_id,
@@ -977,6 +1000,19 @@ async fn activate_on_target(
         ep,
     )
     .await;
+    let resolved_pds = crate::resource_sync::resolve_workspace_pds_for_agent(
+        &lease,
+        ws_after.process_data_store.as_ref(),
+    )
+    .await;
+    let resolved_resources = if ws_after.resource_bundle_digest.is_some() {
+        lease
+            .build_workspace_resources_payload(&ws_after.workspace_id)
+            .await
+            .ok()
+    } else {
+        None
+    };
 
     let (active_task, active_item) = match lease
         .next_runnable_item_preferring(&ws_after.workspace_id, preferred_item_id)
@@ -1037,7 +1073,7 @@ async fn activate_on_target(
             active_task,
             active_item,
             completed_task_refs,
-            process_data_store: ws_after.process_data_store.clone(),
+            process_data_store: resolved_pds,
             expected_data_branch: updated_order
                 .sealed_data_branch
                 .clone()
@@ -1057,6 +1093,7 @@ async fn activate_on_target(
             },
         },
         scoped_git_token: scoped_tok,
+        resolved_resources,
     };
 
     let expected_data_sha_strict = act_req.runtime_spec.expected_data_sha.clone();
@@ -1100,6 +1137,39 @@ async fn activate_on_target(
             let _ = lease
                 .mark_workspace_node_synced(&ws_after.workspace_id, &act_resp.checked_out_sha)
                 .await;
+            if let Some(ref res_payload) = act_req.resolved_resources {
+                if let Err(err) = lease
+                    .mark_workspace_resource_synced(
+                        &ws_after.workspace_id,
+                        act_req.new_epoch,
+                        res_payload.bundle_digest.as_deref(),
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        workspace_id = %ws_after.workspace_id,
+                        epoch = act_req.new_epoch,
+                        error = %err,
+                        "failed persisting synced resource digest after activate"
+                    );
+                }
+            } else if ws_after.resource_bundle_digest.is_some() {
+                if let Err(err) = crate::resource_sync::sync_workspace_resources_to_node(
+                    &lease,
+                    http,
+                    &config.cluster_token,
+                    ws_after,
+                    ep,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        workspace_id = %ws_after.workspace_id,
+                        error = %err,
+                        "post-activate resources/sync failed; heartbeat will retry"
+                    );
+                }
+            }
             if act_resp.active_data_dir.is_some() || act_resp.checked_out_data_sha.is_some() {
                 let _ = lease
                     .update_workspace_data_repo_state(

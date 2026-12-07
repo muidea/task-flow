@@ -899,11 +899,17 @@ impl GitWorkspaceService {
             || git_repo_url.contains("://[::1]");
         if let Some(tok) = token {
             if !tok.is_empty()
+                && !tok.chars().any(|c| matches!(c, '\r' | '\n' | '\0'))
                 && (git_repo_url.starts_with("http://") || git_repo_url.starts_with("https://"))
             {
+                let hdr_val = if let Some(raw_hdr) = tok.strip_prefix("__HDR__:") {
+                    raw_hdr.to_string()
+                } else {
+                    format!("Authorization: Bearer {tok}")
+                };
                 envs.push(("GIT_CONFIG_COUNT", "1".to_string()));
                 envs.push(("GIT_CONFIG_KEY_0", "http.extraheader".to_string()));
-                envs.push(("GIT_CONFIG_VALUE_0", format!("Authorization: Bearer {tok}")));
+                envs.push(("GIT_CONFIG_VALUE_0", hdr_val));
                 if is_loopback {
                     envs.push(("NO_PROXY", "*".to_string()));
                     envs.push(("no_proxy", "*".to_string()));
@@ -1827,7 +1833,37 @@ impl GitWorkspaceService {
                 .await
                 .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
         }
+        Self::ensure_git_info_exclude(dir).await;
         Ok(())
+    }
+
+    async fn ensure_git_info_exclude(dir: &Path) {
+        let required_lines = [
+            ".taskflow/runtime_state.json",
+            ".taskflow/runtime_epoch",
+            "tmp/",
+        ];
+        let git_info_dir = dir.join(".git").join("info");
+        if dir.join(".git").is_dir() && tokio::fs::create_dir_all(&git_info_dir).await.is_ok() {
+            let exclude_path = git_info_dir.join("exclude");
+            let mut exc = tokio::fs::read_to_string(&exclude_path)
+                .await
+                .unwrap_or_default();
+            let mut exc_changed = false;
+            for line in required_lines {
+                if !exc.lines().any(|l| l.trim() == line) {
+                    if !exc.is_empty() && !exc.ends_with('\n') {
+                        exc.push('\n');
+                    }
+                    exc.push_str(line);
+                    exc.push('\n');
+                    exc_changed = true;
+                }
+            }
+            if exc_changed {
+                let _ = tokio::fs::write(&exclude_path, exc).await;
+            }
+        }
     }
 
     pub async fn write_local_epoch_marker(dir: &Path, epoch: i64) -> TaskFlowResult<()> {
@@ -2022,7 +2058,27 @@ impl GitWorkspaceService {
         let mut context_digest_sha256 = compute_context_digest(&dir)?;
 
         // 4) Stage, commit, verify clean working tree, and push.
+        // Keep tmp/ and runtime markers ignored via .git/info/exclude even if
+        // .gitignore was edited; do not pass `:?` pathspecs matching ignored
+        // paths or `git add` fails with "ignored by one of your .gitignore files".
+        Self::ensure_git_info_exclude(&dir).await;
         self.run_git(&dir, &[], &["add", "-A"]).await?;
+        let _ = self
+            .run_git(
+                &dir,
+                &[],
+                &[
+                    "rm",
+                    "-r",
+                    "--cached",
+                    "--ignore-unmatch",
+                    "--",
+                    "tmp",
+                    ".taskflow/runtime_state.json",
+                    ".taskflow/runtime_epoch",
+                ],
+            )
+            .await;
         let dirty = self.run_git(&dir, &[], &["status", "--porcelain"]).await?;
         if !dirty.trim().is_empty() {
             let msg = format!(
@@ -2216,6 +2272,7 @@ impl GitWorkspaceService {
         }
         for dir in &dirs {
             if dir.exists() {
+                crate::runtime_resources::wipe_runtime_resources(dir);
                 tokio::fs::remove_dir_all(dir).await.map_err(|e| {
                     TaskFlowError::Internal(format!("gc remove {:?} failed: {e}", dir))
                 })?;
@@ -2511,6 +2568,12 @@ impl GitWorkspaceService {
             } else {
                 format!("{clean_dir}/{name}")
             };
+            if scope == WorkspaceFileScope::Workspace
+                && (crate::runtime_resources::is_blocked_runtime_rel_path(&rel_path)
+                    || crate::runtime_resources::is_blocked_control_runtime_rel_path(&rel_path))
+            {
+                continue;
+            }
             let (zone, hidden) = Self::classify_scoped_entry(scope, &rel_path);
             if hidden && !include_hidden {
                 continue;
@@ -2679,6 +2742,12 @@ impl GitWorkspaceService {
                 } else {
                     format!("{rel_prefix}/{name}")
                 };
+                if scope == WorkspaceFileScope::Workspace
+                    && (crate::runtime_resources::is_blocked_runtime_rel_path(&rel_path)
+                        || crate::runtime_resources::is_blocked_control_runtime_rel_path(&rel_path))
+                {
+                    continue;
+                }
                 let (zone, hidden) = Self::classify_scoped_entry(scope, &rel_path);
                 if hidden && !include_hidden {
                     continue;
@@ -2784,6 +2853,11 @@ impl GitWorkspaceService {
                 } else {
                     format!("{rel_prefix}/{name}")
                 };
+                if crate::runtime_resources::is_blocked_runtime_rel_path(&rel_path)
+                    || crate::runtime_resources::is_blocked_control_runtime_rel_path(&rel_path)
+                {
+                    continue;
+                }
                 let (zone, hidden) = classify_workspace_file_zone(&rel_path);
                 if hidden && !include_hidden {
                     continue;
@@ -2867,6 +2941,14 @@ impl GitWorkspaceService {
         const MAX_TEXT_HASH_BYTES: u64 = 1024 * 1024;
         let root_dir = self.resolve_scoped_root_dir(workspace_id, work_dir, scope)?;
         let (clean_rel, safe_path) = self.resolve_safe_file_path(&root_dir, rel_path)?;
+        if scope == WorkspaceFileScope::Workspace
+            && (crate::runtime_resources::is_blocked_runtime_secret_path(&root_dir, &safe_path)
+                || crate::runtime_resources::is_blocked_control_runtime_file(&root_dir, &safe_path))
+        {
+            return Err(TaskFlowError::InvalidRequest(
+                "access to runtime SSH private key or secret file is forbidden".to_string(),
+            ));
+        }
         let mut file = fs::File::open(&safe_path)
             .map_err(|e| TaskFlowError::Internal(format!("open '{clean_rel}' failed: {e}")))?;
         let meta = file
@@ -2999,6 +3081,14 @@ impl GitWorkspaceService {
     ) -> TaskFlowResult<(fs::File, String, String)> {
         let root_dir = self.resolve_scoped_root_dir(workspace_id, work_dir, scope)?;
         let (clean_rel, safe_path) = self.resolve_safe_file_path(&root_dir, rel_path)?;
+        if scope == WorkspaceFileScope::Workspace
+            && (crate::runtime_resources::is_blocked_runtime_secret_path(&root_dir, &safe_path)
+                || crate::runtime_resources::is_blocked_control_runtime_file(&root_dir, &safe_path))
+        {
+            return Err(TaskFlowError::InvalidRequest(
+                "access to runtime SSH private key or secret file is forbidden".to_string(),
+            ));
+        }
         let file = fs::File::open(&safe_path)
             .map_err(|e| TaskFlowError::Internal(format!("open '{clean_rel}' failed: {e}")))?;
         let meta = file
@@ -3045,6 +3135,11 @@ impl GitWorkspaceService {
         let Ok((_, safe_path)) = self.resolve_safe_file_path(ws_dir, rel_path) else {
             return (None, None);
         };
+        if crate::runtime_resources::is_blocked_runtime_secret_path(ws_dir, &safe_path)
+            || crate::runtime_resources::is_blocked_control_runtime_file(ws_dir, &safe_path)
+        {
+            return (None, None);
+        }
         let Ok(mut file) = fs::File::open(&safe_path) else {
             return (None, None);
         };
@@ -3507,5 +3602,96 @@ impl SerialHandler for GitWorkspaceHandler {
             }
             other => Err(FrameworkError::Unroutable(other.to_string())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_file_apis_block_runtime_secrets_and_control_state_but_allow_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().join("work").to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        let ws_dir = svc.workspace_dir("WS-FILE-SEC", None);
+        std::fs::create_dir_all(ws_dir.join("tmp/.taskflow-runtime/ssh")).unwrap();
+        std::fs::create_dir_all(ws_dir.join(".taskflow")).unwrap();
+        std::fs::write(
+            ws_dir.join("tmp/.taskflow-runtime/ssh/prod.key"),
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws_dir.join("tmp/.taskflow-runtime/ssh/config"),
+            "Host prod\n  HostName 10.0.0.1\n",
+        )
+        .unwrap();
+        std::fs::write(ws_dir.join("tmp/.taskflow-runtime/resources.json"), "{}").unwrap();
+        std::fs::write(
+            ws_dir.join(".taskflow/runtime_state.json"),
+            "{\"instance_token\":\"secret-tok\"}",
+        )
+        .unwrap();
+
+        let ssh_dir = svc
+            .list_scoped_dir_live(
+                "WS-FILE-SEC",
+                None,
+                WorkspaceFileScope::Workspace,
+                Some("tmp/.taskflow-runtime/ssh"),
+                true,
+                false,
+                100,
+                0,
+            )
+            .unwrap();
+        let names: Vec<&str> = ssh_dir.entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"config"));
+        assert!(!names.contains(&"prod.key"));
+
+        let (_, all_entries, _) = svc
+            .list_workspace_files_live("WS-FILE-SEC", None, true)
+            .unwrap();
+        let all_paths: Vec<&str> = all_entries.iter().map(|e| e.path.as_str()).collect();
+        assert!(!all_paths.contains(&"tmp/.taskflow-runtime/ssh/prod.key"));
+        assert!(!all_paths.contains(&".taskflow/runtime_state.json"));
+        assert!(all_paths.contains(&"tmp/.taskflow-runtime/resources.json"));
+
+        assert!(matches!(
+            svc.read_scoped_file_preview_live(
+                "WS-FILE-SEC",
+                None,
+                WorkspaceFileScope::Workspace,
+                "tmp/.taskflow-runtime/ssh/prod.key",
+                None,
+                None,
+            )
+            .unwrap_err(),
+            TaskFlowError::InvalidRequest(_)
+        ));
+        assert!(matches!(
+            svc.open_scoped_file_for_download_live(
+                "WS-FILE-SEC",
+                None,
+                WorkspaceFileScope::Workspace,
+                ".taskflow/runtime_state.json",
+            )
+            .unwrap_err(),
+            TaskFlowError::InvalidRequest(_)
+        ));
+        assert!(
+            svc.read_scoped_file_preview_live(
+                "WS-FILE-SEC",
+                None,
+                WorkspaceFileScope::Workspace,
+                "tmp/.taskflow-runtime/resources.json",
+                None,
+                None,
+            )
+            .is_ok()
+        );
     }
 }

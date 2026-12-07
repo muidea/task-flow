@@ -95,6 +95,8 @@ impl TerminalBuffer {
     }
 }
 
+pub type SharedRedactor = Arc<std::sync::RwLock<Arc<crate::runtime_resources::SecretRedactor>>>;
+
 pub struct AcpProcessClient {
     command: String,
     workspace_dir: PathBuf,
@@ -103,6 +105,7 @@ pub struct AcpProcessClient {
     pending: PendingMap,
     bridge: BridgeSlot,
     terminals: TerminalMap,
+    redactor: SharedRedactor,
     child: Arc<Mutex<Option<Child>>>,
     reader_task: tokio::task::JoinHandle<()>,
     stderr_task: tokio::task::JoinHandle<()>,
@@ -140,6 +143,8 @@ impl AcpProcessClient {
             "TASKFLOW_DATA_DIR",
             "TASKFLOW_DATA_REPO_URL",
             "TASKFLOW_DATA_BRANCH",
+            "TASKFLOW_RESOURCES_FILE",
+            "TASKFLOW_SSH_CONFIG",
         ] {
             if !env.contains_key(key) {
                 cmd.env_remove(key);
@@ -169,6 +174,9 @@ impl AcpProcessClient {
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let bridge: BridgeSlot = Arc::new(RwLock::new(None));
         let terminals: TerminalMap = Arc::new(Mutex::new(HashMap::new()));
+        let redactor: SharedRedactor = Arc::new(std::sync::RwLock::new(Arc::new(
+            crate::runtime_resources::SecretRedactor::empty(),
+        )));
 
         let writer_task = tokio::spawn(async move {
             let mut stdin = stdin;
@@ -199,6 +207,7 @@ impl AcpProcessClient {
         let reader_ws_dir = workspace_dir.to_path_buf();
         let reader_env = env.clone();
         let reader_terms = terminals.clone();
+        let reader_redactor = redactor.clone();
 
         let reader_task = tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
@@ -248,9 +257,10 @@ impl AcpProcessClient {
                         let ws_dir = reader_ws_dir.clone();
                         let env_map = reader_env.clone();
                         let terms = reader_terms.clone();
+                        let red = reader_redactor.clone();
                         tokio::spawn(async move {
                             let reply = handle_server_request(
-                                &m_owned, &params, &ws_dir, &env_map, &b_slot, &terms,
+                                &m_owned, &params, &ws_dir, &env_map, &b_slot, &terms, &red,
                             )
                             .await;
                             let resp_json = match reply {
@@ -292,11 +302,18 @@ impl AcpProcessClient {
             pending,
             bridge,
             terminals,
+            redactor,
             child: Arc::new(Mutex::new(Some(child))),
             reader_task,
             stderr_task,
             writer_task,
         })
+    }
+
+    pub fn set_redactor(&self, redactor: Arc<crate::runtime_resources::SecretRedactor>) {
+        if let Ok(mut g) = self.redactor.write() {
+            *g = redactor;
+        }
     }
 
     pub async fn set_turn_bridge(&self, active: Option<Arc<ActiveTurnBridge>>) {
@@ -700,6 +717,7 @@ async fn handle_server_request(
     ws_env: &BTreeMap<String, String>,
     bridge_slot: &BridgeSlot,
     terminals: &TerminalMap,
+    redactor: &SharedRedactor,
 ) -> Result<Value, (i64, String)> {
     match method {
         "fs/read_text_file" => {
@@ -709,6 +727,14 @@ async fn handle_server_request(
                 .ok_or((-32602, "missing 'path'".to_string()))?;
             let (_, clean, full, _) = resolve_acp_path_contained(ws_dir, ws_env, raw_path, false)
                 .map_err(|e| (-32001, e.to_string()))?;
+            if crate::runtime_resources::is_blocked_runtime_secret_path(ws_dir, &full)
+                || crate::runtime_resources::is_blocked_control_runtime_file(ws_dir, &full)
+            {
+                return Err((
+                    -32001,
+                    "access to runtime SSH private key or secret file is forbidden; use $TASKFLOW_SSH_CONFIG or environment variables".to_string(),
+                ));
+            }
             let meta = tokio::fs::metadata(&full)
                 .await
                 .map_err(|e| (-32001, format!("stat '{clean}' failed: {e}")))?;
@@ -736,7 +762,11 @@ async fn handle_server_request(
             } else {
                 text
             };
-            Ok(json!({ "content": content }))
+            let redacted_content = redactor
+                .read()
+                .map(|r| r.redact_str(&content))
+                .unwrap_or(content);
+            Ok(json!({ "content": redacted_content }))
         }
         "fs/write_text_file" => {
             let raw_path = params
@@ -750,16 +780,30 @@ async fn handle_server_request(
             let (root_dir, clean, full, is_ws_root) =
                 resolve_acp_path_contained(ws_dir, ws_env, raw_path, false)
                     .map_err(|e| (-32001, e.to_string()))?;
-            if is_ws_root && (clean == ".taskflow" || clean.starts_with(".taskflow/")) {
+            let clean_lower = clean.to_ascii_lowercase();
+            if is_ws_root && (clean_lower == ".taskflow" || clean_lower.starts_with(".taskflow/")) {
                 return Err((
                     -32001,
                     "writing to '.taskflow' control metadata is not permitted".to_string(),
                 ));
             }
-            if clean == ".git" || clean.starts_with(".git/") {
+            if clean_lower == ".git" || clean_lower.starts_with(".git/") {
                 return Err((
                     -32001,
                     "writing to '.git' directory is not permitted".to_string(),
+                ));
+            }
+            if is_ws_root
+                && (clean_lower == "tmp/.taskflow-runtime"
+                    || clean_lower.starts_with("tmp/.taskflow-runtime/")
+                    || clean_lower == "tmp/.taskflow-runtime.staging"
+                    || clean_lower.starts_with("tmp/.taskflow-runtime.staging/")
+                    || clean_lower == "tmp/.taskflow-runtime.old"
+                    || clean_lower.starts_with("tmp/.taskflow-runtime.old/"))
+            {
+                return Err((
+                    -32001,
+                    "writing to 'tmp/.taskflow-runtime' is not permitted".to_string(),
                 ));
             }
             if let Some(parent) = full.parent() {
@@ -855,6 +899,17 @@ async fn handle_server_request(
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
+            for key in [
+                "TASKFLOW_DATA_DIR",
+                "TASKFLOW_DATA_REPO_URL",
+                "TASKFLOW_DATA_BRANCH",
+                "TASKFLOW_RESOURCES_FILE",
+                "TASKFLOW_SSH_CONFIG",
+            ] {
+                if !ws_env.contains_key(key) {
+                    cmd.env_remove(key);
+                }
+            }
             for (k, v) in ws_env {
                 cmd.env(k, v);
             }
@@ -873,31 +928,19 @@ async fn handle_server_request(
                 .spawn()
                 .map_err(|e| (-32001, format!("terminal spawn failed: {e}")))?;
             let out_buf = Arc::new(Mutex::new(TerminalBuffer::new(byte_limit)));
-            if let Some(mut stdout) = child.stdout.take() {
-                let buf = out_buf.clone();
-                tokio::spawn(async move {
-                    use tokio::io::AsyncReadExt;
-                    let mut chunk = [0u8; 4096];
-                    while let Ok(n) = stdout.read(&mut chunk).await {
-                        if n == 0 {
-                            break;
-                        }
-                        buf.lock().await.push(&chunk[..n]);
-                    }
-                });
+            if let Some(stdout) = child.stdout.take() {
+                tokio::spawn(pump_redacted_terminal_stream(
+                    stdout,
+                    out_buf.clone(),
+                    redactor.clone(),
+                ));
             }
-            if let Some(mut stderr) = child.stderr.take() {
-                let buf = out_buf.clone();
-                tokio::spawn(async move {
-                    use tokio::io::AsyncReadExt;
-                    let mut chunk = [0u8; 4096];
-                    while let Ok(n) = stderr.read(&mut chunk).await {
-                        if n == 0 {
-                            break;
-                        }
-                        buf.lock().await.push(&chunk[..n]);
-                    }
-                });
+            if let Some(stderr) = child.stderr.take() {
+                tokio::spawn(pump_redacted_terminal_stream(
+                    stderr,
+                    out_buf.clone(),
+                    redactor.clone(),
+                ));
             }
 
             {
@@ -946,7 +989,11 @@ async fn handle_server_request(
             let mut tg = handle.lock().await;
             poll_terminal_exit(&mut tg);
             let buf = tg.output.lock().await;
-            let text = String::from_utf8_lossy(&buf.bytes).to_string();
+            let raw_text = String::from_utf8_lossy(&buf.bytes).to_string();
+            let text = redactor
+                .read()
+                .map(|r| r.redact_str(&raw_text))
+                .unwrap_or(raw_text);
             let truncated = buf.truncated;
             let exit_status = if tg.exited {
                 Some(json!({ "exitCode": tg.exit_code, "signal": tg.signal }))
@@ -1007,6 +1054,77 @@ async fn handle_server_request(
             handle_permission_request(params, ws_dir, bridge_slot).await
         }
         other => Err((-32601, format!("unsupported ACP client method '{other}'"))),
+    }
+}
+
+async fn pump_redacted_terminal_stream<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    buf: Arc<Mutex<TerminalBuffer>>,
+    shared_redactor: SharedRedactor,
+) {
+    use tokio::io::AsyncReadExt;
+    let mut raw_tail: Vec<u8> = Vec::new();
+    let mut stream_state = crate::runtime_resources::RedactorStreamState::default();
+    let mut chunk = [0u8; 4096];
+    let current_redactor = || {
+        shared_redactor
+            .read()
+            .map(|r| r.clone())
+            .unwrap_or_else(|_| Arc::new(crate::runtime_resources::SecretRedactor::empty()))
+    };
+    while let Ok(n) = reader.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        raw_tail.extend_from_slice(&chunk[..n]);
+        let valid = take_valid_utf8_prefix(&mut raw_tail);
+        if !valid.is_empty() {
+            let r = current_redactor();
+            let redacted = stream_state.push_chunk(&r, &valid);
+            if !redacted.is_empty() {
+                buf.lock().await.push(redacted.as_bytes());
+            }
+        }
+    }
+    let r = current_redactor();
+    if !raw_tail.is_empty() {
+        let rem = String::from_utf8_lossy(&raw_tail).to_string();
+        let redacted = stream_state.push_chunk(&r, &rem);
+        if !redacted.is_empty() {
+            buf.lock().await.push(redacted.as_bytes());
+        }
+    }
+    let tail = stream_state.flush(&r);
+    if !tail.is_empty() {
+        buf.lock().await.push(tail.as_bytes());
+    }
+}
+
+fn take_valid_utf8_prefix(buf: &mut Vec<u8>) -> String {
+    if buf.is_empty() {
+        return String::new();
+    }
+    match std::str::from_utf8(buf) {
+        Ok(s) => {
+            let out = s.to_string();
+            buf.clear();
+            out
+        }
+        Err(err) => {
+            let valid_up_to = err.valid_up_to();
+            if let Some(err_len) = err.error_len() {
+                let end = valid_up_to + err_len;
+                let out = String::from_utf8_lossy(&buf[..end]).to_string();
+                buf.drain(..end);
+                out
+            } else if valid_up_to > 0 {
+                let out = String::from_utf8_lossy(&buf[..valid_up_to]).to_string();
+                buf.drain(..valid_up_to);
+                out
+            } else {
+                String::new()
+            }
+        }
     }
 }
 
@@ -1266,5 +1384,105 @@ mod tests {
             resolve_acp_path_contained(&ws_dir, &env, "$TASKFLOW_DATA_DIR/../escape.txt", false)
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn acp_read_text_file_blocks_runtime_ssh_keys_but_allows_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_dir = dir.path().to_path_buf();
+        let ssh_dir = ws_dir.join(crate::runtime_resources::RUNTIME_SSH_DIR_REL);
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        std::fs::write(ssh_dir.join("prod_ssh.key"), "PRIVATE KEY SECRET").unwrap();
+        std::fs::write(ssh_dir.join("config"), "Host prod\n  HostName 10.0.0.1\n").unwrap();
+        std::fs::write(
+            ws_dir
+                .join(crate::runtime_resources::RUNTIME_DIR_REL)
+                .join("resources.json"),
+            "{}",
+        )
+        .unwrap();
+
+        let terminals = Arc::new(Mutex::new(HashMap::new()));
+        let bridge_slot: BridgeSlot = Arc::new(tokio::sync::RwLock::new(None));
+        let ws_env = BTreeMap::new();
+        let redactor: SharedRedactor = Arc::new(std::sync::RwLock::new(Arc::new(
+            crate::runtime_resources::SecretRedactor::empty(),
+        )));
+
+        let err = handle_server_request(
+            "fs/read_text_file",
+            &json!({ "path": "tmp/.taskflow-runtime/ssh/prod_ssh.key" }),
+            &ws_dir,
+            &ws_env,
+            &bridge_slot,
+            &terminals,
+            &redactor,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, -32001);
+
+        let ok_manifest = handle_server_request(
+            "fs/read_text_file",
+            &json!({ "path": "tmp/.taskflow-runtime/resources.json" }),
+            &ws_dir,
+            &ws_env,
+            &bridge_slot,
+            &terminals,
+            &redactor,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_manifest["content"], "{}");
+
+        let ok_ssh_cfg = handle_server_request(
+            "fs/read_text_file",
+            &json!({ "path": "tmp/.taskflow-runtime/ssh/config" }),
+            &ws_dir,
+            &ws_env,
+            &bridge_slot,
+            &terminals,
+            &redactor,
+        )
+        .await
+        .unwrap();
+        assert!(
+            ok_ssh_cfg["content"]
+                .as_str()
+                .unwrap()
+                .contains("Host prod")
+        );
+    }
+
+    #[tokio::test]
+    async fn fs_write_text_file_blocks_case_variant_runtime_and_taskflow_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_dir = dir.path().join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let terminals = Arc::new(Mutex::new(HashMap::new()));
+        let bridge_slot: BridgeSlot = Arc::new(tokio::sync::RwLock::new(None));
+        let ws_env = BTreeMap::new();
+        let redactor: SharedRedactor = Arc::new(std::sync::RwLock::new(Arc::new(
+            crate::runtime_resources::SecretRedactor::empty(),
+        )));
+
+        for blocked in [
+            "TMP/.taskflow-runtime/ssh/config",
+            "tmp/.TaskFlow-Runtime.old/x",
+            ".TaskFlow/context.json",
+        ] {
+            let err = handle_server_request(
+                "fs/write_text_file",
+                &json!({ "path": blocked, "content": "pwn" }),
+                &ws_dir,
+                &ws_env,
+                &bridge_slot,
+                &terminals,
+                &redactor,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.0, -32001, "expected -32001 for blocked path {blocked}");
+        }
     }
 }

@@ -438,7 +438,7 @@ impl SerialHandler for StateLedgerHandler {
                             if !ep.starts_with("sim://")
                                 && node_view.node.health_status != NodeHealthStatus::Unreachable
                             {
-                                let (repo_url, base_ref, scoped_tok) =
+                                let (repo_url, base_ref, raw_tok) =
                                     resolve_git_activation_source_async(
                                         self.git_handle.as_ref(),
                                         &updated.git_source,
@@ -449,6 +449,12 @@ impl SerialHandler for StateLedgerHandler {
                                         &ep,
                                     )
                                     .await;
+                                let scoped_tok = crate::resource_sync::resolve_external_git_token(
+                                    &lease,
+                                    &updated.git_source,
+                                    raw_tok,
+                                )
+                                .await;
                                 let rpc_req = AgentWorkspaceActionRequest {
                                     epoch: updated.current_epoch,
                                     instance_token: updated
@@ -992,6 +998,35 @@ async fn sync_pending_workspace_edits_if_needed(
     }
 }
 
+async fn sync_pending_workspace_resources_if_needed(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    http: &reqwest::Client,
+    cluster_token: &str,
+    ws: &taskflow_proto::Workspace,
+    node_endpoint: &str,
+) {
+    let ep = node_endpoint.trim_end_matches('/');
+    if ep.is_empty() || ep.starts_with("sim://") {
+        return;
+    }
+    if ws.resource_bundle_digest == ws.node_synced_resource_digest {
+        return;
+    }
+    let Ok(lease) = repo_handle.acquire() else {
+        return;
+    };
+    if let Err(err) =
+        crate::resource_sync::sync_workspace_resources_to_node(&lease, http, cluster_token, ws, ep)
+            .await
+    {
+        tracing::warn!(
+            workspace_id = %ws.workspace_id,
+            error = %err,
+            "auto-dispatch of pending workspace shared resources before next item failed"
+        );
+    }
+}
+
 async fn dispatch_next_runnable_item(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
@@ -1038,6 +1073,29 @@ async fn dispatch_next_runnable_item(
         &node.node.endpoint,
     )
     .await;
+    let has_running_or_awaiting = lease
+        .list_workspace_items(workspace_id)
+        .await
+        .map(|items| {
+            items.into_iter().any(|it| {
+                matches!(
+                    it.status,
+                    taskflow_proto::TaskItemStatus::Running
+                        | taskflow_proto::TaskItemStatus::AwaitingInput
+                )
+            })
+        })
+        .unwrap_or(true);
+    if !has_running_or_awaiting {
+        sync_pending_workspace_resources_if_needed(
+            repo_handle,
+            http,
+            cluster_token,
+            &ws,
+            &node.node.endpoint,
+        )
+        .await;
+    }
     let Ok(Some((task, item))) = lease
         .next_runnable_item_preferring(workspace_id, preferred_item_id)
         .await
@@ -1162,6 +1220,22 @@ async fn reactivate_fenced_workspace(
     } else {
         None
     };
+    let resolved_pds = crate::resource_sync::resolve_workspace_pds_for_agent(
+        &lease,
+        ws.process_data_store.as_ref(),
+    )
+    .await;
+    let resolved_resources = if ws.resource_bundle_digest.is_some() {
+        lease
+            .build_workspace_resources_payload(&ws.workspace_id)
+            .await
+            .ok()
+    } else {
+        None
+    };
+    let effective_scoped_tok =
+        crate::resource_sync::resolve_external_git_token(&lease, &ws.git_source, scoped_git_token)
+            .await;
     let act_req = ActivateWorkspaceRequest {
         workspace_id: ws.workspace_id.clone(),
         new_epoch: ws.current_epoch,
@@ -1184,11 +1258,12 @@ async fn reactivate_fenced_workspace(
             active_task,
             active_item,
             completed_task_refs,
-            process_data_store: ws.process_data_store.clone(),
+            process_data_store: resolved_pds,
             expected_data_branch: ws.data_repo_branch.clone(),
             expected_data_sha: ws.data_repo_head_sha.clone(),
         },
-        scoped_git_token,
+        scoped_git_token: effective_scoped_tok,
+        resolved_resources,
     };
 
     let url = format!("{ep}/agent/v1/workspaces/activate");
@@ -1202,6 +1277,39 @@ async fn reactivate_fenced_workspace(
                 let _ = lease
                     .mark_workspace_node_synced(&ws.workspace_id, &act_resp.checked_out_sha)
                     .await;
+                if let Some(ref res_payload) = act_req.resolved_resources {
+                    if let Err(err) = lease
+                        .mark_workspace_resource_synced(
+                            &ws.workspace_id,
+                            act_req.new_epoch,
+                            res_payload.bundle_digest.as_deref(),
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            workspace_id = %ws.workspace_id,
+                            epoch = act_req.new_epoch,
+                            error = %err,
+                            "failed persisting synced resource digest after reactivation"
+                        );
+                    }
+                } else if ws.resource_bundle_digest.is_some() {
+                    if let Err(err) = crate::resource_sync::sync_workspace_resources_to_node(
+                        &lease,
+                        http,
+                        cluster_token,
+                        &ws,
+                        ep,
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            workspace_id = %ws.workspace_id,
+                            error = %err,
+                            "post-reactivate resources/sync failed; heartbeat will retry"
+                        );
+                    }
+                }
                 if act_resp.active_data_dir.is_some() || act_resp.checked_out_data_sha.is_some() {
                     let _ = lease
                         .update_workspace_data_repo_state(

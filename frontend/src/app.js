@@ -125,6 +125,10 @@ const TAB_HEADERS = {
     title: '节点与迁移',
     subtitle: '节点状态监控、工作区调度与迁移记录',
   },
+  resources: {
+    title: '基础数据与凭据管理',
+    subtitle: '共享服务器、服务接口、通用配置与多凭据加密托管',
+  },
   'workspace-console': {
     title: '工作区控制台',
     subtitle: '交互对话、终端接管与实时执行状态',
@@ -151,6 +155,7 @@ const state = {
   wdDocsOpen: false,
   wdAdvOpen: false,
   wdDagOpen: false,
+  wdResOpen: true,
   wdItemFilter: 'all',
   wdCollapsedStages: {},
   wdEditingItemId: null,
@@ -221,6 +226,22 @@ const state = {
   workspaces: [],
   allWorkspaces: [],
   migrations: [],
+  resources: [],
+  credentials: [],
+  resourcesSubTab: 'assets',
+  resFilters: { kind: 'all', group: 'all', tag: '', q: '' },
+  credFilters: { kind: 'all', group: 'all', q: '' },
+  wsResourcesById: {},
+  wsResPreviewTab: 'cheat',
+  cwResourceBindings: [],
+  bindModalCtx: {
+    mode: 'workspace',
+    wsId: null,
+    bindings: [],
+    preview: null,
+    error: null,
+    tab: 'selector',
+  },
   draggedWorkspaceId: null,
   charts: { nodes: null, status: null },
 };
@@ -275,6 +296,28 @@ function closeModal(id) {
   el.classList.remove('flex');
   if (id === 'confirm-modal') {
     state.confirmCallback = null;
+  } else if (id === 'credential-editor-modal') {
+    resetSecretInputs('ce');
+  } else if (id === 'credential-rotate-modal') {
+    resetSecretInputs('cr');
+  } else if (id === 'ws-resource-bind-modal') {
+    clearTimeout(_wrbPreviewTimer);
+    _wrbPreviewTimer = null;
+    _wrbPreviewSeq++;
+  } else if (id === 'create-workspace-modal') {
+    ['cw-ext-cred', 'cw-pds-cred'].forEach(cid => {
+      const inp = document.getElementById(cid);
+      if (inp) {
+        inp.value = '';
+        syncCredInputType(inp);
+      }
+    });
+  } else if (id === 'patch-workspace-modal') {
+    const inp = document.getElementById('pm-pds-cred');
+    if (inp) {
+      inp.value = '';
+      syncCredInputType(inp);
+    }
   }
 }
 
@@ -1050,7 +1093,10 @@ function populateProcessDataStoreForm(prefix, pds) {
   const polEl = document.getElementById(`${prefix}-pds-policy`);
   if (polEl) polEl.value = pds?.sync_policy || 'AUTO_COMMIT_PUSH';
   const credEl = document.getElementById(`${prefix}-pds-cred`);
-  if (credEl) credEl.value = '';
+  if (credEl) {
+    credEl.value = '';
+    syncCredInputType(credEl);
+  }
   const diskEl = document.getElementById(`${prefix}-pds-disk`);
   if (diskEl) diskEl.value = String(pds?.required_disk_mb ?? 0);
   const cloneEl = document.getElementById(`${prefix}-pds-clone-depth`);
@@ -1105,6 +1151,7 @@ function openPatchWorkspaceModal(wsId) {
   document.getElementById('pm-auto-plan').checked = Boolean(ws.allow_auto_plan_mutation);
   populateProcessDataStoreForm('pm', ws.process_data_store);
   renderPatchDryRun();
+  renderPatchResSummary(wsId);
   openModal('patch-workspace-modal');
 }
 
@@ -1262,6 +1309,8 @@ function syncHash() {
     nextHash = qs ? `#/workspaces?${qs}` : '#/workspaces';
   } else if (state.activeTab === 'topology') {
     nextHash = state.topoSubView === 'migrations' ? '#/topology/migrations' : '#/topology';
+  } else if (state.activeTab === 'resources') {
+    nextHash = state.resourcesSubTab === 'credentials' ? '#/resources/credentials' : '#/resources';
   }
   if (window.location.hash !== nextHash) {
     try {
@@ -1290,6 +1339,11 @@ async function applyHashRoute() {
     if (segs[0] === 'topology') {
       switchTab('topology', { updateHash: false });
       setTopoSubView(segs[1] === 'migrations' ? 'migrations' : 'nodes', { updateHash: false });
+      return;
+    }
+    if (segs[0] === 'resources') {
+      switchTab('resources', { updateHash: false });
+      setResourcesSubTab(segs[1] === 'credentials' ? 'credentials' : 'assets', { updateHash: false });
       return;
     }
     if (segs[0] === 'overview') {
@@ -1388,6 +1442,9 @@ function switchTab(tab, opts = {}) {
   if (normalized === 'topology') {
     setTopoSubView(state.topoSubView || 'nodes', { updateHash: false });
   }
+  if (normalized === 'resources') {
+    setResourcesSubTab(state.resourcesSubTab || 'assets', { updateHash: false });
+  }
   const meta = TAB_HEADERS[normalized] || TAB_HEADERS.overview;
   const titleEl = document.getElementById('page-title');
   const subEl = document.getElementById('page-subtitle');
@@ -1399,6 +1456,9 @@ function switchTab(tab, opts = {}) {
       state.charts.nodes?.resize();
       state.charts.status?.resize();
     }, 30);
+  }
+  if (normalized === 'resources') {
+    renderResourcesPage();
   }
   if (updateHash && !state._applyingRoute) {
     syncHash();
@@ -1703,7 +1763,17 @@ async function refreshData() {
     const nodeId = document.getElementById('filter-node')?.value || 'all';
     const q = document.getElementById('filter-q')?.value || '';
 
-    const [overview, nodes, workspaces, allWorkspaces, migrations, updateStatus, profilesResp] = await Promise.all([
+    const [
+      overview,
+      nodes,
+      workspaces,
+      allWorkspaces,
+      migrations,
+      updateStatus,
+      profilesResp,
+      resources,
+      credentials,
+    ] = await Promise.all([
       api.getOverview(),
       api.getNodes(),
       api.getWorkspaces({ status, priority, node_id: nodeId, q }),
@@ -1711,6 +1781,8 @@ async function refreshData() {
       api.getMigrations(),
       api.getUpdateStatus().catch(() => null),
       api.getClusterAgentProfiles().catch(() => null),
+      api.getResources().catch(() => state.resources),
+      api.getCredentials().catch(() => state.credentials),
     ]);
 
     state.overview = overview;
@@ -1718,6 +1790,8 @@ async function refreshData() {
     state.workspaces = workspaces;
     state.allWorkspaces = allWorkspaces;
     state.migrations = migrations;
+    state.resources = Array.isArray(resources) ? resources : [];
+    state.credentials = Array.isArray(credentials) ? credentials : [];
     if (updateStatus) {
       state.updateStatus = updateStatus;
     }
@@ -1730,11 +1804,13 @@ async function refreshData() {
       Promise.all([
         api.getWorkspaceDetail(targetWsId),
         api.getWorkspaceContext(targetWsId).catch(() => null),
+        api.getWorkspaceResources(targetWsId).catch(() => state.wsResourcesById[targetWsId] || null),
       ])
-        .then(([detail, ctx]) => {
+        .then(([detail, ctx, wsRes]) => {
           if (state.openWsId !== targetWsId || state.wdEditingItemId) return;
           state.wsDetail = detail;
           state.wsDetailCtx = ctx;
+          if (wsRes) state.wsResourcesById[targetWsId] = wsRes;
           renderWsDetail({ preserveForm: true });
         })
         .catch(() => {});
@@ -1763,6 +1839,8 @@ function render() {
   if (wsCount) wsCount.textContent = String(state.allWorkspaces.length);
   if (nodesCount) nodesCount.textContent = String(state.nodes.length);
   if (migCount) migCount.textContent = String(state.migrations.length);
+  const resCount = document.getElementById('nav-resources-count');
+  if (resCount) resCount.textContent = String(state.resources.length + state.credentials.length);
 
   const blockedCount = state.allWorkspaces.filter(w => w.status === 'BLOCKED').length;
   const awaitingCount = state.allWorkspaces.filter(w => w.status === 'AWAITING_INPUT').length;
@@ -1806,6 +1884,10 @@ function render() {
   renderUpdateStrip();
   renderTopology();
   renderMigrations();
+  populateCredentialPickers();
+  if (state.activeTab === 'resources') {
+    renderResourcesPage();
+  }
   if (state.openHostNodeId && !state.hostEditing) {
     renderHostDrawer(state.openHostNodeId);
   }
@@ -2421,12 +2503,14 @@ async function openWsDetail(wsId) {
     body.innerHTML = '<div class="text-slate-400 text-center py-8">正在加载工作区编排详情...</div>';
   }
   try {
-    const [detail, ctx] = await Promise.all([
+    const [detail, ctx, wsRes] = await Promise.all([
       api.getWorkspaceDetail(wsId),
       api.getWorkspaceContext(wsId).catch(() => null),
+      api.getWorkspaceResources(wsId).catch(() => null),
     ]);
     state.wsDetail = detail;
     state.wsDetailCtx = ctx;
+    if (wsRes) state.wsResourcesById[wsId] = wsRes;
     renderWsDetail();
   } catch (err) {
     toast(err.message, true);
@@ -2633,8 +2717,27 @@ function renderWsDetail(opts = {}) {
   const pdsSummary = pdsCfg?.enabled
     ? `分支 ${w.data_repo_branch || pdsCfg.work_branch || pdsCfg.base_ref || 'main'}${w.active_data_dir ? ` · ${w.active_data_dir}` : ' · 调度后选盘恢复'}`
     : '未启用';
+  const wsResView = state.wsResourcesById[w.workspace_id] || null;
+  const wsResPending = wsResView
+    ? Boolean(wsResView.pending_sync)
+    : Boolean(
+        w.assigned_node_id &&
+          (w.resource_bundle_digest || null) !== (w.node_synced_resource_digest || null)
+      );
+  const wsResSectionHtml = renderWsDetailResourcesSection(w, wsResView, wsResPending);
 
   body.innerHTML = `
+    ${
+      wsResPending
+        ? `<div class="p-3 rounded-xl border border-amber-300 bg-amber-50 text-amber-900 flex flex-wrap items-center justify-between gap-2 text-xs">
+             <div><strong>基础数据待同步</strong>：共享资产或凭据已更新，将在下一个执行项前自动同步至节点；如需立刻更新可执行同步。</div>
+             <div class="flex items-center gap-1.5">
+               <button type="button" data-action="ws-res-bind" data-ws-id="${esc(w.workspace_id)}" class="px-2.5 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 font-semibold">挂载配置</button>
+               <button type="button" data-action="ws-res-sync" data-ws-id="${esc(w.workspace_id)}" class="px-2.5 py-1 rounded-lg bg-amber-600 text-white hover:bg-amber-700 font-semibold">立即同步到节点</button>
+             </div>
+           </div>`
+        : ''
+    }
     <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 grid grid-cols-2 sm:grid-cols-4 gap-3">
       <div><div class="text-[11px] text-slate-500">当前提交</div><div class="badge-mono font-semibold truncate">${esc(w.head_commit_sha || '--')}</div></div>
       <div><div class="text-[11px] text-slate-500">上下文摘要</div><div class="badge-mono font-semibold truncate">${esc(w.context_digest_sha256 || '--')}</div></div>
@@ -2685,6 +2788,8 @@ function renderWsDetail(opts = {}) {
         }
       </div>
     </div>
+
+    ${wsResSectionHtml}
 
     <!-- Quick-Add TaskItem Card (Minimal Default + Collapsed Advanced) -->
     <form id="wd-quick-add-form" data-ws-id="${esc(w.workspace_id)}" class="p-3.5 rounded-2xl border border-slate-200 bg-slate-50/70 space-y-2.5">
@@ -2920,7 +3025,17 @@ function renderWsDetail(opts = {}) {
 
   body.querySelector('#wd-docs-toggle')?.addEventListener('click', () => {
     state.wdDocsOpen = !state.wdDocsOpen;
-    renderWsDetail();
+    renderWsDetail({ preserveForm: true });
+  });
+  body.querySelector('#wd-res-toggle')?.addEventListener('click', () => {
+    state.wdResOpen = !state.wdResOpen;
+    renderWsDetail({ preserveForm: true });
+  });
+  body.querySelectorAll('[data-ws-res-tab]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.wsResPreviewTab = btn.dataset.wsResTab || 'cheat';
+      renderWsDetail({ preserveForm: true });
+    });
   });
   body.querySelector('#wd-adv-toggle')?.addEventListener('click', () => {
     state.wdAdvOpen = !state.wdAdvOpen;
@@ -3382,6 +3497,7 @@ function syncWorkspaceConsoleHeaderMeta() {
     fsTitle.classList.toggle('hidden', !isFs);
     fsTitle.textContent = isFs ? `${lc.wsId} · ${wsName}` : '';
   }
+  renderWorkspaceConsolePendingBanner();
   syncFullscreenBodyLock();
 }
 
@@ -4245,14 +4361,18 @@ async function openLiveConsole(wsId, opts = {}) {
   renderConsoleInteraction();
   window.scrollTo({ top: 0, behavior: 'smooth' });
 
-  const [detailRes, snapRes] = await Promise.allSettled([
+  const [detailRes, snapRes, wsResRes] = await Promise.allSettled([
     api.getWorkspaceDetail(wsId),
     api.getWorkspaceRuntime(wsId, 200),
+    api.getWorkspaceResources(wsId),
   ]);
   if (state.liveConsole.wsId !== wsId || !state.liveConsole.open) return;
 
   const detail = detailRes.status === 'fulfilled' ? detailRes.value : null;
   const snap = snapRes.status === 'fulfilled' ? snapRes.value : null;
+  if (wsResRes.status === 'fulfilled' && wsResRes.value) {
+    state.wsResourcesById[wsId] = wsResRes.value;
+  }
   state.liveConsole.detail = detail;
   state.liveConsole.snapshot = snap;
 
@@ -5871,6 +5991,16 @@ document.getElementById('audit-filter-node')?.addEventListener('change', e => {
 });
 
 document.getElementById('open-create-workspace-btn')?.addEventListener('click', () => {
+  state.cwResourceBindings = [];
+  ['cw-ext-cred', 'cw-pds-cred'].forEach(cid => {
+    const inp = document.getElementById(cid);
+    if (inp) {
+      inp.value = '';
+      syncCredInputType(inp);
+    }
+  });
+  renderCwResSummary();
+  populateCredentialPickers();
   updateCreateDefaultsUI();
   renderCwMdList();
   openModal('create-workspace-modal');
@@ -6897,7 +7027,13 @@ document.addEventListener('click', async e => {
           }
         },
       });
-    } else if (action === 'check-updates') {
+      } else if (action === 'ws-res-bind') {
+        const wsId = btn.dataset.wsId || btn.dataset.id;
+        if (wsId) await openWsResourceBindModal({ mode: 'workspace', wsId });
+      } else if (action === 'ws-res-sync') {
+        const wsId = btn.dataset.wsId || btn.dataset.id;
+        if (wsId) await triggerWorkspaceResourcesSync(wsId);
+      } else if (action === 'check-updates') {
       state.checkingUpdates = true;
       renderUpdateStrip();
       try {
@@ -7139,6 +7275,7 @@ document.getElementById('new-workspace-form')?.addEventListener('submit', async 
         affinity_tags: affinityTags,
         ...(seedFiles.length ? { seed_files: seedFiles } : {}),
         ...(pdsCreate.enabled ? { process_data_store: pdsCreate } : {}),
+        ...(state.cwResourceBindings.length ? { resource_bindings: state.cwResourceBindings } : {}),
         assigned_node_id: null,
       },
       reqId
@@ -7184,9 +7321,12 @@ document.getElementById('new-workspace-form')?.addEventListener('submit', async 
     }
 
     e.target.reset();
+    ['cw-ext-cred', 'cw-pds-cred'].forEach(cid => syncCredInputType(document.getElementById(cid)));
     state.cwSeedFiles = [];
     state.cwSuggestedSteps = [];
     state.cwLastExtract = '';
+    state.cwResourceBindings = [];
+    renderCwResSummary();
     setCwGitSource('BUILTIN_MANAGED');
     document.getElementById('cw-timeout-secs-wrap')?.classList.add('hidden');
     document.getElementById('cw-pds-fields')?.classList.add('hidden');
@@ -9458,9 +9598,13 @@ document.addEventListener('keydown', e => {
     return;
   }
   const modalOrder = [
+    'confirm-modal',
+    'ws-resource-bind-modal',
+    'credential-rotate-modal',
+    'credential-editor-modal',
+    'resource-editor-modal',
     'fe-conflict-modal',
     'fe-file-op-modal',
-    'confirm-modal',
     'raw-log-modal',
     'md-preview-modal',
     'patch-workspace-modal',
@@ -9478,6 +9622,7 @@ document.addEventListener('keydown', e => {
     }
   }
   const drawers = [
+    ['resource-refs-drawer', closeResourceRefsDrawer],
     ['update-jobs-drawer-backdrop', closeUpdateDrawer],
     ['host-drawer-backdrop', closeHostDrawer],
     ['context-drawer-backdrop', closeContextDrawer],
@@ -9579,3 +9724,1935 @@ document.getElementById('fe-tree-scroll')?.addEventListener('keydown', async e =
     }
   });
 })();
+
+
+// ===========================================================================
+// TaskFlow v2.2: Shared Resources, Multi-Credential Vault & Dynamic Mounting
+// ===========================================================================
+
+const RES_KIND_META = {
+  SERVER: { label: '服务器', cls: 'bg-sky-50 text-sky-700 border-sky-200' },
+  ENDPOINT: { label: '服务端点', cls: 'bg-violet-50 text-violet-700 border-violet-200' },
+  KV_CONFIG: { label: '通用配置', cls: 'bg-slate-100 text-slate-700 border-slate-200' },
+};
+
+const CRED_KIND_META = {
+  PASSWORD: { label: '账号密码', cls: 'bg-amber-50 text-amber-800 border-amber-200' },
+  API_TOKEN: { label: 'API Token', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+  SSH_KEY: { label: 'SSH 私钥', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+  KV_SECRET: { label: '组合秘钥', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
+};
+
+const RES_SOURCE_META = {
+  DIRECT_RESOURCE: { label: '直接挂载', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+  RESOURCE_SELECTOR: { label: '规则命中', cls: 'bg-cyan-50 text-cyan-700 border-cyan-200' },
+  BASTION_AUTO: { label: '跳板机自动带入', cls: 'bg-amber-50 text-amber-800 border-amber-200' },
+};
+
+function parseKeyValLines(raw) {
+  const out = {};
+  String(raw || '')
+    .split(/\r?\n/)
+    .forEach(line => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      const idx = trimmed.indexOf('=');
+      if (idx <= 0) return;
+      const k = trimmed.slice(0, idx).trim();
+      const v = trimmed.slice(idx + 1).trim();
+      if (k) out[k] = v;
+    });
+  return out;
+}
+
+function formatKeyValLines(mapObj) {
+  return Object.entries(mapObj || {})
+    .map(([k, v]) => `${k}=${v}`)
+    .join('\n');
+}
+
+function inspectEnvAliasesText(raw) {
+  // Backend expects BTreeMap<source_field, target_env_var> (e.g. {"TOKEN": "GH_TOKEN"}),
+  // while the UI displays "TARGET_ENV=SOURCE_FIELD" for readability.
+  const map = {};
+  const invalidParts = [];
+  String(raw || '')
+    .split(/[,;\n]/)
+    .forEach(part => {
+      const trimmed = part.trim();
+      if (!trimmed) return;
+      const idx = trimmed.indexOf('=');
+      if (idx <= 0) {
+        invalidParts.push(trimmed);
+        return;
+      }
+      const envName = trimmed.slice(0, idx).trim();
+      const targetPath = trimmed.slice(idx + 1).trim();
+      if (!envName || !targetPath) {
+        invalidParts.push(trimmed);
+        return;
+      }
+      map[targetPath] = envName;
+    });
+  return { map, invalidParts };
+}
+
+function parseEnvAliasesText(raw) {
+  return inspectEnvAliasesText(raw).map;
+}
+
+function formatEnvAliasesText(mapObj) {
+  return Object.entries(mapObj || {})
+    .map(([fieldSpec, envName]) => `${envName}=${fieldSpec}`)
+    .join(', ');
+}
+
+function normalizeBindingForRequest(b) {
+  return {
+    ...(b.binding_id ? { binding_id: b.binding_id } : {}),
+    target: b.target,
+  };
+}
+
+function setResourcesSubTab(sub, { updateHash = true } = {}) {
+  const next = sub === 'credentials' ? 'credentials' : 'assets';
+  state.resourcesSubTab = next;
+  document.getElementById('res-subview-assets')?.classList.toggle('hidden', next !== 'assets');
+  document.getElementById('res-subview-credentials')?.classList.toggle('hidden', next !== 'credentials');
+  document.getElementById('res-subtab-assets')?.classList.toggle('active', next === 'assets');
+  document.getElementById('res-subtab-assets')?.classList.toggle('text-slate-600', next !== 'assets');
+  document.getElementById('res-subtab-credentials')?.classList.toggle('active', next === 'credentials');
+  document.getElementById('res-subtab-credentials')?.classList.toggle('text-slate-600', next !== 'credentials');
+  renderResourcesPage();
+  if (updateHash && !state._applyingRoute) {
+    syncHash();
+  }
+}
+
+function syncSelectGroupOptions(selectEl, items, currentVal, allLabel = '全部分组') {
+  if (!selectEl) return 'all';
+  const groups = [...new Set(items.map(x => x.owner_group).filter(Boolean))].sort();
+  const options = [`<option value="all">${esc(allLabel)}</option>`].concat(
+    groups.map(g => `<option value="${esc(g)}">${esc(g)}</option>`)
+  );
+  selectEl.innerHTML = options.join('');
+  const next = groups.includes(currentVal) ? currentVal : 'all';
+  selectEl.value = next;
+  return next;
+}
+
+function syncCredInputType(el) {
+  if (!el) return;
+  const v = (el.value || '').trim();
+  el.type = v.startsWith('cred:') ? 'text' : 'password';
+}
+
+function populateCredentialPickers() {
+  const httpCompatCreds = state.credentials.filter(c => c.kind !== 'SSH_KEY');
+  const opts = ['<option value="">凭据库...</option>'].concat(
+    httpCompatCreds.map(
+      c =>
+        `<option value="${esc(c.credential_id)}">${esc(c.name)} (${esc(c.kind)} · ${esc(c.masked_preview || '')})</option>`
+    )
+  );
+  const html = opts.join('');
+  ['cw-ext-cred-pick', 'cw-pds-cred-pick', 'pm-pds-cred-pick'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) {
+      const prev = el.value;
+      el.innerHTML = html;
+      el.value = prev;
+    }
+  });
+}
+
+function wireCredPicker(pickId, inputId) {
+  const inp = document.getElementById(inputId);
+  if (inp) {
+    syncCredInputType(inp);
+    inp.addEventListener('input', () => syncCredInputType(inp));
+  }
+  document.getElementById(pickId)?.addEventListener('change', e => {
+    const credId = e.target.value;
+    if (!credId) return;
+    if (inp) {
+      inp.value = `cred:${credId}`;
+      syncCredInputType(inp);
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    e.target.value = '';
+  });
+}
+
+function renderResourcesPage() {
+  const assetsEl = document.getElementById('res-stat-assets');
+  const credsEl = document.getElementById('res-stat-creds');
+  const bindEl = document.getElementById('res-stat-bindings');
+  if (assetsEl) assetsEl.textContent = String(state.resources.length);
+  if (credsEl) credsEl.textContent = String(state.credentials.length);
+  if (bindEl) {
+    const totalRefs =
+      state.resources.reduce((acc, r) => acc + Number(r.bound_workspace_count || 0), 0) +
+      state.credentials.reduce((acc, c) => acc + Number(c.reference_count || 0), 0);
+    bindEl.textContent = String(totalRefs);
+  }
+
+  state.resFilters.group = syncSelectGroupOptions(
+    document.getElementById('res-filter-group'),
+    state.resources,
+    state.resFilters.group
+  );
+  state.credFilters.group = syncSelectGroupOptions(
+    document.getElementById('cred-filter-group'),
+    state.credentials,
+    state.credFilters.group
+  );
+
+  if (state.resourcesSubTab === 'credentials') {
+    renderCredentialsTable();
+  } else {
+    renderResourceCards();
+  }
+}
+
+function renderResourceCards() {
+  const grid = document.getElementById('res-assets-grid');
+  if (!grid) return;
+  const f = state.resFilters;
+  const q = f.q.trim().toLowerCase();
+  const tag = f.tag.trim().toLowerCase();
+  const credById = Object.fromEntries(state.credentials.map(c => [c.credential_id, c]));
+  const resById = Object.fromEntries(state.resources.map(r => [r.resource_id, r]));
+
+  const filtered = state.resources.filter(r => {
+    const kind = r.spec?.kind || 'KV_CONFIG';
+    if (f.kind !== 'all' && kind !== f.kind) return false;
+    if (f.group !== 'all' && r.owner_group !== f.group) return false;
+    if (tag && !(r.tags || []).some(t => t.toLowerCase().includes(tag))) return false;
+    if (q) {
+      const hay = [
+        r.resource_id,
+        r.name,
+        r.default_alias,
+        r.owner_group,
+        r.description,
+        r.spec?.host,
+        r.spec?.endpoint_url,
+        ...(r.tags || []),
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (!filtered.length) {
+    grid.innerHTML = `
+      <div class="col-span-full bg-white rounded-2xl border border-dashed border-slate-300 p-8 text-center text-xs text-slate-500 space-y-2">
+        <div>${state.resources.length ? '当前筛选条件下无匹配共享资产' : '尚未添加任何共享资产（服务器 / 服务端点 / 通用配置）'}</div>
+        <button type="button" data-res-open-create="1" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white font-semibold">+ 新建共享资产</button>
+      </div>
+    `;
+    return;
+  }
+
+  grid.innerHTML = filtered
+    .map(r => {
+      const spec = r.spec || {};
+      const km = RES_KIND_META[spec.kind] || RES_KIND_META.KV_CONFIG;
+      const slots = Array.isArray(spec.credential_slots) ? spec.credential_slots : [];
+      const bastion = spec.bastion_resource_id ? resById[spec.bastion_resource_id] : null;
+      let endpointLine = '';
+      if (spec.kind === 'SERVER') {
+        endpointLine = `<div class="badge-mono text-[11px] text-slate-800 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2">
+          <span class="truncate">${esc(spec.host || '--')}:${esc(spec.port || 22)}</span>
+          ${spec.environment ? `<span class="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] text-slate-600">${esc(spec.environment)}</span>` : ''}
+        </div>`;
+      } else if (spec.kind === 'ENDPOINT') {
+        endpointLine = `<div class="badge-mono text-[11px] text-slate-800 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 truncate" title="${esc(spec.endpoint_url || '')}">
+          <span class="font-semibold text-violet-700">${esc(spec.protocol || 'https')}</span> · ${esc(spec.endpoint_url || '--')}
+        </div>`;
+      } else {
+        const kvKeys = Object.keys(spec.entries || {});
+        endpointLine = `<div class="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5">
+          配置项 (${kvKeys.length})：<span class="badge-mono">${esc(kvKeys.slice(0, 4).join(', ') || '空')}${kvKeys.length > 4 ? ' ...' : ''}</span>
+        </div>`;
+      }
+
+      const slotsHtml = slots.length
+        ? `<div class="space-y-1">
+             <div class="text-[10px] font-semibold text-slate-500">凭据槽位 (${slots.length})</div>
+             ${slots
+               .map(sl => {
+                 const c = credById[sl.credential_id];
+                 return `<div class="flex items-center justify-between gap-1.5 px-2 py-1 rounded-lg bg-slate-50 border border-slate-200 text-[11px]">
+                   <span class="badge-mono font-semibold text-indigo-700 shrink-0">${esc(sl.role)}</span>
+                   <span class="truncate text-slate-700 flex-1">${c ? esc(c.name) : esc(sl.credential_id)}</span>
+                   <span class="badge-mono text-[10px] text-slate-500 shrink-0">${c ? esc(c.masked_preview) : ''}</span>
+                 </div>`;
+               })
+               .join('')}
+           </div>`
+        : '';
+
+      return `
+        <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-4 flex flex-col justify-between gap-3 text-xs hover:border-indigo-200 transition">
+          <div class="space-y-2.5">
+            <div class="flex items-start justify-between gap-2">
+              <div class="min-w-0">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${km.cls}">${esc(km.label)}</span>
+                  <span class="badge-mono px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-semibold">${esc(r.default_alias)}</span>
+                  <span class="text-[10px] text-slate-400">rev ${r.revision || 1}</span>
+                </div>
+                <h3 class="text-sm font-bold text-slate-900 mt-1 truncate">${esc(r.name)}</h3>
+                <div class="badge-mono text-[10px] text-slate-400 truncate">${esc(r.resource_id)}</div>
+              </div>
+              <button type="button" data-res-refs="${esc(r.resource_id)}" class="px-2 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[10px] font-semibold text-slate-700 shrink-0" title="点击反查使用中的工作区与跳板依赖">
+                ${Number(r.bound_workspace_count || 0)} 引用
+              </button>
+            </div>
+            ${endpointLine}
+            ${
+              spec.bastion_resource_id
+                ? `<div class="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2 py-1 truncate">跳板机：${esc(bastion ? `${bastion.name} (${bastion.default_alias})` : spec.bastion_resource_id)}</div>`
+                : ''
+            }
+            <div class="flex flex-wrap items-center gap-1 text-[10px]">
+              <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-medium">组: ${esc(r.owner_group || 'default')}</span>
+              ${(r.tags || []).map(t => `<span class="badge-mono px-1.5 py-0.5 rounded bg-cyan-50 text-cyan-800 border border-cyan-200">${esc(t)}</span>`).join('')}
+            </div>
+            ${slotsHtml}
+            ${r.description ? `<p class="text-[11px] text-slate-500 line-clamp-2">${esc(r.description)}</p>` : ''}
+          </div>
+          <div class="pt-2.5 border-t border-slate-100 flex items-center justify-between gap-2 text-[11px]">
+            <span class="text-slate-400">${formatTimeHtml(r.updated_at)}</span>
+            <div class="flex items-center gap-1.5">
+              <button type="button" data-res-edit="${esc(r.resource_id)}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium">编辑</button>
+              <button type="button" data-res-del="${esc(r.resource_id)}" class="px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 font-medium">删除</button>
+            </div>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+}
+
+function renderCredentialsTable() {
+  const tbody = document.getElementById('res-creds-tbody');
+  if (!tbody) return;
+  const f = state.credFilters;
+  const q = f.q.trim().toLowerCase();
+  const filtered = state.credentials.filter(c => {
+    if (f.kind !== 'all' && c.kind !== f.kind) return false;
+    if (f.group !== 'all' && c.owner_group !== f.group) return false;
+    if (q) {
+      const hay = [c.credential_id, c.name, c.owner_group, c.description, ...(c.tags || [])]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (!filtered.length) {
+    tbody.innerHTML = `<tr><td colspan="7" class="py-8 text-center text-slate-400">${
+      state.credentials.length ? '当前筛选下无匹配凭据' : '尚未录入访问凭据，点击右上角「+ 新增凭据」'
+    }</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = filtered
+    .map(c => {
+      const cm = CRED_KIND_META[c.kind] || { label: c.kind, cls: 'bg-slate-100 text-slate-700 border-slate-200' };
+      const hdrHint =
+        c.kind === 'API_TOKEN' && (c.header_name || c.scheme)
+          ? `<div class="badge-mono text-[10px] text-slate-500 mt-0.5">${esc(c.header_name || 'Authorization')}: ${esc(c.scheme || 'Bearer')}</div>`
+          : '';
+      return `
+        <tr class="border-b border-slate-100 hover:bg-slate-50/70">
+          <td class="py-2.5 px-4">
+            <div class="font-bold text-slate-900">${esc(c.name)}</div>
+            <div class="badge-mono text-[10px] text-slate-400">${esc(c.credential_id)}</div>
+          </td>
+          <td class="py-2.5 px-3">
+            <span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${cm.cls}">${esc(cm.label)}</span>
+            ${hdrHint}
+          </td>
+          <td class="py-2.5 px-3">
+            <span class="badge-mono px-2 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-700 text-[11px]">${esc(c.masked_preview || '****')}</span>
+          </td>
+          <td class="py-2.5 px-3">
+            <div class="flex flex-wrap gap-1 text-[10px]">
+              <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700">${esc(c.owner_group || 'default')}</span>
+              ${(c.tags || []).map(t => `<span class="badge-mono px-1.5 py-0.5 rounded bg-cyan-50 text-cyan-800 border border-cyan-200">${esc(t)}</span>`).join('')}
+            </div>
+          </td>
+          <td class="py-2.5 px-3 text-[11px] text-slate-600">
+            <span class="badge-mono font-semibold">rev ${c.revision || 1}</span>
+            <div class="text-[10px] text-slate-400">${c.rotated_at ? `轮换于 ${esc(formatTime(c.rotated_at))}` : esc(formatTime(c.updated_at))}</div>
+          </td>
+          <td class="py-2.5 px-3">
+            <button type="button" data-cred-refs="${esc(c.credential_id)}" class="px-2 py-0.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-[11px] font-semibold text-slate-700">
+              ${Number(c.reference_count || 0)} 引用
+            </button>
+          </td>
+          <td class="py-2.5 px-4 text-right whitespace-nowrap space-x-1">
+            <button type="button" data-cred-rotate="${esc(c.credential_id)}" class="px-2 py-1 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 font-semibold">轮换</button>
+            <button type="button" data-cred-refs="${esc(c.credential_id)}" class="px-2 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50">引用</button>
+            <button type="button" data-cred-edit="${esc(c.credential_id)}" class="px-2 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50">编辑</button>
+            <button type="button" data-cred-del="${esc(c.credential_id)}" class="px-2 py-1 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100">删除</button>
+          </td>
+        </tr>
+      `;
+    })
+    .join('');
+}
+
+function summarizeBindingInputs(bindings) {
+  const list = Array.isArray(bindings) ? bindings : [];
+  if (!list.length) return '暂未配置共享基础数据或独立凭据';
+  let sel = 0;
+  let dirRes = 0;
+  let dirCred = 0;
+  list.forEach(b => {
+    const mode = b?.target?.mode;
+    if (mode === 'RESOURCE_SELECTOR') sel++;
+    else if (mode === 'DIRECT_RESOURCE') dirRes++;
+    else if (mode === 'DIRECT_CREDENTIAL') dirCred++;
+  });
+  return `已配置：${sel} 条分组/标签规则 · ${dirRes} 项直接资产 · ${dirCred} 份独立凭据`;
+}
+
+function renderCwResSummary() {
+  const el = document.getElementById('cw-res-summary');
+  if (el) el.textContent = summarizeBindingInputs(state.cwResourceBindings);
+}
+
+async function renderPatchResSummary(wsId) {
+  const el = document.getElementById('pm-res-summary');
+  if (!el || !wsId) return;
+  try {
+    const view = await api.getWorkspaceResources(wsId);
+    state.wsResourcesById[wsId] = view;
+    if (state.patchWsId !== wsId) return;
+    const total =
+      (view.servers?.length || 0) +
+      (view.endpoints?.length || 0) +
+      (view.kv_configs?.length || 0);
+    el.innerHTML = `${esc(summarizeBindingInputs(view.bindings))}（实际生效 ${total} 项资产，${view.credentials?.length || 0} 份独立凭据，${view.env_vars?.length || 0} 个环境变量${
+      view.pending_sync ? ' · <strong class="text-amber-700">待同步</strong>' : ''
+    }）`;
+  } catch (_) {
+    if (el) el.textContent = '无法加载挂载信息';
+  }
+}
+
+function syncWorkspaceResourceDigestsInState(wsId, view) {
+  if (!wsId || !view) return;
+  const bundleDigest = view.resource_bundle_digest ?? null;
+  const syncedDigest = view.node_synced_resource_digest ?? null;
+  const patchWs = ws => {
+    if (!ws || ws.workspace_id !== wsId) return;
+    ws.resource_bundle_digest = bundleDigest;
+    ws.node_synced_resource_digest = syncedDigest;
+  };
+  patchWs(state.wsDetail?.workspace);
+  patchWs(state.liveConsole?.detail?.workspace);
+  (state.workspaces || []).forEach(patchWs);
+  (state.allWorkspaces || []).forEach(patchWs);
+}
+
+function renderWorkspaceConsolePendingBanner() {
+  const banner = document.getElementById('wc-res-pending-banner');
+  const txt = document.getElementById('wc-res-pending-text');
+  if (!banner) return;
+  const wsId = state.liveConsole?.wsId;
+  const w = getConsoleWorkspace();
+  const cached = wsId ? state.wsResourcesById[wsId] : null;
+  const isPending = cached
+    ? Boolean(cached.pending_sync)
+    : Boolean(
+        w?.assigned_node_id &&
+          (w.resource_bundle_digest || null) !== (w.node_synced_resource_digest || null)
+      );
+  banner.classList.toggle('hidden', !isPending);
+  if (isPending && txt) {
+    txt.textContent = '检测到共享基础数据或凭据更新（当前会话未被中断），将在下一执行项启动前自动同步或点击立即同步。';
+  }
+}
+
+async function triggerWorkspaceResourcesSync(wsId, { force = false } = {}) {
+  try {
+    const view = await api.syncWorkspaceResources(wsId, { force });
+    state.wsResourcesById[wsId] = view;
+    syncWorkspaceResourceDigestsInState(wsId, view);
+    const totalRes =
+      (view.servers?.length || 0) +
+      (view.endpoints?.length || 0) +
+      (view.kv_configs?.length || 0);
+    toast(
+      `已下发节点同步（${totalRes} 项资产，${view.credentials?.length || 0} 份凭据，${view.env_vars?.length || 0} 个环境变量）`
+    );
+    if (state.openWsId === wsId) renderWsDetail({ preserveForm: true });
+    if (state.patchWsId === wsId) renderPatchResSummary(wsId);
+    if (state.liveConsole?.wsId === wsId) renderWorkspaceConsolePendingBanner();
+    await refreshData();
+  } catch (err) {
+    if (
+      err.status === 409 &&
+      !force &&
+      /ACTIVE|AWAITING_INPUT|force=true/i.test(err.message || '')
+    ) {
+      openConfirm({
+        title: '确认在运行中立即同步资源？',
+        sub: `工作区 ${wsId}`,
+        message: '工作区当前处于 ACTIVE / AWAITING_INPUT 状态。强制同步将刷新运行目录的凭据文件，且当前任务结束后的新会话将加载最新配置。是否强制同步？',
+        target: wsId,
+        confirmText: '强制立即同步',
+        danger: true,
+        onConfirm: () => triggerWorkspaceResourcesSync(wsId, { force: true }),
+      });
+      return;
+    }
+    toast(err.message, true);
+  }
+}
+
+function renderWsDetailResourcesSection(w, view, pending) {
+  const servers = view?.servers || [];
+  const endpoints = view?.endpoints || [];
+  const creds = view?.credentials || [];
+  const kvs = view?.kv_configs || [];
+  const envVars = view?.env_vars || [];
+  const bindings = view?.bindings || [];
+  const totalMounted = servers.length + endpoints.length + creds.length + kvs.length;
+
+  const sourceBadge = mode => {
+    const m = RES_SOURCE_META[mode] || RES_SOURCE_META.DIRECT_RESOURCE;
+    return `<span class="px-1.5 py-0.5 rounded border text-[10px] ${m.cls}">${esc(m.label)}</span>`;
+  };
+
+  const mountedItemsHtml =
+    totalMounted > 0
+      ? `
+        <div class="flex flex-wrap gap-1.5">
+          ${servers
+            .map(
+              s => `<span class="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-200 bg-slate-50 text-[11px]">
+                <span class="font-semibold text-sky-700">SRV</span>
+                <span class="badge-mono font-bold">${esc(s.alias)}</span>
+                <span class="text-slate-500">${esc(s.host)}:${esc(s.port)}</span>
+                ${sourceBadge(s.source_mode)}
+              </span>`
+            )
+            .join('')}
+          ${endpoints
+            .map(
+              ep => `<span class="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-200 bg-slate-50 text-[11px]">
+                <span class="font-semibold text-violet-700">EP</span>
+                <span class="badge-mono font-bold">${esc(ep.alias)}</span>
+                <span class="text-slate-500">${esc(ep.protocol)}</span>
+                ${sourceBadge(ep.source_mode)}
+              </span>`
+            )
+            .join('')}
+          ${creds
+            .map(
+              c => `<span class="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-indigo-200 bg-indigo-50/60 text-[11px]">
+                <span class="font-semibold text-indigo-700">CRED</span>
+                <span class="badge-mono font-bold">${esc(c.alias)}</span>
+                <span class="text-slate-500">${esc(c.masked_preview || c.kind)}</span>
+              </span>`
+            )
+            .join('')}
+          ${kvs
+            .map(
+              k => `<span class="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-200 bg-slate-50 text-[11px]">
+                <span class="font-semibold text-slate-700">KV</span>
+                <span class="badge-mono font-bold">${esc(k.alias)}</span>
+                ${sourceBadge(k.source_mode)}
+              </span>`
+            )
+            .join('')}
+        </div>
+      `
+      : '<div class="text-[11px] text-slate-400">当前工作区未挂载任何共享资产或独立凭据，点击右上角「配置挂载」可按组/标签一键导入或单独挂载。</div>';
+
+  const tab = state.wsResPreviewTab || 'cheat';
+  const sshSample = servers.length
+    ? `ssh -F "$TASKFLOW_SSH_CONFIG" ${servers[0].alias}`
+    : '';
+  const tabBodyHtml =
+    tab === 'json'
+      ? `
+        <div class="space-y-1.5">
+          <div class="flex items-center justify-between text-[11px] text-slate-500">
+            <span>路径：<code class="font-mono">$TASKFLOW_RESOURCES_FILE</code>（非敏感目录索引，敏感明文隔离不展示）</span>
+            <button type="button" data-action="copy-text" data-copy="${esc(JSON.stringify(view?.resources_json_preview || {}, null, 2))}" class="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-700">复制 JSON</button>
+          </div>
+          <pre class="bg-slate-900 text-slate-100 p-3 rounded-xl font-mono text-[11px] overflow-x-auto max-h-56">${esc(JSON.stringify(view?.resources_json_preview || {}, null, 2))}</pre>
+        </div>
+      `
+      : tab === 'ssh'
+        ? `
+          <div class="space-y-1.5">
+            <div class="flex items-center justify-between text-[11px] text-slate-500">
+              <span>路径：<code class="font-mono">$TASKFLOW_SSH_CONFIG</code>（自动包含 ProxyJump 跳板链路）</span>
+              ${view?.ssh_config_preview ? `<button type="button" data-action="copy-text" data-copy="${esc(view.ssh_config_preview)}" class="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-700">复制 SSH Config</button>` : ''}
+            </div>
+            <pre class="bg-slate-900 text-slate-100 p-3 rounded-xl font-mono text-[11px] overflow-x-auto max-h-56">${esc(view?.ssh_config_preview || '# 当前未挂载带 SSH 凭据的服务器资产')}</pre>
+          </div>
+        `
+        : `
+          <div class="space-y-2">
+            ${
+              sshSample
+                ? `<div class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-900 text-slate-100 font-mono text-[11px]">
+                     <span class="truncate">$ ${esc(sshSample)}</span>
+                     <button type="button" data-action="copy-text" data-copy="${esc(sshSample)}" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 shrink-0">复制</button>
+                   </div>`
+                : ''
+            }
+            ${
+              envVars.length
+                ? `<div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-52 overflow-y-auto pr-1">
+                    ${envVars
+                      .map(
+                        ev => `<div class="flex items-center justify-between gap-1.5 px-2 py-1 rounded-lg border border-slate-200 bg-slate-50 text-[11px]">
+                          <div class="min-w-0 truncate">
+                            <span class="badge-mono font-semibold text-slate-800">${ev.sensitive ? '🔒 ' : ''}${esc(ev.name)}</span>
+                            <span class="text-[10px] text-slate-400 ml-1">${esc(ev.source_alias)}</span>
+                          </div>
+                          <button type="button" data-action="copy-text" data-copy="$${esc(ev.name)}" class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-[10px] shrink-0">复制引用</button>
+                        </div>`
+                      )
+                      .join('')}
+                  </div>`
+                : '<div class="text-[11px] text-slate-400">暂无注入环境变量</div>'
+            }
+          </div>
+        `;
+
+  return `
+    <div class="rounded-xl border border-slate-200 overflow-hidden">
+      <div class="px-3.5 py-2 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
+        <button type="button" id="wd-res-toggle" class="flex items-center gap-2 text-left font-semibold text-slate-700">
+          <span>${state.wdResOpen ? '▾' : '▸'} 已挂载基础数据与环境变量速查（${totalMounted} 项 · ${envVars.length} 个变量）</span>
+          ${pending ? '<span class="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300 text-[10px] font-semibold">待同步</span>' : ''}
+        </button>
+        <div class="flex items-center gap-1.5 text-[11px]">
+          ${w.assigned_node_id ? `<button type="button" data-action="ws-res-sync" data-ws-id="${esc(w.workspace_id)}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 font-medium text-slate-700">同步到节点</button>` : ''}
+          <button type="button" data-action="ws-res-bind" data-ws-id="${esc(w.workspace_id)}" class="px-2.5 py-1 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 font-semibold">配置挂载</button>
+        </div>
+      </div>
+      <div class="${state.wdResOpen ? '' : 'hidden'} p-3 border-t border-slate-200 bg-white space-y-3">
+        ${
+          bindings.length
+            ? `<div class="text-[11px] text-slate-500">${esc(summarizeBindingInputs(bindings))}</div>`
+            : ''
+        }
+        ${mountedItemsHtml}
+        ${
+          view?.conflicts?.length
+            ? `<div class="p-2 rounded-lg border border-rose-200 bg-rose-50 text-rose-800 text-[11px]">${view.conflicts.map(c => esc(c.message)).join('<br>')}</div>`
+            : ''
+        }
+        <div class="pt-2 border-t border-slate-100 space-y-2">
+          <div class="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5 text-[11px]">
+            <button type="button" data-ws-res-tab="cheat" class="ws-res-code-tab ${tab === 'cheat' ? 'active' : 'text-slate-600'} px-2.5 py-1 rounded-md font-semibold">环境变量速查</button>
+            <button type="button" data-ws-res-tab="json" class="ws-res-code-tab ${tab === 'json' ? 'active' : 'text-slate-600'} px-2.5 py-1 rounded-md font-semibold">resources.json</button>
+            <button type="button" data-ws-res-tab="ssh" class="ws-res-code-tab ${tab === 'ssh' ? 'active' : 'text-slate-600'} px-2.5 py-1 rounded-md font-semibold">ssh_config</button>
+          </div>
+          ${tabBodyHtml}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+// ---------------------------------------------------------------------------
+// Resource & Credential Editors + Delete Guards + References Drawer
+// ---------------------------------------------------------------------------
+
+function appendSlotRow(listEl, slot = {}) {
+  if (!listEl) return;
+  const row = document.createElement('div');
+  row.className = 're-slot-row grid grid-cols-1 sm:grid-cols-12 gap-2 items-center p-2 rounded-lg border border-slate-200 bg-white';
+  const credOpts = ['<option value="">选择凭据 *</option>']
+    .concat(
+      state.credentials.map(
+        c =>
+          `<option value="${esc(c.credential_id)}" ${slot.credential_id === c.credential_id ? 'selected' : ''}>${esc(c.name)} (${esc(c.kind)} · ${esc(c.masked_preview || '')})</option>`
+      )
+    )
+    .join('');
+  row.innerHTML = `
+    <input type="text" class="re-slot-role sm:col-span-3 px-2 py-1.5 border border-slate-200 rounded-lg font-mono" value="${esc(slot.role || '')}" placeholder="用途角色，如 ssh / sudo" />
+    <select class="re-slot-cred sm:col-span-5 px-2 py-1.5 border border-slate-200 rounded-lg bg-white">${credOpts}</select>
+    <input type="text" class="re-slot-note sm:col-span-3 px-2 py-1.5 border border-slate-200 rounded-lg" value="${esc(slot.note || '')}" placeholder="备注（可选）" />
+    <button type="button" class="re-slot-del sm:col-span-1 px-2 py-1.5 rounded-lg border border-rose-200 text-rose-600 hover:bg-rose-50 font-bold">×</button>
+  `;
+  row.querySelector('.re-slot-del')?.addEventListener('click', () => row.remove());
+  listEl.appendChild(row);
+}
+
+function readSlotRows(listEl) {
+  if (!listEl) return [];
+  const slots = [];
+  listEl.querySelectorAll('.re-slot-row').forEach(row => {
+    const role = row.querySelector('.re-slot-role')?.value.trim() || '';
+    const credential_id = row.querySelector('.re-slot-cred')?.value.trim() || '';
+    const note = row.querySelector('.re-slot-note')?.value.trim() || '';
+    if (role || credential_id) {
+      slots.push({ role, credential_id, note });
+    }
+  });
+  return slots;
+}
+
+function appendKvRow(listEl, key = '', val = '', secret = false) {
+  if (!listEl) return;
+  const row = document.createElement('div');
+  row.className = 'kv-pair-row grid grid-cols-12 gap-2 items-center';
+  row.innerHTML = `
+    <input type="text" class="kv-pair-key col-span-5 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" value="${esc(key)}" placeholder="键名，如 API_KEY" />
+    <input type="${secret ? 'password' : 'text'}" class="kv-pair-val col-span-6 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" value="${esc(val)}" placeholder="${secret ? '输入密文值' : '配置值'}" />
+    <button type="button" class="kv-pair-del col-span-1 px-2 py-1.5 rounded-lg border border-rose-200 bg-white text-rose-600 hover:bg-rose-50 font-bold">×</button>
+  `;
+  row.querySelector('.kv-pair-del')?.addEventListener('click', () => row.remove());
+  listEl.appendChild(row);
+}
+
+function readKvRows(listEl) {
+  const entries = {};
+  if (!listEl) return entries;
+  listEl.querySelectorAll('.kv-pair-row').forEach(row => {
+    const k = row.querySelector('.kv-pair-key')?.value.trim() || '';
+    const v = row.querySelector('.kv-pair-val')?.value ?? '';
+    if (!k && String(v).trim() !== '') {
+      throw new Error('存在已填值但缺少键名的配置项，请补全键名或删除该行');
+    }
+    if (k) {
+      if (Object.prototype.hasOwnProperty.call(entries, k)) {
+        throw new Error(`配置键名重复：${k}`);
+      }
+      entries[k] = String(v);
+    }
+  });
+  return entries;
+}
+
+function syncResourceEditorKindPanels() {
+  const kind = document.getElementById('re-kind')?.value || 'SERVER';
+  document.getElementById('re-spec-server')?.classList.toggle('hidden', kind !== 'SERVER');
+  document.getElementById('re-spec-endpoint')?.classList.toggle('hidden', kind !== 'ENDPOINT');
+  document.getElementById('re-spec-kv')?.classList.toggle('hidden', kind !== 'KV_CONFIG');
+}
+
+function openResourceEditor(resId = null) {
+  const res = resId ? state.resources.find(r => r.resource_id === resId) : null;
+  document.getElementById('re-id').value = res?.resource_id || '';
+  document.getElementById('re-title').textContent = res ? `编辑共享资产 · ${res.name}` : '新建共享资产';
+  const kindEl = document.getElementById('re-kind');
+  const kind = res?.spec?.kind || 'SERVER';
+  kindEl.value = kind;
+  kindEl.disabled = Boolean(res);
+  document.getElementById('re-name').value = res?.name || '';
+  document.getElementById('re-alias').value = res?.default_alias || '';
+  document.getElementById('re-group').value = res?.owner_group || 'default';
+  document.getElementById('re-tags').value = (res?.tags || []).join(', ');
+  document.getElementById('re-desc').value = res?.description || '';
+
+  const bastionSel = document.getElementById('re-srv-bastion');
+  if (bastionSel) {
+    const servers = state.resources.filter(r => r.spec?.kind === 'SERVER' && r.resource_id !== res?.resource_id);
+    bastionSel.innerHTML = ['<option value="">不通过跳板机直连</option>']
+      .concat(servers.map(s => `<option value="${esc(s.resource_id)}">${esc(s.name)} (${esc(s.spec?.host || s.default_alias)})</option>`))
+      .join('');
+    bastionSel.value = res?.spec?.bastion_resource_id || '';
+  }
+
+  document.getElementById('re-srv-host').value = res?.spec?.kind === 'SERVER' ? res.spec.host || '' : '';
+  document.getElementById('re-srv-port').value = res?.spec?.kind === 'SERVER' ? String(res.spec.port || 22) : '22';
+  document.getElementById('re-srv-os').value = res?.spec?.kind === 'SERVER' ? res.spec.os_family || '' : '';
+  document.getElementById('re-srv-env').value = res?.spec?.kind === 'SERVER' ? res.spec.environment || '' : '';
+  document.getElementById('re-srv-extra').value = res?.spec?.kind === 'SERVER' ? formatKeyValLines(res.spec.extra_meta) : '';
+  const srvSlots = document.getElementById('re-srv-slots-list');
+  if (srvSlots) {
+    srvSlots.innerHTML = '';
+    const list = res?.spec?.kind === 'SERVER' ? res.spec.credential_slots || [] : [];
+    list.forEach(sl => appendSlotRow(srvSlots, sl));
+  }
+
+  const protoSel = document.getElementById('re-ep-protocol');
+  if (protoSel) {
+    protoSel.querySelectorAll('option[data-custom-proto="1"]').forEach(o => o.remove());
+    const protoVal = res?.spec?.kind === 'ENDPOINT' ? res.spec.protocol || 'https' : 'https';
+    if (![...protoSel.options].some(o => o.value === protoVal)) {
+      const opt = document.createElement('option');
+      opt.value = protoVal;
+      opt.textContent = protoVal;
+      opt.dataset.customProto = '1';
+      protoSel.appendChild(opt);
+    }
+    protoSel.value = protoVal;
+  }
+  document.getElementById('re-ep-url').value = res?.spec?.kind === 'ENDPOINT' ? res.spec.endpoint_url || '' : '';
+  document.getElementById('re-ep-env').value = res?.spec?.kind === 'ENDPOINT' ? res.spec.environment || '' : '';
+  document.getElementById('re-ep-headers').value = res?.spec?.kind === 'ENDPOINT' ? formatKeyValLines(res.spec.extra_meta) : '';
+  const epSlots = document.getElementById('re-ep-slots-list');
+  if (epSlots) {
+    epSlots.innerHTML = '';
+    const list = res?.spec?.kind === 'ENDPOINT' ? res.spec.credential_slots || [] : [];
+    list.forEach(sl => appendSlotRow(epSlots, sl));
+  }
+
+  const kvList = document.getElementById('re-kv-rows');
+  if (kvList) {
+    kvList.innerHTML = '';
+    const entries = res?.spec?.kind === 'KV_CONFIG' ? Object.entries(res.spec.entries || {}) : [];
+    if (entries.length) {
+      entries.forEach(([k, v]) => appendKvRow(kvList, k, v, false));
+    } else {
+      appendKvRow(kvList, '', '', false);
+    }
+  }
+
+  syncResourceEditorKindPanels();
+  openModal('resource-editor-modal');
+}
+
+function syncSecretKindPanels(prefix, kind) {
+  document.getElementById(`${prefix}-sec-password`)?.classList.toggle('hidden', kind !== 'PASSWORD');
+  document.getElementById(`${prefix}-sec-token`)?.classList.toggle('hidden', kind !== 'API_TOKEN');
+  document.getElementById(`${prefix}-sec-ssh`)?.classList.toggle('hidden', kind !== 'SSH_KEY');
+  document.getElementById(`${prefix}-sec-kv`)?.classList.toggle('hidden', kind !== 'KV_SECRET');
+}
+
+function resetSecretInputs(prefix) {
+  const clearIds = [
+    `${prefix}-pwd-user`,
+    `${prefix}-pwd-pass`,
+    `${prefix}-tok-val`,
+    `${prefix}-tok-endpoint`,
+    `${prefix}-ssh-user`,
+    `${prefix}-ssh-key`,
+    `${prefix}-ssh-passphrase`,
+  ];
+  clearIds.forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.value = '';
+  });
+  const scheme = document.getElementById(`${prefix}-tok-scheme`);
+  if (scheme) {
+    scheme.querySelectorAll('option[data-custom-scheme="1"]').forEach(o => o.remove());
+    scheme.value = 'Bearer';
+  }
+  const hdr = document.getElementById(`${prefix}-tok-header`);
+  if (hdr) hdr.value = 'Authorization';
+  const kvBox = document.getElementById(prefix === 'ce' ? 'ce-kv-secret-rows' : 'cr-kv-rows');
+  if (kvBox) {
+    kvBox.innerHTML = '';
+    appendKvRow(kvBox, '', '', true);
+  }
+}
+
+function buildSecretPayloadFromPrefix(prefix, kind) {
+  if (kind === 'PASSWORD') {
+    const username = document.getElementById(`${prefix}-pwd-user`)?.value.trim() || '';
+    const password = document.getElementById(`${prefix}-pwd-pass`)?.value || '';
+    if (!username || !password) throw new Error('请填写用户名和密码');
+    return { kind: 'PASSWORD', username, password };
+  }
+  if (kind === 'API_TOKEN') {
+    const token = document.getElementById(`${prefix}-tok-val`)?.value.trim() || '';
+    const scheme = document.getElementById(`${prefix}-tok-scheme`)?.value.trim() || 'Bearer';
+    const header_name = document.getElementById(`${prefix}-tok-header`)?.value.trim() || 'Authorization';
+    const epHint = document.getElementById(`${prefix}-tok-endpoint`)?.value.trim() || '';
+    if (!token) throw new Error('请填写 API Token 密文');
+    return {
+      kind: 'API_TOKEN',
+      token,
+      scheme,
+      header_name,
+      ...(epHint ? { endpoint_hint: epHint } : {}),
+    };
+  }
+  if (kind === 'SSH_KEY') {
+    const username = document.getElementById(`${prefix}-ssh-user`)?.value.trim() || '';
+    const private_key = document.getElementById(`${prefix}-ssh-key`)?.value.trim() || '';
+    const passphrase = document.getElementById(`${prefix}-ssh-passphrase`)?.value || '';
+    if (!username || !private_key) throw new Error('请填写 SSH 登录用户名和私钥 PEM 内容');
+    return {
+      kind: 'SSH_KEY',
+      username,
+      private_key,
+      ...(passphrase ? { passphrase } : {}),
+    };
+  }
+  const kvBox = document.getElementById(prefix === 'ce' ? 'ce-kv-secret-rows' : 'cr-kv-rows');
+  const entries = readKvRows(kvBox);
+  if (!Object.keys(entries).length || Object.values(entries).some(v => !v)) {
+    throw new Error('请至少填写一个完整的秘钥键值对（键与值均不能为空）');
+  }
+  return { kind: 'KV_SECRET', entries };
+}
+
+function openCredentialEditor(credId = null) {
+  const cred = credId ? state.credentials.find(c => c.credential_id === credId) : null;
+  document.getElementById('ce-id').value = cred?.credential_id || '';
+  document.getElementById('ce-title').textContent = cred ? `编辑凭据元数据 · ${cred.name}` : '录入新访问凭据';
+  const kindEl = document.getElementById('ce-kind');
+  const kind = cred?.kind || 'PASSWORD';
+  kindEl.value = kind;
+  kindEl.disabled = Boolean(cred);
+  document.getElementById('ce-name').value = cred?.name || '';
+  document.getElementById('ce-group').value = cred?.owner_group || 'default';
+  document.getElementById('ce-tags').value = (cred?.tags || []).join(', ');
+  document.getElementById('ce-desc').value = cred?.description || '';
+  document.getElementById('ce-edit-hint')?.classList.toggle('hidden', !cred);
+  document.getElementById('ce-secret-wrap')?.classList.toggle('hidden', Boolean(cred));
+  resetSecretInputs('ce');
+  if (!cred) {
+    syncSecretKindPanels('ce', kind);
+  }
+  openModal('credential-editor-modal');
+}
+
+function openCredentialRotateModal(credId) {
+  const cred = state.credentials.find(c => c.credential_id === credId);
+  if (!cred) return;
+  document.getElementById('cr-id').value = cred.credential_id;
+  document.getElementById('cr-kind').value = cred.kind;
+  document.getElementById('cr-title').textContent = `轮换凭据密文 · ${cred.name}`;
+  document.getElementById('cr-sub').textContent = `${cred.credential_id} · 当前摘要 ${cred.masked_preview} · rev ${cred.revision || 1}`;
+  resetSecretInputs('cr');
+  if (cred.kind === 'API_TOKEN') {
+    const schSel = document.getElementById('cr-tok-scheme');
+    if (schSel && cred.scheme) {
+      schSel.querySelectorAll('option[data-custom-scheme="1"]').forEach(o => o.remove());
+      if (![...schSel.options].some(o => o.value === cred.scheme)) {
+        const opt = document.createElement('option');
+        opt.value = cred.scheme;
+        opt.textContent = cred.scheme;
+        opt.dataset.customScheme = '1';
+        schSel.appendChild(opt);
+      }
+      schSel.value = cred.scheme;
+    }
+    const hdrEl = document.getElementById('cr-tok-header');
+    if (hdrEl && cred.header_name) hdrEl.value = cred.header_name;
+  }
+  syncSecretKindPanels('cr', cred.kind);
+  openModal('credential-rotate-modal');
+}
+
+function closeResourceRefsDrawer() {
+  closeModal('resource-refs-drawer');
+}
+
+async function openReferencesDrawer(type, id, conflictNotice = '') {
+  try {
+    const isCred = type === 'credential';
+    const resp = isCred
+      ? await api.getCredentialReferences(id)
+      : await api.getResourceReferences(id);
+    const titleEl = document.getElementById('rref-title');
+    const subEl = document.getElementById('rref-sub');
+    const hintEl = document.getElementById('rref-delete-hint');
+    const assetsWrap = document.getElementById('rref-assets-wrap');
+    const assetsList = document.getElementById('rref-assets-list');
+    const wsList = document.getElementById('rref-workspaces-list');
+
+    const obj = isCred
+      ? state.credentials.find(c => c.credential_id === id)
+      : state.resources.find(r => r.resource_id === id);
+    if (titleEl) titleEl.textContent = `引用关系排查 · ${obj?.name || id}`;
+    if (subEl) {
+      subEl.textContent = isCred
+        ? `${id} · 共 ${resp.reference_count || 0} 处直接引用`
+        : `${id} · 直接引用 ${resp.direct_reference_count || 0} · 规则命中 ${resp.selector_match_count || 0}`;
+    }
+    if (hintEl) {
+      hintEl.classList.toggle('hidden', !conflictNotice);
+      hintEl.textContent = conflictNotice || '';
+    }
+
+    const refs = resp.references || [];
+    const assetRefs = refs.filter(r => r.target_kind === 'SHARED_RESOURCE');
+    const otherRefs = refs.filter(r => r.target_kind !== 'SHARED_RESOURCE');
+
+    if (assetsWrap && assetsList) {
+      assetsWrap.classList.toggle('hidden', assetRefs.length === 0);
+      assetsList.innerHTML = assetRefs
+        .map(
+          r => `<div class="p-2.5 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-between gap-2">
+            <div class="min-w-0">
+              <div class="font-semibold text-slate-900 truncate">${esc(r.target_name)}</div>
+              <div class="badge-mono text-[10px] text-slate-500">${esc(r.target_id)} · ${esc(r.detail || '')}</div>
+            </div>
+            <button type="button" data-rref-edit-res="${esc(r.target_id)}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-[11px] font-medium shrink-0">查看资产</button>
+          </div>`
+        )
+        .join('');
+    }
+
+    if (wsList) {
+      wsList.innerHTML = otherRefs.length
+        ? otherRefs
+            .map(r => {
+              const isWs = r.target_kind.startsWith('WORKSPACE');
+              const jumpAttr = isWs
+                ? `data-rref-open-ws="${esc(r.target_id)}"`
+                : `data-rref-edit-res="${esc(r.target_id)}"`;
+              return `<div class="p-2.5 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-between gap-2">
+                <div class="min-w-0">
+                  <div class="flex items-center gap-1.5">
+                    <span class="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-mono">${esc(r.target_kind)}</span>
+                    <span class="font-semibold text-slate-900 truncate">${esc(r.target_name)}</span>
+                  </div>
+                  <div class="badge-mono text-[10px] text-slate-500 mt-0.5 truncate">${esc(r.target_id)}${r.detail ? ` · ${esc(r.detail)}` : ''}</div>
+                </div>
+                <button type="button" ${jumpAttr} class="px-2.5 py-1 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 text-[11px] font-semibold shrink-0">${isWs ? '打开工作区' : '查看资产'}</button>
+              </div>`;
+            })
+            .join('')
+        : '<div class="p-4 text-center text-slate-400 border border-dashed border-slate-200 rounded-xl">暂无工作区或跳板依赖引用，可安全删除或调整</div>';
+    }
+
+    openModal('resource-refs-drawer');
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function handleDeleteResource(resId) {
+  const res = state.resources.find(r => r.resource_id === resId);
+  openConfirm({
+    title: '确认删除共享资产',
+    sub: '如存在工作区直接挂载或作为其他服务器跳板机将被拒绝',
+    message: `确认删除共享资产「${res?.name || resId}」？`,
+    target: resId,
+    confirmText: '确认删除',
+    danger: true,
+    onConfirm: async () => {
+      try {
+        const resp = await api.deleteResource(resId);
+        toast(
+          resp?.dispatched_count || resp?.pending_sync_count
+            ? `已删除资产，已自动同步 ${resp.dispatched_count} 个工作区，${resp.pending_sync_count} 个待同步`
+            : `已删除共享资产 ${resId}`
+        );
+        await refreshData();
+      } catch (err) {
+        if (err.status === 409) {
+          toast('资产仍被直接引用或用作跳板机，请先解除引用', true);
+          await openReferencesDrawer('resource', resId, err.message);
+        } else {
+          toast(err.message, true);
+        }
+      }
+    },
+  });
+}
+
+function handleDeleteCredential(credId) {
+  const cred = state.credentials.find(c => c.credential_id === credId);
+  openConfirm({
+    title: '确认删除凭据',
+    sub: '删除前会校验资产槽位、工作区及 Git/PDS 引用保护',
+    message: `确认从凭据保险库删除「${cred?.name || credId}」？此操作不可恢复。`,
+    target: credId,
+    confirmText: '确认删除',
+    danger: true,
+    onConfirm: async () => {
+      try {
+        await api.deleteCredential(credId);
+        toast(`已删除凭据 ${credId}`);
+        await refreshData();
+      } catch (err) {
+        if (err.status === 409) {
+          toast('该凭据仍在被引用，请先解绑引用后再删除', true);
+          await openReferencesDrawer('credential', credId, err.message);
+        } else {
+          toast(err.message, true);
+        }
+      }
+    },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Workspace Resource & Multi-Credential Binding Modal
+// ---------------------------------------------------------------------------
+
+let _wrbPreviewTimer = null;
+let _wrbPreviewSeq = 0;
+
+function switchWrbTab(tab) {
+  const next = tab === 'direct' ? 'direct' : 'selector';
+  state.bindModalCtx.tab = next;
+  if (next === 'selector') {
+    renderWrbSelectors();
+  }
+  document.getElementById('wrb-panel-selector')?.classList.toggle('hidden', next !== 'selector');
+  document.getElementById('wrb-panel-direct')?.classList.toggle('hidden', next !== 'direct');
+  document.getElementById('wrb-tab-selector')?.classList.toggle('active', next === 'selector');
+  document.getElementById('wrb-tab-selector')?.classList.toggle('text-slate-600', next !== 'selector');
+  document.getElementById('wrb-tab-direct')?.classList.toggle('active', next === 'direct');
+  document.getElementById('wrb-tab-direct')?.classList.toggle('text-slate-600', next !== 'direct');
+}
+
+function renderWrbSelectors() {
+  const listEl = document.getElementById('wrb-sel-list');
+  if (!listEl) return;
+  const rules = state.bindModalCtx.bindings
+    .map((b, idx) => ({ b, idx }))
+    .filter(x => x.b?.target?.mode === 'RESOURCE_SELECTOR');
+  if (!rules.length) {
+    listEl.innerHTML = '<div class="p-3 rounded-xl border border-dashed border-slate-200 text-center text-slate-400 text-[11px]">尚未添加分组/标签动态挂载规则（可在上方选择条件添加，或在「逐项选择」中手动挂载）</div>';
+    return;
+  }
+  listEl.innerHTML = rules
+    .map(({ b, idx }) => {
+      const t = b.target;
+      const parts = [];
+      parts.push(`分组: ${t.owner_group || '全部'}`);
+      if (t.required_tags?.length) parts.push(`标签(AND): ${t.required_tags.join(', ')}`);
+      if (t.kinds?.length) parts.push(`类型: ${t.kinds.join('/')}`);
+      if (t.alias_prefix) parts.push(`前缀: ${t.alias_prefix}`);
+      return `
+        <div class="px-3 py-2 rounded-xl border border-cyan-200 bg-cyan-50/50 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="px-1.5 py-0.5 rounded bg-cyan-600 text-white font-semibold text-[10px]">动态规则</span>
+            <span class="font-mono text-slate-800">${esc(parts.join(' · '))}</span>
+          </div>
+          <button type="button" data-wrb-del-idx="${idx}" class="px-2 py-0.5 rounded border border-rose-200 bg-white text-rose-600 hover:bg-rose-50 font-medium">移除</button>
+        </div>
+      `;
+    })
+    .join('');
+}
+
+function renderWrbDirectLists() {
+  const resList = document.getElementById('wrb-dir-res-list');
+  const credList = document.getElementById('wrb-dir-cred-list');
+  const resQ = (document.getElementById('wrb-dir-res-q')?.value || '').trim().toLowerCase();
+  const credQ = (document.getElementById('wrb-dir-cred-q')?.value || '').trim().toLowerCase();
+  const bindings = state.bindModalCtx.bindings;
+
+  if (resList) {
+    const items = state.resources.filter(r => {
+      if (!resQ) return true;
+      return `${r.name} ${r.default_alias} ${r.owner_group} ${(r.tags || []).join(' ')}`.toLowerCase().includes(resQ);
+    });
+    resList.innerHTML = items.length
+      ? items
+          .map(r => {
+            const idx = bindings.findIndex(
+              b => b?.target?.mode === 'DIRECT_RESOURCE' && b.target.resource_id === r.resource_id
+            );
+            const checked = idx >= 0;
+            const t = checked ? bindings[idx].target : null;
+            const km = RES_KIND_META[r.spec?.kind] || RES_KIND_META.KV_CONFIG;
+            const envPh =
+              r.spec?.kind === 'KV_CONFIG'
+                ? '环境变量别名：VAR=CONFIG_KEY'
+                : '环境变量别名：VAR=role.field';
+            return `
+              <div class="p-2 rounded-xl border ${checked ? 'border-indigo-300 bg-indigo-50/40' : 'border-slate-200 bg-white'} space-y-1.5 text-[11px]">
+                <label class="flex items-start gap-2 cursor-pointer">
+                  <input type="checkbox" class="wrb-dir-res-cb mt-0.5 rounded border-slate-300" data-res-id="${esc(r.resource_id)}" ${checked ? 'checked' : ''} />
+                  <div class="min-w-0 flex-1">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <span class="px-1.5 py-0.5 rounded border text-[10px] ${km.cls}">${esc(km.label)}</span>
+                      <span class="font-bold text-slate-900">${esc(r.name)}</span>
+                      <span class="badge-mono text-[10px] text-slate-500">${esc(r.default_alias)}</span>
+                    </div>
+                  </div>
+                </label>
+                ${
+                  checked
+                    ? `<div class="pl-5 grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                        <input type="text" data-wrb-res-alias="${idx}" value="${esc(t.alias_override || '')}" placeholder="别名覆盖（可选，默认 ${esc(r.default_alias)}）" class="wrb-res-alias-inp px-2 py-1 border border-slate-200 rounded bg-white font-mono text-[11px]" />
+                        <input type="text" data-wrb-res-env="${idx}" value="${esc(formatEnvAliasesText(t.env_aliases))}" placeholder="${envPh}" class="wrb-res-env-inp px-2 py-1 border border-slate-200 rounded bg-white font-mono text-[11px]" />
+                      </div>`
+                    : ''
+                }
+              </div>
+            `;
+          })
+          .join('')
+      : '<div class="text-center text-slate-400 py-4">无匹配共享资产</div>';
+  }
+
+  if (credList) {
+    const items = state.credentials.filter(c => {
+      if (!credQ) return true;
+      return `${c.name} ${c.credential_id} ${c.owner_group} ${(c.tags || []).join(' ')}`.toLowerCase().includes(credQ);
+    });
+    credList.innerHTML = items.length
+      ? items
+          .map(c => {
+            const idx = bindings.findIndex(
+              b => b?.target?.mode === 'DIRECT_CREDENTIAL' && b.target.credential_id === c.credential_id
+            );
+            const checked = idx >= 0;
+            const t = checked ? bindings[idx].target : null;
+            const cm = CRED_KIND_META[c.kind] || { label: c.kind, cls: 'bg-slate-100 text-slate-700 border-slate-200' };
+            const credEnvPh =
+              c.kind === 'PASSWORD'
+                ? '映射：MY_USER=USERNAME, MY_PASS=PASSWORD'
+                : c.kind === 'SSH_KEY'
+                  ? '映射：MY_KEY=KEY_FILE'
+                  : c.kind === 'KV_SECRET'
+                    ? '映射：MY_VAR=KEY_NAME'
+                    : '映射：GH_TOKEN=TOKEN';
+            return `
+              <div class="p-2 rounded-xl border ${checked ? 'border-indigo-300 bg-indigo-50/40' : 'border-slate-200 bg-white'} space-y-1.5 text-[11px]">
+                <label class="flex items-start gap-2 cursor-pointer">
+                  <input type="checkbox" class="wrb-dir-cred-cb mt-0.5 rounded border-slate-300" data-cred-id="${esc(c.credential_id)}" ${checked ? 'checked' : ''} />
+                  <div class="min-w-0 flex-1">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <span class="px-1.5 py-0.5 rounded border text-[10px] ${cm.cls}">${esc(cm.label)}</span>
+                      <span class="font-bold text-slate-900">${esc(c.name)}</span>
+                      <span class="badge-mono text-[10px] text-slate-500">${esc(c.masked_preview || '')}</span>
+                    </div>
+                  </div>
+                </label>
+                ${
+                  checked
+                    ? `<div class="pl-5 grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                        <input type="text" data-wrb-cred-alias="${idx}" value="${esc(t.alias || '')}" placeholder="工作区别名 *（如 cloudflare）" class="wrb-cred-alias-inp px-2 py-1 border border-slate-200 rounded bg-white font-mono text-[11px]" />
+                        <input type="text" data-wrb-cred-env="${idx}" value="${esc(formatEnvAliasesText(t.env_aliases))}" placeholder="${credEnvPh}" class="wrb-cred-env-inp px-2 py-1 border border-slate-200 rounded bg-white font-mono text-[11px]" />
+                      </div>`
+                    : ''
+                }
+              </div>
+            `;
+          })
+          .join('')
+      : '<div class="text-center text-slate-400 py-4">无匹配独立凭据</div>';
+  }
+}
+
+async function refreshBindModalPreviewNow() {
+  const seq = ++_wrbPreviewSeq;
+  const ctx = state.bindModalCtx;
+  const statsEl = document.getElementById('wrb-preview-stats');
+  const errEl = document.getElementById('wrb-preview-error');
+  const bodyEl = document.getElementById('wrb-preview-body');
+  const saveBtn = document.getElementById('wrb-save-btn');
+  const targetWsId = ctx.mode === 'workspace' && ctx.wsId ? ctx.wsId : '_draft';
+  const invalidSyntax = ctx.bindings.flatMap(b => b._invalidEnvAliases || []);
+  try {
+    const view = await api.previewWorkspaceResources(
+      targetWsId,
+      ctx.bindings.map(normalizeBindingForRequest)
+    );
+    if (seq !== _wrbPreviewSeq) return;
+    ctx.preview = view;
+    ctx.error = invalidSyntax.length
+      ? `环境变量别名格式错误（需为 ENV_VAR=FIELD）：${invalidSyntax.join(', ')}`
+      : null;
+    const conflicts = [...(view.conflicts || [])];
+    if (invalidSyntax.length) {
+      conflicts.unshift({
+        kind: 'INVALID_ENV_ALIAS_SYNTAX',
+        message: `环境变量别名格式错误（应为 TARGET_ENV=SOURCE_FIELD）：${invalidSyntax.join(', ')}`,
+      });
+    }
+    const totalRes =
+      (view.servers?.length || 0) +
+      (view.endpoints?.length || 0) +
+      (view.kv_configs?.length || 0);
+    if (statsEl) {
+      statsEl.textContent = `命中 ${totalRes} 项资产 · ${view.credentials?.length || 0} 份独立凭据 · ${view.env_vars?.length || 0} 个环境变量`;
+    }
+    if (errEl) {
+      errEl.classList.toggle('hidden', conflicts.length === 0);
+      errEl.innerHTML = conflicts.map(c => `<div>• ${esc(c.message)}</div>`).join('');
+    }
+    if (saveBtn) saveBtn.disabled = conflicts.length > 0;
+    if (bodyEl) {
+      const pills = [];
+      (view.servers || []).forEach(s => {
+        pills.push(`<span class="px-2 py-0.5 rounded-lg border border-slate-200 bg-white">${esc(s.alias)} (${esc(s.host)}) · ${esc((RES_SOURCE_META[s.source_mode] || {}).label || s.source_mode)}</span>`);
+      });
+      (view.endpoints || []).forEach(ep => {
+        pills.push(`<span class="px-2 py-0.5 rounded-lg border border-slate-200 bg-white">${esc(ep.alias)} (${esc(ep.protocol)})</span>`);
+      });
+      (view.credentials || []).forEach(c => {
+        pills.push(`<span class="px-2 py-0.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-800">${esc(c.alias)} · ${esc(c.masked_preview)}</span>`);
+      });
+      (view.kv_configs || []).forEach(k => {
+        pills.push(`<span class="px-2 py-0.5 rounded-lg border border-slate-200 bg-white">${esc(k.alias)} (KV)</span>`);
+      });
+      bodyEl.innerHTML = pills.length
+        ? `<div class="flex flex-wrap gap-1.5">${pills.join('')}</div>${
+            view.env_vars?.length
+              ? `<div class="mt-2 pt-2 border-t border-slate-200 text-[10px] text-slate-500">注入环境变量：<span class="badge-mono text-slate-700">${esc(view.env_vars.map(e => e.name).slice(0, 14).join(', '))}${view.env_vars.length > 14 ? ` ...(+${view.env_vars.length - 14})` : ''}</span></div>`
+              : ''
+          }`
+        : '<span class="text-slate-400">当前配置未命中任何资产或凭据（保存后将清空挂载）</span>';
+    }
+  } catch (err) {
+    if (seq !== _wrbPreviewSeq) return;
+    ctx.error = err.message;
+    if (errEl) {
+      errEl.classList.remove('hidden');
+      errEl.textContent = err.message;
+    }
+    if (saveBtn) saveBtn.disabled = true;
+  }
+}
+
+function scheduleBindModalPreview() {
+  clearTimeout(_wrbPreviewTimer);
+  _wrbPreviewTimer = setTimeout(() => {
+    _wrbPreviewTimer = null;
+    refreshBindModalPreviewNow();
+  }, 200);
+}
+
+async function openWsResourceBindModal({ mode = 'workspace', wsId = null } = {}) {
+  let initialBindings = [];
+  if (mode === 'draft') {
+    initialBindings = JSON.parse(JSON.stringify(state.cwResourceBindings || []));
+  } else if (wsId) {
+    try {
+      const view = await api.getWorkspaceResources(wsId);
+      state.wsResourcesById[wsId] = view;
+      initialBindings = (view.bindings || []).map(b => ({
+        binding_id: b.binding_id,
+        target: JSON.parse(JSON.stringify(b.target)),
+      }));
+    } catch (err) {
+      toast(err.message, true);
+      return;
+    }
+  }
+
+  state.bindModalCtx = {
+    mode,
+    wsId,
+    bindings: initialBindings,
+    preview: null,
+    error: null,
+    tab: 'selector',
+  };
+
+  const titleEl = document.getElementById('wrb-title');
+  const badgeEl = document.getElementById('wrb-mode-badge');
+  if (titleEl) {
+    titleEl.textContent = mode === 'draft' ? '配置新建工作区的共享基础数据与凭据' : `配置工作区共享资产与多凭证挂载 · ${wsId}`;
+  }
+  if (badgeEl) {
+    badgeEl.textContent = mode === 'draft' ? '创建前预配置' : wsId;
+  }
+
+  syncSelectGroupOptions(
+    document.getElementById('wrb-sel-group'),
+    state.resources,
+    'all',
+    '全部分组'
+  );
+  const selGrp = document.getElementById('wrb-sel-group');
+  if (selGrp) selGrp.value = 'all';
+  document.getElementById('wrb-sel-tags').value = '';
+  document.getElementById('wrb-sel-prefix').value = '';
+  const dirResQ = document.getElementById('wrb-dir-res-q');
+  if (dirResQ) dirResQ.value = '';
+  const dirCredQ = document.getElementById('wrb-dir-cred-q');
+  if (dirCredQ) dirCredQ.value = '';
+  document.querySelectorAll('.wrb-sel-kind-cb').forEach(cb => {
+    cb.checked = false;
+  });
+
+  switchWrbTab('selector');
+  renderWrbSelectors();
+  renderWrbDirectLists();
+  const saveBtn = document.getElementById('wrb-save-btn');
+  if (saveBtn) saveBtn.disabled = true;
+  openModal('ws-resource-bind-modal');
+  await refreshBindModalPreviewNow();
+}
+
+// Event Listeners for v2.2 Shared Resources & Credentials
+document.getElementById('res-subtab-assets')?.addEventListener('click', () => setResourcesSubTab('assets'));
+document.getElementById('res-subtab-credentials')?.addEventListener('click', () => setResourcesSubTab('credentials'));
+document.getElementById('open-create-resource-btn')?.addEventListener('click', () => openResourceEditor());
+document.getElementById('open-create-credential-btn')?.addEventListener('click', () => openCredentialEditor());
+
+document.querySelectorAll('.res-kind-pill').forEach(btn => {
+  btn.addEventListener('click', () => {
+    state.resFilters.kind = btn.dataset.kind || 'all';
+    document.querySelectorAll('.res-kind-pill').forEach(p => {
+      const act = p.dataset.kind === state.resFilters.kind;
+      p.classList.toggle('active', act);
+      p.classList.toggle('text-slate-600', !act);
+    });
+    renderResourceCards();
+  });
+});
+document.getElementById('res-filter-group')?.addEventListener('change', e => {
+  state.resFilters.group = e.target.value || 'all';
+  renderResourceCards();
+});
+document.getElementById('res-filter-tag')?.addEventListener('input', e => {
+  state.resFilters.tag = e.target.value || '';
+  renderResourceCards();
+});
+document.getElementById('res-filter-q')?.addEventListener('input', e => {
+  state.resFilters.q = e.target.value || '';
+  renderResourceCards();
+});
+document.getElementById('res-filter-reset')?.addEventListener('click', () => {
+  state.resFilters = { kind: 'all', group: 'all', tag: '', q: '' };
+  document.querySelectorAll('.res-kind-pill').forEach(p => {
+    p.classList.toggle('active', p.dataset.kind === 'all');
+    p.classList.toggle('text-slate-600', p.dataset.kind !== 'all');
+  });
+  const grp = document.getElementById('res-filter-group');
+  if (grp) grp.value = 'all';
+  const tag = document.getElementById('res-filter-tag');
+  if (tag) tag.value = '';
+  const q = document.getElementById('res-filter-q');
+  if (q) q.value = '';
+  renderResourceCards();
+});
+
+document.querySelectorAll('.cred-kind-pill').forEach(btn => {
+  btn.addEventListener('click', () => {
+    state.credFilters.kind = btn.dataset.kind || 'all';
+    document.querySelectorAll('.cred-kind-pill').forEach(p => {
+      const act = p.dataset.kind === state.credFilters.kind;
+      p.classList.toggle('active', act);
+      p.classList.toggle('text-slate-600', !act);
+    });
+    renderCredentialsTable();
+  });
+});
+document.getElementById('cred-filter-group')?.addEventListener('change', e => {
+  state.credFilters.group = e.target.value || 'all';
+  renderCredentialsTable();
+});
+document.getElementById('cred-filter-q')?.addEventListener('input', e => {
+  state.credFilters.q = e.target.value || '';
+  renderCredentialsTable();
+});
+document.getElementById('cred-filter-reset')?.addEventListener('click', () => {
+  state.credFilters = { kind: 'all', group: 'all', q: '' };
+  document.querySelectorAll('.cred-kind-pill').forEach(p => {
+    p.classList.toggle('active', p.dataset.kind === 'all');
+    p.classList.toggle('text-slate-600', p.dataset.kind !== 'all');
+  });
+  const grp = document.getElementById('cred-filter-group');
+  if (grp) grp.value = 'all';
+  const q = document.getElementById('cred-filter-q');
+  if (q) q.value = '';
+  renderCredentialsTable();
+});
+
+document.getElementById('res-assets-grid')?.addEventListener('click', async e => {
+  const openCreate = e.target.closest('[data-res-open-create]');
+  if (openCreate) return openResourceEditor();
+  const refs = e.target.closest('[data-res-refs]');
+  if (refs) return openReferencesDrawer('resource', refs.dataset.resRefs);
+  const edit = e.target.closest('[data-res-edit]');
+  if (edit) return openResourceEditor(edit.dataset.resEdit);
+  const del = e.target.closest('[data-res-del]');
+  if (del) return handleDeleteResource(del.dataset.resDel);
+});
+
+document.getElementById('res-creds-tbody')?.addEventListener('click', async e => {
+  const rot = e.target.closest('[data-cred-rotate]');
+  if (rot) return openCredentialRotateModal(rot.dataset.credRotate);
+  const refs = e.target.closest('[data-cred-refs]');
+  if (refs) return openReferencesDrawer('credential', refs.dataset.credRefs);
+  const edit = e.target.closest('[data-cred-edit]');
+  if (edit) return openCredentialEditor(edit.dataset.credEdit);
+  const del = e.target.closest('[data-cred-del]');
+  if (del) return handleDeleteCredential(del.dataset.credDel);
+});
+
+document.getElementById('re-kind')?.addEventListener('change', syncResourceEditorKindPanels);
+document.getElementById('re-srv-add-slot-btn')?.addEventListener('click', () => {
+  appendSlotRow(document.getElementById('re-srv-slots-list'));
+});
+document.getElementById('re-ep-add-slot-btn')?.addEventListener('click', () => {
+  appendSlotRow(document.getElementById('re-ep-slots-list'));
+});
+document.getElementById('re-kv-add-row-btn')?.addEventListener('click', () => {
+  appendKvRow(document.getElementById('re-kv-rows'), '', '', false);
+});
+
+document.getElementById('resource-editor-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const id = document.getElementById('re-id')?.value.trim() || '';
+  const kind = document.getElementById('re-kind')?.value || 'SERVER';
+  const name = document.getElementById('re-name')?.value.trim() || '';
+  const default_alias = document.getElementById('re-alias')?.value.trim() || '';
+  const owner_group = document.getElementById('re-group')?.value.trim() || 'default';
+  const tags = splitCsv(document.getElementById('re-tags')?.value);
+  const description = document.getElementById('re-desc')?.value.trim() || '';
+
+  if (!name || !default_alias) {
+    toast('请填写资产名称与默认别名', true);
+    return;
+  }
+
+  let spec;
+  try {
+    const existingRes = id ? state.resources.find(r => r.resource_id === id) : null;
+    if (kind === 'SERVER') {
+      const host = document.getElementById('re-srv-host')?.value.trim() || '';
+      if (!host) {
+        toast('请填写服务器主机或 IP', true);
+        return;
+      }
+      const port = Number(document.getElementById('re-srv-port')?.value || 22);
+      if (!Number.isFinite(port) || port < 1 || port > 65535) {
+        toast('SSH 端口需在 1 ~ 65535 之间', true);
+        return;
+      }
+      const bastion = document.getElementById('re-srv-bastion')?.value.trim() || '';
+      const os_family = document.getElementById('re-srv-os')?.value.trim() || '';
+      const environment = document.getElementById('re-srv-env')?.value.trim() || '';
+      const existingArch =
+        existingRes?.spec?.kind === 'SERVER' ? existingRes.spec.arch : undefined;
+      const slots = readSlotRows(document.getElementById('re-srv-slots-list'));
+      if (slots.some(s => !s.role || !s.credential_id)) {
+        toast('每个凭据槽位均需填写用途角色并选择凭据', true);
+        return;
+      }
+      spec = {
+        kind: 'SERVER',
+        host,
+        port: Math.floor(port),
+        ...(os_family ? { os_family } : {}),
+        ...(existingArch ? { arch: existingArch } : {}),
+        ...(environment ? { environment } : {}),
+        ...(bastion ? { bastion_resource_id: bastion } : {}),
+        credential_slots: slots,
+        extra_meta: parseKeyValLines(document.getElementById('re-srv-extra')?.value),
+      };
+    } else if (kind === 'ENDPOINT') {
+      const protocol = document.getElementById('re-ep-protocol')?.value.trim() || 'https';
+      const endpoint_url = document.getElementById('re-ep-url')?.value.trim() || '';
+      if (!endpoint_url) {
+        toast('请填写服务端点访问地址 URL', true);
+        return;
+      }
+      const environment = document.getElementById('re-ep-env')?.value.trim() || '';
+      const slots = readSlotRows(document.getElementById('re-ep-slots-list'));
+      if (slots.some(s => !s.role || !s.credential_id)) {
+        toast('每个凭据槽位均需填写用途角色并选择凭据', true);
+        return;
+      }
+      spec = {
+        kind: 'ENDPOINT',
+        protocol,
+        endpoint_url,
+        ...(environment ? { environment } : {}),
+        credential_slots: slots,
+        extra_meta: parseKeyValLines(document.getElementById('re-ep-headers')?.value),
+      };
+    } else {
+      const entries = readKvRows(document.getElementById('re-kv-rows'));
+      spec = { kind: 'KV_CONFIG', entries };
+    }
+
+    const submitBtn = document.getElementById('re-submit-btn');
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      if (id) {
+        const resp = await api.patchResource(id, {
+          name,
+          default_alias,
+          owner_group,
+          tags,
+          description,
+          spec,
+        });
+        toast(
+          resp.dispatched_count || resp.pending_sync_count
+            ? `已更新资产 ${name}（已自动同步 ${resp.dispatched_count} 个工作区，${resp.pending_sync_count} 个待同步）`
+            : `已更新共享资产 ${name}`
+        );
+      } else {
+        const resp = await api.createResource({
+          name,
+          default_alias,
+          owner_group,
+          tags,
+          description,
+          spec,
+        });
+        toast(
+          resp?.dispatched_count || resp?.pending_sync_count
+            ? `已创建共享资产 ${name}（已自动同步 ${resp.dispatched_count || 0} 个工作区，${resp.pending_sync_count || 0} 个待同步）`
+            : `已创建共享资产 ${name}`
+        );
+      }
+      closeModal('resource-editor-modal');
+      await refreshData();
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+document.getElementById('ce-kind')?.addEventListener('change', e => {
+  syncSecretKindPanels('ce', e.target.value);
+});
+document.getElementById('ce-kv-secret-add-btn')?.addEventListener('click', () => {
+  appendKvRow(document.getElementById('ce-kv-secret-rows'), '', '', true);
+});
+document.getElementById('cr-kv-add-btn')?.addEventListener('click', () => {
+  appendKvRow(document.getElementById('cr-kv-rows'), '', '', true);
+});
+
+document.getElementById('credential-editor-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const id = document.getElementById('ce-id')?.value.trim() || '';
+  const kind = document.getElementById('ce-kind')?.value || 'PASSWORD';
+  const name = document.getElementById('ce-name')?.value.trim() || '';
+  const owner_group = document.getElementById('ce-group')?.value.trim() || 'default';
+  const tags = splitCsv(document.getElementById('ce-tags')?.value);
+  const description = document.getElementById('ce-desc')?.value.trim() || '';
+
+  if (!name) {
+    toast('请填写凭据名称', true);
+    return;
+  }
+
+  const submitBtn = document.getElementById('ce-submit-btn');
+  if (submitBtn) submitBtn.disabled = true;
+  try {
+    if (id) {
+      await api.patchCredential(id, { name, owner_group, tags, description });
+      toast(`已更新凭据 ${name} 元数据`);
+    } else {
+      const payload = buildSecretPayloadFromPrefix('ce', kind);
+      await api.createCredential({ name, owner_group, tags, description, payload });
+      toast(`已加密保存凭据 ${name}`);
+    }
+    closeModal('credential-editor-modal');
+    await refreshData();
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
+  }
+});
+
+document.getElementById('credential-rotate-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const id = document.getElementById('cr-id')?.value.trim() || '';
+  const kind = document.getElementById('cr-kind')?.value || 'PASSWORD';
+  if (!id) return;
+  const submitBtn = document.getElementById('cr-submit-btn');
+  if (submitBtn) submitBtn.disabled = true;
+  try {
+    const payload = buildSecretPayloadFromPrefix('cr', kind);
+    const resp = await api.rotateCredential(id, { payload });
+    closeModal('credential-rotate-modal');
+    toast(
+      `已轮换凭据 rev ${resp.credential?.revision || ''}` +
+        (resp.dispatched_count || resp.pending_sync_count
+          ? `：立即同步 ${resp.dispatched_count} 个，标记待同步 ${resp.pending_sync_count} 个工作区`
+          : '')
+    );
+    await refreshData();
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
+  }
+});
+
+document.getElementById('close-resource-refs-drawer')?.addEventListener('click', closeResourceRefsDrawer);
+document.getElementById('resource-refs-drawer')?.addEventListener('click', async e => {
+  if (e.target === document.getElementById('resource-refs-drawer')) {
+    closeResourceRefsDrawer();
+    return;
+  }
+  const wsBtn = e.target.closest('[data-rref-open-ws]');
+  if (wsBtn) {
+    const wsId = wsBtn.dataset.rrefOpenWs;
+    closeResourceRefsDrawer();
+    if (wsId) await openWsDetail(wsId);
+    return;
+  }
+  const resBtn = e.target.closest('[data-rref-edit-res]');
+  if (resBtn) {
+    const resId = resBtn.dataset.rrefEditRes;
+    closeResourceRefsDrawer();
+    if (resId) openResourceEditor(resId);
+  }
+});
+
+document.getElementById('cw-open-res-bind-btn')?.addEventListener('click', () => {
+  openWsResourceBindModal({ mode: 'draft', wsId: null });
+});
+document.getElementById('pm-open-res-bind-btn')?.addEventListener('click', () => {
+  if (state.patchWsId) openWsResourceBindModal({ mode: 'workspace', wsId: state.patchWsId });
+});
+document.getElementById('wc-res-open-bind-btn')?.addEventListener('click', () => {
+  if (state.liveConsole?.wsId) {
+    openWsResourceBindModal({ mode: 'workspace', wsId: state.liveConsole.wsId });
+  }
+});
+document.getElementById('wc-res-sync-now-btn')?.addEventListener('click', () => {
+  if (state.liveConsole?.wsId) {
+    triggerWorkspaceResourcesSync(state.liveConsole.wsId);
+  }
+});
+
+document.getElementById('wrb-tab-selector')?.addEventListener('click', () => switchWrbTab('selector'));
+document.getElementById('wrb-tab-direct')?.addEventListener('click', () => switchWrbTab('direct'));
+document.getElementById('wrb-cancel-btn')?.addEventListener('click', () => closeModal('ws-resource-bind-modal'));
+
+document.getElementById('wrb-sel-add-btn')?.addEventListener('click', () => {
+  const grpVal = document.getElementById('wrb-sel-group')?.value || 'all';
+  const owner_group = grpVal && grpVal !== 'all' ? grpVal : null;
+  const required_tags = splitCsv(document.getElementById('wrb-sel-tags')?.value);
+  const alias_prefix = document.getElementById('wrb-sel-prefix')?.value.trim() || null;
+  const kinds = [...document.querySelectorAll('.wrb-sel-kind-cb:checked')].map(cb => cb.value);
+
+  if (!owner_group && !required_tags.length && !kinds.length) {
+    toast('请至少指定一个分组、环境标签或资产类型', true);
+    return;
+  }
+
+  const normRuleKey = rule =>
+    JSON.stringify({
+      g: rule.owner_group || '',
+      t: [...(rule.required_tags || [])].map(s => s.toLowerCase()).sort(),
+      k: [...(rule.kinds || [])].sort(),
+      p: rule.alias_prefix || '',
+    });
+  const candidateRule = {
+    mode: 'RESOURCE_SELECTOR',
+    owner_group,
+    required_tags,
+    kinds,
+    alias_prefix,
+  };
+  const candKey = normRuleKey(candidateRule);
+  const dupExists = state.bindModalCtx.bindings.some(
+    b => b?.target?.mode === 'RESOURCE_SELECTOR' && normRuleKey(b.target) === candKey
+  );
+  if (dupExists) {
+    toast('已存在相同的分组/环境标签规则', true);
+    return;
+  }
+
+  state.bindModalCtx.bindings.push({
+    target: candidateRule,
+  });
+  renderWrbSelectors();
+  scheduleBindModalPreview();
+});
+
+document.getElementById('wrb-sel-list')?.addEventListener('click', e => {
+  const btn = e.target.closest('[data-wrb-del-idx]');
+  if (!btn) return;
+  const idx = Number(btn.dataset.wrbDelIdx);
+  if (Number.isInteger(idx) && idx >= 0) {
+    state.bindModalCtx.bindings.splice(idx, 1);
+    renderWrbSelectors();
+    renderWrbDirectLists();
+    scheduleBindModalPreview();
+  }
+});
+
+document.getElementById('wrb-dir-res-q')?.addEventListener('input', renderWrbDirectLists);
+document.getElementById('wrb-dir-cred-q')?.addEventListener('input', renderWrbDirectLists);
+
+document.getElementById('wrb-dir-res-list')?.addEventListener('change', e => {
+  const cb = e.target.closest('.wrb-dir-res-cb');
+  if (!cb) return;
+  const resId = cb.dataset.resId;
+  const bindings = state.bindModalCtx.bindings;
+  const idx = bindings.findIndex(
+    b => b?.target?.mode === 'DIRECT_RESOURCE' && b.target.resource_id === resId
+  );
+  if (cb.checked && idx < 0) {
+    bindings.push({
+      target: {
+        mode: 'DIRECT_RESOURCE',
+        resource_id: resId,
+        alias_override: null,
+        env_aliases: {},
+      },
+    });
+  } else if (!cb.checked && idx >= 0) {
+    bindings.splice(idx, 1);
+  }
+  renderWrbSelectors();
+  renderWrbDirectLists();
+  scheduleBindModalPreview();
+});
+
+document.getElementById('wrb-dir-res-list')?.addEventListener('input', e => {
+  const aliasInp = e.target.closest('.wrb-res-alias-inp');
+  if (aliasInp) {
+    const idx = Number(aliasInp.dataset.wrbResAlias);
+    const b = state.bindModalCtx.bindings[idx];
+    if (b?.target?.mode === 'DIRECT_RESOURCE') {
+      b.target.alias_override = aliasInp.value.trim() || null;
+      scheduleBindModalPreview();
+    }
+    return;
+  }
+  const envInp = e.target.closest('.wrb-res-env-inp');
+  if (envInp) {
+    const idx = Number(envInp.dataset.wrbResEnv);
+    const b = state.bindModalCtx.bindings[idx];
+    if (b?.target?.mode === 'DIRECT_RESOURCE') {
+      const parsed = inspectEnvAliasesText(envInp.value);
+      b.target.env_aliases = parsed.map;
+      b._invalidEnvAliases = parsed.invalidParts;
+      scheduleBindModalPreview();
+    }
+  }
+});
+
+document.getElementById('wrb-dir-cred-list')?.addEventListener('change', e => {
+  const cb = e.target.closest('.wrb-dir-cred-cb');
+  if (!cb) return;
+  const credId = cb.dataset.credId;
+  const bindings = state.bindModalCtx.bindings;
+  const idx = bindings.findIndex(
+    b => b?.target?.mode === 'DIRECT_CREDENTIAL' && b.target.credential_id === credId
+  );
+  if (cb.checked && idx < 0) {
+    const cred = state.credentials.find(c => c.credential_id === credId);
+    const existingAliases = new Set(
+      bindings
+        .filter(b => b?.target?.mode === 'DIRECT_CREDENTIAL')
+        .map(b => String(b.target.alias || '').trim().toLowerCase())
+    );
+    let baseAlias =
+      String(cred?.name || credId)
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 20) || 'cred';
+    if (!/^[a-z]/.test(baseAlias)) {
+      baseAlias = `cred_${baseAlias}`.slice(0, 20);
+    }
+    let uniqueAlias = baseAlias;
+    let suffix = 2;
+    while (existingAliases.has(uniqueAlias)) {
+      uniqueAlias = `${baseAlias.slice(0, 20)}_${suffix++}`;
+    }
+    bindings.push({
+      target: {
+        mode: 'DIRECT_CREDENTIAL',
+        credential_id: credId,
+        alias: uniqueAlias,
+        env_aliases: {},
+      },
+    });
+  } else if (!cb.checked && idx >= 0) {
+    bindings.splice(idx, 1);
+  }
+  renderWrbSelectors();
+  renderWrbDirectLists();
+  scheduleBindModalPreview();
+});
+
+document.getElementById('wrb-dir-cred-list')?.addEventListener('input', e => {
+  const aliasInp = e.target.closest('.wrb-cred-alias-inp');
+  if (aliasInp) {
+    const idx = Number(aliasInp.dataset.wrbCredAlias);
+    const b = state.bindModalCtx.bindings[idx];
+    if (b?.target?.mode === 'DIRECT_CREDENTIAL') {
+      b.target.alias = aliasInp.value.trim();
+      scheduleBindModalPreview();
+    }
+    return;
+  }
+  const envInp = e.target.closest('.wrb-cred-env-inp');
+  if (envInp) {
+    const idx = Number(envInp.dataset.wrbCredEnv);
+    const b = state.bindModalCtx.bindings[idx];
+    if (b?.target?.mode === 'DIRECT_CREDENTIAL') {
+      const parsed = inspectEnvAliasesText(envInp.value);
+      b.target.env_aliases = parsed.map;
+      b._invalidEnvAliases = parsed.invalidParts;
+      scheduleBindModalPreview();
+    }
+  }
+});
+
+document.getElementById('wrb-save-btn')?.addEventListener('click', async () => {
+  const modalEl = document.getElementById('ws-resource-bind-modal');
+  const saveBtn = document.getElementById('wrb-save-btn');
+  if (_wrbPreviewTimer) {
+    clearTimeout(_wrbPreviewTimer);
+    _wrbPreviewTimer = null;
+    await refreshBindModalPreviewNow();
+  }
+  if (!modalEl || modalEl.classList.contains('hidden')) return;
+  const ctx = state.bindModalCtx;
+  if (ctx.bindings.some(b => (b._invalidEnvAliases?.length || 0) > 0)) {
+    toast('存在格式错误的环境变量别名（应为 ENV_VAR=SOURCE_FIELD）', true);
+    return;
+  }
+  if (!ctx.preview || (ctx.preview?.conflicts?.length || 0) > 0 || ctx.error) {
+    toast('当前挂载配置存在冲突或尚未完成校验，请先解决后再保存', true);
+    return;
+  }
+  for (const b of ctx.bindings) {
+    if (b?.target?.mode === 'DIRECT_CREDENTIAL' && !String(b.target.alias || '').trim()) {
+      toast('每份直接挂载的独立凭据均需填写工作区别名', true);
+      switchWrbTab('direct');
+      return;
+    }
+  }
+  const normalized = ctx.bindings.map(normalizeBindingForRequest);
+  if (ctx.mode === 'draft') {
+    state.cwResourceBindings = normalized;
+    renderCwResSummary();
+    closeModal('ws-resource-bind-modal');
+    toast(`已暂存工作区基础数据挂载规则（${normalized.length} 条）`);
+    return;
+  }
+  if (!ctx.wsId) return;
+  if (saveBtn) saveBtn.disabled = true;
+  try {
+    const view = await api.putWorkspaceResources(ctx.wsId, normalized);
+    state.wsResourcesById[ctx.wsId] = view;
+    syncWorkspaceResourceDigestsInState(ctx.wsId, view);
+    closeModal('ws-resource-bind-modal');
+    toast(
+      view.dispatched
+        ? `已保存并立即下发同步至节点`
+        : view.pending_sync
+          ? `已保存挂载配置，工作区已标记为待同步`
+          : `已保存工作区挂载配置`
+    );
+    if (state.openWsId === ctx.wsId) renderWsDetail({ preserveForm: true });
+    if (state.patchWsId === ctx.wsId) renderPatchResSummary(ctx.wsId);
+    if (state.liveConsole?.wsId === ctx.wsId) renderWorkspaceConsolePendingBanner();
+    await refreshData();
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    if (saveBtn) saveBtn.disabled = false;
+  }
+});
+
+wireCredPicker('cw-ext-cred-pick', 'cw-ext-cred');
+wireCredPicker('cw-pds-cred-pick', 'cw-pds-cred');
+wireCredPicker('pm-pds-cred-pick', 'pm-pds-cred');

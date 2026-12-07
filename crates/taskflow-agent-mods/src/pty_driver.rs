@@ -919,6 +919,8 @@ fn build_pty_command(
         "TASKFLOW_DATA_DIR",
         "TASKFLOW_DATA_REPO_URL",
         "TASKFLOW_DATA_BRANCH",
+        "TASKFLOW_RESOURCES_FILE",
+        "TASKFLOW_SSH_CONFIG",
     ] {
         if !env.contains_key(key) {
             cmd.env_remove(key);
@@ -952,6 +954,8 @@ pub fn build_tokio_shell_command(
         "TASKFLOW_DATA_DIR",
         "TASKFLOW_DATA_REPO_URL",
         "TASKFLOW_DATA_BRANCH",
+        "TASKFLOW_RESOURCES_FILE",
+        "TASKFLOW_SSH_CONFIG",
     ] {
         if !env.contains_key(key) {
             cmd.env_remove(key);

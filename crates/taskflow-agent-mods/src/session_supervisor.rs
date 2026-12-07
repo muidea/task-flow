@@ -11,9 +11,12 @@ use crate::{
         WorkspaceActivateMsg, WorkspaceExecuteItemMsg, WorkspaceFencedEvent, WorkspaceInputMsg,
         WorkspacePushDataRepoMsg, WorkspaceQuiesceMsg, WorkspaceRuntimeQueryMsg,
         WorkspaceStreamSubscribeMsg, WorkspaceStreamSubscription, WorkspaceSyncFilesMsg,
-        reply_result,
+        WorkspaceSyncResourcesMsg, reply_result,
     },
     pty_driver::{ProcessHandle, RawProcessOutput, SpawnProcessSpec, build_tokio_shell_command},
+    runtime_resources::{
+        RedactorStreamState, SecretRedactor, materialize_runtime_resources, wipe_runtime_resources,
+    },
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use modorch::{prelude::*, *};
@@ -35,15 +38,16 @@ use taskflow_proto::{
     IpcOutboundMessage, OutputChunk, OutputStreamChannel, PendingInteraction, ProcessDataAnchor,
     ProcessDataStoreConfig, PushDataRepoRequest, PushDataRepoResponse, QuiesceWorkspaceResponse,
     ReportWorkspaceStatusRequest, SessionMode, SessionUpdateKind, SessionUpdateRecord,
-    SubmitProposalsRequest, SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, TaskFlowError,
-    TaskFlowResult, TaskItem, TaskItemStatus, WorkTask, WorkspaceAction, WorkspaceInputAck,
-    WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceRecoveryContextResponse,
-    WorkspaceRetentionPolicy, WorkspaceRuntimeStateFile, WorkspaceStatus,
-    sanitize_git_url_for_display, sanitize_session_key,
+    SubmitProposalsRequest, SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse,
+    SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse, TaskFlowError, TaskFlowResult,
+    TaskItem, TaskItemStatus, WorkTask, WorkspaceAction, WorkspaceInputAck, WorkspaceInputCommand,
+    WorkspaceInputPayload, WorkspaceRecoveryContextResponse, WorkspaceRetentionPolicy,
+    WorkspaceRuntimeStateFile, WorkspaceStatus, sanitize_git_url_for_display, sanitize_session_key,
     topics::{
         AGENT_HEARTBEAT_TRIGGER, AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_PROFILES_SNAPSHOT,
         AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE, AGENT_WORKSPACE_FENCED,
-        AGENT_WORKSPACE_ITEM_EXECUTE, AGENT_WORKSPACE_QUIESCE, AGENT_WORKSPACES_SNAPSHOT,
+        AGENT_WORKSPACE_ITEM_EXECUTE, AGENT_WORKSPACE_QUIESCE, AGENT_WORKSPACE_SYNC_RESOURCES,
+        AGENT_WORKSPACES_SNAPSHOT,
     },
 };
 use tokio::sync::{Mutex, RwLock, broadcast, oneshot};
@@ -139,6 +143,9 @@ pub struct OutputRingBuffer {
     stdout_tail: Vec<u8>,
     stderr_tail: Vec<u8>,
     tx: broadcast::Sender<ConsoleStreamEvent>,
+    redactor: Arc<SecretRedactor>,
+    stdout_redact: RedactorStreamState,
+    stderr_redact: RedactorStreamState,
 }
 
 impl OutputRingBuffer {
@@ -154,32 +161,38 @@ impl OutputRingBuffer {
             stdout_tail: Vec::new(),
             stderr_tail: Vec::new(),
             tx,
+            redactor: Arc::new(SecretRedactor::empty()),
+            stdout_redact: RedactorStreamState::default(),
+            stderr_redact: RedactorStreamState::default(),
         }
     }
 
-    pub fn push_raw_bytes(
+    pub fn set_redactor(&mut self, redactor: Arc<SecretRedactor>) {
+        self.redactor = redactor;
+    }
+
+    pub fn redactor(&self) -> Arc<SecretRedactor> {
+        self.redactor.clone()
+    }
+
+    pub fn flush_redaction(&mut self, task_id: &str, item_id: &str) {
+        let out_rem = self.stdout_redact.flush(&self.redactor);
+        if !out_rem.is_empty() {
+            self.emit_output_chunk(OutputStreamChannel::Stdout, task_id, item_id, out_rem);
+        }
+        let err_rem = self.stderr_redact.flush(&self.redactor);
+        if !err_rem.is_empty() {
+            self.emit_output_chunk(OutputStreamChannel::Stderr, task_id, item_id, err_rem);
+        }
+    }
+
+    fn emit_output_chunk(
         &mut self,
         channel: OutputStreamChannel,
         task_id: &str,
         item_id: &str,
-        raw: &[u8],
-    ) -> Option<OutputChunk> {
-        let tail = match channel {
-            OutputStreamChannel::Stdout => &mut self.stdout_tail,
-            OutputStreamChannel::Stderr => &mut self.stderr_tail,
-            OutputStreamChannel::SystemEvent => {
-                let text = String::from_utf8_lossy(raw).to_string();
-                let seq = self.alloc_seq();
-                self.push_system_event(seq, text);
-                return None;
-            }
-        };
-
-        tail.extend_from_slice(raw);
-        let text = drain_valid_utf8_prefix(tail);
-        if text.is_empty() {
-            return None;
-        }
+        text: String,
+    ) -> OutputChunk {
         let seq = self.alloc_seq();
         let chunk = OutputChunk {
             seq,
@@ -195,16 +208,56 @@ impl OutputRingBuffer {
             chunk: chunk.clone(),
         };
         self.push_retained_event(seq, byte_len, ev);
-        Some(chunk)
+        chunk
+    }
+
+    pub fn push_raw_bytes(
+        &mut self,
+        channel: OutputStreamChannel,
+        task_id: &str,
+        item_id: &str,
+        raw: &[u8],
+    ) -> Option<OutputChunk> {
+        let raw_text = match channel {
+            OutputStreamChannel::Stdout => {
+                self.stdout_tail.extend_from_slice(raw);
+                drain_valid_utf8_prefix(&mut self.stdout_tail)
+            }
+            OutputStreamChannel::Stderr => {
+                self.stderr_tail.extend_from_slice(raw);
+                drain_valid_utf8_prefix(&mut self.stderr_tail)
+            }
+            OutputStreamChannel::SystemEvent => {
+                let text = self.redactor.redact_str(&String::from_utf8_lossy(raw));
+                let seq = self.alloc_seq();
+                self.push_system_event(seq, text);
+                return None;
+            }
+        };
+
+        if raw_text.is_empty() {
+            return None;
+        }
+        let redacted = match channel {
+            OutputStreamChannel::Stdout => self.stdout_redact.push_chunk(&self.redactor, &raw_text),
+            OutputStreamChannel::Stderr => self.stderr_redact.push_chunk(&self.redactor, &raw_text),
+            OutputStreamChannel::SystemEvent => unreachable!(),
+        };
+        if redacted.is_empty() {
+            return None;
+        }
+        Some(self.emit_output_chunk(channel, task_id, item_id, redacted))
     }
 
     pub fn push_system_note(&mut self, message: impl Into<String>) -> u64 {
         let seq = self.alloc_seq();
-        self.push_system_event(seq, message.into());
+        let msg = self.redactor.redact_str(&message.into());
+        self.push_system_event(seq, msg);
         seq
     }
 
     pub fn push_session_update(&mut self, mut update: SessionUpdateRecord) -> u64 {
+        self.redactor.redact_json_value(&mut update.payload);
         let seq = self.alloc_seq();
         update.seq = seq;
         let payload_len = serde_json::to_string(&update.payload)
@@ -217,11 +270,12 @@ impl OutputRingBuffer {
     }
 
     fn push_system_event(&mut self, seq: u64, message: String) {
-        let byte_len = message.len() + 64;
+        let redacted = self.redactor.redact_str(&message);
+        let byte_len = redacted.len() + 64;
         let ev = ConsoleStreamEvent::SystemEvent {
             seq,
             workspace_id: self.workspace_id.clone(),
-            message,
+            message: redacted,
             timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         };
         self.push_retained_event(seq, byte_len, ev);
@@ -354,6 +408,7 @@ struct PersistentAcpSession {
     session_key: String,
     acp_session_id: String,
     profile_id: String,
+    resource_digest: Option<String>,
     client: Arc<AcpProcessClient>,
     available_modes: Vec<String>,
     turn_count: u32,
@@ -420,6 +475,8 @@ pub struct HostedWorkspaceRuntime {
     pub data_repo_dirty_count: u32,
     pub data_disk_used_mb: u64,
     pub synced_commit_sha: Option<String>,
+    pub synced_resource_digest: Option<String>,
+    pub resource_env_vars: BTreeMap<String, String>,
     pub context_revision: i64,
     pub status: WorkspaceStatus,
     pub active_task: Option<WorkTask>,
@@ -436,6 +493,7 @@ pub struct HostedWorkspaceRuntime {
     pub attempt_counter: u32,
     pub last_activity_at: String,
     pub ring: Arc<StdMutex<OutputRingBuffer>>,
+    pending_redactor: Option<Arc<SecretRedactor>>,
     dedup_keys: VecDeque<(String, String)>,
     active_run: Option<ActiveItemRun>,
     sessions: HashMap<String, PersistentAcpSession>,
@@ -447,6 +505,20 @@ pub struct HostedWorkspaceRuntime {
 impl HostedWorkspaceRuntime {
     fn has_active_execution(&self) -> bool {
         self.active_run.is_some() || self.active_acp_turn.is_some()
+    }
+
+    fn apply_pending_redactor_if_idle(&mut self) {
+        if !self.has_active_execution()
+            && let Some(next_redactor) = self.pending_redactor.take()
+        {
+            self.ring
+                .lock()
+                .unwrap()
+                .set_redactor(next_redactor.clone());
+            for sess in self.sessions.values() {
+                sess.client.set_redactor(next_redactor.clone());
+            }
+        }
     }
 
     fn is_busy_for_upgrade(&self) -> bool {
@@ -514,6 +586,7 @@ impl HostedWorkspaceRuntime {
             data_repo_dirty_count: self.data_repo_dirty_count,
             data_disk_used_mb: self.data_disk_used_mb,
             synced_commit_sha: self.synced_commit_sha.clone(),
+            local_resource_digest: self.synced_resource_digest.clone(),
         }
     }
 
@@ -531,7 +604,11 @@ impl HostedWorkspaceRuntime {
             exec_command: self.active_item.as_ref().map(|i| i.exec_command.clone()),
             pid: self.active_run.as_ref().and_then(|r| r.process.pid),
             work_dir: self.work_dir.clone(),
-            process_data_store: self.process_data_store.clone(),
+            process_data_store: self.process_data_store.as_ref().map(|pds| {
+                let mut safe = pds.clone();
+                safe.credential_ref = None;
+                safe
+            }),
             status: self.status,
             saved_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         }
@@ -732,7 +809,8 @@ impl Module for SessionSupervisorModule {
                 SubscriptionSpec::new(1209, target.clone(), AGENT_PROFILES_SNAPSHOT),
                 SubscriptionSpec::new(1210, target.clone(), AGENT_PREPARE_UPGRADE_QUIESCE),
                 SubscriptionSpec::new(1211, target.clone(), AGENT_WORKSPACE_SYNC_FILES),
-                SubscriptionSpec::new(1212, target, AGENT_WORKSPACE_DATA_PUSH),
+                SubscriptionSpec::new(1212, target.clone(), AGENT_WORKSPACE_DATA_PUSH),
+                SubscriptionSpec::new(1213, target, AGENT_WORKSPACE_SYNC_RESOURCES),
             ],
         }))
     }
@@ -1014,6 +1092,11 @@ impl SerialHandler for SessionSupervisorHandler {
                 let res = handle_push_data_repo(&self.workspaces, &git_lease, &msg.0).await;
                 reply_result(res)
             }
+            AGENT_WORKSPACE_SYNC_RESOURCES => {
+                let msg = message.payload::<WorkspaceSyncResourcesMsg>()?;
+                let res = handle_sync_workspace_resources(&self.workspaces, &msg.0).await;
+                reply_result(res)
+            }
             other => Err(FrameworkError::Unroutable(other.to_string())),
         }
     }
@@ -1067,6 +1150,15 @@ async fn activate_workspace_session(
     }
 
     let checkout = git_lease.activate_workspace(req).await?;
+    wipe_runtime_resources(&checkout.workspace_dir);
+    let materialized_on_activate = if let Some(ref payload) = req.resolved_resources {
+        Some(materialize_runtime_resources(
+            &checkout.workspace_dir,
+            payload,
+        )?)
+    } else {
+        None
+    };
 
     let mut active_data_dir: Option<PathBuf> = None;
     let mut data_repo_branch: Option<String> = None;
@@ -1137,6 +1229,13 @@ async fn activate_workspace_session(
         data_repo_dirty_count,
         data_disk_used_mb,
         synced_commit_sha: Some(checkout.checked_out_sha.clone()),
+        synced_resource_digest: materialized_on_activate
+            .as_ref()
+            .and_then(|m| m.synced_digest.clone()),
+        resource_env_vars: materialized_on_activate
+            .as_ref()
+            .map(|m| m.env_vars.clone())
+            .unwrap_or_default(),
         context_revision: checkout.context_file.context_revision,
         status: initial_status,
         active_task: req.runtime_spec.active_task.clone(),
@@ -1166,10 +1265,14 @@ async fn activate_workspace_session(
         local_head_sha: Some(checkout.checked_out_sha.clone()),
         attempt_counter: 0,
         last_activity_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-        ring: Arc::new(StdMutex::new(OutputRingBuffer::new(
-            &req.workspace_id,
-            DEFAULT_RING_CAPACITY_BYTES,
-        ))),
+        ring: Arc::new(StdMutex::new({
+            let mut r = OutputRingBuffer::new(&req.workspace_id, DEFAULT_RING_CAPACITY_BYTES);
+            if let Some(ref mat) = materialized_on_activate {
+                r.set_redactor(mat.redactor.clone());
+            }
+            r
+        })),
+        pending_redactor: None,
         dedup_keys: VecDeque::new(),
         active_run: None,
         sessions: HashMap::new(),
@@ -1305,6 +1408,76 @@ async fn inject_workspace_directory_env(
         env.remove("TASKFLOW_DATA_BRANCH");
     }
     Ok(())
+}
+
+async fn handle_sync_workspace_resources(
+    workspaces: &WorkspaceMap,
+    req: &SyncWorkspaceResourcesRequest,
+) -> TaskFlowResult<SyncWorkspaceResourcesResponse> {
+    let rt = workspaces
+        .read()
+        .await
+        .get(&req.workspace_id)
+        .cloned()
+        .ok_or_else(|| {
+            TaskFlowError::NotFound(format!(
+                "workspace {} is not hosted on node",
+                req.workspace_id
+            ))
+        })?;
+
+    let ws_dir = {
+        let g = rt.lock().await;
+        if g.epoch != req.epoch || g.instance_token != req.instance_token {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {} epoch/token fenced on resources/sync",
+                req.workspace_id
+            )));
+        }
+        g.workspace_dir.clone()
+    };
+
+    let mat = materialize_runtime_resources(&ws_dir, &req.payload)?;
+    let rule_count = mat.redactor.rule_count();
+    let stale_sessions: Vec<PersistentAcpSession> = {
+        let mut g = rt.lock().await;
+        if g.epoch != req.epoch || g.instance_token != req.instance_token {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {} epoch/token fenced after materializing resources",
+                req.workspace_id
+            )));
+        }
+        g.resource_env_vars = mat.env_vars;
+        g.synced_resource_digest = mat.synced_digest.clone();
+        if g.active_run.is_some() || g.active_acp_turn.is_some() {
+            let merged = Arc::new({
+                let old = g.ring.lock().unwrap().redactor();
+                old.merge(&mat.redactor)
+            });
+            g.ring.lock().unwrap().set_redactor(merged.clone());
+            for sess in g.sessions.values() {
+                sess.client.set_redactor(merged.clone());
+            }
+            g.pending_redactor = Some(mat.redactor);
+            Vec::new()
+        } else {
+            g.pending_redactor = None;
+            g.ring.lock().unwrap().set_redactor(mat.redactor);
+            g.session_summaries.clear();
+            g.sessions.drain().map(|(_, s)| s).collect()
+        }
+    };
+    for sess in stale_sessions {
+        sess.client.terminate().await;
+    }
+
+    Ok(SyncWorkspaceResourcesResponse {
+        workspace_id: req.workspace_id.clone(),
+        epoch: req.epoch,
+        synced_resource_digest: mat.synced_digest,
+        materialized_files: mat.materialized_files,
+        redactor_rule_count: rule_count,
+    })
 }
 
 async fn handle_sync_workspace_files(
@@ -1516,7 +1689,10 @@ async fn spawn_item_into_runtime(
 
     let ws_tmp_dir = guard.workspace_dir.join("tmp");
 
-    let mut env = item.env_overrides.clone();
+    let mut env = guard.resource_env_vars.clone();
+    for (k, v) in &item.env_overrides {
+        env.insert(k.clone(), v.clone());
+    }
     env.insert("TASKFLOW_WORKSPACE_ID".into(), guard.workspace_id.clone());
     env.insert("TASKFLOW_TASK_ID".into(), task.task_id.clone());
     env.insert("TASKFLOW_ITEM_ID".into(), item.item_id.clone());
@@ -1688,6 +1864,7 @@ async fn spawn_item_into_runtime(
                         tokio::time::sleep(Duration::from_millis(200)).await;
                     }
                     process.terminate_tree().await;
+                    ring.lock().unwrap().flush_redaction(&task.task_id, &item.item_id);
                     exit_code = None;
                     break;
                 }
@@ -1714,6 +1891,7 @@ async fn spawn_item_into_runtime(
                         }
                     }
                     process.terminate_tree().await;
+                    ring.lock().unwrap().flush_redaction(&task.task_id, &item.item_id);
                     exit_code = None;
                     break;
                 }
@@ -1732,6 +1910,7 @@ async fn spawn_item_into_runtime(
                         }
                         RawProcessOutput::Exited(code) => {
                             drain_pending_process_output(&mut out_rx, &ring, &task.task_id, &item.item_id);
+                            ring.lock().unwrap().flush_redaction(&task.task_id, &item.item_id);
                             exit_code = code;
                             break;
                         }
@@ -1795,6 +1974,7 @@ async fn spawn_item_into_runtime(
         if matches!(stopped_reason, Some(StopReason::Fenced)) {
             let mut g = rt_clone.lock().await;
             g.active_run.take();
+            g.apply_pending_redactor_if_idle();
             let _ = finished_tx.send(());
             drop(g);
             let _ = ws_map.write().await.remove(&ws_id);
@@ -1806,8 +1986,10 @@ async fn spawn_item_into_runtime(
             Some(StopReason::Quiesce) | Some(StopReason::PauseAndUnbind)
         );
         if is_quiescing {
+            let redactor = ring.lock().unwrap().redactor();
             let mut g = rt_clone.lock().await;
-            if let Some(ref patch) = file_patch {
+            if let Some(mut patch) = file_patch {
+                redactor.redact_json_value(&mut patch);
                 if let Some(fp) = patch.get("shared_facts") {
                     merge_value_inplace(&mut g.shared_facts_pending, fp);
                 }
@@ -1817,6 +1999,7 @@ async fn spawn_item_into_runtime(
                 }
             }
             g.active_run.take();
+            g.apply_pending_redactor_if_idle();
             let _ = finished_tx.send(());
             return Ok(());
         }
@@ -1824,14 +2007,21 @@ async fn spawn_item_into_runtime(
         // Normal child exit path.
         let ok_exit = exit_code == Some(0);
         let ipc_outcome = rt_clone.lock().await.last_ipc_outcome.take();
-        let outcome_val = file_patch
+        let redactor = ring.lock().unwrap().redactor();
+        let mut outcome_val = file_patch
             .as_ref()
             .map(|p| p.get("outcome").cloned().unwrap_or_else(|| p.clone()))
             .or(ipc_outcome);
-        let facts_patch = file_patch
+        if let Some(ref mut ov) = outcome_val {
+            redactor.redact_json_value(ov);
+        }
+        let mut facts_patch = file_patch
             .as_ref()
             .and_then(|p| p.get("shared_facts"))
             .cloned();
+        if let Some(ref mut fp) = facts_patch {
+            redactor.redact_json_value(fp);
+        }
 
         let (item_status, final_pct, item_err) = if ok_exit {
             (TaskItemStatus::Completed, 100u8, None)
@@ -1866,6 +2056,7 @@ async fn spawn_item_into_runtime(
         let checkpoint_res = {
             let mut g = rt_clone.lock().await;
             g.active_run.take();
+            g.apply_pending_redactor_if_idle();
             g.live_progress_pct = final_pct;
             g.pending_interaction = None;
             g.items_runtime_summary
@@ -2109,10 +2300,13 @@ async fn handle_ipc_inbound(
                 });
         }
         IpcInboundMessage::OutcomePatch {
-            shared_facts,
-            outcome,
+            mut shared_facts,
+            mut outcome,
         } => {
             let mut g = rt.lock().await;
+            let redactor = g.ring.lock().unwrap().redactor();
+            redactor.redact_json_value(&mut shared_facts);
+            redactor.redact_json_value(&mut outcome);
             merge_value_inplace(&mut g.shared_facts_pending, &shared_facts);
             if !outcome.is_null() {
                 g.last_ipc_outcome = Some(outcome.clone());
@@ -2131,6 +2325,8 @@ async fn handle_ipc_inbound(
             timeout_policy,
         } => {
             let mut g = rt.lock().await;
+            let redactor = g.ring.lock().unwrap().redactor();
+            let prompt_message = redactor.redact_str(&prompt_message);
             let policy = timeout_policy.unwrap_or_else(|| g.default_input_timeout.clone());
             let now = Utc::now();
             let deadline_at = compute_deadline_at(now, &policy);
@@ -2194,6 +2390,8 @@ async fn handle_ipc_inbound(
             proposed_items,
         } => {
             let mut g = rt.lock().await;
+            let redactor = g.ring.lock().unwrap().redactor();
+            let prompt_message = redactor.redact_str(&prompt_message);
             let now = Utc::now();
             let policy = g.default_input_timeout.clone();
             let deadline_at = compute_deadline_at(now, &policy);
@@ -2697,11 +2895,19 @@ async fn quiesce_workspace_inner(
     for sess in acp_sessions_to_close {
         sess.client.terminate().await;
     }
+    wipe_runtime_resources(&ws_dir_for_ckpt);
+    {
+        let mut g = rt.lock().await;
+        g.synced_resource_digest = None;
+        g.resource_env_vars.clear();
+    }
 
     let facts = {
         let mut g = rt.lock().await;
         if let Some(ref ppath) = patch_path {
-            if let Some(patch) = read_json_if_exists(ppath).await {
+            if let Some(mut patch) = read_json_if_exists(ppath).await {
+                let redactor = g.ring.lock().unwrap().redactor();
+                redactor.redact_json_value(&mut patch);
                 if let Some(fp) = patch.get("shared_facts") {
                     merge_value_inplace(&mut g.shared_facts_pending, fp);
                 }
@@ -2955,6 +3161,7 @@ async fn fence_kill_workspace(
         workspaces.write().await.remove(workspace_id);
         stop_active_run(&mut g, StopReason::Fenced).await;
         drop(g);
+        wipe_runtime_resources(&ws_dir);
         remove_runtime_state_file(&ws_dir).await;
         tracing::warn!(workspace_id = %workspace_id, "fenced and killed local workspace process tree");
     }
@@ -3421,6 +3628,8 @@ async fn recover_workspace_after_restart(
     let mut recovered_context_revision: Option<i64> = None;
     let mut recovered_active_task: Option<WorkTask> = None;
     let mut recovered_active_item: Option<TaskItem> = None;
+    let mut recovered_process_data_store: Option<ProcessDataStoreConfig> = None;
+    let mut recovered_resources: Option<taskflow_proto::ResolvedWorkspaceResourcesPayload> = None;
 
     match fetch_recovery_context_with_retry(http, config, &rec.workspace_id).await {
         RecoveryContextFetch::NotFound => {
@@ -3428,6 +3637,7 @@ async fn recover_workspace_after_restart(
                 workspace_id = %rec.workspace_id,
                 "discarding recovery: workspace no longer exists on control"
             );
+            wipe_runtime_resources(ws_dir);
             remove_runtime_state_file(ws_dir).await;
             return;
         }
@@ -3443,6 +3653,7 @@ async fn recover_workspace_after_restart(
                     assigned = ?ctx_resp.assigned_node_id,
                     "discarding stale runtime_state.json recovery after fencing/reassignment"
                 );
+                wipe_runtime_resources(ws_dir);
                 remove_runtime_state_file(ws_dir).await;
                 return;
             }
@@ -3458,6 +3669,7 @@ async fn recover_workspace_after_restart(
                     control_status = ?ctx_resp.status,
                     "discarding recovery: workspace is already in non-active control status"
                 );
+                wipe_runtime_resources(ws_dir);
                 remove_runtime_state_file(ws_dir).await;
                 return;
             }
@@ -3471,6 +3683,8 @@ async fn recover_workspace_after_restart(
             recovered_context_revision = Some(ctx_resp.context_revision);
             recovered_active_task = ctx_resp.active_task;
             recovered_active_item = ctx_resp.active_item;
+            recovered_process_data_store = ctx_resp.process_data_store;
+            recovered_resources = ctx_resp.resolved_resources;
         }
         RecoveryContextFetch::Unreachable => {}
     }
@@ -3488,6 +3702,7 @@ async fn recover_workspace_after_restart(
                     control_head = %exp_head,
                     "discarding warm reattach due to git HEAD mismatch; falling back to lazy reactivation"
                 );
+                wipe_runtime_resources(ws_dir);
                 remove_runtime_state_file(ws_dir).await;
                 return;
             }
@@ -3575,15 +3790,37 @@ async fn recover_workspace_after_restart(
             (String::new(), None, 0, 0)
         };
 
-    let restored_pds = rec.process_data_store.clone().or_else(|| {
-        recovered_data_anchor.map(|a| ProcessDataStoreConfig {
-            enabled: true,
-            git_repo_url: a.git_repo_url.clone(),
-            base_ref: a.data_repo_branch.clone(),
-            work_branch: Some(a.data_repo_branch.clone()),
-            ..Default::default()
-        })
-    });
+    let restored_pds = recovered_process_data_store
+        .or_else(|| rec.process_data_store.clone())
+        .or_else(|| {
+            recovered_data_anchor.map(|a| ProcessDataStoreConfig {
+                enabled: true,
+                git_repo_url: a.git_repo_url.clone(),
+                base_ref: a.data_repo_branch.clone(),
+                work_branch: Some(a.data_repo_branch.clone()),
+                ..Default::default()
+            })
+        });
+
+    wipe_runtime_resources(ws_dir);
+    let (rec_synced_digest, rec_env_vars) = if let Some(ref payload) = recovered_resources {
+        match materialize_runtime_resources(ws_dir, payload) {
+            Ok(mat) => {
+                ring.lock().unwrap().set_redactor(mat.redactor);
+                (mat.synced_digest, mat.env_vars)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id = %rec.workspace_id,
+                    error = %err,
+                    "failed materializing runtime resources during restart recovery"
+                );
+                (None, BTreeMap::new())
+            }
+        }
+    } else {
+        (None, BTreeMap::new())
+    };
 
     let rt = Arc::new(Mutex::new(HostedWorkspaceRuntime {
         workspace_id: rec.workspace_id.clone(),
@@ -3614,6 +3851,8 @@ async fn recover_workspace_after_restart(
         data_repo_dirty_count: rec_data_dirty,
         data_disk_used_mb: rec_data_disk,
         synced_commit_sha: local_head.clone(),
+        synced_resource_digest: rec_synced_digest,
+        resource_env_vars: rec_env_vars,
         context_revision: recovered_context_revision
             .unwrap_or(0)
             .max(ctx_file.as_ref().map(|c| c.context_revision).unwrap_or(0)),
@@ -3644,6 +3883,7 @@ async fn recover_workspace_after_restart(
         attempt_counter: 0,
         last_activity_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         ring,
+        pending_redactor: None,
         dedup_keys: VecDeque::new(),
         active_run: None,
         sessions: HashMap::new(),
@@ -4078,6 +4318,20 @@ async fn load_session_bootstrap_summary(jsonl_path: &Path) -> Option<String> {
     }
 }
 
+fn set_acp_update_text(payload: &mut Value, text: &str) {
+    if let Some(c) = payload.get_mut("content").and_then(|c| c.as_object_mut())
+        && c.get("text").is_some_and(Value::is_string)
+    {
+        c.insert("text".into(), Value::String(text.to_string()));
+        return;
+    }
+    if let Some(obj) = payload.as_object_mut()
+        && obj.get("text").is_some_and(Value::is_string)
+    {
+        obj.insert("text".into(), Value::String(text.to_string()));
+    }
+}
+
 fn extract_acp_update_text(payload: &Value) -> Option<String> {
     payload
         .get("content")
@@ -4237,7 +4491,7 @@ async fn ensure_persistent_acp_session(
     Arc<Mutex<HashSet<String>>>,
     Option<String>,
 )> {
-    let (active_matches, existing) = {
+    let (active_matches, existing, resource_env_vars, current_resource_digest, current_redactor) = {
         let g = rt.lock().await;
         let matches = g.epoch == expected_epoch
             && g.active_acp_turn
@@ -4246,12 +4500,19 @@ async fn ensure_persistent_acp_session(
         let sess = g.sessions.get(session_key).map(|s| {
             (
                 s.profile_id.clone(),
+                s.resource_digest.clone(),
                 s.client.clone(),
                 s.acp_session_id.clone(),
                 s.allow_always_keys.clone(),
             )
         });
-        (matches, sess)
+        (
+            matches,
+            sess,
+            g.resource_env_vars.clone(),
+            g.synced_resource_digest.clone(),
+            g.ring.lock().unwrap().redactor(),
+        )
     };
     if !active_matches {
         return Err(TaskFlowError::Conflict(
@@ -4259,8 +4520,12 @@ async fn ensure_persistent_acp_session(
         ));
     }
 
-    if let Some((existing_profile, client, acp_sid, allow_keys)) = existing {
-        if existing_profile == profile_id && client.is_alive().await {
+    if let Some((existing_profile, existing_digest, client, acp_sid, allow_keys)) = existing {
+        if existing_profile == profile_id
+            && existing_digest == current_resource_digest
+            && client.is_alive().await
+        {
+            client.set_redactor(current_redactor.clone());
             return Ok((client, acp_sid, allow_keys, None));
         }
         client.terminate().await;
@@ -4286,6 +4551,9 @@ async fn ensure_persistent_acp_session(
         .map_err(|e| TaskFlowError::Internal(format!("create .taskflow/sessions failed: {e}")))?;
 
     let mut env = profile.config.env.clone();
+    for (k, v) in resource_env_vars {
+        env.insert(k, v);
+    }
     for (k, v) in item_env {
         env.insert(k.clone(), v.clone());
     }
@@ -4314,6 +4582,7 @@ async fn ensure_persistent_acp_session(
         )
         .await?,
     );
+    client.set_redactor(current_redactor);
     let _init_info = match client.initialize().await {
         Ok(info) => info,
         Err(e) => {
@@ -4367,6 +4636,7 @@ async fn ensure_persistent_acp_session(
         session_key: session_key.to_string(),
         acp_session_id: acp_session_id.clone(),
         profile_id: profile_id.to_string(),
+        resource_digest: current_resource_digest,
         client: client.clone(),
         available_modes,
         turn_count: prior_turn_count,
@@ -4385,6 +4655,7 @@ async fn ensure_persistent_acp_session(
         if !matches {
             (false, None)
         } else {
+            sess.client.set_redactor(g.ring.lock().unwrap().redactor());
             let prev = g.sessions.insert(session_key.to_string(), sess);
             g.session_summaries.insert(session_key.to_string(), summary);
             (true, prev)
@@ -4425,10 +4696,132 @@ async fn record_turn_completed_update(
         payload,
         timestamp: timestamp.to_string(),
     };
-    let seq = ring.lock().unwrap().push_session_update(done_rec.clone());
+    let seq = {
+        let mut r = ring.lock().unwrap();
+        r.redactor().redact_json_value(&mut done_rec.payload);
+        r.push_session_update(done_rec.clone())
+    };
     done_rec.seq = seq;
     if let Ok(val) = serde_json::to_value(&done_rec) {
         append_session_jsonl(jsonl_path, &val).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn push_redacted_acp_event(
+    ring: &Arc<StdMutex<OutputRingBuffer>>,
+    jsonl_path: &Path,
+    ws_id: &str,
+    task_id: &str,
+    item_id: &str,
+    session_key: &str,
+    turn_index: u32,
+    mut ev: AcpNotificationEvent,
+    msg_redact: &mut RedactorStreamState,
+    thought_redact: &mut RedactorStreamState,
+    assistant_chunks: &mut String,
+) {
+    let redactor = ring.lock().unwrap().redactor();
+    match ev.kind {
+        SessionUpdateKind::AgentMessageChunk => {
+            if let Some(txt) = extract_acp_update_text(&ev.payload) {
+                let redacted_txt = msg_redact.push_chunk(&redactor, &txt);
+                if !txt.is_empty() && redacted_txt.is_empty() {
+                    return;
+                }
+                assistant_chunks.push_str(&redacted_txt);
+                set_acp_update_text(&mut ev.payload, &redacted_txt);
+            }
+            redactor.redact_json_value(&mut ev.payload);
+        }
+        SessionUpdateKind::AgentThoughtChunk => {
+            if let Some(txt) = extract_acp_update_text(&ev.payload) {
+                let redacted_txt = thought_redact.push_chunk(&redactor, &txt);
+                if !txt.is_empty() && redacted_txt.is_empty() {
+                    return;
+                }
+                set_acp_update_text(&mut ev.payload, &redacted_txt);
+            }
+            redactor.redact_json_value(&mut ev.payload);
+        }
+        _ => {
+            redactor.redact_json_value(&mut ev.payload);
+        }
+    }
+    let mut rec = SessionUpdateRecord {
+        seq: 0,
+        workspace_id: ws_id.to_string(),
+        task_id: task_id.to_string(),
+        item_id: item_id.to_string(),
+        session_key: session_key.to_string(),
+        turn_index,
+        kind: ev.kind,
+        payload: ev.payload,
+        timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+    };
+    let seq = ring.lock().unwrap().push_session_update(rec.clone());
+    rec.seq = seq;
+    if let Ok(val) = serde_json::to_value(&rec) {
+        append_session_jsonl(jsonl_path, &val).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn flush_acp_text_redaction(
+    ring: &Arc<StdMutex<OutputRingBuffer>>,
+    jsonl_path: &Path,
+    ws_id: &str,
+    task_id: &str,
+    item_id: &str,
+    session_key: &str,
+    turn_index: u32,
+    msg_redact: &mut RedactorStreamState,
+    thought_redact: &mut RedactorStreamState,
+    assistant_chunks: &mut String,
+) {
+    let redactor = {
+        let mut r = ring.lock().unwrap();
+        r.flush_redaction(task_id, item_id);
+        r.redactor()
+    };
+    let msg_tail = msg_redact.flush(&redactor);
+    if !msg_tail.is_empty() {
+        assistant_chunks.push_str(&msg_tail);
+        let mut rec = SessionUpdateRecord {
+            seq: 0,
+            workspace_id: ws_id.to_string(),
+            task_id: task_id.to_string(),
+            item_id: item_id.to_string(),
+            session_key: session_key.to_string(),
+            turn_index,
+            kind: SessionUpdateKind::AgentMessageChunk,
+            payload: json!({ "content": { "type": "text", "text": msg_tail } }),
+            timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        };
+        let seq = ring.lock().unwrap().push_session_update(rec.clone());
+        rec.seq = seq;
+        if let Ok(val) = serde_json::to_value(&rec) {
+            append_session_jsonl(jsonl_path, &val).await;
+        }
+    }
+    let thought_tail = thought_redact.flush(&redactor);
+    if !thought_tail.is_empty() {
+        let mut rec = SessionUpdateRecord {
+            seq: 0,
+            workspace_id: ws_id.to_string(),
+            task_id: task_id.to_string(),
+            item_id: item_id.to_string(),
+            session_key: session_key.to_string(),
+            turn_index,
+            kind: SessionUpdateKind::AgentThoughtChunk,
+            payload: json!({ "content": { "type": "text", "text": thought_tail } }),
+            timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        };
+        let seq = ring.lock().unwrap().push_session_update(rec.clone());
+        rec.seq = seq;
+        if let Ok(val) = serde_json::to_value(&rec) {
+            append_session_jsonl(jsonl_path, &val).await;
+        }
     }
 }
 
@@ -4887,18 +5280,31 @@ async fn launch_acp_turn(
                 return Ok(());
             }
 
-            let data_dir_hint = if let Some(ref ddir) = active_data_dir
-                && (turn_index == 1 || bootstrap.is_some())
-            {
-                let tmp_path = workspace_dir.join("tmp");
-                let art_path = workspace_dir.join("artifacts");
-                Some(format!(
-                    "[TaskFlow Directory Layout]\n- Workspace dir ($TASKFLOW_WORKSPACE_DIR): {} (requirements, docs, deliverables under $TASKFLOW_ARTIFACTS_DIR = {})\n- Process data dir ($TASKFLOW_DATA_DIR): {} (source code & bulky build outputs managed via separate Git)\n- Temp dir ($TASKFLOW_TMP_DIR): {}",
-                    workspace_dir.display(),
-                    art_path.display(),
-                    ddir.display(),
-                    tmp_path.display(),
-                ))
+            let has_runtime_resources = rt
+                .lock()
+                .await
+                .resource_env_vars
+                .contains_key("TASKFLOW_RESOURCES_FILE");
+            let data_dir_hint = if turn_index == 1 || bootstrap.is_some() {
+                let mut sections = Vec::new();
+                if let Some(ref ddir) = active_data_dir {
+                    let tmp_path = workspace_dir.join("tmp");
+                    let art_path = workspace_dir.join("artifacts");
+                    sections.push(format!(
+                        "[TaskFlow Directory Layout]\n- Workspace dir ($TASKFLOW_WORKSPACE_DIR): {} (requirements, docs, deliverables under $TASKFLOW_ARTIFACTS_DIR = {})\n- Process data dir ($TASKFLOW_DATA_DIR): {} (source code & bulky build outputs managed via separate Git)\n- Temp dir ($TASKFLOW_TMP_DIR): {}",
+                        workspace_dir.display(),
+                        art_path.display(),
+                        ddir.display(),
+                        tmp_path.display(),
+                    ));
+                }
+                if has_runtime_resources {
+                    sections.push(
+                        "[Shared Resources & Credentials]\n- Inspect $TASKFLOW_RESOURCES_FILE for attached servers, endpoints, configs, and credential env var names (use ssh -F \"$TASKFLOW_SSH_CONFIG\" <alias> for SSH hosts; private key files are chmod 0600 and blocked from raw file-read tools)."
+                            .to_string(),
+                    );
+                }
+                (!sections.is_empty()).then(|| sections.join("\n\n"))
             } else {
                 None
             };
@@ -4990,7 +5396,11 @@ async fn launch_acp_turn(
                     payload: json!({ "prompt": effective_prompt }),
                     timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
                 };
-                let seq = ring.lock().unwrap().push_session_update(user_rec.clone());
+                let seq = {
+                    let mut r = ring.lock().unwrap();
+                    r.redactor().redact_json_value(&mut user_rec.payload);
+                    r.push_session_update(user_rec.clone())
+                };
                 user_rec.seq = seq;
                 if let Ok(val) = serde_json::to_value(&user_rec) {
                     append_session_jsonl(&jsonl_path, &val).await;
@@ -5015,6 +5425,9 @@ async fn launch_acp_turn(
             let mut stopped_reason: Option<StopReason> = None;
             let mut prompt_result: Option<TaskFlowResult<String>> = None;
             let mut assistant_chunks = String::new();
+            let mut msg_redact = RedactorStreamState::default();
+            let mut thought_redact = RedactorStreamState::default();
+            let mut stderr_open = true;
 
             loop {
                 tokio::select! {
@@ -5038,37 +5451,38 @@ async fn launch_acp_turn(
                         }
                     }
                     Some(ev) = event_rx.recv() => {
-                        if ev.kind == SessionUpdateKind::AgentMessageChunk {
-                            if let Some(txt) = extract_acp_update_text(&ev.payload) {
-                                assistant_chunks.push_str(&txt);
-                            }
-                        }
-                        let mut rec = SessionUpdateRecord {
-                            seq: 0,
-                            workspace_id: ws_id.clone(),
-                            task_id: task.task_id.clone(),
-                            item_id: item.item_id.clone(),
-                            session_key: session_key.clone(),
+                        push_redacted_acp_event(
+                            &ring,
+                            &jsonl_path,
+                            &ws_id,
+                            &task.task_id,
+                            &item.item_id,
+                            &session_key,
                             turn_index,
-                            kind: ev.kind,
-                            payload: ev.payload,
-                            timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-                        };
-                        let seq = ring.lock().unwrap().push_session_update(rec.clone());
-                        rec.seq = seq;
-                        if let Ok(val) = serde_json::to_value(&rec) {
-                            append_session_jsonl(&jsonl_path, &val).await;
-                        }
+                            ev,
+                            &mut msg_redact,
+                            &mut thought_redact,
+                            &mut assistant_chunks,
+                        )
+                        .await;
                         let mut g = rt.lock().await;
                         g.last_activity_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
                     }
-                    Some(line) = stderr_rx.recv() => {
-                        ring.lock().unwrap().push_raw_bytes(
-                            OutputStreamChannel::Stderr,
-                            &task.task_id,
-                            &item.item_id,
-                            format!("{line}\n").as_bytes(),
-                        );
+                    maybe_line = stderr_rx.recv(), if stderr_open => {
+                        match maybe_line {
+                            Some(line) => {
+                                ring.lock().unwrap().push_raw_bytes(
+                                    OutputStreamChannel::Stderr,
+                                    &task.task_id,
+                                    &item.item_id,
+                                    format!("{line}\n").as_bytes(),
+                                );
+                            }
+                            None => {
+                                stderr_open = false;
+                                ring.lock().unwrap().flush_redaction(&task.task_id, &item.item_id);
+                            }
+                        }
                     }
                     Some((perm_prompt, options_map, reply_tx)) = perm_rx.recv() => {
                         let now = Utc::now();
@@ -5130,27 +5544,20 @@ async fn launch_acp_turn(
                     }
                     join_res = &mut prompt_handle => {
                         while let Ok(ev) = event_rx.try_recv() {
-                            if ev.kind == SessionUpdateKind::AgentMessageChunk {
-                                if let Some(txt) = extract_acp_update_text(&ev.payload) {
-                                    assistant_chunks.push_str(&txt);
-                                }
-                            }
-                            let mut rec = SessionUpdateRecord {
-                                seq: 0,
-                                workspace_id: ws_id.clone(),
-                                task_id: task.task_id.clone(),
-                                item_id: item.item_id.clone(),
-                                session_key: session_key.clone(),
+                            push_redacted_acp_event(
+                                &ring,
+                                &jsonl_path,
+                                &ws_id,
+                                &task.task_id,
+                                &item.item_id,
+                                &session_key,
                                 turn_index,
-                                kind: ev.kind,
-                                payload: ev.payload,
-                                timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-                            };
-                            let seq = ring.lock().unwrap().push_session_update(rec.clone());
-                            rec.seq = seq;
-                            if let Ok(val) = serde_json::to_value(&rec) {
-                                append_session_jsonl(&jsonl_path, &val).await;
-                            }
+                                ev,
+                                &mut msg_redact,
+                                &mut thought_redact,
+                                &mut assistant_chunks,
+                            )
+                            .await;
                         }
                         prompt_result = Some(match join_res {
                             Ok(r) => r,
@@ -5188,10 +5595,32 @@ async fn launch_acp_turn(
             }
 
             client.set_turn_bridge(None).await;
+            while let Ok(line) = stderr_rx.try_recv() {
+                ring.lock().unwrap().push_raw_bytes(
+                    OutputStreamChannel::Stderr,
+                    &task.task_id,
+                    &item.item_id,
+                    format!("{line}\n").as_bytes(),
+                );
+            }
+            flush_acp_text_redaction(
+                &ring,
+                &jsonl_path,
+                &ws_id,
+                &task.task_id,
+                &item.item_id,
+                &session_key,
+                turn_index,
+                &mut msg_redact,
+                &mut thought_redact,
+                &mut assistant_chunks,
+            )
+            .await;
 
             if matches!(stopped_reason, Some(StopReason::Fenced)) {
                 let mut g = rt.lock().await;
                 g.active_acp_turn.take();
+                g.apply_pending_redactor_if_idle();
                 for (_, perm) in g.pending_acp_permissions.drain() {
                     let _ = perm.reply_tx.send(None);
                 }
@@ -5207,6 +5636,7 @@ async fn launch_acp_turn(
             ) {
                 let mut g = rt.lock().await;
                 g.active_acp_turn.take();
+                g.apply_pending_redactor_if_idle();
                 for (_, perm) in g.pending_acp_permissions.drain() {
                     let _ = perm.reply_tx.send(None);
                 }
@@ -5261,7 +5691,15 @@ async fn launch_acp_turn(
 
                 match turn_res {
                     Ok(stop_reason) => {
-                        let preview: String = assistant_chunks.chars().take(1200).collect();
+                        let preview: String = g
+                            .ring
+                            .lock()
+                            .unwrap()
+                            .redactor()
+                            .redact_str(&assistant_chunks)
+                            .chars()
+                            .take(1200)
+                            .collect();
                         let outcome = json!({
                             "driver": "ACP_AGENT",
                             "agent_profile": agent_profile,
@@ -5381,6 +5819,7 @@ async fn launch_acp_turn(
                 item_err,
             )
             .await;
+            rt.lock().await.apply_pending_redactor_if_idle();
             let _ = finished_tx.send(());
             Ok(())
         })
@@ -5404,15 +5843,14 @@ async fn commit_acp_turn_outcome(
     ws_status: WorkspaceStatus,
     item_status: TaskItemStatus,
     final_pct: u8,
-    outcome_val: Option<Value>,
-    item_err: Option<String>,
+    mut outcome_val: Option<Value>,
+    mut item_err: Option<String>,
 ) {
     let workspace_dir = {
         let g = rt.lock().await;
-        g.ring
-            .lock()
-            .unwrap()
-            .broadcast_control_event(ConsoleStreamEvent::StateChanged {
+        let redactor = {
+            let r = g.ring.lock().unwrap();
+            r.broadcast_control_event(ConsoleStreamEvent::StateChanged {
                 workspace_id: ws_id.to_string(),
                 epoch,
                 workspace_status: ws_status,
@@ -5422,6 +5860,14 @@ async fn commit_acp_turn_outcome(
                 progress_pct: final_pct,
                 timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             });
+            r.redactor()
+        };
+        if let Some(ref mut ov) = outcome_val {
+            redactor.redact_json_value(ov);
+        }
+        if let Some(ref mut err_s) = item_err {
+            *err_s = redactor.redact_str(err_s);
+        }
         g.workspace_dir.clone()
     };
 
@@ -6047,6 +6493,8 @@ while True:
             data_repo_dirty_count: 0,
             data_disk_used_mb: 0,
             synced_commit_sha: None,
+            synced_resource_digest: None,
+            resource_env_vars: BTreeMap::new(),
             context_revision: 1,
             status,
             active_task: task,
@@ -6063,6 +6511,7 @@ while True:
             attempt_counter: 0,
             last_activity_at: "2026-12-06T00:00:00Z".to_string(),
             ring,
+            pending_redactor: None,
             dedup_keys: VecDeque::new(),
             active_run: None,
             sessions: HashMap::new(),

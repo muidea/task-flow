@@ -329,9 +329,22 @@ impl SerialHandler for NodeRegistryHandler {
                                                 }
                                             }
                                             GitRepoSource::External { repo_url, .. } => {
-                                                (repo_url.clone(), None)
+                                                let ext_tok =
+                                                    crate::resource_sync::resolve_external_git_token(
+                                                        &lease,
+                                                        &ws.git_source,
+                                                        None,
+                                                    )
+                                                    .await;
+                                                (repo_url.clone(), ext_tok)
                                             }
                                         };
+                                        let resolved_pds =
+                                            crate::resource_sync::resolve_workspace_pds_for_agent(
+                                                &lease,
+                                                ws.process_data_store.as_ref(),
+                                            )
+                                            .await;
                                         let q_req = QuiesceWorkspaceRequest {
                                             workspace_id: ws.workspace_id.clone(),
                                             work_dir: Some(ws.work_dir.clone()),
@@ -345,7 +358,7 @@ impl SerialHandler for NodeRegistryHandler {
                                             scoped_git_token: tok,
                                             timeout_sec: 15,
                                             reason: Some("node set to OFFLINE".into()),
-                                            process_data_store: ws.process_data_store.clone(),
+                                            process_data_store: resolved_pds,
                                         };
                                         let url = format!(
                                             "{ep}/agent/v1/workspaces/{}/quiesce",
@@ -437,6 +450,25 @@ impl SerialHandler for NodeRegistryHandler {
                                 MigrationGcMsg(gc),
                                 MessageOptions::default(),
                             );
+                        }
+                        if !outcome.resource_drift_workspace_ids.is_empty() {
+                            let drift_ids = outcome.resource_drift_workspace_ids.clone();
+                            let repo_handle = self.repo_handle.clone();
+                            let http = self.http.clone();
+                            let cluster_token = self.config.cluster_token.clone();
+                            let _ = self.tasks.spawn(move |_cancel| async move {
+                                if let Ok(lease) = repo_handle.acquire() {
+                                    let _ =
+                                        crate::resource_sync::propagate_workspace_resource_updates(
+                                            &lease,
+                                            &http,
+                                            &cluster_token,
+                                            &drift_ids,
+                                        )
+                                        .await;
+                                }
+                                Ok(())
+                            });
                         }
                         reply_result(Ok(outcome.response))
                     }

@@ -1,0 +1,3901 @@
+use crate::crypto::MASTER_KEY_ID;
+use crate::repo::{TaskFlowRepo, db_err, now_utc_str};
+use base64::{Engine as _, engine::general_purpose};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::{FromRow, Sqlite, Transaction};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use taskflow_proto::{
+    CreateCredentialRequest, CreateSharedResourceRequest, CredentialKind, CredentialListQuery,
+    CredentialReferenceItem, CredentialReferencesResponse, CredentialSecretPayload,
+    CredentialSummary, GitRepoSource, PatchCredentialRequest, PatchSharedResourceRequest,
+    ProcessDataStoreConfig, ResolvedDirectCredentialView, ResolvedEndpointView, ResolvedEnvVarView,
+    ResolvedKvConfigView, ResolvedSecretEntry, ResolvedServerView, ResolvedSlotRefView,
+    ResolvedSshKeyMaterial, ResolvedWorkspaceResourcesPayload, ResourceBindingTarget,
+    ResourceConflictDetail, ResourceCredentialSlot, SharedResource, SharedResourceKind,
+    SharedResourceListQuery, SharedResourceReferenceItem, SharedResourceReferencesResponse,
+    SharedResourceSpec, TaskFlowError, TaskFlowResult, Workspace, WorkspaceResourceBinding,
+    WorkspaceResourceBindingInput, WorkspaceResourcesView, normalize_env_segment,
+    parse_credential_ref_id, validate_credential_username, validate_entity_id,
+    validate_env_alias_name, validate_resource_alias, validate_server_host, validate_slot_role,
+};
+use uuid::Uuid;
+
+pub const RUNTIME_SSH_DIR_PLACEHOLDER: &str = "__TASKFLOW_RUNTIME_SSH_DIR__";
+
+#[derive(FromRow)]
+struct CredentialRow {
+    credential_id: String,
+    name: String,
+    kind: String,
+    owner_group: String,
+    tags_json: String,
+    description: String,
+    masked_preview: String,
+    header_name: Option<String>,
+    scheme: Option<String>,
+    secret_nonce: Vec<u8>,
+    secret_cipher: Vec<u8>,
+    #[allow(dead_code)]
+    master_key_id: String,
+    revision: i64,
+    created_at: String,
+    updated_at: String,
+    rotated_at: Option<String>,
+}
+
+impl CredentialRow {
+    fn into_summary(self, reference_count: u64) -> TaskFlowResult<CredentialSummary> {
+        let kind = CredentialKind::parse(&self.kind).ok_or_else(|| {
+            TaskFlowError::Internal(format!("invalid credential kind '{}'", self.kind))
+        })?;
+        let tags: Vec<String> = serde_json::from_str(&self.tags_json).unwrap_or_default();
+        Ok(CredentialSummary {
+            credential_id: self.credential_id,
+            name: self.name,
+            kind,
+            owner_group: self.owner_group,
+            tags,
+            description: self.description,
+            masked_preview: self.masked_preview,
+            header_name: self.header_name,
+            scheme: self.scheme,
+            revision: self.revision,
+            reference_count,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            rotated_at: self.rotated_at,
+        })
+    }
+}
+
+#[derive(FromRow)]
+struct SharedResourceRow {
+    resource_id: String,
+    name: String,
+    #[allow(dead_code)]
+    kind: String,
+    default_alias: String,
+    owner_group: String,
+    tags_json: String,
+    description: String,
+    spec_json: String,
+    revision: i64,
+    created_at: String,
+    updated_at: String,
+}
+
+impl SharedResourceRow {
+    fn into_model(self, bound_workspace_count: u64) -> TaskFlowResult<SharedResource> {
+        let tags: Vec<String> = serde_json::from_str(&self.tags_json).unwrap_or_default();
+        let spec: SharedResourceSpec = serde_json::from_str(&self.spec_json).map_err(|e| {
+            TaskFlowError::Internal(format!(
+                "corrupt shared_resource spec for '{}': {e}",
+                self.resource_id
+            ))
+        })?;
+        Ok(SharedResource {
+            resource_id: self.resource_id,
+            name: self.name,
+            default_alias: self.default_alias,
+            owner_group: self.owner_group,
+            tags,
+            description: self.description,
+            spec,
+            revision: self.revision,
+            bound_workspace_count,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
+    }
+}
+
+#[derive(FromRow)]
+struct BindingRow {
+    binding_id: String,
+    workspace_id: String,
+    #[allow(dead_code)]
+    mode: String,
+    target_json: String,
+    read_only_note: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+impl BindingRow {
+    fn into_model(self) -> TaskFlowResult<WorkspaceResourceBinding> {
+        let target: ResourceBindingTarget =
+            serde_json::from_str(&self.target_json).map_err(|e| {
+                TaskFlowError::Internal(format!(
+                    "corrupt workspace binding '{}' target_json: {e}",
+                    self.binding_id
+                ))
+            })?;
+        Ok(WorkspaceResourceBinding {
+            binding_id: self.binding_id,
+            workspace_id: self.workspace_id,
+            target,
+            read_only_notice: self.read_only_note,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
+    }
+}
+
+#[derive(FromRow)]
+struct WorkspaceBriefRow {
+    workspace_id: String,
+    name: String,
+    git_source_json: String,
+    process_data_store_json: Option<String>,
+}
+
+fn clean_tags(tags: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in tags {
+        let t = raw.trim();
+        if !t.is_empty() && seen.insert(t.to_string()) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+fn selector_matches_resource(
+    owner_group: Option<&str>,
+    required_tags: &[String],
+    kinds: &[SharedResourceKind],
+    res: &SharedResource,
+) -> bool {
+    if let Some(grp) = owner_group
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        && res.owner_group != grp
+    {
+        return false;
+    }
+    if !kinds.is_empty() && !kinds.contains(&res.spec.kind()) {
+        return false;
+    }
+    for req_tag in required_tags {
+        let rt = req_tag.trim();
+        if !rt.is_empty() && !res.tags.iter().any(|t| t == rt) {
+            return false;
+        }
+    }
+    true
+}
+
+impl TaskFlowRepo {
+    async fn load_all_credentials_rows_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+    ) -> TaskFlowResult<Vec<CredentialRow>> {
+        sqlx::query_as(
+            "SELECT credential_id, name, kind, owner_group, tags_json, description, masked_preview, header_name, scheme, secret_nonce, secret_cipher, master_key_id, revision, created_at, updated_at, rotated_at FROM credentials ORDER BY created_at DESC",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_err)
+    }
+
+    async fn load_all_resources_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+    ) -> TaskFlowResult<Vec<SharedResource>> {
+        let rows: Vec<SharedResourceRow> = sqlx::query_as(
+            "SELECT resource_id, name, kind, default_alias, owner_group, tags_json, description, spec_json, revision, created_at, updated_at FROM shared_resources ORDER BY created_at DESC",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        rows.into_iter().map(|r| r.into_model(0)).collect()
+    }
+
+    async fn load_all_bindings_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+    ) -> TaskFlowResult<Vec<WorkspaceResourceBinding>> {
+        let rows: Vec<BindingRow> = sqlx::query_as(
+            "SELECT binding_id, workspace_id, mode, target_json, read_only_note, created_at, updated_at FROM workspace_resource_bindings ORDER BY created_at ASC, rowid ASC",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        rows.into_iter().map(BindingRow::into_model).collect()
+    }
+
+    async fn load_workspace_bindings_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        workspace_id: &str,
+    ) -> TaskFlowResult<Vec<WorkspaceResourceBinding>> {
+        let rows: Vec<BindingRow> = sqlx::query_as(
+            "SELECT binding_id, workspace_id, mode, target_json, read_only_note, created_at, updated_at FROM workspace_resource_bindings WHERE workspace_id = ? ORDER BY created_at ASC, rowid ASC",
+        )
+        .bind(workspace_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        rows.into_iter().map(BindingRow::into_model).collect()
+    }
+
+    async fn load_workspace_briefs_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+    ) -> TaskFlowResult<Vec<WorkspaceBriefRow>> {
+        sqlx::query_as(
+            "SELECT workspace_id, name, git_source_json, process_data_store_json FROM workspaces",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_err)
+    }
+
+    fn compute_credential_references(
+        credential_id: &str,
+        resources: &[SharedResource],
+        bindings: &[WorkspaceResourceBinding],
+        workspaces: &[WorkspaceBriefRow],
+    ) -> Vec<CredentialReferenceItem> {
+        let mut refs = Vec::new();
+        let ws_names: HashMap<&str, &str> = workspaces
+            .iter()
+            .map(|w| (w.workspace_id.as_str(), w.name.as_str()))
+            .collect();
+
+        for res in resources {
+            for slot in res.spec.credential_slots() {
+                if slot.credential_id == credential_id {
+                    refs.push(CredentialReferenceItem {
+                        target_kind: "SHARED_RESOURCE".to_string(),
+                        target_id: res.resource_id.clone(),
+                        target_name: res.name.clone(),
+                        detail: format!("slot '{}' ({})", slot.role, res.default_alias),
+                    });
+                }
+            }
+        }
+        for b in bindings {
+            if let ResourceBindingTarget::DirectCredential {
+                credential_id: cid,
+                alias,
+                ..
+            } = &b.target
+                && cid == credential_id
+            {
+                let ws_name = ws_names
+                    .get(b.workspace_id.as_str())
+                    .copied()
+                    .unwrap_or(&b.workspace_id);
+                refs.push(CredentialReferenceItem {
+                    target_kind: "WORKSPACE_BINDING".to_string(),
+                    target_id: b.workspace_id.clone(),
+                    target_name: ws_name.to_string(),
+                    detail: format!("direct alias '{alias}'"),
+                });
+            }
+        }
+        for ws in workspaces {
+            if let Ok(GitRepoSource::External {
+                credential_ref: Some(ref cref),
+                ..
+            }) = serde_json::from_str::<GitRepoSource>(&ws.git_source_json)
+                && parse_credential_ref_id(cref) == Some(credential_id)
+            {
+                refs.push(CredentialReferenceItem {
+                    target_kind: "WORKSPACE_GIT".to_string(),
+                    target_id: ws.workspace_id.clone(),
+                    target_name: ws.name.clone(),
+                    detail: "git_source.credential_ref".to_string(),
+                });
+            }
+            if let Some(ref pds_json) = ws.process_data_store_json
+                && let Ok(pds) = serde_json::from_str::<ProcessDataStoreConfig>(pds_json)
+                && pds
+                    .credential_ref
+                    .as_deref()
+                    .and_then(parse_credential_ref_id)
+                    == Some(credential_id)
+            {
+                refs.push(CredentialReferenceItem {
+                    target_kind: "WORKSPACE_PDS".to_string(),
+                    target_id: ws.workspace_id.clone(),
+                    target_name: ws.name.clone(),
+                    detail: "process_data_store.credential_ref".to_string(),
+                });
+            }
+        }
+        refs
+    }
+
+    fn compute_resource_references(
+        resource: &SharedResource,
+        all_resources: &[SharedResource],
+        bindings: &[WorkspaceResourceBinding],
+        workspaces: &[WorkspaceBriefRow],
+    ) -> SharedResourceReferencesResponse {
+        let ws_names: HashMap<&str, &str> = workspaces
+            .iter()
+            .map(|w| (w.workspace_id.as_str(), w.name.as_str()))
+            .collect();
+        let mut refs = Vec::new();
+        let mut direct_count = 0u64;
+        let mut selector_workspaces = BTreeSet::new();
+
+        for b in bindings {
+            match &b.target {
+                ResourceBindingTarget::DirectResource {
+                    resource_id: rid,
+                    alias_override,
+                    ..
+                } if rid == &resource.resource_id => {
+                    direct_count += 1;
+                    let ws_name = ws_names
+                        .get(b.workspace_id.as_str())
+                        .copied()
+                        .unwrap_or(&b.workspace_id);
+                    let effective = alias_override.as_deref().unwrap_or(&resource.default_alias);
+                    refs.push(SharedResourceReferenceItem {
+                        target_kind: "WORKSPACE_DIRECT".to_string(),
+                        target_id: b.workspace_id.clone(),
+                        target_name: ws_name.to_string(),
+                        detail: format!("direct mount as '{effective}'"),
+                    });
+                }
+                ResourceBindingTarget::ResourceSelector {
+                    owner_group,
+                    required_tags,
+                    kinds,
+                    alias_prefix,
+                } if selector_matches_resource(
+                    owner_group.as_deref(),
+                    required_tags,
+                    kinds,
+                    resource,
+                ) && selector_workspaces.insert(b.workspace_id.clone()) =>
+                {
+                    let ws_name = ws_names
+                        .get(b.workspace_id.as_str())
+                        .copied()
+                        .unwrap_or(&b.workspace_id);
+                    let pfx = alias_prefix.as_deref().unwrap_or("");
+                    refs.push(SharedResourceReferenceItem {
+                        target_kind: "WORKSPACE_SELECTOR".to_string(),
+                        target_id: b.workspace_id.clone(),
+                        target_name: ws_name.to_string(),
+                        detail: format!("selector match (prefix '{pfx}')"),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        for other in all_resources {
+            if other.resource_id != resource.resource_id
+                && other.spec.bastion_resource_id() == Some(resource.resource_id.as_str())
+            {
+                direct_count += 1;
+                refs.push(SharedResourceReferenceItem {
+                    target_kind: "SERVER_BASTION".to_string(),
+                    target_id: other.resource_id.clone(),
+                    target_name: other.name.clone(),
+                    detail: format!("bastion jump host for '{}'", other.default_alias),
+                });
+            }
+        }
+
+        SharedResourceReferencesResponse {
+            resource_id: resource.resource_id.clone(),
+            direct_reference_count: direct_count,
+            selector_match_count: selector_workspaces.len() as u64,
+            references: refs,
+        }
+    }
+
+    pub async fn list_credentials(
+        &self,
+        q: &CredentialListQuery,
+    ) -> TaskFlowResult<Vec<CredentialSummary>> {
+        let mut tx = self.begin_read().await?;
+        let cred_rows = Self::load_all_credentials_rows_tx(&mut tx).await?;
+        let resources = Self::load_all_resources_tx(&mut tx).await?;
+        let bindings = Self::load_all_bindings_tx(&mut tx).await?;
+        let workspaces = Self::load_workspace_briefs_tx(&mut tx).await?;
+        tx.commit().await.map_err(db_err)?;
+
+        let kind_filter = q
+            .kind
+            .as_deref()
+            .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("all"))
+            .and_then(CredentialKind::parse);
+        if q.kind
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("all"))
+            && kind_filter.is_none()
+        {
+            return Ok(Vec::new());
+        }
+        let group_filter = q
+            .group
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+        let text_q =
+            q.q.as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+
+        let mut out = Vec::new();
+        for row in cred_rows {
+            let ref_count = Self::compute_credential_references(
+                &row.credential_id,
+                &resources,
+                &bindings,
+                &workspaces,
+            )
+            .len() as u64;
+            let summary = row.into_summary(ref_count)?;
+            if let Some(k) = kind_filter
+                && summary.kind != k
+            {
+                continue;
+            }
+            if let Some(grp) = group_filter
+                && summary.owner_group != grp
+            {
+                continue;
+            }
+            if let Some(ref needle) = text_q {
+                let hay = format!(
+                    "{} {} {} {} {}",
+                    summary.credential_id,
+                    summary.name,
+                    summary.owner_group,
+                    summary.description,
+                    summary.tags.join(" ")
+                )
+                .to_ascii_lowercase();
+                if !hay.contains(needle) {
+                    continue;
+                }
+            }
+            out.push(summary);
+        }
+        Ok(out)
+    }
+
+    pub async fn get_credential_summary(&self, id: &str) -> TaskFlowResult<CredentialSummary> {
+        let mut tx = self.begin_read().await?;
+        let row: Option<CredentialRow> = sqlx::query_as(
+            "SELECT credential_id, name, kind, owner_group, tags_json, description, masked_preview, header_name, scheme, secret_nonce, secret_cipher, master_key_id, revision, created_at, updated_at, rotated_at FROM credentials WHERE credential_id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let row =
+            row.ok_or_else(|| TaskFlowError::NotFound(format!("credential '{id}' not found")))?;
+        let resources = Self::load_all_resources_tx(&mut tx).await?;
+        let bindings = Self::load_all_bindings_tx(&mut tx).await?;
+        let workspaces = Self::load_workspace_briefs_tx(&mut tx).await?;
+        tx.commit().await.map_err(db_err)?;
+        let ref_count = Self::compute_credential_references(id, &resources, &bindings, &workspaces)
+            .len() as u64;
+        row.into_summary(ref_count)
+    }
+
+    pub async fn decrypt_credential_secret(
+        &self,
+        id: &str,
+    ) -> TaskFlowResult<(CredentialSummary, CredentialSecretPayload)> {
+        let row: Option<CredentialRow> = sqlx::query_as(
+            "SELECT credential_id, name, kind, owner_group, tags_json, description, masked_preview, header_name, scheme, secret_nonce, secret_cipher, master_key_id, revision, created_at, updated_at, rotated_at FROM credentials WHERE credential_id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let row =
+            row.ok_or_else(|| TaskFlowError::NotFound(format!("credential '{id}' not found")))?;
+        let kind = CredentialKind::parse(&row.kind).ok_or_else(|| {
+            TaskFlowError::Internal(format!("invalid credential kind '{}'", row.kind))
+        })?;
+        let payload = self.master_key.decrypt_secret(
+            &row.credential_id,
+            kind,
+            row.revision,
+            &row.secret_nonce,
+            &row.secret_cipher,
+        )?;
+        let summary = row.into_summary(0)?;
+        Ok((summary, payload))
+    }
+
+    pub async fn create_credential(
+        &self,
+        req: CreateCredentialRequest,
+    ) -> TaskFlowResult<CredentialSummary> {
+        let name = req.name.trim().to_string();
+        if name.is_empty() {
+            return Err(TaskFlowError::InvalidRequest(
+                "credential name cannot be empty".into(),
+            ));
+        }
+        req.payload.validate()?;
+        let normalized_payload = normalize_credential_payload(req.payload);
+
+        let credential_id = match req
+            .credential_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                validate_entity_id(raw, "credential_id")?;
+                raw.to_string()
+            }
+            None => format!(
+                "CRED-{}",
+                Uuid::new_v4().simple().to_string()[..8].to_uppercase()
+            ),
+        };
+        let kind = normalized_payload.kind();
+        let owner_group = {
+            let g = req.owner_group.trim();
+            if g.is_empty() { "default" } else { g }.to_string()
+        };
+        let tags = clean_tags(req.tags);
+        let tags_json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string());
+        let masked_preview = normalized_payload.masked_preview();
+        let header_name = normalized_payload.header_name();
+        let scheme = normalized_payload.scheme();
+        let revision = 1i64;
+        let (nonce, cipher) =
+            self.master_key
+                .encrypt_secret(&credential_id, kind, revision, &normalized_payload)?;
+        let now = now_utc_str();
+
+        let mut tx = self.begin_write().await?;
+        let exists: Option<(String,)> =
+            sqlx::query_as("SELECT credential_id FROM credentials WHERE credential_id = ?")
+                .bind(&credential_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        if exists.is_some() {
+            return Err(TaskFlowError::Conflict(format!(
+                "credential '{credential_id}' already exists"
+            )));
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO credentials (
+                credential_id, name, kind, owner_group, tags_json, description,
+                masked_preview, header_name, scheme, secret_nonce, secret_cipher,
+                master_key_id, revision, created_at, updated_at, rotated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+            "#,
+        )
+        .bind(&credential_id)
+        .bind(&name)
+        .bind(kind.as_str())
+        .bind(&owner_group)
+        .bind(&tags_json)
+        .bind(req.description.trim())
+        .bind(&masked_preview)
+        .bind(&header_name)
+        .bind(&scheme)
+        .bind(&nonce)
+        .bind(&cipher)
+        .bind(MASTER_KEY_ID)
+        .bind(revision)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+
+        Ok(CredentialSummary {
+            credential_id,
+            name,
+            kind,
+            owner_group,
+            tags,
+            description: req.description.trim().to_string(),
+            masked_preview,
+            header_name,
+            scheme,
+            revision,
+            reference_count: 0,
+            created_at: now.clone(),
+            updated_at: now,
+            rotated_at: None,
+        })
+    }
+
+    pub async fn patch_credential(
+        &self,
+        id: &str,
+        req: PatchCredentialRequest,
+    ) -> TaskFlowResult<CredentialSummary> {
+        let mut tx = self.begin_write().await?;
+        let row: Option<CredentialRow> = sqlx::query_as(
+            "SELECT credential_id, name, kind, owner_group, tags_json, description, masked_preview, header_name, scheme, secret_nonce, secret_cipher, master_key_id, revision, created_at, updated_at, rotated_at FROM credentials WHERE credential_id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let row =
+            row.ok_or_else(|| TaskFlowError::NotFound(format!("credential '{id}' not found")))?;
+
+        let name = match req.name {
+            Some(n) => {
+                let t = n.trim().to_string();
+                if t.is_empty() {
+                    return Err(TaskFlowError::InvalidRequest(
+                        "credential name cannot be empty".into(),
+                    ));
+                }
+                t
+            }
+            None => row.name,
+        };
+        let owner_group = match req.owner_group {
+            Some(g) => {
+                let t = g.trim();
+                if t.is_empty() { "default" } else { t }.to_string()
+            }
+            None => row.owner_group,
+        };
+        let tags_json = match req.tags {
+            Some(t) => serde_json::to_string(&clean_tags(t)).unwrap_or_else(|_| "[]".to_string()),
+            None => row.tags_json,
+        };
+        let description = req
+            .description
+            .map(|d| d.trim().to_string())
+            .unwrap_or(row.description);
+        let now = now_utc_str();
+
+        sqlx::query(
+            "UPDATE credentials SET name = ?, owner_group = ?, tags_json = ?, description = ?, updated_at = ? WHERE credential_id = ?",
+        )
+        .bind(&name)
+        .bind(&owner_group)
+        .bind(&tags_json)
+        .bind(&description)
+        .bind(&now)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+
+        self.get_credential_summary(id).await
+    }
+
+    pub async fn rotate_credential(
+        &self,
+        id: &str,
+        req: taskflow_proto::RotateCredentialRequest,
+    ) -> TaskFlowResult<(CredentialSummary, Vec<String>)> {
+        req.payload.validate()?;
+        let normalized_payload = normalize_credential_payload(req.payload);
+
+        let mut tx = self.begin_write().await?;
+        let row: Option<CredentialRow> = sqlx::query_as(
+            "SELECT credential_id, name, kind, owner_group, tags_json, description, masked_preview, header_name, scheme, secret_nonce, secret_cipher, master_key_id, revision, created_at, updated_at, rotated_at FROM credentials WHERE credential_id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let row =
+            row.ok_or_else(|| TaskFlowError::NotFound(format!("credential '{id}' not found")))?;
+        let existing_kind = CredentialKind::parse(&row.kind).ok_or_else(|| {
+            TaskFlowError::Internal(format!("invalid credential kind '{}'", row.kind))
+        })?;
+        if normalized_payload.kind() != existing_kind {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "rotate payload kind {} does not match existing credential kind {}",
+                normalized_payload.kind().as_str(),
+                existing_kind.as_str()
+            )));
+        }
+
+        let new_revision = row.revision + 1;
+        let masked_preview = normalized_payload.masked_preview();
+        let header_name = normalized_payload.header_name();
+        let scheme = normalized_payload.scheme();
+        let (nonce, cipher) =
+            self.master_key
+                .encrypt_secret(id, existing_kind, new_revision, &normalized_payload)?;
+        let now = now_utc_str();
+
+        sqlx::query(
+            r#"
+            UPDATE credentials
+            SET masked_preview = ?, header_name = ?, scheme = ?,
+                secret_nonce = ?, secret_cipher = ?, revision = ?,
+                updated_at = ?, rotated_at = ?
+            WHERE credential_id = ?
+            "#,
+        )
+        .bind(&masked_preview)
+        .bind(&header_name)
+        .bind(&scheme)
+        .bind(&nonce)
+        .bind(&cipher)
+        .bind(new_revision)
+        .bind(&now)
+        .bind(&now)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let affected_ws_ids = self
+            .find_and_recompute_credential_affected_tx(&mut tx, id)
+            .await?;
+        tx.commit().await.map_err(db_err)?;
+
+        let summary = self.get_credential_summary(id).await?;
+        Ok((summary, affected_ws_ids))
+    }
+
+    pub async fn get_credential_references(
+        &self,
+        id: &str,
+    ) -> TaskFlowResult<CredentialReferencesResponse> {
+        let mut tx = self.begin_read().await?;
+        let exists: Option<(String,)> =
+            sqlx::query_as("SELECT credential_id FROM credentials WHERE credential_id = ?")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        if exists.is_none() {
+            return Err(TaskFlowError::NotFound(format!(
+                "credential '{id}' not found"
+            )));
+        }
+        let resources = Self::load_all_resources_tx(&mut tx).await?;
+        let bindings = Self::load_all_bindings_tx(&mut tx).await?;
+        let workspaces = Self::load_workspace_briefs_tx(&mut tx).await?;
+        tx.commit().await.map_err(db_err)?;
+
+        let references =
+            Self::compute_credential_references(id, &resources, &bindings, &workspaces);
+        Ok(CredentialReferencesResponse {
+            credential_id: id.to_string(),
+            reference_count: references.len() as u64,
+            references,
+        })
+    }
+
+    pub async fn delete_credential(&self, id: &str) -> TaskFlowResult<()> {
+        let mut tx = self.begin_write().await?;
+        let exists: Option<(String,)> =
+            sqlx::query_as("SELECT credential_id FROM credentials WHERE credential_id = ?")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        if exists.is_none() {
+            return Err(TaskFlowError::NotFound(format!(
+                "credential '{id}' not found"
+            )));
+        }
+        let resources = Self::load_all_resources_tx(&mut tx).await?;
+        let bindings = Self::load_all_bindings_tx(&mut tx).await?;
+        let workspaces = Self::load_workspace_briefs_tx(&mut tx).await?;
+        let references =
+            Self::compute_credential_references(id, &resources, &bindings, &workspaces);
+        if !references.is_empty() {
+            let names: Vec<String> = references
+                .iter()
+                .map(|r| format!("{}:{} ({})", r.target_kind, r.target_id, r.detail))
+                .collect();
+            return Err(TaskFlowError::Conflict(format!(
+                "credential '{id}' is still referenced by {} object(s): {}",
+                references.len(),
+                names.join("; ")
+            )));
+        }
+
+        sqlx::query("DELETE FROM credentials WHERE credential_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    // ============================================================
+    // Shared Resources CRUD
+    // ============================================================
+
+    async fn validate_shared_resource_spec_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        resource_id: &str,
+        spec: &SharedResourceSpec,
+    ) -> TaskFlowResult<()> {
+        match spec {
+            SharedResourceSpec::Server {
+                host,
+                port,
+                bastion_resource_id,
+                credential_slots,
+                ..
+            } => {
+                validate_server_host(host)?;
+                if *port == 0 {
+                    return Err(TaskFlowError::InvalidRequest(
+                        "server port must be 1..=65535".into(),
+                    ));
+                }
+                Self::validate_credential_slots_tx(tx, credential_slots).await?;
+                if let Some(bastion_id) = bastion_resource_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if bastion_id == resource_id {
+                        return Err(TaskFlowError::InvalidRequest(
+                            "server cannot use itself as bastion_resource_id".into(),
+                        ));
+                    }
+                    let all = Self::load_all_resources_tx(tx).await?;
+                    let by_id: HashMap<&str, &SharedResource> =
+                        all.iter().map(|r| (r.resource_id.as_str(), r)).collect();
+                    let Some(bastion) = by_id.get(bastion_id) else {
+                        return Err(TaskFlowError::InvalidRequest(format!(
+                            "bastion_resource_id '{bastion_id}' not found"
+                        )));
+                    };
+                    if bastion.spec.kind() != SharedResourceKind::Server {
+                        return Err(TaskFlowError::InvalidRequest(format!(
+                            "bastion_resource_id '{bastion_id}' must be a SERVER resource"
+                        )));
+                    }
+                    let mut visited = HashSet::new();
+                    visited.insert(resource_id.to_string());
+                    let mut cursor = Some(bastion_id.to_string());
+                    while let Some(cur) = cursor {
+                        if !visited.insert(cur.clone()) {
+                            return Err(TaskFlowError::InvalidRequest(format!(
+                                "bastion chain cycle detected involving '{cur}'"
+                            )));
+                        }
+                        cursor = by_id
+                            .get(cur.as_str())
+                            .and_then(|r| r.spec.bastion_resource_id().map(str::to_string));
+                    }
+                }
+            }
+            SharedResourceSpec::Endpoint {
+                protocol,
+                endpoint_url,
+                credential_slots,
+                ..
+            } => {
+                if protocol.trim().is_empty() || endpoint_url.trim().is_empty() {
+                    return Err(TaskFlowError::InvalidRequest(
+                        "endpoint protocol and endpoint_url cannot be empty".into(),
+                    ));
+                }
+                Self::validate_credential_slots_tx(tx, credential_slots).await?;
+            }
+            SharedResourceSpec::KvConfig { entries } => {
+                let mut seen_norm = HashSet::new();
+                for key in entries.keys() {
+                    let trimmed = key.trim();
+                    let norm = normalize_env_segment(trimmed);
+                    if trimmed.is_empty() || trimmed.len() > 64 || norm.is_empty() {
+                        return Err(TaskFlowError::InvalidRequest(format!(
+                            "kv_config key '{trimmed}' must be 1..=64 ASCII alphanumeric/underscore chars"
+                        )));
+                    }
+                    if !seen_norm.insert(norm.clone()) {
+                        return Err(TaskFlowError::InvalidRequest(format!(
+                            "kv_config keys collide after env normalization at '{norm}'"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn validate_credential_slots_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        slots: &[ResourceCredentialSlot],
+    ) -> TaskFlowResult<()> {
+        let mut roles = HashSet::new();
+        for slot in slots {
+            validate_slot_role(&slot.role)?;
+            if !roles.insert(slot.role.trim().to_string()) {
+                return Err(TaskFlowError::Conflict(format!(
+                    "duplicate credential slot role '{}'",
+                    slot.role
+                )));
+            }
+            let exists: Option<(String,)> =
+                sqlx::query_as("SELECT credential_id FROM credentials WHERE credential_id = ?")
+                    .bind(slot.credential_id.trim())
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(db_err)?;
+            if exists.is_none() {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "credential '{}' in slot '{}' not found",
+                    slot.credential_id, slot.role
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn list_shared_resources(
+        &self,
+        q: &SharedResourceListQuery,
+    ) -> TaskFlowResult<Vec<SharedResource>> {
+        let mut tx = self.begin_read().await?;
+        let mut resources = Self::load_all_resources_tx(&mut tx).await?;
+        let bindings = Self::load_all_bindings_tx(&mut tx).await?;
+        let workspaces = Self::load_workspace_briefs_tx(&mut tx).await?;
+        tx.commit().await.map_err(db_err)?;
+
+        let all_snapshot = resources.clone();
+        for res in &mut resources {
+            let refs =
+                Self::compute_resource_references(res, &all_snapshot, &bindings, &workspaces);
+            let ws_count: BTreeSet<&str> = refs
+                .references
+                .iter()
+                .filter(|r| {
+                    r.target_kind == "WORKSPACE_DIRECT" || r.target_kind == "WORKSPACE_SELECTOR"
+                })
+                .map(|r| r.target_id.as_str())
+                .collect();
+            res.bound_workspace_count = ws_count.len() as u64;
+        }
+
+        let kind_filter = q
+            .kind
+            .as_deref()
+            .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("all"))
+            .and_then(SharedResourceKind::parse);
+        if q.kind
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("all"))
+            && kind_filter.is_none()
+        {
+            return Ok(Vec::new());
+        }
+        let group_filter = q
+            .group
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+        let tag_filter = q
+            .tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+        let text_q =
+            q.q.as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+
+        Ok(resources
+            .into_iter()
+            .filter(|r| {
+                if let Some(k) = kind_filter
+                    && r.spec.kind() != k
+                {
+                    return false;
+                }
+                if let Some(grp) = group_filter
+                    && r.owner_group != grp
+                {
+                    return false;
+                }
+                if let Some(tag) = tag_filter
+                    && !r.tags.iter().any(|t| t == tag)
+                {
+                    return false;
+                }
+                if let Some(ref needle) = text_q {
+                    let hay = format!(
+                        "{} {} {} {} {} {}",
+                        r.resource_id,
+                        r.name,
+                        r.default_alias,
+                        r.owner_group,
+                        r.description,
+                        r.tags.join(" ")
+                    )
+                    .to_ascii_lowercase();
+                    if !hay.contains(needle) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect())
+    }
+
+    pub async fn get_shared_resource(&self, id: &str) -> TaskFlowResult<SharedResource> {
+        let mut tx = self.begin_read().await?;
+        let resources = Self::load_all_resources_tx(&mut tx).await?;
+        let bindings = Self::load_all_bindings_tx(&mut tx).await?;
+        let workspaces = Self::load_workspace_briefs_tx(&mut tx).await?;
+        tx.commit().await.map_err(db_err)?;
+
+        let mut res = resources
+            .iter()
+            .find(|r| r.resource_id == id)
+            .cloned()
+            .ok_or_else(|| TaskFlowError::NotFound(format!("shared resource '{id}' not found")))?;
+        let refs = Self::compute_resource_references(&res, &resources, &bindings, &workspaces);
+        let ws_count: BTreeSet<&str> = refs
+            .references
+            .iter()
+            .filter(|r| {
+                r.target_kind == "WORKSPACE_DIRECT" || r.target_kind == "WORKSPACE_SELECTOR"
+            })
+            .map(|r| r.target_id.as_str())
+            .collect();
+        res.bound_workspace_count = ws_count.len() as u64;
+        Ok(res)
+    }
+
+    pub async fn create_shared_resource(
+        &self,
+        req: CreateSharedResourceRequest,
+    ) -> TaskFlowResult<(SharedResource, Vec<String>)> {
+        let name = req.name.trim().to_string();
+        if name.is_empty() {
+            return Err(TaskFlowError::InvalidRequest(
+                "resource name cannot be empty".into(),
+            ));
+        }
+        let default_alias = req.default_alias.trim().to_string();
+        validate_resource_alias(&default_alias)?;
+
+        let spec = normalize_shared_resource_spec(req.spec);
+        let prefix = match spec.kind() {
+            SharedResourceKind::Server => "SRV",
+            SharedResourceKind::Endpoint => "EP",
+            SharedResourceKind::KvConfig => "CFG",
+        };
+        let resource_id = match req
+            .resource_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                validate_entity_id(raw, "resource_id")?;
+                raw.to_string()
+            }
+            None => format!(
+                "{prefix}-{}",
+                Uuid::new_v4().simple().to_string()[..8].to_uppercase()
+            ),
+        };
+
+        let mut tx = self.begin_write().await?;
+        let id_exists: Option<(String,)> =
+            sqlx::query_as("SELECT resource_id FROM shared_resources WHERE resource_id = ?")
+                .bind(&resource_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        if id_exists.is_some() {
+            return Err(TaskFlowError::Conflict(format!(
+                "shared resource '{resource_id}' already exists"
+            )));
+        }
+        let alias_exists: Option<(String,)> = sqlx::query_as(
+            "SELECT resource_id FROM shared_resources WHERE LOWER(default_alias) = LOWER(?)",
+        )
+        .bind(&default_alias)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if alias_exists.is_some() {
+            return Err(TaskFlowError::Conflict(format!(
+                "default_alias '{default_alias}' is already in use"
+            )));
+        }
+
+        Self::validate_shared_resource_spec_tx(&mut tx, &resource_id, &spec).await?;
+
+        let owner_group = {
+            let g = req.owner_group.trim();
+            if g.is_empty() { "default" } else { g }.to_string()
+        };
+        let tags = clean_tags(req.tags);
+        let tags_json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string());
+        let spec_json = serde_json::to_string(&spec)
+            .map_err(|e| TaskFlowError::Internal(format!("serialize spec failed: {e}")))?;
+        let now = now_utc_str();
+
+        sqlx::query(
+            r#"
+            INSERT INTO shared_resources (
+                resource_id, name, kind, default_alias, owner_group, tags_json,
+                description, spec_json, revision, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            "#,
+        )
+        .bind(&resource_id)
+        .bind(&name)
+        .bind(spec.kind().as_str())
+        .bind(&default_alias)
+        .bind(&owner_group)
+        .bind(&tags_json)
+        .bind(req.description.trim())
+        .bind(&spec_json)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let candidate = SharedResource {
+            resource_id: resource_id.clone(),
+            name,
+            default_alias,
+            owner_group,
+            tags,
+            description: req.description.trim().to_string(),
+            spec,
+            revision: 1,
+            bound_workspace_count: 0,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        let affected_ws_ids = self
+            .recompute_resource_affected_workspaces_tx(&mut tx, &candidate, &BTreeSet::new())
+            .await?;
+        tx.commit().await.map_err(db_err)?;
+
+        let out = self.get_shared_resource(&resource_id).await?;
+        Ok((out, affected_ws_ids))
+    }
+
+    pub async fn patch_shared_resource(
+        &self,
+        id: &str,
+        req: PatchSharedResourceRequest,
+    ) -> TaskFlowResult<(SharedResource, Vec<String>)> {
+        let mut tx = self.begin_write().await?;
+        let all_before = Self::load_all_resources_tx(&mut tx).await?;
+        let old = all_before
+            .iter()
+            .find(|r| r.resource_id == id)
+            .cloned()
+            .ok_or_else(|| TaskFlowError::NotFound(format!("shared resource '{id}' not found")))?;
+        let bindings = Self::load_all_bindings_tx(&mut tx).await?;
+        let before_affected =
+            Self::collect_affected_workspaces_for_resource(&old, &bindings, &all_before);
+
+        let name = match req.name {
+            Some(n) => {
+                let t = n.trim().to_string();
+                if t.is_empty() {
+                    return Err(TaskFlowError::InvalidRequest(
+                        "resource name cannot be empty".into(),
+                    ));
+                }
+                t
+            }
+            None => old.name.clone(),
+        };
+        let default_alias = match req.default_alias {
+            Some(a) => {
+                let t = a.trim().to_string();
+                validate_resource_alias(&t)?;
+                if !t.eq_ignore_ascii_case(&old.default_alias) {
+                    let conflict: Option<(String,)> = sqlx::query_as(
+                        "SELECT resource_id FROM shared_resources WHERE LOWER(default_alias) = LOWER(?) AND resource_id != ?",
+                    )
+                    .bind(&t)
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                    if conflict.is_some() {
+                        return Err(TaskFlowError::Conflict(format!(
+                            "default_alias '{t}' is already in use"
+                        )));
+                    }
+                }
+                t
+            }
+            None => old.default_alias.clone(),
+        };
+        let owner_group = match req.owner_group {
+            Some(g) => {
+                let t = g.trim();
+                if t.is_empty() { "default" } else { t }.to_string()
+            }
+            None => old.owner_group.clone(),
+        };
+        let tags = req.tags.map(clean_tags).unwrap_or_else(|| old.tags.clone());
+        let description = req
+            .description
+            .map(|d| d.trim().to_string())
+            .unwrap_or_else(|| old.description.clone());
+        let spec = match req.spec {
+            Some(raw_s) => {
+                let s = normalize_shared_resource_spec(raw_s);
+                if s.kind() != SharedResourceKind::Server {
+                    let has_dependents = all_before.iter().any(|other| {
+                        other.resource_id != id && other.spec.bastion_resource_id() == Some(id)
+                    });
+                    if has_dependents {
+                        return Err(TaskFlowError::Conflict(format!(
+                            "resource '{id}' is used as bastion jump host and must remain SERVER"
+                        )));
+                    }
+                }
+                Self::validate_shared_resource_spec_tx(&mut tx, id, &s).await?;
+                s
+            }
+            None => old.spec.clone(),
+        };
+
+        let tags_json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string());
+        let spec_json = serde_json::to_string(&spec)
+            .map_err(|e| TaskFlowError::Internal(format!("serialize spec failed: {e}")))?;
+        let new_rev = old.revision + 1;
+        let now = now_utc_str();
+
+        sqlx::query(
+            r#"
+            UPDATE shared_resources
+            SET name = ?, kind = ?, default_alias = ?, owner_group = ?,
+                tags_json = ?, description = ?, spec_json = ?, revision = ?, updated_at = ?
+            WHERE resource_id = ?
+            "#,
+        )
+        .bind(&name)
+        .bind(spec.kind().as_str())
+        .bind(&default_alias)
+        .bind(&owner_group)
+        .bind(&tags_json)
+        .bind(&description)
+        .bind(&spec_json)
+        .bind(new_rev)
+        .bind(&now)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let updated = SharedResource {
+            resource_id: id.to_string(),
+            name,
+            default_alias,
+            owner_group,
+            tags,
+            description,
+            spec,
+            revision: new_rev,
+            bound_workspace_count: 0,
+            created_at: old.created_at,
+            updated_at: now,
+        };
+        let affected_ws_ids = self
+            .recompute_resource_affected_workspaces_tx(&mut tx, &updated, &before_affected)
+            .await?;
+        tx.commit().await.map_err(db_err)?;
+
+        let out = self.get_shared_resource(id).await?;
+        Ok((out, affected_ws_ids))
+    }
+
+    pub async fn get_shared_resource_references(
+        &self,
+        id: &str,
+    ) -> TaskFlowResult<SharedResourceReferencesResponse> {
+        let mut tx = self.begin_read().await?;
+        let resources = Self::load_all_resources_tx(&mut tx).await?;
+        let res = resources
+            .iter()
+            .find(|r| r.resource_id == id)
+            .cloned()
+            .ok_or_else(|| TaskFlowError::NotFound(format!("shared resource '{id}' not found")))?;
+        let bindings = Self::load_all_bindings_tx(&mut tx).await?;
+        let workspaces = Self::load_workspace_briefs_tx(&mut tx).await?;
+        tx.commit().await.map_err(db_err)?;
+
+        Ok(Self::compute_resource_references(
+            &res,
+            &resources,
+            &bindings,
+            &workspaces,
+        ))
+    }
+
+    pub async fn delete_shared_resource(&self, id: &str) -> TaskFlowResult<Vec<String>> {
+        let mut tx = self.begin_write().await?;
+        let resources = Self::load_all_resources_tx(&mut tx).await?;
+        let res = resources
+            .iter()
+            .find(|r| r.resource_id == id)
+            .cloned()
+            .ok_or_else(|| TaskFlowError::NotFound(format!("shared resource '{id}' not found")))?;
+        let bindings = Self::load_all_bindings_tx(&mut tx).await?;
+        let workspaces = Self::load_workspace_briefs_tx(&mut tx).await?;
+        let refs = Self::compute_resource_references(&res, &resources, &bindings, &workspaces);
+        if refs.direct_reference_count > 0 {
+            let direct: Vec<String> = refs
+                .references
+                .iter()
+                .filter(|r| r.target_kind != "WORKSPACE_SELECTOR")
+                .map(|r| format!("{}:{} ({})", r.target_kind, r.target_id, r.detail))
+                .collect();
+            return Err(TaskFlowError::Conflict(format!(
+                "shared resource '{id}' has direct references: {}",
+                direct.join("; ")
+            )));
+        }
+
+        let affected: Vec<String> =
+            Self::collect_affected_workspaces_for_resource(&res, &bindings, &resources)
+                .into_iter()
+                .collect();
+
+        sqlx::query("DELETE FROM shared_resources WHERE resource_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+
+        for ws_id in &affected {
+            self.recompute_workspace_digest_tx(&mut tx, ws_id).await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(affected)
+    }
+
+    // ============================================================
+    // Affected Workspace Discovery & Digest Recomputation
+    // ============================================================
+
+    fn collect_affected_workspaces_for_resource(
+        res: &SharedResource,
+        bindings: &[WorkspaceResourceBinding],
+        all_resources: &[SharedResource],
+    ) -> BTreeSet<String> {
+        let mut target_res_ids = HashSet::new();
+        target_res_ids.insert(res.resource_id.clone());
+        // Include servers whose bastion chain passes through `res`.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for other in all_resources {
+                if let Some(bastion) = other.spec.bastion_resource_id()
+                    && target_res_ids.contains(bastion)
+                    && target_res_ids.insert(other.resource_id.clone())
+                {
+                    changed = true;
+                }
+            }
+        }
+
+        let mut ws_ids = BTreeSet::new();
+        for b in bindings {
+            match &b.target {
+                ResourceBindingTarget::DirectResource { resource_id, .. }
+                    if target_res_ids.contains(resource_id) =>
+                {
+                    ws_ids.insert(b.workspace_id.clone());
+                }
+                ResourceBindingTarget::ResourceSelector {
+                    owner_group,
+                    required_tags,
+                    kinds,
+                    ..
+                } if all_resources.iter().any(|r| {
+                    target_res_ids.contains(&r.resource_id)
+                        && selector_matches_resource(
+                            owner_group.as_deref(),
+                            required_tags,
+                            kinds,
+                            r,
+                        )
+                }) =>
+                {
+                    ws_ids.insert(b.workspace_id.clone());
+                }
+                _ => {}
+            }
+        }
+        ws_ids
+    }
+
+    async fn recompute_resource_affected_workspaces_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        res: &SharedResource,
+        extra_before: &BTreeSet<String>,
+    ) -> TaskFlowResult<Vec<String>> {
+        let all_resources = Self::load_all_resources_tx(tx).await?;
+        let bindings = Self::load_all_bindings_tx(tx).await?;
+        let mut affected =
+            Self::collect_affected_workspaces_for_resource(res, &bindings, &all_resources);
+        for ws_id in extra_before {
+            affected.insert(ws_id.clone());
+        }
+        let out: Vec<String> = affected.into_iter().collect();
+        for ws_id in &out {
+            self.recompute_workspace_digest_tx(tx, ws_id).await?;
+        }
+        Ok(out)
+    }
+
+    async fn find_and_recompute_credential_affected_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        credential_id: &str,
+    ) -> TaskFlowResult<Vec<String>> {
+        let resources = Self::load_all_resources_tx(tx).await?;
+        let bindings = Self::load_all_bindings_tx(tx).await?;
+        let mut ws_ids = BTreeSet::new();
+
+        for b in &bindings {
+            if let ResourceBindingTarget::DirectCredential {
+                credential_id: cid, ..
+            } = &b.target
+                && cid == credential_id
+            {
+                ws_ids.insert(b.workspace_id.clone());
+            }
+        }
+        for res in &resources {
+            if res
+                .spec
+                .credential_slots()
+                .iter()
+                .any(|s| s.credential_id == credential_id)
+            {
+                let res_ws =
+                    Self::collect_affected_workspaces_for_resource(res, &bindings, &resources);
+                ws_ids.extend(res_ws);
+            }
+        }
+        let out: Vec<String> = ws_ids.into_iter().collect();
+        for ws_id in &out {
+            self.recompute_workspace_digest_tx(tx, ws_id).await?;
+        }
+        Ok(out)
+    }
+
+    async fn recompute_workspace_digest_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        workspace_id: &str,
+    ) -> TaskFlowResult<Option<String>> {
+        let bindings = Self::load_workspace_bindings_tx(tx, workspace_id).await?;
+        let resolved = self
+            .resolve_bindings_inner_tx(tx, workspace_id, &bindings, false)
+            .await?;
+        sqlx::query("UPDATE workspaces SET resource_bundle_digest = ? WHERE workspace_id = ?")
+            .bind(&resolved.view.resource_bundle_digest)
+            .bind(workspace_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+        Ok(resolved.view.resource_bundle_digest)
+    }
+
+    // ============================================================
+    // Workspace Resource Bindings & Resolution Engine
+    // ============================================================
+
+    pub async fn get_workspace_resources_view(
+        &self,
+        workspace_id: &str,
+    ) -> TaskFlowResult<WorkspaceResourcesView> {
+        let ws = self.get_workspace(workspace_id).await?;
+        let mut tx = self.begin_read().await?;
+        let bindings = Self::load_workspace_bindings_tx(&mut tx, workspace_id).await?;
+        let mut resolved = self
+            .resolve_bindings_inner_tx(&mut tx, workspace_id, &bindings, false)
+            .await?;
+        tx.commit().await.map_err(db_err)?;
+
+        resolved.view.node_synced_resource_digest = ws.node_synced_resource_digest.clone();
+        resolved.view.pending_sync = ws.assigned_node_id.is_some()
+            && resolved.view.resource_bundle_digest != ws.node_synced_resource_digest;
+        Ok(resolved.view)
+    }
+
+    pub async fn preview_workspace_resources(
+        &self,
+        workspace_id: &str,
+        inputs: Vec<WorkspaceResourceBindingInput>,
+    ) -> TaskFlowResult<WorkspaceResourcesView> {
+        let ws = self.get_workspace(workspace_id).await.ok();
+        let synthetic = Self::synthesize_bindings(workspace_id, inputs);
+        let mut tx = self.begin_read().await?;
+        let mut resolved = self
+            .resolve_bindings_inner_tx(&mut tx, workspace_id, &synthetic, false)
+            .await?;
+        tx.commit().await.map_err(db_err)?;
+
+        if let Some(ws) = ws {
+            resolved.view.node_synced_resource_digest = ws.node_synced_resource_digest.clone();
+            resolved.view.pending_sync = ws.assigned_node_id.is_some()
+                && resolved.view.resource_bundle_digest != ws.node_synced_resource_digest;
+        } else {
+            resolved.view.node_synced_resource_digest = None;
+            resolved.view.pending_sync = false;
+        }
+        Ok(resolved.view)
+    }
+
+    pub(crate) async fn put_workspace_resources_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        workspace_id: &str,
+        inputs: Vec<WorkspaceResourceBindingInput>,
+    ) -> TaskFlowResult<WorkspaceResourcesView> {
+        let bindings = Self::synthesize_bindings(workspace_id, inputs);
+        let mut seen_binding_ids = HashSet::new();
+        for b in &bindings {
+            if !seen_binding_ids.insert(b.binding_id.clone()) {
+                return Err(TaskFlowError::Conflict(format!(
+                    "duplicate binding_id '{}' in request",
+                    b.binding_id
+                )));
+            }
+            let other_ws: Option<(String,)> = sqlx::query_as(
+                "SELECT workspace_id FROM workspace_resource_bindings WHERE binding_id = ? AND workspace_id != ?",
+            )
+            .bind(&b.binding_id)
+            .bind(workspace_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_err)?;
+            if let Some((owner_ws,)) = other_ws {
+                return Err(TaskFlowError::Conflict(format!(
+                    "binding_id '{}' already belongs to workspace '{}'",
+                    b.binding_id, owner_ws
+                )));
+            }
+        }
+
+        let resolved = self
+            .resolve_bindings_inner_tx(tx, workspace_id, &bindings, true)
+            .await?;
+
+        if let Some(first_conflict) = resolved.view.conflicts.first() {
+            let err_msg = format!("{} ({})", first_conflict.message, first_conflict.key);
+            return Err(match first_conflict.kind.as_str() {
+                "RESERVED_ENV_NAME" | "INVALID_ALIAS" | "INVALID_SELECTOR"
+                | "INVALID_ENV_ALIAS" => TaskFlowError::InvalidRequest(err_msg),
+                _ => TaskFlowError::Conflict(err_msg),
+            });
+        }
+
+        sqlx::query("DELETE FROM workspace_resource_bindings WHERE workspace_id = ?")
+            .bind(workspace_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+
+        for b in &bindings {
+            let target_json = serde_json::to_string(&b.target)
+                .map_err(|e| TaskFlowError::Internal(format!("serialize binding failed: {e}")))?;
+            sqlx::query(
+                r#"
+                INSERT INTO workspace_resource_bindings (
+                    binding_id, workspace_id, mode, target_json, read_only_note, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                "#,
+            )
+            .bind(&b.binding_id)
+            .bind(workspace_id)
+            .bind(b.target.mode_str())
+            .bind(&target_json)
+            .bind(&b.read_only_notice)
+            .bind(&b.created_at)
+            .bind(&b.updated_at)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+        }
+
+        let now = now_utc_str();
+        sqlx::query(
+            "UPDATE workspaces SET resource_bundle_digest = ?, updated_at = ?, version = version + 1 WHERE workspace_id = ?",
+        )
+        .bind(&resolved.view.resource_bundle_digest)
+        .bind(&now)
+        .bind(workspace_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+
+        Ok(resolved.view)
+    }
+
+    pub async fn put_workspace_resources(
+        &self,
+        workspace_id: &str,
+        inputs: Vec<WorkspaceResourceBindingInput>,
+    ) -> TaskFlowResult<WorkspaceResourcesView> {
+        let ws = self.get_workspace(workspace_id).await?;
+        let mut tx = self.begin_write().await?;
+        let mut view = self
+            .put_workspace_resources_in_tx(&mut tx, workspace_id, inputs)
+            .await?;
+        tx.commit().await.map_err(db_err)?;
+
+        view.node_synced_resource_digest = ws.node_synced_resource_digest.clone();
+        view.pending_sync = ws.assigned_node_id.is_some()
+            && view.resource_bundle_digest != ws.node_synced_resource_digest;
+        Ok(view)
+    }
+
+    pub async fn build_workspace_resources_payload(
+        &self,
+        workspace_id: &str,
+    ) -> TaskFlowResult<ResolvedWorkspaceResourcesPayload> {
+        let mut tx = self.begin_read().await?;
+        let bindings = Self::load_workspace_bindings_tx(&mut tx, workspace_id).await?;
+        let resolved = self
+            .resolve_bindings_inner_tx(&mut tx, workspace_id, &bindings, true)
+            .await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(resolved.payload)
+    }
+
+    pub async fn mark_workspace_resource_synced(
+        &self,
+        workspace_id: &str,
+        expected_epoch: i64,
+        digest: Option<&str>,
+    ) -> TaskFlowResult<Workspace> {
+        let now = now_utc_str();
+        let res = sqlx::query(
+            "UPDATE workspaces SET node_synced_resource_digest = ?, updated_at = ?, version = version + 1 WHERE workspace_id = ? AND current_epoch = ?",
+        )
+        .bind(digest)
+        .bind(&now)
+        .bind(workspace_id)
+        .bind(expected_epoch)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            let _ = self.get_workspace(workspace_id).await?;
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {workspace_id} epoch fenced (expected_epoch={expected_epoch})"
+            )));
+        }
+        self.get_workspace(workspace_id).await
+    }
+
+    /// Resolves `cred:<credential_id>` for Git / ProcessDataStore HTTPS Bearer or Basic/Token auth.
+    /// Non-`cred:` values are returned unchanged for backward compatibility.
+    pub async fn resolve_credential_ref_for_git(
+        &self,
+        raw_ref: Option<&str>,
+    ) -> TaskFlowResult<Option<String>> {
+        let Some(raw) = raw_ref.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let Some(cred_id) = parse_credential_ref_id(raw) else {
+            return Ok(Some(raw.to_string()));
+        };
+        let (_summary, payload) = self.decrypt_credential_secret(cred_id).await?;
+        let tok = match payload {
+            CredentialSecretPayload::ApiToken {
+                token,
+                scheme,
+                header_name,
+                ..
+            } => {
+                let tok_clean = token.trim();
+                let hdr = header_name.trim();
+                let sch = scheme.trim();
+                if contains_git_header_unsafe_chars(tok_clean)
+                    || contains_git_header_unsafe_chars(hdr)
+                    || contains_git_header_unsafe_chars(sch)
+                {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "api_token credential '{cred_id}' contains forbidden control characters for Git auth"
+                    )));
+                }
+                if hdr.eq_ignore_ascii_case("Authorization") && sch.eq_ignore_ascii_case("Bearer") {
+                    format!("__HDR__:Authorization: Bearer {tok_clean}")
+                } else if sch.eq_ignore_ascii_case("Raw") {
+                    format!("__HDR__:{hdr}: {tok_clean}")
+                } else {
+                    format!("__HDR__:{hdr}: {sch} {tok_clean}")
+                }
+            }
+            CredentialSecretPayload::Password { username, password } => {
+                let u = username.trim();
+                if u.contains(':')
+                    || contains_git_header_unsafe_chars(u)
+                    || contains_git_header_unsafe_chars(&password)
+                {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "password credential '{cred_id}' contains forbidden characters for HTTP Basic auth"
+                    )));
+                }
+                let encoded = general_purpose::STANDARD.encode(format!("{u}:{password}"));
+                format!("__HDR__:Authorization: Basic {encoded}")
+            }
+            CredentialSecretPayload::KvSecret { entries } => {
+                let raw_val = entries
+                    .iter()
+                    .find(|(k, _)| {
+                        matches!(normalize_env_segment(k).as_str(), "TOKEN" | "GIT_TOKEN")
+                    })
+                    .or_else(|| {
+                        entries
+                            .iter()
+                            .find(|(k, _)| normalize_env_segment(k) == "PASSWORD")
+                    })
+                    .map(|(_, v)| v.clone())
+                    .ok_or_else(|| {
+                        TaskFlowError::InvalidRequest(format!(
+                            "kv_secret credential '{cred_id}' has no TOKEN/PASSWORD/GIT_TOKEN key for Git auth"
+                        ))
+                    })?;
+                if contains_git_header_unsafe_chars(&raw_val) {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "kv_secret credential '{cred_id}' value contains CR/LF/NUL forbidden for Git HTTP auth"
+                    )));
+                }
+                format!("__HDR__:Authorization: Bearer {raw_val}")
+            }
+            CredentialSecretPayload::SshKey { .. } => {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "ssh_key credential '{cred_id}' cannot be used as HTTP git credential_ref; mount the credential/server in workspace resources and use $TASKFLOW_SSH_CONFIG"
+                )));
+            }
+        };
+        Ok(Some(tok))
+    }
+
+    fn synthesize_bindings(
+        workspace_id: &str,
+        inputs: Vec<WorkspaceResourceBindingInput>,
+    ) -> Vec<WorkspaceResourceBinding> {
+        let now = now_utc_str();
+        inputs
+            .into_iter()
+            .map(|inp| WorkspaceResourceBinding {
+                binding_id: inp
+                    .binding_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        format!(
+                            "BIND-{}",
+                            Uuid::new_v4().simple().to_string()[..8].to_uppercase()
+                        )
+                    }),
+                workspace_id: workspace_id.to_string(),
+                target: normalize_binding_target(inp.target),
+                read_only_notice: inp
+                    .read_only_notice
+                    .map(|n| n.trim().to_string())
+                    .filter(|n| !n.is_empty()),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .collect()
+    }
+
+    async fn resolve_bindings_inner_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        workspace_id: &str,
+        bindings: &[WorkspaceResourceBinding],
+        include_secrets: bool,
+    ) -> TaskFlowResult<InternalResolvedBundle> {
+        let all_resources = Self::load_all_resources_tx(tx).await?;
+        let all_cred_rows = Self::load_all_credentials_rows_tx(tx).await?;
+        let res_map: HashMap<&str, &SharedResource> = all_resources
+            .iter()
+            .map(|r| (r.resource_id.as_str(), r))
+            .collect();
+        let cred_row_map: HashMap<&str, &CredentialRow> = all_cred_rows
+            .iter()
+            .map(|c| (c.credential_id.as_str(), c))
+            .collect();
+
+        let mut conflicts: Vec<ResourceConflictDetail> = Vec::new();
+        let mut notes: Vec<String> = Vec::new();
+
+        #[derive(Clone)]
+        struct SelectedResource<'a> {
+            resource: &'a SharedResource,
+            alias: String,
+            source_mode: &'static str,
+            env_aliases: BTreeMap<String, String>,
+        }
+        struct SelectedCred<'a> {
+            row: &'a CredentialRow,
+            kind: CredentialKind,
+            alias: String,
+            env_aliases: BTreeMap<String, String>,
+        }
+
+        let mut selected_resources: Vec<SelectedResource<'_>> = Vec::new();
+        let mut selected_res_ids: HashSet<String> = HashSet::new();
+        let mut used_resource_aliases: HashMap<String, String> = HashMap::new();
+        let mut selected_creds: Vec<SelectedCred<'_>> = Vec::new();
+        let mut used_cred_aliases: HashMap<String, String> = HashMap::new();
+
+        // Pass 1: DirectResource & DirectCredential take top precedence.
+        for b in bindings {
+            if let Some(note) = b
+                .read_only_notice
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                notes.push(note.to_string());
+            }
+            match &b.target {
+                ResourceBindingTarget::DirectResource {
+                    resource_id,
+                    alias_override,
+                    env_aliases,
+                } => {
+                    let Some(res) = res_map.get(resource_id.as_str()) else {
+                        conflicts.push(ResourceConflictDetail {
+                            kind: "MISSING_TARGET".into(),
+                            key: resource_id.clone(),
+                            sources: vec![b.binding_id.clone()],
+                            message: format!("引用的共享资产 '{resource_id}' 不存在"),
+                        });
+                        continue;
+                    };
+                    let alias = alias_override
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&res.default_alias)
+                        .to_string();
+                    if let Err(err) = validate_resource_alias(&alias) {
+                        conflicts.push(ResourceConflictDetail {
+                            kind: "INVALID_ALIAS".into(),
+                            key: alias.clone(),
+                            sources: vec![res.name.clone()],
+                            message: err.to_string(),
+                        });
+                        continue;
+                    }
+                    if let Some(prev) = used_resource_aliases.get(&alias.to_ascii_lowercase()) {
+                        conflicts.push(ResourceConflictDetail {
+                            kind: "ALIAS_COLLISION".into(),
+                            key: alias.clone(),
+                            sources: vec![prev.clone(), res.name.clone()],
+                            message: format!("工作区内资产别名 '{alias}' 重复"),
+                        });
+                        continue;
+                    }
+                    if !selected_res_ids.insert(res.resource_id.clone()) {
+                        conflicts.push(ResourceConflictDetail {
+                            kind: "ALIAS_COLLISION".into(),
+                            key: res.resource_id.clone(),
+                            sources: vec![res.name.clone()],
+                            message: format!("共享资产 '{}' 被重复直接绑定", res.name),
+                        });
+                        continue;
+                    }
+                    used_resource_aliases.insert(alias.to_ascii_lowercase(), res.name.clone());
+                    selected_resources.push(SelectedResource {
+                        resource: res,
+                        alias,
+                        source_mode: "DIRECT_RESOURCE",
+                        env_aliases: env_aliases.clone(),
+                    });
+                }
+                ResourceBindingTarget::DirectCredential {
+                    credential_id,
+                    alias,
+                    env_aliases,
+                } => {
+                    let Some(row) = cred_row_map.get(credential_id.as_str()) else {
+                        conflicts.push(ResourceConflictDetail {
+                            kind: "MISSING_TARGET".into(),
+                            key: credential_id.clone(),
+                            sources: vec![b.binding_id.clone()],
+                            message: format!("引用的凭据 '{credential_id}' 不存在"),
+                        });
+                        continue;
+                    };
+                    let Some(kind) = CredentialKind::parse(&row.kind) else {
+                        continue;
+                    };
+                    let trimmed = alias.trim().to_string();
+                    if let Err(err) = validate_resource_alias(&trimmed) {
+                        conflicts.push(ResourceConflictDetail {
+                            kind: "INVALID_ALIAS".into(),
+                            key: trimmed,
+                            sources: vec![row.name.clone()],
+                            message: err.to_string(),
+                        });
+                        continue;
+                    }
+                    if let Some(prev) = used_cred_aliases.get(&trimmed.to_ascii_lowercase()) {
+                        conflicts.push(ResourceConflictDetail {
+                            kind: "ALIAS_COLLISION".into(),
+                            key: trimmed,
+                            sources: vec![prev.clone(), row.name.clone()],
+                            message: format!("独立凭据别名 '{}' 重复", alias.trim()),
+                        });
+                        continue;
+                    }
+                    used_cred_aliases.insert(trimmed.to_ascii_lowercase(), row.name.clone());
+                    selected_creds.push(SelectedCred {
+                        row,
+                        kind,
+                        alias: trimmed,
+                        env_aliases: env_aliases.clone(),
+                    });
+                }
+                ResourceBindingTarget::ResourceSelector { .. } => {}
+            }
+        }
+
+        // Pass 2: Dynamic ResourceSelector expansion in deterministic resource_id order.
+        let mut sorted_resources = all_resources.clone();
+        sorted_resources.sort_by(|a, b| a.resource_id.cmp(&b.resource_id));
+        for b in bindings {
+            if let ResourceBindingTarget::ResourceSelector {
+                owner_group,
+                required_tags,
+                kinds,
+                alias_prefix,
+            } = &b.target
+            {
+                let has_group = owner_group
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|g| !g.is_empty() && !g.eq_ignore_ascii_case("all"));
+                if !has_group && required_tags.is_empty() && kinds.is_empty() {
+                    conflicts.push(ResourceConflictDetail {
+                        kind: "INVALID_SELECTOR".into(),
+                        key: b.binding_id.clone(),
+                        sources: vec![b.binding_id.clone()],
+                        message: "动态选择规则必须至少指定分组、标签或资产类型之一".into(),
+                    });
+                    continue;
+                }
+                let prefix = alias_prefix.as_deref().map(str::trim).unwrap_or("");
+                if !prefix.is_empty()
+                    && let Err(err) = validate_resource_alias(prefix)
+                {
+                    conflicts.push(ResourceConflictDetail {
+                        kind: "INVALID_ALIAS".into(),
+                        key: prefix.to_string(),
+                        sources: vec![b.binding_id.clone()],
+                        message: format!("选择器别名前缀 '{prefix}' 无效: {err}"),
+                    });
+                    continue;
+                }
+                for res in &sorted_resources {
+                    if !selector_matches_resource(owner_group.as_deref(), required_tags, kinds, res)
+                    {
+                        continue;
+                    }
+                    if !selected_res_ids.insert(res.resource_id.clone()) {
+                        continue;
+                    }
+                    let base_alias = if prefix.is_empty() {
+                        res.default_alias.clone()
+                    } else {
+                        let candidate = format!("{prefix}{}", res.default_alias);
+                        if candidate.len() <= 64 {
+                            candidate
+                        } else {
+                            let truncated: String = candidate.chars().take(64).collect();
+                            truncated
+                        }
+                    };
+                    let mut final_alias = base_alias.clone();
+                    if used_resource_aliases.contains_key(&final_alias.to_ascii_lowercase()) {
+                        let mut suffix = 2usize;
+                        loop {
+                            let try_alias = clamped_suffixed_alias(&base_alias, suffix);
+                            if !used_resource_aliases.contains_key(&try_alias.to_ascii_lowercase())
+                            {
+                                notes.push(format!(
+                                    "选择器命中的资产 '{}' 别名与已有别名冲突，自动重命名为 '{try_alias}'",
+                                    res.name
+                                ));
+                                final_alias = try_alias;
+                                break;
+                            }
+                            suffix += 1;
+                        }
+                    }
+                    used_resource_aliases
+                        .insert(final_alias.to_ascii_lowercase(), res.name.clone());
+                    if let Some(orig) = res_map.get(res.resource_id.as_str()) {
+                        selected_resources.push(SelectedResource {
+                            resource: orig,
+                            alias: final_alias,
+                            source_mode: "RESOURCE_SELECTOR",
+                            env_aliases: BTreeMap::new(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Pass 3: Pull transitive bastion jump servers if any selected Server references one.
+        let mut idx = 0usize;
+        while idx < selected_resources.len() {
+            let bastion_id = selected_resources[idx]
+                .resource
+                .spec
+                .bastion_resource_id()
+                .map(str::to_string);
+            idx += 1;
+            if let Some(bid) = bastion_id
+                && selected_res_ids.insert(bid.clone())
+                && let Some(bastion_res) = res_map.get(bid.as_str())
+            {
+                let base_alias = bastion_res.default_alias.clone();
+                let mut final_alias = base_alias.clone();
+                if used_resource_aliases.contains_key(&final_alias.to_ascii_lowercase()) {
+                    let mut suffix = 2usize;
+                    loop {
+                        let candidate = clamped_suffixed_alias(&base_alias, suffix);
+                        if !used_resource_aliases.contains_key(&candidate.to_ascii_lowercase()) {
+                            final_alias = candidate;
+                            break;
+                        }
+                        suffix += 1;
+                    }
+                }
+                used_resource_aliases
+                    .insert(final_alias.to_ascii_lowercase(), bastion_res.name.clone());
+                selected_resources.push(SelectedResource {
+                    resource: bastion_res,
+                    alias: final_alias,
+                    source_mode: "BASTION_AUTO",
+                    env_aliases: BTreeMap::new(),
+                });
+            }
+        }
+
+        let res_alias_by_id: HashMap<&str, String> = selected_resources
+            .iter()
+            .map(|sr| (sr.resource.resource_id.as_str(), sr.alias.clone()))
+            .collect();
+
+        // Lazy decrypted cache (secrets only when `include_secrets == true`;
+        // non-secret structural metadata for KvSecret/SshKey even on preview/view).
+        let mut decrypted_cache: HashMap<String, CredentialSecretPayload> = HashMap::new();
+        let mut schema_cache: HashMap<String, CredSchemaMeta> = HashMap::new();
+        let mut needed_cred_ids: BTreeSet<&str> = BTreeSet::new();
+        for sr in &selected_resources {
+            for slot in sr.resource.spec.credential_slots() {
+                needed_cred_ids.insert(slot.credential_id.as_str());
+            }
+        }
+        for sc in &selected_creds {
+            needed_cred_ids.insert(sc.row.credential_id.as_str());
+        }
+        for cid in needed_cred_ids {
+            if let Some(row) = cred_row_map.get(cid)
+                && let Some(kind) = CredentialKind::parse(&row.kind)
+                && (include_secrets
+                    || matches!(kind, CredentialKind::KvSecret | CredentialKind::SshKey))
+            {
+                let dec = self.master_key.decrypt_secret(
+                    &row.credential_id,
+                    kind,
+                    row.revision,
+                    &row.secret_nonce,
+                    &row.secret_cipher,
+                )?;
+                if include_secrets {
+                    decrypted_cache.insert(cid.to_string(), dec);
+                } else {
+                    let meta = match dec {
+                        CredentialSecretPayload::KvSecret { ref entries } => CredSchemaMeta {
+                            kv_keys: entries.keys().cloned().collect(),
+                            has_passphrase: false,
+                        },
+                        CredentialSecretPayload::SshKey { ref passphrase, .. } => CredSchemaMeta {
+                            kv_keys: Vec::new(),
+                            has_passphrase: passphrase.as_ref().is_some_and(|s| !s.is_empty()),
+                        },
+                        _ => CredSchemaMeta::default(),
+                    };
+                    schema_cache.insert(cid.to_string(), meta);
+                }
+            }
+        }
+
+        // Build env vars, manifest, SSH config, keys, and redaction entries.
+        let mut env_registry: BTreeMap<String, (String, String, bool, bool)> = BTreeMap::new(); // var -> (source_kind, source_alias, sensitive, is_custom)
+        let mut env_values: BTreeMap<String, String> = BTreeMap::new();
+        let mut ssh_keys: Vec<ResolvedSshKeyMaterial> = Vec::new();
+        let mut used_ssh_key_files: HashSet<String> = HashSet::new();
+        let mut redaction_secrets: Vec<ResolvedSecretEntry> = Vec::new();
+
+        let register_env = |env_reg: &mut BTreeMap<String, (String, String, bool, bool)>,
+                            env_vals: &mut BTreeMap<String, String>,
+                            conflicts_out: &mut Vec<ResourceConflictDetail>,
+                            name: String,
+                            val: Option<String>,
+                            src_kind: &str,
+                            src_alias: &str,
+                            sensitive: bool,
+                            is_custom: bool| {
+            let name_upper = name.to_ascii_uppercase();
+            if let Some((prev_kind, prev_alias, _, _)) = env_reg
+                .iter()
+                .find(|(existing, _)| existing.to_ascii_uppercase() == name_upper)
+                .map(|(_, v)| v)
+            {
+                conflicts_out.push(ResourceConflictDetail {
+                    kind: "ENV_ALIAS_COLLISION".into(),
+                    key: name.clone(),
+                    sources: vec![
+                        format!("{prev_kind}:{prev_alias}"),
+                        format!("{src_kind}:{src_alias}"),
+                    ],
+                    message: format!(
+                        "环境变量 '{name}' 被 '{prev_alias}' 与 '{src_alias}' 重复映射"
+                    ),
+                });
+                return;
+            }
+            env_reg.insert(
+                name.clone(),
+                (
+                    src_kind.to_string(),
+                    src_alias.to_string(),
+                    sensitive,
+                    is_custom,
+                ),
+            );
+            if let Some(v) = val {
+                env_vals.insert(name, v);
+            }
+        };
+
+        let mut server_views: Vec<ResolvedServerView> = Vec::new();
+        let mut endpoint_views: Vec<ResolvedEndpointView> = Vec::new();
+        let mut cred_views: Vec<ResolvedDirectCredentialView> = Vec::new();
+        let mut kv_views: Vec<ResolvedKvConfigView> = Vec::new();
+
+        let mut manifest_servers: Vec<Value> = Vec::new();
+        let mut manifest_endpoints: Vec<Value> = Vec::new();
+        let mut manifest_credentials: Vec<Value> = Vec::new();
+        let mut manifest_kv_configs: Vec<Value> = Vec::new();
+        let mut ssh_config_blocks: Vec<String> = Vec::new();
+
+        for sr in &selected_resources {
+            let norm_alias = normalize_env_segment(&sr.alias);
+            match &sr.resource.spec {
+                SharedResourceSpec::Server {
+                    host,
+                    port,
+                    os_family,
+                    environment,
+                    bastion_resource_id: _,
+                    credential_slots,
+                    ..
+                } => {
+                    let host_var = format!("TF_SRV_{norm_alias}_HOST");
+                    let port_var = format!("TF_SRV_{norm_alias}_PORT");
+                    register_env(
+                        &mut env_registry,
+                        &mut env_values,
+                        &mut conflicts,
+                        host_var,
+                        Some(host.clone()),
+                        "SERVER",
+                        &sr.alias,
+                        false,
+                        false,
+                    );
+                    register_env(
+                        &mut env_registry,
+                        &mut env_values,
+                        &mut conflicts,
+                        port_var,
+                        Some(port.to_string()),
+                        "SERVER",
+                        &sr.alias,
+                        false,
+                        false,
+                    );
+
+                    let bastion_alias = sr
+                        .resource
+                        .spec
+                        .bastion_resource_id()
+                        .and_then(|bid| res_alias_by_id.get(bid).cloned());
+                    let mut slot_views = Vec::new();
+                    let mut manifest_creds = serde_json::Map::new();
+                    let mut slot_field_vars: HashMap<String, (String, Option<String>, bool)> =
+                        HashMap::new();
+
+                    // SSH config parameters from "ssh" slot if present
+                    let mut ssh_user: Option<String> = None;
+                    let mut ssh_key_file: Option<String> = None;
+                    let mut ssh_is_password = false;
+
+                    for slot in credential_slots {
+                        let Some(crow) = cred_row_map.get(slot.credential_id.as_str()) else {
+                            conflicts.push(ResourceConflictDetail {
+                                kind: "MISSING_TARGET".into(),
+                                key: slot.credential_id.clone(),
+                                sources: vec![sr.resource.name.clone()],
+                                message: format!(
+                                    "资产 '{}' 的槽位 '{}' 引用的凭据 '{}' 不存在",
+                                    sr.resource.name, slot.role, slot.credential_id
+                                ),
+                            });
+                            continue;
+                        };
+                        let Some(ckind) = CredentialKind::parse(&crow.kind) else {
+                            continue;
+                        };
+                        let role_clean = slot.role.trim();
+                        let norm_role = normalize_env_segment(role_clean);
+                        let env_prefix = format!("TF_SRV_{norm_alias}_{norm_role}");
+                        let dec = decrypted_cache.get(&crow.credential_id);
+                        let schema_meta = schema_cache.get(&crow.credential_id);
+                        let key_stem = format!("srv_{}_{}", sr.alias, role_clean);
+
+                        let (vars_created, manifest_slot_obj) =
+                            Self::populate_slot_env_and_manifest(
+                                &env_prefix,
+                                &key_stem,
+                                ckind,
+                                crow,
+                                dec,
+                                schema_meta,
+                                include_secrets,
+                                "SERVER",
+                                &sr.alias,
+                                role_clean,
+                                &mut env_registry,
+                                &mut env_values,
+                                &mut conflicts,
+                                &mut ssh_keys,
+                                &mut used_ssh_key_files,
+                                &mut redaction_secrets,
+                                &mut slot_field_vars,
+                            );
+
+                        if role_clean == "ssh" {
+                            match ckind {
+                                CredentialKind::SshKey => {
+                                    ssh_key_file = Some(format!(
+                                        "{RUNTIME_SSH_DIR_PLACEHOLDER}/{key_stem}.key"
+                                    ));
+                                    if let Some(CredentialSecretPayload::SshKey {
+                                        username, ..
+                                    }) = dec
+                                    {
+                                        ssh_user = Some(username.trim().to_string());
+                                    } else {
+                                        ssh_user = extract_user_from_preview(&crow.masked_preview);
+                                    }
+                                }
+                                CredentialKind::Password => {
+                                    ssh_is_password = true;
+                                    if let Some(CredentialSecretPayload::Password {
+                                        username,
+                                        ..
+                                    }) = dec
+                                    {
+                                        ssh_user = Some(username.trim().to_string());
+                                    } else {
+                                        ssh_user = extract_user_from_preview(&crow.masked_preview);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+
+                        manifest_creds.insert(role_clean.to_string(), manifest_slot_obj);
+                        slot_views.push(ResolvedSlotRefView {
+                            role: role_clean.to_string(),
+                            credential_id: crow.credential_id.clone(),
+                            credential_name: crow.name.clone(),
+                            kind: ckind,
+                            masked_preview: crow.masked_preview.clone(),
+                            env_vars: vars_created,
+                            note: slot.note.clone(),
+                        });
+                    }
+
+                    // Custom env_aliases on DirectResource SERVER
+                    for (field_spec, target_var) in &sr.env_aliases {
+                        Self::apply_custom_env_alias(
+                            field_spec,
+                            target_var,
+                            "SERVER",
+                            &sr.alias,
+                            &slot_field_vars,
+                            &mut env_registry,
+                            &mut env_values,
+                            &mut conflicts,
+                        );
+                    }
+
+                    if let Err(err) = validate_server_host(host) {
+                        conflicts.push(ResourceConflictDetail {
+                            kind: "INVALID_ALIAS".into(),
+                            key: sr.alias.clone(),
+                            sources: vec![sr.resource.name.clone()],
+                            message: err.to_string(),
+                        });
+                    }
+                    if let Some(ref u) = ssh_user
+                        && let Err(err) = validate_credential_username(u)
+                    {
+                        conflicts.push(ResourceConflictDetail {
+                            kind: "INVALID_ALIAS".into(),
+                            key: sr.alias.clone(),
+                            sources: vec![sr.resource.name.clone()],
+                            message: err.to_string(),
+                        });
+                    }
+
+                    // Build OpenSSH Host block
+                    let host_trimmed = host.trim();
+                    let host_for_ssh = host_trimmed
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .unwrap_or(host_trimmed);
+                    let mut lines = vec![
+                        format!("Host {}", sr.alias),
+                        format!("  HostName {host_for_ssh}"),
+                        format!("  Port {port}"),
+                    ];
+                    if let Some(ref u) = ssh_user {
+                        lines.push(format!("  User {}", u.trim()));
+                    }
+                    if let Some(ref b_alias) = bastion_alias {
+                        lines.push(format!("  ProxyJump {b_alias}"));
+                    }
+                    if let Some(ref kf) = ssh_key_file {
+                        lines.push(format!("  IdentityFile \"{kf}\""));
+                        lines.push("  IdentitiesOnly yes".to_string());
+                    } else if ssh_is_password {
+                        lines.push(
+                            "  PreferredAuthentications password,keyboard-interactive".to_string(),
+                        );
+                    }
+                    lines.push("  StrictHostKeyChecking accept-new".to_string());
+                    lines.push(format!(
+                        "  UserKnownHostsFile \"{RUNTIME_SSH_DIR_PLACEHOLDER}/known_hosts\""
+                    ));
+                    ssh_config_blocks.push(lines.join("\n"));
+
+                    manifest_servers.push(json!({
+                        "alias": sr.alias,
+                        "resource_id": sr.resource.resource_id,
+                        "host": host,
+                        "port": port,
+                        "owner_group": sr.resource.owner_group,
+                        "tags": sr.resource.tags,
+                        "environment": environment,
+                        "ssh_host_alias": sr.alias,
+                        "bastion_alias": bastion_alias,
+                        "credentials": Value::Object(manifest_creds),
+                    }));
+
+                    server_views.push(ResolvedServerView {
+                        resource_id: sr.resource.resource_id.clone(),
+                        name: sr.resource.name.clone(),
+                        alias: sr.alias.clone(),
+                        host: host.clone(),
+                        port: *port,
+                        owner_group: sr.resource.owner_group.clone(),
+                        tags: sr.resource.tags.clone(),
+                        environment: environment.clone(),
+                        os_family: os_family.clone(),
+                        bastion_alias,
+                        source_mode: sr.source_mode.to_string(),
+                        slots: slot_views,
+                    });
+                }
+                SharedResourceSpec::Endpoint {
+                    protocol,
+                    endpoint_url,
+                    environment,
+                    credential_slots,
+                    ..
+                } => {
+                    let url_var = format!("TF_EP_{norm_alias}_URL");
+                    register_env(
+                        &mut env_registry,
+                        &mut env_values,
+                        &mut conflicts,
+                        url_var,
+                        Some(endpoint_url.clone()),
+                        "ENDPOINT",
+                        &sr.alias,
+                        false,
+                        false,
+                    );
+
+                    let mut slot_views = Vec::new();
+                    let mut manifest_creds = serde_json::Map::new();
+                    let mut slot_field_vars: HashMap<String, (String, Option<String>, bool)> =
+                        HashMap::new();
+
+                    for slot in credential_slots {
+                        let Some(crow) = cred_row_map.get(slot.credential_id.as_str()) else {
+                            conflicts.push(ResourceConflictDetail {
+                                kind: "MISSING_TARGET".into(),
+                                key: slot.credential_id.clone(),
+                                sources: vec![sr.resource.name.clone()],
+                                message: format!(
+                                    "端点 '{}' 的槽位 '{}' 引用的凭据 '{}' 不存在",
+                                    sr.resource.name, slot.role, slot.credential_id
+                                ),
+                            });
+                            continue;
+                        };
+                        let Some(ckind) = CredentialKind::parse(&crow.kind) else {
+                            continue;
+                        };
+                        let role_clean = slot.role.trim();
+                        let norm_role = normalize_env_segment(role_clean);
+                        let env_prefix = format!("TF_EP_{norm_alias}_{norm_role}");
+                        let dec = decrypted_cache.get(&crow.credential_id);
+                        let schema_meta = schema_cache.get(&crow.credential_id);
+
+                        let (vars_created, manifest_slot_obj) =
+                            Self::populate_slot_env_and_manifest(
+                                &env_prefix,
+                                &format!("ep_{}_{}", sr.alias, role_clean),
+                                ckind,
+                                crow,
+                                dec,
+                                schema_meta,
+                                include_secrets,
+                                "ENDPOINT",
+                                &sr.alias,
+                                role_clean,
+                                &mut env_registry,
+                                &mut env_values,
+                                &mut conflicts,
+                                &mut ssh_keys,
+                                &mut used_ssh_key_files,
+                                &mut redaction_secrets,
+                                &mut slot_field_vars,
+                            );
+                        manifest_creds.insert(role_clean.to_string(), manifest_slot_obj);
+                        slot_views.push(ResolvedSlotRefView {
+                            role: role_clean.to_string(),
+                            credential_id: crow.credential_id.clone(),
+                            credential_name: crow.name.clone(),
+                            kind: ckind,
+                            masked_preview: crow.masked_preview.clone(),
+                            env_vars: vars_created,
+                            note: slot.note.clone(),
+                        });
+                    }
+
+                    for (field_spec, target_var) in &sr.env_aliases {
+                        Self::apply_custom_env_alias(
+                            field_spec,
+                            target_var,
+                            "ENDPOINT",
+                            &sr.alias,
+                            &slot_field_vars,
+                            &mut env_registry,
+                            &mut env_values,
+                            &mut conflicts,
+                        );
+                    }
+
+                    manifest_endpoints.push(json!({
+                        "alias": sr.alias,
+                        "resource_id": sr.resource.resource_id,
+                        "protocol": protocol,
+                        "endpoint_url": endpoint_url,
+                        "owner_group": sr.resource.owner_group,
+                        "tags": sr.resource.tags,
+                        "environment": environment,
+                        "credentials": Value::Object(manifest_creds),
+                    }));
+
+                    endpoint_views.push(ResolvedEndpointView {
+                        resource_id: sr.resource.resource_id.clone(),
+                        name: sr.resource.name.clone(),
+                        alias: sr.alias.clone(),
+                        protocol: protocol.clone(),
+                        endpoint_url: endpoint_url.clone(),
+                        owner_group: sr.resource.owner_group.clone(),
+                        tags: sr.resource.tags.clone(),
+                        environment: environment.clone(),
+                        source_mode: sr.source_mode.to_string(),
+                        slots: slot_views,
+                    });
+                }
+                SharedResourceSpec::KvConfig { entries } => {
+                    let mut slot_field_vars: HashMap<String, (String, Option<String>, bool)> =
+                        HashMap::new();
+                    for (k, v) in entries {
+                        let norm_k = normalize_env_segment(k);
+                        let var_name = format!("TF_CFG_{norm_alias}_{norm_k}");
+                        register_env(
+                            &mut env_registry,
+                            &mut env_values,
+                            &mut conflicts,
+                            var_name,
+                            Some(v.clone()),
+                            "KV_CONFIG",
+                            &sr.alias,
+                            false,
+                            false,
+                        );
+                        slot_field_vars.insert(
+                            k.trim().to_ascii_lowercase(),
+                            (k.clone(), Some(v.clone()), false),
+                        );
+                        slot_field_vars.insert(
+                            norm_k.to_ascii_lowercase(),
+                            (norm_k, Some(v.clone()), false),
+                        );
+                    }
+                    for (field_spec, target_var) in &sr.env_aliases {
+                        Self::apply_custom_env_alias(
+                            field_spec,
+                            target_var,
+                            "KV_CONFIG",
+                            &sr.alias,
+                            &slot_field_vars,
+                            &mut env_registry,
+                            &mut env_values,
+                            &mut conflicts,
+                        );
+                    }
+                    manifest_kv_configs.push(json!({
+                        "alias": sr.alias,
+                        "resource_id": sr.resource.resource_id,
+                        "entries": entries,
+                    }));
+                    kv_views.push(ResolvedKvConfigView {
+                        resource_id: sr.resource.resource_id.clone(),
+                        name: sr.resource.name.clone(),
+                        alias: sr.alias.clone(),
+                        owner_group: sr.resource.owner_group.clone(),
+                        tags: sr.resource.tags.clone(),
+                        source_mode: sr.source_mode.to_string(),
+                        entries: entries.clone(),
+                    });
+                }
+            }
+        }
+
+        // Process DirectCredential bindings
+        for sc in &selected_creds {
+            let norm_alias = normalize_env_segment(&sc.alias);
+            let env_prefix = format!("TF_CRED_{norm_alias}");
+            let dec = decrypted_cache.get(&sc.row.credential_id);
+            let schema_meta = schema_cache.get(&sc.row.credential_id);
+            let mut slot_field_vars: HashMap<String, (String, Option<String>, bool)> =
+                HashMap::new();
+
+            let (vars_created, mut manifest_cred_obj) = Self::populate_slot_env_and_manifest(
+                &env_prefix,
+                &format!("cred_{}", sc.alias),
+                sc.kind,
+                sc.row,
+                dec,
+                schema_meta,
+                include_secrets,
+                "CREDENTIAL",
+                &sc.alias,
+                "",
+                &mut env_registry,
+                &mut env_values,
+                &mut conflicts,
+                &mut ssh_keys,
+                &mut used_ssh_key_files,
+                &mut redaction_secrets,
+                &mut slot_field_vars,
+            );
+
+            for (field_spec, target_var) in &sc.env_aliases {
+                Self::apply_custom_env_alias(
+                    field_spec,
+                    target_var,
+                    "CREDENTIAL",
+                    &sc.alias,
+                    &slot_field_vars,
+                    &mut env_registry,
+                    &mut env_values,
+                    &mut conflicts,
+                );
+            }
+
+            if let Value::Object(ref mut map) = manifest_cred_obj {
+                map.insert("alias".into(), Value::String(sc.alias.clone()));
+                if !sc.env_aliases.is_empty() {
+                    let alias_names: Vec<Value> = sc
+                        .env_aliases
+                        .values()
+                        .map(|v| Value::String(v.clone()))
+                        .collect();
+                    map.insert("env_aliases".into(), Value::Array(alias_names));
+                }
+            }
+            manifest_credentials.push(manifest_cred_obj);
+
+            let tags: Vec<String> = serde_json::from_str(&sc.row.tags_json).unwrap_or_default();
+            cred_views.push(ResolvedDirectCredentialView {
+                credential_id: sc.row.credential_id.clone(),
+                name: sc.row.name.clone(),
+                alias: sc.alias.clone(),
+                kind: sc.kind,
+                owner_group: sc.row.owner_group.clone(),
+                tags,
+                masked_preview: sc.row.masked_preview.clone(),
+                header_name: sc.row.header_name.clone(),
+                scheme: sc.row.scheme.clone(),
+                env_vars: vars_created,
+                env_aliases: sc.env_aliases.clone(),
+            });
+        }
+
+        let has_any = !server_views.is_empty()
+            || !endpoint_views.is_empty()
+            || !cred_views.is_empty()
+            || !kv_views.is_empty();
+
+        if has_any {
+            register_env(
+                &mut env_registry,
+                &mut env_values,
+                &mut conflicts,
+                "TASKFLOW_RESOURCES_FILE".to_string(),
+                None, // Set dynamically by Agent on materialization
+                "INDEX",
+                "resources.json",
+                false,
+                false,
+            );
+        }
+        if !server_views.is_empty() {
+            register_env(
+                &mut env_registry,
+                &mut env_values,
+                &mut conflicts,
+                "TASKFLOW_SSH_CONFIG".to_string(),
+                None,
+                "INDEX",
+                "ssh/config",
+                false,
+                false,
+            );
+        }
+
+        let bundle_digest = if has_any {
+            let mut digest_items: Vec<Value> = Vec::new();
+            for sr in &selected_resources {
+                let slot_revs: Vec<Value> = sr
+                    .resource
+                    .spec
+                    .credential_slots()
+                    .iter()
+                    .map(|s| {
+                        let crev = cred_row_map
+                            .get(s.credential_id.as_str())
+                            .map(|c| c.revision)
+                            .unwrap_or(0);
+                        json!({ "role": s.role, "cid": s.credential_id, "crev": crev })
+                    })
+                    .collect();
+                digest_items.push(json!({
+                    "kind": "RES",
+                    "id": sr.resource.resource_id,
+                    "rev": sr.resource.revision,
+                    "alias": sr.alias,
+                    "mode": sr.source_mode,
+                    "env_aliases": sr.env_aliases,
+                    "slots": slot_revs,
+                }));
+            }
+            for sc in &selected_creds {
+                digest_items.push(json!({
+                    "kind": "CRED",
+                    "id": sc.row.credential_id,
+                    "rev": sc.row.revision,
+                    "alias": sc.alias,
+                    "env_aliases": sc.env_aliases,
+                }));
+            }
+            digest_items.sort_by_key(|item| {
+                (
+                    item.get("kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    item.get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    item.get("alias")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                )
+            });
+            let mut sorted_notes = notes.clone();
+            sorted_notes.sort();
+            let canonical = serde_json::to_vec(&json!({
+                "items": digest_items,
+                "notes": sorted_notes,
+            }))
+            .unwrap_or_default();
+            let mut hasher = Sha256::new();
+            hasher.update(&canonical);
+            Some(format!("{:x}", hasher.finalize()))
+        } else {
+            None
+        };
+
+        let raw_manifest = json!({
+            "schema_version": "2.2",
+            "workspace_id": workspace_id,
+            "bundle_digest": bundle_digest,
+            "servers": manifest_servers,
+            "endpoints": manifest_endpoints,
+            "credentials": manifest_credentials,
+            "kv_configs": manifest_kv_configs,
+        });
+        let raw_ssh_config = ssh_config_blocks.join("\n\n");
+
+        let preview_manifest_str = serde_json::to_string(&raw_manifest)
+            .unwrap_or_else(|_| "{}".to_string())
+            .replace(
+                RUNTIME_SSH_DIR_PLACEHOLDER,
+                "$TASKFLOW_TMP_DIR/.taskflow-runtime/ssh",
+            );
+        let preview_manifest: Value =
+            serde_json::from_str(&preview_manifest_str).unwrap_or_else(|_| raw_manifest.clone());
+        let preview_ssh = raw_ssh_config.replace(
+            RUNTIME_SSH_DIR_PLACEHOLDER,
+            "$TASKFLOW_TMP_DIR/.taskflow-runtime/ssh",
+        );
+
+        let managed_env_keys: Vec<String> = env_registry.keys().cloned().collect();
+        let env_vars: Vec<ResolvedEnvVarView> = env_registry
+            .into_iter()
+            .map(
+                |(name, (source_kind, source_alias, sensitive, is_custom_alias))| {
+                    ResolvedEnvVarView {
+                        name,
+                        source_kind,
+                        source_alias,
+                        sensitive,
+                        is_custom_alias,
+                    }
+                },
+            )
+            .collect();
+
+        Ok(InternalResolvedBundle {
+            view: WorkspaceResourcesView {
+                workspace_id: workspace_id.to_string(),
+                bindings: bindings.to_vec(),
+                servers: server_views,
+                endpoints: endpoint_views,
+                credentials: cred_views,
+                kv_configs: kv_views,
+                env_vars,
+                conflicts,
+                notes,
+                resources_json_preview: preview_manifest,
+                ssh_config_preview: preview_ssh,
+                resource_bundle_digest: bundle_digest.clone(),
+                node_synced_resource_digest: None,
+                pending_sync: false,
+                dispatched: false,
+            },
+            payload: ResolvedWorkspaceResourcesPayload {
+                workspace_id: workspace_id.to_string(),
+                bundle_digest,
+                resources_manifest: raw_manifest,
+                ssh_config: raw_ssh_config,
+                ssh_keys,
+                env_vars: env_values,
+                managed_env_keys,
+                redaction_secrets,
+            },
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn populate_slot_env_and_manifest(
+        env_prefix: &str,
+        key_file_stem: &str,
+        kind: CredentialKind,
+        crow: &CredentialRow,
+        dec: Option<&CredentialSecretPayload>,
+        schema_meta: Option<&CredSchemaMeta>,
+        include_secrets: bool,
+        src_kind: &str,
+        src_alias: &str,
+        slot_role: &str,
+        env_registry: &mut BTreeMap<String, (String, String, bool, bool)>,
+        env_values: &mut BTreeMap<String, String>,
+        conflicts: &mut Vec<ResourceConflictDetail>,
+        ssh_keys: &mut Vec<ResolvedSshKeyMaterial>,
+        used_ssh_key_files: &mut HashSet<String>,
+        redaction_secrets: &mut Vec<ResolvedSecretEntry>,
+        slot_field_vars: &mut HashMap<String, (String, Option<String>, bool)>,
+    ) -> (Vec<String>, Value) {
+        let mut created = Vec::new();
+        let mut add_var =
+            |field_key: &str, var_name: String, val: Option<String>, sensitive: bool| {
+                created.push(var_name.clone());
+                let upper_name = var_name.to_ascii_uppercase();
+                if let Some((prev_k, prev_a, _, _)) = env_registry
+                    .iter()
+                    .find(|(existing, _)| existing.to_ascii_uppercase() == upper_name)
+                    .map(|(_, v)| v)
+                {
+                    conflicts.push(ResourceConflictDetail {
+                        kind: "ENV_ALIAS_COLLISION".into(),
+                        key: var_name.clone(),
+                        sources: vec![
+                            format!("{prev_k}:{prev_a}"),
+                            format!("{src_kind}:{src_alias}"),
+                        ],
+                        message: format!("环境变量 '{var_name}' 存在命名冲突"),
+                    });
+                    return;
+                }
+                env_registry.insert(
+                    var_name.clone(),
+                    (
+                        src_kind.to_string(),
+                        src_alias.to_string(),
+                        sensitive,
+                        false,
+                    ),
+                );
+                if let Some(ref v) = val {
+                    env_values.insert(var_name, v.clone());
+                    if sensitive && v.len() >= 4 {
+                        redaction_secrets.push(ResolvedSecretEntry {
+                            alias: format!("{src_alias}_{field_key}").to_ascii_lowercase(),
+                            value: v.clone(),
+                        });
+                    }
+                }
+                let lookup_key = if slot_role.is_empty() {
+                    field_key.to_ascii_uppercase()
+                } else {
+                    format!(
+                        "{}.{}",
+                        slot_role.to_ascii_lowercase(),
+                        field_key.to_ascii_lowercase()
+                    )
+                };
+                slot_field_vars.insert(lookup_key, (field_key.to_string(), val, sensitive));
+            };
+
+        let mut manifest_obj = json!({
+            "credential_id": crow.credential_id,
+            "kind": kind.as_str(),
+        });
+
+        match kind {
+            CredentialKind::Password => {
+                let u_var = format!("{env_prefix}_USER");
+                let p_var = format!("{env_prefix}_PASS");
+                let (u_val, p_val) = match dec {
+                    Some(CredentialSecretPayload::Password { username, password }) => {
+                        (Some(username.clone()), Some(password.clone()))
+                    }
+                    _ => (None, None),
+                };
+                add_var("username", u_var.clone(), u_val, false);
+                add_var("password", p_var.clone(), p_val, true);
+                // Also support shorthand "user"/"pass" alias keys.
+                if let Some(v) = slot_field_vars
+                    .get(&if slot_role.is_empty() {
+                        "USERNAME".into()
+                    } else {
+                        format!("{slot_role}.username")
+                    })
+                    .cloned()
+                {
+                    let alt_k = if slot_role.is_empty() {
+                        "USER".into()
+                    } else {
+                        format!("{slot_role}.user")
+                    };
+                    slot_field_vars.insert(alt_k, v);
+                }
+                if let Some(v) = slot_field_vars
+                    .get(&if slot_role.is_empty() {
+                        "PASSWORD".into()
+                    } else {
+                        format!("{slot_role}.password")
+                    })
+                    .cloned()
+                {
+                    let alt_k = if slot_role.is_empty() {
+                        "PASS".into()
+                    } else {
+                        format!("{slot_role}.pass")
+                    };
+                    slot_field_vars.insert(alt_k, v);
+                }
+                if let Value::Object(ref mut m) = manifest_obj {
+                    m.insert("username_env".into(), Value::String(u_var));
+                    m.insert("password_env".into(), Value::String(p_var));
+                }
+            }
+            CredentialKind::ApiToken => {
+                let t_var = format!("{env_prefix}_TOKEN");
+                let h_var = format!("{env_prefix}_HEADER");
+                let s_var = format!("{env_prefix}_SCHEME");
+                let (t_val, h_val, s_val) = match dec {
+                    Some(CredentialSecretPayload::ApiToken {
+                        token,
+                        scheme,
+                        header_name,
+                        ..
+                    }) => (
+                        Some(token.clone()),
+                        Some(header_name.clone()),
+                        Some(scheme.clone()),
+                    ),
+                    _ => (None, crow.header_name.clone(), crow.scheme.clone()),
+                };
+                add_var("token", t_var.clone(), t_val, true);
+                add_var("header", h_var.clone(), h_val, false);
+                add_var("scheme", s_var.clone(), s_val, false);
+                if let Value::Object(ref mut m) = manifest_obj {
+                    m.insert("token_env".into(), Value::String(t_var));
+                    m.insert("header_env".into(), Value::String(h_var));
+                    m.insert("scheme_env".into(), Value::String(s_var));
+                    if let Some(ref hn) = crow.header_name {
+                        m.insert("header_name".into(), Value::String(hn.clone()));
+                    }
+                    if let Some(ref sc) = crow.scheme {
+                        m.insert("scheme".into(), Value::String(sc.clone()));
+                    }
+                }
+            }
+            CredentialKind::SshKey => {
+                let u_var = format!("{env_prefix}_USER");
+                let kf_var = format!("{env_prefix}_KEY_FILE");
+                let file_name = format!("{key_file_stem}.key");
+                let key_path_placeholder = format!("{RUNTIME_SSH_DIR_PLACEHOLDER}/{file_name}");
+                let (u_val, pkey_opt, pass_opt) = match dec {
+                    Some(CredentialSecretPayload::SshKey {
+                        username,
+                        private_key,
+                        passphrase,
+                    }) => (
+                        Some(username.clone()),
+                        Some(private_key.clone()),
+                        passphrase.clone().filter(|s| !s.is_empty()),
+                    ),
+                    _ => (None, None, None),
+                };
+                add_var("username", u_var.clone(), u_val, false);
+                add_var(
+                    "key_file",
+                    kf_var.clone(),
+                    include_secrets.then(|| key_path_placeholder.clone()),
+                    false,
+                );
+                let has_passphrase =
+                    pass_opt.is_some() || schema_meta.is_some_and(|m| m.has_passphrase);
+                if has_passphrase {
+                    let pp_var = format!("{env_prefix}_PASSPHRASE");
+                    add_var("passphrase", pp_var, pass_opt.clone(), true);
+                }
+                let file_lower = file_name.to_ascii_lowercase();
+                if !used_ssh_key_files.insert(file_lower) {
+                    conflicts.push(ResourceConflictDetail {
+                        kind: "ALIAS_COLLISION".into(),
+                        key: file_name.clone(),
+                        sources: vec![format!("{src_kind}:{src_alias}")],
+                        message: format!("SSH 密钥文件名 '{file_name}' 存在碰撞"),
+                    });
+                } else if let Some(pkey) = pkey_opt {
+                    if pkey.len() >= 4 {
+                        for line in pkey.lines() {
+                            let tr = line.trim();
+                            if tr.len() >= 8 && !tr.starts_with("-----") {
+                                redaction_secrets.push(ResolvedSecretEntry {
+                                    alias: format!("{src_alias}_ssh_key").to_ascii_lowercase(),
+                                    value: tr.to_string(),
+                                });
+                            }
+                        }
+                    }
+                    ssh_keys.push(ResolvedSshKeyMaterial {
+                        file_name,
+                        private_key: pkey,
+                        passphrase: pass_opt,
+                    });
+                }
+                if let Value::Object(ref mut m) = manifest_obj {
+                    m.insert("username_env".into(), Value::String(u_var));
+                    m.insert("key_file".into(), Value::String(key_path_placeholder));
+                    m.insert("key_file_env".into(), Value::String(kf_var));
+                }
+            }
+            CredentialKind::KvSecret => {
+                if let Some(CredentialSecretPayload::KvSecret { entries }) = dec {
+                    let keys: Vec<String> = entries.keys().cloned().collect();
+                    for (k, v) in entries {
+                        let norm_k = normalize_env_segment(k);
+                        let var_name = format!("{env_prefix}_{norm_k}");
+                        add_var(&norm_k, var_name, Some(v.clone()), true);
+                    }
+                    if let Value::Object(ref mut m) = manifest_obj {
+                        m.insert("keys".into(), json!(keys));
+                        m.insert("env_prefix".into(), Value::String(format!("{env_prefix}_")));
+                    }
+                } else if let Some(meta) = schema_meta {
+                    for k in &meta.kv_keys {
+                        let norm_k = normalize_env_segment(k);
+                        let var_name = format!("{env_prefix}_{norm_k}");
+                        add_var(&norm_k, var_name, None, true);
+                    }
+                    if let Value::Object(ref mut m) = manifest_obj {
+                        m.insert("keys".into(), json!(meta.kv_keys));
+                        m.insert("env_prefix".into(), Value::String(format!("{env_prefix}_")));
+                    }
+                } else if let Value::Object(ref mut m) = manifest_obj {
+                    m.insert("env_prefix".into(), Value::String(format!("{env_prefix}_")));
+                }
+            }
+        }
+
+        (created, manifest_obj)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_custom_env_alias(
+        field_spec: &str,
+        target_var: &str,
+        src_kind: &str,
+        src_alias: &str,
+        slot_field_vars: &HashMap<String, (String, Option<String>, bool)>,
+        env_registry: &mut BTreeMap<String, (String, String, bool, bool)>,
+        env_values: &mut BTreeMap<String, String>,
+        conflicts: &mut Vec<ResourceConflictDetail>,
+    ) {
+        let trimmed_target = target_var.trim();
+        if let Err(err) = validate_env_alias_name(trimmed_target) {
+            conflicts.push(ResourceConflictDetail {
+                kind: "RESERVED_ENV_NAME".into(),
+                key: trimmed_target.to_string(),
+                sources: vec![format!("{src_kind}:{src_alias}")],
+                message: err.to_string(),
+            });
+            return;
+        }
+        let target_upper = trimmed_target.to_ascii_uppercase();
+        if let Some((prev_k, prev_a, _, _)) = env_registry
+            .iter()
+            .find(|(existing, _)| existing.to_ascii_uppercase() == target_upper)
+            .map(|(_, v)| v)
+        {
+            conflicts.push(ResourceConflictDetail {
+                kind: "ENV_ALIAS_COLLISION".into(),
+                key: trimmed_target.to_string(),
+                sources: vec![
+                    format!("{prev_k}:{prev_a}"),
+                    format!("{src_kind}:{src_alias}"),
+                ],
+                message: format!(
+                    "自定义环境变量 '{trimmed_target}' 已被 '{prev_a}' 与 '{src_alias}' 重复映射"
+                ),
+            });
+            return;
+        }
+
+        let lookup = if src_kind == "CREDENTIAL" {
+            field_spec.trim().to_ascii_uppercase()
+        } else {
+            field_spec.trim().to_ascii_lowercase()
+        };
+        let Some((_, val_opt, sensitive)) = slot_field_vars.get(&lookup) else {
+            conflicts.push(ResourceConflictDetail {
+                kind: "INVALID_ENV_ALIAS".into(),
+                key: trimmed_target.to_string(),
+                sources: vec![format!("{src_kind}:{src_alias}")],
+                message: format!(
+                    "自定义环境变量 '{trimmed_target}' 映射的源字段 '{}' 不存在",
+                    field_spec.trim()
+                ),
+            });
+            return;
+        };
+
+        env_registry.insert(
+            trimmed_target.to_string(),
+            (
+                src_kind.to_string(),
+                src_alias.to_string(),
+                *sensitive,
+                true,
+            ),
+        );
+        if let Some(v) = val_opt {
+            env_values.insert(trimmed_target.to_string(), v.clone());
+        }
+    }
+}
+
+#[derive(Default)]
+struct CredSchemaMeta {
+    kv_keys: Vec<String>,
+    has_passphrase: bool,
+}
+
+fn contains_git_header_unsafe_chars(s: &str) -> bool {
+    s.chars().any(|c| matches!(c, '\r' | '\n' | '\0'))
+}
+
+fn normalize_credential_payload(payload: CredentialSecretPayload) -> CredentialSecretPayload {
+    match payload {
+        CredentialSecretPayload::Password { username, password } => {
+            CredentialSecretPayload::Password {
+                username: username.trim().to_string(),
+                password,
+            }
+        }
+        CredentialSecretPayload::ApiToken {
+            token,
+            scheme,
+            header_name,
+            endpoint_hint,
+        } => CredentialSecretPayload::ApiToken {
+            token: token.trim().to_string(),
+            scheme: scheme.trim().to_string(),
+            header_name: header_name.trim().to_string(),
+            endpoint_hint: trim_opt(endpoint_hint),
+        },
+        CredentialSecretPayload::SshKey {
+            username,
+            private_key,
+            passphrase,
+        } => CredentialSecretPayload::SshKey {
+            username: username.trim().to_string(),
+            private_key,
+            passphrase,
+        },
+        CredentialSecretPayload::KvSecret { entries } => {
+            CredentialSecretPayload::KvSecret { entries }
+        }
+    }
+}
+
+fn clamped_suffixed_alias(base: &str, suffix: usize) -> String {
+    let sfx = format!("_{suffix}");
+    let max_prefix = 64usize.saturating_sub(sfx.len());
+    let head: String = base.chars().take(max_prefix).collect();
+    format!("{head}{sfx}")
+}
+
+fn trim_opt(opt: Option<String>) -> Option<String> {
+    opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn normalize_slots(slots: Vec<ResourceCredentialSlot>) -> Vec<ResourceCredentialSlot> {
+    slots
+        .into_iter()
+        .map(|s| ResourceCredentialSlot {
+            role: s.role.trim().to_string(),
+            credential_id: s.credential_id.trim().to_string(),
+            note: s.note.trim().to_string(),
+        })
+        .collect()
+}
+
+fn normalize_shared_resource_spec(spec: SharedResourceSpec) -> SharedResourceSpec {
+    match spec {
+        SharedResourceSpec::Server {
+            host,
+            port,
+            os_family,
+            arch,
+            environment,
+            bastion_resource_id,
+            credential_slots,
+            extra_meta,
+        } => SharedResourceSpec::Server {
+            host: host.trim().to_string(),
+            port,
+            os_family: trim_opt(os_family),
+            arch: trim_opt(arch),
+            environment: trim_opt(environment),
+            bastion_resource_id: trim_opt(bastion_resource_id),
+            credential_slots: normalize_slots(credential_slots),
+            extra_meta: extra_meta
+                .into_iter()
+                .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+                .filter(|(k, _)| !k.is_empty())
+                .collect(),
+        },
+        SharedResourceSpec::Endpoint {
+            protocol,
+            endpoint_url,
+            environment,
+            credential_slots,
+            extra_meta,
+        } => SharedResourceSpec::Endpoint {
+            protocol: protocol.trim().to_string(),
+            endpoint_url: endpoint_url.trim().to_string(),
+            environment: trim_opt(environment),
+            credential_slots: normalize_slots(credential_slots),
+            extra_meta: extra_meta
+                .into_iter()
+                .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+                .filter(|(k, _)| !k.is_empty())
+                .collect(),
+        },
+        SharedResourceSpec::KvConfig { entries } => SharedResourceSpec::KvConfig {
+            entries: entries
+                .into_iter()
+                .map(|(k, v)| (k.trim().to_string(), v))
+                .filter(|(k, _)| !k.is_empty())
+                .collect(),
+        },
+    }
+}
+
+fn normalize_env_aliases_map(map: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    map.into_iter()
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect()
+}
+
+fn normalize_binding_target(target: ResourceBindingTarget) -> ResourceBindingTarget {
+    match target {
+        ResourceBindingTarget::DirectResource {
+            resource_id,
+            alias_override,
+            env_aliases,
+        } => ResourceBindingTarget::DirectResource {
+            resource_id: resource_id.trim().to_string(),
+            alias_override: trim_opt(alias_override),
+            env_aliases: normalize_env_aliases_map(env_aliases),
+        },
+        ResourceBindingTarget::DirectCredential {
+            credential_id,
+            alias,
+            env_aliases,
+        } => ResourceBindingTarget::DirectCredential {
+            credential_id: credential_id.trim().to_string(),
+            alias: alias.trim().to_string(),
+            env_aliases: normalize_env_aliases_map(env_aliases),
+        },
+        ResourceBindingTarget::ResourceSelector {
+            owner_group,
+            required_tags,
+            kinds,
+            alias_prefix,
+        } => ResourceBindingTarget::ResourceSelector {
+            owner_group: trim_opt(owner_group),
+            required_tags: clean_tags(required_tags),
+            kinds,
+            alias_prefix: trim_opt(alias_prefix),
+        },
+    }
+}
+
+struct InternalResolvedBundle {
+    view: WorkspaceResourcesView,
+    payload: ResolvedWorkspaceResourcesPayload,
+}
+
+fn extract_user_from_preview(preview: &str) -> Option<String> {
+    preview
+        .strip_prefix("user: ")
+        .and_then(|rest| rest.split('|').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repo::TaskFlowRepo;
+    use taskflow_proto::{
+        CreateWorkspaceRequest, GitRepoSource, InteractionTimeoutPolicy, ResourceCredentialSlot,
+        RotateCredentialRequest, TaskPriority, WorkspaceRetentionPolicy,
+    };
+
+    async fn test_repo() -> TaskFlowRepo {
+        TaskFlowRepo::connect_with_master_key("sqlite::memory:", [0x5a; 32])
+            .await
+            .unwrap()
+    }
+
+    async fn create_dummy_workspace(repo: &TaskFlowRepo, id: &str, name: &str) -> Workspace {
+        let (ws, _) = repo
+            .create_workspace(
+                CreateWorkspaceRequest {
+                    workspace_id: Some(id.to_string()),
+                    name: name.to_string(),
+                    owner_group: "default".into(),
+                    common_goal: "test shared resources".into(),
+                    retention_policy: WorkspaceRetentionPolicy::default(),
+                    git_source: GitRepoSource::default(),
+                    default_input_timeout: InteractionTimeoutPolicy::default(),
+                    allow_auto_plan_mutation: false,
+                    priority: TaskPriority::P2,
+                    required_slots: 1,
+                    disk_quota_mb: 1024,
+                    affinity_tags: vec![],
+                    assigned_node_id: None,
+                    work_dir: None,
+                    seed_files: vec![],
+                    process_data_store: None,
+                    resource_bindings: vec![],
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        ws
+    }
+
+    #[tokio::test]
+    async fn multi_slot_server_bastion_and_multi_credential_resolution() {
+        let repo = test_repo().await;
+        create_dummy_workspace(&repo, "WS-RES-1", "Workspace One").await;
+
+        let c_jump = repo
+            .create_credential(CreateCredentialRequest {
+                credential_id: Some("CRED-JUMP".into()),
+                name: "Jump SSH Key".into(),
+                owner_group: "cloud-prod".into(),
+                tags: vec!["env:prod".into()],
+                description: "".into(),
+                payload: CredentialSecretPayload::SshKey {
+                    username: "bastion".into(),
+                    private_key: "-----BEGIN OPENSSH PRIVATE KEY-----\nabcdef123456\n-----END OPENSSH PRIVATE KEY-----".into(),
+                    passphrase: None,
+                },
+            })
+            .await
+            .unwrap();
+        let c_ssh = repo
+            .create_credential(CreateCredentialRequest {
+                credential_id: Some("CRED-SSH".into()),
+                name: "Prod SSH".into(),
+                owner_group: "cloud-prod".into(),
+                tags: vec![],
+                description: "".into(),
+                payload: CredentialSecretPayload::SshKey {
+                    username: "ops".into(),
+                    private_key: "-----BEGIN OPENSSH PRIVATE KEY-----\nprodkey999999\n-----END OPENSSH PRIVATE KEY-----".into(),
+                    passphrase: None,
+                },
+            })
+            .await
+            .unwrap();
+        let c_sudo = repo
+            .create_credential(CreateCredentialRequest {
+                credential_id: Some("CRED-SUDO".into()),
+                name: "Prod Sudo".into(),
+                owner_group: "cloud-prod".into(),
+                tags: vec![],
+                description: "".into(),
+                payload: CredentialSecretPayload::Password {
+                    username: "ops".into(),
+                    password: "sudo-password-secret".into(),
+                },
+            })
+            .await
+            .unwrap();
+        let c_tok1 = repo
+            .create_credential(CreateCredentialRequest {
+                credential_id: Some("CRED-CF".into()),
+                name: "Cloudflare".into(),
+                owner_group: "api".into(),
+                tags: vec![],
+                description: "".into(),
+                payload: CredentialSecretPayload::ApiToken {
+                    token: "cf-tok-secret-value-111".into(),
+                    scheme: "Bearer".into(),
+                    header_name: "Authorization".into(),
+                    endpoint_hint: None,
+                },
+            })
+            .await
+            .unwrap();
+        let c_tok2 = repo
+            .create_credential(CreateCredentialRequest {
+                credential_id: Some("CRED-GH".into()),
+                name: "GitHub".into(),
+                owner_group: "api".into(),
+                tags: vec![],
+                description: "".into(),
+                payload: CredentialSecretPayload::ApiToken {
+                    token: "ghp_secret_value_222".into(),
+                    scheme: "Bearer".into(),
+                    header_name: "Authorization".into(),
+                    endpoint_hint: None,
+                },
+            })
+            .await
+            .unwrap();
+
+        let (jump_srv, _) = repo
+            .create_shared_resource(CreateSharedResourceRequest {
+                resource_id: Some("SRV-JUMP".into()),
+                name: "Jump Bastion".into(),
+                default_alias: "jump_hz".into(),
+                owner_group: "cloud-prod".into(),
+                tags: vec!["role:bastion".into()],
+                description: "".into(),
+                spec: SharedResourceSpec::Server {
+                    host: "47.98.10.2".into(),
+                    port: 2222,
+                    os_family: Some("linux".into()),
+                    arch: Some("x86_64".into()),
+                    environment: Some("prod".into()),
+                    bastion_resource_id: None,
+                    credential_slots: vec![ResourceCredentialSlot {
+                        role: "ssh".into(),
+                        credential_id: c_jump.credential_id.clone(),
+                        note: "".into(),
+                    }],
+                    extra_meta: BTreeMap::new(),
+                },
+            })
+            .await
+            .unwrap();
+
+        let (prod_srv, _) = repo
+            .create_shared_resource(CreateSharedResourceRequest {
+                resource_id: Some("SRV-WEB-01".into()),
+                name: "Prod Web 01".into(),
+                default_alias: "prod_web_01".into(),
+                owner_group: "cloud-prod".into(),
+                tags: vec!["env:prod".into(), "role:web".into()],
+                description: "".into(),
+                spec: SharedResourceSpec::Server {
+                    host: "10.0.1.11".into(),
+                    port: 22,
+                    os_family: Some("linux".into()),
+                    arch: Some("x86_64".into()),
+                    environment: Some("prod".into()),
+                    bastion_resource_id: Some(jump_srv.resource_id.clone()),
+                    credential_slots: vec![
+                        ResourceCredentialSlot {
+                            role: "ssh".into(),
+                            credential_id: c_ssh.credential_id.clone(),
+                            note: "".into(),
+                        },
+                        ResourceCredentialSlot {
+                            role: "sudo".into(),
+                            credential_id: c_sudo.credential_id.clone(),
+                            note: "".into(),
+                        },
+                    ],
+                    extra_meta: BTreeMap::new(),
+                },
+            })
+            .await
+            .unwrap();
+
+        // Duplicate env_aliases must fail with Conflict
+        let dup_err = repo
+            .put_workspace_resources(
+                "WS-RES-1",
+                vec![
+                    WorkspaceResourceBindingInput {
+                        binding_id: None,
+                        target: ResourceBindingTarget::DirectCredential {
+                            credential_id: c_tok1.credential_id.clone(),
+                            alias: "cloudflare".into(),
+                            env_aliases: BTreeMap::from([("TOKEN".into(), "API_TOKEN".into())]),
+                        },
+                        read_only_notice: None,
+                    },
+                    WorkspaceResourceBindingInput {
+                        binding_id: None,
+                        target: ResourceBindingTarget::DirectCredential {
+                            credential_id: c_tok2.credential_id.clone(),
+                            alias: "github".into(),
+                            env_aliases: BTreeMap::from([("TOKEN".into(), "API_TOKEN".into())]),
+                        },
+                        read_only_notice: None,
+                    },
+                ],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(dup_err, TaskFlowError::Conflict(_)));
+
+        // Bind via selector (tags=["env:prod"]) + 2 direct credentials with distinct env_aliases
+        let view = repo
+            .put_workspace_resources(
+                "WS-RES-1",
+                vec![
+                    WorkspaceResourceBindingInput {
+                        binding_id: None,
+                        target: ResourceBindingTarget::ResourceSelector {
+                            owner_group: Some("cloud-prod".into()),
+                            required_tags: vec!["env:prod".into()],
+                            kinds: vec![SharedResourceKind::Server],
+                            alias_prefix: None,
+                        },
+                        read_only_notice: Some("Prod read carefully".into()),
+                    },
+                    WorkspaceResourceBindingInput {
+                        binding_id: None,
+                        target: ResourceBindingTarget::DirectCredential {
+                            credential_id: c_tok1.credential_id.clone(),
+                            alias: "cloudflare".into(),
+                            env_aliases: BTreeMap::from([(
+                                "TOKEN".into(),
+                                "CLOUDFLARE_API_TOKEN".into(),
+                            )]),
+                        },
+                        read_only_notice: None,
+                    },
+                    WorkspaceResourceBindingInput {
+                        binding_id: None,
+                        target: ResourceBindingTarget::DirectCredential {
+                            credential_id: c_tok2.credential_id.clone(),
+                            alias: "github".into(),
+                            env_aliases: BTreeMap::from([("TOKEN".into(), "GH_TOKEN".into())]),
+                        },
+                        read_only_notice: None,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        // Bastion jump_hz was auto-pulled for ProxyJump!
+        assert_eq!(view.servers.len(), 2);
+        assert!(view.ssh_config_preview.contains("ProxyJump jump_hz"));
+        assert!(view.resource_bundle_digest.is_some());
+
+        let payload = repo
+            .build_workspace_resources_payload("WS-RES-1")
+            .await
+            .unwrap();
+        assert_eq!(
+            payload
+                .env_vars
+                .get("TF_SRV_PROD_WEB_01_SUDO_PASS")
+                .map(String::as_str),
+            Some("sudo-password-secret")
+        );
+        assert_eq!(
+            payload
+                .env_vars
+                .get("CLOUDFLARE_API_TOKEN")
+                .map(String::as_str),
+            Some("cf-tok-secret-value-111")
+        );
+        assert_eq!(
+            payload.env_vars.get("GH_TOKEN").map(String::as_str),
+            Some("ghp_secret_value_222")
+        );
+        assert_eq!(payload.ssh_keys.len(), 2);
+
+        // Delete protection: referenced credential and bastion server must 409
+        assert!(matches!(
+            repo.delete_credential(&c_tok1.credential_id)
+                .await
+                .unwrap_err(),
+            TaskFlowError::Conflict(_)
+        ));
+        assert!(matches!(
+            repo.delete_shared_resource(&jump_srv.resource_id)
+                .await
+                .unwrap_err(),
+            TaskFlowError::Conflict(_)
+        ));
+
+        // Rotating token updates bundle digest
+        let old_digest = payload.bundle_digest.clone().unwrap();
+        let (_rot_cred, affected) = repo
+            .rotate_credential(
+                &c_tok1.credential_id,
+                RotateCredentialRequest {
+                    payload: CredentialSecretPayload::ApiToken {
+                        token: "cf-tok-rotated-999".into(),
+                        scheme: "Bearer".into(),
+                        header_name: "Authorization".into(),
+                        endpoint_hint: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(affected, vec!["WS-RES-1".to_string()]);
+        let ws_after = repo.get_workspace("WS-RES-1").await.unwrap();
+        assert_ne!(
+            ws_after.resource_bundle_digest.as_deref(),
+            Some(old_digest.as_str())
+        );
+        let _ = prod_srv;
+    }
+
+    #[tokio::test]
+    async fn atomic_create_workspace_rolls_back_on_missing_resource_and_sync_epoch_fences() {
+        let repo = test_repo().await;
+        let err = repo
+            .create_workspace(
+                CreateWorkspaceRequest {
+                    workspace_id: Some("WS-ROLLBACK-1".into()),
+                    name: "Rollback WS".into(),
+                    work_dir: None,
+                    owner_group: "default".into(),
+                    common_goal: "atomic rollback check".into(),
+                    retention_policy: Default::default(),
+                    git_source: GitRepoSource::BuiltinManaged {
+                        base_ref: "main".into(),
+                    },
+                    default_input_timeout: Default::default(),
+                    allow_auto_plan_mutation: false,
+                    priority: Default::default(),
+                    required_slots: 1,
+                    disk_quota_mb: 256,
+                    affinity_tags: vec![],
+                    seed_files: vec![],
+                    assigned_node_id: None,
+                    process_data_store: None,
+                    resource_bindings: vec![WorkspaceResourceBindingInput {
+                        binding_id: None,
+                        target: taskflow_proto::ResourceBindingTarget::DirectResource {
+                            resource_id: "RES-DOES-NOT-EXIST".into(),
+                            alias_override: None,
+                            env_aliases: BTreeMap::new(),
+                        },
+                        read_only_notice: None,
+                    }],
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TaskFlowError::Conflict(_)));
+        assert!(matches!(
+            repo.get_workspace("WS-ROLLBACK-1").await.unwrap_err(),
+            TaskFlowError::NotFound(_)
+        ));
+
+        create_dummy_workspace(&repo, "WS-SYNC-EPOCH", "Sync Epoch Check").await;
+        let stale_err = repo
+            .mark_workspace_resource_synced("WS-SYNC-EPOCH", 99, Some("digest-x"))
+            .await
+            .unwrap_err();
+        assert!(matches!(stale_err, TaskFlowError::EpochFenced(_)));
+        let ws_ok = repo
+            .mark_workspace_resource_synced("WS-SYNC-EPOCH", 0, Some("digest-ok"))
+            .await
+            .unwrap();
+        assert_eq!(
+            ws_ok.node_synced_resource_digest.as_deref(),
+            Some("digest-ok")
+        );
+
+        // Round-2: PAUSE action resets node_synced_resource_digest so recovery resyncs cleanly.
+        repo.set_workspace_status(
+            "WS-SYNC-EPOCH",
+            taskflow_proto::WorkspaceStatus::Active,
+            None,
+        )
+        .await
+        .unwrap();
+        let paused_ws = repo
+            .apply_workspace_action(
+                "WS-SYNC-EPOCH",
+                taskflow_proto::WorkspaceAction::Pause,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(paused_ws.node_synced_resource_digest, None);
+
+        // Round-2: KvSecret keys & SshKey passphrase metadata survive include_secrets=false in preview/view.
+        create_dummy_workspace(&repo, "WS-KV-ALIAS", "KV Alias Check").await;
+        let c_kv = repo
+            .create_credential(CreateCredentialRequest {
+                credential_id: Some("CRED-KV-ALIAS".into()),
+                name: "KV Secret".into(),
+                owner_group: "ops".into(),
+                tags: vec![],
+                description: String::new(),
+                payload: CredentialSecretPayload::KvSecret {
+                    entries: BTreeMap::from([
+                        ("TOKEN".into(), "super-secret-kv-1".into()),
+                        ("APP_ID".into(), "app-01".into()),
+                    ]),
+                },
+            })
+            .await
+            .unwrap();
+        let c_ssh_pass = repo
+            .create_credential(CreateCredentialRequest {
+                credential_id: Some("CRED-SSH-PASS".into()),
+                name: "SSH Pass".into(),
+                owner_group: "ops".into(),
+                tags: vec![],
+                description: String::new(),
+                payload: CredentialSecretPayload::SshKey {
+                    username: "deploy".into(),
+                    private_key: "-----BEGIN OPENSSH PRIVATE KEY-----\npasskeybody\n-----END OPENSSH PRIVATE KEY-----".into(),
+                    passphrase: Some("ssh-pass-secret-99".into()),
+                },
+            })
+            .await
+            .unwrap();
+        let (srv_pass, _) = repo
+            .create_shared_resource(CreateSharedResourceRequest {
+                resource_id: Some("SRV-SSH-PASS".into()),
+                name: "Passphrase Server".into(),
+                default_alias: "srv_pass".into(),
+                owner_group: "ops".into(),
+                tags: vec![],
+                description: String::new(),
+                spec: SharedResourceSpec::Server {
+                    host: "10.0.2.2".into(),
+                    port: 22,
+                    os_family: Some("linux".into()),
+                    arch: None,
+                    environment: Some("prod".into()),
+                    bastion_resource_id: None,
+                    credential_slots: vec![ResourceCredentialSlot {
+                        role: "ssh".into(),
+                        credential_id: c_ssh_pass.credential_id.clone(),
+                        note: String::new(),
+                    }],
+                    extra_meta: BTreeMap::new(),
+                },
+            })
+            .await
+            .unwrap();
+        let alias_bindings = vec![
+            WorkspaceResourceBindingInput {
+                binding_id: None,
+                target: ResourceBindingTarget::DirectCredential {
+                    credential_id: c_kv.credential_id.clone(),
+                    alias: "kv_bundle".into(),
+                    env_aliases: BTreeMap::from([("TOKEN".into(), "KV_API_TOKEN".into())]),
+                },
+                read_only_notice: None,
+            },
+            WorkspaceResourceBindingInput {
+                binding_id: None,
+                target: ResourceBindingTarget::DirectResource {
+                    resource_id: srv_pass.resource_id.clone(),
+                    alias_override: None,
+                    env_aliases: BTreeMap::from([(
+                        "ssh.passphrase".into(),
+                        "PROD_SSH_PASS".into(),
+                    )]),
+                },
+                read_only_notice: None,
+            },
+        ];
+        let preview = repo
+            .preview_workspace_resources("WS-KV-ALIAS", alias_bindings.clone())
+            .await
+            .unwrap();
+        assert!(
+            preview.conflicts.is_empty(),
+            "unexpected conflicts in preview: {:?}",
+            preview.conflicts
+        );
+        assert!(preview.env_vars.iter().any(|v| v.name == "KV_API_TOKEN"));
+        assert!(preview.env_vars.iter().any(|v| v.name == "PROD_SSH_PASS"));
+
+        let saved_view = repo
+            .put_workspace_resources("WS-KV-ALIAS", alias_bindings)
+            .await
+            .unwrap();
+        assert!(
+            saved_view.conflicts.is_empty(),
+            "unexpected conflicts in view: {:?}",
+            saved_view.conflicts
+        );
+        let view_json = serde_json::to_string(&saved_view).unwrap();
+        assert!(!view_json.contains("super-secret-kv-1"));
+        assert!(!view_json.contains("ssh-pass-secret-99"));
+
+        // Round-2: resolve_credential_ref_for_git blocks CRLF values and always prefixes __HDR__:.
+        let c_kv_crlf = repo
+            .create_credential(CreateCredentialRequest {
+                credential_id: Some("CRED-KV-CRLF".into()),
+                name: "KV CRLF".into(),
+                owner_group: "ops".into(),
+                tags: vec![],
+                description: String::new(),
+                payload: CredentialSecretPayload::KvSecret {
+                    entries: BTreeMap::from([("TOKEN".into(), "bad\nline".into())]),
+                },
+            })
+            .await
+            .unwrap();
+        let crlf_err = repo
+            .resolve_credential_ref_for_git(Some(&format!("cred:{}", c_kv_crlf.credential_id)))
+            .await
+            .unwrap_err();
+        assert!(matches!(crlf_err, TaskFlowError::InvalidRequest(_)));
+
+        let c_hdr_smuggle = repo
+            .create_credential(CreateCredentialRequest {
+                credential_id: Some("CRED-HDR-SMUGGLE".into()),
+                name: "Header Smuggle".into(),
+                owner_group: "ops".into(),
+                tags: vec![],
+                description: String::new(),
+                payload: CredentialSecretPayload::ApiToken {
+                    token: "__HDR__:x-extra".into(),
+                    scheme: "Bearer".into(),
+                    header_name: "Authorization".into(),
+                    endpoint_hint: None,
+                },
+            })
+            .await
+            .unwrap();
+        let resolved_tok = repo
+            .resolve_credential_ref_for_git(Some(&format!("cred:{}", c_hdr_smuggle.credential_id)))
+            .await
+            .unwrap();
+        assert_eq!(
+            resolved_tok.as_deref(),
+            Some("__HDR__:Authorization: Bearer __HDR__:x-extra")
+        );
+    }
+}

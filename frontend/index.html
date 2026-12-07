@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>TaskFlow v2.1 — 工作区编排与跨节点迁移控制台</title>
+  <title>TaskFlow v2.2 — 工作区编排与跨节点迁移控制台</title>
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="icon" type="image/x-icon" href="./favicon.ico" />
   <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
@@ -47,6 +47,11 @@
           <span class="sb-label flex-1 text-left">节点与迁移</span>
           <span id="nav-nodes-warn" class="sb-label hidden px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-amber-600 text-white" title="有可用更新或待维护节点">!</span>
           <span id="nav-nodes-count" class="sb-label px-2 py-0.5 text-[10px] font-semibold rounded-full bg-slate-800 text-slate-300">0</span>
+        </button>
+        <button data-tab="resources" type="button" class="nav-btn w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition">
+          <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg>
+          <span class="sb-label flex-1 text-left">基础数据</span>
+          <span id="nav-resources-count" class="sb-label px-2 py-0.5 text-[10px] font-semibold rounded-full bg-slate-800 text-slate-300">0</span>
         </button>
       </nav>
 
@@ -292,6 +297,93 @@
           </div>
         </section>
 
+        <!-- TAB 4: Shared Resources & Credentials Vault -->
+        <section id="tab-resources" class="tab-panel hidden space-y-4">
+          <div class="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div class="flex flex-wrap items-center gap-3">
+              <div class="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5">
+                <button id="res-subtab-assets" type="button" class="res-subtab active px-3 py-1.5 rounded-md font-semibold">共享资产目录</button>
+                <button id="res-subtab-credentials" type="button" class="res-subtab px-3 py-1.5 rounded-md font-semibold text-slate-600">凭据保险库</button>
+              </div>
+              <div class="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
+                <span>资产：<strong id="res-stat-assets" class="text-slate-900">0</strong></span>
+                <span>·</span>
+                <span>凭据：<strong id="res-stat-creds" class="text-slate-900">0</strong></span>
+                <span>·</span>
+                <span>引用计数：<strong id="res-stat-bindings" class="text-slate-900">0</strong></span>
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <button id="open-create-credential-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold text-slate-700">+ 新增凭据</button>
+              <button id="open-create-resource-btn" type="button" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800 font-semibold">+ 新建共享资产</button>
+            </div>
+          </div>
+
+          <!-- Sub-view A: Shared Assets Catalog -->
+          <div id="res-subview-assets" class="space-y-4">
+            <div class="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-2.5 text-xs">
+              <div class="flex flex-wrap items-center gap-2">
+                <div class="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5">
+                  <button type="button" data-kind="all" class="res-kind-pill active px-2.5 py-1 rounded-md font-semibold">全部</button>
+                  <button type="button" data-kind="SERVER" class="res-kind-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">服务器</button>
+                  <button type="button" data-kind="ENDPOINT" class="res-kind-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">服务端点</button>
+                  <button type="button" data-kind="KV_CONFIG" class="res-kind-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">通用配置</button>
+                </div>
+                <select id="res-filter-group" class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+                  <option value="all">全部分组</option>
+                </select>
+                <input id="res-filter-tag" placeholder="按标签筛选，如 env:prod" class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono w-40" />
+                <input id="res-filter-q" placeholder="搜索名称 / 别名 / 主机..." class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white w-48" />
+                <button id="res-filter-reset" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600">重置</button>
+              </div>
+              <span class="text-[11px] text-slate-500">单资产支持多用途凭据槽位（ssh / sudo / api 等）与跳板机链式挂载</span>
+            </div>
+            <div id="res-assets-grid" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4"></div>
+          </div>
+
+          <!-- Sub-view B: Credentials Vault -->
+          <div id="res-subview-credentials" class="hidden space-y-4">
+            <div class="px-4 py-2.5 rounded-2xl border border-cyan-200 bg-cyan-50/70 text-cyan-900 text-xs flex flex-wrap items-center justify-between gap-2">
+              <span><strong>零明文回显边界</strong>：密文采用 <code class="font-mono">ChaCha20-Poly1305 AEAD</code> 静态加密落盘，页面与 GET 接口仅展示脱敏摘要，永不回显明文。</span>
+              <span class="text-[11px] text-cyan-800">支持工作区多凭据共存及按用途槽位复用</span>
+            </div>
+            <div class="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-2.5 text-xs">
+              <div class="flex flex-wrap items-center gap-2">
+                <div class="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5">
+                  <button type="button" data-kind="all" class="cred-kind-pill active px-2.5 py-1 rounded-md font-semibold">全部</button>
+                  <button type="button" data-kind="PASSWORD" class="cred-kind-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">账号密码</button>
+                  <button type="button" data-kind="API_TOKEN" class="cred-kind-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">API Token</button>
+                  <button type="button" data-kind="SSH_KEY" class="cred-kind-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">SSH 私钥</button>
+                  <button type="button" data-kind="KV_SECRET" class="cred-kind-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">组合秘钥包</button>
+                </div>
+                <select id="cred-filter-group" class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+                  <option value="all">全部分组</option>
+                </select>
+                <input id="cred-filter-q" placeholder="搜索凭据名称 / ID / 标签..." class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white w-48" />
+                <button id="cred-filter-reset" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600">重置</button>
+              </div>
+            </div>
+            <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+              <div class="overflow-x-auto">
+                <table class="w-full text-left text-xs">
+                  <thead class="bg-slate-50 text-slate-600 border-b border-slate-200">
+                    <tr>
+                      <th class="py-2.5 px-4">凭据名称 / ID</th>
+                      <th class="py-2.5 px-3">类型与认证头</th>
+                      <th class="py-2.5 px-3">掩码摘要（永不回显明文）</th>
+                      <th class="py-2.5 px-3">分组与标签</th>
+                      <th class="py-2.5 px-3">版本与轮换</th>
+                      <th class="py-2.5 px-3">引用保护</th>
+                      <th class="py-2.5 px-4 text-right">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="res-creds-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
         <!-- TAB 5 (Sub-View): Workspace Read-Only File Explorer Main View -->
         <section id="tab-workspace-files" class="tab-panel hidden space-y-3">
           <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-4 space-y-3 text-xs">
@@ -420,6 +512,13 @@
             <div class="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
               <div id="wc-ws-goal" class="truncate min-w-0 flex-1">--</div>
               <div id="wc-ws-meta" class="badge-mono text-slate-500 shrink-0">--</div>
+            </div>
+            <div id="wc-res-pending-banner" class="hidden pt-2 border-t border-amber-200 bg-amber-50/80 -mx-3.5 -mb-3.5 px-3.5 py-2 rounded-b-2xl flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-900">
+              <div id="wc-res-pending-text" class="flex-1 min-w-0">检测到共享基础数据或凭据更新，将在下一执行项前自动同步。</div>
+              <div class="flex items-center gap-1.5 shrink-0">
+                <button id="wc-res-open-bind-btn" type="button" class="px-2.5 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-50 font-semibold text-amber-900">挂载配置</button>
+                <button id="wc-res-sync-now-btn" type="button" class="px-2.5 py-1 rounded-lg bg-amber-600 text-white hover:bg-amber-700 font-semibold">立即同步到节点</button>
+              </div>
             </div>
           </div>
 
@@ -689,7 +788,12 @@
               <input id="cw-ext-url" name="external_repo_url" placeholder="外部 Git 仓库 URL *，例如 https://git.example.com/team/repo.git" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
             </div>
             <input id="cw-ext-branch" name="git_base_ref" value="main" placeholder="基准分支（默认 main）" class="px-3 py-2 border border-slate-200 rounded-lg font-mono" />
-            <input id="cw-ext-cred" name="credential_ref" placeholder="凭据引用（可选）" class="px-3 py-2 border border-slate-200 rounded-lg font-mono" />
+            <div class="flex gap-1.5">
+              <input id="cw-ext-cred" name="credential_ref" type="password" autocomplete="new-password" placeholder="Token 或 cred:..." class="flex-1 min-w-0 px-3 py-2 border border-slate-200 rounded-lg font-mono" />
+              <select id="cw-ext-cred-pick" aria-label="从凭据库选用外部 Git 凭据" class="w-32 px-2 py-2 border border-slate-200 rounded-lg bg-white text-[11px]">
+                <option value="">凭据库...</option>
+              </select>
+            </div>
           </div>
         </div>
 
@@ -810,7 +914,12 @@
                 </div>
                 <div>
                   <label class="block font-medium text-slate-600 mb-1">访问凭证 / Token（可选）</label>
-                  <input id="cw-pds-cred" type="password" placeholder="HTTP Bearer Token（可选）" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+                  <div class="flex gap-1.5">
+                    <input id="cw-pds-cred" type="password" autocomplete="new-password" placeholder="Token 或 cred:..." class="flex-1 min-w-0 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+                    <select id="cw-pds-cred-pick" aria-label="从凭据库选用 PDS 凭据" class="w-28 px-2 py-1.5 border border-slate-200 rounded-lg bg-white text-[11px]">
+                      <option value="">凭据库...</option>
+                    </select>
+                  </div>
                 </div>
                 <div>
                   <label class="block font-medium text-slate-600 mb-1">最低预留磁盘空间 (MB)</label>
@@ -825,6 +934,17 @@
                   <input id="cw-pds-clone-depth" type="number" min="0" placeholder="0 = 完整历史" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
                 </div>
               </div>
+            </div>
+
+            <div class="p-3 rounded-xl border border-indigo-200 bg-indigo-50/40 space-y-2">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span class="font-bold text-slate-800">共享基础数据与凭据挂载</span>
+                  <p class="text-[11px] text-slate-500 mt-0.5">支持按资产组 / 环境标签一键挂载，或显式绑定服务器、端点与多份独立凭据</p>
+                </div>
+                <button type="button" id="cw-open-res-bind-btn" class="px-3 py-1.5 rounded-lg bg-white border border-indigo-200 text-indigo-700 hover:bg-indigo-50 font-semibold shrink-0">配置挂载规则...</button>
+              </div>
+              <div id="cw-res-summary" class="text-[11px] text-slate-600">暂未配置共享基础数据或独立凭据（可创建后再调整）</div>
             </div>
 
             <div class="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
@@ -1293,7 +1413,12 @@
             </div>
             <div>
               <label class="block font-medium text-slate-600 mb-1">访问凭证 / Token（可选）</label>
-              <input id="pm-pds-cred" type="password" placeholder="留空保留原有凭证" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+              <div class="flex gap-1.5">
+                <input id="pm-pds-cred" type="password" autocomplete="new-password" placeholder="留空保留原有凭证，或选用 cred:..." class="flex-1 min-w-0 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+                <select id="pm-pds-cred-pick" aria-label="从凭据库选用 PDS 凭据" class="w-28 px-2 py-1.5 border border-slate-200 rounded-lg bg-white text-[11px]">
+                  <option value="">凭据库...</option>
+                </select>
+              </div>
             </div>
             <div>
               <label class="block font-medium text-slate-600 mb-1">最低预留磁盘空间 (MB)</label>
@@ -1308,6 +1433,16 @@
               <input id="pm-pds-clone-depth" type="number" min="0" placeholder="0 = 完整历史" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
             </div>
           </div>
+        </div>
+        <div class="p-3 rounded-xl border border-indigo-200 bg-indigo-50/40 space-y-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <span class="font-bold text-slate-800">共享基础数据与凭据挂载</span>
+              <p class="text-[11px] text-slate-500 mt-0.5">变更绑定后，空闲/阻塞工作区自动同步，运行中工作区将在下一执行项前同步</p>
+            </div>
+            <button type="button" id="pm-open-res-bind-btn" class="px-3 py-1.5 rounded-lg bg-white border border-indigo-200 text-indigo-700 hover:bg-indigo-50 font-semibold shrink-0">管理挂载...</button>
+          </div>
+          <div id="pm-res-summary" class="text-[11px] text-slate-600">正在加载当前工作区绑定...</div>
         </div>
       </div>
       <div class="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2">
@@ -1388,6 +1523,454 @@
         </div>
       </div>
       <pre id="raw-log-body" class="console-screen flex-1 overflow-y-auto p-4 text-[11px] whitespace-pre-wrap break-words"></pre>
+    </div>
+  </div>
+
+  <!-- v2.2 Resource Editor Modal -->
+  <div id="resource-editor-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-50">
+    <form id="resource-editor-form" novalidate class="bg-white rounded-2xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl text-xs">
+      <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
+        <div>
+          <h3 id="re-title" class="text-sm font-bold text-slate-900">新建共享资产</h3>
+          <p class="text-[11px] text-slate-500 mt-0.5">同一资产支持按用途槽位（role）挂载多份加密凭据，按分组/标签供多个工作区共享</p>
+        </div>
+        <button type="button" data-close-modal="resource-editor-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">×</button>
+      </div>
+      <div class="p-5 overflow-y-auto space-y-3.5">
+        <input id="re-id" type="hidden" />
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div>
+            <label class="block font-semibold text-slate-700 mb-1">资产类型 *</label>
+            <select id="re-kind" class="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white disabled:bg-slate-100">
+              <option value="SERVER">服务器 (SERVER)</option>
+              <option value="ENDPOINT">服务端点 (ENDPOINT)</option>
+              <option value="KV_CONFIG">通用配置 (KV_CONFIG)</option>
+            </select>
+          </div>
+          <div>
+            <label class="block font-semibold text-slate-700 mb-1">展示名称 *</label>
+            <input id="re-name" required placeholder="例如：生产 Web 节点 01" class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+          </div>
+          <div>
+            <label class="block font-semibold text-slate-700 mb-1">默认别名 (default_alias) *</label>
+            <input id="re-alias" required placeholder="prod_web_01" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
+          </div>
+          <div>
+            <label class="block font-semibold text-slate-700 mb-1">资产分组 (owner_group)</label>
+            <input id="re-group" value="default" placeholder="cloud-prod" class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+          </div>
+          <div class="sm:col-span-2">
+            <label class="block font-semibold text-slate-700 mb-1">环境与角色标签（逗号分隔）</label>
+            <input id="re-tags" placeholder="env:prod,role:web,region:cn-hz" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
+          </div>
+        </div>
+
+        <!-- SERVER Spec -->
+        <div id="re-spec-server" class="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-3">
+          <div class="font-bold text-slate-800">服务器网络与跳板机参数</div>
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <div>
+              <label class="block font-medium text-slate-600 mb-1">主机 / IP *</label>
+              <input id="re-srv-host" placeholder="10.0.1.11" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+            </div>
+            <div>
+              <label class="block font-medium text-slate-600 mb-1">SSH 端口</label>
+              <input id="re-srv-port" type="number" min="1" max="65535" step="1" value="22" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+            </div>
+            <div>
+              <label class="block font-medium text-slate-600 mb-1">跳板机（可选）</label>
+              <select id="re-srv-bastion" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white"></select>
+            </div>
+            <div>
+              <label class="block font-medium text-slate-600 mb-1">系统家族（可选）</label>
+              <input id="re-srv-os" placeholder="linux / windows" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+            </div>
+            <div>
+              <label class="block font-medium text-slate-600 mb-1">所属环境（可选）</label>
+              <input id="re-srv-env" placeholder="prod / staging" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+            </div>
+            <div>
+              <label class="block font-medium text-slate-600 mb-1">扩展元信息（key=val，换行分隔）</label>
+              <textarea id="re-srv-extra" rows="1" placeholder="zone=cn-hz-a" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono"></textarea>
+            </div>
+          </div>
+          <div class="pt-2 border-t border-slate-200 space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-semibold text-slate-700">多凭据槽位（如 ssh / sudo / agent_api）</span>
+              <button id="re-srv-add-slot-btn" type="button" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50 font-semibold">+ 添加凭据槽位</button>
+            </div>
+            <div id="re-srv-slots-list" class="space-y-2"></div>
+          </div>
+        </div>
+
+        <!-- ENDPOINT Spec -->
+        <div id="re-spec-endpoint" class="hidden p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-3">
+          <div class="font-bold text-slate-800">服务端点连接参数</div>
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <div>
+              <label class="block font-medium text-slate-600 mb-1">协议类型 *</label>
+              <select id="re-ep-protocol" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono">
+                <option value="https">https</option>
+                <option value="http">http</option>
+                <option value="grpc">grpc</option>
+                <option value="tcp">tcp</option>
+                <option value="ws">ws</option>
+              </select>
+            </div>
+            <div class="sm:col-span-2">
+              <label class="block font-medium text-slate-600 mb-1">访问地址 URL *</label>
+              <input id="re-ep-url" placeholder="https://api.example.com/v1" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+            </div>
+            <div>
+              <label class="block font-medium text-slate-600 mb-1">所属环境（可选）</label>
+              <input id="re-ep-env" placeholder="prod" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+            </div>
+            <div class="sm:col-span-2">
+              <label class="block font-medium text-slate-600 mb-1">附加元信息（key=val，换行分隔，可选）</label>
+              <textarea id="re-ep-headers" rows="1" placeholder="region=global" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono"></textarea>
+            </div>
+          </div>
+          <div class="pt-2 border-t border-slate-200 space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-semibold text-slate-700">多凭据槽位（如 api / admin / webhook）</span>
+              <button id="re-ep-add-slot-btn" type="button" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50 font-semibold">+ 添加凭据槽位</button>
+            </div>
+            <div id="re-ep-slots-list" class="space-y-2"></div>
+          </div>
+        </div>
+
+        <!-- KV_CONFIG Spec -->
+        <div id="re-spec-kv" class="hidden p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <span class="font-bold text-slate-800">通用非敏感配置键值对</span>
+              <p class="text-[11px] text-slate-500">用于域名、Cluster ID 等公共常量；敏感凭据请使用「凭据保险库」。</p>
+            </div>
+            <button id="re-kv-add-row-btn" type="button" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50 font-semibold">+ 添加键值</button>
+          </div>
+          <div id="re-kv-rows" class="space-y-2"></div>
+        </div>
+
+        <div>
+          <label class="block font-semibold text-slate-700 mb-1">备注说明（可选）</label>
+          <input id="re-desc" placeholder="资产用途与注意事项" class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+        </div>
+      </div>
+      <div class="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2 shrink-0">
+        <button type="button" data-close-modal="resource-editor-modal" class="px-4 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50">取消</button>
+        <button id="re-submit-btn" type="submit" class="px-4 py-2 rounded-lg bg-slate-900 text-white font-semibold hover:bg-slate-800">保存共享资产</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- v2.2 Credential Editor Modal (Create / Edit Metadata) -->
+  <div id="credential-editor-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-50">
+    <form id="credential-editor-form" novalidate class="bg-white rounded-2xl max-w-lg w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl text-xs">
+      <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
+        <div>
+          <h3 id="ce-title" class="text-sm font-bold text-slate-900">录入访问凭据</h3>
+          <p class="text-[11px] text-slate-500 mt-0.5">控制面 AEAD 加密落盘，页面与 GET 接口永不回显明文</p>
+        </div>
+        <button type="button" data-close-modal="credential-editor-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">×</button>
+      </div>
+      <div class="p-5 overflow-y-auto space-y-3">
+        <input id="ce-id" type="hidden" />
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label class="block font-semibold text-slate-700 mb-1">凭据名称 *</label>
+            <input id="ce-name" required placeholder="例如：Cloudflare DNS Token" class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+          </div>
+          <div>
+            <label class="block font-semibold text-slate-700 mb-1">凭据类型 *</label>
+            <select id="ce-kind" class="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white disabled:bg-slate-100">
+              <option value="PASSWORD">账号密码 (PASSWORD)</option>
+              <option value="API_TOKEN">API Token (API_TOKEN)</option>
+              <option value="SSH_KEY">SSH 私钥 (SSH_KEY)</option>
+              <option value="KV_SECRET">组合秘钥包 (KV_SECRET)</option>
+            </select>
+          </div>
+          <div>
+            <label class="block font-semibold text-slate-700 mb-1">分组</label>
+            <input id="ce-group" value="default" class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+          </div>
+          <div>
+            <label class="block font-semibold text-slate-700 mb-1">标签（逗号分隔）</label>
+            <input id="ce-tags" placeholder="prod,api" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
+          </div>
+        </div>
+        <div>
+          <label class="block font-semibold text-slate-700 mb-1">备注用途</label>
+          <input id="ce-desc" placeholder="用途说明（非敏感）" class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+        </div>
+
+        <div id="ce-edit-hint" class="hidden px-3 py-2 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 text-[11px]">
+          编辑模式仅修改名称、分组、标签等元数据；如需更换密码/Token/私钥内容，请点击列表中的「轮换」按钮。
+        </div>
+
+        <div id="ce-secret-wrap" class="space-y-2.5">
+          <div id="ce-sec-password" class="p-3 rounded-xl border border-slate-200 bg-slate-50/70 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div>
+              <label class="block font-medium text-slate-600 mb-1">账号 / 用户名 *</label>
+              <input id="ce-pwd-user" autocomplete="off" placeholder="deploy" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+            </div>
+            <div>
+              <label class="block font-medium text-slate-600 mb-1">密码 *</label>
+              <input id="ce-pwd-pass" type="password" autocomplete="new-password" placeholder="加密保存，不回显" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+            </div>
+          </div>
+
+          <div id="ce-sec-token" class="hidden p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
+            <div>
+              <label class="block font-medium text-slate-600 mb-1">API Token 密文 *</label>
+              <input id="ce-tok-val" type="password" autocomplete="new-password" placeholder="token..." class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <div>
+                <label class="block font-medium text-slate-600 mb-1">认证方式</label>
+                <select id="ce-tok-scheme" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono">
+                  <option value="Bearer">Bearer</option>
+                  <option value="Token">Token</option>
+                  <option value="Basic">Basic</option>
+                  <option value="Raw">Raw</option>
+                </select>
+              </div>
+              <div>
+                <label class="block font-medium text-slate-600 mb-1">Header 名</label>
+                <input id="ce-tok-header" autocomplete="off" value="Authorization" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+              </div>
+              <div>
+                <label class="block font-medium text-slate-600 mb-1">端点提示（可选）</label>
+                <input id="ce-tok-endpoint" autocomplete="off" placeholder="https://api..." class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+              </div>
+            </div>
+          </div>
+
+          <div id="ce-sec-ssh" class="hidden p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div>
+                <label class="block font-medium text-slate-600 mb-1">SSH 登录用户名 *</label>
+                <input id="ce-ssh-user" autocomplete="off" placeholder="ops" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+              </div>
+              <div>
+                <label class="block font-medium text-slate-600 mb-1">私钥口令 Passphrase（可选）</label>
+                <input id="ce-ssh-passphrase" type="password" autocomplete="new-password" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+              </div>
+            </div>
+            <div>
+              <label class="block font-medium text-slate-600 mb-1">私钥 PEM 内容 *</label>
+              <textarea id="ce-ssh-key" rows="3" autocomplete="off" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono"></textarea>
+            </div>
+          </div>
+
+          <div id="ce-sec-kv" class="hidden p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-semibold text-slate-700">多字段组合秘钥（key / secret）</span>
+              <button id="ce-kv-secret-add-btn" type="button" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50 font-semibold">+ 添加字段</button>
+            </div>
+            <div id="ce-kv-secret-rows" class="space-y-2"></div>
+          </div>
+        </div>
+      </div>
+      <div class="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2 shrink-0">
+        <button type="button" data-close-modal="credential-editor-modal" class="px-4 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50">取消</button>
+        <button id="ce-submit-btn" type="submit" class="px-4 py-2 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">加密保存</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- v2.2 Credential Rotate Modal -->
+  <div id="credential-rotate-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-50">
+    <form id="credential-rotate-form" novalidate class="bg-white rounded-2xl max-w-lg w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl text-xs">
+      <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
+        <div>
+          <h3 id="cr-title" class="text-sm font-bold text-slate-900">轮换凭据密文</h3>
+          <p id="cr-sub" class="text-[11px] text-slate-500 mt-0.5">--</p>
+        </div>
+        <button type="button" data-close-modal="credential-rotate-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">×</button>
+      </div>
+      <div class="p-5 overflow-y-auto space-y-3">
+        <input id="cr-id" type="hidden" />
+        <input id="cr-kind" type="hidden" />
+        <div class="px-3 py-2 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 text-[11px] leading-relaxed">
+          旧密文仅保留脱敏摘要，不会回显。轮换后：<strong>IDLE / BLOCKED</strong> 工作区立即同步，<strong>PAUSED</strong> 工作区将在恢复激活时同步，<strong>ACTIVE / AWAITING_INPUT</strong> 工作区不会被中断，而是标记「基础数据待同步」并在下一执行项前自动同步。
+        </div>
+
+        <div id="cr-sec-password" class="hidden p-3 rounded-xl border border-slate-200 bg-slate-50/70 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <div>
+            <label class="block font-medium text-slate-600 mb-1">新账号 / 用户名 *</label>
+            <input id="cr-pwd-user" autocomplete="off" placeholder="deploy" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+          </div>
+          <div>
+            <label class="block font-medium text-slate-600 mb-1">新密码 *</label>
+            <input id="cr-pwd-pass" type="password" autocomplete="new-password" placeholder="输入新密码" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+          </div>
+        </div>
+
+        <div id="cr-sec-token" class="hidden p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
+          <div>
+            <label class="block font-medium text-slate-600 mb-1">新 API Token 密文 *</label>
+            <input id="cr-tok-val" type="password" autocomplete="new-password" placeholder="输入新 Token" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <div>
+              <label class="block font-medium text-slate-600 mb-1">认证方式</label>
+              <select id="cr-tok-scheme" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono">
+                <option value="Bearer">Bearer</option>
+                <option value="Token">Token</option>
+                <option value="Basic">Basic</option>
+                <option value="Raw">Raw</option>
+              </select>
+            </div>
+            <div>
+              <label class="block font-medium text-slate-600 mb-1">Header 名</label>
+              <input id="cr-tok-header" autocomplete="off" value="Authorization" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+            </div>
+            <div>
+              <label class="block font-medium text-slate-600 mb-1">端点提示（可选）</label>
+              <input id="cr-tok-endpoint" autocomplete="off" placeholder="https://api..." class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+            </div>
+          </div>
+        </div>
+
+        <div id="cr-sec-ssh" class="hidden p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div>
+              <label class="block font-medium text-slate-600 mb-1">新 SSH 登录用户名 *</label>
+              <input id="cr-ssh-user" autocomplete="off" placeholder="ops" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+            </div>
+            <div>
+              <label class="block font-medium text-slate-600 mb-1">新口令 Passphrase（可选）</label>
+              <input id="cr-ssh-passphrase" type="password" autocomplete="new-password" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+            </div>
+          </div>
+          <div>
+            <label class="block font-medium text-slate-600 mb-1">新私钥 PEM 内容 *</label>
+            <textarea id="cr-ssh-key" rows="3" autocomplete="off" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono"></textarea>
+          </div>
+        </div>
+
+        <div id="cr-sec-kv" class="hidden p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2">
+          <div class="flex items-center justify-between gap-2">
+            <span class="font-semibold text-slate-700">新组合秘钥包</span>
+            <button id="cr-kv-add-btn" type="button" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50 font-semibold">+ 添加字段</button>
+          </div>
+          <div id="cr-kv-rows" class="space-y-2"></div>
+        </div>
+      </div>
+      <div class="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2 shrink-0">
+        <button type="button" data-close-modal="credential-rotate-modal" class="px-4 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50">取消</button>
+        <button id="cr-submit-btn" type="submit" class="px-4 py-2 rounded-lg bg-amber-600 text-white font-semibold hover:bg-amber-700">确认轮换密文</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- v2.2 Resource/Credential References Slide-Over Drawer -->
+  <div id="resource-refs-drawer" class="fixed inset-0 hidden justify-end bg-slate-900/50 z-[55]">
+    <div class="bg-white w-full max-w-lg h-full flex flex-col shadow-2xl border-l border-slate-200 text-xs">
+      <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
+        <div class="min-w-0">
+          <h3 id="rref-title" class="text-sm font-bold text-slate-900 truncate">引用关系反查</h3>
+          <p id="rref-sub" class="text-[11px] text-slate-500 mt-0.5 truncate">--</p>
+        </div>
+        <button id="close-resource-refs-drawer" type="button" class="px-3 py-1 rounded-lg border border-slate-200 hover:bg-slate-50 shrink-0">关闭</button>
+      </div>
+      <div class="p-5 flex-1 overflow-y-auto space-y-4">
+        <div id="rref-delete-hint" class="hidden px-3 py-2 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 text-[11px]"></div>
+        <div id="rref-assets-wrap" class="hidden space-y-2">
+          <h4 class="font-bold text-slate-800">引用此凭据的共享资产</h4>
+          <div id="rref-assets-list" class="space-y-2"></div>
+        </div>
+        <div class="space-y-2">
+          <h4 class="font-bold text-slate-800">使用中的工作区与跳板依赖</h4>
+          <div id="rref-workspaces-list" class="space-y-2"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- v2.2 Workspace Resource & Multi-Credential Binding Modal -->
+  <div id="ws-resource-bind-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-[55]">
+    <div class="bg-white rounded-2xl max-w-4xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl text-xs">
+      <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
+        <div class="min-w-0">
+          <div class="flex items-center gap-2">
+            <h3 id="wrb-title" class="text-sm font-bold text-slate-900">配置工作区共享资产与多凭证挂载</h3>
+            <span id="wrb-mode-badge" class="px-2 py-0.5 rounded-full border border-indigo-200 bg-indigo-50 text-indigo-700 text-[10px] font-semibold">--</span>
+          </div>
+          <p id="wrb-sub" class="text-[11px] text-slate-500 mt-0.5">支持按资产组/标签一键挂载与逐项显式挂载（显式优先），实时预览环境变量与冲突检查</p>
+        </div>
+        <button id="wrb-close-x" type="button" data-close-modal="ws-resource-bind-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">×</button>
+      </div>
+      <div class="p-5 flex-1 overflow-y-auto space-y-4">
+        <div class="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5">
+          <button id="wrb-tab-selector" type="button" class="wrb-tab active px-3 py-1.5 rounded-md font-semibold">按资产组 / 环境标签一键挂载</button>
+          <button id="wrb-tab-direct" type="button" class="wrb-tab px-3 py-1.5 rounded-md font-semibold text-slate-600">逐项选择资产与独立凭据</button>
+        </div>
+
+        <!-- Tab A: Dynamic Group/Tag Selector -->
+        <div id="wrb-panel-selector" class="space-y-3">
+          <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-3">
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <div>
+                <label class="block font-medium text-slate-600 mb-1">限定资产分组 (owner_group)</label>
+                <select id="wrb-sel-group" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+                  <option value="">全部分组</option>
+                </select>
+              </div>
+              <div>
+                <label class="block font-medium text-slate-600 mb-1">必须同时命中标签（逗号分隔 AND）</label>
+                <input id="wrb-sel-tags" placeholder="env:prod,role:web" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+              </div>
+              <div>
+                <label class="block font-medium text-slate-600 mb-1">统一别名前缀（可选）</label>
+                <input id="wrb-sel-prefix" placeholder="例如 prod_" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-3 text-slate-700">
+                <span class="font-medium text-slate-600">限定资产类型：</span>
+                <label class="inline-flex items-center gap-1 cursor-pointer"><input type="checkbox" value="SERVER" class="wrb-sel-kind-cb rounded border-slate-300" /><span>服务器</span></label>
+                <label class="inline-flex items-center gap-1 cursor-pointer"><input type="checkbox" value="ENDPOINT" class="wrb-sel-kind-cb rounded border-slate-300" /><span>服务端点</span></label>
+                <label class="inline-flex items-center gap-1 cursor-pointer"><input type="checkbox" value="KV_CONFIG" class="wrb-sel-kind-cb rounded border-slate-300" /><span>通用配置</span></label>
+              </div>
+              <button id="wrb-sel-add-btn" type="button" class="px-3 py-1.5 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 font-semibold">+ 添加分组/标签规则</button>
+            </div>
+          </div>
+          <div id="wrb-sel-list" class="space-y-2"></div>
+        </div>
+
+        <!-- Tab B: Direct Assets & Credentials -->
+        <div id="wrb-panel-direct" class="hidden grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div class="p-3 rounded-xl border border-slate-200 bg-slate-50/50 space-y-2.5">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-bold text-slate-800">共享资产（服务器 / 端点 / 配置）</span>
+              <input id="wrb-dir-res-q" placeholder="筛选资产..." class="px-2.5 py-1 border border-slate-200 rounded-lg bg-white w-36" />
+            </div>
+            <div id="wrb-dir-res-list" class="space-y-2 max-h-64 overflow-y-auto pr-1"></div>
+          </div>
+          <div class="p-3 rounded-xl border border-slate-200 bg-slate-50/50 space-y-2.5">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-bold text-slate-800">独立凭据（支持同一工作区挂载多份）</span>
+              <input id="wrb-dir-cred-q" placeholder="筛选凭据..." class="px-2.5 py-1 border border-slate-200 rounded-lg bg-white w-36" />
+            </div>
+            <div id="wrb-dir-cred-list" class="space-y-2 max-h-64 overflow-y-auto pr-1"></div>
+          </div>
+        </div>
+
+        <!-- Live Match & Conflict Preview -->
+        <div id="wrb-preview-box" class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="font-bold text-slate-800">实时匹配与环境变量冲突预检</span>
+            <span id="wrb-preview-stats" class="text-[11px] text-slate-600">--</span>
+          </div>
+          <div id="wrb-preview-error" class="hidden px-3 py-2 rounded-lg border border-rose-200 bg-rose-50 text-rose-800 text-[11px] space-y-1"></div>
+          <div id="wrb-preview-body" class="text-[11px] text-slate-600">请选择或添加挂载项查看预览</div>
+        </div>
+      </div>
+      <div class="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2 shrink-0">
+        <button id="wrb-cancel-btn" type="button" class="px-4 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50">取消</button>
+        <button id="wrb-save-btn" type="button" class="px-4 py-2 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">保存挂载配置</button>
+      </div>
     </div>
   </div>
 

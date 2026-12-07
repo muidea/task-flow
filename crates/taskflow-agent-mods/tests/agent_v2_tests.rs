@@ -998,6 +998,7 @@ async fn activate_workspace_accepts_legacy_two_line_gitignore_without_digest_mis
             expected_data_sha: None,
         },
         scoped_git_token: None,
+        resolved_resources: None,
     };
 
     let out = git_svc.activate_workspace(&req).await.unwrap();
@@ -1252,6 +1253,7 @@ async fn data_roots_selection_lazy_dir_listing_search_and_file_sync_conflicts() 
             expected_data_sha: None,
         },
         scoped_git_token: None,
+        resolved_resources: None,
     };
     let act_out = svc.activate_workspace(&act).await.unwrap();
     fs::write(act_out.workspace_dir.join("tmp/keep.txt"), b"ephemeral").unwrap();
@@ -1530,6 +1532,7 @@ async fn p0_traversal_symlink_large_gitignore_and_empty_remote_branch() {
                 expected_data_sha: None,
             },
             scoped_git_token: None,
+            resolved_resources: None,
         })
         .await
         .unwrap();

@@ -5,7 +5,7 @@ use crate::{
         WorkspaceFencedEvent, WorkspaceGcMsg, WorkspaceInputMsg, WorkspacePrefetchMsg,
         WorkspacePushDataRepoMsg, WorkspaceQuiesceMsg, WorkspaceRuntimeQueryMsg,
         WorkspaceStreamSubscribeMsg, WorkspaceStreamSubscription, WorkspaceSyncFilesMsg,
-        WorkspacesSnapshotMsg, decode_reply,
+        WorkspaceSyncResourcesMsg, WorkspacesSnapshotMsg, decode_reply,
     },
     session_supervisor::{
         AGENT_WORKSPACE_DATA_PUSH, AGENT_WORKSPACE_INPUT, AGENT_WORKSPACE_RUNTIME_QUERY,
@@ -45,16 +45,17 @@ use taskflow_proto::{
     GcWorkspaceRequest, GcWorkspaceResponse, HostedWorkspaceReport, HostedWorkspaceSnapshot,
     HostingMode, PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, PushDataRepoRequest,
     PushDataRepoResponse, QuiesceWorkspaceRequest, QuiesceWorkspaceResponse, RuntimeSnapshotQuery,
-    SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, TaskFlowError, TaskFlowResult,
-    UpdateRole, WorkspaceAction, WorkspaceFileContentQuery, WorkspaceFileContentResponse,
-    WorkspaceFileDownloadQuery, WorkspaceFileScope, WorkspaceFileSearchQuery,
-    WorkspaceFileSearchResponse, WorkspaceFileSource, WorkspaceFileTreeQuery,
-    WorkspaceFileTreeResponse, WorkspaceInputAck, WorkspaceInputCommand, WorkspaceStatus,
-    normalize_and_validate_work_dir,
+    SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, SyncWorkspaceResourcesRequest,
+    SyncWorkspaceResourcesResponse, TaskFlowError, TaskFlowResult, UpdateRole, WorkspaceAction,
+    WorkspaceFileContentQuery, WorkspaceFileContentResponse, WorkspaceFileDownloadQuery,
+    WorkspaceFileScope, WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
+    WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceInputAck, WorkspaceInputCommand,
+    WorkspaceStatus, normalize_and_validate_work_dir,
     topics::{
         AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE,
         AGENT_WORKSPACE_FENCED, AGENT_WORKSPACE_GC, AGENT_WORKSPACE_ITEM_EXECUTE,
-        AGENT_WORKSPACE_PREFETCH, AGENT_WORKSPACE_QUIESCE, AGENT_WORKSPACES_SNAPSHOT,
+        AGENT_WORKSPACE_PREFETCH, AGENT_WORKSPACE_QUIESCE, AGENT_WORKSPACE_SYNC_RESOURCES,
+        AGENT_WORKSPACES_SNAPSHOT,
     },
     validate_workspace_id_segment,
 };
@@ -294,6 +295,10 @@ impl Module for AgentRpcModule {
             .route(
                 "/agent/v1/workspaces/{ws_id}/sync-files",
                 post(post_sync_workspace_files),
+            )
+            .route(
+                "/agent/v1/workspaces/{ws_id}/resources/sync",
+                post(post_sync_workspace_resources),
             )
             .route(
                 "/agent/v1/workspaces/{ws_id}/data-repo/push",
@@ -1094,6 +1099,35 @@ async fn post_sync_workspace_files(
             AGENT_WORKSPACE_SYNC_FILES,
             Destination::Component(ComponentRef::module("session-supervisor")),
             WorkspaceSyncFilesMsg(req),
+            MessageOptions {
+                lane_key: Some(ws_id),
+                ..Default::default()
+            },
+        )
+        .map_err(map_err)?;
+    let reply = handle
+        .wait(Duration::from_secs(30))
+        .await
+        .map_err(map_err)?;
+    Ok(Json(decode_reply(reply)?))
+}
+
+async fn post_sync_workspace_resources(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath(ws_id): AxumPath<String>,
+    Json(mut req): Json<SyncWorkspaceResourcesRequest>,
+) -> Result<Json<SyncWorkspaceResourcesResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    reject_if_upgrading(&s.upgrade_in_progress)?;
+    let ws_id = validate_workspace_id_segment(&ws_id)?;
+    req.workspace_id = ws_id.clone();
+    let handle = s
+        .external
+        .request::<_, Value>(
+            AGENT_WORKSPACE_SYNC_RESOURCES,
+            Destination::Component(ComponentRef::module("session-supervisor")),
+            WorkspaceSyncResourcesMsg(req),
             MessageOptions {
                 lane_key: Some(ws_id),
                 ..Default::default()

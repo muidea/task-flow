@@ -111,6 +111,8 @@ pub struct ActivateWorkspaceRequest {
     pub runtime_spec: WorkspaceRuntimeSpec,
     #[serde(default)]
     pub scoped_git_token: Option<String>,
+    #[serde(default)]
+    pub resolved_resources: Option<crate::resources::ResolvedWorkspaceResourcesPayload>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,6 +217,10 @@ pub struct WorkspaceRecoveryContextResponse {
     pub active_task: Option<WorkTask>,
     #[serde(default)]
     pub active_item: Option<TaskItem>,
+    #[serde(default)]
+    pub process_data_store: Option<ProcessDataStoreConfig>,
+    #[serde(default)]
+    pub resolved_resources: Option<crate::resources::ResolvedWorkspaceResourcesPayload>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

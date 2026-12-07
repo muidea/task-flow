@@ -1,3 +1,4 @@
+use crate::crypto::MasterKey;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use sqlx::{
     FromRow, QueryBuilder, Sqlite, SqlitePool,
@@ -39,6 +40,7 @@ pub struct CompletedMigrationGc {
 pub struct HeartbeatOutcome {
     pub response: NodeHeartbeatResponse,
     pub gc_targets: Vec<CompletedMigrationGc>,
+    pub resource_drift_workspace_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -50,8 +52,9 @@ pub struct HealthTransition {
 
 #[derive(Clone)]
 pub struct TaskFlowRepo {
-    pool: SqlitePool,
+    pub(crate) pool: SqlitePool,
     slot_alloc_lock: Arc<Mutex<()>>,
+    pub(crate) master_key: Arc<MasterKey>,
 }
 
 #[derive(FromRow)]
@@ -105,6 +108,8 @@ struct WorkspaceRow {
     data_repo_dirty_count: i64,
     data_disk_used_mb: i64,
     node_synced_commit_sha: Option<String>,
+    resource_bundle_digest: Option<String>,
+    node_synced_resource_digest: Option<String>,
     active_task_id: Option<String>,
     active_item_id: Option<String>,
     pending_interaction_json: Option<String>,
@@ -245,7 +250,7 @@ impl UpdateJobRow {
     }
 }
 
-fn now_utc_str() -> String {
+pub(crate) fn now_utc_str() -> String {
     Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
@@ -259,7 +264,7 @@ fn parse_utc(ts: &str) -> Option<DateTime<Utc>> {
     None
 }
 
-fn db_err(e: sqlx::Error) -> TaskFlowError {
+pub(crate) fn db_err(e: sqlx::Error) -> TaskFlowError {
     TaskFlowError::Internal(format!("database error: {e}"))
 }
 
@@ -436,6 +441,8 @@ impl WorkspaceRow {
             data_repo_dirty_count: self.data_repo_dirty_count.max(0) as u32,
             data_disk_used_mb: self.data_disk_used_mb.max(0) as u64,
             node_synced_commit_sha: self.node_synced_commit_sha,
+            resource_bundle_digest: self.resource_bundle_digest,
+            node_synced_resource_digest: self.node_synced_resource_digest,
             active_task_id: self.active_task_id,
             active_item_id: self.active_item_id,
             pending_interaction,
@@ -584,6 +591,7 @@ const WORKSPACE_SELECT: &str = r#"
            head_state_id, head_commit_sha, context_digest_sha256,
            process_data_store_json, active_data_dir, data_repo_branch, data_repo_head_sha,
            data_repo_dirty_count, data_disk_used_mb, node_synced_commit_sha,
+           resource_bundle_digest, node_synced_resource_digest,
            active_task_id, active_item_id, pending_interaction_json,
            last_error, version, created_at, updated_at
     FROM workspaces
@@ -644,6 +652,21 @@ fn build_worker_node_view(
 
 impl TaskFlowRepo {
     pub async fn connect(database_url: &str) -> TaskFlowResult<Self> {
+        let master_key = MasterKey::load_for_database_url(database_url)?;
+        Self::connect_with_key_inner(database_url, master_key).await
+    }
+
+    pub async fn connect_with_master_key(
+        database_url: &str,
+        key: [u8; crate::crypto::MASTER_KEY_LEN],
+    ) -> TaskFlowResult<Self> {
+        Self::connect_with_key_inner(database_url, MasterKey::from_bytes(key)).await
+    }
+
+    async fn connect_with_key_inner(
+        database_url: &str,
+        master_key: MasterKey,
+    ) -> TaskFlowResult<Self> {
         let is_memory = database_url == "sqlite::memory:" || database_url.contains(":memory:");
         if !is_memory {
             let path_part = database_url.trim_start_matches("sqlite://");
@@ -679,10 +702,15 @@ impl TaskFlowRepo {
         Ok(Self {
             pool,
             slot_alloc_lock: Arc::new(Mutex::new(())),
+            master_key: Arc::new(master_key),
         })
     }
 
-    async fn begin_write(&self) -> TaskFlowResult<sqlx::Transaction<'_, Sqlite>> {
+    pub(crate) async fn begin_read(&self) -> TaskFlowResult<sqlx::Transaction<'_, Sqlite>> {
+        self.pool.begin().await.map_err(db_err)
+    }
+
+    pub(crate) async fn begin_write(&self) -> TaskFlowResult<sqlx::Transaction<'_, Sqlite>> {
         self.pool
             .begin_with("BEGIN IMMEDIATE")
             .await
@@ -1069,6 +1097,7 @@ impl TaskFlowRepo {
                     completed_migrations: vec![],
                 },
                 gc_targets: vec![],
+                resource_drift_workspace_ids: vec![],
             });
         }
 
@@ -1122,17 +1151,36 @@ impl TaskFlowRepo {
         let mut fenced_workspace_ids = Vec::new();
         let mut completed_migrations = Vec::new();
         let mut gc_targets = Vec::new();
+        let mut resource_drift_workspace_ids = Vec::new();
 
         for report in &req.hosted_workspaces {
-            let ws_info: Option<(Option<String>, i64, Option<String>, String)> = sqlx::query_as(
-                "SELECT assigned_node_id, current_epoch, instance_token, status FROM workspaces WHERE workspace_id = ?",
+            type WsHeartbeatRow = (
+                Option<String>,
+                i64,
+                Option<String>,
+                String,
+                Option<String>,
+                Option<String>,
+                String,
+            );
+            let ws_info: Option<WsHeartbeatRow> = sqlx::query_as(
+                "SELECT assigned_node_id, current_epoch, instance_token, status, resource_bundle_digest, node_synced_resource_digest, updated_at FROM workspaces WHERE workspace_id = ?",
             )
             .bind(&report.workspace_id)
             .fetch_optional(&mut *tx)
             .await
             .map_err(db_err)?;
 
-            let Some((assigned_node, current_epoch, instance_token, status)) = ws_info else {
+            let Some((
+                assigned_node,
+                current_epoch,
+                instance_token,
+                status,
+                db_resource_bundle_digest,
+                db_node_synced_resource_digest,
+                ws_updated_at,
+            )) = ws_info
+            else {
                 fenced_workspace_ids.push(report.workspace_id.clone());
                 continue;
             };
@@ -1183,10 +1231,28 @@ impl TaskFlowRepo {
                 continue;
             }
 
+            let db_bundle = &db_resource_bundle_digest;
+            let db_synced = &db_node_synced_resource_digest;
+            let reported = &report.local_resource_digest;
+            let recent_sync_grace = chrono::DateTime::parse_from_rfc3339(&ws_updated_at)
+                .ok()
+                .zip(chrono::DateTime::parse_from_rfc3339(&now).ok())
+                .is_some_and(|(updated, cur)| (cur - updated).num_seconds().abs() <= 2);
+            let (effective_synced_digest, has_resource_drift) = if reported == db_bundle {
+                (reported.clone(), false)
+            } else if db_synced == db_bundle && recent_sync_grace {
+                (db_synced.clone(), false)
+            } else if reported.is_none() && db_bundle.is_some() {
+                (None, true)
+            } else {
+                (reported.clone(), true)
+            };
+
             if report.active_data_dir.is_some()
                 || report.data_repo_head_sha.is_some()
                 || report.data_repo_branch.is_some()
                 || report.synced_commit_sha.is_some()
+                || &effective_synced_digest != db_synced
             {
                 sqlx::query(
                     r#"
@@ -1196,7 +1262,8 @@ impl TaskFlowRepo {
                         data_repo_head_sha = COALESCE(?, data_repo_head_sha),
                         data_repo_dirty_count = ?,
                         data_disk_used_mb = ?,
-                        node_synced_commit_sha = COALESCE(?, node_synced_commit_sha)
+                        node_synced_commit_sha = COALESCE(?, node_synced_commit_sha),
+                        node_synced_resource_digest = ?
                     WHERE workspace_id = ?
                     "#,
                 )
@@ -1206,10 +1273,15 @@ impl TaskFlowRepo {
                 .bind(report.data_repo_dirty_count as i64)
                 .bind(report.data_disk_used_mb as i64)
                 .bind(&report.synced_commit_sha)
+                .bind(&effective_synced_digest)
                 .bind(&report.workspace_id)
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
+            }
+
+            if matches!(status.as_str(), "IDLE" | "BLOCKED") && has_resource_drift {
+                resource_drift_workspace_ids.push(report.workspace_id.clone());
             }
 
             if status == "ACTIVE"
@@ -1247,6 +1319,7 @@ impl TaskFlowRepo {
                 completed_migrations,
             },
             gc_targets,
+            resource_drift_workspace_ids,
         })
     }
 
@@ -1451,6 +1524,19 @@ impl TaskFlowRepo {
         let now = now_utc_str();
 
         let mut tx = self.begin_write().await?;
+        if let Some(key) = idempotency_key {
+            let existing: Option<(String,)> =
+                sqlx::query_as("SELECT workspace_id FROM idempotency_keys WHERE request_id = ?")
+                    .bind(key)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+            if let Some((existing_ws_id,)) = existing {
+                drop(tx);
+                let ws = self.get_workspace(&existing_ws_id).await?;
+                return Ok((ws, false));
+            }
+        }
         let conflict_ws: Option<(String,)> = sqlx::query_as(
             "SELECT workspace_id FROM workspaces WHERE LOWER(work_dir) = LOWER(?) LIMIT 1",
         )
@@ -1496,6 +1582,11 @@ impl TaskFlowRepo {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+
+        if !req.resource_bindings.is_empty() {
+            self.put_workspace_resources_in_tx(&mut tx, &workspace_id, req.resource_bindings)
+                .await?;
+        }
 
         if let Some(key) = idempotency_key {
             sqlx::query(
@@ -1868,6 +1959,22 @@ impl TaskFlowRepo {
             .execute(&mut *tx)
             .await
             .map_err(db_err)?
+        } else if final_target_status == WorkspaceStatus::Paused {
+            sqlx::query(
+                r#"
+                UPDATE workspaces
+                SET status = ?, last_error = ?, node_synced_resource_digest = NULL, updated_at = ?, version = version + 1
+                WHERE workspace_id = ? AND version = ?
+                "#,
+            )
+            .bind(final_target_status.as_str())
+            .bind(error_msg)
+            .bind(&now)
+            .bind(workspace_id)
+            .bind(ws.version)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?
         } else {
             sqlx::query(
                 r#"
@@ -1903,20 +2010,41 @@ impl TaskFlowRepo {
         last_error: Option<&str>,
     ) -> TaskFlowResult<Workspace> {
         let now = now_utc_str();
-        let res = sqlx::query(
-            r#"
-            UPDATE workspaces
-            SET status = ?, last_error = ?, updated_at = ?, version = version + 1
-            WHERE workspace_id = ?
-            "#,
-        )
-        .bind(status.as_str())
-        .bind(last_error)
-        .bind(&now)
-        .bind(workspace_id)
-        .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
+        let reset_synced_digest = matches!(
+            status,
+            WorkspaceStatus::Paused | WorkspaceStatus::Unbound | WorkspaceStatus::Completed
+        );
+        let res = if reset_synced_digest {
+            sqlx::query(
+                r#"
+                UPDATE workspaces
+                SET status = ?, last_error = ?, node_synced_resource_digest = NULL, updated_at = ?, version = version + 1
+                WHERE workspace_id = ?
+                "#,
+            )
+            .bind(status.as_str())
+            .bind(last_error)
+            .bind(&now)
+            .bind(workspace_id)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?
+        } else {
+            sqlx::query(
+                r#"
+                UPDATE workspaces
+                SET status = ?, last_error = ?, updated_at = ?, version = version + 1
+                WHERE workspace_id = ?
+                "#,
+            )
+            .bind(status.as_str())
+            .bind(last_error)
+            .bind(&now)
+            .bind(workspace_id)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?
+        };
 
         if res.rows_affected() == 0 {
             return Err(TaskFlowError::NotFound(format!(
@@ -4444,6 +4572,7 @@ impl TaskFlowRepo {
                 status = ?, last_error = NULL, pending_interaction_json = NULL,
                 active_data_dir = NULL,
                 node_synced_commit_sha = NULL,
+                node_synced_resource_digest = NULL,
                 updated_at = ?, version = version + 1
             WHERE workspace_id = ?
             "#,

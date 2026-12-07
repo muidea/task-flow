@@ -3,8 +3,8 @@ use std::sync::Arc;
 use taskflow_proto::{
     ActivateWorkspaceRequest, AgentWorkspaceActionRequest, ConsoleStreamEvent,
     ExecuteWorkspaceItemRequest, GcWorkspaceRequest, PrefetchWorkspaceRequest, PushDataRepoRequest,
-    QuiesceWorkspaceRequest, SyncWorkspaceFilesRequest, TaskFlowError, TaskFlowResult,
-    WorkspaceInputCommand,
+    QuiesceWorkspaceRequest, SyncWorkspaceFilesRequest, SyncWorkspaceResourcesRequest,
+    TaskFlowError, TaskFlowResult, WorkspaceInputCommand,
 };
 use tokio::sync::broadcast;
 
@@ -22,6 +22,9 @@ pub struct WorkspaceQuiesceMsg(pub QuiesceWorkspaceRequest);
 
 #[derive(Debug, Clone)]
 pub struct WorkspaceSyncFilesMsg(pub SyncWorkspaceFilesRequest);
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceSyncResourcesMsg(pub SyncWorkspaceResourcesRequest);
 
 #[derive(Debug, Clone)]
 pub struct WorkspacePushDataRepoMsg(pub PushDataRepoRequest);

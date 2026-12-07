@@ -726,6 +726,10 @@ pub struct Workspace {
     pub data_disk_used_mb: u64,
     #[serde(default)]
     pub node_synced_commit_sha: Option<String>,
+    #[serde(default)]
+    pub resource_bundle_digest: Option<String>,
+    #[serde(default)]
+    pub node_synced_resource_digest: Option<String>,
     pub active_task_id: Option<String>,
     pub active_item_id: Option<String>,
     pub pending_interaction: Option<PendingInteraction>,
@@ -1310,4 +1314,6 @@ pub struct HostedWorkspaceReport {
     pub data_disk_used_mb: u64,
     #[serde(default)]
     pub synced_commit_sha: Option<String>,
+    #[serde(default)]
+    pub local_resource_digest: Option<String>,
 }

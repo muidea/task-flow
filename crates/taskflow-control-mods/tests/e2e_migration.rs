@@ -521,6 +521,7 @@ async fn e2e_v2_workspace_sanitizer_sse_live_migration_and_bounce_back_gc() {
             work_dir: None,
             seed_files: vec![],
             process_data_store: None,
+            resource_bindings: vec![],
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -859,6 +860,7 @@ print("IPC item finished cleanly", flush=True)
             work_dir: None,
             seed_files: vec![],
             process_data_store: None,
+            resource_bindings: vec![],
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -1156,6 +1158,7 @@ async fn e2e_v2_cold_takeover_fencing_node_busy_and_auth_tokens() {
             work_dir: None,
             seed_files: vec![],
             process_data_store: None,
+            resource_bindings: vec![],
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -1398,6 +1401,7 @@ time.sleep(30)
             work_dir: None,
             seed_files: vec![],
             process_data_store: None,
+            resource_bindings: vec![],
         })
         .send()
         .await
@@ -1707,6 +1711,7 @@ async fn e2e_supplemental_seed_files_create_mutate_delete_and_dispatch() {
                 content: "# Design Note\nLine 1\n".to_string(),
             }],
             process_data_store: None,
+            resource_bindings: vec![],
         })
         .send()
         .await
@@ -1935,6 +1940,7 @@ async fn e2e_fixed_work_dir_tmp_artifacts_and_running_status_sync() {
             work_dir: Some("custom-proj".to_string()),
             seed_files: vec![],
             process_data_store: None,
+            resource_bindings: vec![],
         })
         .send()
         .await
@@ -2221,6 +2227,7 @@ async fn e2e_readonly_workspace_file_explorer_live_and_git_snapshot() {
                 content: "# Init Note\n".to_string(),
             }],
             process_data_store: None,
+            resource_bindings: vec![],
         })
         .send()
         .await
@@ -2542,6 +2549,7 @@ async fn e2e_paused_and_completed_workspace_input_and_migration_guards() {
                 content: "# guard test\n".to_string(),
             }],
             process_data_store: None,
+            resource_bindings: vec![],
         })
         .send()
         .await
@@ -2685,6 +2693,7 @@ async fn e2e_paused_and_completed_workspace_input_and_migration_guards() {
                 content: "# paused guard test\n".to_string(),
             }],
             process_data_store: None,
+            resource_bindings: vec![],
         })
         .send()
         .await
@@ -2905,6 +2914,7 @@ async fn e2e_paused_and_completed_workspace_input_and_migration_guards() {
                 content: "# resume test\n".to_string(),
             }],
             process_data_store: None,
+            resource_bindings: vec![],
         })
         .send()
         .await
@@ -3360,6 +3370,7 @@ MOCK_ACP_NODE = "node-b"
             work_dir: Some("acp-proj".into()),
             seed_files: vec![],
             process_data_store: None,
+            resource_bindings: vec![],
         })
         .send()
         .await
@@ -3910,6 +3921,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             work_dir: None,
             seed_files: vec![],
             process_data_store: None,
+            resource_bindings: vec![],
         })
         .send()
         .await
@@ -4324,6 +4336,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             work_dir: Some("warm-proj".into()),
             seed_files: vec![],
             process_data_store: None,
+            resource_bindings: vec![],
         })
         .send()
         .await
@@ -4412,6 +4425,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             work_dir: None,
             seed_files: vec![],
             process_data_store: None,
+            resource_bindings: vec![],
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -4808,6 +4822,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             work_dir: None,
             seed_files: vec![],
             process_data_store: None,
+            resource_bindings: vec![],
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -5266,6 +5281,7 @@ async fn e2e_process_data_dir_migration_and_readonly_browsing() {
                 required_disk_mb: 1,
                 storage_tags: vec![],
             }),
+            resource_bindings: vec![],
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -5563,6 +5579,7 @@ async fn e2e_workspace_online_edit_dispatch_running_pending_and_conflict() {
             content: "# Plan v1\n".into(),
         }],
         process_data_store: None,
+        resource_bindings: vec![],
     };
     let ws: Workspace = client
         .post(format!("{ctrl_url}/api/v1/workspaces"))
@@ -5920,6 +5937,7 @@ async fn e2e_online_edit_while_active_auto_reconciles_on_task_completion() {
                 content: "# Plan v1\n".into(),
             }],
             process_data_store: None,
+            resource_bindings: vec![],
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -6249,6 +6267,7 @@ async fn e2e_paused_migration_flushes_data_dir_before_handover() {
                 required_disk_mb: 1,
                 storage_tags: vec![],
             }),
+            resource_bindings: vec![],
         },
         CreateTaskItemRequest {
             item_id: None,

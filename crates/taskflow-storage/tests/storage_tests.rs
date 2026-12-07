@@ -110,6 +110,7 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
                 work_dir: None,
                 seed_files: vec![],
                 process_data_store: None,
+                resource_bindings: vec![],
             },
             None,
         )
@@ -141,6 +142,7 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
         work_dir: None,
         seed_files: vec![],
         process_data_store: None,
+        resource_bindings: vec![],
     };
     let (ws, created1) = repo
         .create_workspace(ws_req.clone(), Some("req-ws-1"))
@@ -477,6 +479,7 @@ async fn migration_handover_gc_and_slot_checks() {
                 work_dir: None,
                 seed_files: vec![],
                 process_data_store: None,
+                resource_bindings: vec![],
             },
             None,
         )
@@ -757,6 +760,7 @@ async fn accept_proposed_items_idempotent_compensation_and_skip_from_running() {
                 work_dir: None,
                 seed_files: vec![],
                 process_data_store: None,
+                resource_bindings: vec![],
             },
             None,
         )
@@ -1030,6 +1034,7 @@ async fn delete_workspace_rejects_active_migration_in_prefetch_phase() {
                 work_dir: None,
                 seed_files: vec![],
                 process_data_store: None,
+                resource_bindings: vec![],
             },
             None,
         )
@@ -1106,6 +1111,7 @@ async fn heartbeat_completes_activating_migration_even_after_fast_workspace_comp
                 work_dir: None,
                 seed_files: vec![],
                 process_data_store: None,
+                resource_bindings: vec![],
             },
             None,
         )
@@ -1227,6 +1233,7 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
                         work_dir: None,
                         seed_files: vec![],
                         process_data_store: None,
+                        resource_bindings: vec![],
                     },
                     None,
                 )
@@ -1315,6 +1322,7 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
                 work_dir: Some("./team-a\\proj-1".into()),
                 seed_files: vec![],
                 process_data_store: None,
+                resource_bindings: vec![],
             },
             None,
         )
@@ -1341,6 +1349,7 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
                 work_dir: Some("TEAM-A/proj-1".into()),
                 seed_files: vec![],
                 process_data_store: None,
+                resource_bindings: vec![],
             },
             None,
         )
@@ -1368,6 +1377,7 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
                     work_dir: Some(bad.into()),
                     seed_files: vec![],
                     process_data_store: None,
+                    resource_bindings: vec![],
                 },
                 None,
             )
@@ -1571,6 +1581,7 @@ async fn pause_resume_reconciles_completed_and_resets_paused_items() {
                 work_dir: None,
                 seed_files: vec![],
                 process_data_store: None,
+                resource_bindings: vec![],
             },
             None,
         )
@@ -1681,6 +1692,7 @@ async fn pause_resume_reconciles_completed_and_resets_paused_items() {
                 work_dir: None,
                 seed_files: vec![],
                 process_data_store: None,
+                resource_bindings: vec![],
             },
             None,
         )
@@ -1811,6 +1823,7 @@ async fn acp_driver_config_persists_and_ensure_session_turn_reuses_idle_item() {
                 work_dir: None,
                 seed_files: vec![],
                 process_data_store: None,
+                resource_bindings: vec![],
             },
             None,
         )
@@ -1894,6 +1907,7 @@ async fn acp_driver_config_persists_and_ensure_session_turn_reuses_idle_item() {
                 work_dir: None,
                 seed_files: vec![],
                 process_data_store: None,
+                resource_bindings: vec![],
             },
             None,
         )
@@ -2024,6 +2038,7 @@ async fn next_runnable_item_preferring_and_pending_acp_turn_reuse() {
                 assigned_node_id: None,
                 work_dir: None,
                 process_data_store: None,
+                resource_bindings: vec![],
             },
             None,
         )
@@ -2193,6 +2208,7 @@ async fn node_view_distinguishes_hosted_vs_busy_workspaces() {
                 work_dir: None,
                 seed_files: vec![],
                 process_data_store: None,
+                resource_bindings: vec![],
             },
             None,
         )
@@ -2272,6 +2288,7 @@ async fn node_view_distinguishes_hosted_vs_busy_workspaces() {
                 work_dir: None,
                 seed_files: vec![],
                 process_data_store: None,
+                resource_bindings: vec![],
             },
             None,
         )
@@ -2377,6 +2394,7 @@ async fn failed_item_with_ready_sibling_rolls_up_to_blocked_and_heartbeat_heals_
                 work_dir: None,
                 seed_files: vec![],
                 process_data_store: None,
+                resource_bindings: vec![],
             },
             None,
         )
@@ -2609,6 +2627,7 @@ async fn pds_admission_patch_guards_and_authoritative_data_sha_persistence() {
                 assigned_node_id: None,
                 seed_files: vec![],
                 process_data_store: Some(bad_cred_pds),
+                resource_bindings: vec![],
             },
             None,
         )
@@ -2648,6 +2667,7 @@ async fn pds_admission_patch_guards_and_authoritative_data_sha_persistence() {
                 assigned_node_id: None,
                 seed_files: vec![],
                 process_data_store: Some(pds.clone()),
+                resource_bindings: vec![],
             },
             None,
         )

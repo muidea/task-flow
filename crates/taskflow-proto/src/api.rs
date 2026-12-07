@@ -479,6 +479,8 @@ pub struct CreateWorkspaceRequest {
     pub seed_files: Vec<WorkspaceSeedFile>,
     #[serde(default)]
     pub process_data_store: Option<ProcessDataStoreConfig>,
+    #[serde(default)]
+    pub resource_bindings: Vec<crate::resources::WorkspaceResourceBindingInput>,
 }
 
 fn default_owner_group() -> String {

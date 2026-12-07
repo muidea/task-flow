@@ -17,7 +17,9 @@ license = "MIT"
 rust-version = "1.85"
 
 [workspace.dependencies]
+aho-corasick = "1"
 axum = { version = "0.8", features = ["json"] }
+base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 flate2 = "1"
@@ -26,6 +28,7 @@ globset = "0.4"
 modorch = { git = "https://github.com/muidea/modorch-rs", rev = "972f10c47086325d27373c54c808192ca61a5e45", version = "=0.0.4", features = ["runtime", "eventhub", "scheduler", "config-toml", "observability"] }
 portable-pty = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.10"
@@ -39,6 +42,7 @@ tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = "1"
 
 taskflow-proto = { path = "crates/taskflow-proto" }
 taskflow-storage = { path = "crates/taskflow-storage" }

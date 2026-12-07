@@ -2296,6 +2296,7 @@ dependencies = [
 name = "taskflow-agent-mods"
 version = "0.2.0-rc.26"
 dependencies = [
+ "aho-corasick",
  "axum",
  "chrono",
  "futures-util",
@@ -2369,15 +2370,19 @@ dependencies = [
 name = "taskflow-storage"
 version = "0.2.0-rc.26"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "modorch",
+ "ring",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "taskflow-proto",
  "tokio",
  "tracing",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

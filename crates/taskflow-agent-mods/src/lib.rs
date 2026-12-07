@@ -10,6 +10,7 @@ pub mod ipc_sidecar;
 pub mod messages;
 pub mod metrics;
 pub mod pty_driver;
+pub mod runtime_resources;
 pub mod session_supervisor;
 
 pub use agent_rpc::AgentRpcFactory;

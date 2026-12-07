@@ -1,0 +1,1125 @@
+use aho_corasick::{AhoCorasick, MatchKind};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
+use taskflow_proto::{
+    ResolvedSecretEntry, ResolvedWorkspaceResourcesPayload, TaskFlowError, TaskFlowResult,
+};
+
+pub const RUNTIME_DIR_REL: &str = "tmp/.taskflow-runtime";
+pub const RUNTIME_STAGING_DIR_REL: &str = "tmp/.taskflow-runtime.staging";
+pub const RUNTIME_OLD_DIR_REL: &str = "tmp/.taskflow-runtime.old";
+pub const RUNTIME_SSH_DIR_REL: &str = "tmp/.taskflow-runtime/ssh";
+pub const SSH_DIR_PLACEHOLDER: &str = "__TASKFLOW_RUNTIME_SSH_DIR__";
+const MIN_REDACT_LEN: usize = 4;
+
+/// Multi-secret output redactor applied across PTY/Process & ACP output streams.
+#[derive(Default, Clone)]
+pub struct SecretRedactor {
+    /// Sorted by descending `secret.len()` so longer matches win over prefixes/substrings.
+    rules: Vec<(String, String)>,
+    max_secret_len: usize,
+    matcher: Option<Arc<AhoCorasick>>,
+    replacements: Vec<String>,
+}
+
+impl std::fmt::Debug for SecretRedactor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretRedactor")
+            .field("rule_count", &self.rules.len())
+            .field("max_secret_len", &self.max_secret_len)
+            .finish()
+    }
+}
+
+impl SecretRedactor {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    pub fn from_entries(entries: &[ResolvedSecretEntry]) -> Self {
+        let mut by_secret: BTreeMap<String, String> = BTreeMap::new();
+        for entry in entries {
+            if entry.value.len() < MIN_REDACT_LEN {
+                continue;
+            }
+            let alias = if entry.alias.trim().is_empty() {
+                "secret".to_string()
+            } else {
+                entry.alias.trim().to_string()
+            };
+            by_secret.entry(entry.value.clone()).or_insert(alias);
+        }
+        let rules: Vec<(String, String)> = by_secret
+            .into_iter()
+            .map(|(secret, alias)| (secret, format!("[REDACTED:{alias}]")))
+            .collect();
+        Self::from_rules(rules)
+    }
+
+    fn from_rules(mut rules: Vec<(String, String)>) -> Self {
+        rules.retain(|(s, _)| s.len() >= MIN_REDACT_LEN);
+        rules.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        rules.dedup_by(|a, b| a.0 == b.0);
+        let max_secret_len = rules.first().map(|(s, _)| s.len()).unwrap_or(0);
+        if rules.is_empty() {
+            return Self::default();
+        }
+        let patterns: Vec<&str> = rules.iter().map(|(s, _)| s.as_str()).collect();
+        let replacements: Vec<String> = rules.iter().map(|(_, r)| r.clone()).collect();
+        let matcher = AhoCorasick::builder()
+            .match_kind(MatchKind::LeftmostLongest)
+            .build(&patterns)
+            .ok()
+            .map(Arc::new);
+        Self {
+            rules,
+            max_secret_len,
+            matcher,
+            replacements,
+        }
+    }
+
+    /// Merges `self` and `newer` (preferring `newer` placeholders for identical secrets)
+    /// so active runs keep redacting previous credentials until replaced cleanly.
+    pub fn merge(&self, newer: &Self) -> Self {
+        if self.rules.is_empty() {
+            return newer.clone();
+        }
+        if newer.rules.is_empty() {
+            return self.clone();
+        }
+        let mut merged: BTreeMap<String, String> = BTreeMap::new();
+        for (secret, placeholder) in &self.rules {
+            merged.insert(secret.clone(), placeholder.clone());
+        }
+        for (secret, placeholder) in &newer.rules {
+            merged.insert(secret.clone(), placeholder.clone());
+        }
+        Self::from_rules(merged.into_iter().collect())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    pub fn rule_count(&self) -> usize {
+        self.rules.len()
+    }
+
+    pub fn max_secret_len(&self) -> usize {
+        self.max_secret_len
+    }
+
+    pub fn redact_str(&self, input: &str) -> String {
+        if self.rules.is_empty() || input.is_empty() {
+            return input.to_string();
+        }
+        if let Some(ref matcher) = self.matcher {
+            return matcher.replace_all(input, &self.replacements);
+        }
+        let mut out = input.to_string();
+        for (secret, placeholder) in &self.rules {
+            if out.contains(secret.as_str()) {
+                out = out.replace(secret.as_str(), placeholder);
+            }
+        }
+        out
+    }
+
+    pub fn redact_json_value(&self, val: &mut Value) {
+        if self.rules.is_empty() {
+            return;
+        }
+        match val {
+            Value::String(s) => {
+                let redacted = self.redact_str(s);
+                if redacted != *s {
+                    *s = redacted;
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    self.redact_json_value(item);
+                }
+            }
+            Value::Object(map) => {
+                for (_, v) in map.iter_mut() {
+                    self.redact_json_value(v);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Redacts complete matches ending strictly before any trailing secret prefix.
+    /// Returns `(emit_now, carry_over_pending)`.
+    fn redact_streaming_chunk(&self, combined: &str) -> (String, String) {
+        if self.rules.is_empty() || combined.is_empty() {
+            return (combined.to_string(), String::new());
+        }
+        let hold_len = self.longest_trailing_secret_prefix_len(combined);
+        let prefix_start = combined.len() - hold_len;
+        let Some(ref matcher) = self.matcher else {
+            let safe = self.redact_str(&combined[..prefix_start]);
+            return (safe, combined[prefix_start..].to_string());
+        };
+        let mut out = String::new();
+        let mut pos = 0usize;
+        for m in matcher.find_iter(combined) {
+            if m.end() > prefix_start {
+                out.push_str(&combined[pos..m.start()]);
+                return (out, combined[m.start()..].to_string());
+            }
+            out.push_str(&combined[pos..m.start()]);
+            out.push_str(&self.replacements[m.pattern().as_usize()]);
+            pos = m.end();
+        }
+        out.push_str(&combined[pos..prefix_start]);
+        (out, combined[prefix_start..].to_string())
+    }
+
+    /// Returns the byte length of the longest trailing slice of `text` (at UTF-8 char boundary)
+    /// that is a strict non-empty prefix of any registered secret.
+    fn longest_trailing_secret_prefix_len(&self, text: &str) -> usize {
+        if self.rules.is_empty() || text.is_empty() || self.max_secret_len <= 1 {
+            return 0;
+        }
+        let mut start = text
+            .len()
+            .saturating_sub(self.max_secret_len.saturating_sub(1));
+        while start < text.len() && !text.is_char_boundary(start) {
+            start += 1;
+        }
+        for (rel_idx, _) in text[start..].char_indices() {
+            let suffix = &text[start + rel_idx..];
+            if self
+                .rules
+                .iter()
+                .any(|(sec, _)| sec.len() > suffix.len() && sec.starts_with(suffix))
+            {
+                return suffix.len();
+            }
+        }
+        0
+    }
+}
+
+/// Cross-chunk streaming state that holds only trailing secret prefixes so secrets split across
+/// PTY read boundaries never leak unredacted.
+#[derive(Debug, Default)]
+pub struct RedactorStreamState {
+    pending: String,
+}
+
+impl RedactorStreamState {
+    pub fn push_chunk(&mut self, redactor: &SecretRedactor, chunk: &str) -> String {
+        if redactor.is_empty() {
+            if self.pending.is_empty() {
+                return chunk.to_string();
+            }
+            let mut out = std::mem::take(&mut self.pending);
+            out.push_str(chunk);
+            return out;
+        }
+        let mut combined = std::mem::take(&mut self.pending);
+        combined.push_str(chunk);
+        let (emit_now, next_pending) = redactor.redact_streaming_chunk(&combined);
+        self.pending = next_pending;
+        emit_now
+    }
+
+    pub fn flush(&mut self, redactor: &SecretRedactor) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let tail = std::mem::take(&mut self.pending);
+        redactor.redact_str(&tail)
+    }
+}
+
+#[derive(Debug)]
+pub struct MaterializedRuntimeResources {
+    pub synced_digest: Option<String>,
+    pub env_vars: BTreeMap<String, String>,
+    pub materialized_files: Vec<String>,
+    pub redactor: Arc<SecretRedactor>,
+}
+
+fn zero_wipe_regular_file(path: &Path) {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return;
+    }
+    let len = (meta.len() as usize).min(4 * 1024 * 1024);
+    if len == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perms = meta.permissions();
+        if perms.mode() & 0o200 == 0 {
+            perms.set_mode(0o600);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+    #[cfg(not(unix))]
+    #[allow(clippy::permissions_set_readonly_false)]
+    {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+    let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(path) else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let Ok(open_meta) = f.metadata() {
+            if open_meta.dev() != meta.dev() || open_meta.ino() != meta.ino() {
+                return;
+            }
+        }
+    }
+    let _ = f.seek(SeekFrom::Start(0));
+    let zeros = vec![0u8; len.min(64 * 1024)];
+    let mut remaining = len;
+    while remaining > 0 {
+        let n = remaining.min(zeros.len());
+        if f.write_all(&zeros[..n]).is_err() {
+            break;
+        }
+        remaining -= n;
+    }
+    let _ = f.flush();
+}
+
+fn remove_symlink_entry(path: &Path) {
+    #[cfg(windows)]
+    {
+        if std::fs::remove_file(path).is_err() {
+            let _ = std::fs::remove_dir(path);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn safe_wipe_tree(root: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(root) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        remove_symlink_entry(root);
+        return;
+    }
+    if meta.file_type().is_file() {
+        zero_wipe_regular_file(root);
+        let _ = std::fs::remove_file(root);
+        return;
+    }
+    if meta.file_type().is_dir() {
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                safe_wipe_tree(&entry.path());
+            }
+        }
+        let _ = std::fs::remove_dir(root);
+    }
+}
+
+/// Overwrites runtime files with zeros without following symlinks and removes `tmp/.taskflow-runtime/`.
+pub fn wipe_runtime_resources(ws_dir: &Path) {
+    let tmp_dir = ws_dir.join("tmp");
+    let Ok(tmp_meta) = std::fs::symlink_metadata(&tmp_dir) else {
+        return;
+    };
+    if tmp_meta.file_type().is_symlink() || !tmp_meta.file_type().is_dir() {
+        return;
+    }
+    safe_wipe_tree(&ws_dir.join(RUNTIME_STAGING_DIR_REL));
+    safe_wipe_tree(&ws_dir.join(RUNTIME_OLD_DIR_REL));
+    safe_wipe_tree(&ws_dir.join(RUNTIME_DIR_REL));
+}
+
+fn validate_safe_key_filename(name: &str) -> TaskFlowResult<&str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || !trimmed.ends_with(".key")
+        || trimmed == ".key"
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "unsafe runtime ssh key filename '{trimmed}'"
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn validate_openssh_config(cfg: &str) -> TaskFlowResult<()> {
+    const ALLOWED_DIRECTIVES: &[&str] = &[
+        "host",
+        "hostname",
+        "port",
+        "user",
+        "identityfile",
+        "identitiesonly",
+        "proxyjump",
+        "preferredauthentications",
+        "stricthostkeychecking",
+        "userknownhostsfile",
+        "serveraliveinterval",
+        "serveralivecountmax",
+        "connecttimeout",
+        "compression",
+        "forwardagent",
+        "controlmaster",
+        "controlpath",
+        "controlpersist",
+    ];
+    for raw_line in cfg.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.contains('\0')
+            || trimmed.contains('`')
+            || trimmed.contains("$(")
+            || trimmed.contains(';')
+        {
+            return Err(TaskFlowError::InvalidRequest(
+                "unsafe shell metacharacters in generated OpenSSH config".into(),
+            ));
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        let directive = first
+            .split('=')
+            .next()
+            .unwrap_or(first)
+            .to_ascii_lowercase();
+        if !ALLOWED_DIRECTIVES.contains(&directive.as_str()) {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "disallowed OpenSSH config directive '{directive}'"
+            )));
+        }
+        if directive == "forwardagent" {
+            let val = trimmed
+                .split_once(|c: char| c.is_whitespace() || c == '=')
+                .map(|(_, v)| v.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if val != "no" {
+                return Err(TaskFlowError::InvalidRequest(
+                    "OpenSSH ForwardAgent must be 'no'".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn substitute_placeholder_in_json(val: &mut Value, ssh_dir_str: &str) {
+    match val {
+        Value::String(s) => {
+            if s.contains(SSH_DIR_PLACEHOLDER) {
+                *s = s.replace(SSH_DIR_PLACEHOLDER, ssh_dir_str);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                substitute_placeholder_in_json(item, ssh_dir_str);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                substitute_placeholder_in_json(v, ssh_dir_str);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn materialize_runtime_resources(
+    ws_dir: &Path,
+    payload: &ResolvedWorkspaceResourcesPayload,
+) -> TaskFlowResult<MaterializedRuntimeResources> {
+    for key_mat in &payload.ssh_keys {
+        validate_safe_key_filename(&key_mat.file_name)?;
+    }
+    if !payload.ssh_config.trim().is_empty() {
+        validate_openssh_config(&payload.ssh_config)?;
+    }
+
+    let has_content = payload.bundle_digest.is_some()
+        || !payload.env_vars.is_empty()
+        || !payload.ssh_keys.is_empty()
+        || !payload.ssh_config.trim().is_empty();
+
+    if !has_content {
+        wipe_runtime_resources(ws_dir);
+        return Ok(MaterializedRuntimeResources {
+            synced_digest: None,
+            env_vars: BTreeMap::new(),
+            materialized_files: Vec::new(),
+            redactor: Arc::new(SecretRedactor::empty()),
+        });
+    }
+
+    let tmp_dir = ws_dir.join("tmp");
+    if let Ok(meta) = std::fs::symlink_metadata(&tmp_dir) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(TaskFlowError::InvalidRequest(
+                "workspace 'tmp' directory cannot be a symlink or non-directory".into(),
+            ));
+        }
+    } else {
+        std::fs::create_dir_all(&tmp_dir).map_err(|e| {
+            TaskFlowError::Internal(format!(
+                "failed creating workspace tmp dir {}: {e}",
+                tmp_dir.display()
+            ))
+        })?;
+    }
+
+    let canon_tmp = std::fs::canonicalize(&tmp_dir).unwrap_or_else(|_| tmp_dir.clone());
+    let final_runtime_dir = canon_tmp.join(".taskflow-runtime");
+    let final_ssh_dir = final_runtime_dir.join("ssh");
+    let ssh_dir_str = format_openssh_path(&final_ssh_dir);
+
+    let staging_dir = tmp_dir.join(".taskflow-runtime.staging");
+    let staging_ssh_dir = staging_dir.join("ssh");
+    safe_wipe_tree(&staging_dir);
+    std::fs::create_dir_all(&staging_ssh_dir).map_err(|e| {
+        TaskFlowError::Internal(format!(
+            "failed creating staging runtime dir {}: {e}",
+            staging_ssh_dir.display()
+        ))
+    })?;
+    restrict_dir_permissions(&staging_dir)?;
+    restrict_dir_permissions(&staging_ssh_dir)?;
+
+    let mut materialized_files = Vec::new();
+    let res: TaskFlowResult<(BTreeMap<String, String>, Arc<SecretRedactor>)> = (|| {
+        for key_mat in &payload.ssh_keys {
+            let safe_name = validate_safe_key_filename(&key_mat.file_name)?;
+            let key_path = staging_ssh_dir.join(safe_name);
+            let mut content = key_mat.private_key.clone();
+            if !content.ends_with('\n') {
+                content.push('\n');
+            }
+            write_private_runtime_file(&key_path, content.as_bytes())?;
+            materialized_files.push(format!("{RUNTIME_SSH_DIR_REL}/{safe_name}"));
+        }
+
+        let mut final_env = BTreeMap::new();
+        for (k, v) in &payload.env_vars {
+            final_env.insert(k.clone(), v.replace(SSH_DIR_PLACEHOLDER, &ssh_dir_str));
+        }
+
+        let rendered_ssh_cfg = payload
+            .ssh_config
+            .replace(SSH_DIR_PLACEHOLDER, &ssh_dir_str);
+        if !rendered_ssh_cfg.trim().is_empty() {
+            let ssh_cfg_path = staging_ssh_dir.join("config");
+            write_private_runtime_file(&ssh_cfg_path, rendered_ssh_cfg.as_bytes())?;
+            final_env.insert(
+                "TASKFLOW_SSH_CONFIG".into(),
+                format_openssh_path(&final_ssh_dir.join("config")),
+            );
+            materialized_files.push(format!("{RUNTIME_SSH_DIR_REL}/config"));
+        }
+
+        let mut manifest_val = payload.resources_manifest.clone();
+        substitute_placeholder_in_json(&mut manifest_val, &ssh_dir_str);
+        let manifest_raw = serde_json::to_string_pretty(&manifest_val).map_err(|e| {
+            TaskFlowError::Internal(format!("serialize resources.json failed: {e}"))
+        })?;
+        let manifest_path = staging_dir.join("resources.json");
+        write_private_runtime_file(&manifest_path, manifest_raw.as_bytes())?;
+        final_env.insert(
+            "TASKFLOW_RESOURCES_FILE".into(),
+            final_runtime_dir
+                .join("resources.json")
+                .to_string_lossy()
+                .to_string(),
+        );
+        materialized_files.push(format!("{RUNTIME_DIR_REL}/resources.json"));
+
+        let mut redaction_entries = payload.redaction_secrets.clone();
+        for key_mat in &payload.ssh_keys {
+            for line in key_mat.private_key.lines() {
+                let trimmed = line.trim();
+                if trimmed.len() >= 8
+                    && !trimmed.starts_with("-----BEGIN")
+                    && !trimmed.starts_with("-----END")
+                {
+                    redaction_entries.push(ResolvedSecretEntry {
+                        alias: key_mat.file_name.clone(),
+                        value: trimmed.to_string(),
+                    });
+                }
+            }
+            if let Some(ref pp) = key_mat.passphrase
+                && pp.len() >= MIN_REDACT_LEN
+            {
+                redaction_entries.push(ResolvedSecretEntry {
+                    alias: key_mat.file_name.clone(),
+                    value: pp.clone(),
+                });
+            }
+        }
+        let redactor = Arc::new(SecretRedactor::from_entries(&redaction_entries));
+        Ok((final_env, redactor))
+    })();
+
+    let (final_env, redactor) = match res {
+        Ok(ok) => ok,
+        Err(e) => {
+            safe_wipe_tree(&staging_dir);
+            return Err(e);
+        }
+    };
+
+    let final_dir = tmp_dir.join(".taskflow-runtime");
+    let old_dir = tmp_dir.join(".taskflow-runtime.old");
+    safe_wipe_tree(&old_dir);
+    let moved_old = match std::fs::symlink_metadata(&final_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            remove_symlink_entry(&final_dir);
+            false
+        }
+        Ok(_) => {
+            if let Err(e) = std::fs::rename(&final_dir, &old_dir) {
+                safe_wipe_tree(&staging_dir);
+                return Err(TaskFlowError::Internal(format!(
+                    "failed rotating previous runtime resource directory: {e}"
+                )));
+            }
+            true
+        }
+        Err(_) => false,
+    };
+    if let Err(e) = std::fs::rename(&staging_dir, &final_dir) {
+        if moved_old {
+            let _ = std::fs::rename(&old_dir, &final_dir);
+        }
+        safe_wipe_tree(&staging_dir);
+        return Err(TaskFlowError::Internal(format!(
+            "failed swapping runtime resource directory: {e}"
+        )));
+    }
+    if moved_old {
+        safe_wipe_tree(&old_dir);
+    }
+
+    Ok(MaterializedRuntimeResources {
+        synced_digest: payload.bundle_digest.clone(),
+        env_vars: final_env,
+        materialized_files,
+        redactor,
+    })
+}
+
+/// Returns `true` when `rel_path` falls under `tmp/.taskflow-runtime/` and is not an allowed
+/// directory or non-secret descriptor (`resources.json` / `ssh/config`).
+pub fn is_blocked_runtime_rel_path(rel_path: &str) -> bool {
+    let trimmed = rel_path.trim().replace('\\', "/");
+    let lower = trimmed
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if lower == "tmp/.taskflow-runtime" || lower == "tmp/.taskflow-runtime/ssh" {
+        return false;
+    }
+    if let Some(rest) = lower.strip_prefix("tmp/.taskflow-runtime/") {
+        return rest != "resources.json" && rest != "ssh/config";
+    }
+    lower == "tmp/.taskflow-runtime.staging" || lower.starts_with("tmp/.taskflow-runtime.staging/")
+}
+
+/// Returns `true` for control runtime metadata files (`.taskflow/runtime_state.json`).
+pub fn is_blocked_control_runtime_rel_path(rel_path: &str) -> bool {
+    let trimmed = rel_path.trim().replace('\\', "/");
+    let lower = trimmed
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    lower == ".taskflow/runtime_state.json"
+}
+
+fn resolve_rel_path_under_ws(ws_dir: &Path, candidate: &Path) -> Option<String> {
+    let cand_abs = if candidate.is_relative() {
+        ws_dir.join(candidate)
+    } else {
+        candidate.to_path_buf()
+    };
+    let norm_ws = normalize_for_prefix(ws_dir);
+    let norm_cand = normalize_for_prefix(&cand_abs);
+    if let Ok(r) = norm_cand.strip_prefix(&norm_ws) {
+        return Some(r.to_string_lossy().replace('\\', "/"));
+    }
+    if let Ok(canon_ws) = std::fs::canonicalize(ws_dir)
+        && let Ok(canon_cand) = canonicalize_with_nonexistent_tail(&cand_abs)
+        && let Ok(r) = canon_cand.strip_prefix(strip_win_verbatim(&canon_ws))
+    {
+        return Some(r.to_string_lossy().replace('\\', "/"));
+    }
+    None
+}
+
+/// Blocks file-read/download tools from reading private keys or secret bundles under `tmp/.taskflow-runtime/`.
+/// Strict allowlist inside `tmp/.taskflow-runtime/`: only `resources.json` and `ssh/config` remain readable.
+pub fn is_blocked_runtime_secret_path(ws_dir: &Path, candidate: &Path) -> bool {
+    let Some(rel_fwd) = resolve_rel_path_under_ws(ws_dir, candidate) else {
+        return false;
+    };
+    let lower = rel_fwd.to_ascii_lowercase();
+    if lower == "tmp/.taskflow-runtime" || lower == "tmp/.taskflow-runtime/ssh" {
+        return true;
+    }
+    is_blocked_runtime_rel_path(&rel_fwd)
+}
+
+/// Blocks file-read/download tools from reading `.taskflow/runtime_state.json`.
+pub fn is_blocked_control_runtime_file(ws_dir: &Path, candidate: &Path) -> bool {
+    let Some(rel_fwd) = resolve_rel_path_under_ws(ws_dir, candidate) else {
+        return false;
+    };
+    is_blocked_control_runtime_rel_path(&rel_fwd)
+}
+
+fn strip_win_verbatim(p: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = p.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    p.to_path_buf()
+}
+
+fn canonicalize_with_nonexistent_tail(p: &Path) -> std::io::Result<PathBuf> {
+    let mut existing = Some(p);
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while let Some(cur) = existing {
+        if cur.exists() {
+            let mut base = strip_win_verbatim(&std::fs::canonicalize(cur)?);
+            for part in tail.into_iter().rev() {
+                base.push(part);
+            }
+            return Ok(base);
+        }
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        existing = cur.parent();
+    }
+    Ok(strip_win_verbatim(p))
+}
+
+fn normalize_for_prefix(p: &Path) -> PathBuf {
+    let abs = canonicalize_with_nonexistent_tail(p).unwrap_or_else(|_| strip_win_verbatim(p));
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => {
+                #[cfg(windows)]
+                {
+                    if let Component::Prefix(pfx) = other {
+                        out.push(pfx.as_os_str().to_string_lossy().to_ascii_lowercase());
+                        continue;
+                    }
+                }
+                out.push(other.as_os_str());
+            }
+        }
+    }
+    out
+}
+
+fn format_openssh_path(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    #[cfg(windows)]
+    {
+        raw.strip_prefix("//?/").unwrap_or(&raw).to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        raw
+    }
+}
+
+fn write_private_runtime_file(path: &Path, bytes: &[u8]) -> TaskFlowResult<()> {
+    use std::io::Write as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path).map_err(|e| {
+        TaskFlowError::Internal(format!(
+            "failed creating runtime file {}: {e}",
+            path.display()
+        ))
+    })?;
+    f.write_all(bytes).and_then(|_| f.flush()).map_err(|e| {
+        TaskFlowError::Internal(format!(
+            "failed writing runtime file {}: {e}",
+            path.display()
+        ))
+    })?;
+    restrict_file_permissions(path)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restrict_dir_permissions(path: &Path) -> TaskFlowResult<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
+        TaskFlowError::Internal(format!(
+            "failed setting runtime dir permissions on {}: {e}",
+            path.display()
+        ))
+    })
+}
+
+#[cfg(windows)]
+fn restrict_dir_permissions(path: &Path) -> TaskFlowResult<()> {
+    restrict_windows_acl(path, true)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn restrict_dir_permissions(_path: &Path) -> TaskFlowResult<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restrict_file_permissions(path: &Path) -> TaskFlowResult<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
+        TaskFlowError::Internal(format!(
+            "failed setting runtime file permissions on {}: {e}",
+            path.display()
+        ))
+    })
+}
+
+#[cfg(windows)]
+fn restrict_file_permissions(path: &Path) -> TaskFlowResult<()> {
+    restrict_windows_acl(path, false)
+}
+
+#[cfg(windows)]
+fn resolve_windows_principal_subject() -> TaskFlowResult<String> {
+    if let Ok(out) = std::process::Command::new("whoami")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        && out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if let Some(sid_raw) = stdout.trim().rsplit(',').next() {
+            let sid = sid_raw.trim().trim_matches('"').trim();
+            if sid.starts_with("S-1-") {
+                return Ok(format!("*{sid}"));
+            }
+        }
+    }
+    let user = std::env::var("USERNAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            TaskFlowError::Internal("cannot resolve Windows SID or USERNAME for runtime ACL".into())
+        })?;
+    let principal = match std::env::var("USERDOMAIN") {
+        Ok(dom) if !dom.trim().is_empty() => format!("{}\\{user}", dom.trim()),
+        _ => user,
+    };
+    Ok(principal)
+}
+
+#[cfg(windows)]
+fn restrict_windows_acl(path: &Path, is_dir: bool) -> TaskFlowResult<()> {
+    let subject = resolve_windows_principal_subject()?;
+    let grant = if is_dir {
+        format!("{subject}:(OI)(CI)F")
+    } else {
+        format!("{subject}:F")
+    };
+    let out = std::process::Command::new("icacls")
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r", &grant])
+        .output()
+        .map_err(|e| {
+            TaskFlowError::Internal(format!(
+                "failed executing icacls for {}: {e}",
+                path.display()
+            ))
+        })?;
+    if !out.status.success() {
+        return Err(TaskFlowError::Internal(format!(
+            "icacls failed for {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn restrict_file_permissions(_path: &Path) -> TaskFlowResult<()> {
+    Ok(())
+}
+
+pub fn collect_managed_env_keys(payload: &ResolvedWorkspaceResourcesPayload) -> HashSet<String> {
+    payload.managed_env_keys.iter().cloned().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use taskflow_proto::ResolvedSshKeyMaterial;
+
+    #[test]
+    fn redactor_handles_multi_secret_and_chunk_boundaries() {
+        let redactor = SecretRedactor::from_entries(&[
+            ResolvedSecretEntry {
+                alias: "cloudflare".into(),
+                value: "cf-tok-secret-999".into(),
+            },
+            ResolvedSecretEntry {
+                alias: "github".into(),
+                value: "ghp_longtoken1234".into(),
+            },
+        ]);
+        let mut st = RedactorStreamState::default();
+        let part1 = st.push_chunk(&redactor, "curl -H 'Authorization: Bearer cf-tok-sec");
+        let part2 = st.push_chunk(&redactor, "ret-999' && echo ghp_");
+        let part3 = st.push_chunk(&redactor, "longtoken1234 done\n");
+        let tail = st.flush(&redactor);
+        let full = format!("{part1}{part2}{part3}{tail}");
+        assert!(!full.contains("cf-tok-secret-999"));
+        assert!(!full.contains("ghp_longtoken1234"));
+        assert!(full.contains("[REDACTED:cloudflare]"));
+        assert!(full.contains("[REDACTED:github]"));
+    }
+
+    #[test]
+    fn materialize_and_wipe_and_secret_path_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let payload = ResolvedWorkspaceResourcesPayload {
+            workspace_id: "WS-1".into(),
+            bundle_digest: Some("abc123".into()),
+            resources_manifest: json!({
+                "schema_version": "2.2",
+                "servers": [{
+                    "alias": "prod_web_01",
+                    "key_file": format!("{SSH_DIR_PLACEHOLDER}/prod_web_01_ssh.key")
+                }]
+            }),
+            ssh_config: format!(
+                "Host prod_web_01\n  HostName 10.0.0.1\n  IdentityFile \"{SSH_DIR_PLACEHOLDER}/prod_web_01_ssh.key\"\n"
+            ),
+            ssh_keys: vec![ResolvedSshKeyMaterial {
+                file_name: "prod_web_01_ssh.key".into(),
+                private_key: "-----BEGIN OPENSSH PRIVATE KEY-----\nsecretkeydata1234\n-----END OPENSSH PRIVATE KEY-----".into(),
+                passphrase: None,
+            }],
+            env_vars: BTreeMap::from([(
+                "TF_SRV_PROD_WEB_01_SSH_KEY_FILE".into(),
+                format!("{SSH_DIR_PLACEHOLDER}/prod_web_01_ssh.key"),
+            )]),
+            managed_env_keys: vec!["TF_SRV_PROD_WEB_01_SSH_KEY_FILE".into()],
+            redaction_secrets: vec![ResolvedSecretEntry {
+                alias: "prod_ssh".into(),
+                value: "secretkeydata1234".into(),
+            }],
+        };
+
+        let mat = materialize_runtime_resources(ws, &payload).unwrap();
+        assert_eq!(mat.synced_digest.as_deref(), Some("abc123"));
+        assert!(mat.env_vars.contains_key("TASKFLOW_RESOURCES_FILE"));
+        assert!(mat.env_vars.contains_key("TASKFLOW_SSH_CONFIG"));
+
+        let key_path = ws.join(RUNTIME_SSH_DIR_REL).join("prod_web_01_ssh.key");
+        let manifest_path = ws.join(RUNTIME_DIR_REL).join("resources.json");
+        let ssh_cfg_path = ws.join(RUNTIME_SSH_DIR_REL).join("config");
+        assert!(key_path.exists());
+        assert!(manifest_path.exists());
+        assert!(ssh_cfg_path.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        assert!(is_blocked_runtime_secret_path(ws, &key_path));
+        assert!(!is_blocked_runtime_secret_path(ws, &manifest_path));
+        assert!(!is_blocked_runtime_secret_path(ws, &ssh_cfg_path));
+
+        wipe_runtime_resources(ws);
+        assert!(!ws.join(RUNTIME_DIR_REL).exists());
+    }
+
+    #[test]
+    fn wipe_is_symlink_safe_and_materialize_validates_ssh_and_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let outside = dir.path().join("outside_secret.txt");
+        std::fs::create_dir_all(ws.join(RUNTIME_SSH_DIR_REL)).unwrap();
+        std::fs::write(&outside, b"KEEP_ME_INTACT_123").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, ws.join(RUNTIME_SSH_DIR_REL).join("evil.key"))
+                .unwrap();
+            wipe_runtime_resources(&ws);
+            assert!(!ws.join(RUNTIME_DIR_REL).exists());
+            assert_eq!(
+                std::fs::read(&outside).unwrap(),
+                b"KEEP_ME_INTACT_123",
+                "wipe must unlink symlinks without wiping external target"
+            );
+        }
+
+        let bad_cmd_payload = ResolvedWorkspaceResourcesPayload {
+            workspace_id: "WS-BAD".into(),
+            bundle_digest: Some("d1".into()),
+            resources_manifest: json!({}),
+            ssh_config: "Host bad\n  ProxyCommand /bin/sh -c id\n".into(),
+            ssh_keys: vec![],
+            env_vars: BTreeMap::new(),
+            managed_env_keys: vec![],
+            redaction_secrets: vec![],
+        };
+        assert!(matches!(
+            materialize_runtime_resources(&ws, &bad_cmd_payload).unwrap_err(),
+            TaskFlowError::InvalidRequest(_)
+        ));
+
+        let bad_key_payload = ResolvedWorkspaceResourcesPayload {
+            workspace_id: "WS-BAD-KEY".into(),
+            bundle_digest: Some("d2".into()),
+            resources_manifest: json!({}),
+            ssh_config: String::new(),
+            ssh_keys: vec![ResolvedSshKeyMaterial {
+                file_name: "id_rsa.txt".into(),
+                private_key: "secret".into(),
+                passphrase: None,
+            }],
+            env_vars: BTreeMap::new(),
+            managed_env_keys: vec![],
+            redaction_secrets: vec![],
+        };
+        assert!(matches!(
+            materialize_runtime_resources(&ws, &bad_key_payload).unwrap_err(),
+            TaskFlowError::InvalidRequest(_)
+        ));
+
+        assert!(is_blocked_runtime_secret_path(
+            &ws,
+            &ws.join("tmp/.taskflow-runtime/extra_secret.txt")
+        ));
+        assert!(is_blocked_control_runtime_file(
+            &ws,
+            &ws.join(".taskflow/runtime_state.json")
+        ));
+        assert!(!is_blocked_runtime_secret_path(
+            &ws,
+            &ws.join("tmp/.taskflow-runtime/resources.json")
+        ));
+        assert!(!is_blocked_runtime_secret_path(
+            &ws,
+            &ws.join("tmp/.taskflow-runtime/ssh/config")
+        ));
+    }
+
+    #[test]
+    fn redactor_merge_and_four_char_secret() {
+        let old = SecretRedactor::from_entries(&[ResolvedSecretEntry {
+            alias: "legacy".into(),
+            value: "old_tok_99".into(),
+        }]);
+        let new = SecretRedactor::from_entries(&[ResolvedSecretEntry {
+            alias: "short".into(),
+            value: "ab12".into(),
+        }]);
+        let merged = old.merge(&new);
+        let redacted = merged.redact_str("old=old_tok_99 new=ab12");
+        assert!(!redacted.contains("old_tok_99"));
+        assert!(!redacted.contains("ab12"));
+        assert!(redacted.contains("[REDACTED:legacy]"));
+        assert!(redacted.contains("[REDACTED:short]"));
+    }
+
+    #[test]
+    fn openssh_validator_accepts_preferred_authentications_for_password_ssh() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let payload = ResolvedWorkspaceResourcesPayload {
+            workspace_id: "WS-PASS".into(),
+            bundle_digest: Some("pw123".into()),
+            resources_manifest: json!({"schema_version": "2.2", "servers": []}),
+            ssh_config: "Host bastion_pw\n  HostName 10.1.2.3\n  User ops\n  PreferredAuthentications password,keyboard-interactive\n  StrictHostKeyChecking accept-new\n".into(),
+            ssh_keys: vec![],
+            env_vars: BTreeMap::new(),
+            managed_env_keys: vec![],
+            redaction_secrets: vec![],
+        };
+        let mat = materialize_runtime_resources(ws, &payload).unwrap();
+        assert!(mat.env_vars.contains_key("TASKFLOW_SSH_CONFIG"));
+        wipe_runtime_resources(ws);
+    }
+
+    #[test]
+    fn streaming_redactor_does_not_leak_longer_secret_when_shorter_prefix_splits_chunks() {
+        let redactor = SecretRedactor::from_entries(&[
+            ResolvedSecretEntry {
+                alias: "short_prefix".into(),
+                value: "admin".into(),
+            },
+            ResolvedSecretEntry {
+                alias: "long_token".into(),
+                value: "admin_prod_9f8e7d".into(),
+            },
+        ]);
+        let mut st = RedactorStreamState::default();
+        let p1 = st.push_chunk(&redactor, "tok=admin");
+        let p2 = st.push_chunk(&redactor, "_prod_9f8e7d ok\n");
+        let tail = st.flush(&redactor);
+        let full = format!("{p1}{p2}{tail}");
+        assert!(!full.contains("admin_prod_9f8e7d"));
+        assert!(!full.contains("_prod_9f8e7d"));
+        assert!(full.contains("tok=[REDACTED:long_token] ok"));
+    }
+}
