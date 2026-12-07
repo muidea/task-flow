@@ -749,6 +749,40 @@ pub async fn probe_path_disk_mb(path: &Path) -> Option<(i64, i64, String)> {
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDiskFreeSpaceExW(
+                lp_directory_name: *const u16,
+                lp_free_bytes_available_to_caller: *mut u64,
+                lp_total_number_of_bytes: *mut u64,
+                lp_total_number_of_free_bytes: *mut u64,
+            ) -> i32;
+        }
+
+        let wide: Vec<u16> = probe_target
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut free_avail: u64 = 0;
+        let mut total_bytes: u64 = 0;
+        let mut total_free: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_avail,
+                &mut total_bytes,
+                &mut total_free,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let total_mb = (total_bytes / (1024 * 1024)).min(i64::MAX as u64) as i64;
+        let available_mb = (free_avail / (1024 * 1024)).min(i64::MAX as u64) as i64;
+
         let raw_str = probe_target.to_string_lossy().to_string();
         let norm_str = raw_str
             .strip_prefix(r"\\?\")
@@ -764,21 +798,6 @@ pub async fn probe_path_disk_mb(path: &Path) -> Option<(i64, i64, String)> {
                 })
                 .unwrap_or(norm_str)
         };
-        let escaped = abs_probe.replace('\'', "''");
-        let ps_cmd = format!(
-            "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class TfDisk {{ [DllImport(\"kernel32.dll\", SetLastError=true, CharSet=CharSet.Auto)] public static extern bool GetDiskFreeSpaceEx(string dir, out ulong freeAvail, out ulong total, out ulong totalFree); }}'; $a=0UL; $t=0UL; $f=0UL; if ([TfDisk]::GetDiskFreeSpaceEx('{escaped}', [ref]$a, [ref]$t, [ref]$f)) {{ @{{ TotalMB=[int64]($t/1MB); AvailMB=[int64]($a/1MB) }} | ConvertTo-Json -Compress }} else {{ exit 1 }}"
-        );
-        let out = Command::new("powershell")
-            .args(["-NoProfile", "-Command", &ps_cmd])
-            .output()
-            .await
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-        let total_mb = val.get("TotalMB")?.as_i64().unwrap_or(0);
-        let available_mb = val.get("AvailMB")?.as_i64().unwrap_or(0);
         let bytes = abs_probe.as_bytes();
         let mount_point = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
         {
@@ -786,7 +805,7 @@ pub async fn probe_path_disk_mb(path: &Path) -> Option<(i64, i64, String)> {
         } else {
             abs_probe
         };
-        Some((total_mb.max(0), available_mb.max(0), mount_point))
+        Some((total_mb, available_mb, mount_point))
     }
 
     #[cfg(not(any(unix, target_os = "windows")))]
