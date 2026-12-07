@@ -2,8 +2,9 @@ use serde_json::Value;
 use std::sync::Arc;
 use taskflow_proto::{
     ActivateWorkspaceRequest, AgentWorkspaceActionRequest, ConsoleStreamEvent,
-    ExecuteWorkspaceItemRequest, GcWorkspaceRequest, PrefetchWorkspaceRequest,
-    QuiesceWorkspaceRequest, TaskFlowError, TaskFlowResult, WorkspaceInputCommand,
+    ExecuteWorkspaceItemRequest, GcWorkspaceRequest, PrefetchWorkspaceRequest, PushDataRepoRequest,
+    QuiesceWorkspaceRequest, SyncWorkspaceFilesRequest, TaskFlowError, TaskFlowResult,
+    WorkspaceInputCommand,
 };
 use tokio::sync::broadcast;
 
@@ -18,6 +19,12 @@ pub struct WorkspaceActivateMsg(pub ActivateWorkspaceRequest);
 
 #[derive(Debug, Clone)]
 pub struct WorkspaceQuiesceMsg(pub QuiesceWorkspaceRequest);
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceSyncFilesMsg(pub SyncWorkspaceFilesRequest);
+
+#[derive(Debug, Clone)]
+pub struct WorkspacePushDataRepoMsg(pub PushDataRepoRequest);
 
 #[derive(Debug, Clone)]
 pub struct WorkspaceFencedEvent {

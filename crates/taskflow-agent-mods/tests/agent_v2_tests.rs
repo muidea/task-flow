@@ -104,6 +104,7 @@ async fn gc_workspace_skips_when_local_epoch_is_newer() {
     let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
         workspace_root: tmp.path().to_string_lossy().to_string(),
         scratch_root: None,
+        data_roots: Vec::new(),
         git_user_name: "TF".into(),
         git_user_email: "tf@local".into(),
     });
@@ -310,6 +311,7 @@ fn live_workspace_file_browser_tree_preview_tail_and_symlink_guard() {
     let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
         workspace_root: ws_root.to_string_lossy().to_string(),
         scratch_root: None,
+        data_roots: Vec::new(),
         git_user_name: "Test".to_string(),
         git_user_email: "test@localhost".to_string(),
     });
@@ -916,6 +918,7 @@ async fn activate_workspace_accepts_legacy_two_line_gitignore_without_digest_mis
         completed_task_refs: BTreeMap::new(),
         active_execution: None,
         retained_files_hashes: BTreeMap::new(),
+        process_data_anchor: None,
         updated_at: "2026-12-05T12:40:36Z".into(),
     };
     fs::write(
@@ -964,6 +967,7 @@ async fn activate_workspace_accepts_legacy_two_line_gitignore_without_digest_mis
     let git_svc = GitWorkspaceService::new(&GitWorkspaceConfig {
         workspace_root: agent_root.to_string_lossy().to_string(),
         scratch_root: None,
+        data_roots: Vec::new(),
         git_user_name: "Test".into(),
         git_user_email: "test@localhost".into(),
     });
@@ -989,6 +993,9 @@ async fn activate_workspace_accepts_legacy_two_line_gitignore_without_digest_mis
             active_task: None,
             active_item: None,
             completed_task_refs: BTreeMap::new(),
+            process_data_store: None,
+            expected_data_branch: None,
+            expected_data_sha: None,
         },
         scoped_git_token: None,
     };
@@ -999,4 +1006,616 @@ async fn activate_workspace_accepts_legacy_two_line_gitignore_without_digest_mis
     assert!(out.workspace_dir.join("tmp").is_dir());
     let gi = fs::read_to_string(out.workspace_dir.join(".gitignore")).unwrap();
     assert!(gi.lines().any(|l| l.trim() == "tmp/"));
+}
+
+#[tokio::test]
+async fn data_roots_selection_lazy_dir_listing_search_and_file_sync_conflicts() {
+    use std::collections::BTreeMap;
+    use std::process::Command as StdCommand;
+    use taskflow_proto::{
+        ActivateWorkspaceRequest, DataRootConfig, MigrationMode, ProcessDataStoreConfig,
+        SyncWorkspaceFilesRequest, WorkspaceContextFile, WorkspaceFileScope, WorkspaceRuntimeSpec,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let agent_root = tmp.path().join("agent");
+    let data_slow = tmp.path().join("data-slow");
+    let data_fast = tmp.path().join("data-fast");
+    fs::create_dir_all(&agent_root).unwrap();
+    fs::create_dir_all(&data_slow).unwrap();
+    fs::create_dir_all(&data_fast).unwrap();
+
+    let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+        workspace_root: agent_root.to_string_lossy().to_string(),
+        scratch_root: None,
+        data_roots: vec![
+            DataRootConfig {
+                path: data_slow.to_string_lossy().to_string(),
+                priority: 200,
+                tags: vec!["hdd".into()],
+                min_free_mb: 1,
+            },
+            DataRootConfig {
+                path: data_fast.to_string_lossy().to_string(),
+                priority: 50,
+                tags: vec!["nvme".into()],
+                min_free_mb: 1,
+            },
+        ],
+        git_user_name: "Test".into(),
+        git_user_email: "test@localhost".into(),
+    });
+
+    let pds_cfg = ProcessDataStoreConfig {
+        enabled: true,
+        git_repo_url: "file:///unused".into(),
+        storage_tags: vec!["nvme".into()],
+        required_disk_mb: 1,
+        ..Default::default()
+    };
+
+    let (selected_dir, selected_root) = svc
+        .resolve_or_select_data_dir("WS-DATA-1", Some("proj-data"), &pds_cfg, &[])
+        .await
+        .unwrap();
+    assert!(selected_dir.starts_with(&data_fast), "{selected_dir:?}");
+    assert_eq!(selected_root, data_fast.to_string_lossy().to_string());
+
+    let roots_info = svc
+        .collect_data_roots_info(&[selected_dir.to_string_lossy().to_string()])
+        .await;
+    assert_eq!(roots_info.len(), 2);
+    assert_eq!(roots_info[0].priority, 50);
+    assert_eq!(roots_info[0].active_workspace_count, 1);
+
+    // Populate process data dir with .git + .gitignore + nested tree to test lazy pagination & search.
+    assert!(
+        StdCommand::new("git")
+            .current_dir(&selected_dir)
+            .args(["init"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(selected_dir.join(".gitignore"), b"build_out/\n*.tmp\n").unwrap();
+    fs::create_dir_all(selected_dir.join("src")).unwrap();
+    fs::create_dir_all(selected_dir.join("docs")).unwrap();
+    fs::create_dir_all(selected_dir.join("build_out")).unwrap();
+    fs::write(selected_dir.join("src/lib.rs"), b"pub fn hi() {}\n").unwrap();
+    fs::write(selected_dir.join("docs/arch.md"), b"# Arch\n").unwrap();
+    fs::write(selected_dir.join("build_out/artifact.o"), b"\x00OBJ").unwrap();
+
+    let page1 = svc
+        .list_scoped_dir_live(
+            "WS-DATA-1",
+            Some("proj-data"),
+            WorkspaceFileScope::Data,
+            None,
+            false,
+            true,
+            1,
+            0,
+        )
+        .unwrap();
+    assert_eq!(page1.total_in_dir, 2); // `docs` and `src` (`build_out` ignored!)
+    assert!(page1.has_more);
+    assert_eq!(page1.entries.len(), 1);
+    assert!(page1.entries[0].is_dir);
+    assert_eq!(page1.entries[0].has_children, Some(true));
+
+    let with_ignored = svc
+        .list_scoped_dir_live(
+            "WS-DATA-1",
+            Some("proj-data"),
+            WorkspaceFileScope::Data,
+            None,
+            false,
+            false,
+            50,
+            0,
+        )
+        .unwrap();
+    assert_eq!(with_ignored.total_in_dir, 3);
+    assert!(
+        with_ignored
+            .entries
+            .iter()
+            .any(|e| e.name == "build_out" && e.ignored)
+    );
+
+    let search = svc
+        .search_scoped_files_live(
+            "WS-DATA-1",
+            Some("proj-data"),
+            WorkspaceFileScope::Data,
+            "arch",
+            false,
+            true,
+            50,
+        )
+        .unwrap();
+    assert_eq!(search.entries.len(), 1);
+    assert_eq!(search.entries[0].path, "docs/arch.md");
+
+    // Set up workspace bare repo to test clean sync -> conflict -> force overwrite.
+    let ws_bare = tmp.path().join("ws-remote.git");
+    assert!(
+        StdCommand::new("git")
+            .args(["init", "--bare"])
+            .arg(&ws_bare)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let seed = tmp.path().join("ws-seed");
+    assert!(
+        StdCommand::new("git")
+            .args(["clone"])
+            .arg(&ws_bare)
+            .arg(&seed)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        StdCommand::new("git")
+            .current_dir(&seed)
+            .args(["checkout", "-B", "ws/WS-DATA-1/epoch-1"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    GitWorkspaceService::ensure_workspace_layout(&seed)
+        .await
+        .unwrap();
+    fs::create_dir_all(seed.join("docs")).unwrap();
+    fs::write(seed.join("docs/plan.md"), b"v1\n").unwrap();
+    let ctx = WorkspaceContextFile {
+        schema_version: "2.0".into(),
+        workspace_id: "WS-DATA-1".into(),
+        epoch: 1,
+        context_revision: 1,
+        common_goal: "sync test".into(),
+        retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+        shared_facts: serde_json::json!({}),
+        completed_task_refs: BTreeMap::new(),
+        active_execution: None,
+        retained_files_hashes: BTreeMap::new(),
+        process_data_anchor: None,
+        updated_at: "2026-12-07T00:00:00Z".into(),
+    };
+    GitWorkspaceService::write_context_file_atomic(&seed, &ctx)
+        .await
+        .unwrap();
+    let digest1 = compute_context_digest(&seed).unwrap();
+    StdCommand::new("git")
+        .current_dir(&seed)
+        .args(["config", "user.name", "Test"])
+        .status()
+        .unwrap();
+    StdCommand::new("git")
+        .current_dir(&seed)
+        .args(["config", "user.email", "t@local"])
+        .status()
+        .unwrap();
+    StdCommand::new("git")
+        .current_dir(&seed)
+        .args(["add", "-A"])
+        .status()
+        .unwrap();
+    StdCommand::new("git")
+        .current_dir(&seed)
+        .args(["commit", "-m", "v1"])
+        .status()
+        .unwrap();
+    let sha1 = String::from_utf8(
+        StdCommand::new("git")
+            .current_dir(&seed)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    StdCommand::new("git")
+        .current_dir(&seed)
+        .args(["push", "origin", "HEAD:refs/heads/ws/WS-DATA-1/epoch-1"])
+        .status()
+        .unwrap();
+
+    let act = ActivateWorkspaceRequest {
+        workspace_id: "WS-DATA-1".into(),
+        new_epoch: 1,
+        instance_token: "tok-1".into(),
+        checkout_sha: Some(sha1),
+        expected_context_revision: Some(1),
+        expected_context_digest: Some(digest1),
+        source_branch: Some("ws/WS-DATA-1/epoch-1".into()),
+        mode: MigrationMode::LiveCheckpoint,
+        runtime_spec: WorkspaceRuntimeSpec {
+            name: "Sync".into(),
+            work_dir: Some("proj-sync".into()),
+            common_goal: "sync test".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_repo_url: ws_bare.to_string_lossy().to_string(),
+            git_base_ref: "main".into(),
+            disk_quota_mb: 512,
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            active_task: None,
+            active_item: None,
+            completed_task_refs: BTreeMap::new(),
+            process_data_store: None,
+            expected_data_branch: None,
+            expected_data_sha: None,
+        },
+        scoped_git_token: None,
+    };
+    let act_out = svc.activate_workspace(&act).await.unwrap();
+    fs::write(act_out.workspace_dir.join("tmp/keep.txt"), b"ephemeral").unwrap();
+
+    // Commit v2 on seed and push to bare repo.
+    fs::write(seed.join("docs/plan.md"), b"v2-from-control\n").unwrap();
+    StdCommand::new("git")
+        .current_dir(&seed)
+        .args(["add", "-A"])
+        .status()
+        .unwrap();
+    StdCommand::new("git")
+        .current_dir(&seed)
+        .args(["commit", "-m", "v2"])
+        .status()
+        .unwrap();
+    let sha2 = String::from_utf8(
+        StdCommand::new("git")
+            .current_dir(&seed)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    StdCommand::new("git")
+        .current_dir(&seed)
+        .args(["push", "origin", "HEAD:refs/heads/ws/WS-DATA-1/epoch-1"])
+        .status()
+        .unwrap();
+
+    // Dirty local edit on node + unrelated untracked file:
+    // force_overwrite=false reports conflict without symlinks leaking;
+    // force_overwrite=true overwrites tracked conflict while keeping tmp/ and unrelated untracked file intact.
+    fs::write(
+        act_out.workspace_dir.join("docs/plan.md"),
+        b"dirty-node-edit\n",
+    )
+    .unwrap();
+    fs::write(
+        act_out.workspace_dir.join("notes.local.txt"),
+        b"untracked-local-note\n",
+    )
+    .unwrap();
+    let c_resp = svc
+        .sync_workspace_files_live(&SyncWorkspaceFilesRequest {
+            workspace_id: "WS-DATA-1".into(),
+            work_dir: Some("proj-sync".into()),
+            epoch: 1,
+            instance_token: "tok-1".into(),
+            git_repo_url: ws_bare.to_string_lossy().to_string(),
+            scoped_git_token: None,
+            target_commit_sha: sha2.clone(),
+            target_context_revision: 2,
+            changed_paths: vec!["docs/plan.md".into()],
+            force_overwrite: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(c_resp.conflict_paths, vec!["docs/plan.md"]);
+    assert_eq!(
+        c_resp.conflicts[0].control_content.as_deref(),
+        Some("v2-from-control\n")
+    );
+    assert_eq!(
+        c_resp.conflicts[0].node_content.as_deref(),
+        Some("dirty-node-edit\n")
+    );
+
+    // force_overwrite=true overwrites tracked file while keeping tmp/keep.txt and untracked notes.local.txt intact.
+    let f_resp = svc
+        .sync_workspace_files_live(&SyncWorkspaceFilesRequest {
+            workspace_id: "WS-DATA-1".into(),
+            work_dir: Some("proj-sync".into()),
+            epoch: 1,
+            instance_token: "tok-1".into(),
+            git_repo_url: ws_bare.to_string_lossy().to_string(),
+            scoped_git_token: None,
+            target_commit_sha: sha2.clone(),
+            target_context_revision: 2,
+            changed_paths: vec!["docs/plan.md".into()],
+            force_overwrite: true,
+        })
+        .await
+        .unwrap();
+    assert!(f_resp.conflict_paths.is_empty());
+    assert_eq!(f_resp.synced_commit_sha, sha2);
+    assert_eq!(
+        fs::read_to_string(act_out.workspace_dir.join("docs/plan.md")).unwrap(),
+        "v2-from-control\n"
+    );
+    assert_eq!(
+        fs::read_to_string(act_out.workspace_dir.join("tmp/keep.txt")).unwrap(),
+        "ephemeral"
+    );
+    assert_eq!(
+        fs::read_to_string(act_out.workspace_dir.join("notes.local.txt")).unwrap(),
+        "untracked-local-note\n"
+    );
+}
+
+#[tokio::test]
+async fn p0_traversal_symlink_large_gitignore_and_empty_remote_branch() {
+    use std::collections::BTreeMap;
+    use std::process::Command as StdCommand;
+    use taskflow_proto::{
+        ActivateWorkspaceRequest, DataRepoSyncPolicy, DataRootConfig, MigrationMode,
+        ProcessDataStoreConfig, SyncWorkspaceFilesRequest, WorkspaceContextFile,
+        WorkspaceFileScope, WorkspaceRuntimeSpec,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root_fast = tmp.path().join("data-fast");
+    fs::create_dir_all(&root_fast).unwrap();
+    let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+        workspace_root: tmp.path().join("ws-root").to_string_lossy().to_string(),
+        scratch_root: Some(tmp.path().join("scratch").to_string_lossy().to_string()),
+        data_roots: vec![DataRootConfig {
+            path: root_fast.to_string_lossy().to_string(),
+            priority: 1,
+            min_free_mb: 1,
+            tags: vec![],
+        }],
+        git_user_name: "Test".into(),
+        git_user_email: "test@localhost".into(),
+    });
+
+    // 1) workspace_id traversal must be rejected.
+    assert!(
+        svc.resolve_scoped_root_dir("../evil", None, WorkspaceFileScope::Workspace)
+            .is_err()
+    );
+    assert!(
+        svc.resolve_scoped_root_dir("../evil", None, WorkspaceFileScope::Data)
+            .is_err()
+    );
+
+    // 2) Empty bare remote for process_data_store checks out unborn `work_branch` instead of `master`.
+    let empty_data_bare = tmp.path().join("empty-data-remote.git");
+    assert!(
+        StdCommand::new("git")
+            .args(["init", "--bare"])
+            .arg(&empty_data_bare)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let pds_cfg = ProcessDataStoreConfig {
+        enabled: true,
+        git_repo_url: empty_data_bare.to_string_lossy().to_string(),
+        base_ref: "main".into(),
+        work_branch: Some("feat/dev".into()),
+        credential_ref: None,
+        sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+        required_disk_mb: 1,
+        clone_depth: None,
+        storage_tags: vec![],
+    };
+    let data_out = svc
+        .checkout_data_repo("WS-EMPTY-PDS", Some("empty-pds"), &pds_cfg, None, None, &[])
+        .await
+        .unwrap();
+    assert_eq!(data_out.data_repo_branch, "feat/dev");
+    let data_dir = data_out.active_data_dir;
+
+    let ws_bare = tmp.path().join("ws-empty-remote.git");
+    assert!(
+        StdCommand::new("git")
+            .args(["init", "--bare"])
+            .arg(&ws_bare)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let seed = tmp.path().join("ws-seed");
+    assert!(
+        StdCommand::new("git")
+            .args(["clone"])
+            .arg(&ws_bare)
+            .arg(&seed)
+            .status()
+            .unwrap()
+            .success()
+    );
+    StdCommand::new("git")
+        .current_dir(&seed)
+        .args(["checkout", "-B", "ws/WS-EMPTY-PDS/epoch-1"])
+        .status()
+        .unwrap();
+    GitWorkspaceService::ensure_workspace_layout(&seed)
+        .await
+        .unwrap();
+    fs::create_dir_all(seed.join("docs")).unwrap();
+    fs::write(seed.join("docs/spec.md"), b"v1\n").unwrap();
+    let ctx = WorkspaceContextFile {
+        schema_version: "2.0".into(),
+        workspace_id: "WS-EMPTY-PDS".into(),
+        epoch: 1,
+        context_revision: 1,
+        common_goal: "p0 test".into(),
+        retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+        shared_facts: serde_json::json!({}),
+        completed_task_refs: BTreeMap::new(),
+        active_execution: None,
+        retained_files_hashes: BTreeMap::new(),
+        process_data_anchor: None,
+        updated_at: "2026-12-07T00:00:00Z".into(),
+    };
+    GitWorkspaceService::write_context_file_atomic(&seed, &ctx)
+        .await
+        .unwrap();
+    let digest1 = compute_context_digest(&seed).unwrap();
+    StdCommand::new("git")
+        .current_dir(&seed)
+        .args(["config", "user.name", "Test"])
+        .status()
+        .unwrap();
+    StdCommand::new("git")
+        .current_dir(&seed)
+        .args(["config", "user.email", "t@local"])
+        .status()
+        .unwrap();
+    StdCommand::new("git")
+        .current_dir(&seed)
+        .args(["add", "-A"])
+        .status()
+        .unwrap();
+    StdCommand::new("git")
+        .current_dir(&seed)
+        .args(["commit", "-m", "v1"])
+        .status()
+        .unwrap();
+    let sha1 = String::from_utf8(
+        StdCommand::new("git")
+            .current_dir(&seed)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    StdCommand::new("git")
+        .current_dir(&seed)
+        .args(["push", "origin", "HEAD:refs/heads/ws/WS-EMPTY-PDS/epoch-1"])
+        .status()
+        .unwrap();
+
+    let act_out = svc
+        .activate_workspace(&ActivateWorkspaceRequest {
+            workspace_id: "WS-EMPTY-PDS".into(),
+            new_epoch: 1,
+            instance_token: "tok-1".into(),
+            checkout_sha: Some(sha1),
+            expected_context_revision: Some(1),
+            expected_context_digest: Some(digest1),
+            source_branch: Some("ws/WS-EMPTY-PDS/epoch-1".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            runtime_spec: WorkspaceRuntimeSpec {
+                name: "EmptyPds".into(),
+                work_dir: Some("empty-pds".into()),
+                common_goal: "p0 test".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_repo_url: ws_bare.to_string_lossy().to_string(),
+                git_base_ref: "main".into(),
+                disk_quota_mb: 512,
+                default_input_timeout: Default::default(),
+                allow_auto_plan_mutation: false,
+                active_task: None,
+                active_item: None,
+                completed_task_refs: BTreeMap::new(),
+                process_data_store: Some(pds_cfg),
+                expected_data_branch: None,
+                expected_data_sha: None,
+            },
+            scoped_git_token: None,
+        })
+        .await
+        .unwrap();
+
+    // 3) Large .gitignore check (>2500 ignored files) avoids pipe deadlock & hides ignored files.
+    fs::write(data_dir.join(".gitignore"), b"*.gen\n").unwrap();
+    let many_dir = data_dir.join("many");
+    fs::create_dir_all(&many_dir).unwrap();
+    for i in 0..2500 {
+        fs::write(many_dir.join(format!("item_{i:04}.gen")), b"x").unwrap();
+    }
+    fs::write(many_dir.join("kept.txt"), b"keep").unwrap();
+    let listing = svc
+        .list_scoped_dir_live(
+            "WS-EMPTY-PDS",
+            Some("empty-pds"),
+            WorkspaceFileScope::Data,
+            Some("many"),
+            false,
+            true,
+            1000,
+            0,
+        )
+        .unwrap();
+    assert_eq!(listing.entries.len(), 1);
+    assert_eq!(listing.entries[0].path, "many/kept.txt");
+
+    // 4) Symlink escape inside workspace is not read during sync conflict inspection.
+    #[cfg(unix)]
+    {
+        let secret_host = tmp.path().join("host-secret.txt");
+        fs::write(&secret_host, b"HOST_SECRET_CONTENT").unwrap();
+        let target_in_ws = act_out.workspace_dir.join("docs/spec.md");
+        fs::remove_file(&target_in_ws).unwrap();
+        std::os::unix::fs::symlink(&secret_host, &target_in_ws).unwrap();
+
+        fs::write(seed.join("docs/spec.md"), b"v2\n").unwrap();
+        StdCommand::new("git")
+            .current_dir(&seed)
+            .args(["add", "-A"])
+            .status()
+            .unwrap();
+        StdCommand::new("git")
+            .current_dir(&seed)
+            .args(["commit", "-m", "v2"])
+            .status()
+            .unwrap();
+        let sha2 = String::from_utf8(
+            StdCommand::new("git")
+                .current_dir(&seed)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        StdCommand::new("git")
+            .current_dir(&seed)
+            .args(["push", "origin", "HEAD:refs/heads/ws/WS-EMPTY-PDS/epoch-1"])
+            .status()
+            .unwrap();
+
+        let resp = svc
+            .sync_workspace_files_live(&SyncWorkspaceFilesRequest {
+                workspace_id: "WS-EMPTY-PDS".into(),
+                work_dir: Some("empty-pds".into()),
+                epoch: 1,
+                instance_token: "tok-1".into(),
+                git_repo_url: ws_bare.to_string_lossy().to_string(),
+                scoped_git_token: None,
+                target_commit_sha: sha2,
+                target_context_revision: 2,
+                changed_paths: vec!["docs/spec.md".into()],
+                force_overwrite: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp.conflict_paths, vec!["docs/spec.md"]);
+        assert!(
+            resp.conflicts[0]
+                .node_content
+                .as_deref()
+                .is_none_or(|s| !s.contains("HOST_SECRET_CONTENT"))
+        );
+    }
 }

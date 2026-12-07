@@ -703,6 +703,122 @@ async fn read_disk_info(workspace_root: &Path) -> (Option<(i64, i64)>, Vec<DiskP
     }
 }
 
+/// Probe `(total_mb, available_mb, mount_point)` for `path` (creating or walking up to an existing ancestor).
+pub async fn probe_path_disk_mb(path: &Path) -> Option<(i64, i64, String)> {
+    let probe_target = if tokio::fs::try_exists(path).await.unwrap_or(false)
+        || tokio::fs::create_dir_all(path).await.is_ok()
+    {
+        path.to_path_buf()
+    } else {
+        let mut cur = path.to_path_buf();
+        while !tokio::fs::try_exists(&cur).await.unwrap_or(false) {
+            if !cur.pop() {
+                return None;
+            }
+        }
+        cur
+    };
+
+    #[cfg(unix)]
+    {
+        let out = Command::new("df")
+            .arg("-Pm")
+            .arg("--")
+            .arg(&probe_target)
+            .output()
+            .await
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let line = text.lines().nth(1)?;
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if let Some(cap_idx) = cols.iter().position(|c| {
+            c.ends_with('%') && c.len() >= 2 && c[..c.len() - 1].parse::<u64>().is_ok()
+        }) && cap_idx >= 3
+            && cap_idx + 1 < cols.len()
+        {
+            let total_mb = cols[cap_idx - 3].parse::<i64>().ok()?;
+            let available_mb = cols[cap_idx - 1].parse::<i64>().ok()?;
+            let mount_point = cols[cap_idx + 1..].join(" ");
+            return Some((total_mb.max(0), available_mb.max(0), mount_point));
+        }
+        None
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let raw_str = probe_target.to_string_lossy().to_string();
+        let norm_str = raw_str
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&raw_str)
+            .to_string();
+        let abs_probe = if Path::new(&norm_str).is_absolute() {
+            norm_str
+        } else {
+            std::fs::canonicalize(&probe_target)
+                .map(|p| {
+                    let s = p.to_string_lossy().to_string();
+                    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+                })
+                .unwrap_or(norm_str)
+        };
+        let escaped = abs_probe.replace('\'', "''");
+        let ps_cmd = format!(
+            "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class TfDisk {{ [DllImport(\"kernel32.dll\", SetLastError=true, CharSet=CharSet.Auto)] public static extern bool GetDiskFreeSpaceEx(string dir, out ulong freeAvail, out ulong total, out ulong totalFree); }}'; $a=0UL; $t=0UL; $f=0UL; if ([TfDisk]::GetDiskFreeSpaceEx('{escaped}', [ref]$a, [ref]$t, [ref]$f)) {{ @{{ TotalMB=[int64]($t/1MB); AvailMB=[int64]($a/1MB) }} | ConvertTo-Json -Compress }} else {{ exit 1 }}"
+        );
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-Command", &ps_cmd])
+            .output()
+            .await
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+        let total_mb = val.get("TotalMB")?.as_i64().unwrap_or(0);
+        let available_mb = val.get("AvailMB")?.as_i64().unwrap_or(0);
+        let bytes = abs_probe.as_bytes();
+        let mount_point = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+        {
+            format!("{}:\\", (bytes[0] as char).to_ascii_uppercase())
+        } else {
+            abs_probe
+        };
+        return Some((total_mb.max(0), available_mb.max(0), mount_point));
+    }
+
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = probe_target;
+        None
+    }
+}
+
+/// Checks whether `path` can be created and written to by performing a brief temp-file probe.
+pub async fn is_path_writable(path: &Path) -> bool {
+    if tokio::fs::create_dir_all(path).await.is_err() {
+        return false;
+    }
+    let probe_name = format!(
+        ".taskflow_probe_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let probe_file = path.join(probe_name);
+    match tokio::fs::write(&probe_file, b"ok").await {
+        Ok(()) => {
+            let _ = tokio::fs::remove_file(&probe_file).await;
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -10,7 +10,7 @@ use taskflow_proto::{
     WorkerNodeView, WorkspaceListQuery, WorkspaceStatus,
     topics::{MIGRATION_EXECUTE, NODE_HEALTH_CHANGED, WORKSPACE_SCHEDULABLE},
 };
-use taskflow_storage::TaskFlowRepo;
+use taskflow_storage::{TaskFlowRepo, node_satisfies_process_data_store};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AutoSchedulerConfig {
@@ -230,6 +230,11 @@ impl SerialHandler for AutoSchedulerHandler {
                                 && n.node.health_status == NodeHealthStatus::Healthy
                                 && n.available_slots >= ws.required_slots as i32
                                 && n.disk_free_mb >= ws.disk_quota_mb as i64
+                                && node_satisfies_process_data_store(
+                                    n,
+                                    ws.process_data_store.as_ref(),
+                                )
+                                .is_ok()
                                 && required_acp_profile
                                     .as_deref()
                                     .is_none_or(|p| node_supports_acp_profile(n, p))
@@ -329,6 +334,11 @@ impl SerialHandler for AutoSchedulerHandler {
                                         && n.node.health_status == NodeHealthStatus::Healthy
                                         && n.available_slots >= ws.required_slots as i32
                                         && n.disk_free_mb >= ws.disk_quota_mb as i64
+                                        && node_satisfies_process_data_store(
+                                            n,
+                                            ws.process_data_store.as_ref(),
+                                        )
+                                        .is_ok()
                                 }) {
                                     let _ = ctx.event_hub.command(
                                         MIGRATION_EXECUTE,

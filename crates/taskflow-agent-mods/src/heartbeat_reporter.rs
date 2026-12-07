@@ -374,6 +374,9 @@ async fn register_self(
         guard.collect().await
     };
     host_info.disks = metrics.disks.clone();
+    if let Some(git_lease) = git_handle.and_then(|h| h.acquire().ok()) {
+        host_info.data_roots = git_lease.collect_data_roots_info(&[]).await;
+    }
     if let Some(ref mode) = cfg.hosting_mode {
         if !mode.trim().is_empty() {
             host_info.hosting_mode = mode.trim().to_string();
@@ -463,14 +466,6 @@ async fn send_heartbeat_once(
         let mut guard = host_info_collector.lock().await;
         guard.collect().await
     };
-    host_info.disks = metrics.disks.clone();
-    if let Some(ref mode) = cfg.hosting_mode {
-        if !mode.trim().is_empty() {
-            host_info.hosting_mode = mode.trim().to_string();
-        }
-    }
-    host_info.agent_profiles = query_agent_profiles(hub).await;
-
     let hosted_workspaces: Vec<HostedWorkspaceReport> = match hub
         .request::<_, Vec<HostedWorkspaceReport>>(
             AGENT_WORKSPACES_SNAPSHOT,
@@ -488,6 +483,21 @@ async fn send_heartbeat_once(
             .unwrap_or_default(),
         Err(_) => Vec::new(),
     };
+
+    host_info.disks = metrics.disks.clone();
+    if let Some(git_lease) = git_handle.and_then(|h| h.acquire().ok()) {
+        let active_data_dirs: Vec<String> = hosted_workspaces
+            .iter()
+            .filter_map(|w| w.active_data_dir.clone())
+            .collect();
+        host_info.data_roots = git_lease.collect_data_roots_info(&active_data_dirs).await;
+    }
+    if let Some(ref mode) = cfg.hosting_mode {
+        if !mode.trim().is_empty() {
+            host_info.hosting_mode = mode.trim().to_string();
+        }
+    }
+    host_info.agent_profiles = query_agent_profiles(hub).await;
 
     let report_seq = seq.fetch_add(1, Ordering::SeqCst) + 1;
     let payload = NodeHeartbeatRequest {

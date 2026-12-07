@@ -70,8 +70,10 @@ export class TaskFlowApiClient {
         this.onAuthRequired();
       }
       let msg = `HTTP ${res.status}`;
+      let parsedBody = null;
       try {
         const body = await res.json();
+        parsedBody = body;
         if (body && body.code && body.message) {
           msg = `[${body.code}] ${body.message}`;
         } else if (body && body.message) {
@@ -80,6 +82,7 @@ export class TaskFlowApiClient {
       } catch (_) {}
       const err = new Error(msg);
       err.status = res.status;
+      err.body = parsedBody;
       throw err;
     }
     if (res.status === 204) return null;
@@ -332,25 +335,131 @@ export class TaskFlowApiClient {
     });
   }
 
-  getWorkspaceFileTree(wsId, { includeHidden = false, source = 'auto' } = {}) {
+  getWorkspaceFileTree(
+    wsId,
+    {
+      scope = 'workspace',
+      dir = '',
+      recursive = false,
+      includeHidden = false,
+      hideIgnored = null,
+      limit = 200,
+      offset = 0,
+      source = 'auto',
+    } = {}
+  ) {
     const qs = new URLSearchParams();
+    if (scope) qs.set('scope', scope);
+    if (dir) qs.set('dir', dir);
+    qs.set('recursive', recursive ? 'true' : 'false');
     qs.set('include_hidden', includeHidden ? 'true' : 'false');
+    if (hideIgnored !== null && hideIgnored !== undefined) {
+      qs.set('hide_ignored', hideIgnored ? 'true' : 'false');
+    }
+    if (limit != null) qs.set('limit', String(limit));
+    if (offset != null) qs.set('offset', String(offset));
     if (source) qs.set('source', source);
     return this._request(`/workspaces/${encodeURIComponent(wsId)}/files/tree?${qs.toString()}`);
   }
 
-  getWorkspaceFileContent(wsId, path, { mode = 'head', maxBytes = null, source = 'auto' } = {}) {
+  searchWorkspaceFiles(
+    wsId,
+    {
+      scope = 'workspace',
+      q = '',
+      includeHidden = false,
+      hideIgnored = null,
+      limit = 100,
+      source = 'auto',
+    } = {}
+  ) {
+    const qs = new URLSearchParams();
+    if (scope) qs.set('scope', scope);
+    qs.set('q', q);
+    qs.set('include_hidden', includeHidden ? 'true' : 'false');
+    if (hideIgnored !== null && hideIgnored !== undefined) {
+      qs.set('hide_ignored', hideIgnored ? 'true' : 'false');
+    }
+    if (limit != null) qs.set('limit', String(limit));
+    if (source) qs.set('source', source);
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/files/search?${qs.toString()}`);
+  }
+
+  getWorkspaceFileContent(
+    wsId,
+    path,
+    { scope = 'workspace', mode = 'head', maxBytes = null, source = 'auto' } = {}
+  ) {
     const qs = new URLSearchParams();
     qs.set('path', path);
+    if (scope) qs.set('scope', scope);
     if (mode) qs.set('mode', mode);
     if (maxBytes != null) qs.set('max_bytes', String(maxBytes));
     if (source) qs.set('source', source);
     return this._request(`/workspaces/${encodeURIComponent(wsId)}/files/content?${qs.toString()}`);
   }
 
-  async fetchWorkspaceFileBlob(wsId, path, { source = 'auto' } = {}) {
+  putWorkspaceFileContent(wsId, payload) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/files/content`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  batchWorkspaceFiles(wsId, payload) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/files/batch`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  mkdirWorkspaceFile(wsId, payload) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/files/mkdir`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  renameWorkspaceFile(wsId, payload) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/files/rename`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  deleteWorkspaceFile(
+    wsId,
+    path,
+    { recursive = false, base_commit_sha = null, auto_dispatch = true } = {}
+  ) {
     const qs = new URLSearchParams();
     qs.set('path', path);
+    if (recursive) qs.set('recursive', 'true');
+    if (base_commit_sha) qs.set('base_commit_sha', base_commit_sha);
+    qs.set('auto_dispatch', auto_dispatch ? 'true' : 'false');
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/files?${qs.toString()}`, {
+      method: 'DELETE',
+    });
+  }
+
+  dispatchWorkspaceFiles(wsId, payload = {}) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/files/dispatch`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  pushWorkspaceDataRepo(wsId, payload = {}) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/data-repo/push`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async fetchWorkspaceFileBlob(wsId, path, { scope = 'workspace', source = 'auto' } = {}) {
+    const qs = new URLSearchParams();
+    qs.set('path', path);
+    if (scope) qs.set('scope', scope);
     if (source) qs.set('source', source);
     const headers = {};
     if (this.adminToken) {
@@ -376,9 +485,10 @@ export class TaskFlowApiClient {
     return { blob, contentType: res.headers.get('Content-Type') || blob.type || '' };
   }
 
-  async downloadWorkspaceFile(wsId, path, { source = 'auto' } = {}) {
+  async downloadWorkspaceFile(wsId, path, { scope = 'workspace', source = 'auto' } = {}) {
     const qs = new URLSearchParams();
     qs.set('path', path);
+    if (scope) qs.set('scope', scope);
     if (source) qs.set('source', source);
     const headers = {};
     if (this.adminToken) {

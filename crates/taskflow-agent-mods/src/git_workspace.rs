@@ -1,12 +1,16 @@
-use crate::messages::{WorkspaceGcMsg, WorkspacePrefetchMsg, reply_result};
+use crate::{
+    messages::{WorkspaceGcMsg, WorkspacePrefetchMsg, reply_result},
+    metrics::{is_path_writable, probe_path_disk_mb},
+};
 use chrono::Utc;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use modorch::{prelude::*, *};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap},
+    cmp::Reverse,
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{Read, Seek, SeekFrom},
     num::NonZeroUsize,
@@ -15,14 +19,20 @@ use std::{
     time::{Duration, Instant},
 };
 use taskflow_proto::{
-    ActivateWorkspaceRequest, ActiveExecutionContext, CommitReason, GcWorkspaceResponse,
-    MigrationMode, PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, TaskFlowError,
-    TaskFlowResult, WorkspaceContextFile, WorkspaceFileContentResponse, WorkspaceFileEntry,
-    WorkspaceFileSource, WorkspaceRetentionPolicy, build_content_disposition_attachment,
-    classify_workspace_file_zone, decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
-    normalize_and_validate_work_dir, normalize_and_validate_workspace_file_path,
-    resolve_preview_mode_and_limit,
+    ActivateWorkspaceRequest, ActiveExecutionContext, CommitReason, ConflictFileDetail,
+    DataRepoSyncPolicy, DataRootConfig, DataRootInfo, GcWorkspaceResponse, MigrationMode,
+    PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, ProcessDataAnchor, ProcessDataStoreConfig,
+    PushDataRepoRequest, PushDataRepoResponse, SyncWorkspaceFilesRequest,
+    SyncWorkspaceFilesResponse, TaskFlowError, TaskFlowResult, WorkspaceContextFile,
+    WorkspaceFileContentResponse, WorkspaceFileEntry, WorkspaceFileScope,
+    WorkspaceFileSearchResponse, WorkspaceFileSource, WorkspaceFileZone, WorkspaceRetentionPolicy,
+    build_content_disposition_attachment, classify_workspace_file_zone,
+    decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
+    normalize_and_validate_dir_path, normalize_and_validate_work_dir,
+    normalize_and_validate_workspace_file_path, resolve_preview_mode_and_limit,
+    sanitize_git_url_for_display,
     topics::{AGENT_WORKSPACE_GC, AGENT_WORKSPACE_PREFETCH},
+    validate_process_data_store_config, validate_workspace_id_segment,
 };
 use tokio::{process::Command, sync::Mutex};
 
@@ -32,6 +42,8 @@ pub struct GitWorkspaceConfig {
     pub workspace_root: String,
     #[serde(default)]
     pub scratch_root: Option<String>,
+    #[serde(default)]
+    pub data_roots: Vec<DataRootConfig>,
     #[serde(default = "default_git_user_name")]
     pub git_user_name: String,
     #[serde(default = "default_git_user_email")]
@@ -53,10 +65,45 @@ impl Default for GitWorkspaceConfig {
         Self {
             workspace_root: default_workspace_root(),
             scratch_root: None,
+            data_roots: Vec::new(),
             git_user_name: default_git_user_name(),
             git_user_email: default_git_user_email(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DataBindingMeta {
+    data_dir: String,
+    root_path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DataRepoCheckoutOutput {
+    pub active_data_dir: PathBuf,
+    pub data_repo_branch: String,
+    pub head_sha: Option<String>,
+    pub dirty_count: u32,
+    pub disk_used_mb: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DataRepoPushOutput {
+    pub data_repo_branch: String,
+    pub head_commit_sha: Option<String>,
+    pub auto_committed: bool,
+    pub dirty_count: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScopedDirListing {
+    pub root_display_path: PathBuf,
+    pub dir: String,
+    pub entries: Vec<WorkspaceFileEntry>,
+    pub total_in_dir: usize,
+    pub has_more: bool,
+    pub next_offset: Option<usize>,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -481,9 +528,11 @@ fn hex_encode_bytes(bytes: &[u8]) -> String {
 pub struct GitWorkspaceService {
     workspace_root: PathBuf,
     scratch_root: PathBuf,
+    data_roots: Vec<DataRootConfig>,
     git_user_name: String,
     git_user_email: String,
     workspace_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    writability_cache: Mutex<HashMap<String, (bool, Instant)>>,
 }
 
 fn normalize_workspace_path(path: PathBuf) -> PathBuf {
@@ -523,9 +572,11 @@ impl GitWorkspaceService {
         Self {
             workspace_root,
             scratch_root,
+            data_roots: cfg.data_roots.clone(),
             git_user_name: cfg.git_user_name.clone(),
             git_user_email: cfg.git_user_email.clone(),
             workspace_locks: Mutex::new(HashMap::new()),
+            writability_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -537,19 +588,285 @@ impl GitWorkspaceService {
         &self.scratch_root
     }
 
-    pub fn workspace_dir(&self, workspace_id: &str, work_dir: Option<&str>) -> PathBuf {
+    fn folder_segments(workspace_id: &str, work_dir: Option<&str>) -> TaskFlowResult<Vec<String>> {
+        let safe_ws_id = validate_workspace_id_segment(workspace_id)?;
         let candidate = work_dir.map(str::trim).filter(|s| !s.is_empty());
         let rel = match candidate {
-            Some(raw) => {
-                normalize_and_validate_work_dir(raw).unwrap_or_else(|_| workspace_id.to_string())
-            }
-            None => workspace_id.to_string(),
+            Some(raw) => normalize_and_validate_work_dir(raw).unwrap_or(safe_ws_id),
+            None => safe_ws_id,
         };
+        Ok(rel.split('/').map(ToString::to_string).collect())
+    }
+
+    pub fn workspace_dir(&self, workspace_id: &str, work_dir: Option<&str>) -> PathBuf {
         let mut out = self.workspace_root.join("workspaces");
-        for seg in rel.split('/') {
+        let segs = Self::folder_segments(workspace_id, work_dir)
+            .unwrap_or_else(|_| vec!["_invalid".to_string()]);
+        for seg in segs {
             out.push(seg);
         }
         out
+    }
+
+    fn data_dir_in_root(
+        root: &Path,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+    ) -> TaskFlowResult<PathBuf> {
+        let mut out = root.to_path_buf();
+        for seg in Self::folder_segments(workspace_id, work_dir)? {
+            out.push(seg);
+        }
+        Ok(out)
+    }
+
+    fn resolve_root_path(&self, raw: &str) -> PathBuf {
+        let p = PathBuf::from(raw.trim());
+        if p.is_absolute() {
+            normalize_workspace_path(p)
+        } else {
+            normalize_workspace_path(self.workspace_root.join(p))
+        }
+    }
+
+    /// Returns configured data storage roots, or a single sibling `<workspace_root>/../process-data` fallback.
+    pub fn effective_data_roots(&self) -> Vec<DataRootConfig> {
+        if !self.data_roots.is_empty() {
+            return self
+                .data_roots
+                .iter()
+                .filter(|r| !r.path.trim().is_empty())
+                .map(|r| {
+                    let mut cloned = r.clone();
+                    cloned.path = self
+                        .resolve_root_path(&r.path)
+                        .to_string_lossy()
+                        .to_string();
+                    cloned
+                })
+                .collect();
+        }
+        let default_root = self.workspace_root.join(".workdata");
+        vec![DataRootConfig {
+            path: normalize_workspace_path(default_root)
+                .to_string_lossy()
+                .to_string(),
+            priority: 100,
+            tags: Vec::new(),
+            min_free_mb: 2048,
+        }]
+    }
+
+    fn data_binding_meta_path(&self, workspace_id: &str) -> TaskFlowResult<PathBuf> {
+        let safe_ws_id = validate_workspace_id_segment(workspace_id)?;
+        Ok(self
+            .workspace_root
+            .join(".meta")
+            .join(format!("{safe_ws_id}.data_binding.json")))
+    }
+
+    async fn cached_is_path_writable(&self, path: &Path, bypass_cache: bool) -> bool {
+        let key = path.to_string_lossy().to_string();
+        if !bypass_cache {
+            let guard = self.writability_cache.lock().await;
+            if let Some((val, checked_at)) = guard.get(&key)
+                && checked_at.elapsed() < Duration::from_secs(60)
+            {
+                return *val;
+            }
+        }
+        let writable = is_path_writable(path).await;
+        let mut guard = self.writability_cache.lock().await;
+        guard.insert(key, (writable, Instant::now()));
+        writable
+    }
+
+    /// Probes every configured `data_root` for capacity, writability, and active workspace count.
+    pub async fn collect_data_roots_info(&self, active_data_dirs: &[String]) -> Vec<DataRootInfo> {
+        let roots = self.effective_data_roots();
+        let mut infos = Vec::with_capacity(roots.len());
+        for root in roots {
+            let root_path = PathBuf::from(&root.path);
+            let writable = self.cached_is_path_writable(&root_path, false).await;
+            let (total_mb, available_mb, mount_point) = probe_path_disk_mb(&root_path)
+                .await
+                .unwrap_or((0, 0, root.path.clone()));
+            let active_workspace_count = active_data_dirs
+                .iter()
+                .filter(|dir| {
+                    let d = Path::new(dir.as_str());
+                    d == root_path || d.starts_with(&root_path)
+                })
+                .count() as u32;
+            infos.push(DataRootInfo {
+                path: root.path,
+                mount_point,
+                total_mb,
+                available_mb,
+                writable,
+                priority: root.priority,
+                tags: root.tags,
+                active_workspace_count,
+            });
+        }
+        infos.sort_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        infos
+    }
+
+    /// Resolves an existing local data binding or selects the highest-priority eligible storage root.
+    pub async fn resolve_or_select_data_dir(
+        &self,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+        cfg: &ProcessDataStoreConfig,
+        active_data_dirs: &[String],
+    ) -> TaskFlowResult<(PathBuf, String)> {
+        let safe_ws_id = validate_workspace_id_segment(workspace_id)?;
+        let meta_path = self.data_binding_meta_path(&safe_ws_id)?;
+        let roots = self.effective_data_roots();
+        if let Ok(raw) = tokio::fs::read_to_string(&meta_path).await
+            && let Ok(meta) = serde_json::from_str::<DataBindingMeta>(&raw)
+        {
+            let root_still_configured = roots.iter().any(|r| r.path == meta.root_path);
+            let expected_dir =
+                Self::data_dir_in_root(Path::new(&meta.root_path), &safe_ws_id, work_dir)?;
+            let existing = PathBuf::from(&meta.data_dir);
+            if root_still_configured
+                && normalize_workspace_path(existing.clone())
+                    == normalize_workspace_path(expected_dir.clone())
+                && self
+                    .cached_is_path_writable(Path::new(&meta.root_path), true)
+                    .await
+                && (!existing.exists() || self.cached_is_path_writable(&existing, true).await)
+            {
+                let _ = tokio::fs::create_dir_all(&existing).await;
+                return Ok((existing, meta.root_path));
+            }
+        }
+
+        let infos = self.collect_data_roots_info(active_data_dirs).await;
+        let info_by_path: HashMap<&str, &DataRootInfo> =
+            infos.iter().map(|i| (i.path.as_str(), i)).collect();
+
+        let mut candidates: Vec<(&DataRootConfig, i64)> = Vec::new();
+        for root in &roots {
+            let root_path = PathBuf::from(&root.path);
+            let writable = self.cached_is_path_writable(&root_path, true).await;
+            if !writable {
+                continue;
+            }
+            let Some(info) = info_by_path.get(root.path.as_str()) else {
+                continue;
+            };
+            let min_required = root.min_free_mb.max(cfg.required_disk_mb);
+            if min_required > 0 && (info.total_mb == 0 || (info.available_mb as u64) < min_required)
+            {
+                continue;
+            }
+            if !cfg.storage_tags.is_empty()
+                && !cfg
+                    .storage_tags
+                    .iter()
+                    .all(|tag| root.tags.iter().any(|rt| rt.eq_ignore_ascii_case(tag)))
+            {
+                continue;
+            }
+            candidates.push((root, info.available_mb));
+        }
+
+        candidates.sort_by(|(ra, avail_a), (rb, avail_b)| {
+            ra.priority
+                .cmp(&rb.priority)
+                .then_with(|| Reverse(*avail_a).cmp(&Reverse(*avail_b)))
+                .then_with(|| ra.path.cmp(&rb.path))
+        });
+
+        let Some((selected, _)) = candidates.first() else {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "no writable data_root on node satisfies min_free_mb / storage_tags for workspace '{safe_ws_id}'"
+            )));
+        };
+
+        let data_dir = Self::data_dir_in_root(Path::new(&selected.path), &safe_ws_id, work_dir)?;
+        tokio::fs::create_dir_all(&data_dir).await.map_err(|e| {
+            TaskFlowError::GitSyncFailed(format!("create data_dir {:?} failed: {e}", data_dir))
+        })?;
+        if let Some(meta_parent) = meta_path.parent() {
+            let _ = tokio::fs::create_dir_all(meta_parent).await;
+        }
+        let binding = DataBindingMeta {
+            data_dir: data_dir.to_string_lossy().to_string(),
+            root_path: selected.path.clone(),
+        };
+        if let Ok(bytes) = serde_json::to_vec_pretty(&binding) {
+            let _ = tokio::fs::write(&meta_path, bytes).await;
+        }
+        Ok((normalize_workspace_path(data_dir), selected.path.clone()))
+    }
+
+    pub fn resolve_existing_data_dir(
+        &self,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+    ) -> TaskFlowResult<PathBuf> {
+        let safe_ws_id = validate_workspace_id_segment(workspace_id)?;
+        let meta_path = self.data_binding_meta_path(&safe_ws_id)?;
+        let roots = self.effective_data_roots();
+        if let Ok(raw) = fs::read_to_string(&meta_path)
+            && let Ok(meta) = serde_json::from_str::<DataBindingMeta>(&raw)
+            && roots.iter().any(|r| r.path == meta.root_path)
+        {
+            let p = PathBuf::from(&meta.data_dir);
+            if p.is_dir() {
+                return Ok(normalize_workspace_path(p));
+            }
+        }
+        for root in roots {
+            let candidate = Self::data_dir_in_root(Path::new(&root.path), &safe_ws_id, work_dir)?;
+            if candidate.is_dir() {
+                return Ok(normalize_workspace_path(candidate));
+            }
+        }
+        Err(TaskFlowError::NotFound(format!(
+            "process data directory for '{safe_ws_id}' does not exist on node"
+        )))
+    }
+
+    pub async fn compute_dir_size_mb(dir: &Path) -> u64 {
+        let path = dir.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let mut total_bytes: u64 = 0;
+            let mut stack = vec![path];
+            while let Some(cur) = stack.pop() {
+                let Ok(rd) = fs::read_dir(&cur) else {
+                    continue;
+                };
+                for item in rd.flatten() {
+                    let Ok(ft) = item.file_type() else {
+                        continue;
+                    };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    if ft.is_dir() {
+                        stack.push(item.path());
+                    } else if let Ok(meta) = item.metadata() {
+                        total_bytes = total_bytes.saturating_add(meta.len());
+                    }
+                }
+            }
+            if total_bytes == 0 {
+                0
+            } else {
+                total_bytes.div_ceil(1024 * 1024)
+            }
+        })
+        .await
+        .unwrap_or(0)
     }
 
     pub fn active_dir(&self, workspace_id: &str) -> PathBuf {
@@ -587,8 +904,10 @@ impl GitWorkspaceService {
                 envs.push(("GIT_CONFIG_COUNT", "1".to_string()));
                 envs.push(("GIT_CONFIG_KEY_0", "http.extraheader".to_string()));
                 envs.push(("GIT_CONFIG_VALUE_0", format!("Authorization: Bearer {tok}")));
-                envs.push(("NO_PROXY", "*".to_string()));
-                envs.push(("no_proxy", "*".to_string()));
+                if is_loopback {
+                    envs.push(("NO_PROXY", "*".to_string()));
+                    envs.push(("no_proxy", "*".to_string()));
+                }
                 return envs;
             }
         }
@@ -599,7 +918,7 @@ impl GitWorkspaceService {
         envs
     }
 
-    async fn run_git(
+    async fn run_git_raw(
         &self,
         cwd: &Path,
         extra_env: &[(&str, String)],
@@ -617,18 +936,39 @@ impl GitWorkspaceService {
         for a in args {
             cmd.arg(a);
         }
+        let redacted_args = || -> Vec<String> {
+            args.iter()
+                .map(|a| sanitize_git_url_for_display(a))
+                .collect()
+        };
         let out = cmd.output().await.map_err(|e| {
-            TaskFlowError::GitSyncFailed(format!("failed spawning git {:?}: {e}", args))
+            TaskFlowError::GitSyncFailed(format!("failed spawning git {:?}: {e}", redacted_args()))
         })?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
             return Err(TaskFlowError::GitSyncFailed(format!(
                 "git {:?} failed ({}): {} {}",
-                args, out.status, stderr, stdout
+                redacted_args(),
+                out.status,
+                stderr,
+                stdout
             )));
         }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    }
+
+    async fn run_git(
+        &self,
+        cwd: &Path,
+        extra_env: &[(&str, String)],
+        args: &[&str],
+    ) -> TaskFlowResult<String> {
+        Ok(self
+            .run_git_raw(cwd, extra_env, args)
+            .await?
+            .trim()
+            .to_string())
     }
 
     pub async fn prefetch(
@@ -649,8 +989,12 @@ impl GitWorkspaceService {
         let _ = self
             .run_git(&cache, &[], &["remote", "remove", "origin"])
             .await;
-        self.run_git(&cache, &[], &["remote", "add", "origin", &req.git_repo_url])
-            .await?;
+        self.run_git(
+            &cache,
+            &[],
+            &["remote", "add", "origin", "--", &req.git_repo_url],
+        )
+        .await?;
 
         let auth = Self::git_auth_env(&req.git_repo_url, req.scoped_git_token.as_deref());
         let refspec = format!(
@@ -674,10 +1018,565 @@ impl GitWorkspaceService {
             .await
             .unwrap_or_else(|_| req.target_sha.clone());
 
+        let (selected_data_root, fetched_data_sha) = if let Some(ref pds) = req.process_data_store
+            && pds.enabled
+            && !pds.git_repo_url.trim().is_empty()
+        {
+            match self
+                .prefetch_data_repo_inner(
+                    &req.workspace_id,
+                    req.work_dir.as_deref(),
+                    pds,
+                    req.target_data_branch.as_deref(),
+                    req.target_data_sha.as_deref(),
+                )
+                .await
+            {
+                Ok(res) => res,
+                Err(e) => {
+                    tracing::warn!(
+                        workspace_id = %req.workspace_id,
+                        error = %e,
+                        "prefetch process_data_store failed cleanly; will retry on activate"
+                    );
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        };
+
         Ok(PrefetchWorkspaceResponse {
             workspace_id: req.workspace_id.clone(),
             fetched_sha: sha,
             duration_ms: started.elapsed().as_millis() as u64,
+            selected_data_root,
+            fetched_data_sha,
+        })
+    }
+
+    fn effective_data_branch(
+        cfg: &ProcessDataStoreConfig,
+        override_branch: Option<&str>,
+    ) -> String {
+        override_branch
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                cfg.work_branch
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                let b = cfg.base_ref.trim();
+                (!b.is_empty()).then_some(b)
+            })
+            .unwrap_or("main")
+            .to_string()
+    }
+
+    async fn configure_git_repo_identity(&self, dir: &Path) -> TaskFlowResult<()> {
+        self.run_git(dir, &[], &["config", "core.autocrlf", "false"])
+            .await?;
+        self.run_git(dir, &[], &["config", "core.quotepath", "false"])
+            .await?;
+        self.run_git(dir, &[], &["config", "user.name", &self.git_user_name])
+            .await?;
+        self.run_git(dir, &[], &["config", "user.email", &self.git_user_email])
+            .await?;
+        Ok(())
+    }
+
+    async fn ensure_git_origin(&self, dir: &Path, url: &str) -> TaskFlowResult<()> {
+        if let Ok(existing) = self
+            .run_git(dir, &[], &["remote", "get-url", "origin"])
+            .await
+        {
+            if existing.trim() != url.trim() {
+                self.run_git(dir, &[], &["remote", "set-url", "origin", "--", url])
+                    .await?;
+            }
+        } else {
+            self.run_git(dir, &[], &["remote", "add", "origin", "--", url])
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn is_remote_repo_empty(
+        &self,
+        cwd: &Path,
+        auth: &[(&str, String)],
+        url: &str,
+    ) -> TaskFlowResult<bool> {
+        let out = self
+            .run_git(cwd, auth, &["ls-remote", "--heads", "--", url])
+            .await?;
+        Ok(out.trim().is_empty())
+    }
+
+    async fn prefetch_data_repo_inner(
+        &self,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+        cfg: &ProcessDataStoreConfig,
+        target_branch: Option<&str>,
+        target_sha: Option<&str>,
+    ) -> TaskFlowResult<(Option<String>, Option<String>)> {
+        validate_process_data_store_config(cfg)?;
+        let (data_dir, root_path) = self
+            .resolve_or_select_data_dir(workspace_id, work_dir, cfg, &[])
+            .await?;
+        let auth = Self::git_auth_env(&cfg.git_repo_url, None);
+        let branch = Self::effective_data_branch(cfg, target_branch);
+        if !data_dir.join(".git").exists() {
+            let parent = data_dir.parent().unwrap_or(&data_dir);
+            let is_empty_remote = self
+                .is_remote_repo_empty(parent, &auth, &cfg.git_repo_url)
+                .await?;
+            if is_empty_remote {
+                self.run_git(&data_dir, &[], &["init"]).await?;
+                self.ensure_git_origin(&data_dir, &cfg.git_repo_url).await?;
+                self.run_git(
+                    &data_dir,
+                    &[],
+                    &["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")],
+                )
+                .await?;
+            } else {
+                let dir_str = data_dir.to_string_lossy().to_string();
+                let mut clone_args = vec!["clone", "-c", "core.autocrlf=false"];
+                let depth_str;
+                if target_sha.is_none()
+                    && let Some(d) = cfg.clone_depth.filter(|&v| v > 0)
+                {
+                    depth_str = d.to_string();
+                    clone_args.push("--depth");
+                    clone_args.push(&depth_str);
+                    clone_args.push("--no-single-branch");
+                }
+                clone_args.push("--");
+                clone_args.push(&cfg.git_repo_url);
+                clone_args.push(&dir_str);
+                self.run_git(parent, &auth, &clone_args).await?;
+            }
+        }
+        if data_dir.join(".git").exists() {
+            self.configure_git_repo_identity(&data_dir).await?;
+            self.ensure_git_origin(&data_dir, &cfg.git_repo_url).await?;
+            let is_empty_remote = self
+                .is_remote_repo_empty(&data_dir, &auth, &cfg.git_repo_url)
+                .await?;
+            if !is_empty_remote {
+                let target_refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+                let base_clean = cfg.base_ref.trim();
+                let base_refspec =
+                    format!("+refs/heads/{base_clean}:refs/remotes/origin/{base_clean}");
+                let mut fetch_args = vec!["fetch", "origin"];
+                let depth_str;
+                if target_sha.is_none()
+                    && let Some(d) = cfg.clone_depth.filter(|&v| v > 0)
+                {
+                    depth_str = d.to_string();
+                    fetch_args.push("--depth");
+                    fetch_args.push(&depth_str);
+                }
+                if target_sha.is_some() {
+                    fetch_args.push("+refs/heads/*:refs/remotes/origin/*");
+                } else {
+                    let _ = self
+                        .run_git(&data_dir, &auth, &["fetch", "origin", &target_refspec])
+                        .await;
+                    if !base_clean.is_empty() && base_clean != branch {
+                        fetch_args.push(&base_refspec);
+                    } else {
+                        fetch_args.push("+refs/heads/*:refs/remotes/origin/*");
+                    }
+                }
+                let _ = self.run_git(&data_dir, &auth, &fetch_args).await;
+            }
+            let sha = if let Some(s) = target_sha.filter(|s| !s.is_empty()) {
+                self.run_git(&data_dir, &[], &["rev-parse", s]).await.ok()
+            } else {
+                self.run_git(
+                    &data_dir,
+                    &[],
+                    &["rev-parse", &format!("refs/remotes/origin/{branch}")],
+                )
+                .await
+                .ok()
+            };
+            let sha = match sha {
+                Some(s) => Some(s),
+                None => self.read_head_sha(&data_dir).await,
+            };
+            return Ok((Some(root_path), sha));
+        }
+        Ok((Some(root_path), None))
+    }
+
+    pub async fn checkout_data_repo(
+        &self,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+        cfg: &ProcessDataStoreConfig,
+        expected_branch: Option<&str>,
+        expected_sha: Option<&str>,
+        active_data_dirs: &[String],
+    ) -> TaskFlowResult<DataRepoCheckoutOutput> {
+        validate_process_data_store_config(cfg)?;
+        let lock = self.lock_for_workspace(workspace_id).await;
+        let _guard = lock.lock().await;
+
+        let (data_dir, _) = self
+            .resolve_or_select_data_dir(workspace_id, work_dir, cfg, active_data_dirs)
+            .await?;
+        let auth = Self::git_auth_env(&cfg.git_repo_url, None);
+        let branch = Self::effective_data_branch(cfg, expected_branch);
+
+        let parent = data_dir.parent().unwrap_or(&data_dir);
+        let is_empty_remote = self
+            .is_remote_repo_empty(parent, &auth, &cfg.git_repo_url)
+            .await?;
+
+        if !data_dir.join(".git").exists() {
+            let dir_non_empty = fs::read_dir(&data_dir)
+                .map(|mut r| r.next().is_some())
+                .unwrap_or(false);
+            if !dir_non_empty && !is_empty_remote {
+                let dir_str = data_dir.to_string_lossy().to_string();
+                let mut clone_args = vec!["clone", "-c", "core.autocrlf=false"];
+                let depth_str;
+                if expected_sha.is_none()
+                    && let Some(d) = cfg.clone_depth.filter(|&v| v > 0)
+                {
+                    depth_str = d.to_string();
+                    clone_args.push("--depth");
+                    clone_args.push(&depth_str);
+                }
+                clone_args.push("--");
+                clone_args.push(&cfg.git_repo_url);
+                clone_args.push(&dir_str);
+                self.run_git(parent, &auth, &clone_args).await?;
+            } else {
+                self.run_git(&data_dir, &[], &["init"]).await?;
+            }
+        }
+
+        self.configure_git_repo_identity(&data_dir).await?;
+        self.ensure_git_origin(&data_dir, &cfg.git_repo_url).await?;
+
+        if !is_empty_remote {
+            let mut fetch_done = false;
+            if expected_sha.is_none()
+                && let Some(d) = cfg.clone_depth.filter(|&v| v > 0)
+            {
+                let depth_str = d.to_string();
+                let target_refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+                if self
+                    .run_git(
+                        &data_dir,
+                        &auth,
+                        &["fetch", "--depth", &depth_str, "origin", &target_refspec],
+                    )
+                    .await
+                    .is_ok()
+                {
+                    fetch_done = true;
+                }
+                let base_clean = cfg.base_ref.trim();
+                if !base_clean.is_empty() && base_clean != branch {
+                    let base_refspec =
+                        format!("+refs/heads/{base_clean}:refs/remotes/origin/{base_clean}");
+                    let _ = self
+                        .run_git(
+                            &data_dir,
+                            &auth,
+                            &["fetch", "--depth", &depth_str, "origin", &base_refspec],
+                        )
+                        .await;
+                }
+            }
+            if !fetch_done {
+                self.run_git(
+                    &data_dir,
+                    &auth,
+                    &["fetch", "origin", "+refs/heads/*:refs/remotes/origin/*"],
+                )
+                .await?;
+            }
+        }
+
+        // Clean local dirty modifications if restoring a sealed commit on reactivation.
+        if expected_sha.is_some() && self.read_head_sha(&data_dir).await.is_some() {
+            let _ = self
+                .run_git(&data_dir, &[], &["reset", "--hard", "HEAD"])
+                .await;
+            let _ = self.run_git(&data_dir, &[], &["clean", "-fd"]).await;
+        }
+
+        let origin_branch = format!("origin/{branch}");
+        let origin_base = format!("origin/{}", cfg.base_ref.trim());
+        if let Some(sha) = expected_sha.filter(|s| !s.is_empty()) {
+            if self
+                .run_git(&data_dir, &[], &["cat-file", "-e", sha])
+                .await
+                .is_err()
+            {
+                let _ = self
+                    .run_git(&data_dir, &auth, &["fetch", "--unshallow", "origin"])
+                    .await;
+                self.run_git(&data_dir, &auth, &["fetch", "origin", sha])
+                    .await?;
+            }
+            self.run_git(&data_dir, &[], &["checkout", "-B", &branch, sha])
+                .await?;
+        } else if self
+            .run_git(&data_dir, &[], &["rev-parse", "--verify", &origin_branch])
+            .await
+            .is_ok()
+        {
+            self.run_git(&data_dir, &[], &["checkout", "-B", &branch, &origin_branch])
+                .await?;
+        } else if !cfg.base_ref.trim().is_empty()
+            && self
+                .run_git(&data_dir, &[], &["rev-parse", "--verify", &origin_base])
+                .await
+                .is_ok()
+        {
+            self.run_git(&data_dir, &[], &["checkout", "-B", &branch, &origin_base])
+                .await?;
+        } else if self.read_head_sha(&data_dir).await.is_none() {
+            self.run_git(
+                &data_dir,
+                &[],
+                &["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")],
+            )
+            .await?;
+        }
+
+        let (resolved_branch, head_sha, dirty_count, disk_used_mb) = self
+            .inspect_data_repo_status_opts(&data_dir, Some(&branch), true)
+            .await;
+
+        Ok(DataRepoCheckoutOutput {
+            active_data_dir: normalize_workspace_path(data_dir),
+            data_repo_branch: resolved_branch,
+            head_sha,
+            dirty_count,
+            disk_used_mb,
+        })
+    }
+
+    pub async fn inspect_data_repo_status(
+        &self,
+        dir: &Path,
+        fallback_branch: Option<&str>,
+    ) -> (String, Option<String>, u32, u64) {
+        self.inspect_data_repo_status_opts(dir, fallback_branch, false)
+            .await
+    }
+
+    async fn inspect_data_repo_status_opts(
+        &self,
+        dir: &Path,
+        fallback_branch: Option<&str>,
+        include_disk_size: bool,
+    ) -> (String, Option<String>, u32, u64) {
+        let branch = self
+            .run_git(dir, &[], &["symbolic-ref", "--short", "HEAD"])
+            .await
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fallback_branch.unwrap_or("main").to_string());
+        let head_sha = self.read_head_sha(dir).await;
+        let dirty_count = self
+            .run_git(dir, &[], &["status", "--porcelain"])
+            .await
+            .map(|out| out.lines().filter(|l| !l.trim().is_empty()).count() as u32)
+            .unwrap_or(0);
+        let disk_used_mb = if include_disk_size {
+            Self::compute_dir_size_mb(dir).await
+        } else {
+            0
+        };
+        (branch, head_sha, dirty_count, disk_used_mb)
+    }
+
+    async fn commit_and_push_data_dir(
+        &self,
+        data_dir: &Path,
+        cfg: &ProcessDataStoreConfig,
+        commit_msg: &str,
+        is_quiesce: bool,
+    ) -> TaskFlowResult<(DataRepoPushOutput, bool)> {
+        validate_process_data_store_config(cfg)?;
+        self.configure_git_repo_identity(data_dir).await?;
+        self.ensure_git_origin(data_dir, &cfg.git_repo_url).await?;
+        let target_branch = Self::effective_data_branch(cfg, None);
+        let (_, initial_head, dirty_count, _) = self
+            .inspect_data_repo_status_opts(data_dir, Some(&target_branch), false)
+            .await;
+
+        let auth = Self::git_auth_env(&cfg.git_repo_url, None);
+        match cfg.sync_policy {
+            DataRepoSyncPolicy::AutoCommitPush => {
+                let mut auto_committed = false;
+                if dirty_count > 0 {
+                    self.run_git(data_dir, &[], &["add", "-A"]).await?;
+                    let has_staged = Command::new("git")
+                        .current_dir(data_dir)
+                        .args(["diff", "--cached", "--quiet"])
+                        .stdin(std::process::Stdio::null())
+                        .status()
+                        .await
+                        .is_ok_and(|st| st.code() == Some(1));
+                    if has_staged {
+                        self.run_git(data_dir, &[], &["commit", "-m", commit_msg])
+                            .await?;
+                        auto_committed = true;
+                    }
+                }
+                let head_sha = self.read_head_sha(data_dir).await;
+                let mut pushed = false;
+                if head_sha.is_some() {
+                    let refspec = format!("HEAD:refs/heads/{target_branch}");
+                    self.run_git(data_dir, &auth, &["push", "origin", &refspec])
+                        .await?;
+                    pushed = true;
+                }
+                let (_, final_sha, final_dirty, _) = self
+                    .inspect_data_repo_status_opts(data_dir, Some(&target_branch), false)
+                    .await;
+                Ok((
+                    DataRepoPushOutput {
+                        data_repo_branch: target_branch,
+                        head_commit_sha: final_sha,
+                        auto_committed,
+                        dirty_count: final_dirty,
+                    },
+                    pushed,
+                ))
+            }
+            DataRepoSyncPolicy::RequireCleanAndPush => {
+                if dirty_count > 0 {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "process data repo has {dirty_count} uncommitted changes (policy=REQUIRE_CLEAN_AND_PUSH)"
+                    )));
+                }
+                let mut pushed = false;
+                if initial_head.is_some() {
+                    let refspec = format!("HEAD:refs/heads/{target_branch}");
+                    self.run_git(data_dir, &auth, &["push", "origin", &refspec])
+                        .await?;
+                    pushed = true;
+                }
+                Ok((
+                    DataRepoPushOutput {
+                        data_repo_branch: target_branch,
+                        head_commit_sha: initial_head,
+                        auto_committed: false,
+                        dirty_count: 0,
+                    },
+                    pushed,
+                ))
+            }
+            DataRepoSyncPolicy::ManualPushOnly => {
+                if !is_quiesce {
+                    if let Some(ref _sha) = initial_head {
+                        let refspec = format!("HEAD:refs/heads/{target_branch}");
+                        self.run_git(data_dir, &auth, &["push", "origin", &refspec])
+                            .await?;
+                        return Ok((
+                            DataRepoPushOutput {
+                                data_repo_branch: target_branch,
+                                head_commit_sha: initial_head,
+                                auto_committed: false,
+                                dirty_count,
+                            },
+                            true,
+                        ));
+                    } else {
+                        return Err(TaskFlowError::InvalidRequest(
+                            "process data repo has no commits to push (commit inside workspace data dir first)"
+                                .to_string(),
+                        ));
+                    }
+                }
+                // Quiesce under ManualPushOnly does not push unpushed local commits; report the
+                // last remote-tracked SHA (or None) so target activation recovers from remote HEAD.
+                let remote_tracked_sha = self
+                    .run_git(
+                        data_dir,
+                        &[],
+                        &["rev-parse", &format!("refs/remotes/origin/{target_branch}")],
+                    )
+                    .await
+                    .ok()
+                    .filter(|s| !s.is_empty());
+                Ok((
+                    DataRepoPushOutput {
+                        data_repo_branch: target_branch,
+                        head_commit_sha: remote_tracked_sha,
+                        auto_committed: false,
+                        dirty_count,
+                    },
+                    false,
+                ))
+            }
+        }
+    }
+
+    pub async fn quiesce_push_data_repo(
+        &self,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+        cfg: &ProcessDataStoreConfig,
+        reason: &str,
+    ) -> TaskFlowResult<DataRepoPushOutput> {
+        let lock = self.lock_for_workspace(workspace_id).await;
+        let _guard = lock.lock().await;
+        let data_dir = self.resolve_existing_data_dir(workspace_id, work_dir)?;
+        let msg = format!("taskflow(quiesce): ws={workspace_id} reason={reason}");
+        let (out, _) = self
+            .commit_and_push_data_dir(&data_dir, cfg, &msg, true)
+            .await?;
+        Ok(out)
+    }
+
+    pub async fn push_data_repo_now(
+        &self,
+        req: &PushDataRepoRequest,
+    ) -> TaskFlowResult<PushDataRepoResponse> {
+        validate_workspace_id_segment(&req.workspace_id)?;
+        if !req.process_data_store.enabled {
+            return Err(TaskFlowError::InvalidRequest(
+                "process_data_store is not enabled on this workspace".to_string(),
+            ));
+        }
+        validate_process_data_store_config(&req.process_data_store)?;
+        let lock = self.lock_for_workspace(&req.workspace_id).await;
+        let _guard = lock.lock().await;
+        let data_dir =
+            self.resolve_existing_data_dir(&req.workspace_id, req.work_dir.as_deref())?;
+        let msg = req
+            .message
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("taskflow(manual-push): ws={}", req.workspace_id));
+        let (out, pushed_changes) = self
+            .commit_and_push_data_dir(&data_dir, &req.process_data_store, &msg, false)
+            .await?;
+        Ok(PushDataRepoResponse {
+            workspace_id: req.workspace_id.clone(),
+            data_repo_branch: out.data_repo_branch,
+            head_commit_sha: out.head_commit_sha.unwrap_or_default(),
+            pushed_changes,
+            dirty_count: out.dirty_count,
         })
     }
 
@@ -716,6 +1615,7 @@ impl GitWorkspaceService {
                         "core.autocrlf=false",
                         "--reference-if-able",
                         &cache_str,
+                        "--",
                         repo_url,
                         &dir_str,
                     ],
@@ -727,7 +1627,14 @@ impl GitWorkspaceService {
             self.run_git(
                 parent,
                 &auth,
-                &["clone", "-c", "core.autocrlf=false", repo_url, &dir_str],
+                &[
+                    "clone",
+                    "-c",
+                    "core.autocrlf=false",
+                    "--",
+                    repo_url,
+                    &dir_str,
+                ],
             )
             .await?;
         }
@@ -799,6 +1706,7 @@ impl GitWorkspaceService {
                 completed_task_refs: req.runtime_spec.completed_task_refs.clone(),
                 active_execution: None,
                 retained_files_hashes: BTreeMap::new(),
+                process_data_anchor: None,
                 updated_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             };
             Self::write_context_file_atomic(&dir, &init_ctx).await?;
@@ -842,6 +1750,7 @@ impl GitWorkspaceService {
                     completed_task_refs: req.runtime_spec.completed_task_refs.clone(),
                     active_execution: None,
                     retained_files_hashes: BTreeMap::new(),
+                    process_data_anchor: None,
                     updated_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
                 });
 
@@ -1020,6 +1929,41 @@ impl GitWorkspaceService {
         git_repo_url: &str,
         scoped_git_token: Option<&str>,
     ) -> TaskFlowResult<CheckpointPushOutput> {
+        self.checkpoint_push_with_anchor(
+            workspace_id,
+            workspace_dir,
+            epoch,
+            context_revision,
+            common_goal,
+            retention_policy,
+            shared_facts_patch,
+            completed_task_refs_patch,
+            active_execution,
+            None,
+            reason,
+            git_repo_url,
+            scoped_git_token,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn checkpoint_push_with_anchor(
+        &self,
+        workspace_id: &str,
+        workspace_dir: &Path,
+        epoch: i64,
+        context_revision: i64,
+        common_goal: &str,
+        retention_policy: &WorkspaceRetentionPolicy,
+        shared_facts_patch: Option<&Value>,
+        completed_task_refs_patch: Option<(&str, &str)>,
+        active_execution: Option<ActiveExecutionContext>,
+        process_data_anchor: Option<ProcessDataAnchor>,
+        reason: CommitReason,
+        git_repo_url: &str,
+        scoped_git_token: Option<&str>,
+    ) -> TaskFlowResult<CheckpointPushOutput> {
         let lock = self.lock_for_workspace(workspace_id).await;
         let _guard = lock.lock().await;
 
@@ -1027,7 +1971,7 @@ impl GitWorkspaceService {
         Self::ensure_workspace_layout(&dir).await?;
 
         // 1) Sanitize workspace first (symlink purge + retention whitelist + quota check).
-        let sanitize_stats = WorkspaceSanitizer::enforce(&dir, retention_policy)?;
+        let mut sanitize_stats = WorkspaceSanitizer::enforce(&dir, retention_policy)?;
 
         // 2) Merge authoritative `.taskflow/context.json`.
         let mut ctx_file = match Self::read_context_file(&dir).await {
@@ -1043,6 +1987,7 @@ impl GitWorkspaceService {
                 completed_task_refs: BTreeMap::new(),
                 active_execution: None,
                 retained_files_hashes: BTreeMap::new(),
+                process_data_anchor: None,
                 updated_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             },
         };
@@ -1053,6 +1998,13 @@ impl GitWorkspaceService {
         ctx_file.retention_policy = retention_policy.clone();
         ctx_file.retained_files_hashes = sanitize_stats.retained_files_hashes.clone();
         ctx_file.active_execution = active_execution;
+        if let Some(mut anchor) = process_data_anchor {
+            anchor.git_repo_url = sanitize_git_url_for_display(&anchor.git_repo_url);
+            ctx_file.process_data_anchor = Some(anchor);
+        } else if let Some(ref mut existing_anchor) = ctx_file.process_data_anchor {
+            existing_anchor.git_repo_url =
+                sanitize_git_url_for_display(&existing_anchor.git_repo_url);
+        }
         ctx_file.updated_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
         if let Some(patch) = shared_facts_patch {
@@ -1067,7 +2019,7 @@ impl GitWorkspaceService {
         Self::write_context_file_atomic(&dir, &ctx_file).await?;
 
         // 3) Compute deterministic cross-OS digest.
-        let context_digest_sha256 = compute_context_digest(&dir)?;
+        let mut context_digest_sha256 = compute_context_digest(&dir)?;
 
         // 4) Stage, commit, verify clean working tree, and push.
         self.run_git(&dir, &[], &["add", "-A"]).await?;
@@ -1089,12 +2041,132 @@ impl GitWorkspaceService {
             )));
         }
 
-        let sha = self.run_git(&dir, &[], &["rev-parse", "HEAD"]).await?;
+        let mut sha = self.run_git(&dir, &[], &["rev-parse", "HEAD"]).await?;
         let branch = format!("ws/{workspace_id}/epoch-{epoch}");
         let refspec = format!("HEAD:refs/heads/{branch}");
         let auth = Self::git_auth_env(git_repo_url, scoped_git_token);
-        self.run_git(&dir, &auth, &["push", "origin", &refspec])
-            .await?;
+        if let Err(push_err) = self
+            .run_git(&dir, &auth, &["push", "origin", &refspec])
+            .await
+        {
+            // Reconcile if Control advanced the epoch branch concurrently (e.g. ManualEdit while RUNNING).
+            let _ = self.ensure_git_origin(&dir, git_repo_url).await;
+            let fetch_spec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+            if self
+                .run_git(&dir, &auth, &["fetch", "origin", &fetch_spec])
+                .await
+                .is_ok()
+            {
+                let remote_ref = format!("refs/remotes/origin/{branch}");
+                if let Ok(remote_sha) = self.run_git(&dir, &[], &["rev-parse", &remote_ref]).await
+                    && remote_sha != sha
+                {
+                    let remote_ctx = self
+                        .run_git_raw(
+                            &dir,
+                            &[],
+                            &["show", &format!("{remote_ref}:.taskflow/context.json")],
+                        )
+                        .await
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<WorkspaceContextFile>(&s).ok());
+                    let remote_rev = remote_ctx.as_ref().map(|c| c.context_revision).unwrap_or(0);
+                    if let Err(merge_err) = self
+                        .run_git(
+                            &dir,
+                            &[],
+                            &[
+                                "merge",
+                                "--no-commit",
+                                "--no-ff",
+                                "-X",
+                                "theirs",
+                                &remote_ref,
+                            ],
+                        )
+                        .await
+                    {
+                        let unmerged_raw = self
+                            .run_git_raw(&dir, &[], &["diff", "--name-only", "--diff-filter=U"])
+                            .await
+                            .unwrap_or_default();
+                        let unmerged: Vec<&str> = unmerged_raw
+                            .lines()
+                            .map(|l| l.trim())
+                            .filter(|l| !l.is_empty())
+                            .collect();
+                        let mut resolved = !unmerged.is_empty();
+                        if resolved {
+                            for p in unmerged {
+                                let spec = format!("{remote_ref}:{p}");
+                                let exists_remote = self
+                                    .run_git(&dir, &[], &["cat-file", "-e", &spec])
+                                    .await
+                                    .is_ok();
+                                let step_ok = if exists_remote {
+                                    self.run_git(&dir, &[], &["checkout", &remote_ref, "--", p])
+                                        .await
+                                        .is_ok()
+                                        && self.run_git(&dir, &[], &["add", "--", p]).await.is_ok()
+                                } else {
+                                    self.run_git(
+                                        &dir,
+                                        &[],
+                                        &["rm", "-f", "--ignore-unmatch", "--", p],
+                                    )
+                                    .await
+                                    .is_ok()
+                                };
+                                if !step_ok {
+                                    resolved = false;
+                                    break;
+                                }
+                            }
+                        }
+                        let remaining_unmerged = if resolved {
+                            self.run_git_raw(&dir, &[], &["diff", "--name-only", "--diff-filter=U"])
+                                .await
+                                .map(|s| s.trim().to_string())
+                                .unwrap_or_else(|_| "unresolved".to_string())
+                        } else {
+                            "unresolved".to_string()
+                        };
+                        if !resolved || !remaining_unmerged.is_empty() {
+                            let _ = self.run_git(&dir, &[], &["merge", "--abort"]).await;
+                            return Err(TaskFlowError::GitSyncFailed(format!(
+                                "checkpoint push failed ({push_err}) and auto-reconcile merge failed: {merge_err}"
+                            )));
+                        }
+                    }
+                    let merged_stats = WorkspaceSanitizer::enforce(&dir, retention_policy)?;
+                    sanitize_stats = merged_stats;
+                    ctx_file.context_revision = context_revision.max(remote_rev + 1);
+                    ctx_file.retained_files_hashes = sanitize_stats.retained_files_hashes.clone();
+                    if ctx_file.process_data_anchor.is_none()
+                        && let Some(rc) = remote_ctx
+                    {
+                        ctx_file.process_data_anchor = rc.process_data_anchor;
+                    }
+                    ctx_file.updated_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                    Self::write_context_file_atomic(&dir, &ctx_file).await?;
+                    context_digest_sha256 = compute_context_digest(&dir)?;
+                    self.run_git(&dir, &[], &["add", "-A"]).await?;
+                    let reconcile_msg = format!(
+                        "checkpoint(reconcile): ws={} epoch={} rev={}",
+                        workspace_id, epoch, ctx_file.context_revision
+                    );
+                    self.run_git(&dir, &[], &["commit", "-m", &reconcile_msg])
+                        .await?;
+                    sha = self.run_git(&dir, &[], &["rev-parse", "HEAD"]).await?;
+                    self.run_git(&dir, &auth, &["push", "origin", &refspec])
+                        .await?;
+                } else {
+                    return Err(push_err);
+                }
+            } else {
+                return Err(push_err);
+            }
+        }
 
         let workspace_stats = json!({
             "retained_file_count": sanitize_stats.retained_files_hashes.len(),
@@ -1153,6 +2225,26 @@ impl GitWorkspaceService {
         if cache.exists() {
             let _ = tokio::fs::remove_dir_all(&cache).await;
         }
+        let mut data_removed_or_absent = true;
+        if let Ok(data_dir) = self.resolve_existing_data_dir(workspace_id, work_dir)
+            && data_dir.exists()
+        {
+            if let Err(err) = tokio::fs::remove_dir_all(&data_dir).await {
+                tracing::warn!(
+                    workspace_id = %workspace_id,
+                    path = %data_dir.display(),
+                    error = %err,
+                    "gc_workspace failed removing process data dir; retaining binding meta"
+                );
+                data_removed_or_absent = false;
+            }
+        }
+        if data_removed_or_absent
+            && let Ok(binding_meta) = self.data_binding_meta_path(workspace_id)
+            && binding_meta.exists()
+        {
+            let _ = tokio::fs::remove_file(&binding_meta).await;
+        }
         Ok(GcWorkspaceResponse {
             scheduled: true,
             workspace_id: workspace_id.to_string(),
@@ -1166,16 +2258,32 @@ impl GitWorkspaceService {
         workspace_id: &str,
         work_dir: Option<&str>,
     ) -> TaskFlowResult<PathBuf> {
-        let primary = self.workspace_dir(workspace_id, work_dir);
+        let safe_ws_id = validate_workspace_id_segment(workspace_id)?;
+        let workspaces_base = self.workspace_root.join("workspaces");
+        let primary = self.workspace_dir(&safe_ws_id, work_dir);
         if primary.is_dir() {
-            return Ok(primary);
+            if let (Ok(canon_base), Ok(canon_dir)) = (
+                fs::canonicalize(&workspaces_base),
+                fs::canonicalize(&primary),
+            ) {
+                if canon_dir.starts_with(&canon_base) {
+                    return Ok(primary);
+                }
+            }
         }
-        let legacy = self.workspace_root.join("active").join(workspace_id);
+        let active_base = self.workspace_root.join("active");
+        let legacy = active_base.join(&safe_ws_id);
         if legacy.is_dir() {
-            return Ok(legacy);
+            if let (Ok(canon_base), Ok(canon_dir)) =
+                (fs::canonicalize(&active_base), fs::canonicalize(&legacy))
+            {
+                if canon_dir.starts_with(&canon_base) {
+                    return Ok(legacy);
+                }
+            }
         }
         Err(TaskFlowError::NotFound(format!(
-            "workspace directory for '{workspace_id}' does not exist on node"
+            "workspace directory for '{safe_ws_id}' does not exist on node"
         )))
     }
 
@@ -1207,9 +2315,9 @@ impl GitWorkspaceService {
         }
         let final_meta = fs::symlink_metadata(&candidate)
             .map_err(|e| TaskFlowError::NotFound(format!("file '{clean}' not found: {e}")))?;
-        if final_meta.is_dir() {
+        if !final_meta.is_file() {
             return Err(TaskFlowError::InvalidRequest(format!(
-                "path '{clean}' is a directory"
+                "path '{clean}' is not a regular file"
             )));
         }
         let canon_file = fs::canonicalize(&candidate)
@@ -1220,6 +2328,427 @@ impl GitWorkspaceService {
             )));
         }
         Ok((clean, canon_file))
+    }
+
+    pub fn resolve_scoped_root_dir(
+        &self,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+        scope: WorkspaceFileScope,
+    ) -> TaskFlowResult<PathBuf> {
+        match scope {
+            WorkspaceFileScope::Workspace => {
+                self.resolve_existing_workspace_dir(workspace_id, work_dir)
+            }
+            WorkspaceFileScope::Data => self.resolve_existing_data_dir(workspace_id, work_dir),
+        }
+    }
+
+    fn classify_scoped_entry(
+        scope: WorkspaceFileScope,
+        rel_path: &str,
+    ) -> (WorkspaceFileZone, bool) {
+        match scope {
+            WorkspaceFileScope::Workspace => classify_workspace_file_zone(rel_path),
+            WorkspaceFileScope::Data => {
+                let hidden = rel_path.split('/').any(|s| s.starts_with('.'));
+                (WorkspaceFileZone::ProcessData, hidden)
+            }
+        }
+    }
+
+    fn dir_has_visible_child(dir_path: &Path, include_hidden: bool) -> bool {
+        let Ok(rd) = fs::read_dir(dir_path) else {
+            return false;
+        };
+        for item in rd.flatten() {
+            let Ok(ft) = item.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = item.file_name().to_string_lossy().to_string();
+            if name.eq_ignore_ascii_case(".git") {
+                continue;
+            }
+            if !include_hidden && name.starts_with('.') {
+                continue;
+            }
+            return true;
+        }
+        false
+    }
+
+    fn detect_git_ignored_paths(root_dir: &Path, rel_paths: &[String]) -> HashSet<String> {
+        use std::io::Write;
+        if rel_paths.is_empty() || !root_dir.join(".git").exists() {
+            return HashSet::new();
+        }
+        let Ok(mut child) = std::process::Command::new("git")
+            .current_dir(root_dir)
+            .args(["check-ignore", "--stdin", "-z"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            return HashSet::new();
+        };
+        let writer = child.stdin.take().map(|mut stdin| {
+            let owned_paths = rel_paths.to_vec();
+            std::thread::spawn(move || {
+                for p in owned_paths {
+                    if stdin.write_all(p.as_bytes()).is_err() || stdin.write_all(&[0]).is_err() {
+                        break;
+                    }
+                }
+            })
+        });
+        let out = child.wait_with_output();
+        if let Some(handle) = writer {
+            let _ = handle.join();
+        }
+        let Ok(out) = out else {
+            return HashSet::new();
+        };
+        if !out.status.success() && out.stdout.is_empty() {
+            return HashSet::new();
+        }
+        out.stdout
+            .split(|&b| b == 0)
+            .filter(|slice| !slice.is_empty())
+            .map(|slice| {
+                String::from_utf8_lossy(slice)
+                    .trim_end_matches('/')
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_scoped_dir_live(
+        &self,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+        scope: WorkspaceFileScope,
+        dir: Option<&str>,
+        include_hidden: bool,
+        hide_ignored: bool,
+        limit: usize,
+        offset: usize,
+    ) -> TaskFlowResult<ScopedDirListing> {
+        let root_dir = self.resolve_scoped_root_dir(workspace_id, work_dir, scope)?;
+        let clean_dir =
+            normalize_and_validate_dir_path(dir).map_err(TaskFlowError::InvalidRequest)?;
+
+        let canon_root = fs::canonicalize(&root_dir).map_err(|e| {
+            TaskFlowError::NotFound(format!("scoped root {:?} unavailable: {e}", root_dir))
+        })?;
+        let target_dir = if clean_dir.is_empty() {
+            root_dir.clone()
+        } else {
+            let mut cur = root_dir.clone();
+            for seg in clean_dir.split('/') {
+                cur.push(seg);
+                let meta = fs::symlink_metadata(&cur).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        TaskFlowError::NotFound(format!("directory '{clean_dir}' not found"))
+                    } else {
+                        TaskFlowError::Internal(format!("stat '{clean_dir}' failed: {e}"))
+                    }
+                })?;
+                if meta.file_type().is_symlink() {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "symlink directory access is not permitted: '{clean_dir}'"
+                    )));
+                }
+            }
+            cur
+        };
+
+        let canon_target = fs::canonicalize(&target_dir).map_err(|e| {
+            TaskFlowError::NotFound(format!("directory '{clean_dir}' unavailable: {e}"))
+        })?;
+        if !canon_target.starts_with(&canon_root) {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "directory '{clean_dir}' escapes root"
+            )));
+        }
+        if !canon_target.is_dir() {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "path '{clean_dir}' is not a directory"
+            )));
+        }
+
+        let rd = fs::read_dir(&canon_target).map_err(|e| {
+            TaskFlowError::Internal(format!("read_dir {:?} failed: {e}", canon_target))
+        })?;
+
+        struct RawChild {
+            name: String,
+            rel_path: String,
+            full_path: PathBuf,
+            is_dir: bool,
+            zone: WorkspaceFileZone,
+            hidden: bool,
+        }
+
+        let mut raw_items = Vec::new();
+        for item in rd.flatten() {
+            let Ok(ft) = item.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = item.file_name().to_string_lossy().to_string();
+            if name.eq_ignore_ascii_case(".git") {
+                continue;
+            }
+            let rel_path = if clean_dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{clean_dir}/{name}")
+            };
+            let (zone, hidden) = Self::classify_scoped_entry(scope, &rel_path);
+            if hidden && !include_hidden {
+                continue;
+            }
+            raw_items.push(RawChild {
+                name,
+                rel_path,
+                full_path: item.path(),
+                is_dir: ft.is_dir(),
+                zone,
+                hidden,
+            });
+        }
+
+        let ignored_set = if hide_ignored || scope == WorkspaceFileScope::Data {
+            let rel_list: Vec<String> = raw_items.iter().map(|i| i.rel_path.clone()).collect();
+            Self::detect_git_ignored_paths(&canon_root, &rel_list)
+        } else {
+            HashSet::new()
+        };
+        if hide_ignored {
+            raw_items.retain(|i| !ignored_set.contains(&i.rel_path));
+        }
+
+        raw_items.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                })
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
+        let total_in_dir = raw_items.len();
+        let bounded_limit = limit.clamp(1, 1000);
+        let bounded_offset = offset.min(total_in_dir);
+        let slice_end = (bounded_offset + bounded_limit).min(total_in_dir);
+        let has_more = slice_end < total_in_dir;
+        let next_offset = has_more.then_some(slice_end);
+
+        let entries = raw_items[bounded_offset..slice_end]
+            .iter()
+            .map(|item| {
+                let meta = fs::symlink_metadata(&item.full_path).ok();
+                let size_bytes = if item.is_dir {
+                    0
+                } else {
+                    meta.as_ref().map(|m| m.len()).unwrap_or(0)
+                };
+                let mtime = meta.as_ref().and_then(|m| m.modified().ok()).map(|t| {
+                    chrono::DateTime::<Utc>::from(t)
+                        .format("%Y-%m-%d %H:%M:%S UTC")
+                        .to_string()
+                });
+                let has_children = item
+                    .is_dir
+                    .then(|| Self::dir_has_visible_child(&item.full_path, include_hidden));
+                let ignored = ignored_set.contains(&item.rel_path);
+                WorkspaceFileEntry {
+                    name: item.name.clone(),
+                    path: item.rel_path.clone(),
+                    is_dir: item.is_dir,
+                    zone: item.zone,
+                    size_bytes,
+                    mtime,
+                    hidden: item.hidden,
+                    has_children,
+                    ignored,
+                }
+            })
+            .collect();
+
+        Ok(ScopedDirListing {
+            root_display_path: normalize_workspace_path(root_dir),
+            dir: clean_dir,
+            entries,
+            total_in_dir,
+            has_more,
+            next_offset,
+            truncated: has_more,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_scoped_files_live(
+        &self,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+        scope: WorkspaceFileScope,
+        query: &str,
+        include_hidden: bool,
+        hide_ignored: bool,
+        limit: usize,
+    ) -> TaskFlowResult<WorkspaceFileSearchResponse> {
+        const MAX_VISITED: usize = 20_000;
+        const MAX_DEPTH: usize = 16;
+        const COMMON_IGNORED_DIRS: &[&str] = &[
+            "node_modules",
+            "target",
+            ".venv",
+            "venv",
+            "__pycache__",
+            ".pytest_cache",
+            ".mypy_cache",
+            "dist",
+        ];
+
+        let root_dir = self.resolve_scoped_root_dir(workspace_id, work_dir, scope)?;
+        let q_lower = query.trim().to_ascii_lowercase();
+        let bounded_limit = limit.clamp(1, 200);
+        if q_lower.is_empty() {
+            return Ok(WorkspaceFileSearchResponse {
+                workspace_id: workspace_id.to_string(),
+                scope,
+                source: WorkspaceFileSource::AgentLive,
+                query: query.to_string(),
+                entries: Vec::new(),
+                truncated: false,
+            });
+        }
+
+        let mut matches = Vec::new();
+        let mut truncated = false;
+        let mut visited = 0usize;
+        let mut stack: Vec<(PathBuf, String, usize)> = vec![(root_dir.clone(), String::new(), 0)];
+
+        while let Some((dir_path, rel_prefix, depth)) = stack.pop() {
+            if truncated {
+                break;
+            }
+            if depth > MAX_DEPTH || visited >= MAX_VISITED {
+                if visited >= MAX_VISITED {
+                    truncated = true;
+                }
+                continue;
+            }
+            let Ok(rd) = fs::read_dir(&dir_path) else {
+                continue;
+            };
+            let mut subdirs = Vec::new();
+            let mut batch_items = Vec::new();
+            for item in rd.flatten() {
+                visited += 1;
+                if visited > MAX_VISITED {
+                    truncated = true;
+                    break;
+                }
+                let Ok(ft) = item.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let name = item.file_name().to_string_lossy().to_string();
+                if name.eq_ignore_ascii_case(".git") {
+                    continue;
+                }
+                let is_dir = ft.is_dir();
+                if hide_ignored && is_dir && COMMON_IGNORED_DIRS.contains(&name.as_str()) {
+                    continue;
+                }
+                let rel_path = if rel_prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{rel_prefix}/{name}")
+                };
+                let (zone, hidden) = Self::classify_scoped_entry(scope, &rel_path);
+                if hidden && !include_hidden {
+                    continue;
+                }
+                batch_items.push((name, rel_path, item.path(), is_dir, zone, hidden));
+            }
+
+            let ignored_set = if hide_ignored && batch_items.len() <= 512 {
+                let paths: Vec<String> = batch_items.iter().map(|x| x.1.clone()).collect();
+                Self::detect_git_ignored_paths(&root_dir, &paths)
+            } else {
+                HashSet::new()
+            };
+
+            batch_items.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+            for (name, rel_path, full_path, is_dir, zone, hidden) in batch_items {
+                let ignored = ignored_set.contains(&rel_path);
+                if hide_ignored && ignored {
+                    continue;
+                }
+                if rel_path.to_ascii_lowercase().contains(&q_lower) {
+                    if matches.len() < bounded_limit {
+                        let meta = fs::symlink_metadata(&full_path).ok();
+                        let size_bytes = if is_dir {
+                            0
+                        } else {
+                            meta.as_ref().map(|m| m.len()).unwrap_or(0)
+                        };
+                        let mtime = meta.as_ref().and_then(|m| m.modified().ok()).map(|t| {
+                            chrono::DateTime::<Utc>::from(t)
+                                .format("%Y-%m-%d %H:%M:%S UTC")
+                                .to_string()
+                        });
+                        matches.push(WorkspaceFileEntry {
+                            name,
+                            path: rel_path.clone(),
+                            is_dir,
+                            zone,
+                            size_bytes,
+                            mtime,
+                            hidden,
+                            has_children: is_dir
+                                .then(|| Self::dir_has_visible_child(&full_path, include_hidden)),
+                            ignored,
+                        });
+                    } else {
+                        truncated = true;
+                        break;
+                    }
+                }
+                if is_dir && depth < MAX_DEPTH {
+                    subdirs.push((full_path, rel_path, depth + 1));
+                }
+            }
+            if truncated {
+                break;
+            }
+            for sub in subdirs.into_iter().rev() {
+                stack.push(sub);
+            }
+        }
+
+        Ok(WorkspaceFileSearchResponse {
+            workspace_id: workspace_id.to_string(),
+            scope,
+            source: WorkspaceFileSource::AgentLive,
+            query: query.to_string(),
+            entries: matches,
+            truncated,
+        })
     }
 
     pub fn list_workspace_files_live(
@@ -1288,6 +2817,9 @@ impl GitWorkspaceService {
                     size_bytes,
                     mtime,
                     hidden,
+                    has_children: is_dir
+                        .then(|| Self::dir_has_visible_child(&full_path, include_hidden)),
+                    ignored: false,
                 });
                 if is_dir {
                     subdirs_to_push.push((full_path, rel_path));
@@ -1312,10 +2844,29 @@ impl GitWorkspaceService {
         mode: Option<&str>,
         max_bytes: Option<u64>,
     ) -> TaskFlowResult<WorkspaceFileContentResponse> {
+        self.read_scoped_file_preview_live(
+            workspace_id,
+            work_dir,
+            WorkspaceFileScope::Workspace,
+            rel_path,
+            mode,
+            max_bytes,
+        )
+    }
+
+    pub fn read_scoped_file_preview_live(
+        &self,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+        scope: WorkspaceFileScope,
+        rel_path: &str,
+        mode: Option<&str>,
+        max_bytes: Option<u64>,
+    ) -> TaskFlowResult<WorkspaceFileContentResponse> {
         const MAX_BINARY_HASH_BYTES: u64 = 32 * 1024 * 1024;
         const MAX_TEXT_HASH_BYTES: u64 = 1024 * 1024;
-        let ws_dir = self.resolve_existing_workspace_dir(workspace_id, work_dir)?;
-        let (clean_rel, safe_path) = self.resolve_safe_file_path(&ws_dir, rel_path)?;
+        let root_dir = self.resolve_scoped_root_dir(workspace_id, work_dir, scope)?;
+        let (clean_rel, safe_path) = self.resolve_safe_file_path(&root_dir, rel_path)?;
         let mut file = fs::File::open(&safe_path)
             .map_err(|e| TaskFlowError::Internal(format!("open '{clean_rel}' failed: {e}")))?;
         let meta = file
@@ -1327,7 +2878,7 @@ impl GitWorkspaceService {
                 .format("%Y-%m-%d %H:%M:%S UTC")
                 .to_string()
         });
-        let (zone, _) = classify_workspace_file_zone(&clean_rel);
+        let (zone, _) = Self::classify_scoped_entry(scope, &clean_rel);
         let mime_type = guess_mime_type(&clean_rel).to_string();
         let (norm_mode, limit) = resolve_preview_mode_and_limit(mode, max_bytes);
 
@@ -1430,12 +2981,328 @@ impl GitWorkspaceService {
         workspace_id: &str,
         work_dir: Option<&str>,
         rel_path: &str,
-    ) -> TaskFlowResult<(PathBuf, String, String)> {
-        let ws_dir = self.resolve_existing_workspace_dir(workspace_id, work_dir)?;
-        let (clean_rel, safe_path) = self.resolve_safe_file_path(&ws_dir, rel_path)?;
+    ) -> TaskFlowResult<(fs::File, String, String)> {
+        self.open_scoped_file_for_download_live(
+            workspace_id,
+            work_dir,
+            WorkspaceFileScope::Workspace,
+            rel_path,
+        )
+    }
+
+    pub fn open_scoped_file_for_download_live(
+        &self,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+        scope: WorkspaceFileScope,
+        rel_path: &str,
+    ) -> TaskFlowResult<(fs::File, String, String)> {
+        let root_dir = self.resolve_scoped_root_dir(workspace_id, work_dir, scope)?;
+        let (clean_rel, safe_path) = self.resolve_safe_file_path(&root_dir, rel_path)?;
+        let file = fs::File::open(&safe_path)
+            .map_err(|e| TaskFlowError::Internal(format!("open '{clean_rel}' failed: {e}")))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| TaskFlowError::Internal(format!("stat '{clean_rel}' failed: {e}")))?;
+        if !meta.is_file() {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "path '{clean_rel}' is not a regular file"
+            )));
+        }
         let content_disposition = build_content_disposition_attachment(&clean_rel);
         let mime_type = guess_mime_type(&clean_rel).to_string();
-        Ok((safe_path, content_disposition, mime_type))
+        Ok((file, content_disposition, mime_type))
+    }
+
+    fn parse_porcelain_dirty_paths(porcelain_z_out: &str) -> HashSet<String> {
+        let mut set = HashSet::new();
+        let mut iter = porcelain_z_out.split('\0');
+        while let Some(rec) = iter.next() {
+            if rec.len() < 4 {
+                continue;
+            }
+            let status_xy = &rec[..2];
+            let raw_path = &rec[3..];
+            if status_xy.starts_with('R') || status_xy.starts_with('C') {
+                // Skip original path token following rename/copy in -z output.
+                let _ = iter.next();
+            }
+            let normalized = raw_path.trim_end_matches('/').replace('\\', "/");
+            if !normalized.is_empty() {
+                set.insert(normalized);
+            }
+        }
+        set
+    }
+
+    fn read_preview_text_and_sha(
+        &self,
+        ws_dir: &Path,
+        rel_path: &str,
+    ) -> (Option<String>, Option<String>) {
+        const MAX_DIFF_PREVIEW_BYTES: usize = 256 * 1024;
+        const MAX_CONFLICT_HASH_BYTES: u64 = 16 * 1024 * 1024;
+        let Ok((_, safe_path)) = self.resolve_safe_file_path(ws_dir, rel_path) else {
+            return (None, None);
+        };
+        let Ok(mut file) = fs::File::open(&safe_path) else {
+            return (None, None);
+        };
+        let Ok(meta) = file.metadata() else {
+            return (None, None);
+        };
+        if !meta.is_file() {
+            return (None, None);
+        }
+
+        let mut preview_buf = Vec::with_capacity((meta.len() as usize).min(MAX_DIFF_PREVIEW_BYTES));
+        if file
+            .by_ref()
+            .take(MAX_DIFF_PREVIEW_BYTES as u64)
+            .read_to_end(&mut preview_buf)
+            .is_err()
+        {
+            return (None, None);
+        }
+
+        let sha = if meta.len() <= MAX_CONFLICT_HASH_BYTES {
+            let mut hasher = Sha256::new();
+            hasher.update(&preview_buf);
+            let mut hbuf = [0u8; 64 * 1024];
+            let mut ok = true;
+            loop {
+                match file.read(&mut hbuf) {
+                    Ok(0) => break,
+                    Ok(n) => hasher.update(&hbuf[..n]),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            ok.then(|| hex_encode_bytes(&hasher.finalize()))
+        } else {
+            None
+        };
+
+        let text = if detect_is_binary(rel_path, &preview_buf) {
+            None
+        } else {
+            Some(decode_bounded_utf8_preview(
+                &preview_buf,
+                false,
+                meta.len() > MAX_DIFF_PREVIEW_BYTES as u64,
+            ))
+        };
+        (text, sha)
+    }
+
+    pub async fn sync_workspace_files_live(
+        &self,
+        req: &SyncWorkspaceFilesRequest,
+    ) -> TaskFlowResult<SyncWorkspaceFilesResponse> {
+        let safe_ws_id = validate_workspace_id_segment(&req.workspace_id)?;
+        let lock = self.lock_for_workspace(&safe_ws_id).await;
+        let _guard = lock.lock().await;
+
+        let dir = self.resolve_existing_workspace_dir(&safe_ws_id, req.work_dir.as_deref())?;
+        self.ensure_git_origin(&dir, &req.git_repo_url).await?;
+        let auth = Self::git_auth_env(&req.git_repo_url, req.scoped_git_token.as_deref());
+        let branch = format!("ws/{}/epoch-{}", safe_ws_id, req.epoch);
+        let refspec = format!("refs/heads/{branch}:refs/remotes/origin/{branch}");
+
+        // Fetch remote commits into remotes/origin (and explicit commit if needed).
+        let _ = self
+            .run_git(&dir, &auth, &["fetch", "origin", &refspec])
+            .await;
+        if self
+            .run_git(&dir, &[], &["cat-file", "-e", &req.target_commit_sha])
+            .await
+            .is_err()
+        {
+            self.run_git(&dir, &auth, &["fetch", "origin", &req.target_commit_sha])
+                .await?;
+        }
+
+        let dirty_raw = self
+            .run_git_raw(&dir, &[], &["status", "--porcelain", "-uall", "-z"])
+            .await?;
+        let dirty_paths = Self::parse_porcelain_dirty_paths(&dirty_raw);
+
+        if !req.force_overwrite && !dirty_paths.is_empty() {
+            let mut candidate_targets: HashSet<String> = req
+                .changed_paths
+                .iter()
+                .map(|p| p.trim().replace('\\', "/"))
+                .filter(|p| !p.is_empty())
+                .collect();
+            if let Ok(diff_out) = self
+                .run_git_raw(
+                    &dir,
+                    &[],
+                    &["diff", "--name-only", "-z", "HEAD", &req.target_commit_sha],
+                )
+                .await
+            {
+                for line in diff_out.split('\0') {
+                    let p = line.trim().replace('\\', "/");
+                    if !p.is_empty() && p != ".taskflow/context.json" {
+                        candidate_targets.insert(p);
+                    }
+                }
+            }
+
+            let mut conflict_paths: Vec<String> = dirty_paths
+                .iter()
+                .filter(|dp| {
+                    if candidate_targets.is_empty() {
+                        *dp != ".taskflow/context.json"
+                    } else {
+                        candidate_targets.iter().any(|tp| {
+                            *dp == tp
+                                || dp.starts_with(&format!("{tp}/"))
+                                || tp.starts_with(&format!("{dp}/"))
+                        })
+                    }
+                })
+                .cloned()
+                .collect();
+            conflict_paths.sort();
+            conflict_paths.dedup();
+
+            if !conflict_paths.is_empty() {
+                let mut conflicts = Vec::with_capacity(conflict_paths.len());
+                for cpath in &conflict_paths {
+                    let spec = format!("{}:{cpath}", req.target_commit_sha);
+                    let control_content = self.run_git_raw(&dir, &[], &["show", &spec]).await.ok();
+                    let (node_content, node_sha256) = self.read_preview_text_and_sha(&dir, cpath);
+                    conflicts.push(ConflictFileDetail {
+                        path: cpath.clone(),
+                        control_content,
+                        node_content,
+                        node_sha256,
+                    });
+                }
+                let head_sha = self.read_head_sha(&dir).await.unwrap_or_default();
+                let digest = compute_context_digest(&dir)?;
+                return Ok(SyncWorkspaceFilesResponse {
+                    workspace_id: safe_ws_id,
+                    epoch: req.epoch,
+                    synced_commit_sha: head_sha,
+                    context_digest_sha256: digest,
+                    conflict_paths,
+                    conflicts,
+                });
+            }
+        }
+
+        if req.force_overwrite {
+            // Collect tracked/target tree paths so force_overwrite only removes colliding paths and keeps
+            // unrelated local untracked files (e.g. `artifacts/` or user scratch notes) intact.
+            let mut target_paths: HashSet<String> = req
+                .changed_paths
+                .iter()
+                .map(|p| p.trim().replace('\\', "/"))
+                .filter(|p| !p.is_empty())
+                .collect();
+            target_paths.insert(".taskflow/context.json".to_string());
+            if let Ok(ls_out) = self
+                .run_git_raw(
+                    &dir,
+                    &[],
+                    &["ls-tree", "-r", "-z", "--name-only", &req.target_commit_sha],
+                )
+                .await
+            {
+                for entry in ls_out.split('\0') {
+                    let clean = entry.trim().replace('\\', "/");
+                    if !clean.is_empty() {
+                        target_paths.insert(clean);
+                    }
+                }
+            }
+            if let Ok(head_ls) = self.run_git_raw(&dir, &[], &["ls-files", "-z"]).await {
+                for entry in head_ls.split('\0') {
+                    let clean = entry.trim().replace('\\', "/");
+                    if !clean.is_empty() {
+                        target_paths.insert(clean);
+                    }
+                }
+            }
+
+            for dirty in &dirty_paths {
+                let collides = target_paths.iter().any(|tp| {
+                    dirty == tp
+                        || dirty.starts_with(&format!("{tp}/"))
+                        || tp.starts_with(&format!("{dirty}/"))
+                });
+                if collides {
+                    let target = dir.join(dirty);
+                    if let Ok(meta) = fs::symlink_metadata(&target) {
+                        if meta.is_dir() && !meta.file_type().is_symlink() {
+                            let _ = tokio::fs::remove_dir_all(&target).await;
+                        } else {
+                            let _ = tokio::fs::remove_file(&target).await;
+                        }
+                    }
+                }
+            }
+            self.run_git(
+                &dir,
+                &[],
+                &["checkout", "-f", "-B", &branch, &req.target_commit_sha],
+            )
+            .await?;
+            self.run_git(&dir, &[], &["reset", "--hard", &req.target_commit_sha])
+                .await?;
+        } else {
+            // Control `.taskflow/context.json` is authoritative on file sync if it was only locally touched.
+            if dirty_paths.contains(".taskflow/context.json") {
+                let _ = self
+                    .run_git(&dir, &[], &["checkout", "--", ".taskflow/context.json"])
+                    .await;
+            }
+            if self
+                .run_git(&dir, &[], &["merge", "--ff-only", &req.target_commit_sha])
+                .await
+                .is_err()
+            {
+                let remaining_dirty = self
+                    .run_git_raw(&dir, &[], &["status", "--porcelain", "-uall", "-z"])
+                    .await
+                    .map(|r| Self::parse_porcelain_dirty_paths(&r))
+                    .unwrap_or_default();
+                if !remaining_dirty.is_empty() {
+                    return Err(TaskFlowError::Conflict(format!(
+                        "node workspace '{}' has local uncommitted changes blocking sync",
+                        safe_ws_id
+                    )));
+                }
+                // No local dirty files, e.g. branch head reset after offline mutation; move cleanly to target commit.
+                self.run_git(
+                    &dir,
+                    &[],
+                    &["checkout", "-B", &branch, &req.target_commit_sha],
+                )
+                .await?;
+            }
+        }
+
+        Self::ensure_workspace_layout(&dir).await?;
+        let synced_sha = self
+            .read_head_sha(&dir)
+            .await
+            .unwrap_or_else(|| req.target_commit_sha.clone());
+        let digest = compute_context_digest(&dir)?;
+
+        Ok(SyncWorkspaceFilesResponse {
+            workspace_id: req.workspace_id.clone(),
+            epoch: req.epoch,
+            synced_commit_sha: synced_sha,
+            context_digest_sha256: digest,
+            conflict_paths: Vec::new(),
+            conflicts: Vec::new(),
+        })
     }
 }
 

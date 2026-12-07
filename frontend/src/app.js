@@ -1008,6 +1008,57 @@ function renderPatchDryRun() {
   }).join('');
 }
 
+function readProcessDataStoreForm(prefix, existingConfig = null) {
+  const enabled = Boolean(document.getElementById(`${prefix}-pds-enabled`)?.checked);
+  if (!enabled) {
+    return { enabled: false };
+  }
+  const url = (document.getElementById(`${prefix}-pds-url`)?.value || '').trim();
+  const baseRef = (document.getElementById(`${prefix}-pds-base-ref`)?.value || 'main').trim() || 'main';
+  const workBranch = (document.getElementById(`${prefix}-pds-branch`)?.value || '').trim() || undefined;
+  const credInput = (document.getElementById(`${prefix}-pds-cred`)?.value || '').trim();
+  const credRef = credInput || existingConfig?.credential_ref || undefined;
+  const syncPolicy = document.getElementById(`${prefix}-pds-policy`)?.value || 'AUTO_COMMIT_PUSH';
+  const diskMb = Math.max(0, Number(document.getElementById(`${prefix}-pds-disk`)?.value || 0) || 0);
+  const cloneDepthVal = Math.max(0, Number(document.getElementById(`${prefix}-pds-clone-depth`)?.value || 0) || 0);
+  const cloneDepth = cloneDepthVal > 0 ? cloneDepthVal : undefined;
+  const tags = splitCsv(document.getElementById(`${prefix}-pds-tags`)?.value);
+  return {
+    enabled: true,
+    git_repo_url: url,
+    base_ref: baseRef,
+    ...(workBranch ? { work_branch: workBranch } : {}),
+    ...(credRef ? { credential_ref: credRef } : {}),
+    sync_policy: syncPolicy,
+    required_disk_mb: diskMb,
+    ...(cloneDepth ? { clone_depth: cloneDepth } : {}),
+    storage_tags: tags,
+  };
+}
+
+function populateProcessDataStoreForm(prefix, pds) {
+  const enabled = Boolean(pds && pds.enabled);
+  const chk = document.getElementById(`${prefix}-pds-enabled`);
+  if (chk) chk.checked = enabled;
+  document.getElementById(`${prefix}-pds-fields`)?.classList.toggle('hidden', !enabled);
+  const urlEl = document.getElementById(`${prefix}-pds-url`);
+  if (urlEl) urlEl.value = pds?.git_repo_url || '';
+  const baseEl = document.getElementById(`${prefix}-pds-base-ref`);
+  if (baseEl) baseEl.value = pds?.base_ref || 'main';
+  const branchEl = document.getElementById(`${prefix}-pds-branch`);
+  if (branchEl) branchEl.value = pds?.work_branch || '';
+  const polEl = document.getElementById(`${prefix}-pds-policy`);
+  if (polEl) polEl.value = pds?.sync_policy || 'AUTO_COMMIT_PUSH';
+  const credEl = document.getElementById(`${prefix}-pds-cred`);
+  if (credEl) credEl.value = '';
+  const diskEl = document.getElementById(`${prefix}-pds-disk`);
+  if (diskEl) diskEl.value = String(pds?.required_disk_mb ?? 0);
+  const cloneEl = document.getElementById(`${prefix}-pds-clone-depth`);
+  if (cloneEl) cloneEl.value = pds?.clone_depth ? String(pds.clone_depth) : '';
+  const tagsEl = document.getElementById(`${prefix}-pds-tags`);
+  if (tagsEl) tagsEl.value = (pds?.storage_tags || []).join(',');
+}
+
 function openPatchWorkspaceModal(wsId) {
   const ws =
     state.wsDetail?.workspace?.workspace_id === wsId
@@ -1052,6 +1103,7 @@ function openPatchWorkspaceModal(wsId) {
   document.getElementById('pm-timeout-secs-wrap')?.classList.toggle('hidden', tp.policy === 'KEEP_WAITING');
   document.getElementById('pm-timeout-secs').value = String(tp.after_secs || 1800);
   document.getElementById('pm-auto-plan').checked = Boolean(ws.allow_auto_plan_mutation);
+  populateProcessDataStoreForm('pm', ws.process_data_store);
   renderPatchDryRun();
   openModal('patch-workspace-modal');
 }
@@ -1188,7 +1240,11 @@ function syncHash() {
   if (state.activeTab === 'workspace-console' && state.liveConsole?.wsId) {
     nextHash = `#/workspaces/${encodeURIComponent(state.liveConsole.wsId)}/console`;
   } else if (state.activeTab === 'workspace-files' && typeof feState !== 'undefined' && feState.wsId) {
-    nextHash = `#/workspaces/${encodeURIComponent(feState.wsId)}/files`;
+    const params = new URLSearchParams();
+    if (feState.scope === 'data') params.set('scope', 'data');
+    if (feState.selectedPath) params.set('path', feState.selectedPath);
+    const qs = params.toString();
+    nextHash = `#/workspaces/${encodeURIComponent(feState.wsId)}/files${qs ? `?${qs}` : ''}`;
   } else if (state.activeTab === 'workspaces') {
     const params = new URLSearchParams();
     const q = document.getElementById('filter-q')?.value?.trim() || '';
@@ -1246,7 +1302,12 @@ async function applyHashRoute() {
         return;
       }
       if (segs[1] && segs[2] === 'files') {
-        await openWorkspaceFilesView(segs[1], { updateHash: false });
+        const params = queryPart ? new URLSearchParams(queryPart) : null;
+        await openWorkspaceFilesView(segs[1], {
+          updateHash: false,
+          scope: params?.get('scope') || undefined,
+          path: params?.get('path') || undefined,
+        });
         return;
       }
       if (queryPart) {
@@ -1273,13 +1334,30 @@ async function applyHashRoute() {
   }
 }
 
-function switchTab(tab, { updateHash = true } = {}) {
+function switchTab(tab, opts = {}) {
+  const { updateHash = true, _confirmedDiscard = false } = opts;
   const normalized = tab === 'audit' ? 'topology' : tab;
+  if (
+    normalized !== 'workspace-files' &&
+    !_confirmedDiscard &&
+    state.activeTab === 'workspace-files' &&
+    typeof feConfirmDiscardIfDirty === 'function'
+  ) {
+    let proceeded = false;
+    feConfirmDiscardIfDirty(() => {
+      proceeded = true;
+      switchTab(tab, { ...opts, _confirmedDiscard: true });
+    });
+    if (!proceeded) return;
+  }
   state.activeTab = normalized;
   if (tab === 'audit') {
     state.topoSubView = 'migrations';
   }
   if (normalized !== 'workspace-files' && typeof feState !== 'undefined') {
+    clearTimeout(feState.searchTimer);
+    feState.searchTimer = null;
+    feState.searchLoading = false;
     feState.open = false;
     feState.fullscreen = false;
     feRevokeSvgUrl();
@@ -2551,12 +2629,22 @@ function renderWsDetail(opts = {}) {
     return `<button type="button" data-wd-filter="${esc(val)}" class="px-2.5 py-1 rounded-full border text-[11px] font-medium ${active ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'}">${label}</button>`;
   };
 
+  const pdsCfg = w.process_data_store;
+  const pdsSummary = pdsCfg?.enabled
+    ? `分支 ${w.data_repo_branch || pdsCfg.work_branch || pdsCfg.base_ref || 'main'}${w.active_data_dir ? ` · ${w.active_data_dir}` : ' · 调度后选盘恢复'}`
+    : '未启用';
+
   body.innerHTML = `
     <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 grid grid-cols-2 sm:grid-cols-4 gap-3">
       <div><div class="text-[11px] text-slate-500">当前提交</div><div class="badge-mono font-semibold truncate">${esc(w.head_commit_sha || '--')}</div></div>
       <div><div class="text-[11px] text-slate-500">上下文摘要</div><div class="badge-mono font-semibold truncate">${esc(w.context_digest_sha256 || '--')}</div></div>
       <div><div class="text-[11px] text-slate-500">资源配额</div><div class="font-semibold">${w.required_slots} 槽位 · ${w.disk_quota_mb} MB</div></div>
       <div><div class="text-[11px] text-slate-500">活跃执行项</div><div class="badge-mono font-semibold">${esc(w.active_item_id || '--')}</div></div>
+      <div class="col-span-full pt-2 border-t border-slate-200/80 grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px]">
+        <div class="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">工作目录 (work_dir)</div><div class="badge-mono font-semibold text-slate-800 truncate">workspaces/${esc(w.work_dir || w.workspace_id)}</div></div>
+        <div class="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">临时目录 (tmp/)</div><div class="badge-mono text-slate-700 truncate">tmp/ (仅本机，不迁移)</div></div>
+        <div class="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">中间数据目录 (data_dir)</div><div class="badge-mono text-cyan-900 truncate" title="${esc(pdsSummary)}">${esc(pdsSummary)}</div></div>
+      </div>
       ${w.last_error ? `<div class="col-span-full text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5">${esc(w.last_error)}</div>` : ''}
     </div>
 
@@ -4548,6 +4636,29 @@ function renderContextDrawer() {
       ` : ''}
     </div>
 
+    ${ws ? `
+      <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
+        <div class="font-bold text-slate-800">三目录架构分配详情</div>
+        <div class="grid grid-cols-1 gap-2 text-[11px]">
+          <div class="p-2 rounded-lg bg-white border border-slate-200">
+            <div class="font-semibold text-slate-900">1. 工作目录 (TASKFLOW_WORKSPACE_DIR · 可在线编辑)</div>
+            <div class="badge-mono text-slate-600 mt-0.5 break-all">workspaces/${esc(ws.work_dir || ws.workspace_id)} · 交付目录 artifacts/ · 跨节点检查点迁移</div>
+          </div>
+          <div class="p-2 rounded-lg bg-white border border-slate-200">
+            <div class="font-semibold text-slate-900">2. 临时目录 (TASKFLOW_TMP_DIR · 不迁移)</div>
+            <div class="badge-mono text-slate-600 mt-0.5 break-all">workspaces/${esc(ws.work_dir || ws.workspace_id)}/tmp · 节点本地隔离</div>
+          </div>
+          <div class="p-2 rounded-lg bg-white border border-slate-200">
+            <div class="font-semibold text-slate-900">3. 中间数据目录 (TASKFLOW_DATA_DIR · 独立 Git · 只读)</div>
+            ${ws.process_data_store?.enabled ? `
+              <div class="badge-mono text-slate-600 mt-0.5 break-all">节点路径：${esc(ws.active_data_dir || '调度后分配 (data_roots)')}</div>
+              <div class="badge-mono text-slate-500 mt-0.5 break-all">远端仓库：${esc(ws.process_data_store.git_repo_url)} · 分支 ${esc(ws.data_repo_branch || ws.process_data_store.work_branch || ws.process_data_store.base_ref)} · 提交 ${esc((ws.data_repo_head_sha || '--').slice(0, 10))}</div>
+            ` : '<div class="text-slate-400 mt-0.5">未启用独立中间数据目录</div>'}
+          </div>
+        </div>
+      </div>
+    ` : ''}
+
     <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
       <div class="flex items-center justify-between gap-2">
         <span class="font-bold text-slate-800">工作区权威上下文 (.taskflow/context.json)</span>
@@ -4853,6 +4964,7 @@ function renderTopology() {
           ${primaryIp ? `<span class="badge-mono px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-700">${esc(primaryIp)}</span>` : ''}
           ${currentVer ? `<span class="badge-mono px-2 py-0.5 rounded bg-white border ${upd?.update_available ? 'border-amber-300 text-amber-700 bg-amber-50' : 'border-slate-200 text-slate-500'}">v${esc(currentVer)}${upd?.update_available && latestVersion ? ` -> v${esc(latestVersion)}` : ''}</span>` : ''}
           ${hostingBadgeHtml(hostingMode)}
+          ${Array.isArray(hi.data_roots) && hi.data_roots.length ? `<span class="px-2 py-0.5 rounded bg-cyan-50 border border-cyan-200 text-cyan-800">${hi.data_roots.length} 个数据盘根</span>` : ''}
           <span class="px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-600">托管：运行 ${busyCnt} · 空闲 ${idleCnt}</span>
         </div>
 
@@ -5046,6 +5158,36 @@ function renderHostDrawer(nodeId) {
           </div>
         </div>
       ` : ''}
+      ${Array.isArray(hi.data_roots) && hi.data_roots.length > 0 ? `
+        <div class="pt-2 border-t border-slate-200/80 space-y-1.5">
+          <div class="text-[11px] text-slate-500 font-medium">数据存储根目录池 data_roots (${hi.data_roots.length} 个根目录)</div>
+          <div class="space-y-1.5">
+            ${hi.data_roots.map(r => {
+              const usedMb = Math.max(0, (r.total_mb || 0) - (r.available_mb || 0));
+              const pct = r.total_mb > 0 ? Math.min(100, Math.round((usedMb / r.total_mb) * 100)) : 0;
+              return `
+                <div class="p-2 rounded-lg bg-white border border-slate-200 space-y-1">
+                  <div class="flex items-center justify-between gap-2 text-[11px]">
+                    <div class="flex items-center gap-1.5 min-w-0">
+                      <span class="badge-mono font-semibold text-slate-900 truncate">${esc(r.path)}</span>
+                      ${r.mount_point ? `<span class="badge-mono text-[10px] text-slate-500 shrink-0">(${esc(r.mount_point)})</span>` : ''}
+                      <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-mono">优先级 ${r.priority}</span>
+                      <span class="px-1.5 py-0.5 rounded border text-[10px] font-semibold ${r.writable ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-rose-50 text-rose-700 border-rose-200'}">${r.writable ? '可写' : '不可写'}</span>
+                    </div>
+                    <span class="badge-mono text-slate-700 shrink-0">可用 ${esc(formatDiskMb(r.available_mb))} / ${esc(formatDiskMb(r.total_mb))} · 托管 ${r.active_workspace_count || 0}</span>
+                  </div>
+                  <div class="w-full h-1.5 bg-slate-200 rounded-full"><div class="h-full ${diskBarColor(pct)} rounded-full" style="width:${pct}%"></div></div>
+                  ${Array.isArray(r.tags) && r.tags.length ? `<div class="flex flex-wrap gap-1">${r.tags.map(t => `<span class="px-1.5 py-0.5 rounded bg-cyan-50 text-cyan-800 border border-cyan-200 text-[10px] font-mono">${esc(t)}</span>`).join('')}</div>` : ''}
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      ` : `
+        <div class="pt-2 border-t border-slate-200/80 text-[11px] text-slate-500">
+          未配置专用 <code class="font-mono">data_roots</code> 存储池：若托管启用中间数据目录的工作区，将自动回落至节点默认数据根目录 <code class="font-mono">&lt;workspace_root&gt;/.workdata</code>。
+        </div>
+      `}
     </div>
 
     <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
@@ -5400,6 +5542,7 @@ function renderMigrations() {
             ${m.sealed_commit_sha ? `<button type="button" data-action="copy-text" data-copy="${esc(m.sealed_commit_sha)}" class="hover:text-indigo-700 hover:underline" title="复制完整 Commit SHA">${esc(shaShort)}</button>` : '<span>--</span>'}
             <span>· ${esc(digestShort)}</span>
           </div>
+          ${m.sealed_data_commit_sha ? `<div class="text-[10px] text-cyan-700 mt-0.5" title="过程数据封存提交">数据:${esc(m.sealed_data_branch || '')}@${esc(m.sealed_data_commit_sha.slice(0, 8))}</div>` : ''}
         </td>
         <td class="py-2.5 px-4 text-slate-600">
           <div>${esc(m.reason || '-')}</div>
@@ -5912,6 +6055,14 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
   const pmWorkDirVal = document.getElementById('pm-work-dir')?.disabled
     ? undefined
     : (document.getElementById('pm-work-dir')?.value.trim() || undefined);
+  const prevWs =
+    state.allWorkspaces.find(x => x.workspace_id === wsId) ||
+    state.workspaces.find(x => x.workspace_id === wsId);
+  const pdsPayload = readProcessDataStoreForm('pm', prevWs?.process_data_store);
+  if (pdsPayload.enabled && !pdsPayload.git_repo_url) {
+    toast('启用中间数据目录时请填写远端 Git 仓库地址', true);
+    return;
+  }
   try {
     await api.patchWorkspace(wsId, {
       name: document.getElementById('pm-name')?.value.trim(),
@@ -5922,11 +6073,15 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
       retention_policy: retentionPolicy,
       default_input_timeout: timeoutPolicy,
       allow_auto_plan_mutation: Boolean(document.getElementById('pm-auto-plan')?.checked),
+      process_data_store: pdsPayload,
     });
     closeModal('patch-workspace-modal');
     toast(`已更新 ${wsId} 配置`);
     if (state.openWsId === wsId) await openWsDetail(wsId);
     await refreshData();
+    if (feState.open && feState.wsId === wsId) {
+      await loadWorkspaceFilesTree({ preservePath: true });
+    }
   } catch (err) {
     toast(err.message, true);
   }
@@ -6899,6 +7054,11 @@ document.getElementById('new-workspace-form')?.addEventListener('submit', async 
   const seedFiles = !isExt
     ? state.cwSeedFiles.map(f => ({ path: f.targetPath, content: f.content }))
     : [];
+  const pdsCreate = readProcessDataStoreForm('cw');
+  if (pdsCreate.enabled && !pdsCreate.git_repo_url) {
+    toast('启用中间数据目录时请填写远端 Git 仓库地址', true);
+    return;
+  }
 
   state.cwSubmitting = true;
   if (submitBtn) {
@@ -6925,6 +7085,7 @@ document.getElementById('new-workspace-form')?.addEventListener('submit', async 
         disk_quota_mb: diskQuotaMb,
         affinity_tags: affinityTags,
         ...(seedFiles.length ? { seed_files: seedFiles } : {}),
+        ...(pdsCreate.enabled ? { process_data_store: pdsCreate } : {}),
         assigned_node_id: null,
       },
       reqId
@@ -6975,6 +7136,7 @@ document.getElementById('new-workspace-form')?.addEventListener('submit', async 
     state.cwLastExtract = '';
     setCwGitSource('BUILTIN_MANAGED');
     document.getElementById('cw-timeout-secs-wrap')?.classList.add('hidden');
+    document.getElementById('cw-pds-fields')?.classList.add('hidden');
     renderCwMdList();
     closeModal('create-workspace-modal');
     if (followUpErr) {
@@ -7091,18 +7253,33 @@ window.addEventListener('DOMContentLoaded', async () => {
 });
 
 // ---------------------------------------------------------------------------
-// Workspace Read-Only File Explorer Main View
+// Workspace Dual-Scope File Explorer Main View
 // ---------------------------------------------------------------------------
+
+const DATA_POLICY_LABELS = {
+  AUTO_COMMIT_PUSH: '自动提交并推送',
+  REQUIRE_CLEAN_AND_PUSH: '需干净工作树并推送',
+  MANUAL_PUSH_ONLY: '仅手动推送',
+};
 
 const feState = {
   open: false,
   wsId: null,
+  scope: 'workspace', // 'workspace' | 'data'
   requestedSource: 'auto', // 'auto' | 'live' | 'git'
   showHidden: false,
+  hideIgnored: false,
   autoRefresh: false,
   autoRefreshTimer: null,
   search: '',
-  expanded: new Set(['', 'artifacts', 'tmp', 'src', 'docs']),
+  searchResults: null,
+  searchTruncated: false,
+  searchLoading: false,
+  searchSeq: 0,
+  searchTimer: null,
+  expanded: new Set(['']),
+  dirCache: {}, // dirPath -> { entries, total, hasMore, nextOffset, loading, error }
+  entryMeta: {}, // relPath -> WorkspaceFileEntry
   selectedPath: '',
   mdViewMode: 'rendered',
   jsonViewMode: 'pretty',
@@ -7115,12 +7292,21 @@ const feState = {
   treeLoading: false,
   treeError: null,
   treeData: null,
-  treeRoot: null,
   treeSeq: 0,
   contentLoading: false,
   contentError: null,
   contentData: null,
   contentSeq: 0,
+  editing: false,
+  editPath: '',
+  editDraft: '',
+  editOriginal: '',
+  editBaseSha256: null,
+  editMdSplit: true,
+  editSaving: false,
+  conflictData: null,
+  fileOpMode: null,
+  fileOpTargetPath: '',
   svgObjectUrl: null,
   imgObjectUrl: null,
   lastSwitcherSig: '',
@@ -7128,9 +7314,52 @@ const feState = {
 };
 
 function feEffectiveRequestSource() {
+  if (feState.scope === 'data') return 'live';
   if (feState.treeData?.source === 'AGENT_LIVE') return 'live';
   if (feState.treeData?.source === 'CONTROL_GIT_SNAPSHOT') return 'git';
   return feState.requestedSource || 'auto';
+}
+
+function feCurrentWorkspace() {
+  return (
+    state.allWorkspaces.find(x => x.workspace_id === feState.wsId) ||
+    state.workspaces.find(x => x.workspace_id === feState.wsId) ||
+    null
+  );
+}
+
+function feIsProtectedPath(relPath) {
+  const clean = String(relPath || '').replace(/^\/+/, '').replace(/\/+$/, '');
+  if (!clean) return true;
+  const firstLower = clean.split('/')[0].toLowerCase();
+  return clean.toLowerCase() === '.gitignore' || firstLower === '.git' || firstLower === '.taskflow' || firstLower === 'tmp';
+}
+
+function feConfirmDiscardIfDirty(onProceed) {
+  if (!(feState.editing && feState.editDraft !== feState.editOriginal)) {
+    onProceed();
+    return;
+  }
+  openConfirm({
+    title: '放弃未保存的编辑？',
+    sub: '当前文件仍有未保存内容',
+    message: `文件「${feState.editPath}」有未保存的修改。继续操作将丢失这些更改。`,
+    target: feState.editPath,
+    confirmText: '放弃更改并继续',
+    danger: true,
+    onConfirm: () => {
+      feState.editing = false;
+      feState.editDraft = feState.editOriginal;
+      onProceed();
+    },
+  });
+}
+
+function feCanEditWorkspaceFiles(ws) {
+  if (feState.scope !== 'workspace') return false;
+  if (!ws) return false;
+  const isBuiltin = (ws.git_source?.source || 'BUILTIN_MANAGED') === 'BUILTIN_MANAGED';
+  return isBuiltin && ws.status !== 'MIGRATING';
 }
 
 function feRevokeSvgUrl() {
@@ -7155,8 +7384,8 @@ function feSyncAutoRefreshTimer() {
   }
   if (feState.open && feState.autoRefresh) {
     feState.autoRefreshTimer = setInterval(() => {
-      if (feState.open && feState.autoRefresh && !document.hidden) {
-        loadWorkspaceFilesTree({ preservePath: true });
+      if (feState.open && feState.autoRefresh && !document.hidden && !feState.editing && !feState.editSaving) {
+        loadWorkspaceFilesTree({ preservePath: true, isAutoRefresh: true });
       }
     }, 5000);
   }
@@ -7202,6 +7431,9 @@ function feFileIcon(node) {
 }
 
 function feZoneBadge(zone) {
+  if (zone === 'process_data') {
+    return '<span class="px-1.5 py-0.5 rounded-full border border-cyan-200 bg-cyan-50 text-cyan-800 text-[10px] font-semibold">中间数据 · 只读</span>';
+  }
   if (zone === 'artifacts') {
     return '<span class="px-1.5 py-0.5 rounded-full border border-emerald-200 bg-emerald-50 text-emerald-700 text-[10px] font-semibold">成果 · 同步</span>';
   }
@@ -7212,109 +7444,6 @@ function feZoneBadge(zone) {
     return '<span class="px-1.5 py-0.5 rounded-full border border-violet-200 bg-violet-50 text-violet-700 text-[10px] font-semibold">系统目录</span>';
   }
   return '<span class="px-1.5 py-0.5 rounded-full border border-slate-200 bg-slate-100 text-slate-700 text-[10px] font-semibold">工作区文件</span>';
-}
-
-function feBuildTreeFromEntries(entries, isLive) {
-  const root = {
-    name: '',
-    path: '',
-    isDir: true,
-    zone: 'workspace',
-    size: 0,
-    mtime: null,
-    childrenMap: {},
-    children: [],
-    fileCount: 0,
-  };
-
-  function ensureDir(dirPath, zoneHint = 'workspace', mtimeHint = null) {
-    if (!dirPath) return root;
-    const parts = dirPath.split('/');
-    let cur = root;
-    let acc = '';
-    for (let i = 0; i < parts.length; i++) {
-      acc = acc ? `${acc}/${parts[i]}` : parts[i];
-      if (!cur.childrenMap[parts[i]]) {
-        const z =
-          parts[0] === 'artifacts'
-            ? 'artifacts'
-            : parts[0] === 'tmp'
-              ? 'tmp'
-              : parts[0] === '.taskflow'
-                ? 'system'
-                : zoneHint;
-        cur.childrenMap[parts[i]] = {
-          name: parts[i],
-          path: acc,
-          isDir: true,
-          zone: z,
-          size: 0,
-          mtime: mtimeHint,
-          childrenMap: {},
-          children: [],
-          fileCount: 0,
-        };
-      }
-      cur = cur.childrenMap[parts[i]];
-    }
-    return cur;
-  }
-
-  ensureDir('artifacts', 'artifacts');
-  if (isLive) ensureDir('tmp', 'tmp');
-
-  (entries || []).forEach(entry => {
-    const cleanPath = String(entry.path || '').replace(/^\/+/, '');
-    if (!cleanPath) return;
-    if (entry.is_dir) {
-      const dirNode = ensureDir(cleanPath, entry.zone || 'workspace', entry.mtime || null);
-      if (entry.mtime && !dirNode.mtime) dirNode.mtime = entry.mtime;
-      return;
-    }
-    const parts = cleanPath.split('/');
-    const parent = ensureDir(parts.slice(0, -1).join('/'), entry.zone || 'workspace');
-    parent.childrenMap[parts[parts.length - 1]] = {
-      name: entry.name || parts[parts.length - 1],
-      path: cleanPath,
-      isDir: false,
-      zone: entry.zone || 'workspace',
-      size: Number(entry.size_bytes || 0),
-      mtime: entry.mtime || null,
-      hidden: Boolean(entry.hidden),
-      entry,
-    };
-  });
-
-  function finalize(node) {
-    if (!node.isDir) return { size: node.size, files: 1 };
-    const vals = Object.values(node.childrenMap);
-    vals.sort((a, b) => (a.isDir !== b.isDir ? (a.isDir ? -1 : 1) : a.name.localeCompare(b.name)));
-    node.children = vals;
-    let totalSize = 0;
-    let totalFiles = 0;
-    vals.forEach(ch => {
-      const res = finalize(ch);
-      totalSize += res.size;
-      totalFiles += res.files;
-    });
-    node.size = totalSize;
-    node.fileCount = totalFiles;
-    return { size: totalSize, files: totalFiles };
-  }
-  finalize(root);
-  return root;
-}
-
-function feFindNode(tree, targetPath) {
-  if (!tree) return null;
-  if (!targetPath) return tree;
-  const parts = targetPath.split('/');
-  let cur = tree;
-  for (const p of parts) {
-    if (!cur || !cur.isDir) return null;
-    cur = cur.childrenMap[p] || null;
-  }
-  return cur;
 }
 
 function feRenderMarkdownSafe(mdText) {
@@ -7456,9 +7585,7 @@ function feRenderCodeLines(text, kind, lang) {
 
 function syncWorkspaceFilesHeaderMeta() {
   if (!feState.open || !feState.wsId) return;
-  const w =
-    state.allWorkspaces.find(x => x.workspace_id === feState.wsId) ||
-    state.workspaces.find(x => x.workspace_id === feState.wsId);
+  const w = feCurrentWorkspace();
   if (!w) return;
 
   const switcher = document.getElementById('fe-ws-switcher');
@@ -7478,11 +7605,16 @@ function syncWorkspaceFilesHeaderMeta() {
     }
   }
 
+  const isDataScope = feState.scope === 'data';
   const titleEl = document.getElementById('page-title');
   const subEl = document.getElementById('page-subtitle');
-  if (titleEl) titleEl.textContent = `工作区文件浏览 · ${w.name}`;
+  if (titleEl) {
+    titleEl.textContent = `${isDataScope ? '中间数据只读浏览' : '工作区文件管理'} · ${w.name}`;
+  }
   if (subEl) {
-    subEl.textContent = `${w.workspace_id} · workspaces/${w.work_dir || w.workspace_id} · 节点 ${w.assigned_node_id || '待调度'} · Epoch ${w.current_epoch}`;
+    subEl.textContent = isDataScope
+      ? `${w.workspace_id} · 中间数据目录 ${w.active_data_dir || '未分配'} · 节点 ${w.assigned_node_id || '待调度'}`
+      : `${w.workspace_id} · workspaces/${w.work_dir || w.workspace_id} · 节点 ${w.assigned_node_id || '待调度'} · Epoch ${w.current_epoch}`;
   }
 
   const sm = WS_STATUS_META[w.status] || { label: w.status, badge: 'bg-slate-100 text-slate-700' };
@@ -7490,6 +7622,35 @@ function syncWorkspaceFilesHeaderMeta() {
   if (stEl) {
     stEl.className = `px-2.5 py-0.5 rounded-full border text-[11px] font-semibold ${sm.badge}`;
     stEl.textContent = sm.label;
+  }
+
+  const modeBadge = document.getElementById('fe-scope-mode-badge');
+  if (modeBadge) {
+    if (isDataScope) {
+      modeBadge.className =
+        'px-2 py-0.5 rounded-full border border-cyan-200 bg-cyan-50 text-cyan-800 text-[11px] font-semibold';
+      modeBadge.textContent = '只读';
+    } else if (feCanEditWorkspaceFiles(w)) {
+      modeBadge.className =
+        'px-2 py-0.5 rounded-full border border-emerald-200 bg-emerald-50 text-emerald-700 text-[11px] font-semibold';
+      modeBadge.textContent = '可编辑';
+    } else {
+      modeBadge.className =
+        'px-2 py-0.5 rounded-full border border-slate-200 bg-slate-100 text-slate-700 text-[11px] font-semibold';
+      modeBadge.textContent = '只读';
+    }
+  }
+
+  document.querySelectorAll('#fe-scope-switch-wrap [data-fe-scope]').forEach(btn => {
+    const s = btn.getAttribute('data-fe-scope');
+    const active = s === feState.scope;
+    btn.classList.toggle('active', active);
+    btn.classList.toggle('text-slate-600', !active);
+  });
+
+  const opsBar = document.getElementById('fe-ws-ops-bar');
+  if (opsBar) {
+    opsBar.classList.toggle('hidden', !feCanEditWorkspaceFiles(w));
   }
 
   const consoleBtn = document.getElementById('fe-act-console');
@@ -7510,14 +7671,13 @@ function syncWorkspaceFilesHeaderMeta() {
     migrateBtn.textContent = w.status === 'UNBOUND' ? '派发节点' : '迁移';
   }
 
-  const upBtn = document.getElementById('fe-upload-md-btn');
-  if (upBtn) {
-    const isBuiltin = (w.git_source?.source || 'BUILTIN_MANAGED') === 'BUILTIN_MANAGED';
-    const canUpload = isBuiltin && !w.assigned_node_id && w.status !== 'MIGRATING';
-    upBtn.classList.toggle('hidden', !canUpload);
+  const relRootEl = document.getElementById('fe-rel-root');
+  if (relRootEl) {
+    relRootEl.textContent = isDataScope
+      ? `data_dir (${w.data_repo_branch || w.process_data_store?.work_branch || w.process_data_store?.base_ref || '--'})`
+      : `workspaces/${w.work_dir || w.workspace_id}`;
   }
 
-  document.getElementById('fe-rel-root').textContent = `workspaces/${w.work_dir || w.workspace_id}`;
   const metaSumEl = document.getElementById('fe-meta-summary');
   if (metaSumEl) {
     metaSumEl.innerHTML =
@@ -7525,6 +7685,60 @@ function syncWorkspaceFilesHeaderMeta() {
       `<span>Epoch ${w.current_epoch} · v${w.context_revision}</span>` +
       `<span>提交 ${esc((w.head_commit_sha || '--').slice(0, 8))}</span>` +
       (w.active_item_id ? `<span class="text-indigo-700">当前项：${esc(w.active_item_id)}</span>` : '');
+  }
+  feRenderStatusBanners(w, feState.treeData);
+}
+
+function feRenderStatusBanners(w, treeResp) {
+  if (!w) return;
+  const isDataScope = feState.scope === 'data';
+  const canLive = Boolean(treeResp?.can_live);
+
+  const syncBanner = document.getElementById('fe-sync-banner');
+  if (syncBanner) {
+    const hasPendingSync = Boolean(
+      feCanEditWorkspaceFiles(w) &&
+        w.assigned_node_id &&
+        w.head_commit_sha &&
+        w.head_commit_sha !== w.node_synced_commit_sha
+    );
+    syncBanner.classList.toggle('hidden', !hasPendingSync);
+    if (hasPendingSync) {
+      const isRunning = w.status === 'ACTIVE' || w.status === 'AWAITING_INPUT';
+      const headShort = (w.head_commit_sha || '--').slice(0, 8);
+      const nodeShort = (w.node_synced_commit_sha || '未知').slice(0, 8);
+      syncBanner.innerHTML =
+        `<div class="flex flex-wrap items-center gap-2">` +
+        `<span class="px-2 py-0.5 rounded-full bg-amber-200 text-amber-950 font-bold">待分派同步</span>` +
+        `<span>控制面提交 <code class="badge-mono font-bold">${esc(headShort)}</code> 尚未分派到节点 <b class="badge-mono">${esc(w.assigned_node_id)}</b>（节点当前：<code class="badge-mono">${esc(nodeShort)}</code>）${isRunning ? ' · 当前有任务运行中，需确认后分派' : ''}</span>` +
+        `</div>` +
+        `<button type="button" id="fe-dispatch-sync-btn" class="px-3 py-1 rounded-lg bg-amber-600 text-white font-semibold hover:bg-amber-700 shrink-0">立即分派到节点</button>`;
+    }
+  }
+
+  const dataGitBar = document.getElementById('fe-data-git-bar');
+  if (dataGitBar) {
+    const ds = treeResp?.data_repo_summary;
+    const pdsEnabled = Boolean(w.process_data_store?.enabled || ds?.enabled);
+    dataGitBar.classList.toggle('hidden', !isDataScope || !pdsEnabled);
+    if (isDataScope && pdsEnabled) {
+      const repoUrl = ds?.git_repo_url || w.process_data_store?.git_repo_url || '--';
+      const branch = ds?.branch || w.data_repo_branch || w.process_data_store?.work_branch || w.process_data_store?.base_ref || 'main';
+      const shaShort = (ds?.head_sha || w.data_repo_head_sha || '--').slice(0, 8);
+      const dirtyCnt = ds?.dirty_count ?? w.data_repo_dirty_count ?? 0;
+      const diskMb = ds?.disk_used_mb ?? w.data_disk_used_mb ?? 0;
+      const polLabel = DATA_POLICY_LABELS[ds?.sync_policy || w.process_data_store?.sync_policy] || '自动提交并推送';
+      dataGitBar.innerHTML =
+        `<div class="flex flex-wrap items-center gap-2.5 min-w-0">` +
+        `<span class="px-2 py-0.5 rounded-full bg-cyan-100 border border-cyan-300 text-cyan-900 font-bold">过程数据 Git 仓库</span>` +
+        `<span class="badge-mono truncate max-w-xs" title="${esc(repoUrl)}">${esc(repoUrl)}</span>` +
+        `<span class="badge-mono">分支 <b>${esc(branch)}</b> @ <b>${esc(shaShort)}</b></span>` +
+        `<span class="px-1.5 py-0.5 rounded ${dirtyCnt > 0 ? 'bg-amber-100 text-amber-900 border border-amber-300' : 'bg-emerald-100 text-emerald-800 border border-emerald-200'} font-semibold">${dirtyCnt > 0 ? `${dirtyCnt} 项未推送` : '工作区干净'}</span>` +
+        `<span class="badge-mono">占用 ${esc(formatDiskMb(diskMb))}</span>` +
+        `<span class="text-slate-600">${esc(polLabel)}</span>` +
+        `</div>` +
+        `<button type="button" id="fe-data-push-btn" ${canLive ? '' : 'disabled'} class="px-3 py-1 rounded-lg bg-cyan-700 text-white font-semibold hover:bg-cyan-800 disabled:opacity-40 shrink-0">立即推送远端</button>`;
+    }
   }
 }
 
@@ -7534,15 +7748,45 @@ async function openWorkspaceFilesView(wsId, opts = {}) {
   feRevokeSvgUrl();
   feState.open = true;
   feState.wsId = wsId;
-  feState.requestedSource = 'auto';
+  feState.scope = opts.scope === 'data' ? 'data' : 'workspace';
+  feState.requestedSource = feState.scope === 'data' ? 'live' : 'auto';
+  feState.hideIgnored = feState.scope === 'data';
   feState.search = '';
+  feState.searchResults = null;
+  feState.searchTruncated = false;
+  clearTimeout(feState.searchTimer);
+  feState.searchTimer = null;
+  feState.searchLoading = false;
+  feState.searchSeq++;
   feState.selectedPath = '';
   feState.largeMode = 'head';
   feState.treeData = null;
-  feState.treeRoot = null;
+  feState.dirCache = {};
+  feState.entryMeta = {};
   feState.contentData = null;
   feState.contentError = null;
-  feState.expanded = new Set(['', 'artifacts', 'tmp', 'src', 'docs']);
+  feState.editing = false;
+  feState.editPath = '';
+  feState.editDraft = '';
+  feState.editOriginal = '';
+  feState.editBaseSha256 = null;
+  feState.conflictData = null;
+  feState.expanded = new Set(['']);
+  if (opts.path) {
+    const cleanP = String(opts.path).replace(/^\/+|\/+$/g, '');
+    if (cleanP) {
+      feState.selectedPath = cleanP;
+      const parts = cleanP.split('/');
+      let acc = '';
+      for (let i = 0; i < parts.length - 1; i++) {
+        acc = acc ? `${acc}/${parts[i]}` : parts[i];
+        feState.expanded.add(acc);
+      }
+      if (feState.scope === 'workspace' && (cleanP === '.taskflow' || cleanP.startsWith('.taskflow/'))) {
+        feState.showHidden = true;
+      }
+    }
+  }
   const searchEl = document.getElementById('fe-tree-search');
   if (searchEl) searchEl.value = '';
   const autoChk = document.getElementById('fe-autorefresh-chk');
@@ -7562,11 +7806,87 @@ async function openWorkspaceFilesView(wsId, opts = {}) {
   }
 
   syncWorkspaceFilesHeaderMeta();
-  await loadWorkspaceFilesTree({ preservePath: false });
+  await loadWorkspaceFilesTree({ preservePath: Boolean(feState.selectedPath) });
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
-async function loadWorkspaceFilesTree({ preservePath = true } = {}) {
+async function feLoadDirLevel(dirPath, { append = false, renderAfter = true } = {}) {
+  if (!feState.open || !feState.wsId) return null;
+  const ctx = {
+    wsId: feState.wsId,
+    scope: feState.scope,
+    treeSeq: feState.treeSeq,
+    showHidden: feState.showHidden,
+    hideIgnored: feState.hideIgnored,
+    requestedSource: feState.requestedSource,
+  };
+  const key = dirPath || '';
+  const prev = feState.dirCache[key] || { entries: [], total: 0, hasMore: false, nextOffset: 0 };
+  const offset = append ? (prev.nextOffset || prev.entries.length || 0) : 0;
+  feState.dirCache[key] = { ...prev, loading: true, error: null };
+  if (renderAfter) renderWorkspaceFilesView();
+
+  const sameCtx = () =>
+    feState.open &&
+    feState.wsId === ctx.wsId &&
+    feState.scope === ctx.scope &&
+    feState.treeSeq === ctx.treeSeq &&
+    feState.showHidden === ctx.showHidden &&
+    feState.hideIgnored === ctx.hideIgnored &&
+    feState.requestedSource === ctx.requestedSource;
+
+  try {
+    const resp = await api.getWorkspaceFileTree(ctx.wsId, {
+      scope: ctx.scope,
+      dir: key,
+      recursive: false,
+      includeHidden: ctx.showHidden,
+      hideIgnored: ctx.hideIgnored,
+      limit: 200,
+      offset,
+      source: ctx.requestedSource,
+    });
+    if (!sameCtx()) return null;
+
+    const merged = append ? [...(prev.entries || [])] : [];
+    const seen = new Set(merged.map(e => e.path));
+    (resp.entries || []).forEach(entry => {
+      feState.entryMeta[entry.path] = entry;
+      if (!seen.has(entry.path)) {
+        seen.add(entry.path);
+        merged.push(entry);
+      }
+    });
+    feState.dirCache[key] = {
+      entries: merged,
+      total: resp.total_in_dir ?? merged.length,
+      hasMore: Boolean(resp.has_more),
+      nextOffset: resp.next_offset ?? merged.length,
+      loading: false,
+      error: null,
+    };
+    if (key === '') {
+      feState.treeData = resp;
+    }
+    return resp;
+  } catch (err) {
+    if (sameCtx()) {
+      feState.dirCache[key] = {
+        ...prev,
+        loading: false,
+        error: err.message,
+      };
+      if (renderAfter) toast(`加载目录失败：${err.message}`, true);
+    }
+    throw err;
+  } finally {
+    if (renderAfter && sameCtx()) {
+      renderWorkspaceFilesView();
+    }
+  }
+}
+
+async function loadWorkspaceFilesTree({ preservePath = true, isAutoRefresh = false } = {}) {
   if (!feState.open || !feState.wsId) return;
   const seq = ++feState.treeSeq;
   feState.treeLoading = true;
@@ -7574,36 +7894,72 @@ async function loadWorkspaceFilesTree({ preservePath = true } = {}) {
   renderWorkspaceFilesView();
 
   try {
-    const resp = await api.getWorkspaceFileTree(feState.wsId, {
-      includeHidden: feState.showHidden,
-      source: feState.requestedSource,
-    });
+    if (!preservePath) {
+      feState.dirCache = {};
+      feState.entryMeta = {};
+    } else {
+      Object.keys(feState.dirCache).forEach(k => {
+        if (k !== '' && !feState.expanded.has(k)) {
+          delete feState.dirCache[k];
+        }
+      });
+    }
+    const resp = await feLoadDirLevel('', { append: false, renderAfter: false });
     if (seq !== feState.treeSeq || !feState.open) return;
+
+    const allExpanded = Array.from(feState.expanded).filter(d => d && d !== '');
+    const expandedToReload = isAutoRefresh ? allExpanded.slice(-10) : allExpanded;
+    if (expandedToReload.length) {
+      await Promise.all(
+        expandedToReload.map(d =>
+          feLoadDirLevel(d, { append: false, renderAfter: false }).catch(() => null)
+        )
+      );
+      if (seq !== feState.treeSeq || !feState.open) return;
+    }
+
+    if (
+      preservePath &&
+      feState.selectedPath &&
+      (feState.entryMeta[feState.selectedPath]?.is_dir || feState.expanded.has(feState.selectedPath)) &&
+      !feState.dirCache[feState.selectedPath] &&
+      (feState.selectedPath !== 'tmp' || resp?.source === 'AGENT_LIVE')
+    ) {
+      await feLoadDirLevel(feState.selectedPath, { append: false, renderAfter: false }).catch(() => null);
+      if (seq !== feState.treeSeq || !feState.open) return;
+    }
 
     feState.treeLoading = false;
     feState.treeData = resp;
-    const isLive = resp.source === 'AGENT_LIVE';
-    feState.treeRoot = feBuildTreeFromEntries(resp.entries || [], isLive);
 
     if (!preservePath || !feState.selectedPath) {
-      const filesOnly = (resp.entries || []).filter(e => !e.is_dir);
-      const preferred =
-        filesOnly.find(e => e.path === 'README.md') ||
-        filesOnly.find(e => e.path.startsWith('artifacts/')) ||
-        filesOnly[0];
+      const rootEntries = feState.dirCache['']?.entries || [];
+      const filesOnly = rootEntries.filter(e => !e.is_dir);
+      const preferred = filesOnly.find(e => e.path === 'README.md') || filesOnly[0];
       feState.selectedPath = preferred ? preferred.path : '';
-    } else if (feState.selectedPath === 'tmp' && resp.source === 'CONTROL_GIT_SNAPSHOT') {
-      // Keep virtual tmp explanation card
-    } else if (!feFindNode(feState.treeRoot, feState.selectedPath)) {
-      feState.selectedPath = '';
     }
 
-    const selNode = feFindNode(feState.treeRoot, feState.selectedPath);
-    if (selNode && !selNode.isDir) {
-      await loadWorkspaceFilePreview(selNode.path, { resetLargeMode: !preservePath });
+    if (feState.search.trim()) {
+      await feRunSearch({ renderAfter: false });
+    }
+
+    const selMeta = feState.entryMeta[feState.selectedPath];
+    if (selMeta && !selMeta.is_dir && !feState.editing) {
+      await loadWorkspaceFilePreview(selMeta.path, { resetLargeMode: !preservePath });
+    } else if (feState.selectedPath && !selMeta && feState.selectedPath !== 'tmp') {
+      // Selected path might be inside a freshly created/edited nested dir: inspect preview unless it's a dir
+      if (feState.dirCache[feState.selectedPath]) {
+        feState.contentData = null;
+        feState.contentError = null;
+        renderWorkspaceFilesView();
+      } else {
+        await loadWorkspaceFilePreview(feState.selectedPath, { resetLargeMode: !preservePath });
+      }
     } else {
-      feState.contentData = null;
-      feState.contentError = null;
+      if (!feState.editing) {
+        feState.contentData = null;
+        feState.contentError = null;
+      }
       renderWorkspaceFilesView();
     }
   } catch (err) {
@@ -7615,6 +7971,54 @@ async function loadWorkspaceFilesTree({ preservePath = true } = {}) {
   }
 }
 
+async function feRunSearch({ renderAfter = true } = {}) {
+  const q = feState.search.trim();
+  const sSeq = ++feState.searchSeq;
+  const ctxWsId = feState.wsId;
+  const ctxScope = feState.scope;
+  if (!q) {
+    feState.searchResults = null;
+    feState.searchTruncated = false;
+    feState.searchLoading = false;
+    if (renderAfter) renderWorkspaceFilesView();
+    return;
+  }
+  if (feState.treeData?.source === 'UNAVAILABLE') {
+    feState.searchResults = [];
+    feState.searchTruncated = false;
+    feState.searchLoading = false;
+    if (renderAfter) renderWorkspaceFilesView();
+    return;
+  }
+  feState.searchLoading = true;
+  if (renderAfter) renderWorkspaceFilesView();
+  try {
+    const res = await api.searchWorkspaceFiles(ctxWsId, {
+      scope: ctxScope,
+      q,
+      includeHidden: feState.showHidden,
+      hideIgnored: feState.hideIgnored,
+      limit: 100,
+      source: feState.requestedSource,
+    });
+    if (sSeq !== feState.searchSeq || feState.wsId !== ctxWsId || feState.scope !== ctxScope || !feState.open) return;
+    feState.searchResults = res.entries || [];
+    feState.searchTruncated = Boolean(res.truncated);
+    (feState.searchResults || []).forEach(e => {
+      feState.entryMeta[e.path] = e;
+    });
+  } catch (err) {
+    if (sSeq !== feState.searchSeq || feState.wsId !== ctxWsId || feState.scope !== ctxScope || !feState.open) return;
+    feState.searchResults = [];
+    toast(`搜索失败：${err.message}`, true);
+  } finally {
+    if (sSeq === feState.searchSeq && feState.wsId === ctxWsId && feState.scope === ctxScope) {
+      feState.searchLoading = false;
+      if (renderAfter && feState.open) renderWorkspaceFilesView();
+    }
+  }
+}
+
 async function loadWorkspaceFilePreview(filePath, { resetLargeMode = false } = {}) {
   if (!feState.open || !feState.wsId || !filePath) return;
   if (resetLargeMode) feState.largeMode = 'head';
@@ -7622,12 +8026,14 @@ async function loadWorkspaceFilePreview(filePath, { resetLargeMode = false } = {
   feState.contentLoading = true;
   feState.contentError = null;
   feState.contentData = null;
+  feState.editing = false;
   feRevokeSvgUrl();
   renderWorkspaceFilesView();
 
   try {
     if (feDetectKind(filePath) === 'image') {
       const { blob, contentType } = await api.fetchWorkspaceFileBlob(feState.wsId, filePath, {
+        scope: feState.scope,
         source: feEffectiveRequestSource(),
       });
       if (seq !== feState.contentSeq || feState.selectedPath !== filePath || !feState.open) return;
@@ -7643,6 +8049,7 @@ async function loadWorkspaceFilePreview(filePath, { resetLargeMode = false } = {
     }
 
     const data = await api.getWorkspaceFileContent(feState.wsId, filePath, {
+      scope: feState.scope,
       mode: feState.largeMode,
       source: feEffectiveRequestSource(),
     });
@@ -7662,16 +8069,177 @@ async function loadWorkspaceFilePreview(filePath, { resetLargeMode = false } = {
   }
 }
 
+function feStartInlineEditor() {
+  const w = feCurrentWorkspace();
+  if (!feCanEditWorkspaceFiles(w) || feIsProtectedPath(feState.selectedPath)) return;
+  if (!feState.contentData || feState.contentData.is_binary || feState.contentData.truncated) return;
+  feState.editing = true;
+  feState.editPath = feState.selectedPath;
+  feState.editOriginal = feState.contentData.content || '';
+  feState.editDraft = feState.editOriginal;
+  feState.editBaseSha256 = feState.contentData.sha256 || null;
+  renderWorkspaceFilesView();
+  setTimeout(() => {
+    document.getElementById('fe-editor-textarea')?.focus();
+  }, 20);
+}
+
+async function feSaveEditedFile({ autoDispatch = true } = {}) {
+  if (!feState.editing || !feState.wsId || !feState.editPath || feState.editSaving) return;
+  const w = feCurrentWorkspace();
+  feState.editSaving = true;
+  renderWorkspaceFilesView();
+  try {
+    const resp = await api.putWorkspaceFileContent(feState.wsId, {
+      path: feState.editPath,
+      content: feState.editDraft,
+      base_sha256: feState.editBaseSha256,
+      base_commit_sha: w?.head_commit_sha || null,
+      auto_dispatch: autoDispatch,
+    });
+    feState.editing = false;
+    feState.editSaving = false;
+    feState.editOriginal = feState.editDraft;
+    if (resp.pending_sync && !resp.dispatched) {
+      feState.requestedSource = 'git';
+    }
+    toast(resp.message || '文件已保存并提交至控制面 Git', false);
+    if (Array.isArray(resp.conflicts) && resp.conflicts.length > 0) {
+      feOpenConflictModal(resp);
+    }
+    await refreshData();
+    await loadWorkspaceFilesTree({ preservePath: true });
+  } catch (err) {
+    feState.editSaving = false;
+    renderWorkspaceFilesView();
+    if (err.status === 409 && Array.isArray(err.body?.conflicts) && err.body.conflicts.length > 0) {
+      feOpenConflictModal(err.body);
+    } else if (err.status === 409) {
+      openConfirm({
+        title: '控制面文件版本已变化',
+        sub: '保存冲突 (409)',
+        message: err.message || '控制面已有新提交，是否重新加载最新内容（当前未保存草稿将丢失）？',
+        target: feState.editPath,
+        confirmText: '重新加载最新内容',
+        danger: true,
+        onConfirm: async () => {
+          feState.editing = false;
+          await refreshData();
+          await loadWorkspaceFilesTree({ preservePath: true });
+        },
+      });
+    } else {
+      toast(err.message, true);
+    }
+  }
+}
+
+function feOpenConflictModal(conflictResp) {
+  feState.conflictData = conflictResp;
+  const sub = document.getElementById('fe-conflict-sub');
+  const body = document.getElementById('fe-conflict-body');
+  if (sub) {
+    sub.textContent = conflictResp?.message || '检测到节点存在未提交修改冲突';
+  }
+  if (body) {
+    const list = conflictResp?.conflicts || [];
+    body.innerHTML =
+      list
+        .map(
+          c => `
+        <div class="rounded-xl border border-slate-200 overflow-hidden bg-white">
+          <div class="px-3.5 py-2 bg-slate-100 border-b border-slate-200 flex items-center justify-between gap-2">
+            <span class="badge-mono font-bold text-slate-900">${esc(c.path)}</span>
+            ${c.node_sha256 ? `<span class="badge-mono text-[10px] text-slate-500">节点 SHA: ${esc(c.node_sha256.slice(0, 12))}</span>` : ''}
+          </div>
+          <div class="p-3 fe-diff-grid">
+            <div>
+              <div class="text-[11px] font-semibold text-indigo-700 mb-1">控制面目标版本 (Git HEAD)</div>
+              <pre class="p-2.5 rounded-lg bg-slate-900 text-slate-100 font-mono text-[11px] overflow-auto max-h-60">${esc(c.control_content ?? '(控制面无该文件或已删除)')}</pre>
+            </div>
+            <div>
+              <div class="text-[11px] font-semibold text-amber-800 mb-1">节点本地当前版本 (未提交)</div>
+              <pre class="p-2.5 rounded-lg bg-amber-950/90 text-amber-50 font-mono text-[11px] overflow-auto max-h-60">${esc(c.node_content ?? '(节点本地不可读或二进制文件)')}</pre>
+            </div>
+          </div>
+        </div>
+      `
+        )
+        .join('') || '<div class="text-slate-500">无具体文本差异详情</div>';
+  }
+  openModal('fe-conflict-modal');
+}
+
+async function feDispatchToNode({ forceOverwrite = false } = {}) {
+  if (!feState.wsId) return;
+  const syncBtn = document.getElementById('fe-dispatch-sync-btn');
+  const forceBtn = document.getElementById('fe-conflict-force-btn');
+  if (syncBtn) syncBtn.disabled = true;
+  if (forceBtn) forceBtn.disabled = true;
+  try {
+    const resp = await api.dispatchWorkspaceFiles(feState.wsId, {
+      force_overwrite: forceOverwrite,
+      changed_paths: [],
+    });
+    if (forceOverwrite) closeModal('fe-conflict-modal');
+    toast(resp.message || '已同步至工作节点');
+    await refreshData();
+    await loadWorkspaceFilesTree({ preservePath: true });
+  } catch (err) {
+    if (err.status === 409 && err.body?.conflicts) {
+      feOpenConflictModal(err.body);
+    } else {
+      toast(err.message, true);
+    }
+  } finally {
+    if (syncBtn) syncBtn.disabled = false;
+    if (forceBtn) forceBtn.disabled = false;
+  }
+}
+
+function feOpenFileOpModal(mode, targetPath = '') {
+  feState.fileOpMode = mode;
+  feState.fileOpTargetPath = targetPath;
+  const titleEl = document.getElementById('fe-file-op-title');
+  const fromWrap = document.getElementById('fe-file-op-from-wrap');
+  const fromEl = document.getElementById('fe-file-op-from');
+  const labelEl = document.getElementById('fe-file-op-label');
+  const inputEl = document.getElementById('fe-file-op-input');
+  const curDirPrefix =
+    feState.selectedPath && feState.entryMeta[feState.selectedPath]?.is_dir && !feIsProtectedPath(feState.selectedPath)
+      ? `${feState.selectedPath}/`
+      : '';
+  if (mode === 'new-file') {
+    if (titleEl) titleEl.textContent = '新建工作区文件';
+    if (fromWrap) fromWrap.classList.add('hidden');
+    if (labelEl) labelEl.textContent = '新文件相对路径';
+    if (inputEl) inputEl.value = `${curDirPrefix}notes.md`;
+  } else if (mode === 'new-dir') {
+    if (titleEl) titleEl.textContent = '新建工作区目录';
+    if (fromWrap) fromWrap.classList.add('hidden');
+    if (labelEl) labelEl.textContent = '新目录相对路径';
+    if (inputEl) inputEl.value = `${curDirPrefix || 'docs/'}new-folder`;
+  } else if (mode === 'rename') {
+    if (titleEl) titleEl.textContent = '重命名 / 移动工作区路径';
+    if (fromWrap) fromWrap.classList.remove('hidden');
+    if (fromEl) fromEl.textContent = targetPath;
+    if (labelEl) labelEl.textContent = '目标相对路径';
+    if (inputEl) inputEl.value = targetPath;
+  }
+  openModal('fe-file-op-modal');
+  setTimeout(() => inputEl?.focus(), 30);
+}
+
 function renderWorkspaceFilesView() {
   if (!feState.open || !feState.wsId) return;
   syncWorkspaceFilesHeaderMeta();
 
-  const w =
-    state.allWorkspaces.find(x => x.workspace_id === feState.wsId) ||
-    state.workspaces.find(x => x.workspace_id === feState.wsId) || {
-      workspace_id: feState.wsId,
-      work_dir: feState.wsId,
-    };
+  const w = feCurrentWorkspace() || {
+    workspace_id: feState.wsId,
+    work_dir: feState.wsId,
+  };
+  const isDataScope = feState.scope === 'data';
+  const canEditWs = feCanEditWorkspaceFiles(w);
 
   const card = document.getElementById('fe-main-card');
   if (card) {
@@ -7687,6 +8255,7 @@ function renderWorkspaceFilesView() {
 
   const treeResp = feState.treeData;
   const isLive = treeResp?.source === 'AGENT_LIVE';
+  const isUnavailable = treeResp?.source === 'UNAVAILABLE';
   const canLive = Boolean(treeResp?.can_live);
 
   const sbEl = document.getElementById('fe-source-badge');
@@ -7694,6 +8263,9 @@ function renderWorkspaceFilesView() {
     if (!treeResp) {
       sbEl.className = 'px-2 py-0.5 rounded-full border border-slate-200 bg-slate-50 text-slate-600 text-[11px] font-semibold';
       sbEl.textContent = '加载数据源...';
+    } else if (isUnavailable) {
+      sbEl.className = 'px-2 py-0.5 rounded-full border border-amber-200 bg-amber-50 text-amber-800 text-[11px] font-semibold';
+      sbEl.textContent = '节点离线 (仅远端 Git)';
     } else if (isLive) {
       sbEl.className = 'px-2 py-0.5 rounded-full border border-emerald-200 bg-emerald-50 text-emerald-700 text-[11px] font-semibold';
       sbEl.textContent = '节点实时磁盘';
@@ -7704,11 +8276,12 @@ function renderWorkspaceFilesView() {
     }
   }
 
-  document.getElementById('fe-abs-root').textContent = treeResp?.root_display_path || '--';
+  document.getElementById('fe-abs-root').textContent =
+    treeResp?.root_display_path || (isDataScope ? (w.active_data_dir || '--') : '--');
 
   const swWrap = document.getElementById('fe-source-switch-wrap');
   if (swWrap) {
-    swWrap.classList.toggle('hidden', !canLive);
+    swWrap.classList.toggle('hidden', isDataScope || !canLive);
     swWrap.querySelectorAll('[data-fe-source]').forEach(btn => {
       const m = btn.getAttribute('data-fe-source');
       const active = (m === 'live' && isLive) || (m === 'git' && !isLive);
@@ -7718,52 +8291,60 @@ function renderWorkspaceFilesView() {
   }
   const hiddenChk = document.getElementById('fe-hidden-chk');
   if (hiddenChk) hiddenChk.checked = feState.showHidden;
+  const ignoreWrap = document.getElementById('fe-hide-ignored-wrap');
+  if (ignoreWrap) ignoreWrap.classList.toggle('hidden', !isDataScope);
+  const ignoreChk = document.getElementById('fe-hide-ignored-chk');
+  if (ignoreChk) ignoreChk.checked = feState.hideIgnored;
+  const clearSearchBtn = document.getElementById('fe-search-clear-btn');
+  if (clearSearchBtn) clearSearchBtn.classList.toggle('hidden', !feState.search);
 
   const banner = document.getElementById('fe-source-banner');
   if (banner) {
     if (feState.treeLoading && !treeResp) {
       banner.className = 'px-4 py-2 border-b border-slate-200 bg-slate-50 text-slate-600 text-[11px] flex items-center justify-between gap-2 shrink-0';
-      banner.innerHTML = '<span>正在加载工作区目录树...</span>';
+      banner.innerHTML = `<span>正在加载${isDataScope ? '中间数据' : '工作区'}目录...</span>`;
+    } else if (isUnavailable) {
+      banner.className = 'px-4 py-2 border-b border-amber-200 bg-amber-50 text-amber-900 text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0';
+      banner.innerHTML = `<span>${esc(treeResp.notice || '承载节点不在线，中间数据目录暂不可实时浏览')}</span><span class="badge-mono">只读 · 远端恢复可用</span>`;
     } else if (isLive) {
-      banner.className = 'px-4 py-2 border-b border-emerald-200 bg-emerald-50/70 text-emerald-900 text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0';
-      banner.innerHTML = `<span>${esc(treeResp.notice || '实时读取节点工作目录')}</span><span class="badge-mono">实时读取 · /api/v1/workspaces/${esc(feState.wsId)}/files/*</span>`;
+      banner.className = `px-4 py-2 border-b ${isDataScope ? 'border-cyan-200 bg-cyan-50/70 text-cyan-950' : 'border-emerald-200 bg-emerald-50/70 text-emerald-900'} text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0`;
+      banner.innerHTML = `<span>${esc(treeResp.notice || '实时读取节点目录')}</span><span class="badge-mono">${isDataScope ? '过程数据只读' : '在线可编辑 · 控制面分派'}</span>`;
     } else if (treeResp) {
       const shaShort = (treeResp.commit_sha || '--').slice(0, 8);
       banner.className = 'px-4 py-2 border-b border-amber-200 bg-amber-50 text-amber-900 text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0';
-      banner.innerHTML = `<span>${esc(treeResp.notice || '检查点只读快照')}</span><span class="badge-mono">提交：${esc(shaShort)}</span>`;
+      banner.innerHTML = `<span>${esc(treeResp.notice || '检查点快照')}</span><span class="badge-mono">提交：${esc(shaShort)}</span>`;
     }
   }
 
-  const entries = treeResp?.entries || [];
-  const artCnt = entries.filter(e => !e.is_dir && e.zone === 'artifacts').length;
-  const tmpCnt = entries.filter(e => !e.is_dir && e.zone === 'tmp').length;
-  const sysCnt = entries.filter(e => !e.is_dir && e.zone === 'system').length;
-  const jumpItems = [
-    { path: '', label: '根目录' },
-    { path: 'artifacts', label: `artifacts/ 成果文件 (${artCnt})` },
-    {
-      path: 'tmp',
-      label: `tmp/ 临时文件 (${isLive ? tmpCnt : '仅在线'})`,
-      dashed: !isLive,
-    },
-    {
-      path: '.taskflow',
-      label: `.taskflow/ 上下文 (${feState.showHidden ? sysCnt : '点击显示'})`,
-    },
-  ];
-  document.getElementById('fe-jump-bar').innerHTML = jumpItems
-    .map(j => {
-      const active =
-        feState.selectedPath === j.path ||
-        (j.path && feState.selectedPath.startsWith(`${j.path}/`));
-      const cls = active
-        ? 'border-indigo-300 bg-indigo-50 text-indigo-700'
-        : j.dashed
-          ? 'border-dashed border-slate-300 bg-slate-100 text-slate-500'
-          : 'border-slate-200 bg-white text-slate-700 hover:border-indigo-300';
-      return `<button type="button" data-fe-jump="${esc(j.path)}" class="px-2.5 py-1 rounded-full border font-semibold ${cls}">${esc(j.label)}</button>`;
-    })
-    .join('');
+  const rootCache = feState.dirCache[''] || { entries: [] };
+  const jumpEl = document.getElementById('fe-jump-bar');
+  if (jumpEl) {
+    if (isDataScope) {
+      jumpEl.innerHTML =
+        `<button type="button" data-fe-jump="" class="px-2.5 py-1 rounded-full border font-semibold ${!feState.selectedPath ? 'border-cyan-400 bg-cyan-50 text-cyan-900' : 'border-slate-200 bg-white text-slate-700'}">过程数据根目录</button>` +
+        `<span class="text-[11px] text-slate-500">已默认过滤 .git / 忽略构建目录（只读查看）</span>`;
+    } else {
+      const jumpItems = [
+        { path: '', label: '根目录' },
+        { path: 'artifacts', label: 'artifacts/ 成果目录' },
+        { path: 'tmp', label: `tmp/ 临时目录 (${isLive ? '实时' : '仅在线'})`, dashed: !isLive },
+        { path: '.taskflow', label: '.taskflow/ 上下文' },
+      ];
+      jumpEl.innerHTML = jumpItems
+        .map(j => {
+          const active =
+            feState.selectedPath === j.path ||
+            (j.path && feState.selectedPath.startsWith(`${j.path}/`));
+          const cls = active
+            ? 'border-indigo-300 bg-indigo-50 text-indigo-700'
+            : j.dashed
+              ? 'border-dashed border-slate-300 bg-slate-100 text-slate-500'
+              : 'border-slate-200 bg-white text-slate-700 hover:border-indigo-300';
+          return `<button type="button" data-fe-jump="${esc(j.path)}" class="px-2.5 py-1 rounded-full border font-semibold ${cls}">${esc(j.label)}</button>`;
+        })
+        .join('');
+    }
+  }
 
   const treeScroll = document.getElementById('fe-tree-scroll');
   const treeFooter = document.getElementById('fe-tree-footer');
@@ -7772,30 +8353,51 @@ function renderWorkspaceFilesView() {
   if (feState.treeError) {
     treeScroll.innerHTML = `<div class="p-4 text-rose-700 bg-rose-50 border border-rose-200 rounded-xl m-1">${esc(feState.treeError)}</div>`;
     treeFooter.innerHTML = '<span>加载失败</span>';
-    contentEl.innerHTML = `<div class="p-6 rounded-2xl border border-rose-200 bg-rose-50 text-rose-800 space-y-2"><div class="font-bold">无法加载工作区目录树</div><div>${esc(feState.treeError)}</div><button type="button" id="fe-retry-tree-btn" class="px-3 py-1 rounded-lg bg-rose-600 text-white font-semibold">重试</button></div>`;
-    return;
-  }
-  if (!feState.treeRoot) {
-    treeScroll.innerHTML = '<div class="py-8 text-center text-slate-400">正在加载目录树...</div>';
-    contentEl.innerHTML = '<div class="py-10 text-center text-slate-400">正在同步工作区目录结构...</div>';
+    contentEl.innerHTML = `<div class="p-6 rounded-2xl border border-rose-200 bg-rose-50 text-rose-800 space-y-2"><div class="font-bold">无法加载目录列表</div><div>${esc(feState.treeError)}</div><button type="button" id="fe-retry-tree-btn" class="px-3 py-1 rounded-lg bg-rose-600 text-white font-semibold">重试</button></div>`;
     return;
   }
 
-  let selectedNode = feFindNode(feState.treeRoot, feState.selectedPath);
-  if (!selectedNode && feState.selectedPath === 'tmp' && !isLive) {
-    selectedNode = { name: 'tmp', path: 'tmp', isDir: true, virtualUnavailableTmp: true, children: [] };
-  } else if (!selectedNode) {
-    feState.selectedPath = '';
-    selectedNode = feState.treeRoot;
+  if (isUnavailable) {
+    treeScroll.innerHTML = '<div class="py-8 px-3 text-center text-slate-400">节点不在线，目录树暂不可用</div>';
+    treeFooter.innerHTML = '<span>只读离线视图</span><span>--</span>';
+    const ds = treeResp?.data_repo_summary;
+    const repoUrl = ds?.git_repo_url || w.process_data_store?.git_repo_url || '--';
+    const branch = ds?.branch || w.data_repo_branch || w.process_data_store?.work_branch || w.process_data_store?.base_ref || '--';
+    const sha = ds?.head_sha || w.data_repo_head_sha || '--';
+    if (!w.process_data_store?.enabled) {
+      contentEl.innerHTML =
+        '<div class="p-8 rounded-2xl border border-slate-200 bg-slate-50 space-y-3">' +
+        '<div class="font-bold text-sm text-slate-900">当前工作区尚未启用中间数据目录</div>' +
+        '<div class="text-slate-600">启用中间数据目录并配置独立远端 Git 仓库后，节点可按 <code class="font-mono">data_roots</code> 选盘存放源码与大体积构建/验证产物，并在迁移时自动通过 Git 恢复。</div>' +
+        '<div><button type="button" id="fe-unavailable-settings-btn" class="px-3.5 py-1.5 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">前往工作区设置</button></div>' +
+        '</div>';
+      return;
+    }
+    contentEl.innerHTML =
+      '<div class="p-8 rounded-2xl border border-amber-200 bg-amber-50/70 space-y-3">' +
+      '<div class="font-bold text-sm text-amber-950">中间数据目录暂不可实时浏览</div>' +
+      `<div class="text-slate-700">${esc(treeResp?.notice || '承载节点不在线，中间数据目录暂不可实时浏览。')}</div>` +
+      `<div class="p-3.5 rounded-xl bg-white border border-amber-200 grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[11px]">` +
+      `<div><div class="text-slate-500">远端 Git 仓库</div><div class="flex items-center gap-1.5"><span class="badge-mono font-semibold text-slate-900 break-all">${esc(repoUrl)}</span>${repoUrl !== '--' ? `<button type="button" data-action="copy-text" data-copy="${esc(repoUrl)}" class="shrink-0 px-1.5 py-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[10px]">复制</button>` : ''}</div></div>` +
+      `<div><div class="text-slate-500">最近记录分支 / 提交</div><div class="flex items-center gap-1.5"><span class="badge-mono font-semibold text-slate-900">${esc(branch)} @ ${esc(sha.slice(0, 12))}</span>${sha !== '--' ? `<button type="button" data-action="copy-text" data-copy="${esc(sha)}" class="shrink-0 px-1.5 py-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[10px]">复制 SHA</button>` : ''}</div></div>` +
+      `<div><div class="text-slate-500">上次记录节点路径</div><div class="badge-mono text-slate-700 break-all">${esc(w.active_data_dir || '尚未绑定')}</div></div>` +
+      `<div><div class="text-slate-500">只读与恢复说明</div><div class="text-slate-600">过程数据体积较大且为严格只读，调度到在线节点后自动从远端 Git 克隆恢复。</div></div>` +
+      '</div>' +
+      (!w.assigned_node_id
+        ? '<div><button type="button" id="fe-unavailable-dispatch-btn" class="px-3.5 py-1.5 rounded-lg bg-amber-600 text-white font-semibold hover:bg-amber-700">派发至在线节点</button></div>'
+        : '') +
+      '</div>';
+    return;
+  }
+
+  if (!feState.dirCache[''] && feState.treeLoading) {
+    treeScroll.innerHTML = '<div class="py-8 text-center text-slate-400">正在逐级加载目录...</div>';
+    contentEl.innerHTML = '<div class="py-10 text-center text-slate-400">正在加载根目录...</div>';
+    return;
   }
 
   const q = feState.search.trim().toLowerCase();
   feState.flatRows = [];
-  const matchesFilter = n => {
-    if (!q) return true;
-    if (n.name.toLowerCase().includes(q) || n.path.toLowerCase().includes(q)) return true;
-    return n.isDir && n.children.some(matchesFilter);
-  };
   const hl = text => {
     if (!q) return esc(text);
     const idx = text.toLowerCase().indexOf(q);
@@ -7804,53 +8406,110 @@ function renderWorkspaceFilesView() {
   };
 
   const rowsHtml = [];
-  function walk(node, depth) {
-    if (node.path !== '' && !matchesFilter(node)) return;
-    if (node.path !== '') {
-      feState.flatRows.push(node);
-      const isExp = q ? true : feState.expanded.has(node.path);
-      const isSel = feState.selectedPath === node.path;
-      let tag = '';
-      if (node.isDir && depth === 0) {
-        if (node.path === 'artifacts') tag = '<span class="px-1 rounded text-[9px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">Git</span>';
-        else if (node.path === 'tmp') tag = '<span class="px-1 rounded text-[9px] font-bold bg-amber-50 text-amber-800 border border-amber-200">本地</span>';
-        else if (node.path === '.taskflow') tag = '<span class="px-1 rounded text-[9px] font-bold bg-violet-50 text-violet-700 border border-violet-200">系统</span>';
+  if (q) {
+    if (feState.searchLoading) {
+      rowsHtml.push('<div class="py-6 text-center text-slate-400">正在搜索全目录...</div>');
+    } else {
+      const results = feState.searchResults || [];
+      results.forEach(entry => {
+        feState.flatRows.push({
+          path: entry.path,
+          name: entry.name,
+          isDir: entry.is_dir,
+          zone: entry.zone,
+        });
+        const isSel = feState.selectedPath === entry.path;
+        rowsHtml.push(
+          `<div class="fe-tree-row${isSel ? ' selected' : ''}" role="treeitem" data-fe-tree="${esc(entry.path)}" data-fe-dir="${entry.is_dir ? '1' : '0'}" style="padding-left:10px;">` +
+            `<span class="w-4 text-center shrink-0">${feFileIcon({ isDir: entry.is_dir, path: entry.path })}</span>` +
+            `<span class="flex-1 min-w-0 truncate" title="${esc(entry.path)}">${hl(entry.path)}</span>` +
+            `<span class="badge-mono text-[10px] text-slate-400 shrink-0">${entry.is_dir ? '目录' : formatBytes(entry.size_bytes)}</span>` +
+            '</div>'
+        );
+      });
+      if (feState.searchTruncated) {
+        rowsHtml.push('<div class="px-3 py-2 text-[11px] text-amber-700 bg-amber-50 rounded-lg m-1">搜索结果已截断，请输入更精确关键词</div>');
       }
-      rowsHtml.push(
-        `<div class="fe-tree-row${isSel ? ' selected' : ''}" role="treeitem" data-fe-tree="${esc(node.path)}" data-fe-dir="${node.isDir ? '1' : '0'}" style="padding-left:${8 + depth * 15}px;">` +
-          `<span class="w-3.5 text-center text-[10px] text-slate-400 shrink-0" data-fe-caret="${esc(node.path)}">${node.isDir ? (isExp ? '▾' : '▸') : ''}</span>` +
-          `<span class="w-4 text-center shrink-0">${feFileIcon(node)}</span>` +
-          `<span class="flex-1 min-w-0 truncate" title="${esc(node.path)}">${hl(node.name)}</span>` +
-          tag +
-          `<span class="badge-mono text-[10px] text-slate-400 shrink-0">${node.isDir ? `${node.fileCount}项` : formatBytes(node.size)}</span>` +
-          '</div>'
-      );
     }
-    if (node.isDir && (node.path === '' || q || feState.expanded.has(node.path))) {
-      node.children.forEach(ch => walk(ch, node.path === '' ? 0 : depth + 1));
+  } else {
+    function walkDir(dirKey, depth) {
+      const cache = feState.dirCache[dirKey];
+      if (!cache) return;
+      (cache.entries || []).forEach(entry => {
+        feState.flatRows.push({
+          path: entry.path,
+          name: entry.name,
+          isDir: entry.is_dir,
+          zone: entry.zone,
+        });
+        const isExp = entry.is_dir && feState.expanded.has(entry.path);
+        const childCache = entry.is_dir ? feState.dirCache[entry.path] : null;
+        const isSel = feState.selectedPath === entry.path;
+        let tag = '';
+        if (entry.is_dir && depth === 0) {
+          if (entry.path === 'artifacts') tag = '<span class="px-1 rounded text-[9px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">Git</span>';
+          else if (entry.path === 'tmp') tag = '<span class="px-1 rounded text-[9px] font-bold bg-amber-50 text-amber-800 border border-amber-200">本地</span>';
+          else if (entry.path === '.taskflow') tag = '<span class="px-1 rounded text-[9px] font-bold bg-violet-50 text-violet-700 border border-violet-200">系统</span>';
+        }
+        if (entry.ignored) {
+          tag += '<span class="px-1 rounded text-[9px] bg-slate-100 text-slate-500 border border-slate-200">忽略</span>';
+        }
+        const caretGlyph = !entry.is_dir
+          ? ''
+          : childCache?.loading
+            ? '⋯'
+            : entry.has_children === false
+              ? '·'
+              : isExp
+                ? '▾'
+                : '▸';
+        rowsHtml.push(
+          `<div class="fe-tree-row${isSel ? ' selected' : ''}" role="treeitem" data-fe-tree="${esc(entry.path)}" data-fe-dir="${entry.is_dir ? '1' : '0'}" style="padding-left:${8 + depth * 15}px;">` +
+            `<span class="w-3.5 text-center text-[10px] text-slate-400 shrink-0" data-fe-caret="${esc(entry.path)}">${caretGlyph}</span>` +
+            `<span class="w-4 text-center shrink-0">${feFileIcon({ isDir: entry.is_dir, path: entry.path })}</span>` +
+            `<span class="flex-1 min-w-0 truncate" title="${esc(entry.path)}">${esc(entry.name)}</span>` +
+            tag +
+            `<span class="badge-mono text-[10px] text-slate-400 shrink-0">${entry.is_dir ? (childCache ? `${childCache.total}项` : '目录') : formatBytes(entry.size_bytes)}</span>` +
+            '</div>'
+        );
+        if (entry.is_dir && isExp) {
+          if (childCache?.loading && !childCache.entries?.length) {
+            rowsHtml.push(`<div class="py-1 text-[11px] text-slate-400" style="padding-left:${24 + depth * 15}px;">正在加载子目录...</div>`);
+          } else if (childCache) {
+            walkDir(entry.path, depth + 1);
+            if (childCache.hasMore) {
+              rowsHtml.push(
+                `<div class="py-1" style="padding-left:${22 + depth * 15}px;">` +
+                  `<button type="button" data-fe-load-more="${esc(entry.path)}" class="px-2 py-0.5 rounded border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 text-[10px] font-semibold">加载更多 (${childCache.entries.length}/${childCache.total})</button>` +
+                  '</div>'
+              );
+            }
+          }
+        }
+      });
+      if (dirKey === '' && cache.hasMore) {
+        rowsHtml.push(
+          `<div class="py-1.5 px-2">` +
+            `<button type="button" data-fe-load-more="" class="w-full py-1 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 text-[11px] font-semibold">加载更多根目录项 (${cache.entries.length}/${cache.total})</button>` +
+            '</div>'
+        );
+      }
     }
+    walkDir('', 0);
   }
-  walk(feState.treeRoot, 0);
+
   treeScroll.innerHTML = rowsHtml.length
     ? rowsHtml.join('')
-    : `<div class="py-8 text-center text-slate-400">没有匹配 “${esc(feState.search)}” 的文件</div>`;
+    : `<div class="py-8 text-center text-slate-400">${q ? `没有匹配 “${esc(feState.search)}” 的文件` : '当前目录为空'}</div>`;
 
-  let dirTotal = 0;
-  let fileTotal = 0;
-  (function cnt(n) {
-    if (n.isDir) {
-      if (n.path) dirTotal++;
-      n.children.forEach(cnt);
-    } else {
-      fileTotal++;
-    }
-  })(feState.treeRoot);
-  treeFooter.innerHTML =
-    `<span>${fileTotal} 文件 / ${dirTotal} 目录${treeResp?.truncated ? ' (已截断)' : ''}</span>` +
-    `<span class="badge-mono">${formatBytes(feState.treeRoot.size)}</span>`;
+  const loadedCount = Object.values(feState.dirCache).reduce((acc, c) => acc + (c.entries?.length || 0), 0);
+  treeFooter.innerHTML = q
+    ? `<span>搜索命中 ${(feState.searchResults || []).length} 项</span><span class="badge-mono">${isDataScope ? '过程数据只读' : '工作区'}</span>`
+    : `<span>当前根目录 ${rootCache.total ?? rootCache.entries.length} 项 · 已展开加载 ${loadedCount} 项</span><span class="badge-mono">${isDataScope ? '只读' : (canEditWs ? '可编辑' : '只读')}</span>`;
 
   const parts = feState.selectedPath ? feState.selectedPath.split('/') : [];
-  let crumbs = `<button type="button" data-fe-select="" class="badge-mono px-1.5 py-0.5 rounded text-indigo-700 font-semibold hover:bg-indigo-50">workspaces/${esc(w.work_dir || w.workspace_id)}</button>`;
+  const rootLabel = isDataScope ? 'data_dir' : `workspaces/${w.work_dir || w.workspace_id}`;
+  let crumbs = `<button type="button" data-fe-select="" class="badge-mono px-1.5 py-0.5 rounded text-indigo-700 font-semibold hover:bg-indigo-50">${esc(rootLabel)}</button>`;
   let acc = '';
   parts.forEach((p, i) => {
     acc = acc ? `${acc}/${p}` : p;
@@ -7862,76 +8521,123 @@ function renderWorkspaceFilesView() {
   });
   document.getElementById('fe-breadcrumbs').innerHTML = crumbs;
 
-  if (selectedNode.virtualUnavailableTmp) {
+  if (feState.selectedPath === 'tmp' && !isLive && !isDataScope) {
     contentEl.innerHTML =
       '<div class="p-8 rounded-2xl border border-slate-200 bg-slate-50 text-center space-y-2.5">' +
       '<div class="font-bold text-sm text-slate-900">tmp/ 目录在检查点快照模式下不可用</div>' +
-      `<div class="text-slate-600 max-w-lg mx-auto"><code>tmp/</code> 仅保存在计算节点本机磁盘，不随检查点提交。${canLive ? '点击下方按钮可切换至节点实时磁盘查看。' : '当前工作区未绑定在线节点，无法读取本机临时目录。'}</div>` +
+      `<div class="text-slate-600 max-w-lg mx-auto"><code>tmp/</code> 仅保存在计算节点本机磁盘，不随检查点提交或跨节点迁移。${canLive ? '点击下方按钮可切换至节点实时磁盘查看。' : '当前工作区未绑定在线节点，无法读取本机临时目录。'}</div>` +
       (canLive ? '<button type="button" id="fe-inline-to-live" class="px-3.5 py-1.5 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">切换为实时磁盘</button>' : '') +
       '</div>';
     return;
   }
 
-  if (selectedNode.isDir) {
+  const selMeta = feState.selectedPath ? feState.entryMeta[feState.selectedPath] : null;
+  const isSelectedDir = !feState.selectedPath || Boolean(selMeta?.is_dir) || Boolean(feState.dirCache[feState.selectedPath]);
+
+  if (isSelectedDir && !feState.editing) {
+    const dirKey = feState.selectedPath || '';
+    const dirCache = feState.dirCache[dirKey];
     let info = '';
-    if (selectedNode.path === 'artifacts') {
+    if (isDataScope) {
+      info = '<div class="px-3.5 py-2.5 rounded-xl border border-cyan-200 bg-cyan-50 text-cyan-950"><b>中间数据目录（严格只读）</b>：由运行节点本地选盘挂载并受独立 Git 仓库版本控制；跨节点迁移后通过远端 Git 恢复。</div>';
+    } else if (dirKey === 'artifacts') {
       info = '<div class="px-3.5 py-2.5 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-900"><b>artifacts/（默认成果目录）</b>：写入产物默认随检查点同步，离线亦可浏览下载。</div>';
-    } else if (selectedNode.path === 'tmp') {
-      info = '<div class="px-3.5 py-2.5 rounded-xl border border-amber-200 bg-amber-50 text-amber-900"><b>tmp/（节点本地临时目录）</b>：仅保存在当前节点磁盘，迁移到其他节点后会重置为空目录。</div>';
+    } else if (dirKey === 'tmp') {
+      info = '<div class="px-3.5 py-2.5 rounded-xl border border-amber-200 bg-amber-50 text-amber-900"><b>tmp/（节点本地临时目录）</b>：仅保存在当前节点磁盘，不迁移且禁止 Web 编辑。</div>';
     }
-    if (!selectedNode.children.length) {
-      contentEl.innerHTML = `${info}<div class="p-8 rounded-2xl border border-dashed border-slate-300 text-center text-slate-500">目录 <code class="badge-mono">${esc(selectedNode.path || '/')}</code> 当前为空</div>`;
+    if (!dirCache || (dirCache.loading && !dirCache.entries?.length)) {
+      contentEl.innerHTML = `${info}<div class="p-8 rounded-2xl border border-slate-200 text-center text-slate-400">正在加载目录 <code class="badge-mono">${esc(dirKey || '/')}</code> ...</div>`;
       return;
     }
-    const rows = selectedNode.children
+    const items = dirCache.entries || [];
+    if (!items.length) {
+      contentEl.innerHTML = `${info}<div class="p-8 rounded-2xl border border-dashed border-slate-300 text-center text-slate-500">目录 <code class="badge-mono">${esc(dirKey || '/')}</code> 当前为空</div>`;
+      return;
+    }
+    const rows = items
       .map(ch => {
-        const z =
-          ch.zone === 'artifacts'
-            ? '<span class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px]">成果</span>'
-            : ch.zone === 'tmp'
-              ? '<span class="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[10px]">仅本机临时</span>'
-              : ch.zone === 'system'
-                ? '<span class="px-1.5 py-0.5 rounded bg-violet-50 text-violet-700 border border-violet-200 text-[10px]">系统</span>'
-                : '<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 text-[10px]">工作区</span>';
-        const acts = ch.isDir
-          ? `<button type="button" data-fe-select="${esc(ch.path)}" class="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-[11px]">打开</button>`
-          : `<button type="button" data-fe-select="${esc(ch.path)}" class="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-[11px]">预览</button> <button type="button" data-fe-download="${esc(ch.path)}" class="px-2 py-1 rounded border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 text-[11px]">下载</button>`;
+        const z = feZoneBadge(ch.zone);
+        const editableChild = canEditWs && !feIsProtectedPath(ch.path);
+        const acts = ch.is_dir
+          ? `<button type="button" data-fe-select="${esc(ch.path)}" class="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-[11px]">打开</button>` +
+            (editableChild ? ` <button type="button" data-fe-rename="${esc(ch.path)}" class="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-[11px]">重命名</button> <button type="button" data-fe-delete="${esc(ch.path)}" data-fe-dir-flag="1" class="px-2 py-1 rounded border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 text-[11px]">删除</button>` : '')
+          : `<button type="button" data-fe-select="${esc(ch.path)}" class="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-[11px]">${editableChild ? '查看 / 编辑' : '预览'}</button> <button type="button" data-fe-download="${esc(ch.path)}" class="px-2 py-1 rounded border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 text-[11px]">下载</button>` +
+            (editableChild ? ` <button type="button" data-fe-rename="${esc(ch.path)}" class="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-[11px]">重命名</button> <button type="button" data-fe-delete="${esc(ch.path)}" data-fe-dir-flag="0" class="px-2 py-1 rounded border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 text-[11px]">删除</button>` : '');
         return (
           '<tr class="border-b border-slate-100 hover:bg-slate-50">' +
-          `<td class="py-2 px-3"><button type="button" data-fe-select="${esc(ch.path)}" class="inline-flex items-center gap-1.5 font-semibold text-slate-900 hover:text-indigo-700 hover:underline">${feFileIcon(ch)}<span class="badge-mono">${esc(ch.name)}${ch.isDir ? '/' : ''}</span></button></td>` +
+          `<td class="py-2 px-3"><button type="button" data-fe-select="${esc(ch.path)}" class="inline-flex items-center gap-1.5 font-semibold text-slate-900 hover:text-indigo-700 hover:underline">${feFileIcon({ isDir: ch.is_dir, path: ch.path })}<span class="badge-mono">${esc(ch.name)}${ch.is_dir ? '/' : ''}</span></button></td>` +
           `<td class="py-2 px-3">${z}</td>` +
-          `<td class="py-2 px-3 badge-mono text-slate-600">${ch.isDir ? `${ch.fileCount} 项 (${formatBytes(ch.size)})` : formatBytes(ch.size)}</td>` +
+          `<td class="py-2 px-3 badge-mono text-slate-600">${ch.is_dir ? '目录' : formatBytes(ch.size_bytes)}</td>` +
           `<td class="py-2 px-3 badge-mono text-slate-400">${esc(ch.mtime || '-')}</td>` +
           `<td class="py-2 px-3 text-right whitespace-nowrap">${acts}</td>` +
           '</tr>'
         );
       })
       .join('');
+    const moreBtn = dirCache.hasMore
+      ? `<div class="mt-2 flex justify-center"><button type="button" data-fe-load-more="${esc(dirKey)}" class="px-4 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-semibold">加载更多 (${items.length} / ${dirCache.total})</button></div>`
+      : '';
     contentEl.innerHTML =
       info +
-      '<div class="rounded-xl border border-slate-200 overflow-hidden"><table class="w-full text-left"><thead class="bg-slate-50 text-[11px] text-slate-600 border-b border-slate-200"><tr><th class="py-2 px-3">名称</th><th class="py-2 px-3">分区</th><th class="py-2 px-3">大小</th><th class="py-2 px-3">修改时间</th><th class="py-2 px-3 text-right">只读操作</th></tr></thead><tbody>' +
+      `<div class="rounded-xl border border-slate-200 overflow-hidden"><table class="w-full text-left"><thead class="bg-slate-50 text-[11px] text-slate-600 border-b border-slate-200"><tr><th class="py-2 px-3">名称</th><th class="py-2 px-3">分区</th><th class="py-2 px-3">大小</th><th class="py-2 px-3">修改时间</th><th class="py-2 px-3 text-right">${canEditWs ? '文件操作' : '只读操作'}</th></tr></thead><tbody>` +
       rows +
-      '</tbody></table></div>';
+      '</tbody></table></div>' +
+      moreBtn;
     return;
   }
 
-  // File Preview View
+  // File Preview / Inline Editor View
   const fData = feState.contentData;
-  const fSize = fData ? fData.size_bytes : selectedNode.size;
-  const fMtime = fData?.mtime || selectedNode.mtime || '-';
-  const fZone = fData?.zone || selectedNode.zone;
+  const fSize = fData ? fData.size_bytes : (selMeta?.size_bytes ?? 0);
+  const fMtime = fData?.mtime || selMeta?.mtime || '-';
+  const fZone = fData?.zone || selMeta?.zone || (isDataScope ? 'process_data' : 'workspace');
   const hasText = Boolean(fData && !fData.is_binary && typeof fData.content === 'string');
+  const editableFile =
+    canEditWs && !feIsProtectedPath(feState.selectedPath) && fData && !fData.is_binary && !fData.truncated;
 
   const metaCard =
     '<div class="p-3 rounded-xl border border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">' +
     '<div class="min-w-0">' +
-    `<div class="flex flex-wrap items-center gap-2">${feFileIcon(selectedNode)}<span class="badge-mono font-bold text-slate-900">${esc(selectedNode.path)}</span>${feZoneBadge(fZone)}</div>` +
-    `<div class="text-[11px] text-slate-500 mt-1">大小：<span class="badge-mono">${formatBytes(fSize)}</span> · 修改时间：<span class="badge-mono">${esc(fMtime)}</span>${fData?.mime_type ? ` · 类型：<span class="badge-mono">${esc(fData.mime_type)}</span>` : ''} · 只读</div>` +
+    `<div class="flex flex-wrap items-center gap-2">${feFileIcon({ isDir: false, path: feState.selectedPath })}<span class="badge-mono font-bold text-slate-900">${esc(feState.selectedPath)}</span>${feZoneBadge(fZone)}</div>` +
+    `<div class="text-[11px] text-slate-500 mt-1">大小：<span class="badge-mono">${formatBytes(fSize)}</span> · 修改时间：<span class="badge-mono">${esc(fMtime)}</span>${fData?.mime_type ? ` · 类型：<span class="badge-mono">${esc(fData.mime_type)}</span>` : ''} · ${isDataScope || !editableFile ? '只读' : '可在线编辑'}</div>` +
     '</div>' +
     '<div class="flex flex-wrap gap-1.5">' +
+    (editableFile && !feState.editing
+      ? '<button type="button" id="fe-start-edit-btn" class="px-3 py-1 rounded-lg bg-emerald-600 text-white font-semibold hover:bg-emerald-700">编辑文件</button>'
+      : '') +
+    (canEditWs && !feIsProtectedPath(feState.selectedPath) && !feState.editing
+      ? `<button type="button" data-fe-rename="${esc(feState.selectedPath)}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium">重命名</button><button type="button" data-fe-delete="${esc(feState.selectedPath)}" data-fe-dir-flag="0" class="px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 font-medium">删除</button>`
+      : '') +
     (hasText ? '<button type="button" id="fe-copy-content-btn" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium">复制内容</button>' : '') +
-    `<button type="button" data-fe-download="${esc(selectedNode.path)}" class="px-3 py-1 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">下载原文件</button>` +
+    `<button type="button" data-fe-download="${esc(feState.selectedPath)}" class="px-3 py-1 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">下载原文件</button>` +
     '</div></div>';
+
+  if (feState.editing && feState.editPath === feState.selectedPath) {
+    const isMd = /\.(md|markdown)$/i.test(feState.editPath);
+    const dirty = feState.editDraft !== feState.editOriginal;
+    const editorToolbar =
+      '<div class="p-2.5 rounded-xl border border-indigo-200 bg-indigo-50/70 flex flex-wrap items-center justify-between gap-2">' +
+      '<div class="flex items-center gap-2">' +
+      `<span id="fe-editor-dirty-badge" class="px-2 py-0.5 rounded-full text-[11px] font-semibold ${dirty ? 'bg-amber-100 text-amber-900 border border-amber-300' : 'bg-white text-slate-600 border border-slate-200'}">${dirty ? '● 未保存更改' : '已与控制面同步'}</span>` +
+      '<span class="text-[11px] text-slate-600">快捷键 Ctrl+S 保存</span>' +
+      (isMd
+        ? `<button type="button" id="fe-toggle-md-split" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-white text-indigo-700 font-medium">${feState.editMdSplit ? '隐藏右侧实时预览' : '开启 Markdown 分栏预览'}</button>`
+        : '') +
+      '</div>' +
+      '<div class="flex flex-wrap items-center gap-1.5">' +
+      '<button type="button" id="fe-edit-cancel-btn" class="px-3 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium">取消编辑</button>' +
+      `<button type="button" id="fe-edit-save-only-btn" ${feState.editSaving ? 'disabled' : ''} class="px-3 py-1 rounded-lg border border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50 font-semibold disabled:opacity-40">仅存控制面</button>` +
+      `<button type="button" id="fe-edit-save-btn" ${feState.editSaving ? 'disabled' : ''} class="px-3.5 py-1 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700 disabled:opacity-40">${feState.editSaving ? '提交中...' : '保存并同步 (Ctrl+S)'}</button>` +
+      '</div></div>';
+
+    const editBody =
+      isMd && feState.editMdSplit
+        ? `<div class="fe-editor-split"><textarea id="fe-editor-textarea" class="fe-editor-ta">${esc(feState.editDraft)}</textarea><div id="fe-editor-md-live" class="fe-md-view p-4 rounded-xl border border-slate-200 bg-white max-h-[540px] overflow-auto">${feRenderMarkdownSafe(feState.editDraft)}</div></div>`
+        : `<textarea id="fe-editor-textarea" class="fe-editor-ta">${esc(feState.editDraft)}</textarea>`;
+
+    contentEl.innerHTML = metaCard + editorToolbar + editBody;
+    return;
+  }
 
   if (feState.contentLoading) {
     contentEl.innerHTML = `${metaCard}<div class="p-10 rounded-xl border border-slate-200 text-center text-slate-400">正在加载文件内容...</div>`;
@@ -7947,7 +8653,7 @@ function renderWorkspaceFilesView() {
   }
 
   let bodyHtml = '';
-  const kind = feDetectKind(selectedNode.path, fData);
+  const kind = feDetectKind(feState.selectedPath, fData);
   const truncBanner = fData.truncated
     ? '<div class="px-3.5 py-2.5 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 flex flex-wrap items-center justify-between gap-2">' +
       `<span>文件体积 <b class="badge-mono">${formatBytes(fData.size_bytes)}</b> 超过在线预览上限，当前仅截取<b>${fData.mode === 'tail' ? '尾部 64 KB' : '头部 256 KB'}</b>（返回 ${formatBytes(fData.preview_bytes)}）；完整内容请点击「下载原文件」。</span>` +
@@ -7963,7 +8669,7 @@ function renderWorkspaceFilesView() {
       '<div class="font-bold text-sm text-slate-900">二进制或非文本文件不支持在线文本预览</div>' +
       `<div class="text-slate-600">类型：<code class="badge-mono">${esc(fData.mime_type)}</code> · 大小：<code class="badge-mono">${formatBytes(fData.size_bytes)}</code></div>` +
       (fData.sha256 ? `<div class="text-[11px] text-slate-500 break-all">SHA-256：<code class="badge-mono">${esc(fData.sha256)}</code></div>` : '') +
-      `<button type="button" data-fe-download="${esc(selectedNode.path)}" class="px-4 py-1.5 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">下载原文件 (${formatBytes(fData.size_bytes)})</button>` +
+      `<button type="button" data-fe-download="${esc(feState.selectedPath)}" class="px-4 py-1.5 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">下载原文件 (${formatBytes(fData.size_bytes)})</button>` +
       '</div>';
   } else if (kind === 'image' && feState.imgObjectUrl) {
     bodyHtml =
@@ -7977,7 +8683,7 @@ function renderWorkspaceFilesView() {
       '<button type="button" data-fe-zoom="20" class="px-2 py-0.5 rounded border border-slate-200 bg-white">＋</button>' +
       '</div></div>' +
       `<div class="fe-media-canvas${feState.mediaDarkBg ? ' dark-bg' : ''} p-6 min-h-[260px] flex items-center justify-center overflow-auto">` +
-      `<img src="${feState.imgObjectUrl}" alt="${esc(selectedNode.name)}" style="transform:scale(${feState.mediaZoom / 100});transform-origin:center;transition:transform 150ms ease;max-width:100%;" />` +
+      `<img src="${feState.imgObjectUrl}" alt="${esc(feState.selectedPath)}" style="transform:scale(${feState.mediaZoom / 100});transform-origin:center;transition:transform 150ms ease;max-width:100%;" />` +
       '</div></div>';
   } else if (kind === 'svg' && feState.svgObjectUrl) {
     bodyHtml =
@@ -7992,7 +8698,7 @@ function renderWorkspaceFilesView() {
       '<button type="button" data-fe-zoom="20" class="px-2 py-0.5 rounded border border-slate-200 bg-white">＋</button>' +
       '</div></div>' +
       `<div class="fe-media-canvas${feState.mediaDarkBg ? ' dark-bg' : ''} p-6 min-h-[260px] flex items-center justify-center overflow-auto">` +
-      `<img src="${feState.svgObjectUrl}" alt="${esc(selectedNode.name)}" style="transform:scale(${feState.mediaZoom / 100});transform-origin:center;transition:transform 150ms ease;max-width:100%;" />` +
+      `<img src="${feState.svgObjectUrl}" alt="${esc(feState.selectedPath)}" style="transform:scale(${feState.mediaZoom / 100});transform-origin:center;transition:transform 150ms ease;max-width:100%;" />` +
       '</div></div>';
   } else if (kind === 'markdown' && !fData.truncated) {
     const rawText = fData.content || '';
@@ -8001,7 +8707,7 @@ function renderWorkspaceFilesView() {
       '<div class="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5">' +
       `<button type="button" data-fe-md="rendered" class="seg-pill${feState.mdViewMode === 'rendered' ? ' active' : ''} px-2.5 py-1 rounded-md font-semibold">渲染预览</button>` +
       `<button type="button" data-fe-md="raw" class="seg-pill${feState.mdViewMode === 'raw' ? ' active' : ''} px-2.5 py-1 rounded-md font-semibold">Markdown 源码</button>` +
-      '</div><span class="text-[11px] text-slate-400">安全 HTML 转义渲染（只读）</span></div>';
+      `</div><span class="text-[11px] text-slate-400">安全 HTML 转义渲染${editableFile ? ' · 可点击「编辑文件」' : '（只读）'}</span></div>`;
     bodyHtml +=
       feState.mdViewMode === 'rendered'
         ? `<div class="fe-md-view p-5 rounded-xl border border-slate-200 bg-white">${feRenderMarkdownSafe(rawText)}</div>`
@@ -8023,12 +8729,12 @@ function renderWorkspaceFilesView() {
       `<div class="fe-code-lines max-h-[520px] overflow-auto py-2.5">${feRenderCodeLines(txt, 'json', 'json')}</div></div>`;
   } else {
     const txt = fData.content || '';
-    const ext = selectedNode.path.includes('.') ? selectedNode.path.split('.').pop().toUpperCase() : 'TEXT';
+    const ext = feState.selectedPath.includes('.') ? feState.selectedPath.split('.').pop().toUpperCase() : 'TEXT';
     bodyHtml =
       truncBanner +
       '<div class="rounded-xl border border-slate-200 overflow-hidden">' +
       '<div class="px-3 py-1.5 bg-slate-800 text-slate-200 flex items-center justify-between text-[11px]">' +
-      `<span>文本 / 源码只读视图 (${esc(ext)}) · ${txt.split('\n').length} 行</span>` +
+      `<span>文本 / 源码视图 (${esc(ext)}) · ${txt.split('\n').length} 行</span>` +
       `<label class="inline-flex items-center gap-1 cursor-pointer"><input type="checkbox" id="fe-code-wrap-chk" ${feState.codeWrap ? 'checked' : ''} /> 自动换行</label>` +
       `</div><div class="fe-code-lines${feState.codeWrap ? ' wrap' : ''} max-h-[520px] overflow-auto py-2.5">${feRenderCodeLines(txt, kind, ext.toLowerCase())}</div></div>`;
   }
@@ -8036,37 +8742,92 @@ function renderWorkspaceFilesView() {
   contentEl.innerHTML = metaCard + bodyHtml;
 }
 
-async function feSelectPath(path, openDir = true) {
-  let needTreeReload = false;
-  if ((path === '.taskflow' || path.startsWith('.taskflow/')) && !feState.showHidden) {
-    feState.showHidden = true;
-    needTreeReload = true;
+async function feSelectPath(path, openDir = true, _confirmedDiscard = false) {
+  if (
+    !_confirmedDiscard &&
+    feState.editing &&
+    feState.editDraft !== feState.editOriginal &&
+    path !== feState.editPath
+  ) {
+    feConfirmDiscardIfDirty(() => feSelectPath(path, openDir, true));
+    return;
   }
+
+  let needReload = false;
+  if (feState.scope === 'workspace' && (path === '.taskflow' || path.startsWith('.taskflow/')) && !feState.showHidden) {
+    feState.showHidden = true;
+    needReload = true;
+  }
+  feState.editing = false;
   feState.selectedPath = path;
+
+  if (openDir && path && feState.search.trim()) {
+    clearTimeout(feState.searchTimer);
+    feState.searchTimer = null;
+    feState.search = '';
+    feState.searchResults = null;
+    feState.searchTruncated = false;
+    feState.searchLoading = false;
+    feState.searchSeq++;
+    const searchEl = document.getElementById('fe-tree-search');
+    if (searchEl) searchEl.value = '';
+  }
+
+  if (openDir && path) {
+    feState.expanded.add(path);
+  }
+
   const parts = path ? path.split('/') : [];
   let acc = '';
   for (let i = 0; i < parts.length - 1; i++) {
     acc = acc ? `${acc}/${parts[i]}` : parts[i];
     feState.expanded.add(acc);
+    if (!feState.dirCache[acc]) {
+      await feLoadDirLevel(acc, { append: false, renderAfter: false }).catch(() => null);
+    }
   }
-  if (openDir && path) feState.expanded.add(path);
 
-  if (needTreeReload) {
+  if (!state._applyingRoute) {
+    syncHash();
+  }
+
+  if (needReload) {
     await loadWorkspaceFilesTree({ preservePath: true });
     return;
   }
-  const node = feFindNode(feState.treeRoot, path);
-  if (node && !node.isDir) {
-    await loadWorkspaceFilePreview(node.path, { resetLargeMode: true });
-  } else {
+
+  const meta = feState.entryMeta[path];
+  const isDir = !path || Boolean(meta?.is_dir) || Boolean(feState.dirCache[path]);
+  if (isDir) {
+    if (path !== 'tmp' || feState.treeData?.source === 'AGENT_LIVE') {
+      if (!feState.dirCache[path]) {
+        await feLoadDirLevel(path, { append: false, renderAfter: false }).catch(() => null);
+      }
+    }
     feState.contentData = null;
     feState.contentError = null;
     renderWorkspaceFilesView();
+  } else {
+    await loadWorkspaceFilePreview(path, { resetLargeMode: true });
   }
 }
 
+document.getElementById('cw-pds-enabled')?.addEventListener('change', e => {
+  document.getElementById('cw-pds-fields')?.classList.toggle('hidden', !e.target.checked);
+});
+document.getElementById('pm-pds-enabled')?.addEventListener('change', e => {
+  document.getElementById('pm-pds-fields')?.classList.toggle('hidden', !e.target.checked);
+});
+
 document.getElementById('fe-ws-switcher')?.addEventListener('change', e => {
-  if (e.target.value) openWorkspaceFilesView(e.target.value);
+  const nextWsId = e.target.value;
+  if (!nextWsId) return;
+  if (feState.editing && feState.editDraft !== feState.editOriginal) {
+    e.target.value = feState.wsId || '';
+    feConfirmDiscardIfDirty(() => openWorkspaceFilesView(nextWsId, { scope: feState.scope }));
+    return;
+  }
+  openWorkspaceFilesView(nextWsId, { scope: feState.scope });
 });
 document.getElementById('fe-back-to-list-btn')?.addEventListener('click', () => switchTab('workspaces'));
 document.getElementById('fe-act-detail')?.addEventListener('click', () => {
@@ -8088,12 +8849,278 @@ document.getElementById('fe-act-migrate')?.addEventListener('click', () => {
   if (feState.wsId) openMigrateDialog(feState.wsId);
 });
 
+document.getElementById('fe-file-op-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  if (!feState.wsId) return;
+  const target = (document.getElementById('fe-file-op-input')?.value || '').trim().replace(/^\/+/, '');
+  if (!target) return;
+  const w = feCurrentWorkspace();
+  const baseCommit = w?.head_commit_sha || null;
+  try {
+    let resp = null;
+    if (feState.fileOpMode === 'new-file') {
+      resp = await api.putWorkspaceFileContent(feState.wsId, {
+        path: target,
+        content: '',
+        base_commit_sha: baseCommit,
+        message: `create ${target}`,
+        auto_dispatch: true,
+      });
+      closeModal('fe-file-op-modal');
+      if (resp.pending_sync && !resp.dispatched) {
+        feState.requestedSource = 'git';
+      }
+      toast(resp.message || `已创建 ${target}`);
+      if (Array.isArray(resp.conflicts) && resp.conflicts.length > 0) {
+        feOpenConflictModal(resp);
+      }
+      await refreshData();
+      await loadWorkspaceFilesTree({ preservePath: false });
+      await feSelectPath(target, false, true);
+      feStartInlineEditor();
+      return;
+    } else if (feState.fileOpMode === 'new-dir') {
+      resp = await api.mkdirWorkspaceFile(feState.wsId, {
+        path: target,
+        auto_dispatch: true,
+      });
+      closeModal('fe-file-op-modal');
+      if (resp.pending_sync && !resp.dispatched) {
+        feState.requestedSource = 'git';
+      }
+      toast(resp.message || `已创建目录 ${target}`);
+      if (Array.isArray(resp.conflicts) && resp.conflicts.length > 0) {
+        feOpenConflictModal(resp);
+      }
+      const dirClean = target.replace(/\/+$/, '');
+      const segs = dirClean.split('/');
+      let acc = '';
+      for (const seg of segs) {
+        acc = acc ? `${acc}/${seg}` : seg;
+        feState.expanded.add(acc);
+        delete feState.dirCache[acc];
+      }
+      delete feState.dirCache[''];
+      await refreshData();
+      await loadWorkspaceFilesTree({ preservePath: true });
+      await feSelectPath(dirClean, true, true);
+      return;
+    } else if (feState.fileOpMode === 'rename') {
+      const oldPath = feState.fileOpTargetPath;
+      resp = await api.renameWorkspaceFile(feState.wsId, {
+        from_path: oldPath,
+        to_path: target,
+        base_commit_sha: baseCommit,
+        auto_dispatch: true,
+      });
+      closeModal('fe-file-op-modal');
+      if (resp.pending_sync && !resp.dispatched) {
+        feState.requestedSource = 'git';
+      }
+      toast(resp.message || `已重命名为 ${target}`);
+      if (Array.isArray(resp.conflicts) && resp.conflicts.length > 0) {
+        feOpenConflictModal(resp);
+      }
+      feState.selectedPath = target;
+      Object.keys(feState.dirCache).forEach(k => {
+        if (k === oldPath || k.startsWith(`${oldPath}/`)) {
+          delete feState.dirCache[k];
+        }
+      });
+      Array.from(feState.expanded).forEach(k => {
+        if (k === oldPath || k.startsWith(`${oldPath}/`)) {
+          feState.expanded.delete(k);
+        }
+      });
+      const tParts = target.split('/');
+      let acc = '';
+      for (let i = 0; i < tParts.length - 1; i++) {
+        acc = acc ? `${acc}/${tParts[i]}` : tParts[i];
+        feState.expanded.add(acc);
+      }
+      delete feState.dirCache[''];
+      await refreshData();
+      await loadWorkspaceFilesTree({ preservePath: true });
+      await feSelectPath(target, false, true);
+    }
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
 document.addEventListener('click', async e => {
   if (!feState.open) return;
+
+  const scopeBtn = e.target.closest('#fe-scope-switch-wrap [data-fe-scope]');
+  if (scopeBtn) {
+    const nextScope = scopeBtn.getAttribute('data-fe-scope');
+    if (nextScope && nextScope !== feState.scope) {
+      feConfirmDiscardIfDirty(async () => {
+        feState.scope = nextScope;
+        feState.requestedSource = nextScope === 'data' ? 'live' : 'auto';
+        feState.hideIgnored = nextScope === 'data';
+        feState.editing = false;
+        feState.selectedPath = '';
+        clearTimeout(feState.searchTimer);
+        feState.searchTimer = null;
+        feState.search = '';
+        feState.searchResults = null;
+        feState.searchLoading = false;
+        feState.searchSeq++;
+        feState.expanded = new Set(['']);
+        feState.dirCache = {};
+        feState.entryMeta = {};
+        const searchEl = document.getElementById('fe-tree-search');
+        if (searchEl) searchEl.value = '';
+        if (!state._applyingRoute) syncHash();
+        await loadWorkspaceFilesTree({ preservePath: false });
+      });
+    }
+    return;
+  }
+
+  if (e.target.id === 'fe-new-file-btn') {
+    feOpenFileOpModal('new-file');
+    return;
+  }
+  if (e.target.id === 'fe-new-dir-btn') {
+    feOpenFileOpModal('new-dir');
+    return;
+  }
+  if (e.target.id === 'fe-dispatch-sync-btn') {
+    await feDispatchToNode({ forceOverwrite: false });
+    return;
+  }
+  if (e.target.id === 'fe-conflict-force-btn') {
+    await feDispatchToNode({ forceOverwrite: true });
+    return;
+  }
+  if (e.target.id === 'fe-conflict-reload-btn') {
+    closeModal('fe-conflict-modal');
+    await refreshData();
+    await loadWorkspaceFilesTree({ preservePath: true });
+    return;
+  }
+  if (e.target.id === 'fe-search-clear-btn') {
+    clearTimeout(feState.searchTimer);
+    feState.searchTimer = null;
+    feState.search = '';
+    feState.searchResults = null;
+    feState.searchTruncated = false;
+    feState.searchLoading = false;
+    feState.searchSeq++;
+    const searchEl = document.getElementById('fe-tree-search');
+    if (searchEl) searchEl.value = '';
+    renderWorkspaceFilesView();
+    return;
+  }
+  if (e.target.id === 'fe-unavailable-settings-btn') {
+    if (feState.wsId) openPatchWorkspaceModal(feState.wsId);
+    return;
+  }
+  if (e.target.id === 'fe-unavailable-dispatch-btn') {
+    if (feState.wsId) openMigrateDialog(feState.wsId);
+    return;
+  }
+  if (e.target.id === 'fe-data-push-btn') {
+    try {
+      const btn = e.target;
+      btn.disabled = true;
+      const res = await api.pushWorkspaceDataRepo(feState.wsId, {});
+      if (res.pushed_changes === false) {
+        toast(`无新增变更，远端分支 ${res.data_repo_branch} (${(res.head_commit_sha || '').slice(0, 8)}) 已是最新`);
+      } else {
+        toast(`已推送中间数据分支 ${res.data_repo_branch} (${(res.head_commit_sha || '').slice(0, 8)})`);
+      }
+      await refreshData();
+      await loadWorkspaceFilesTree({ preservePath: true });
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      renderWorkspaceFilesView();
+    }
+    return;
+  }
+  if (e.target.id === 'fe-start-edit-btn') {
+    feStartInlineEditor();
+    return;
+  }
+  if (e.target.id === 'fe-edit-cancel-btn') {
+    feConfirmDiscardIfDirty(() => {
+      feState.editing = false;
+      renderWorkspaceFilesView();
+    });
+    return;
+  }
+  if (e.target.id === 'fe-edit-save-btn') {
+    await feSaveEditedFile({ autoDispatch: true });
+    return;
+  }
+  if (e.target.id === 'fe-edit-save-only-btn') {
+    await feSaveEditedFile({ autoDispatch: false });
+    return;
+  }
+  if (e.target.id === 'fe-toggle-md-split') {
+    feState.editMdSplit = !feState.editMdSplit;
+    renderWorkspaceFilesView();
+    return;
+  }
+
+  const renameBtn = e.target.closest('[data-fe-rename]');
+  if (renameBtn) {
+    feOpenFileOpModal('rename', renameBtn.getAttribute('data-fe-rename'));
+    return;
+  }
+  const delBtn = e.target.closest('[data-fe-delete]');
+  if (delBtn) {
+    const delPath = delBtn.getAttribute('data-fe-delete');
+    const isDirFlag = delBtn.getAttribute('data-fe-dir-flag') === '1';
+    openConfirm({
+      title: '删除工作区路径',
+      sub: '确认从控制面 Git 仓库删除路径',
+      message: `确认从控制面 Git 仓库删除「${delPath}」？${isDirFlag ? '将递归删除目录下全部文件。' : ''}`,
+      target: delPath,
+      confirmText: '确认删除',
+      danger: true,
+      onConfirm: async () => {
+        try {
+          const resp = await api.deleteWorkspaceFile(feState.wsId, delPath, {
+            recursive: isDirFlag,
+            auto_dispatch: true,
+          });
+          if (resp.pending_sync && !resp.dispatched) {
+            feState.requestedSource = 'git';
+          }
+          toast(resp.message || `已删除 ${delPath}`);
+          if (Array.isArray(resp.conflicts) && resp.conflicts.length > 0) {
+            feOpenConflictModal(resp);
+          }
+          if (feState.selectedPath === delPath || feState.selectedPath.startsWith(`${delPath}/`)) {
+            feState.selectedPath = '';
+            feState.editing = false;
+          }
+          delete feState.dirCache[''];
+          await refreshData();
+          await loadWorkspaceFilesTree({ preservePath: true });
+        } catch (err) {
+          toast(err.message, true);
+        }
+      },
+    });
+    return;
+  }
+
+  const moreBtn = e.target.closest('[data-fe-load-more]');
+  if (moreBtn) {
+    const dirKey = moreBtn.getAttribute('data-fe-load-more') || '';
+    await feLoadDirLevel(dirKey, { append: true, renderAfter: true });
+    return;
+  }
 
   const srcBtn = e.target.closest('[data-fe-source]');
   if (srcBtn) {
     feState.requestedSource = srcBtn.getAttribute('data-fe-source');
+    feState.dirCache = {};
     await loadWorkspaceFilesTree({ preservePath: true });
     return;
   }
@@ -8105,9 +9132,16 @@ document.addEventListener('click', async e => {
   const caret = e.target.closest('[data-fe-caret]');
   if (caret) {
     const cp = caret.getAttribute('data-fe-caret');
-    if (feState.expanded.has(cp)) feState.expanded.delete(cp);
-    else feState.expanded.add(cp);
-    renderWorkspaceFilesView();
+    if (feState.expanded.has(cp)) {
+      feState.expanded.delete(cp);
+      renderWorkspaceFilesView();
+    } else {
+      feState.expanded.add(cp);
+      if (!feState.dirCache[cp]) {
+        await feLoadDirLevel(cp, { append: false, renderAfter: true });
+      }
+      renderWorkspaceFilesView();
+    }
     return;
   }
   const treeRow = e.target.closest('[data-fe-tree]');
@@ -8135,6 +9169,7 @@ document.addEventListener('click', async e => {
     const path = dlBtn.getAttribute('data-fe-download');
     try {
       const info = await api.downloadWorkspaceFile(feState.wsId, path, {
+        scope: feState.scope,
         source: feEffectiveRequestSource(),
       });
       toast(`已下载原文件：${info.filename} (${formatBytes(info.sizeBytes)})`);
@@ -8174,6 +9209,7 @@ document.addEventListener('click', async e => {
   }
   if (e.target.id === 'fe-inline-to-live') {
     feState.requestedSource = 'live';
+    feState.dirCache = {};
     await loadWorkspaceFilesTree({ preservePath: true });
     return;
   }
@@ -8200,33 +9236,22 @@ document.addEventListener('click', async e => {
     return;
   }
   if (e.target.id === 'fe-copy-path-btn') {
-    const w =
-      state.allWorkspaces.find(x => x.workspace_id === feState.wsId) ||
-      state.workspaces.find(x => x.workspace_id === feState.wsId);
-    const rel = `workspaces/${w?.work_dir || feState.wsId}${feState.selectedPath ? `/${feState.selectedPath}` : ''}`;
+    const w = feCurrentWorkspace();
+    const prefix = feState.scope === 'data' ? (w?.active_data_dir || 'data_dir') : `workspaces/${w?.work_dir || feState.wsId}`;
+    const rel = `${prefix}${feState.selectedPath ? `/${feState.selectedPath}` : ''}`;
     copyTextWithFallback(rel).then(
-      () => toast(`已复制相对路径：${rel}`),
+      () => toast(`已复制路径：${rel}`),
       () => toast('复制失败', true)
     );
     return;
   }
   if (e.target.id === 'fe-refresh-btn') {
     await loadWorkspaceFilesTree({ preservePath: true });
-    toast('已刷新工作目录');
+    toast(feState.scope === 'data' ? '已刷新中间数据目录' : '已刷新工作目录');
     return;
   }
   if (e.target.id === 'fe-fullscreen-btn') {
     feState.fullscreen = !feState.fullscreen;
-    renderWorkspaceFilesView();
-    return;
-  }
-  if (e.target.id === 'fe-expand-all' && feState.treeRoot) {
-    (function exp(n) {
-      if (n.isDir) {
-        feState.expanded.add(n.path);
-        n.children.forEach(exp);
-      }
-    })(feState.treeRoot);
     renderWorkspaceFilesView();
     return;
   }
@@ -8237,20 +9262,84 @@ document.addEventListener('click', async e => {
   }
 });
 
+document.addEventListener('input', e => {
+  if (e.target.id === 'fe-editor-textarea' && feState.editing) {
+    feState.editDraft = e.target.value;
+    const badge = document.getElementById('fe-editor-dirty-badge');
+    if (badge) {
+      const dirty = feState.editDraft !== feState.editOriginal;
+      badge.className = `px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+        dirty ? 'bg-amber-100 text-amber-900 border border-amber-300' : 'bg-white text-slate-600 border border-slate-200'
+      }`;
+      badge.textContent = dirty ? '● 未保存更改' : '已与控制面同步';
+    }
+    const livePreview = document.getElementById('fe-editor-md-live');
+    if (livePreview) {
+      livePreview.innerHTML = feRenderMarkdownSafe(feState.editDraft);
+    }
+  }
+});
+
 document.addEventListener('change', async e => {
   if (e.target.id === 'fe-upload-md-input' && feState.wsId) {
-    const valid = validateMdUploadFiles(e.target.files);
+    const rawFiles = Array.from(e.target.files || []);
     e.target.value = '';
-    if (!valid) return;
-    try {
-      const files = [];
-      for (const f of valid) {
-        files.push({ path: `docs/${f.name}`, content: await f.text() });
+    if (!rawFiles.length) return;
+    let targetDir = 'docs';
+    if (feState.selectedPath) {
+      const selMeta = feState.entryMeta[feState.selectedPath];
+      if (selMeta?.is_dir && !feIsProtectedPath(feState.selectedPath)) {
+        targetDir = feState.selectedPath.replace(/\/+$/, '');
+      } else if (feState.selectedPath.includes('/')) {
+        const parentDir = feState.selectedPath.slice(0, feState.selectedPath.lastIndexOf('/'));
+        if (parentDir && !feIsProtectedPath(parentDir)) {
+          targetDir = parentDir;
+        }
       }
-      await api.upsertWorkspaceContextFiles(feState.wsId, files);
-      toast(`已上传 ${files.length} 份补充文档`);
-      await loadWorkspaceFilesTree({ preservePath: true });
+    }
+    const binaryExtRe = /\.(png|jpe?g|gif|webp|bmp|ico|pdf|zip|gz|tar|7z|rar|exe|dll|so|dylib|bin|woff2?|ttf|otf|mp3|mp4|wav|mov)$/i;
+    try {
+      const upserts = [];
+      let totalBatchBytes = 0;
+      for (const f of rawFiles) {
+        if (f.size > 2 * 1024 * 1024) {
+          toast(`文件 ${f.name} 超过 2 MB 在线上传限制`, true);
+          return;
+        }
+        if (binaryExtRe.test(f.name)) {
+          toast(`文件 ${f.name} 为二进制格式，不支持作为文本文件上传`, true);
+          return;
+        }
+        totalBatchBytes += f.size;
+        if (totalBatchBytes > 3.5 * 1024 * 1024) {
+          toast('单次批量上传总大小不可超过 3.5 MB', true);
+          return;
+        }
+        const headBytes = new Uint8Array(await f.slice(0, 8192).arrayBuffer());
+        if (headBytes.includes(0)) {
+          toast(`文件 ${f.name} 包含二进制内容，不支持作为文本文件上传`, true);
+          return;
+        }
+        upserts.push({ path: `${targetDir}/${f.name}`, content: await f.text() });
+      }
+      const w = feCurrentWorkspace();
+      const resp = await api.batchWorkspaceFiles(feState.wsId, {
+        upserts,
+        deletes: [],
+        base_commit_sha: w?.head_commit_sha || null,
+        auto_dispatch: true,
+      });
+      if (resp.pending_sync && !resp.dispatched) {
+        feState.requestedSource = 'git';
+      }
+      toast(resp.message || `已上传 ${upserts.length} 份文本到 ${targetDir}/`);
+      if (Array.isArray(resp.conflicts) && resp.conflicts.length > 0) {
+        feOpenConflictModal(resp);
+      }
+      feState.expanded.add(targetDir);
+      delete feState.dirCache[targetDir];
       await refreshData();
+      await loadWorkspaceFilesTree({ preservePath: true });
     } catch (err) {
       toast(err.message, true);
     }
@@ -8260,6 +9349,11 @@ document.addEventListener('change', async e => {
   if (e.target.id === 'fe-hidden-chk') {
     feState.showHidden = e.target.checked;
     if (feState.showHidden) feState.expanded.add('.taskflow');
+    feState.dirCache = {};
+    await loadWorkspaceFilesTree({ preservePath: true });
+  } else if (e.target.id === 'fe-hide-ignored-chk') {
+    feState.hideIgnored = e.target.checked;
+    feState.dirCache = {};
     await loadWorkspaceFilesTree({ preservePath: true });
   } else if (e.target.id === 'fe-autorefresh-chk') {
     feState.autoRefresh = Boolean(e.target.checked);
@@ -8272,10 +9366,28 @@ document.addEventListener('change', async e => {
 
 document.getElementById('fe-tree-search')?.addEventListener('input', e => {
   feState.search = e.target.value;
-  renderWorkspaceFilesView();
+  clearTimeout(feState.searchTimer);
+  const clearBtn = document.getElementById('fe-search-clear-btn');
+  if (clearBtn) clearBtn.classList.toggle('hidden', !feState.search);
+  if (!feState.search.trim()) {
+    feState.searchResults = null;
+    feState.searchTruncated = false;
+    feState.searchLoading = false;
+    feState.searchSeq++;
+    renderWorkspaceFilesView();
+    return;
+  }
+  feState.searchTimer = setTimeout(() => {
+    feRunSearch({ renderAfter: true });
+  }, 220);
 });
 
 document.addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && feState.open && feState.editing) {
+    e.preventDefault();
+    feSaveEditedFile({ autoDispatch: true });
+    return;
+  }
   if (e.isComposing || e.keyCode === 229 || e.key !== 'Escape') return;
   if (state.openRowMenuWsId) {
     closeWsRowMenu();
@@ -8293,6 +9405,8 @@ document.addEventListener('keydown', e => {
     return;
   }
   const modalOrder = [
+    'fe-conflict-modal',
+    'fe-file-op-modal',
     'confirm-modal',
     'raw-log-modal',
     'md-preview-modal',
@@ -8357,6 +9471,9 @@ document.getElementById('fe-tree-scroll')?.addEventListener('keydown', async e =
     const cur = feState.flatRows[idx];
     if (cur && cur.isDir) {
       feState.expanded.add(cur.path);
+      if (!feState.dirCache[cur.path]) {
+        await feLoadDirLevel(cur.path, { append: false, renderAfter: false }).catch(() => null);
+      }
       renderWorkspaceFilesView();
     }
   } else if (e.key === 'ArrowLeft') {
@@ -8372,8 +9489,14 @@ document.getElementById('fe-tree-scroll')?.addEventListener('keydown', async e =
     e.preventDefault();
     const curE = feState.flatRows[idx];
     if (curE && curE.isDir) {
-      if (feState.expanded.has(curE.path)) feState.expanded.delete(curE.path);
-      else feState.expanded.add(curE.path);
+      if (feState.expanded.has(curE.path)) {
+        feState.expanded.delete(curE.path);
+      } else {
+        feState.expanded.add(curE.path);
+        if (!feState.dirCache[curE.path]) {
+          await feLoadDirLevel(curE.path, { append: false, renderAfter: false }).catch(() => null);
+        }
+      }
       renderWorkspaceFilesView();
     }
   }

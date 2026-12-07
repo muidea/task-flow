@@ -3,11 +3,13 @@ use crate::{
     messages::{
         UpgradeQuiesceMsg, WorkspaceActionMsg, WorkspaceActivateMsg, WorkspaceExecuteItemMsg,
         WorkspaceFencedEvent, WorkspaceGcMsg, WorkspaceInputMsg, WorkspacePrefetchMsg,
-        WorkspaceQuiesceMsg, WorkspaceRuntimeQueryMsg, WorkspaceStreamSubscribeMsg,
-        WorkspaceStreamSubscription, WorkspacesSnapshotMsg, decode_reply,
+        WorkspacePushDataRepoMsg, WorkspaceQuiesceMsg, WorkspaceRuntimeQueryMsg,
+        WorkspaceStreamSubscribeMsg, WorkspaceStreamSubscription, WorkspaceSyncFilesMsg,
+        WorkspacesSnapshotMsg, decode_reply,
     },
     session_supervisor::{
-        AGENT_WORKSPACE_INPUT, AGENT_WORKSPACE_RUNTIME_QUERY, AGENT_WORKSPACE_STREAM_SUB,
+        AGENT_WORKSPACE_DATA_PUSH, AGENT_WORKSPACE_INPUT, AGENT_WORKSPACE_RUNTIME_QUERY,
+        AGENT_WORKSPACE_STREAM_SUB, AGENT_WORKSPACE_SYNC_FILES,
     },
 };
 use axum::{
@@ -39,18 +41,22 @@ use std::{
 use taskflow_proto::{
     ActivateWorkspaceRequest, ActivateWorkspaceResponse, AgentUpgradeRequest, AgentUpgradeResponse,
     AgentWorkspaceActionRequest, AgentWorkspaceActionResponse, ApiErrorBody, ConsoleStreamEvent,
-    ExecuteWorkspaceItemRequest, ExecuteWorkspaceItemResponse, GcWorkspaceRequest,
-    GcWorkspaceResponse, HostedWorkspaceReport, HostedWorkspaceSnapshot, HostingMode,
-    PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, QuiesceWorkspaceRequest,
-    QuiesceWorkspaceResponse, RuntimeSnapshotQuery, TaskFlowError, TaskFlowResult, UpdateRole,
-    WorkspaceAction, WorkspaceFileContentQuery, WorkspaceFileContentResponse,
-    WorkspaceFileDownloadQuery, WorkspaceFileSource, WorkspaceFileTreeQuery,
+    DataRepoStatusSummary, ExecuteWorkspaceItemRequest, ExecuteWorkspaceItemResponse,
+    GcWorkspaceRequest, GcWorkspaceResponse, HostedWorkspaceReport, HostedWorkspaceSnapshot,
+    HostingMode, PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, PushDataRepoRequest,
+    PushDataRepoResponse, QuiesceWorkspaceRequest, QuiesceWorkspaceResponse, RuntimeSnapshotQuery,
+    SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, TaskFlowError, TaskFlowResult,
+    UpdateRole, WorkspaceAction, WorkspaceFileContentQuery, WorkspaceFileContentResponse,
+    WorkspaceFileDownloadQuery, WorkspaceFileScope, WorkspaceFileSearchQuery,
+    WorkspaceFileSearchResponse, WorkspaceFileSource, WorkspaceFileTreeQuery,
     WorkspaceFileTreeResponse, WorkspaceInputAck, WorkspaceInputCommand, WorkspaceStatus,
+    normalize_and_validate_work_dir,
     topics::{
         AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE,
         AGENT_WORKSPACE_FENCED, AGENT_WORKSPACE_GC, AGENT_WORKSPACE_ITEM_EXECUTE,
         AGENT_WORKSPACE_PREFETCH, AGENT_WORKSPACE_QUIESCE, AGENT_WORKSPACES_SNAPSHOT,
     },
+    validate_workspace_id_segment,
 };
 use taskflow_updater::{
     RestartTrigger, build_external_http_client_async, download_and_verify, stage_and_swap_binary,
@@ -274,12 +280,24 @@ impl Module for AgentRpcModule {
                 get(get_workspace_files_tree),
             )
             .route(
+                "/agent/v1/workspaces/{ws_id}/files/search",
+                get(get_workspace_files_search),
+            )
+            .route(
                 "/agent/v1/workspaces/{ws_id}/files/content",
                 get(get_workspace_file_content),
             )
             .route(
                 "/agent/v1/workspaces/{ws_id}/files/download",
                 get(get_workspace_file_download),
+            )
+            .route(
+                "/agent/v1/workspaces/{ws_id}/sync-files",
+                post(post_sync_workspace_files),
+            )
+            .route(
+                "/agent/v1/workspaces/{ws_id}/data-repo/push",
+                post(post_push_data_repo),
             )
             .route("/agent/v1/upgrade", post(post_upgrade))
             .with_state(AgentRpcState {
@@ -434,6 +452,7 @@ async fn post_prefetch(
     Json(req): Json<PrefetchWorkspaceRequest>,
 ) -> Result<Json<PrefetchWorkspaceResponse>, RpcHttpError> {
     verify_cluster_token(&s.cluster_token, &headers)?;
+    let has_pds = req.process_data_store.as_ref().is_some_and(|c| c.enabled);
     let lane = req.workspace_id.clone();
     let handle = s
         .external
@@ -447,10 +466,12 @@ async fn post_prefetch(
             },
         )
         .map_err(map_err)?;
-    let reply = handle
-        .wait(Duration::from_secs(45))
-        .await
-        .map_err(map_err)?;
+    let timeout = if has_pds {
+        Duration::from_secs(120)
+    } else {
+        Duration::from_secs(45)
+    };
+    let reply = handle.wait(timeout).await.map_err(map_err)?;
     Ok(Json(decode_reply(reply)?))
 }
 
@@ -461,6 +482,11 @@ async fn post_activate(
 ) -> Result<Json<ActivateWorkspaceResponse>, RpcHttpError> {
     verify_cluster_token(&s.cluster_token, &headers)?;
     reject_if_upgrading(&s.upgrade_in_progress)?;
+    let has_pds = req
+        .runtime_spec
+        .process_data_store
+        .as_ref()
+        .is_some_and(|c| c.enabled);
     let lane = req.workspace_id.clone();
     let handle = s
         .external
@@ -474,10 +500,12 @@ async fn post_activate(
             },
         )
         .map_err(map_err)?;
-    let reply = handle
-        .wait(Duration::from_secs(30))
-        .await
-        .map_err(map_err)?;
+    let timeout = if has_pds {
+        Duration::from_secs(120)
+    } else {
+        Duration::from_secs(30)
+    };
+    let reply = handle.wait(timeout).await.map_err(map_err)?;
     Ok(Json(decode_reply(reply)?))
 }
 
@@ -908,32 +936,204 @@ async fn get_workspace_files_tree(
     Query(q): Query<WorkspaceFileTreeQuery>,
 ) -> Result<Json<WorkspaceFileTreeResponse>, RpcHttpError> {
     verify_cluster_token(&s.cluster_token, &headers)?;
+    let ws_id = validate_workspace_id_segment(&ws_id)?;
+    let safe_work_dir = q
+        .work_dir
+        .as_deref()
+        .and_then(|raw| normalize_and_validate_work_dir(raw).ok());
     let git_handle = s.git_handle.clone();
     let ws_id_bg = ws_id.clone();
-    let work_dir_q = q.work_dir.clone();
+    let work_dir_q = safe_work_dir.clone();
     let include_hidden = q.include_hidden;
-    let (ws_dir, entries, truncated) = tokio::task::spawn_blocking(move || {
+    let is_legacy_recursive =
+        q.scope == WorkspaceFileScope::Workspace && q.dir.is_none() && q.recursive == Some(true);
+
+    if is_legacy_recursive {
+        let (ws_dir, entries, truncated) = tokio::task::spawn_blocking(move || {
+            let git = git_handle
+                .acquire()
+                .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+            git.list_workspace_files_live(&ws_id_bg, work_dir_q.as_deref(), include_hidden)
+        })
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("list files task join error: {e}")))??;
+
+        return Ok(Json(WorkspaceFileTreeResponse {
+            workspace_id: ws_id.clone(),
+            work_dir: safe_work_dir.unwrap_or(ws_id),
+            scope: WorkspaceFileScope::Workspace,
+            dir: String::new(),
+            source: WorkspaceFileSource::AgentLive,
+            can_live: true,
+            node_id: None,
+            epoch: 0,
+            commit_sha: None,
+            root_display_path: ws_dir.to_string_lossy().to_string(),
+            notice: None,
+            entries,
+            truncated,
+            total_in_dir: None,
+            has_more: false,
+            next_offset: None,
+            data_repo_summary: None,
+        }));
+    }
+
+    let scope = q.scope;
+    let dir_q = q.dir.clone();
+    let hide_ignored = q.hide_ignored.unwrap_or(scope == WorkspaceFileScope::Data);
+    let limit = q.limit.unwrap_or(200);
+    let offset = q.offset.unwrap_or(0);
+    let listing = tokio::task::spawn_blocking(move || {
         let git = git_handle
             .acquire()
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-        git.list_workspace_files_live(&ws_id_bg, work_dir_q.as_deref(), include_hidden)
+        git.list_scoped_dir_live(
+            &ws_id_bg,
+            work_dir_q.as_deref(),
+            scope,
+            dir_q.as_deref(),
+            include_hidden,
+            hide_ignored,
+            limit,
+            offset,
+        )
     })
     .await
-    .map_err(|e| TaskFlowError::Internal(format!("list files task join error: {e}")))??;
+    .map_err(|e| TaskFlowError::Internal(format!("list scoped dir join error: {e}")))??;
+
+    let data_repo_summary =
+        if scope == WorkspaceFileScope::Data && listing.dir.is_empty() && offset == 0 {
+            if let Ok(git) = s.git_handle.acquire() {
+                let root = listing.root_display_path.clone();
+                let (branch, head_sha, dirty_count, disk_used_mb) =
+                    git.inspect_data_repo_status(&root, None).await;
+                Some(DataRepoStatusSummary {
+                    enabled: true,
+                    git_repo_url: String::new(),
+                    branch,
+                    head_sha,
+                    dirty_count,
+                    disk_used_mb,
+                    active_data_dir: Some(root.to_string_lossy().to_string()),
+                    sync_policy: Default::default(),
+                    required_disk_mb: 0,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
     Ok(Json(WorkspaceFileTreeResponse {
         workspace_id: ws_id.clone(),
-        work_dir: q.work_dir.unwrap_or(ws_id),
+        work_dir: safe_work_dir.unwrap_or(ws_id),
+        scope,
+        dir: listing.dir,
         source: WorkspaceFileSource::AgentLive,
         can_live: true,
         node_id: None,
         epoch: 0,
         commit_sha: None,
-        root_display_path: ws_dir.to_string_lossy().to_string(),
+        root_display_path: listing.root_display_path.to_string_lossy().to_string(),
         notice: None,
-        entries,
-        truncated,
+        entries: listing.entries,
+        truncated: listing.truncated,
+        total_in_dir: Some(listing.total_in_dir),
+        has_more: listing.has_more,
+        next_offset: listing.next_offset,
+        data_repo_summary,
     }))
+}
+
+async fn get_workspace_files_search(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath(ws_id): AxumPath<String>,
+    Query(q): Query<WorkspaceFileSearchQuery>,
+) -> Result<Json<WorkspaceFileSearchResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    let ws_id = validate_workspace_id_segment(&ws_id)?;
+    let git_handle = s.git_handle.clone();
+    let hide_ignored = q
+        .hide_ignored
+        .unwrap_or(q.scope == WorkspaceFileScope::Data);
+    let resp = tokio::task::spawn_blocking(move || {
+        let git = git_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        git.search_scoped_files_live(
+            &ws_id,
+            q.work_dir.as_deref(),
+            q.scope,
+            &q.q,
+            q.include_hidden,
+            hide_ignored,
+            q.limit.unwrap_or(100),
+        )
+    })
+    .await
+    .map_err(|e| TaskFlowError::Internal(format!("search files task join error: {e}")))??;
+    Ok(Json(resp))
+}
+
+async fn post_sync_workspace_files(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath(ws_id): AxumPath<String>,
+    Json(mut req): Json<SyncWorkspaceFilesRequest>,
+) -> Result<Json<SyncWorkspaceFilesResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    reject_if_upgrading(&s.upgrade_in_progress)?;
+    let ws_id = validate_workspace_id_segment(&ws_id)?;
+    req.workspace_id = ws_id.clone();
+    let handle = s
+        .external
+        .request::<_, Value>(
+            AGENT_WORKSPACE_SYNC_FILES,
+            Destination::Component(ComponentRef::module("session-supervisor")),
+            WorkspaceSyncFilesMsg(req),
+            MessageOptions {
+                lane_key: Some(ws_id),
+                ..Default::default()
+            },
+        )
+        .map_err(map_err)?;
+    let reply = handle
+        .wait(Duration::from_secs(30))
+        .await
+        .map_err(map_err)?;
+    Ok(Json(decode_reply(reply)?))
+}
+
+async fn post_push_data_repo(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath(ws_id): AxumPath<String>,
+    Json(mut req): Json<PushDataRepoRequest>,
+) -> Result<Json<PushDataRepoResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    reject_if_upgrading(&s.upgrade_in_progress)?;
+    let ws_id = validate_workspace_id_segment(&ws_id)?;
+    req.workspace_id = ws_id.clone();
+    let handle = s
+        .external
+        .request::<_, Value>(
+            AGENT_WORKSPACE_DATA_PUSH,
+            Destination::Component(ComponentRef::module("session-supervisor")),
+            WorkspacePushDataRepoMsg(req),
+            MessageOptions {
+                lane_key: Some(ws_id),
+                ..Default::default()
+            },
+        )
+        .map_err(map_err)?;
+    let reply = handle
+        .wait(Duration::from_secs(120))
+        .await
+        .map_err(map_err)?;
+    Ok(Json(decode_reply(reply)?))
 }
 
 async fn get_workspace_file_content(
@@ -943,14 +1143,16 @@ async fn get_workspace_file_content(
     Query(q): Query<WorkspaceFileContentQuery>,
 ) -> Result<Json<WorkspaceFileContentResponse>, RpcHttpError> {
     verify_cluster_token(&s.cluster_token, &headers)?;
+    let ws_id = validate_workspace_id_segment(&ws_id)?;
     let git_handle = s.git_handle.clone();
     let resp = tokio::task::spawn_blocking(move || {
         let git = git_handle
             .acquire()
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-        git.read_workspace_file_preview_live(
+        git.read_scoped_file_preview_live(
             &ws_id,
             q.work_dir.as_deref(),
+            q.scope,
             &q.path,
             q.mode.as_deref(),
             q.max_bytes,
@@ -968,19 +1170,18 @@ async fn get_workspace_file_download(
     Query(q): Query<WorkspaceFileDownloadQuery>,
 ) -> Result<Response, RpcHttpError> {
     verify_cluster_token(&s.cluster_token, &headers)?;
+    let ws_id = validate_workspace_id_segment(&ws_id)?;
     let git_handle = s.git_handle.clone();
-    let (safe_path, content_disposition, mime_type) = tokio::task::spawn_blocking(move || {
+    let (std_file, content_disposition, mime_type) = tokio::task::spawn_blocking(move || {
         let git = git_handle
             .acquire()
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-        git.open_workspace_file_for_download_live(&ws_id, q.work_dir.as_deref(), &q.path)
+        git.open_scoped_file_for_download_live(&ws_id, q.work_dir.as_deref(), q.scope, &q.path)
     })
     .await
     .map_err(|e| TaskFlowError::Internal(format!("open download task join error: {e}")))??;
 
-    let file = tokio::fs::File::open(&safe_path)
-        .await
-        .map_err(|e| TaskFlowError::Internal(format!("open download file failed: {e}")))?;
+    let file = tokio::fs::File::from_std(std_file);
     let stream = try_unfold(
         (file, vec![0u8; 64 * 1024]),
         |(mut file, mut buf)| async move {

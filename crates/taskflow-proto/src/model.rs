@@ -232,6 +232,87 @@ pub enum WorkspaceRetentionPolicy {
 }
 
 /// Authoritative Git repository source (Control builtin pure-Rust Git by default, optional external repo).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DataRepoSyncPolicy {
+    /// Auto commit + push on quiesce / migration / checkpoint.
+    #[default]
+    AutoCommitPush,
+    /// Require clean working tree; push committed refs or reject migration.
+    RequireCleanAndPush,
+    /// Never auto-commit/push; target node recovers from latest remote branch HEAD.
+    ManualPushOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ProcessDataStoreConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub git_repo_url: String,
+    #[serde(default = "default_base_ref")]
+    pub base_ref: String,
+    #[serde(default)]
+    pub work_branch: Option<String>,
+    #[serde(default)]
+    pub credential_ref: Option<String>,
+    #[serde(default)]
+    pub sync_policy: DataRepoSyncPolicy,
+    #[serde(default)]
+    pub clone_depth: Option<u32>,
+    #[serde(default)]
+    pub required_disk_mb: u64,
+    #[serde(default)]
+    pub storage_tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ProcessDataAnchor {
+    pub git_repo_url: String,
+    pub data_repo_branch: String,
+    #[serde(default)]
+    pub data_repo_head_sha: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataRootConfig {
+    pub path: String,
+    #[serde(default = "default_data_root_priority")]
+    pub priority: u32,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default = "default_min_free_mb")]
+    pub min_free_mb: u64,
+}
+
+fn default_data_root_priority() -> u32 {
+    100
+}
+
+fn default_min_free_mb() -> u64 {
+    2048
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct DataRootInfo {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub mount_point: String,
+    #[serde(default)]
+    pub total_mb: i64,
+    #[serde(default)]
+    pub available_mb: i64,
+    #[serde(default)]
+    pub writable: bool,
+    #[serde(default)]
+    pub priority: u32,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub active_workspace_count: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "source", rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum GitRepoSource {
@@ -572,6 +653,7 @@ pub enum CommitReason {
     PreMigrateFinal,
     TaskOutcome,
     FinalComplete,
+    ManualEdit,
 }
 
 impl CommitReason {
@@ -585,6 +667,7 @@ impl CommitReason {
             Self::PreMigrateFinal => "PRE_MIGRATE_FINAL",
             Self::TaskOutcome => "TASK_OUTCOME",
             Self::FinalComplete => "FINAL_COMPLETE",
+            Self::ManualEdit => "MANUAL_EDIT",
         }
     }
 
@@ -598,6 +681,7 @@ impl CommitReason {
             "PRE_MIGRATE_FINAL" => Some(Self::PreMigrateFinal),
             "TASK_OUTCOME" => Some(Self::TaskOutcome),
             "FINAL_COMPLETE" => Some(Self::FinalComplete),
+            "MANUAL_EDIT" => Some(Self::ManualEdit),
             _ => None,
         }
     }
@@ -628,6 +712,20 @@ pub struct Workspace {
     pub head_state_id: Option<String>,
     pub head_commit_sha: Option<String>,
     pub context_digest_sha256: Option<String>,
+    #[serde(default)]
+    pub process_data_store: Option<ProcessDataStoreConfig>,
+    #[serde(default)]
+    pub active_data_dir: Option<String>,
+    #[serde(default)]
+    pub data_repo_branch: Option<String>,
+    #[serde(default)]
+    pub data_repo_head_sha: Option<String>,
+    #[serde(default)]
+    pub data_repo_dirty_count: u32,
+    #[serde(default)]
+    pub data_disk_used_mb: u64,
+    #[serde(default)]
+    pub node_synced_commit_sha: Option<String>,
     pub active_task_id: Option<String>,
     pub active_item_id: Option<String>,
     pub pending_interaction: Option<PendingInteraction>,
@@ -1023,6 +1121,8 @@ pub struct WorkspaceContextFile {
     pub active_execution: Option<ActiveExecutionContext>,
     #[serde(default)]
     pub retained_files_hashes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_data_anchor: Option<ProcessDataAnchor>,
     pub updated_at: String,
 }
 
@@ -1042,6 +1142,10 @@ pub struct WorkspaceRuntimeStateFile {
     pub exec_command: Option<String>,
     #[serde(default)]
     pub pid: Option<u32>,
+    #[serde(default)]
+    pub work_dir: Option<String>,
+    #[serde(default)]
+    pub process_data_store: Option<ProcessDataStoreConfig>,
     pub status: WorkspaceStatus,
     pub saved_at: String,
 }
@@ -1092,6 +1196,8 @@ pub struct HostInfo {
     pub hosting_mode: String,
     #[serde(default)]
     pub disks: Vec<DiskPartitionInfo>,
+    #[serde(default)]
+    pub data_roots: Vec<DataRootInfo>,
     #[serde(default)]
     pub agent_profiles: Vec<AgentProfileInfo>,
     #[serde(default)]
@@ -1148,6 +1254,10 @@ pub struct AuthoritativeWorkspaceState {
     pub purged_ephemeral_count: i64,
     pub committed_by_node: Option<String>,
     pub commit_reason: String,
+    #[serde(default)]
+    pub data_repo_branch: Option<String>,
+    #[serde(default)]
+    pub data_repo_commit_sha: Option<String>,
     pub committed_at: String,
 }
 
@@ -1165,6 +1275,10 @@ pub struct MigrationOrder {
     pub sealed_context_revision: Option<i64>,
     pub sealed_commit_sha: Option<String>,
     pub sealed_context_digest: Option<String>,
+    #[serde(default)]
+    pub sealed_data_branch: Option<String>,
+    #[serde(default)]
+    pub sealed_data_commit_sha: Option<String>,
     pub phase: MigrationPhase,
     pub operator: String,
     pub reason: String,
@@ -1173,7 +1287,7 @@ pub struct MigrationOrder {
     pub finished_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HostedWorkspaceReport {
     pub workspace_id: String,
     pub epoch: i64,
@@ -1184,4 +1298,16 @@ pub struct HostedWorkspaceReport {
     pub local_head_sha: Option<String>,
     #[serde(default)]
     pub has_active_execution: bool,
+    #[serde(default)]
+    pub active_data_dir: Option<String>,
+    #[serde(default)]
+    pub data_repo_branch: Option<String>,
+    #[serde(default)]
+    pub data_repo_head_sha: Option<String>,
+    #[serde(default)]
+    pub data_repo_dirty_count: u32,
+    #[serde(default)]
+    pub data_disk_used_mb: u64,
+    #[serde(default)]
+    pub synced_commit_sha: Option<String>,
 }

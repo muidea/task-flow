@@ -16,14 +16,18 @@ use taskflow_control_mods::{
 };
 use taskflow_proto::{
     ApiErrorBody, AuthoritativeWorkspaceState, ContextInspectorResponse, CreateTaskItemRequest,
-    CreateWorkTaskRequest, CreateWorkspaceRequest, ExecutionDriverMode, GitRepoSource,
-    HostedWorkspaceReport, HostedWorkspaceSnapshot, InteractionPromptKind, MigrateWorkspaceRequest,
-    MigrationMode, MigrationOrder, MigrationPhase, NodeAdminStatus, NodeHealthStatus,
-    NodeHeartbeatRequest, NodeHeartbeatResponse, StreamTicketResponse, TaskItem, TaskItemStatus,
-    TaskPriority, UpsertWorkspaceContextFilesRequest, WorkTask, WorkerNodeView, Workspace,
-    WorkspaceAction, WorkspaceActionRequest, WorkspaceDetailResponse, WorkspaceFileContentResponse,
-    WorkspaceFileSource, WorkspaceFileTreeResponse, WorkspaceInputCommand, WorkspaceInputPayload,
-    WorkspaceRetentionPolicy, WorkspaceSeedFile, WorkspaceStatus,
+    CreateWorkTaskRequest, CreateWorkspaceRequest, DataRepoSyncPolicy, ExecutionDriverMode,
+    GitRepoSource, HostedWorkspaceReport, HostedWorkspaceSnapshot, InteractionPromptKind,
+    MigrateWorkspaceRequest, MigrationMode, MigrationOrder, MigrationPhase,
+    MkdirWorkspaceFileRequest, NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest,
+    NodeHeartbeatResponse, ProcessDataStoreConfig, PushDataRepoResponse,
+    PutWorkspaceFileContentRequest, RenameWorkspaceFileRequest, StreamTicketResponse, TaskItem,
+    TaskItemStatus, TaskPriority, UpsertWorkspaceContextFilesRequest, WorkTask, WorkerNodeView,
+    Workspace, WorkspaceAction, WorkspaceActionRequest, WorkspaceDetailResponse,
+    WorkspaceFileConflictResponse, WorkspaceFileContentResponse, WorkspaceFileMutationResponse,
+    WorkspaceFileSearchResponse, WorkspaceFileSource, WorkspaceFileTreeResponse,
+    WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceRetentionPolicy, WorkspaceSeedFile,
+    WorkspaceStatus,
 };
 use taskflow_storage::StorageFactory;
 use tempfile::TempDir;
@@ -198,6 +202,30 @@ async fn start_agent_with_acp(
     auto_detect_acp_agents: bool,
     agent_profiles_toml: &str,
 ) -> (ApplicationHandle, String) {
+    start_agent_with_options(
+        node_id,
+        workspace_root,
+        scratch_root,
+        control_url,
+        cluster_token,
+        auto_detect_acp_agents,
+        agent_profiles_toml,
+        "",
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_agent_with_options(
+    node_id: &str,
+    workspace_root: &Path,
+    scratch_root: &Path,
+    control_url: &str,
+    cluster_token: Option<&str>,
+    auto_detect_acp_agents: bool,
+    agent_profiles_toml: &str,
+    git_workspace_extra_toml: &str,
+) -> (ApplicationHandle, String) {
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = probe.local_addr().unwrap().port();
     drop(probe);
@@ -216,6 +244,7 @@ enabled = true
 [initiators.git-workspace.config]
 workspace_root = "{}"
 scratch_root = "{}"
+{git_workspace_extra_toml}
 
 [modules.session-supervisor]
 enabled = true
@@ -491,6 +520,7 @@ async fn e2e_v2_workspace_sanitizer_sse_live_migration_and_bounce_back_gc() {
             assigned_node_id: None,
             work_dir: None,
             seed_files: vec![],
+            process_data_store: None,
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -828,6 +858,7 @@ print("IPC item finished cleanly", flush=True)
             assigned_node_id: None,
             work_dir: None,
             seed_files: vec![],
+            process_data_store: None,
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -1124,6 +1155,7 @@ async fn e2e_v2_cold_takeover_fencing_node_busy_and_auth_tokens() {
             assigned_node_id: None,
             work_dir: None,
             seed_files: vec![],
+            process_data_store: None,
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -1273,6 +1305,7 @@ async fn e2e_v2_cold_takeover_fencing_node_busy_and_auth_tokens() {
                 local_context_revision: 0,
                 local_head_sha: None,
                 has_active_execution: true,
+                ..Default::default()
             }],
             host_info: None,
         })
@@ -1364,6 +1397,7 @@ time.sleep(30)
             assigned_node_id: None,
             work_dir: None,
             seed_files: vec![],
+            process_data_store: None,
         })
         .send()
         .await
@@ -1672,6 +1706,7 @@ async fn e2e_supplemental_seed_files_create_mutate_delete_and_dispatch() {
                 path: "docs/design.md".to_string(),
                 content: "# Design Note\nLine 1\n".to_string(),
             }],
+            process_data_store: None,
         })
         .send()
         .await
@@ -1899,6 +1934,7 @@ async fn e2e_fixed_work_dir_tmp_artifacts_and_running_status_sync() {
             assigned_node_id: None,
             work_dir: Some("custom-proj".to_string()),
             seed_files: vec![],
+            process_data_store: None,
         })
         .send()
         .await
@@ -2184,6 +2220,7 @@ async fn e2e_readonly_workspace_file_explorer_live_and_git_snapshot() {
                 path: "docs/note.md".to_string(),
                 content: "# Init Note\n".to_string(),
             }],
+            process_data_store: None,
         })
         .send()
         .await
@@ -2504,6 +2541,7 @@ async fn e2e_paused_and_completed_workspace_input_and_migration_guards() {
                 path: "README.md".to_string(),
                 content: "# guard test\n".to_string(),
             }],
+            process_data_store: None,
         })
         .send()
         .await
@@ -2646,6 +2684,7 @@ async fn e2e_paused_and_completed_workspace_input_and_migration_guards() {
                 path: "README.md".to_string(),
                 content: "# paused guard test\n".to_string(),
             }],
+            process_data_store: None,
         })
         .send()
         .await
@@ -2865,6 +2904,7 @@ async fn e2e_paused_and_completed_workspace_input_and_migration_guards() {
                 path: "README.md".to_string(),
                 content: "# resume test\n".to_string(),
             }],
+            process_data_store: None,
         })
         .send()
         .await
@@ -3319,6 +3359,7 @@ MOCK_ACP_NODE = "node-b"
             assigned_node_id: None,
             work_dir: Some("acp-proj".into()),
             seed_files: vec![],
+            process_data_store: None,
         })
         .send()
         .await
@@ -3868,6 +3909,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             assigned_node_id: Some("node-a".into()),
             work_dir: None,
             seed_files: vec![],
+            process_data_store: None,
         })
         .send()
         .await
@@ -4281,6 +4323,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             assigned_node_id: None,
             work_dir: Some("warm-proj".into()),
             seed_files: vec![],
+            process_data_store: None,
         })
         .send()
         .await
@@ -4368,6 +4411,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             assigned_node_id: None,
             work_dir: None,
             seed_files: vec![],
+            process_data_store: None,
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -4763,6 +4807,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             assigned_node_id: None,
             work_dir: None,
             seed_files: vec![],
+            process_data_store: None,
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -5048,6 +5093,1350 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     );
 
     let _ = agent_a3.shutdown_checked(ShutdownOptions::default()).await;
+    let _ = ctrl_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await;
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn e2e_process_data_dir_migration_and_readonly_browsing() {
+    let tmp = TempDir::new().unwrap();
+    let ctrl_dir = tmp.path().join("control");
+    let root_a_slow = tmp.path().join("node-a-data-slow");
+    let root_a_fast = tmp.path().join("node-a-data-fast");
+    let root_b_data = tmp.path().join("node-b-data");
+    std::fs::create_dir_all(&root_a_slow).unwrap();
+    std::fs::create_dir_all(&root_a_fast).unwrap();
+    std::fs::create_dir_all(&root_b_data).unwrap();
+
+    // Create bare remote process-data Git repo and seed an initial commit on main.
+    let data_bare = tmp.path().join("process-data-remote.git");
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "--bare"])
+            .arg(&data_bare)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let data_seed = tmp.path().join("data-seed");
+    assert!(
+        std::process::Command::new("git")
+            .args(["clone"])
+            .arg(&data_bare)
+            .arg(&data_seed)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::process::Command::new("git")
+        .current_dir(&data_seed)
+        .args(["checkout", "-B", "main"])
+        .status()
+        .unwrap();
+    std::fs::create_dir_all(data_seed.join("src")).unwrap();
+    std::fs::write(data_seed.join("src/init.txt"), b"from-remote-seed\n").unwrap();
+    std::fs::write(data_seed.join(".gitignore"), b"*.cache\n").unwrap();
+    std::process::Command::new("git")
+        .current_dir(&data_seed)
+        .args(["config", "user.name", "Seed"])
+        .status()
+        .unwrap();
+    std::process::Command::new("git")
+        .current_dir(&data_seed)
+        .args(["config", "user.email", "seed@local"])
+        .status()
+        .unwrap();
+    std::process::Command::new("git")
+        .current_dir(&data_seed)
+        .args(["add", "-A"])
+        .status()
+        .unwrap();
+    std::process::Command::new("git")
+        .current_dir(&data_seed)
+        .args(["commit", "-m", "initial process data"])
+        .status()
+        .unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .current_dir(&data_seed)
+            .args(["push", "origin", "HEAD:refs/heads/main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let (ctrl_handle, ctrl_url) = start_control(&ctrl_dir, None, Some("e2e-data-cls")).await;
+    let extra_a = format!(
+        "[[initiators.git-workspace.config.data_roots]]\npath = \"{}\"\npriority = 200\nmin_free_mb = 1\n[[initiators.git-workspace.config.data_roots]]\npath = \"{}\"\npriority = 10\nmin_free_mb = 1\n",
+        toml_path(&root_a_slow),
+        toml_path(&root_a_fast),
+    );
+    let extra_b = format!(
+        "[[initiators.git-workspace.config.data_roots]]\npath = \"{}\"\npriority = 50\nmin_free_mb = 1\n",
+        toml_path(&root_b_data),
+    );
+    let (agent_a, _) = start_agent_with_options(
+        "node-a",
+        &tmp.path().join("agent-a"),
+        &tmp.path().join("scratch-a"),
+        &ctrl_url,
+        Some("e2e-data-cls"),
+        false,
+        "",
+        &extra_a,
+    )
+    .await;
+    let (agent_b, _) = start_agent_with_options(
+        "node-b",
+        &tmp.path().join("agent-b"),
+        &tmp.path().join("scratch-b"),
+        &ctrl_url,
+        Some("e2e-data-cls"),
+        false,
+        "",
+        &extra_b,
+    )
+    .await;
+
+    let client = no_proxy_client();
+    // Wait for both nodes to register with data_roots populated.
+    let mut node_a_ready = false;
+    for _ in 0..40 {
+        let nodes: Vec<WorkerNodeView> = client
+            .get(format!("{ctrl_url}/api/v1/nodes"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if nodes.len() == 2
+            && nodes
+                .iter()
+                .find(|n| n.node.node_id == "node-a")
+                .is_some_and(|n| n.node.host_info.data_roots.len() == 2)
+        {
+            node_a_ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(node_a_ready, "node-a data_roots should appear in heartbeat");
+
+    // Create workspace with process_data_store enabled and a script that verifies env vars & mutates data dir.
+    let cmd = "printf '%s|%s|%s\\n' \"$TASKFLOW_DATA_DIR\" \"$TASKFLOW_TMP_DIR\" \"$TASKFLOW_ARTIFACTS_DIR\" > \"$TASKFLOW_ARTIFACTS_DIR/env_check.txt\" && printf 'generated-by-node-a\\n' > \"$TASKFLOW_DATA_DIR/src/generated.txt\" && printf 'cached' > \"$TASKFLOW_DATA_DIR/skip.cache\"";
+    let (ws, task, item1) = create_ws_with_single_item(
+        &client,
+        &ctrl_url,
+        None,
+        CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "ProcessData Migration E2E".into(),
+            owner_group: "qa".into(),
+            common_goal: "Verify three-dir separation and data git recovery".into(),
+            retention_policy: WorkspaceRetentionPolicy::GoalDeclaredFiles {
+                allow_globs: vec!["artifacts/**".into(), "docs/**".into()],
+                deny_globs: vec![],
+                max_file_size_bytes: None,
+                total_max_bytes: None,
+                max_file_count: None,
+            },
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            assigned_node_id: None,
+            work_dir: Some("pds-proj".into()),
+            seed_files: vec![],
+            process_data_store: Some(ProcessDataStoreConfig {
+                enabled: true,
+                git_repo_url: data_bare.to_string_lossy().to_string(),
+                base_ref: "main".into(),
+                work_branch: Some("feature/pds-test".into()),
+                credential_ref: None,
+                sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                clone_depth: None,
+                required_disk_mb: 1,
+                storage_tags: vec![],
+            }),
+        },
+        CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(1),
+            depends_on: vec![],
+            name: "Write Data & Env".into(),
+            exec_type: "PTY".into(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
+            exec_command: cmd.into(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: false,
+            cross_platform: false,
+        },
+    )
+    .await;
+
+    let item2_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws.workspace_id, task.task_id
+        ))
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(2),
+            depends_on: vec![item1.item_id.clone()],
+            name: "Hold Active For Migration".into(),
+            exec_type: "PTY".into(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
+            exec_command: "sleep 30".into(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: false,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(item2_resp.status().is_success());
+
+    // While Unbound, scope=data should return Unavailable with summary rather than an error.
+    let off_data: WorkspaceFileTreeResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/tree?scope=data&recursive=false",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(off_data.source, WorkspaceFileSource::Unavailable);
+    assert!(off_data.data_repo_summary.is_some());
+
+    let mig1: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-a".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "e2e".into(),
+            reason: "bind node-a".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mig1.target_node_id.as_deref(), Some("node-a"));
+    wait_migration_succeeded(&client, &ctrl_url, None, &mig1.order_id).await;
+
+    // Wait for item1 completion on node-a while item2 keeps the workspace Active.
+    let mut done_a = false;
+    for _ in 0..80 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.items
+            .iter()
+            .any(|i| i.item_id == item1.item_id && i.status == TaskItemStatus::Completed)
+            && d.workspace.status == WorkspaceStatus::Active
+        {
+            done_a = true;
+            assert!(
+                d.workspace
+                    .active_data_dir
+                    .as_deref()
+                    .is_some_and(|p| p.contains("node-a-data-fast")),
+                "should pick priority-10 fast root: {:?}",
+                d.workspace.active_data_dir
+            );
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(done_a, "item should complete on node-a");
+
+    // Verify env check file & lazy scope=data listing + hide_ignored.
+    let env_preview: WorkspaceFileContentResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/content?scope=workspace&path=artifacts/env_check.txt",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let env_line = env_preview.content.unwrap_or_default();
+    assert!(env_line.contains("node-a-data-fast"), "{env_line}");
+    assert!(env_line.contains("/tmp|"), "{env_line}");
+    assert!(env_line.contains("/artifacts"), "{env_line}");
+
+    let data_root_tree: WorkspaceFileTreeResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/tree?scope=data&recursive=false&hide_ignored=true",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(data_root_tree.source, WorkspaceFileSource::AgentLive);
+    assert!(
+        data_root_tree
+            .entries
+            .iter()
+            .any(|e| e.name == "src" && e.is_dir)
+    );
+    assert!(
+        !data_root_tree
+            .entries
+            .iter()
+            .any(|e| e.name == "skip.cache")
+    );
+    let summary = data_root_tree.data_repo_summary.expect("summary");
+    assert_eq!(summary.branch, "feature/pds-test");
+    assert!(summary.dirty_count >= 1);
+
+    // Explicit push from Control API works.
+    let push_res: PushDataRepoResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/data-repo/push",
+            ws.workspace_id
+        ))
+        .json(&json!({"message": "manual checkpoint data push"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(push_res.pushed_changes);
+    assert_eq!(push_res.dirty_count, 0);
+
+    // Migrate to node-b -> process data recovered via remote Git into root_b_data!
+    let mig2: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-b".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "e2e".into(),
+            reason: "migrate with process data".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mut migrated_ok = false;
+    for _ in 0..80 {
+        let m: MigrationOrder = client
+            .get(format!("{ctrl_url}/api/v1/migrations"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Vec<MigrationOrder>>()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|x| x.order_id == mig2.order_id)
+            .unwrap();
+        if m.phase == MigrationPhase::Succeeded {
+            assert!(m.sealed_data_commit_sha.is_some());
+            migrated_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(migrated_ok, "migration node-a -> node-b should succeed");
+
+    // Verify recovered generated file in node-b process data directory!
+    let data_src_tree: WorkspaceFileTreeResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/tree?scope=data&dir=src&recursive=false",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        data_src_tree
+            .entries
+            .iter()
+            .any(|e| e.path == "src/generated.txt"),
+        "expected recovered src/generated.txt, got: {:?}",
+        data_src_tree.entries
+    );
+
+    let rec_content: WorkspaceFileContentResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/content?scope=data&path=src/generated.txt",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        rec_content.content.as_deref(),
+        Some("generated-by-node-a\n")
+    );
+
+    let _ = agent_a.shutdown_checked(ShutdownOptions::default()).await;
+    let _ = agent_b.shutdown_checked(ShutdownOptions::default()).await;
+    let _ = ctrl_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await;
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn e2e_workspace_online_edit_dispatch_running_pending_and_conflict() {
+    let tmp = TempDir::new().unwrap();
+    let ctrl_dir = tmp.path().join("control");
+    let agent_root = tmp.path().join("agent-a");
+    let (ctrl_handle, ctrl_url) = start_control(&ctrl_dir, None, Some("e2e-edit-cls")).await;
+    let (agent_a, _) = start_agent(
+        "node-a",
+        &agent_root,
+        &tmp.path().join("scratch-a"),
+        &ctrl_url,
+        Some("e2e-edit-cls"),
+    )
+    .await;
+
+    let client = no_proxy_client();
+    wait_nodes_healthy(&client, &ctrl_url, None, &["node-a"]).await;
+
+    let ws_create = CreateWorkspaceRequest {
+        workspace_id: None,
+        name: "Online Edit Dispatch E2E".into(),
+        owner_group: "qa".into(),
+        common_goal: "Verify online edit, idle dispatch, running defer, and 409 conflict".into(),
+        retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+        git_source: GitRepoSource::BuiltinManaged {
+            base_ref: "main".into(),
+        },
+        default_input_timeout: Default::default(),
+        allow_auto_plan_mutation: false,
+        priority: TaskPriority::P1,
+        required_slots: 1,
+        disk_quota_mb: 512,
+        affinity_tags: vec![],
+        assigned_node_id: None,
+        work_dir: Some("edit-proj".into()),
+        seed_files: vec![WorkspaceSeedFile {
+            path: "docs/plan.md".into(),
+            content: "# Plan v1\n".into(),
+        }],
+        process_data_store: None,
+    };
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .json(&ws_create)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Bind idle workspace to node-a (no task items yet).
+    let mig: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-a".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "e2e".into(),
+            reason: "bind idle".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for _ in 0..60 {
+        let ord = client
+            .get(format!("{ctrl_url}/api/v1/migrations"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Vec<MigrationOrder>>()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|x| x.order_id == mig.order_id)
+            .unwrap();
+        if ord.phase == MigrationPhase::Succeeded {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+
+    // 1) Idle workspace online edit auto-dispatches immediately!
+    let edit_idle: WorkspaceFileMutationResponse = client
+        .put(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/content",
+            ws.workspace_id
+        ))
+        .json(&PutWorkspaceFileContentRequest {
+            path: "docs/plan.md".into(),
+            content: "# Plan v2 (auto dispatched)\n".into(),
+            base_sha256: None,
+            base_commit_sha: None,
+            message: Some("update plan v2".into()),
+            auto_dispatch: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(edit_idle.dispatched);
+    assert!(!edit_idle.pending_sync);
+    assert_eq!(
+        edit_idle.workspace.node_synced_commit_sha.as_deref(),
+        Some(edit_idle.commit_sha.as_str())
+    );
+    let disk_plan = agent_root.join("workspaces/edit-proj/docs/plan.md");
+    assert_eq!(
+        std::fs::read_to_string(&disk_plan).unwrap(),
+        "# Plan v2 (auto dispatched)\n"
+    );
+
+    // 2) mkdir, rename, search, delete also work seamlessly on bound idle workspace.
+    let mk_res = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/mkdir",
+            ws.workspace_id
+        ))
+        .json(&MkdirWorkspaceFileRequest {
+            path: "docs/sub".into(),
+            auto_dispatch: true,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(mk_res.status().is_success());
+
+    let rn_res = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/rename",
+            ws.workspace_id
+        ))
+        .json(&RenameWorkspaceFileRequest {
+            from_path: "docs/sub".into(),
+            to_path: "docs/archive".into(),
+            base_commit_sha: None,
+            auto_dispatch: true,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(rn_res.status().is_success());
+
+    let search_res: WorkspaceFileSearchResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/search?scope=workspace&q=plan",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(search_res.entries.iter().any(|e| e.path == "docs/plan.md"));
+
+    // Protected path edit is rejected cleanly.
+    let bad_edit = client
+        .put(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/content",
+            ws.workspace_id
+        ))
+        .json(&PutWorkspaceFileContentRequest {
+            path: "tmp/bad.txt".into(),
+            content: "nope".into(),
+            base_sha256: None,
+            base_commit_sha: None,
+            message: None,
+            auto_dispatch: true,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_edit.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Delete `docs/archive` cleanly.
+    let del_res = client
+        .delete(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files?path=docs/archive&recursive=true&auto_dispatch=true",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert!(del_res.status().is_success());
+
+    // 3) Launch active PTY task -> online edit saves to Control with pending_sync=true without interrupting task!
+    let task: WorkTask = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks",
+            ws.workspace_id
+        ))
+        .json(&CreateWorkTaskRequest {
+            task_id: None,
+            seq_order: Some(1),
+            name: "Run".into(),
+            goal_description: "keep active".into(),
+            priority: TaskPriority::P1,
+            task_params: Default::default(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _item: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws.workspace_id, task.task_id
+        ))
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(1),
+            depends_on: vec![],
+            name: "Sleep".into(),
+            exec_type: "PTY".into(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
+            exec_command: "sleep 30".into(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: false,
+            cross_platform: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _ = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/actions",
+            ws.workspace_id
+        ))
+        .json(&WorkspaceActionRequest {
+            action: WorkspaceAction::Start,
+            expected_version: None,
+            reason: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    for _ in 0..60 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.workspace.status == WorkspaceStatus::Active {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+
+    let edit_running: WorkspaceFileMutationResponse = client
+        .put(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/content",
+            ws.workspace_id
+        ))
+        .json(&PutWorkspaceFileContentRequest {
+            path: "docs/plan.md".into(),
+            content: "# Plan v3 (while running)\n".into(),
+            base_sha256: None,
+            base_commit_sha: None,
+            message: Some("edit while running".into()),
+            auto_dispatch: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!edit_running.dispatched);
+    assert!(edit_running.pending_sync);
+    assert_ne!(
+        edit_running.workspace.node_synced_commit_sha.as_deref(),
+        Some(edit_running.commit_sha.as_str())
+    );
+
+    // 4) Dirty file on node triggers 409 Conflict with diffs, then force_overwrite resolves it!
+    std::fs::write(&disk_plan, b"# Node local dirty edit\n").unwrap();
+    let conflict_http = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/dispatch",
+            ws.workspace_id
+        ))
+        .json(&json!({"force_overwrite": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict_http.status(), reqwest::StatusCode::CONFLICT);
+    let conflict_body: WorkspaceFileConflictResponse = conflict_http.json().await.unwrap();
+    assert!(
+        conflict_body
+            .conflict_paths
+            .contains(&"docs/plan.md".to_string())
+    );
+    assert_eq!(
+        conflict_body.conflicts[0].control_content.as_deref(),
+        Some("# Plan v3 (while running)\n")
+    );
+    assert_eq!(
+        conflict_body.conflicts[0].node_content.as_deref(),
+        Some("# Node local dirty edit\n")
+    );
+
+    let force_resp: WorkspaceFileMutationResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/dispatch",
+            ws.workspace_id
+        ))
+        .json(&json!({"force_overwrite": true}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(force_resp.dispatched);
+    assert!(!force_resp.pending_sync);
+    assert_eq!(
+        std::fs::read_to_string(&disk_plan).unwrap(),
+        "# Plan v3 (while running)\n"
+    );
+
+    let _ = agent_a.shutdown_checked(ShutdownOptions::default()).await;
+    let _ = ctrl_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await;
+}
+
+#[tokio::test]
+async fn e2e_online_edit_while_active_auto_reconciles_on_task_completion() {
+    let tmp = TempDir::new().unwrap();
+    let ctrl_dir = tmp.path().join("control");
+    let agent_root = tmp.path().join("agent-a");
+    let (ctrl_handle, ctrl_url) = start_control(&ctrl_dir, None, Some("e2e-reconcile-cls")).await;
+    let (agent_a, _) = start_agent(
+        "node-a",
+        &agent_root,
+        &tmp.path().join("scratch-a"),
+        &ctrl_url,
+        Some("e2e-reconcile-cls"),
+    )
+    .await;
+
+    let client = no_proxy_client();
+    wait_nodes_healthy(&client, &ctrl_url, None, &["node-a"]).await;
+
+    let cmd = "sleep 1 && mkdir -p \"$TASKFLOW_ARTIFACTS_DIR\" && printf 'task_output_ok\\n' > \"$TASKFLOW_ARTIFACTS_DIR/result.txt\"";
+    let (ws, _task, item) = create_ws_with_single_item(
+        &client,
+        &ctrl_url,
+        None,
+        CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "Reconcile E2E".into(),
+            owner_group: "qa".into(),
+            common_goal: "Verify online edit while ACTIVE reconciles on task exit".into(),
+            retention_policy: WorkspaceRetentionPolicy::GoalDeclaredFiles {
+                allow_globs: vec!["artifacts/**".into(), "docs/**".into()],
+                deny_globs: vec![],
+                max_file_size_bytes: None,
+                total_max_bytes: None,
+                max_file_count: None,
+            },
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            assigned_node_id: None,
+            work_dir: Some("reconcile-proj".into()),
+            seed_files: vec![WorkspaceSeedFile {
+                path: "docs/plan.md".into(),
+                content: "# Plan v1\n".into(),
+            }],
+            process_data_store: None,
+        },
+        CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(1),
+            depends_on: vec![],
+            name: "Emit Artifact".into(),
+            exec_type: "PTY".into(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
+            exec_command: cmd.into(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: false,
+            cross_platform: false,
+        },
+    )
+    .await;
+
+    let mig_init: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-a".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "e2e".into(),
+            reason: "bind node-a".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for _ in 0..80 {
+        let ord = client
+            .get(format!("{ctrl_url}/api/v1/migrations"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Vec<MigrationOrder>>()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|x| x.order_id == mig_init.order_id)
+            .unwrap();
+        if ord.phase == MigrationPhase::Succeeded {
+            break;
+        }
+        assert_ne!(ord.phase, MigrationPhase::Failed, "bind failed: {ord:?}");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+
+    let _ = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/actions",
+            ws.workspace_id
+        ))
+        .json(&WorkspaceActionRequest {
+            action: WorkspaceAction::Start,
+            expected_version: None,
+            reason: None,
+        })
+        .send()
+        .await
+        .unwrap();
+
+    // Wait until item starts running (`Active`).
+    let mut reached_active = false;
+    let mut head_before_edit = None;
+    for _ in 0..80 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.workspace.status == WorkspaceStatus::Active {
+            reached_active = true;
+            head_before_edit = d.workspace.head_commit_sha.clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(reached_active, "workspace must become Active");
+
+    // Stale `base_commit_sha` returns 409 Conflict cleanly.
+    let stale_cas = client
+        .put(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/content",
+            ws.workspace_id
+        ))
+        .json(&PutWorkspaceFileContentRequest {
+            path: "docs/plan.md".into(),
+            content: "# stale\n".into(),
+            base_sha256: None,
+            base_commit_sha: Some("0000000000000000000000000000000000000000".into()),
+            message: None,
+            auto_dispatch: true,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_cas.status(), reqwest::StatusCode::CONFLICT);
+
+    // Edit non-conflicting `docs/plan.md` while ACTIVE -> pending_sync=true, task keeps running!
+    let edit_resp: WorkspaceFileMutationResponse = client
+        .put(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/content",
+            ws.workspace_id
+        ))
+        .json(&PutWorkspaceFileContentRequest {
+            path: "docs/plan.md".into(),
+            content: "# Plan v2 (edited while active)\n".into(),
+            base_sha256: None,
+            base_commit_sha: head_before_edit,
+            message: Some("online edit during active task".into()),
+            auto_dispatch: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!edit_resp.dispatched);
+    assert!(edit_resp.pending_sync);
+
+    // Wait for workspace completion; auto-reconcile must succeed without failing the task!
+    let mut final_detail = None;
+    let mut last_detail = None;
+    for _ in 0..100 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.workspace.status == WorkspaceStatus::Completed {
+            final_detail = Some(d);
+            break;
+        }
+        last_detail = Some(d);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    let detail = final_detail.unwrap_or_else(|| {
+        panic!("workspace did not complete cleanly; last_detail={last_detail:#?}")
+    });
+    let finished_item = detail
+        .items
+        .into_iter()
+        .find(|i| i.item_id == item.item_id)
+        .unwrap();
+    assert_eq!(finished_item.status, TaskItemStatus::Completed);
+
+    // Both Control online edit and task artifact exist in Control Git snapshot!
+    let plan_git: WorkspaceFileContentResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/content?path=docs/plan.md&source=git",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        plan_git.content.as_deref(),
+        Some("# Plan v2 (edited while active)\n")
+    );
+    let art_git: WorkspaceFileContentResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/content?path=artifacts/result.txt&source=git",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(art_git.content.as_deref(), Some("task_output_ok\n"));
+
+    let _ = agent_a.shutdown_checked(ShutdownOptions::default()).await;
+    let _ = ctrl_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await;
+}
+
+#[tokio::test]
+async fn e2e_paused_migration_flushes_data_dir_before_handover() {
+    let tmp = TempDir::new().unwrap();
+    let ctrl_dir = tmp.path().join("control");
+    let root_a = tmp.path().join("node-a-data");
+    let root_b = tmp.path().join("node-b-data");
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+
+    let data_bare = tmp.path().join("paused-data-remote.git");
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "--bare"])
+            .arg(&data_bare)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let data_seed = tmp.path().join("data-seed");
+    assert!(
+        std::process::Command::new("git")
+            .args(["clone"])
+            .arg(&data_bare)
+            .arg(&data_seed)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::process::Command::new("git")
+        .current_dir(&data_seed)
+        .args(["checkout", "-B", "main"])
+        .status()
+        .unwrap();
+    std::fs::create_dir_all(data_seed.join("src")).unwrap();
+    std::fs::write(data_seed.join("src/base.txt"), b"seed\n").unwrap();
+    std::process::Command::new("git")
+        .current_dir(&data_seed)
+        .args(["config", "user.name", "Seed"])
+        .status()
+        .unwrap();
+    std::process::Command::new("git")
+        .current_dir(&data_seed)
+        .args(["config", "user.email", "seed@local"])
+        .status()
+        .unwrap();
+    std::process::Command::new("git")
+        .current_dir(&data_seed)
+        .args(["add", "-A"])
+        .status()
+        .unwrap();
+    std::process::Command::new("git")
+        .current_dir(&data_seed)
+        .args(["commit", "-m", "init"])
+        .status()
+        .unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .current_dir(&data_seed)
+            .args(["push", "origin", "HEAD:refs/heads/main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let (ctrl_handle, ctrl_url) = start_control(&ctrl_dir, None, Some("e2e-paused-pds-cls")).await;
+    let extra_a = format!(
+        "[[initiators.git-workspace.config.data_roots]]\npath = \"{}\"\npriority = 10\nmin_free_mb = 1\n",
+        toml_path(&root_a),
+    );
+    let extra_b = format!(
+        "[[initiators.git-workspace.config.data_roots]]\npath = \"{}\"\npriority = 10\nmin_free_mb = 1\n",
+        toml_path(&root_b),
+    );
+    let (agent_a, _) = start_agent_with_options(
+        "node-a",
+        &tmp.path().join("agent-a"),
+        &tmp.path().join("scratch-a"),
+        &ctrl_url,
+        Some("e2e-paused-pds-cls"),
+        false,
+        "",
+        &extra_a,
+    )
+    .await;
+    let (agent_b, _) = start_agent_with_options(
+        "node-b",
+        &tmp.path().join("agent-b"),
+        &tmp.path().join("scratch-b"),
+        &ctrl_url,
+        Some("e2e-paused-pds-cls"),
+        false,
+        "",
+        &extra_b,
+    )
+    .await;
+
+    let client = no_proxy_client();
+    wait_nodes_healthy(&client, &ctrl_url, None, &["node-a", "node-b"]).await;
+
+    let (ws, _task, _item) = create_ws_with_single_item(
+        &client,
+        &ctrl_url,
+        None,
+        CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "Paused PDS Migration".into(),
+            owner_group: "qa".into(),
+            common_goal: "Verify paused migration flushes uncommitted data_dir".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            assigned_node_id: None,
+            work_dir: Some("paused-pds-proj".into()),
+            seed_files: vec![],
+            process_data_store: Some(ProcessDataStoreConfig {
+                enabled: true,
+                git_repo_url: data_bare.to_string_lossy().to_string(),
+                base_ref: "main".into(),
+                work_branch: Some("feature/paused-mig".into()),
+                credential_ref: None,
+                sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                clone_depth: None,
+                required_disk_mb: 1,
+                storage_tags: vec![],
+            }),
+        },
+        CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(1),
+            depends_on: vec![],
+            name: "Long Sleep".into(),
+            exec_type: "PTY".into(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
+            exec_command: "sleep 30".into(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: false,
+        },
+    )
+    .await;
+
+    let mig_init: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-a".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "e2e".into(),
+            reason: "bind node-a".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for _ in 0..80 {
+        let ord = client
+            .get(format!("{ctrl_url}/api/v1/migrations"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Vec<MigrationOrder>>()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|x| x.order_id == mig_init.order_id)
+            .unwrap();
+        if ord.phase == MigrationPhase::Succeeded {
+            break;
+        }
+        assert_ne!(ord.phase, MigrationPhase::Failed, "bind failed: {ord:?}");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+
+    let _ = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/actions",
+            ws.workspace_id
+        ))
+        .json(&WorkspaceActionRequest {
+            action: WorkspaceAction::Start,
+            expected_version: None,
+            reason: None,
+        })
+        .send()
+        .await
+        .unwrap();
+
+    let mut reached_active = false;
+    for _ in 0..80 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.workspace.status == WorkspaceStatus::Active {
+            reached_active = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(reached_active, "workspace should become Active");
+
+    let _ = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/actions",
+            ws.workspace_id
+        ))
+        .json(&WorkspaceActionRequest {
+            action: WorkspaceAction::Pause,
+            expected_version: None,
+            reason: Some("pause before migrate".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+
+    let mut paused_ws = None;
+    for _ in 0..80 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.workspace.status == WorkspaceStatus::Paused {
+            paused_ws = Some(d.workspace);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    let paused_ws = paused_ws.expect("workspace should become Paused");
+    let data_dir_a = std::path::PathBuf::from(
+        paused_ws
+            .active_data_dir
+            .expect("active_data_dir on node-a"),
+    );
+    std::fs::write(
+        data_dir_a.join("src/paused_dirty.txt"),
+        b"paused-edit-before-migrate\n",
+    )
+    .unwrap();
+
+    // Migrate PAUSED workspace to node-b -> must flush dirty data_dir edits before handover!
+    let mig: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-b".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "e2e".into(),
+            reason: "paused migrate".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    for _ in 0..100 {
+        let ord = client
+            .get(format!("{ctrl_url}/api/v1/migrations"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Vec<MigrationOrder>>()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|x| x.order_id == mig.order_id)
+            .unwrap();
+        if ord.phase == MigrationPhase::Succeeded {
+            break;
+        }
+        assert_ne!(
+            ord.phase,
+            MigrationPhase::Failed,
+            "migration failed: {ord:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    let content_b: WorkspaceFileContentResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/content?scope=data&path=src/paused_dirty.txt&source=live",
+            ws.workspace_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        content_b.content.as_deref(),
+        Some("paused-edit-before-migrate\n")
+    );
+
+    let _ = agent_a.shutdown_checked(ShutdownOptions::default()).await;
+    let _ = agent_b.shutdown_checked(ShutdownOptions::default()).await;
     let _ = ctrl_handle
         .shutdown_checked(ShutdownOptions::default())
         .await;

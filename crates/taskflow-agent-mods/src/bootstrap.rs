@@ -19,6 +19,7 @@ pub struct AgentBootstrapOptions {
     pub hosting_mode: Option<String>,
     pub cluster_token: Option<String>,
     pub scratch_root: Option<String>,
+    pub data_roots: Option<String>,
 }
 
 impl AgentBootstrapOptions {
@@ -85,6 +86,9 @@ impl AgentBootstrapOptions {
         }
         if self.scratch_root.is_none() {
             self.scratch_root = env_opt("TASKFLOW_SCRATCH_ROOT");
+        }
+        if self.data_roots.is_none() {
+            self.data_roots = env_opt("TASKFLOW_DATA_ROOTS");
         }
         self
     }
@@ -471,6 +475,14 @@ fn resolve_config_file_maps(
     if let Some(ref sr) = opts.scratch_root {
         git_cfg.insert("scratch_root".into(), Value::String(sr.clone()));
     }
+    if let Some(ref dr) = opts.data_roots {
+        let parsed = parse_data_roots_spec(dr);
+        if !parsed.is_empty()
+            && let Ok(val) = serde_json::to_value(parsed)
+        {
+            git_cfg.insert("data_roots".into(), val);
+        }
+    }
     if let Some(ref tok) = opts.cluster_token {
         sup_cfg.insert("cluster_token".into(), Value::String(tok.clone()));
         hb_cfg.insert("cluster_token".into(), Value::String(tok.clone()));
@@ -603,9 +615,15 @@ pub fn build_agent_runtime_spec(opts: AgentBootstrapOptions) -> Result<AgentRunt
     let interval_secs = opts.interval_secs.unwrap_or(5).max(1);
     let auto_register = opts.auto_register.unwrap_or(true);
 
+    let data_roots_val = opts
+        .data_roots
+        .as_deref()
+        .map(parse_data_roots_spec)
+        .unwrap_or_default();
     let git_val = serde_json::json!({
         "workspace_root": workspace_root,
         "scratch_root": opts.scratch_root,
+        "data_roots": data_roots_val,
         "git_user_name": format!("TaskFlow {node_name}"),
         "git_user_email": format!("{node_id}@localhost"),
     });
@@ -668,6 +686,43 @@ fn component_map_from_toml(
         Value::Object(map) => Ok(map),
         _ => Ok(Map::new()),
     }
+}
+
+/// Parses `TASKFLOW_DATA_ROOTS` / `--data-roots` as JSON array or comma-separated directory paths.
+pub fn parse_data_roots_spec(raw: &str) -> Vec<taskflow_proto::DataRootConfig> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.starts_with('[') {
+        match serde_json::from_str::<Vec<taskflow_proto::DataRootConfig>>(trimmed) {
+            Ok(list) => {
+                return list
+                    .into_iter()
+                    .filter(|r| !r.path.trim().is_empty())
+                    .collect();
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed parsing JSON data_roots spec; ignoring malformed JSON value"
+                );
+                return Vec::new();
+            }
+        }
+    }
+    trimmed
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .enumerate()
+        .map(|(idx, path)| taskflow_proto::DataRootConfig {
+            path: path.to_string(),
+            priority: 100 + (idx as u32) * 10,
+            tags: Vec::new(),
+            min_free_mb: 2048,
+        })
+        .collect()
 }
 
 #[cfg(test)]

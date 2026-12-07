@@ -1,5 +1,5 @@
 use crate::{
-    builtin_git::BuiltinGitService,
+    builtin_git::{BuiltinGitService, WorkspaceFileOp},
     hosting_proxy::{
         ConsumeTicketMsg, HOSTING_PROXY_CONSUME_TICKET, HOSTING_PROXY_INPUT,
         HOSTING_PROXY_ISSUE_TICKET, HOSTING_PROXY_RUNTIME, HOSTING_PROXY_STREAM, IssueTicketMsg,
@@ -23,7 +23,7 @@ use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, patch, post},
+    routing::{delete, get, patch, post},
 };
 use modorch::{prelude::*, *};
 use serde::Deserialize;
@@ -37,31 +37,39 @@ use std::{
 };
 use taskflow_proto::{
     ApiErrorBody, AuthoritativeWorkspaceState, BatchNodeUpdateRequest, BatchNodeUpdateResponse,
-    ClusterAgentProfileView, ClusterAgentProfilesResponse, CommitWorkspaceStateRequest,
-    ContextInspectorQuery, ContextInspectorResponse, CreateNodeRequest, CreateTaskItemRequest,
-    CreateWorkTaskRequest, CreateWorkspaceRequest, ExecuteWorkspaceItemRequest, GcWorkspaceRequest,
-    GitRepoSource, HostedWorkspaceSnapshot, HostingMode, MigrateWorkspaceRequest, MigrationMode,
-    MigrationOrder, NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest, NodeHeartbeatResponse,
+    BatchWorkspaceFilesRequest, ClusterAgentProfileView, ClusterAgentProfilesResponse,
+    CommitReason, CommitWorkspaceStateRequest, ContextInspectorQuery, ContextInspectorResponse,
+    CreateNodeRequest, CreateTaskItemRequest, CreateWorkTaskRequest, CreateWorkspaceRequest,
+    DataRepoStatusSummary, DeleteWorkspaceFileQuery, DispatchWorkspaceFilesRequest,
+    ExecuteWorkspaceItemRequest, GcWorkspaceRequest, GitRepoSource, HostedWorkspaceSnapshot,
+    HostingMode, MigrateWorkspaceRequest, MigrationMode, MigrationOrder, MkdirWorkspaceFileRequest,
+    NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest, NodeHeartbeatResponse,
     PatchNodeRequest, PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest,
-    ReleaseManifest, ReportWorkspaceStatusRequest, RuntimeSnapshotQuery, SessionUpdateRecord,
-    StreamTicketResponse, SubmitProposalsRequest, SubmitWorkspaceTurnRequest,
-    SubmitWorkspaceTurnResponse, TaskFlowError, TaskItem, TaskItemAction, TaskItemActionRequest,
-    TaskItemStatus, TriggerControlUpdateRequest, TriggerNodeUpdateRequest, UpdateCheckRequest,
-    UpdateJob, UpdateRole, UpdateStatusResponse, UpsertWorkspaceContextFilesRequest, WorkTask,
-    WorkerNodeView, Workspace, WorkspaceAction, WorkspaceActionRequest, WorkspaceContextFile,
-    WorkspaceDetailResponse, WorkspaceFileContentQuery, WorkspaceFileContentResponse,
-    WorkspaceFileDownloadQuery, WorkspaceFileEntry, WorkspaceFileSource, WorkspaceFileTreeQuery,
-    WorkspaceFileTreeResponse, WorkspaceFileZone, WorkspaceInputAck, WorkspaceInputCommand,
-    WorkspaceInputPayload, WorkspaceListQuery, WorkspaceRecoveryContextResponse,
-    WorkspaceSessionHistoryResponse, WorkspaceStatus, build_content_disposition_attachment,
-    classify_workspace_file_zone, decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
-    normalize_and_validate_workspace_file_path, resolve_preview_mode_and_limit,
-    sanitize_session_key,
+    ProcessDataStoreConfig, PushDataRepoRequest, PushDataRepoResponse,
+    PutWorkspaceFileContentRequest, ReleaseManifest, RenameWorkspaceFileRequest,
+    ReportWorkspaceStatusRequest, RuntimeSnapshotQuery, SessionUpdateRecord, StreamTicketResponse,
+    SubmitProposalsRequest, SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse,
+    SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, TaskFlowError, TaskItem, TaskItemAction,
+    TaskItemActionRequest, TaskItemStatus, TriggerControlUpdateRequest, TriggerNodeUpdateRequest,
+    UpdateCheckRequest, UpdateJob, UpdateRole, UpdateStatusResponse,
+    UpsertWorkspaceContextFilesRequest, WorkTask, WorkerNodeView, Workspace, WorkspaceAction,
+    WorkspaceActionRequest, WorkspaceContextFile, WorkspaceDetailResponse,
+    WorkspaceFileConflictResponse, WorkspaceFileContentQuery, WorkspaceFileContentResponse,
+    WorkspaceFileDownloadQuery, WorkspaceFileEntry, WorkspaceFileMutationResponse,
+    WorkspaceFileScope, WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
+    WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceFileZone, WorkspaceInputAck,
+    WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceListQuery,
+    WorkspaceRecoveryContextResponse, WorkspaceSessionHistoryResponse, WorkspaceStatus,
+    build_content_disposition_attachment, classify_workspace_file_zone,
+    decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
+    normalize_and_validate_dir_path, normalize_and_validate_workspace_file_path,
+    resolve_preview_mode_and_limit, sanitize_session_key,
     topics::{
         CONTROL_ITEMS_ACTION, CONTROL_NODES_HEARTBEAT, CONTROL_NODES_PATCH, CONTROL_NODES_REGISTER,
         CONTROL_PROPOSALS_SUBMIT, CONTROL_WORKSPACES_ACTION, CONTROL_WORKSPACES_REPORT,
         CONTROL_WORKSPACES_STATE_COMMIT, MIGRATION_EXECUTE, WORKSPACE_SCHEDULABLE,
     },
+    validate_process_data_store_config,
 };
 use taskflow_storage::TaskFlowRepo;
 use taskflow_updater::RestartTrigger;
@@ -475,12 +483,42 @@ fn build_router(state: HttpState) -> Router {
             get(get_workspace_files_tree),
         )
         .route(
+            "/api/v1/workspaces/{ws_id}/files/search",
+            get(get_workspace_files_search),
+        )
+        .route(
             "/api/v1/workspaces/{ws_id}/files/content",
-            get(get_workspace_file_content),
+            get(get_workspace_file_content)
+                .put(put_workspace_file_content)
+                .layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/files/batch",
+            post(post_workspace_files_batch).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/files/mkdir",
+            post(post_workspace_files_mkdir),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/files/rename",
+            post(post_workspace_files_rename),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/files",
+            delete(delete_workspace_file),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/files/dispatch",
+            post(post_dispatch_workspace_files),
         )
         .route(
             "/api/v1/workspaces/{ws_id}/files/download",
             get(get_workspace_file_download),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/data-repo/push",
+            post(post_push_workspace_data_repo),
         )
         .route(
             "/api/v1/workspaces/{ws_id}/actions",
@@ -1106,6 +1144,7 @@ async fn create_workspace(
     Json(req): Json<CreateWorkspaceRequest>,
 ) -> Result<(StatusCode, Json<Workspace>), AppHttpError> {
     check_admin_auth(&s, &headers)?;
+    validate_process_data_store(req.process_data_store.as_ref())?;
     let idem = headers
         .get("x-request-id")
         .and_then(|v| v.to_str().ok())
@@ -1145,6 +1184,7 @@ async fn patch_workspace(
     Json(req): Json<PatchWorkspaceRequest>,
 ) -> Result<Json<Workspace>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
+    validate_process_data_store(req.process_data_store.as_ref())?;
     let lease = s
         .repo_handle
         .acquire()
@@ -1489,6 +1529,13 @@ fn format_git_snapshot_notice(
     "当前工作区无在线健康绑定节点，已自动展示 Control Builtin-Git 检查点快照；tmp/ 仅节点在线时可见。".to_string()
 }
 
+fn validate_process_data_store(pds: Option<&ProcessDataStoreConfig>) -> Result<(), AppHttpError> {
+    if let Some(cfg) = pds {
+        validate_process_data_store_config(cfg)?;
+    }
+    Ok(())
+}
+
 fn agent_files_request_with(
     client: &reqwest::Client,
     cluster_token: &str,
@@ -1501,6 +1548,66 @@ fn agent_files_request_with(
         b = b.header("X-TaskFlow-Cluster-Token", cluster_token.trim());
     }
     b
+}
+
+fn agent_files_post_with(
+    client: &reqwest::Client,
+    cluster_token: &str,
+    endpoint: &str,
+    url_path: &str,
+) -> reqwest::RequestBuilder {
+    let base = endpoint.trim_end_matches('/');
+    let mut b = client.post(format!("{base}{url_path}"));
+    if !cluster_token.trim().is_empty() {
+        b = b.header("X-TaskFlow-Cluster-Token", cluster_token.trim());
+    }
+    b
+}
+
+fn build_db_data_repo_summary(ws: &Workspace) -> Option<DataRepoStatusSummary> {
+    let pds = ws.process_data_store.as_ref()?;
+    if !pds.enabled {
+        return None;
+    }
+    let branch = ws
+        .data_repo_branch
+        .clone()
+        .or_else(|| pds.work_branch.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| pds.base_ref.clone());
+    Some(DataRepoStatusSummary {
+        enabled: true,
+        git_repo_url: pds.git_repo_url.clone(),
+        branch,
+        head_sha: ws.data_repo_head_sha.clone(),
+        dirty_count: ws.data_repo_dirty_count,
+        disk_used_mb: ws.data_disk_used_mb,
+        active_data_dir: ws.active_data_dir.clone(),
+        sync_policy: pds.sync_policy,
+        required_disk_mb: pds.required_disk_mb,
+    })
+}
+
+fn enrich_data_repo_summary(live: &mut Option<DataRepoStatusSummary>, ws: &Workspace) {
+    let Some(pds) = ws.process_data_store.as_ref().filter(|p| p.enabled) else {
+        return;
+    };
+    if let Some(summary) = live.as_mut() {
+        if summary.git_repo_url.trim().is_empty() {
+            summary.git_repo_url = pds.git_repo_url.clone();
+        }
+        summary.sync_policy = pds.sync_policy;
+        summary.required_disk_mb = pds.required_disk_mb;
+    } else {
+        *live = build_db_data_repo_summary(ws);
+    }
+}
+
+fn scope_query_str(scope: WorkspaceFileScope) -> &'static str {
+    match scope {
+        WorkspaceFileScope::Workspace => "workspace",
+        WorkspaceFileScope::Data => "data",
+    }
 }
 
 enum AgentFetchOutcome<T> {
@@ -1610,6 +1717,8 @@ async fn build_git_snapshot_tree(
                             size_bytes: 0,
                             mtime: None,
                             hidden: dir_hidden,
+                            has_children: Some(true),
+                            ignored: false,
                         });
                 }
                 if entries_map.len() >= 5000 {
@@ -1626,6 +1735,8 @@ async fn build_git_snapshot_tree(
                         size_bytes: f.size_bytes,
                         mtime: None,
                         hidden,
+                        has_children: None,
+                        ignored: false,
                     },
                 );
             }
@@ -1643,6 +1754,8 @@ async fn build_git_snapshot_tree(
             size_bytes: 0,
             mtime: None,
             hidden: false,
+            has_children: Some(false),
+            ignored: false,
         });
 
     let mut entries: Vec<WorkspaceFileEntry> = entries_map.into_values().collect();
@@ -1662,6 +1775,8 @@ async fn build_git_snapshot_tree(
     Ok(WorkspaceFileTreeResponse {
         workspace_id: ws.workspace_id.clone(),
         work_dir: ws.work_dir.clone(),
+        scope: WorkspaceFileScope::Workspace,
+        dir: String::new(),
         source: WorkspaceFileSource::ControlGitSnapshot,
         can_live,
         node_id: ws.assigned_node_id.clone(),
@@ -1674,6 +1789,10 @@ async fn build_git_snapshot_tree(
         notice: Some(notice),
         entries,
         truncated,
+        total_in_dir: None,
+        has_more: false,
+        next_offset: None,
+        data_repo_summary: None,
     })
 }
 
@@ -1803,6 +1922,113 @@ async fn get_workspace_files_tree(
     check_admin_auth(&s, &headers)?;
     let mode = parse_file_source_mode(q.source.as_deref())?;
     let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
+    let clean_dir =
+        normalize_and_validate_dir_path(q.dir.as_deref()).map_err(TaskFlowError::InvalidRequest)?;
+
+    if q.scope == WorkspaceFileScope::Data {
+        let pds_enabled = ws.process_data_store.as_ref().is_some_and(|c| c.enabled);
+        if !pds_enabled {
+            return Ok(Json(WorkspaceFileTreeResponse {
+                workspace_id: ws.workspace_id.clone(),
+                work_dir: ws.work_dir.clone(),
+                scope: WorkspaceFileScope::Data,
+                dir: clean_dir,
+                source: WorkspaceFileSource::Unavailable,
+                can_live: false,
+                node_id: ws.assigned_node_id.clone(),
+                epoch: ws.current_epoch,
+                commit_sha: ws.data_repo_head_sha.clone(),
+                root_display_path: String::new(),
+                notice: Some("当前工作区未启用中间数据目录。".to_string()),
+                entries: Vec::new(),
+                truncated: false,
+                total_in_dir: Some(0),
+                has_more: false,
+                next_offset: None,
+                data_repo_summary: None,
+            }));
+        }
+
+        let unavailable_resp = |notice: String| WorkspaceFileTreeResponse {
+            workspace_id: ws.workspace_id.clone(),
+            work_dir: ws.work_dir.clone(),
+            scope: WorkspaceFileScope::Data,
+            dir: clean_dir.clone(),
+            source: WorkspaceFileSource::Unavailable,
+            can_live: false,
+            node_id: ws.assigned_node_id.clone(),
+            epoch: ws.current_epoch,
+            commit_sha: ws.data_repo_head_sha.clone(),
+            root_display_path: ws.active_data_dir.clone().unwrap_or_default(),
+            notice: Some(notice),
+            entries: Vec::new(),
+            truncated: false,
+            total_in_dir: Some(0),
+            has_more: false,
+            next_offset: None,
+            data_repo_summary: build_db_data_repo_summary(&ws),
+        };
+
+        if !can_live || matches!(mode, FileProxyMode::GitOnly) {
+            return Ok(Json(unavailable_resp(
+                "承载节点离线或未绑定，中间数据目录暂不可实时浏览（仅可通过远端 Git 仓库恢复或查看）。"
+                    .to_string(),
+            )));
+        }
+
+        if let Some(ref n) = node {
+            let url_path = format!("/agent/v1/workspaces/{}/files/tree", ws.workspace_id);
+            let mut query = vec![
+                ("scope", "data".to_string()),
+                ("dir", clean_dir.clone()),
+                ("recursive", "false".to_string()),
+                ("include_hidden", q.include_hidden.to_string()),
+                ("work_dir", ws.work_dir.clone()),
+                ("limit", q.limit.unwrap_or(200).to_string()),
+                ("offset", q.offset.unwrap_or(0).to_string()),
+            ];
+            if let Some(hi) = q.hide_ignored {
+                query.push(("hide_ignored", hi.to_string()));
+            }
+            match fetch_agent_json_with_fallback::<WorkspaceFileTreeResponse>(
+                &s,
+                &n.node.endpoint,
+                &url_path,
+                &query,
+                true,
+            )
+            .await
+            {
+                AgentFetchOutcome::Ok(mut live) => {
+                    live.work_dir = ws.work_dir.clone();
+                    live.scope = WorkspaceFileScope::Data;
+                    live.can_live = true;
+                    live.node_id = ws.assigned_node_id.clone();
+                    live.epoch = ws.current_epoch;
+                    enrich_data_repo_summary(&mut live.data_repo_summary, &ws);
+                    live.commit_sha = live
+                        .data_repo_summary
+                        .as_ref()
+                        .and_then(|d| d.head_sha.clone())
+                        .or_else(|| ws.data_repo_head_sha.clone());
+                    live.notice = Some(format!(
+                        "只读模式 · 节点 {} 实时读取中间数据目录（受独立 Git 仓库管理，不随工作区控制面编辑同步）。",
+                        n.node.node_id
+                    ));
+                    return Ok(Json(live));
+                }
+                AgentFetchOutcome::Fallback(reason) => {
+                    return Ok(Json(unavailable_resp(format!(
+                        "中间数据目录暂不可访问（{reason}）。"
+                    ))));
+                }
+                AgentFetchOutcome::Fatal(err) => return Err(err),
+            }
+        }
+        return Ok(Json(unavailable_resp(
+            "承载节点不可用，中间数据目录暂不可浏览。".to_string(),
+        )));
+    }
 
     let mut fallback_reason = None;
     if !matches!(mode, FileProxyMode::GitOnly) {
@@ -1815,10 +2041,22 @@ async fn get_workspace_files_tree(
             }
         } else if let Some(ref n) = node {
             let url_path = format!("/agent/v1/workspaces/{}/files/tree", ws.workspace_id);
-            let query = vec![
+            let mut query = vec![
+                ("scope", "workspace".to_string()),
                 ("include_hidden", q.include_hidden.to_string()),
                 ("work_dir", ws.work_dir.clone()),
             ];
+            if q.dir.is_some() || q.recursive == Some(false) {
+                query.push(("dir", clean_dir.clone()));
+                query.push(("recursive", "false".to_string()));
+                query.push(("limit", q.limit.unwrap_or(200).to_string()));
+                query.push(("offset", q.offset.unwrap_or(0).to_string()));
+                if let Some(hi) = q.hide_ignored {
+                    query.push(("hide_ignored", hi.to_string()));
+                }
+            } else {
+                query.push(("recursive", "true".to_string()));
+            }
             match fetch_agent_json_with_fallback::<WorkspaceFileTreeResponse>(
                 &s,
                 &n.node.endpoint,
@@ -1830,6 +2068,7 @@ async fn get_workspace_files_tree(
             {
                 AgentFetchOutcome::Ok(mut live) => {
                     live.work_dir = ws.work_dir.clone();
+                    live.scope = WorkspaceFileScope::Workspace;
                     live.can_live = can_live;
                     live.node_id = ws.assigned_node_id.clone();
                     live.epoch = ws.current_epoch;
@@ -1846,16 +2085,173 @@ async fn get_workspace_files_tree(
         }
     }
 
-    Ok(Json(
-        build_git_snapshot_tree(
-            &s,
-            &ws,
-            can_live,
-            fallback_reason.as_deref(),
+    if q.dir.is_none() && q.recursive != Some(false) {
+        return Ok(Json(
+            build_git_snapshot_tree(
+                &s,
+                &ws,
+                can_live,
+                fallback_reason.as_deref(),
+                q.include_hidden,
+            )
+            .await?,
+        ));
+    }
+
+    let limit = q.limit.unwrap_or(200);
+    let offset = q.offset.unwrap_or(0);
+    let (entries, total_in_dir, has_more) = if let Some(ref sha) = ws.head_commit_sha {
+        let gl = s
+            .git_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        gl.list_dir_entries_at_commit(
+            &ws.workspace_id,
+            sha,
+            &clean_dir,
             q.include_hidden,
+            limit,
+            offset,
         )
-        .await?,
-    ))
+        .await?
+    } else if clean_dir.is_empty() {
+        let list = vec![WorkspaceFileEntry {
+            name: "artifacts".to_string(),
+            path: "artifacts".to_string(),
+            is_dir: true,
+            zone: WorkspaceFileZone::Artifacts,
+            size_bytes: 0,
+            mtime: None,
+            hidden: false,
+            has_children: Some(false),
+            ignored: false,
+        }];
+        (list, 1, false)
+    } else {
+        (Vec::new(), 0, false)
+    };
+
+    let notice = if ws.head_commit_sha.is_none() {
+        "工作区尚无 Git 检查点提交记录。".to_string()
+    } else {
+        format_git_snapshot_notice(&ws, can_live, fallback_reason.as_deref())
+    };
+    let short_sha = ws
+        .head_commit_sha
+        .as_deref()
+        .map(|v| v.chars().take(8).collect::<String>())
+        .unwrap_or_else(|| "none".to_string());
+
+    Ok(Json(WorkspaceFileTreeResponse {
+        workspace_id: ws.workspace_id.clone(),
+        work_dir: ws.work_dir.clone(),
+        scope: WorkspaceFileScope::Workspace,
+        dir: clean_dir,
+        source: WorkspaceFileSource::ControlGitSnapshot,
+        can_live,
+        node_id: ws.assigned_node_id.clone(),
+        epoch: ws.current_epoch,
+        commit_sha: ws.head_commit_sha.clone(),
+        root_display_path: format!(
+            "<Control builtin_git>/ws/{}/epoch-{} @ {}",
+            ws.workspace_id, ws.current_epoch, short_sha
+        ),
+        notice: Some(notice),
+        entries,
+        truncated: has_more,
+        total_in_dir: Some(total_in_dir),
+        has_more,
+        next_offset: has_more.then_some(offset + limit.clamp(1, 1000)),
+        data_repo_summary: None,
+    }))
+}
+
+async fn get_workspace_files_search(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Query(q): Query<WorkspaceFileSearchQuery>,
+) -> Result<Json<WorkspaceFileSearchResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let mode = parse_file_source_mode(q.source.as_deref())?;
+    let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
+
+    if q.scope == WorkspaceFileScope::Data {
+        if ws.process_data_store.as_ref().is_none_or(|c| !c.enabled) {
+            return Err(TaskFlowError::Conflict(
+                "process_data_store is not enabled on workspace".into(),
+            )
+            .into());
+        }
+        if !can_live || matches!(mode, FileProxyMode::GitOnly) {
+            return Err(TaskFlowError::Conflict(
+                "workspace is not bound to an online healthy node for searching process data"
+                    .into(),
+            )
+            .into());
+        }
+    } else if !can_live && matches!(mode, FileProxyMode::LiveOnly) {
+        return Err(TaskFlowError::Conflict(
+            "workspace is not bound to an online healthy non-migrating node".into(),
+        )
+        .into());
+    }
+
+    if !matches!(mode, FileProxyMode::GitOnly)
+        && can_live
+        && let Some(ref n) = node
+    {
+        let url_path = format!("/agent/v1/workspaces/{}/files/search", ws.workspace_id);
+        let mut query = vec![
+            ("scope", scope_query_str(q.scope).to_string()),
+            ("q", q.q.clone()),
+            ("include_hidden", q.include_hidden.to_string()),
+            ("limit", q.limit.unwrap_or(100).to_string()),
+            ("work_dir", ws.work_dir.clone()),
+        ];
+        if let Some(hi) = q.hide_ignored {
+            query.push(("hide_ignored", hi.to_string()));
+        }
+        match fetch_agent_json_with_fallback::<WorkspaceFileSearchResponse>(
+            &s,
+            &n.node.endpoint,
+            &url_path,
+            &query,
+            q.scope == WorkspaceFileScope::Workspace && matches!(mode, FileProxyMode::Auto),
+        )
+        .await
+        {
+            AgentFetchOutcome::Ok(live) => return Ok(Json(live)),
+            AgentFetchOutcome::Fallback(_) => {}
+            AgentFetchOutcome::Fatal(err) => return Err(err),
+        }
+    }
+
+    let (entries, truncated) = if let Some(ref sha) = ws.head_commit_sha {
+        let gl = s
+            .git_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        gl.search_files_at_commit(
+            &ws.workspace_id,
+            sha,
+            &q.q,
+            q.include_hidden,
+            q.limit.unwrap_or(100),
+        )
+        .await?
+    } else {
+        (Vec::new(), false)
+    };
+
+    Ok(Json(WorkspaceFileSearchResponse {
+        workspace_id: ws.workspace_id,
+        scope: WorkspaceFileScope::Workspace,
+        source: WorkspaceFileSource::ControlGitSnapshot,
+        query: q.q,
+        entries,
+        truncated,
+    }))
 }
 
 async fn get_workspace_file_content(
@@ -1870,6 +2266,21 @@ async fn get_workspace_file_content(
     let mode = parse_file_source_mode(q.source.as_deref())?;
     let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
 
+    if q.scope == WorkspaceFileScope::Data {
+        if ws.process_data_store.as_ref().is_none_or(|c| !c.enabled) {
+            return Err(TaskFlowError::Conflict(
+                "process_data_store is not enabled on workspace".into(),
+            )
+            .into());
+        }
+        if !can_live || matches!(mode, FileProxyMode::GitOnly) {
+            return Err(TaskFlowError::Conflict(
+                "process data directory is only readable live when workspace node is online".into(),
+            )
+            .into());
+        }
+    }
+
     if !matches!(mode, FileProxyMode::GitOnly) {
         if !can_live {
             if matches!(mode, FileProxyMode::LiveOnly) {
@@ -1880,7 +2291,11 @@ async fn get_workspace_file_content(
             }
         } else if let Some(ref n) = node {
             let url_path = format!("/agent/v1/workspaces/{}/files/content", ws.workspace_id);
-            let mut query = vec![("path", q.path.clone()), ("work_dir", ws.work_dir.clone())];
+            let mut query = vec![
+                ("path", q.path.clone()),
+                ("scope", scope_query_str(q.scope).to_string()),
+                ("work_dir", ws.work_dir.clone()),
+            ];
             if let Some(ref m) = q.mode {
                 query.push(("mode", m.clone()));
             }
@@ -1892,7 +2307,7 @@ async fn get_workspace_file_content(
                 &n.node.endpoint,
                 &url_path,
                 &query,
-                matches!(mode, FileProxyMode::Auto),
+                q.scope == WorkspaceFileScope::Workspace && matches!(mode, FileProxyMode::Auto),
             )
             .await
             {
@@ -1918,6 +2333,22 @@ async fn get_workspace_file_download(
     let mode = parse_file_source_mode(q.source.as_deref())?;
     let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
 
+    if q.scope == WorkspaceFileScope::Data {
+        if ws.process_data_store.as_ref().is_none_or(|c| !c.enabled) {
+            return Err(TaskFlowError::Conflict(
+                "process_data_store is not enabled on workspace".into(),
+            )
+            .into());
+        }
+        if !can_live || matches!(mode, FileProxyMode::GitOnly) {
+            return Err(TaskFlowError::Conflict(
+                "process data directory is only downloadable live when workspace node is online"
+                    .into(),
+            )
+            .into());
+        }
+    }
+
     if !matches!(mode, FileProxyMode::GitOnly) {
         if !can_live {
             if matches!(mode, FileProxyMode::LiveOnly) {
@@ -1930,6 +2361,7 @@ async fn get_workspace_file_download(
             let url_path = format!("/agent/v1/workspaces/{}/files/download", ws.workspace_id);
             let query = [
                 ("path", clean_rel.clone()),
+                ("scope", scope_query_str(q.scope).to_string()),
                 ("work_dir", ws.work_dir.clone()),
             ];
             match agent_files_request_with(
@@ -1979,14 +2411,15 @@ async fn get_workspace_file_download(
                 Ok(resp) => {
                     let status = resp.status();
                     let body_bytes = resp.bytes().await.unwrap_or_default();
-                    let allow_fallback = matches!(mode, FileProxyMode::Auto)
+                    let allow_fallback = q.scope == WorkspaceFileScope::Workspace
+                        && matches!(mode, FileProxyMode::Auto)
                         && (status == reqwest::StatusCode::NOT_FOUND || status.is_server_error());
                     if !allow_fallback {
                         return Err(decode_agent_err(status, &body_bytes).await);
                     }
                 }
                 Err(e) => {
-                    if !matches!(mode, FileProxyMode::Auto) {
+                    if q.scope == WorkspaceFileScope::Data || !matches!(mode, FileProxyMode::Auto) {
                         return Err(TaskFlowError::Internal(format!(
                             "agent download request failed: {e}"
                         ))
@@ -1998,6 +2431,531 @@ async fn get_workspace_file_download(
     }
 
     build_git_snapshot_download(&s, &ws, &clean_rel).await
+}
+
+async fn sync_workspace_files_to_node(
+    s: &HttpState,
+    ws: &Workspace,
+    node: &WorkerNodeView,
+    changed_paths: Vec<String>,
+    force_overwrite: bool,
+) -> Result<SyncWorkspaceFilesResponse, AppHttpError> {
+    let target_commit_sha = ws.head_commit_sha.clone().ok_or_else(|| {
+        TaskFlowError::Conflict("workspace has no commit snapshot to dispatch".into())
+    })?;
+    let gl = s
+        .git_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let repo_url = gl.resolve_git_repo_url(
+        &ws.workspace_id,
+        s.control_advertise_url.as_deref(),
+        &node.node.endpoint,
+    );
+    let scoped_tok = gl
+        .issue_scoped_token(&ws.workspace_id, &node.node.node_id, ws.current_epoch, None)
+        .await;
+    let req = SyncWorkspaceFilesRequest {
+        workspace_id: ws.workspace_id.clone(),
+        work_dir: Some(ws.work_dir.clone()),
+        epoch: ws.current_epoch,
+        instance_token: ws.instance_token.clone().unwrap_or_default(),
+        git_repo_url: repo_url,
+        scoped_git_token: Some(scoped_tok),
+        target_commit_sha,
+        target_context_revision: ws.context_revision,
+        changed_paths,
+        force_overwrite,
+    };
+    let url_path = format!("/agent/v1/workspaces/{}/sync-files", ws.workspace_id);
+    let resp = agent_files_post_with(
+        &s.int_http,
+        &s.cluster_token,
+        &node.node.endpoint,
+        &url_path,
+    )
+    .json(&req)
+    .send()
+    .await
+    .map_err(|e| TaskFlowError::Internal(format!("agent sync-files failed: {e}")))?;
+    let status = resp.status();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("read sync-files response: {e}")))?;
+    if !status.is_success() {
+        return Err(decode_agent_err(status, &bytes).await);
+    }
+    let parsed = serde_json::from_slice::<SyncWorkspaceFilesResponse>(&bytes)
+        .map_err(|e| TaskFlowError::Internal(format!("decode sync-files response: {e}")))?;
+    Ok(parsed)
+}
+
+async fn commit_and_maybe_dispatch_workspace_files(
+    s: &HttpState,
+    ws_id: &str,
+    ops: Vec<WorkspaceFileOp>,
+    base_commit_sha: Option<&str>,
+    commit_message: &str,
+    auto_dispatch: bool,
+) -> Result<WorkspaceFileMutationResponse, AppHttpError> {
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let ws = lease.get_workspace(ws_id).await?;
+    let base_ref = match &ws.git_source {
+        GitRepoSource::BuiltinManaged { base_ref } => base_ref.clone(),
+        GitRepoSource::External { .. } => {
+            return Err(TaskFlowError::InvalidRequest(
+                "online file editing is only supported for BUILTIN_MANAGED workspaces".into(),
+            )
+            .into());
+        }
+    };
+    if ws.status == WorkspaceStatus::Migrating {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace '{}' is currently migrating; try again after migration finishes",
+            ws.workspace_id
+        ))
+        .into());
+    }
+    if let Some(expected_base) = base_commit_sha.map(str::trim).filter(|s| !s.is_empty())
+        && ws.head_commit_sha.as_deref() != Some(expected_base)
+    {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace '{}' changed concurrently on control plane (expected commit {}, current {:?})",
+            ws.workspace_id, expected_base, ws.head_commit_sha
+        ))
+        .into());
+    }
+
+    let branch = if ws.current_epoch > 0 {
+        format!("ws/{}/epoch-{}", ws.workspace_id, ws.current_epoch)
+    } else {
+        lease
+            .list_workspace_states(&ws.workspace_id)
+            .await
+            .ok()
+            .and_then(|states| states.into_iter().next())
+            .map(|st| st.git_branch)
+            .filter(|b| !b.is_empty())
+            .unwrap_or(base_ref)
+    };
+    let new_rev = ws.context_revision + 1;
+    let prev_oid = ws.head_commit_sha.clone();
+    let gl = s
+        .git_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let (out, changed_paths) = gl
+        .mutate_workspace_files_extended(
+            &ws.workspace_id,
+            &branch,
+            prev_oid.as_deref(),
+            ws.current_epoch,
+            new_rev,
+            &ws.common_goal,
+            &ws.retention_policy,
+            &ops,
+            commit_message,
+        )
+        .await?;
+
+    let mut updated_ws = match lease
+        .record_workspace_file_commit(
+            &ws.workspace_id,
+            ws.current_epoch,
+            prev_oid.as_deref(),
+            out.context_revision,
+            &out.git_branch,
+            &out.commit_sha,
+            &out.context_digest_sha256,
+            CommitReason::ManualEdit,
+        )
+        .await
+    {
+        Ok(w) => w,
+        Err(db_err) => {
+            let _ = gl
+                .rollback_branch_ref_if_matches(
+                    &ws.workspace_id,
+                    &out.git_branch,
+                    &out.commit_sha,
+                    prev_oid.as_deref(),
+                )
+                .await;
+            return Err(db_err.into());
+        }
+    };
+
+    if updated_ws.assigned_node_id.is_none() {
+        return Ok(WorkspaceFileMutationResponse {
+            workspace: updated_ws,
+            commit_sha: out.commit_sha,
+            context_revision: out.context_revision,
+            dispatched: false,
+            pending_sync: false,
+            changed_paths,
+            conflicts: Vec::new(),
+            message: "已提交至控制面 Git 仓库（工作区暂未绑定节点，调度时将自动检出）。"
+                .to_string(),
+        });
+    }
+
+    let is_running = matches!(
+        updated_ws.status,
+        WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput
+    );
+    if !auto_dispatch || is_running {
+        let msg = if is_running {
+            "工作区有任务正在运行：已安全提交至控制面 Git，待手动「立即分派到节点」或任务间隙同步。"
+        } else {
+            "已保存至控制面 Git，等待手动分派到节点。"
+        };
+        return Ok(WorkspaceFileMutationResponse {
+            workspace: updated_ws,
+            commit_sha: out.commit_sha,
+            context_revision: out.context_revision,
+            dispatched: false,
+            pending_sync: true,
+            changed_paths,
+            conflicts: Vec::new(),
+            message: msg.to_string(),
+        });
+    }
+
+    let mut sync_err_note: Option<String> = None;
+    let (_, node, can_live) = resolve_workspace_file_target(s, ws_id).await?;
+    if can_live && let Some(ref n) = node {
+        match sync_workspace_files_to_node(s, &updated_ws, n, changed_paths.clone(), false).await {
+            Ok(sync_resp) if sync_resp.conflict_paths.is_empty() => {
+                updated_ws = lease
+                    .mark_workspace_node_synced(
+                        &updated_ws.workspace_id,
+                        &sync_resp.synced_commit_sha,
+                    )
+                    .await?;
+                return Ok(WorkspaceFileMutationResponse {
+                    workspace: updated_ws,
+                    commit_sha: out.commit_sha,
+                    context_revision: out.context_revision,
+                    dispatched: true,
+                    pending_sync: false,
+                    changed_paths,
+                    conflicts: Vec::new(),
+                    message: format!("已提交至控制面并自动同步至工作节点 {}。", n.node.node_id),
+                });
+            }
+            Ok(sync_resp) => {
+                return Ok(WorkspaceFileMutationResponse {
+                    workspace: updated_ws,
+                    commit_sha: out.commit_sha,
+                    context_revision: out.context_revision,
+                    dispatched: false,
+                    pending_sync: true,
+                    changed_paths: sync_resp.conflict_paths,
+                    conflicts: sync_resp.conflicts,
+                    message: "已保存至控制面 Git，但工作节点存在本地未提交冲突；请查看差异并解决。"
+                        .to_string(),
+                });
+            }
+            Err(err) => {
+                sync_err_note = Some(err.0.to_string());
+            }
+        }
+    }
+
+    let message = match sync_err_note {
+        Some(err_msg) => {
+            format!("已保存至控制面 Git，同步工作节点失败（{err_msg}），待手动「立即分派到节点」。")
+        }
+        None => "已保存至控制面 Git，工作节点暂不可达，待节点恢复后可分派同步。".to_string(),
+    };
+
+    Ok(WorkspaceFileMutationResponse {
+        workspace: updated_ws,
+        commit_sha: out.commit_sha,
+        context_revision: out.context_revision,
+        dispatched: false,
+        pending_sync: true,
+        changed_paths,
+        conflicts: Vec::new(),
+        message,
+    })
+}
+
+async fn put_workspace_file_content(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Json(req): Json<PutWorkspaceFileContentRequest>,
+) -> Result<Json<WorkspaceFileMutationResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let msg = req
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("online edit {}", req.path));
+    let op = WorkspaceFileOp::Upsert {
+        path: req.path,
+        content: req.content,
+        base_sha256: req.base_sha256,
+    };
+    commit_and_maybe_dispatch_workspace_files(
+        &s,
+        &ws_id,
+        vec![op],
+        req.base_commit_sha.as_deref(),
+        &msg,
+        req.auto_dispatch,
+    )
+    .await
+    .map(Json)
+}
+
+async fn post_workspace_files_batch(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Json(req): Json<BatchWorkspaceFilesRequest>,
+) -> Result<Json<WorkspaceFileMutationResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let mut ops = Vec::with_capacity(req.upserts.len() + req.deletes.len());
+    for d in req.deletes {
+        ops.push(WorkspaceFileOp::Delete {
+            path: d,
+            recursive: false,
+        });
+    }
+    for u in req.upserts {
+        ops.push(WorkspaceFileOp::Upsert {
+            path: u.path,
+            content: u.content,
+            base_sha256: None,
+        });
+    }
+    let msg = req
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or("batch workspace files update")
+        .to_string();
+    commit_and_maybe_dispatch_workspace_files(
+        &s,
+        &ws_id,
+        ops,
+        req.base_commit_sha.as_deref(),
+        &msg,
+        req.auto_dispatch,
+    )
+    .await
+    .map(Json)
+}
+
+async fn post_workspace_files_mkdir(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Json(req): Json<MkdirWorkspaceFileRequest>,
+) -> Result<Json<WorkspaceFileMutationResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let msg = format!("mkdir {}", req.path);
+    commit_and_maybe_dispatch_workspace_files(
+        &s,
+        &ws_id,
+        vec![WorkspaceFileOp::Mkdir { path: req.path }],
+        None,
+        &msg,
+        req.auto_dispatch,
+    )
+    .await
+    .map(Json)
+}
+
+async fn post_workspace_files_rename(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Json(req): Json<RenameWorkspaceFileRequest>,
+) -> Result<Json<WorkspaceFileMutationResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let msg = format!("rename {} -> {}", req.from_path, req.to_path);
+    commit_and_maybe_dispatch_workspace_files(
+        &s,
+        &ws_id,
+        vec![WorkspaceFileOp::Rename {
+            from_path: req.from_path,
+            to_path: req.to_path,
+        }],
+        req.base_commit_sha.as_deref(),
+        &msg,
+        req.auto_dispatch,
+    )
+    .await
+    .map(Json)
+}
+
+async fn delete_workspace_file(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Query(q): Query<DeleteWorkspaceFileQuery>,
+) -> Result<Json<WorkspaceFileMutationResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let msg = format!("delete {}", q.path);
+    commit_and_maybe_dispatch_workspace_files(
+        &s,
+        &ws_id,
+        vec![WorkspaceFileOp::Delete {
+            path: q.path,
+            recursive: q.recursive,
+        }],
+        q.base_commit_sha.as_deref(),
+        &msg,
+        q.auto_dispatch,
+    )
+    .await
+    .map(Json)
+}
+
+async fn post_dispatch_workspace_files(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    body: Option<Json<DispatchWorkspaceFilesRequest>>,
+) -> Result<Response, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
+    if !matches!(ws.git_source, GitRepoSource::BuiltinManaged { .. }) {
+        return Err(TaskFlowError::InvalidRequest(
+            "file dispatch is only supported for BUILTIN_MANAGED workspaces".into(),
+        )
+        .into());
+    }
+    if !can_live {
+        return Err(TaskFlowError::Conflict(
+            "workspace is not bound to an online healthy non-migrating node".into(),
+        )
+        .into());
+    }
+    let Some(ref n) = node else {
+        return Err(TaskFlowError::Conflict("workspace node unavailable".into()).into());
+    };
+    let sync_resp =
+        sync_workspace_files_to_node(&s, &ws, n, req.changed_paths.clone(), req.force_overwrite)
+            .await?;
+
+    if !sync_resp.conflict_paths.is_empty() {
+        let conflict = WorkspaceFileConflictResponse {
+            code: "ERR_CONFLICT".to_string(),
+            message: format!(
+                "工作节点 {} 存在未提交本地修改与本次分派冲突（{} 个文件）",
+                n.node.node_id,
+                sync_resp.conflict_paths.len()
+            ),
+            workspace_id: ws.workspace_id,
+            head_commit_sha: ws.head_commit_sha.unwrap_or_default(),
+            conflict_paths: sync_resp.conflict_paths,
+            conflicts: sync_resp.conflicts,
+        };
+        return Ok((StatusCode::CONFLICT, Json(conflict)).into_response());
+    }
+
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let updated_ws = lease
+        .mark_workspace_node_synced(&ws_id, &sync_resp.synced_commit_sha)
+        .await?;
+    let pending_sync = updated_ws.head_commit_sha != updated_ws.node_synced_commit_sha;
+    let resp = WorkspaceFileMutationResponse {
+        workspace: updated_ws,
+        commit_sha: sync_resp.synced_commit_sha,
+        context_revision: ws.context_revision,
+        dispatched: true,
+        pending_sync,
+        changed_paths: req.changed_paths,
+        conflicts: Vec::new(),
+        message: format!("已分派同步至节点 {}。", n.node.node_id),
+    };
+    Ok((StatusCode::OK, Json(resp)).into_response())
+}
+
+async fn post_push_workspace_data_repo(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> Result<Json<PushDataRepoResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
+    let Some(pds) = ws.process_data_store.clone().filter(|p| p.enabled) else {
+        return Err(TaskFlowError::InvalidRequest(
+            "process_data_store is not enabled on workspace".into(),
+        )
+        .into());
+    };
+    if !can_live {
+        return Err(TaskFlowError::Conflict(
+            "workspace is not bound to an online healthy non-migrating node".into(),
+        )
+        .into());
+    }
+    let Some(ref n) = node else {
+        return Err(TaskFlowError::Conflict("workspace node unavailable".into()).into());
+    };
+    let msg = body
+        .as_ref()
+        .and_then(|v| v.get("message"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let agent_req = PushDataRepoRequest {
+        workspace_id: ws.workspace_id.clone(),
+        work_dir: Some(ws.work_dir.clone()),
+        epoch: ws.current_epoch,
+        instance_token: ws.instance_token.clone().unwrap_or_default(),
+        process_data_store: pds,
+        message: msg,
+    };
+    let url_path = format!("/agent/v1/workspaces/{}/data-repo/push", ws.workspace_id);
+    let resp = agent_files_post_with(&s.int_http, &s.cluster_token, &n.node.endpoint, &url_path)
+        .json(&agent_req)
+        .send()
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("agent data-repo/push failed: {e}")))?;
+    let status = resp.status();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("read data-repo/push response: {e}")))?;
+    if !status.is_success() {
+        return Err(decode_agent_err(status, &bytes).await);
+    }
+    let parsed = serde_json::from_slice::<PushDataRepoResponse>(&bytes)
+        .map_err(|e| TaskFlowError::Internal(format!("decode data-repo/push response: {e}")))?;
+
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let _ = lease
+        .update_workspace_data_repo_state(
+            &ws.workspace_id,
+            None,
+            Some(&parsed.data_repo_branch),
+            (!parsed.head_commit_sha.is_empty()).then_some(parsed.head_commit_sha.as_str()),
+            parsed.dirty_count,
+            ws.data_disk_used_mb,
+        )
+        .await;
+
+    Ok(Json(parsed))
 }
 
 async fn post_workspace_action(

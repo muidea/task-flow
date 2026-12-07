@@ -197,22 +197,188 @@ fn validate_cross_platform_rel_path(raw: &str, kind: &str) -> TaskFlowResult<Str
 
 /// Normalizes and validates a workspace relative path for supplemental context files.
 /// Rejects empty, absolute, traversal (`..` / `.`), backslash/nul/control chars, Windows-illegal chars/device names,
-/// and reserved `.git*`/`.taskflow*`/`tmp*` paths.
+/// and reserved `.git*`/`.taskflow*`/`tmp*` paths (case-insensitive, plus nested `.git`).
 pub fn normalize_and_validate_seed_path(raw: &str) -> TaskFlowResult<String> {
     let clean = validate_cross_platform_rel_path(raw, "seed file path")?;
-    if clean == ".git"
-        || clean.starts_with(".git/")
-        || clean == ".gitignore"
-        || clean == ".taskflow"
-        || clean.starts_with(".taskflow/")
-        || clean == "tmp"
-        || clean.starts_with("tmp/")
+    let mut segments = clean.split('/');
+    let first = segments.next().unwrap_or("");
+    if first.eq_ignore_ascii_case(".git")
+        || first.eq_ignore_ascii_case(".gitignore")
+        || first.eq_ignore_ascii_case(".taskflow")
+        || first.eq_ignore_ascii_case("tmp")
+        || clean.split('/').any(|s| s.eq_ignore_ascii_case(".git"))
     {
         return Err(TaskFlowError::InvalidRequest(format!(
-            "reserved path '{clean}' cannot be modified via seed files"
+            "reserved path '{clean}' cannot be modified"
         )));
     }
     Ok(clean)
+}
+
+/// Validates a single-segment `workspace_id` so it cannot contain path separators or traversal sequences.
+pub fn validate_workspace_id_segment(raw: &str) -> TaskFlowResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(TaskFlowError::InvalidRequest(
+            "workspace_id must be between 1 and 128 characters".to_string(),
+        ));
+    }
+    if trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed.chars().any(|c| (c as u32) < 0x20 || c == '\x7f')
+    {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "invalid workspace_id '{raw}'"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Rejects creating or renaming a regular file directly onto reserved directory path `artifacts`.
+pub fn reject_reserved_dir_as_file_path(clean: &str) -> TaskFlowResult<()> {
+    if clean.eq_ignore_ascii_case("artifacts") {
+        return Err(TaskFlowError::InvalidRequest(
+            "'artifacts' is a reserved workspace directory and cannot be overwritten by a file"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a Git branch/ref name against injection or invalid ref syntax.
+pub fn validate_git_ref_name(raw: &str, field: &str) -> TaskFlowResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{field} cannot be empty"
+        )));
+    }
+    if trimmed.starts_with('-')
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
+        || trimmed.ends_with(".lock")
+        || trimmed.contains("..")
+        || trimmed.contains("//")
+        || trimmed.contains("@{")
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| {
+            c.is_whitespace()
+                || (c as u32) < 0x20
+                || c == '\x7f'
+                || matches!(c, '~' | '^' | ':' | '?' | '*' | '[')
+        })
+    {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "invalid git ref name in {field}: '{raw}'"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates `ProcessDataStoreConfig` fields to block Git flag injection and embedded secret credentials.
+pub fn validate_process_data_store_config(cfg: &ProcessDataStoreConfig) -> TaskFlowResult<()> {
+    if !cfg.enabled {
+        return Ok(());
+    }
+    let url = cfg.git_repo_url.trim();
+    if url.is_empty() {
+        return Err(TaskFlowError::InvalidRequest(
+            "process_data_store.git_repo_url cannot be empty when enabled".to_string(),
+        ));
+    }
+    if url.starts_with('-') {
+        return Err(TaskFlowError::InvalidRequest(
+            "process_data_store.git_repo_url cannot start with '-'".to_string(),
+        ));
+    }
+    if url.chars().any(|c| (c as u32) < 0x20 || c == '\x7f') {
+        return Err(TaskFlowError::InvalidRequest(
+            "process_data_store.git_repo_url contains illegal control characters".to_string(),
+        ));
+    }
+    let lower = url.to_ascii_lowercase();
+    let is_network_url = lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("ssh://")
+        || lower.starts_with("git@");
+    let is_file_url = lower.starts_with("file://");
+    let bytes = url.as_bytes();
+    let is_abs_fs = url.starts_with('/')
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'/' || bytes[2] == b'\\'));
+    if !is_network_url && !is_file_url && !is_abs_fs {
+        return Err(TaskFlowError::InvalidRequest(
+            "process_data_store.git_repo_url must use https://, http://, ssh://, git@, file://, or an absolute path".to_string(),
+        ));
+    }
+    if (is_network_url || is_file_url) && url.chars().any(|c| c.is_whitespace()) {
+        return Err(TaskFlowError::InvalidRequest(
+            "process_data_store.git_repo_url cannot contain whitespace".to_string(),
+        ));
+    }
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let rest = &url[url.find("://").unwrap() + 3..];
+        let authority = rest.split('/').next().unwrap_or("");
+        if authority.contains('@') {
+            return Err(TaskFlowError::InvalidRequest(
+                "process_data_store.git_repo_url must not contain embedded credentials; use credential_ref instead".to_string(),
+            ));
+        }
+    } else if lower.starts_with("ssh://") {
+        let rest = &url["ssh://".len()..];
+        let authority = rest.split('/').next().unwrap_or("");
+        if let Some((userinfo, _)) = authority.split_once('@')
+            && userinfo.contains(':')
+        {
+            return Err(TaskFlowError::InvalidRequest(
+                "process_data_store.git_repo_url must not contain embedded passwords".to_string(),
+            ));
+        }
+    }
+
+    validate_git_ref_name(&cfg.base_ref, "process_data_store.base_ref")?;
+    if let Some(wb) = cfg
+        .work_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_git_ref_name(wb, "process_data_store.work_branch")?;
+    }
+    Ok(())
+}
+
+/// Strips any embedded userinfo/password from URLs before persisting anchors, setting env vars, or logging errors.
+pub fn sanitize_git_url_for_display(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(scheme_end) = trimmed.find("://") {
+        let scheme = &trimmed[..scheme_end];
+        let scheme_lower = scheme.to_ascii_lowercase();
+        if matches!(scheme_lower.as_str(), "http" | "https" | "ssh" | "git") {
+            let after_scheme = &trimmed[scheme_end + 3..];
+            let (authority, suffix) = match after_scheme.find(['/', '?', '#']) {
+                Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+                None => (after_scheme, ""),
+            };
+            if let Some((userinfo, host)) = authority.rsplit_once('@') {
+                if scheme_lower == "ssh" {
+                    let clean_user = userinfo.split(':').next().unwrap_or("");
+                    if !clean_user.is_empty() {
+                        return format!("{scheme}://{clean_user}@{host}{suffix}");
+                    }
+                }
+                return format!("{scheme}://{host}{suffix}");
+            }
+        }
+    }
+    trimmed.to_string()
 }
 
 /// Normalizes and validates a per-Workspace relative `work_dir` placed under Agent `<workspace_root>/workspaces/<work_dir>`.
@@ -311,6 +477,8 @@ pub struct CreateWorkspaceRequest {
     pub work_dir: Option<String>,
     #[serde(default)]
     pub seed_files: Vec<WorkspaceSeedFile>,
+    #[serde(default)]
+    pub process_data_store: Option<ProcessDataStoreConfig>,
 }
 
 fn default_owner_group() -> String {
@@ -335,6 +503,8 @@ pub struct PatchWorkspaceRequest {
     pub allow_auto_plan_mutation: Option<bool>,
     pub priority: Option<TaskPriority>,
     pub affinity_tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub process_data_store: Option<ProcessDataStoreConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -602,6 +772,10 @@ pub struct CommitWorkspaceStateRequest {
     pub structured_outcome: Option<Value>,
     #[serde(default)]
     pub item_error: Option<String>,
+    #[serde(default)]
+    pub data_repo_branch: Option<String>,
+    #[serde(default)]
+    pub data_repo_commit_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -658,6 +832,24 @@ pub const MAX_FILE_PREVIEW_TAIL_BYTES: usize = 256 * 1024;
 pub enum WorkspaceFileSource {
     AgentLive,
     ControlGitSnapshot,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceFileScope {
+    #[default]
+    Workspace,
+    Data,
+}
+
+impl WorkspaceFileScope {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::Data => "data",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -667,6 +859,25 @@ pub enum WorkspaceFileZone {
     Artifacts,
     Tmp,
     System,
+    ProcessData,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DataRepoStatusSummary {
+    pub enabled: bool,
+    pub git_repo_url: String,
+    pub branch: String,
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    #[serde(default)]
+    pub dirty_count: u32,
+    #[serde(default)]
+    pub disk_used_mb: u64,
+    #[serde(default)]
+    pub active_data_dir: Option<String>,
+    pub sync_policy: DataRepoSyncPolicy,
+    #[serde(default)]
+    pub required_disk_mb: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -680,12 +891,28 @@ pub struct WorkspaceFileEntry {
     pub mtime: Option<String>,
     #[serde(default)]
     pub hidden: bool,
+    #[serde(default)]
+    pub has_children: Option<bool>,
+    #[serde(default)]
+    pub ignored: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct WorkspaceFileTreeQuery {
     #[serde(default)]
+    pub scope: WorkspaceFileScope,
+    #[serde(default)]
+    pub dir: Option<String>,
+    #[serde(default)]
+    pub recursive: Option<bool>,
+    #[serde(default)]
     pub include_hidden: bool,
+    #[serde(default)]
+    pub hide_ignored: Option<bool>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub offset: Option<usize>,
     #[serde(default)]
     pub source: Option<String>,
     #[serde(default)]
@@ -696,6 +923,10 @@ pub struct WorkspaceFileTreeQuery {
 pub struct WorkspaceFileTreeResponse {
     pub workspace_id: String,
     pub work_dir: String,
+    #[serde(default)]
+    pub scope: WorkspaceFileScope,
+    #[serde(default)]
+    pub dir: String,
     pub source: WorkspaceFileSource,
     pub can_live: bool,
     #[serde(default)]
@@ -709,11 +940,21 @@ pub struct WorkspaceFileTreeResponse {
     pub entries: Vec<WorkspaceFileEntry>,
     #[serde(default)]
     pub truncated: bool,
+    #[serde(default)]
+    pub total_in_dir: Option<usize>,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub next_offset: Option<usize>,
+    #[serde(default)]
+    pub data_repo_summary: Option<DataRepoStatusSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct WorkspaceFileContentQuery {
     pub path: String,
+    #[serde(default)]
+    pub scope: WorkspaceFileScope,
     #[serde(default)]
     pub mode: Option<String>,
     #[serde(default)]
@@ -748,9 +989,156 @@ pub struct WorkspaceFileContentResponse {
 pub struct WorkspaceFileDownloadQuery {
     pub path: String,
     #[serde(default)]
+    pub scope: WorkspaceFileScope,
+    #[serde(default)]
     pub source: Option<String>,
     #[serde(default)]
     pub work_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WorkspaceFileSearchQuery {
+    #[serde(default)]
+    pub scope: WorkspaceFileScope,
+    #[serde(default)]
+    pub q: String,
+    #[serde(default)]
+    pub include_hidden: bool,
+    #[serde(default)]
+    pub hide_ignored: Option<bool>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub work_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceFileSearchResponse {
+    pub workspace_id: String,
+    pub scope: WorkspaceFileScope,
+    pub source: WorkspaceFileSource,
+    pub query: String,
+    pub entries: Vec<WorkspaceFileEntry>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PutWorkspaceFileContentRequest {
+    pub path: String,
+    pub content: String,
+    #[serde(default)]
+    pub base_sha256: Option<String>,
+    #[serde(default)]
+    pub base_commit_sha: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default = "default_true_flag")]
+    pub auto_dispatch: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BatchWorkspaceFilesRequest {
+    #[serde(default)]
+    pub upserts: Vec<WorkspaceSeedFile>,
+    #[serde(default)]
+    pub deletes: Vec<String>,
+    #[serde(default)]
+    pub base_commit_sha: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default = "default_true_flag")]
+    pub auto_dispatch: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MkdirWorkspaceFileRequest {
+    pub path: String,
+    #[serde(default = "default_true_flag")]
+    pub auto_dispatch: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenameWorkspaceFileRequest {
+    pub from_path: String,
+    pub to_path: String,
+    #[serde(default)]
+    pub base_commit_sha: Option<String>,
+    #[serde(default = "default_true_flag")]
+    pub auto_dispatch: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DeleteWorkspaceFileQuery {
+    pub path: String,
+    #[serde(default)]
+    pub recursive: bool,
+    #[serde(default)]
+    pub base_commit_sha: Option<String>,
+    #[serde(default = "default_true_flag")]
+    pub auto_dispatch: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DispatchWorkspaceFilesRequest {
+    #[serde(default)]
+    pub force_overwrite: bool,
+    #[serde(default)]
+    pub changed_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceFileMutationResponse {
+    pub workspace: Workspace,
+    pub commit_sha: String,
+    pub context_revision: i64,
+    pub dispatched: bool,
+    pub pending_sync: bool,
+    #[serde(default)]
+    pub changed_paths: Vec<String>,
+    #[serde(default)]
+    pub conflicts: Vec<crate::agent::ConflictFileDetail>,
+    #[serde(default)]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceFileConflictResponse {
+    pub code: String,
+    pub message: String,
+    pub workspace_id: String,
+    pub head_commit_sha: String,
+    pub conflict_paths: Vec<String>,
+    #[serde(default)]
+    pub conflicts: Vec<crate::agent::ConflictFileDetail>,
+}
+
+/// Validates optional subdirectory path for single-level tree listing (`""` = root).
+/// Rejects leading `/` / `\` so absolute paths fail cleanly instead of being silently stripped.
+pub fn normalize_and_validate_dir_path(raw: Option<&str>) -> Result<String, String> {
+    let trimmed = raw.unwrap_or("").trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return Ok(String::new());
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err(format!("absolute dir path '{trimmed}' is not allowed"));
+    }
+    let clean_end = trimmed.trim_end_matches(['/', '\\']);
+    if clean_end.is_empty() || clean_end == "." {
+        return Ok(String::new());
+    }
+    normalize_and_validate_workspace_file_path(clean_end)
+}
+
+/// Normalizes and validates an editable workspace relative path (rejects `.git`, `.gitignore`, `.taskflow`, `tmp`).
+pub fn normalize_and_validate_editable_workspace_path(raw: &str) -> TaskFlowResult<String> {
+    normalize_and_validate_seed_path(raw)
 }
 
 /// Normalizes and validates a workspace relative path for read-only browsing/download.
@@ -780,10 +1168,8 @@ pub fn normalize_and_validate_workspace_file_path(raw: &str) -> Result<String, S
         segments.push(seg);
     }
 
-    if let Some(first) = segments.first() {
-        if first.eq_ignore_ascii_case(".git") {
-            return Err("access to '.git' directory is not permitted".to_string());
-        }
+    if segments.iter().any(|s| s.eq_ignore_ascii_case(".git")) {
+        return Err("access to '.git' directory is not permitted".to_string());
     }
 
     Ok(segments.join("/"))
@@ -1137,5 +1523,73 @@ mod tests {
             }
             other => panic!("unexpected event variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn dir_path_and_editable_workspace_path_validation() {
+        assert_eq!(normalize_and_validate_dir_path(None).unwrap(), "");
+        assert_eq!(normalize_and_validate_dir_path(Some("")).unwrap(), "");
+        assert_eq!(
+            normalize_and_validate_dir_path(Some("docs/")).unwrap(),
+            "docs"
+        );
+        assert!(normalize_and_validate_dir_path(Some("../escape")).is_err());
+        assert!(normalize_and_validate_dir_path(Some(".git/objects")).is_err());
+
+        assert_eq!(
+            normalize_and_validate_editable_workspace_path("docs/plan.md").unwrap(),
+            "docs/plan.md"
+        );
+        assert_eq!(
+            normalize_and_validate_editable_workspace_path("artifacts/out.json").unwrap(),
+            "artifacts/out.json"
+        );
+        assert!(normalize_and_validate_editable_workspace_path(".git/config").is_err());
+        assert!(normalize_and_validate_editable_workspace_path(".GIT/config").is_err());
+        assert!(normalize_and_validate_editable_workspace_path("sub/.git/config").is_err());
+        assert!(normalize_and_validate_workspace_file_path("subrepo/.git/config").is_err());
+        assert!(normalize_and_validate_dir_path(Some("/docs")).is_err());
+        assert!(normalize_and_validate_editable_workspace_path(".gitignore").is_err());
+        assert!(normalize_and_validate_editable_workspace_path(".GitIgnore").is_err());
+        assert!(normalize_and_validate_editable_workspace_path(".taskflow/context.json").is_err());
+        assert!(normalize_and_validate_editable_workspace_path(".TASKFLOW/context.json").is_err());
+        assert!(normalize_and_validate_editable_workspace_path("tmp/scratch.txt").is_err());
+        assert!(normalize_and_validate_editable_workspace_path("TMP/scratch.txt").is_err());
+        assert!(normalize_and_validate_editable_workspace_path("../outside.txt").is_err());
+        assert!(reject_reserved_dir_as_file_path("artifacts").is_err());
+        assert!(reject_reserved_dir_as_file_path("ARTIFACTS").is_err());
+        assert!(reject_reserved_dir_as_file_path("artifacts/out.json").is_ok());
+
+        assert!(validate_workspace_id_segment("WS-1").is_ok());
+        assert!(validate_workspace_id_segment("..").is_err());
+        assert!(validate_workspace_id_segment("a/b").is_err());
+
+        let mut cfg = ProcessDataStoreConfig {
+            enabled: true,
+            git_repo_url: "https://github.com/org/repo.git".into(),
+            base_ref: "main".into(),
+            work_branch: Some("taskflow/feat-1".into()),
+            ..Default::default()
+        };
+        assert!(validate_process_data_store_config(&cfg).is_ok());
+
+        cfg.git_repo_url = "--upload-pack=evil".into();
+        assert!(validate_process_data_store_config(&cfg).is_err());
+
+        cfg.git_repo_url = "https://user:secret@github.com/org/repo.git".into();
+        assert!(validate_process_data_store_config(&cfg).is_err());
+
+        cfg.git_repo_url = "git@github.com:org/repo.git".into();
+        cfg.work_branch = Some("-evil".into());
+        assert!(validate_process_data_store_config(&cfg).is_err());
+
+        assert_eq!(
+            sanitize_git_url_for_display("https://tok@github.com/org/repo.git"),
+            "https://github.com/org/repo.git"
+        );
+        assert_eq!(
+            sanitize_git_url_for_display("ssh://git:secret@github.com/org/repo.git"),
+            "ssh://git@github.com/org/repo.git"
+        );
     }
 }

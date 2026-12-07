@@ -2,14 +2,15 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use taskflow_proto::{
     AcpPermissionMode, ArtifactEntry, CommitReason, CommitWorkspaceStateRequest, CreateNodeRequest,
-    CreateTaskItemRequest, CreateWorkTaskRequest, CreateWorkspaceRequest, DiskPartitionInfo,
-    ExecutionDriverMode, GitRepoSource, HostInfo, HostedWorkspaceReport, HostingMode,
-    InteractionPromptKind, InteractionTimeoutPolicy, MigrateWorkspaceRequest, MigrationMode,
-    MigrationPhase, NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest, PatchNodeRequest,
-    PatchWorkspaceRequest, PendingInteraction, PlatformArtifacts, ProposedTaskItem,
-    ReleaseManifest, ReportWorkspaceStatusRequest, SessionMode, TaskFlowError, TaskItemAction,
-    TaskItemStatus, TaskPriority, TaskStatus, UpdateJob, UpdateJobStatus, UpdateRole,
-    WorkspaceAction, WorkspaceRetentionPolicy, WorkspaceStatus,
+    CreateTaskItemRequest, CreateWorkTaskRequest, CreateWorkspaceRequest, DataRepoSyncPolicy,
+    DataRootInfo, DiskPartitionInfo, ExecutionDriverMode, GitRepoSource, HostInfo,
+    HostedWorkspaceReport, HostingMode, InteractionPromptKind, InteractionTimeoutPolicy,
+    MigrateWorkspaceRequest, MigrationMode, MigrationPhase, NodeAdminStatus, NodeHealthStatus,
+    NodeHeartbeatRequest, PatchNodeRequest, PatchWorkspaceRequest, PendingInteraction,
+    PlatformArtifacts, ProcessDataStoreConfig, ProposedTaskItem, ReleaseManifest,
+    ReportWorkspaceStatusRequest, SessionMode, TaskFlowError, TaskItemAction, TaskItemStatus,
+    TaskPriority, TaskStatus, UpdateJob, UpdateJobStatus, UpdateRole, WorkspaceAction,
+    WorkspaceRetentionPolicy, WorkspaceStatus,
 };
 use taskflow_storage::TaskFlowRepo;
 
@@ -108,6 +109,7 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
                 assigned_node_id: None,
                 work_dir: None,
                 seed_files: vec![],
+                process_data_store: None,
             },
             None,
         )
@@ -138,6 +140,7 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
         assigned_node_id: None,
         work_dir: None,
         seed_files: vec![],
+        process_data_store: None,
     };
     let (ws, created1) = repo
         .create_workspace(ws_req.clone(), Some("req-ws-1"))
@@ -309,6 +312,8 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
                 item_progress_pct: Some(100),
                 structured_outcome: Some(json!({"tps": 55000})),
                 item_error: None,
+                data_repo_branch: None,
+                data_repo_commit_sha: None,
             },
         )
         .await
@@ -409,6 +414,7 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
                     local_context_revision: 1,
                     local_head_sha: Some(sha1_hex('a')),
                     has_active_execution: true,
+                    ..Default::default()
                 }],
                 host_info: None,
             },
@@ -470,6 +476,7 @@ async fn migration_handover_gc_and_slot_checks() {
                 assigned_node_id: None,
                 work_dir: None,
                 seed_files: vec![],
+                process_data_store: None,
             },
             None,
         )
@@ -553,6 +560,7 @@ async fn migration_handover_gc_and_slot_checks() {
                     local_context_revision: 0,
                     local_head_sha: None,
                     has_active_execution: false,
+                    ..Default::default()
                 }],
                 host_info: None,
             },
@@ -748,6 +756,7 @@ async fn accept_proposed_items_idempotent_compensation_and_skip_from_running() {
                 assigned_node_id: None,
                 work_dir: None,
                 seed_files: vec![],
+                process_data_store: None,
             },
             None,
         )
@@ -1020,6 +1029,7 @@ async fn delete_workspace_rejects_active_migration_in_prefetch_phase() {
                 assigned_node_id: None,
                 work_dir: None,
                 seed_files: vec![],
+                process_data_store: None,
             },
             None,
         )
@@ -1095,6 +1105,7 @@ async fn heartbeat_completes_activating_migration_even_after_fast_workspace_comp
                 assigned_node_id: None,
                 work_dir: None,
                 seed_files: vec![],
+                process_data_store: None,
             },
             None,
         )
@@ -1149,6 +1160,7 @@ async fn heartbeat_completes_activating_migration_even_after_fast_workspace_comp
                     local_context_revision: 1,
                     local_head_sha: None,
                     has_active_execution: false,
+                    ..Default::default()
                 }],
                 host_info: None,
             },
@@ -1214,6 +1226,7 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
                         assigned_node_id: None,
                         work_dir: None,
                         seed_files: vec![],
+                        process_data_store: None,
                     },
                     None,
                 )
@@ -1301,6 +1314,7 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
                 assigned_node_id: None,
                 work_dir: Some("./team-a\\proj-1".into()),
                 seed_files: vec![],
+                process_data_store: None,
             },
             None,
         )
@@ -1326,6 +1340,7 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
                 assigned_node_id: None,
                 work_dir: Some("TEAM-A/proj-1".into()),
                 seed_files: vec![],
+                process_data_store: None,
             },
             None,
         )
@@ -1352,6 +1367,7 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
                     assigned_node_id: None,
                     work_dir: Some(bad.into()),
                     seed_files: vec![],
+                    process_data_store: None,
                 },
                 None,
             )
@@ -1554,6 +1570,7 @@ async fn pause_resume_reconciles_completed_and_resets_paused_items() {
                 assigned_node_id: None,
                 work_dir: None,
                 seed_files: vec![],
+                process_data_store: None,
             },
             None,
         )
@@ -1663,6 +1680,7 @@ async fn pause_resume_reconciles_completed_and_resets_paused_items() {
                 assigned_node_id: None,
                 work_dir: None,
                 seed_files: vec![],
+                process_data_store: None,
             },
             None,
         )
@@ -1792,6 +1810,7 @@ async fn acp_driver_config_persists_and_ensure_session_turn_reuses_idle_item() {
                 assigned_node_id: None,
                 work_dir: None,
                 seed_files: vec![],
+                process_data_store: None,
             },
             None,
         )
@@ -1874,6 +1893,7 @@ async fn acp_driver_config_persists_and_ensure_session_turn_reuses_idle_item() {
                 assigned_node_id: None,
                 work_dir: None,
                 seed_files: vec![],
+                process_data_store: None,
             },
             None,
         )
@@ -1940,6 +1960,8 @@ async fn acp_driver_config_persists_and_ensure_session_turn_reuses_idle_item() {
             item_progress_pct: Some(50),
             structured_outcome: None,
             item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
         },
     )
     .await
@@ -2001,6 +2023,7 @@ async fn next_runnable_item_preferring_and_pending_acp_turn_reuse() {
                 allow_auto_plan_mutation: false,
                 assigned_node_id: None,
                 work_dir: None,
+                process_data_store: None,
             },
             None,
         )
@@ -2169,6 +2192,7 @@ async fn node_view_distinguishes_hosted_vs_busy_workspaces() {
                 assigned_node_id: Some("n-busy-test".into()),
                 work_dir: None,
                 seed_files: vec![],
+                process_data_store: None,
             },
             None,
         )
@@ -2247,6 +2271,7 @@ async fn node_view_distinguishes_hosted_vs_busy_workspaces() {
                 assigned_node_id: Some("n-busy-test".into()),
                 work_dir: None,
                 seed_files: vec![],
+                process_data_store: None,
             },
             None,
         )
@@ -2351,6 +2376,7 @@ async fn failed_item_with_ready_sibling_rolls_up_to_blocked_and_heartbeat_heals_
                 assigned_node_id: Some("n-heal".into()),
                 work_dir: None,
                 seed_files: vec![],
+                process_data_store: None,
             },
             None,
         )
@@ -2481,6 +2507,7 @@ async fn failed_item_with_ready_sibling_rolls_up_to_blocked_and_heartbeat_heals_
                 local_context_revision: 0,
                 local_head_sha: None,
                 has_active_execution: false,
+                ..Default::default()
             }],
             host_info: None,
         },
@@ -2500,4 +2527,305 @@ async fn failed_item_with_ready_sibling_rolls_up_to_blocked_and_heartbeat_heals_
         .unwrap();
     let ws_retried = repo.get_workspace(&ws.workspace_id).await.unwrap();
     assert_eq!(ws_retried.status, WorkspaceStatus::Idle);
+}
+
+#[tokio::test]
+async fn pds_admission_patch_guards_and_authoritative_data_sha_persistence() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+
+    // Register node without matching data_roots and node with nvme data_root.
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-plain".into()),
+        name: "Plain Node".into(),
+        endpoint: "http://127.0.0.1:41001".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec![],
+        max_slots: 4,
+        disk_total_mb: 10_000,
+        disk_used_mb: 1_000,
+        host_info: Some(HostInfo {
+            os_family: "linux".into(),
+            ..Default::default()
+        }),
+    })
+    .await
+    .unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-nvme".into()),
+        name: "NVMe Node".into(),
+        endpoint: "http://127.0.0.1:41002".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec![],
+        max_slots: 4,
+        disk_total_mb: 100_000,
+        disk_used_mb: 1_000,
+        host_info: Some(HostInfo {
+            os_family: "linux".into(),
+            data_roots: vec![DataRootInfo {
+                path: "/nvme/data".into(),
+                total_mb: 100_000,
+                available_mb: 50_000,
+                priority: 10,
+                writable: true,
+                tags: vec!["nvme".into()],
+                mount_point: "/nvme".into(),
+                active_workspace_count: 0,
+            }],
+            ..Default::default()
+        }),
+    })
+    .await
+    .unwrap();
+
+    let bad_cred_pds = ProcessDataStoreConfig {
+        enabled: true,
+        git_repo_url: "https://token-secret@example.com/team/data.git".into(),
+        base_ref: "main".into(),
+        work_branch: Some("ws/data".into()),
+        credential_ref: None,
+        sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+        required_disk_mb: 2048,
+        clone_depth: Some(1),
+        storage_tags: vec!["nvme".into()],
+    };
+    assert!(matches!(
+        repo.create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-PDS-BAD-URL".into()),
+                work_dir: None,
+                name: "Bad URL WS".into(),
+                owner_group: "default".into(),
+                priority: TaskPriority::P1,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                common_goal: "reject embedded creds".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                assigned_node_id: None,
+                seed_files: vec![],
+                process_data_store: Some(bad_cred_pds),
+            },
+            None,
+        )
+        .await,
+        Err(TaskFlowError::InvalidRequest(_))
+    ));
+
+    let pds = ProcessDataStoreConfig {
+        enabled: true,
+        git_repo_url: "https://example.com/team/data.git".into(),
+        base_ref: "main".into(),
+        work_branch: Some("ws/data".into()),
+        credential_ref: Some("tok-123".into()),
+        sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+        required_disk_mb: 2048,
+        clone_depth: Some(1),
+        storage_tags: vec!["nvme".into()],
+    };
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-PDS-GUARD".into()),
+                work_dir: None,
+                name: "PDS Guard WS".into(),
+                owner_group: "default".into(),
+                priority: TaskPriority::P1,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                common_goal: "test pds guards".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                assigned_node_id: None,
+                seed_files: vec![],
+                process_data_store: Some(pds.clone()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let stored_pds = ws.process_data_store.as_ref().unwrap();
+    assert_eq!(stored_pds.git_repo_url, "https://example.com/team/data.git");
+
+    // Admission check rejects n-plain and allows n-nvme.
+    let plain_view = repo.get_node("n-plain").await.unwrap();
+    assert!(
+        taskflow_storage::node_satisfies_process_data_store(&plain_view, Some(stored_pds)).is_err()
+    );
+    let nvme_view = repo.get_node("n-nvme").await.unwrap();
+    assert!(
+        taskflow_storage::node_satisfies_process_data_store(&nvme_view, Some(stored_pds)).is_ok()
+    );
+
+    assert!(matches!(
+        repo.create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-plain".into()),
+                mode: MigrationMode::ColdTakeover,
+                operator: "op".into(),
+                reason: "bad".into(),
+                force_takeover: false,
+            },
+        )
+        .await,
+        Err(TaskFlowError::NodeNotSchedulable(_))
+    ));
+
+    // Bind workspace onto n-nvme via migration order + atomic handover.
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-nvme".into()),
+                mode: MigrationMode::ColdTakeover,
+                operator: "op".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    repo.atomic_handover_epoch(
+        &ws.workspace_id,
+        &ord.order_id,
+        Some("n-nvme"),
+        WorkspaceStatus::Idle,
+    )
+    .await
+    .unwrap();
+    repo.update_migration_phase(
+        &ord.order_id,
+        MigrationPhase::Succeeded,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Hosted workspace rejects structural PDS changes, allows sync_policy changes.
+    let bad_url_patch = repo
+        .patch_workspace(
+            &ws.workspace_id,
+            PatchWorkspaceRequest {
+                process_data_store: Some(ProcessDataStoreConfig {
+                    git_repo_url: "https://example.com/other/repo.git".into(),
+                    ..stored_pds.clone()
+                }),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(bad_url_patch, Err(TaskFlowError::Conflict(_))));
+
+    let ok_policy_patch = repo
+        .patch_workspace(
+            &ws.workspace_id,
+            PatchWorkspaceRequest {
+                process_data_store: Some(ProcessDataStoreConfig {
+                    sync_policy: DataRepoSyncPolicy::ManualPushOnly,
+                    ..stored_pds.clone()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ok_policy_patch
+            .process_data_store
+            .as_ref()
+            .unwrap()
+            .sync_policy,
+        DataRepoSyncPolicy::ManualPushOnly
+    );
+
+    // Authoritative commit persists data_repo_branch and data_repo_commit_sha.
+    let data_sha = sha1_hex('d');
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ok_policy_patch.current_epoch,
+            instance_token: ok_policy_patch.instance_token.clone().unwrap(),
+            git_branch: format!(
+                "ws/{}/epoch-{}",
+                ws.workspace_id, ok_policy_patch.current_epoch
+            ),
+            git_commit_sha: sha1_hex('c'),
+            context_digest_sha256: sha256_hex('e'),
+            context_revision: 2,
+            trigger_task_id: None,
+            trigger_item_id: None,
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("n-nvme".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: None,
+            item_progress_pct: None,
+            structured_outcome: None,
+            item_error: None,
+            data_repo_branch: Some("ws/data".into()),
+            data_repo_commit_sha: Some(data_sha.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    let ws_committed = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(
+        ws_committed.data_repo_head_sha.as_deref(),
+        Some(data_sha.as_str())
+    );
+    assert_eq!(ws_committed.data_repo_branch.as_deref(), Some("ws/data"));
+
+    // Once unbound, disabling process_data_store clears stale data repo metadata.
+    let ord_unbind = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: None,
+                mode: MigrationMode::ColdTakeover,
+                operator: "op".into(),
+                reason: "unbind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    repo.atomic_handover_epoch(
+        &ws.workspace_id,
+        &ord_unbind.order_id,
+        None,
+        WorkspaceStatus::Unbound,
+    )
+    .await
+    .unwrap();
+    let disabled = repo
+        .patch_workspace(
+            &ws.workspace_id,
+            PatchWorkspaceRequest {
+                process_data_store: Some(ProcessDataStoreConfig {
+                    enabled: false,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!disabled.process_data_store.as_ref().unwrap().enabled);
+    assert!(disabled.data_repo_head_sha.is_none());
+    assert!(disabled.data_repo_branch.is_none());
+    assert!(disabled.active_data_dir.is_none());
 }

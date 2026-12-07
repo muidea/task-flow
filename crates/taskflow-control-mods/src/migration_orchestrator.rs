@@ -10,10 +10,11 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{num::NonZeroUsize, time::Duration};
 use taskflow_proto::{
-    ActivateWorkspaceRequest, ActivateWorkspaceResponse, GcWorkspaceRequest, GitRepoSource,
-    MigrationActionType, MigrationMode, MigrationOrder, MigrationPhase, NodeHealthStatus,
-    PrefetchWorkspaceRequest, QuiesceWorkspaceRequest, QuiesceWorkspaceResponse, TaskFlowError,
-    TaskFlowResult, Workspace, WorkspaceRuntimeSpec, WorkspaceStatus,
+    ActivateWorkspaceRequest, ActivateWorkspaceResponse, DataRepoSyncPolicy, GcWorkspaceRequest,
+    GitRepoSource, MigrationActionType, MigrationMode, MigrationOrder, MigrationPhase,
+    NodeHealthStatus, PrefetchWorkspaceRequest, PushDataRepoRequest, PushDataRepoResponse,
+    QuiesceWorkspaceRequest, QuiesceWorkspaceResponse, TaskFlowError, TaskFlowResult, Workspace,
+    WorkspaceRuntimeSpec, WorkspaceStatus,
     topics::{CONTROL_WORKSPACES_HANDOVER, MIGRATION_EXECUTE, MIGRATION_GC},
 };
 use taskflow_storage::{CompletedMigrationGc, TaskFlowRepo};
@@ -518,6 +519,9 @@ async fn run_migration_workflow(
                         source_branch: base_state.git_branch.clone(),
                         target_sha: base_state.git_commit_sha.clone(),
                         scoped_git_token: tok,
+                        process_data_store: ws_before.process_data_store.clone(),
+                        target_data_branch: ws_before.data_repo_branch.clone(),
+                        target_data_sha: ws_before.data_repo_head_sha.clone(),
                     };
                     if let Err(err) = agent_post_json::<_, Value>(
                         &http,
@@ -591,6 +595,7 @@ async fn run_migration_workflow(
                         .await;
                         let q_req = QuiesceWorkspaceRequest {
                             workspace_id: ws_before.workspace_id.clone(),
+                            work_dir: Some(ws_before.work_dir.clone()),
                             epoch: ws_before.current_epoch,
                             instance_token: ws_before.instance_token.clone().unwrap_or_default(),
                             retention_policy: ws_before.retention_policy.clone(),
@@ -598,6 +603,7 @@ async fn run_migration_workflow(
                             scoped_git_token: tok,
                             timeout_sec: config.quiesce_timeout_secs,
                             reason: Some(order.reason.clone()),
+                            process_data_store: ws_before.process_data_store.clone(),
                         };
                         match agent_post_json::<_, QuiesceWorkspaceResponse>(
                             &http,
@@ -614,6 +620,36 @@ async fn run_migration_workflow(
                                 sealed_rev = q_resp.final_context_revision;
                                 sealed_sha = Some(q_resp.final_commit_sha);
                                 sealed_digest = Some(q_resp.context_digest_sha256);
+                                if let Some(ref db) = q_resp.data_repo_branch {
+                                    let data_sha_to_seal =
+                                        if ws_before.process_data_store.as_ref().is_some_and(|p| {
+                                            p.sync_policy == DataRepoSyncPolicy::ManualPushOnly
+                                        }) && !q_resp.data_repo_auto_committed
+                                        {
+                                            // Only seal pushed SHA if remote branch has a valid commit already resolved by agent.
+                                            q_resp.final_data_commit_sha.as_deref()
+                                        } else {
+                                            q_resp.final_data_commit_sha.as_deref()
+                                        };
+                                    let _ = lease
+                                        .update_migration_data_seal(
+                                            &order.order_id,
+                                            Some(db.as_str()),
+                                            data_sha_to_seal,
+                                            None,
+                                        )
+                                        .await;
+                                    let _ = lease
+                                        .update_workspace_data_repo_state(
+                                            &order.workspace_id,
+                                            None,
+                                            Some(db.as_str()),
+                                            data_sha_to_seal,
+                                            0,
+                                            ws_before.data_disk_used_mb,
+                                        )
+                                        .await;
+                                }
                             }
                             Err(err) => {
                                 let _ = lease
@@ -636,9 +672,98 @@ async fn run_migration_workflow(
                                 return;
                             }
                         }
+                    } else if reachable
+                        && prev_status == WorkspaceStatus::Paused
+                        && let Some(ref pds) = ws_before.process_data_store
+                        && pds.enabled
+                        && pds.sync_policy != DataRepoSyncPolicy::ManualPushOnly
+                    {
+                        let push_req = PushDataRepoRequest {
+                            workspace_id: ws_before.workspace_id.clone(),
+                            work_dir: Some(ws_before.work_dir.clone()),
+                            epoch: ws_before.current_epoch,
+                            instance_token: ws_before.instance_token.clone().unwrap_or_default(),
+                            process_data_store: pds.clone(),
+                            message: Some(format!("pre-migrate paused flush ({})", order.reason)),
+                        };
+                        match agent_post_json::<_, PushDataRepoResponse>(
+                            &http,
+                            &format!(
+                                "{ep}/agent/v1/workspaces/{}/data-repo/push",
+                                ws_before.workspace_id
+                            ),
+                            &push_req,
+                            &config.cluster_token,
+                        )
+                        .await
+                        {
+                            Ok(push_resp) => {
+                                let sha_opt = (!push_resp.head_commit_sha.is_empty())
+                                    .then_some(push_resp.head_commit_sha.as_str());
+                                let _ = lease
+                                    .update_migration_data_seal(
+                                        &order.order_id,
+                                        Some(push_resp.data_repo_branch.as_str()),
+                                        sha_opt,
+                                        None,
+                                    )
+                                    .await;
+                                let _ = lease
+                                    .update_workspace_data_repo_state(
+                                        &order.workspace_id,
+                                        None,
+                                        Some(push_resp.data_repo_branch.as_str()),
+                                        sha_opt,
+                                        push_resp.dirty_count,
+                                        ws_before.data_disk_used_mb,
+                                    )
+                                    .await;
+                            }
+                            Err(TaskFlowError::NotFound(_)) => {
+                                tracing::warn!(
+                                    workspace_id = %ws_before.workspace_id,
+                                    "paused source node had no local data_dir to flush; target will clone from remote"
+                                );
+                            }
+                            Err(err) => {
+                                let _ = lease
+                                    .set_workspace_status(
+                                        &order.workspace_id,
+                                        prev_status,
+                                        Some(&err.to_string()),
+                                    )
+                                    .await;
+                                let _ = lease
+                                    .update_migration_phase(
+                                        &order.order_id,
+                                        MigrationPhase::RolledBack,
+                                        None,
+                                        None,
+                                        None,
+                                        Some(&format!(
+                                            "QUIESCING_SOURCE paused data push rolled back: {err}"
+                                        )),
+                                    )
+                                    .await;
+                                return;
+                            }
+                        }
                     }
                 }
             }
+        } else if ws_before
+            .process_data_store
+            .as_ref()
+            .is_some_and(|p| p.enabled)
+        {
+            let _ = lease
+                .update_migration_data_seal(
+                    &order.order_id,
+                    ws_before.data_repo_branch.as_deref(),
+                    None,
+                    Some("COLD_TAKEOVER: process data recovers from latest remote Git branch HEAD"),
+                )
+                .await;
         }
     } else {
         let _ = lease
@@ -825,6 +950,11 @@ async fn activate_on_target(
 
     let ep = target_node.node.endpoint.trim_end_matches('/');
     if ep.starts_with("sim://") {
+        if let Some(ref sha) = ws_after.head_commit_sha {
+            let _ = lease
+                .mark_workspace_node_synced(&ws_after.workspace_id, sha)
+                .await;
+        }
         let _ = lease
             .update_migration_phase(
                 &updated_order.order_id,
@@ -907,9 +1037,29 @@ async fn activate_on_target(
             active_task,
             active_item,
             completed_task_refs,
+            process_data_store: ws_after.process_data_store.clone(),
+            expected_data_branch: updated_order
+                .sealed_data_branch
+                .clone()
+                .or_else(|| ws_after.data_repo_branch.clone()),
+            expected_data_sha: if updated_order.migration_mode == MigrationMode::ColdTakeover
+                || ws_after
+                    .process_data_store
+                    .as_ref()
+                    .is_some_and(|p| p.sync_policy == DataRepoSyncPolicy::ManualPushOnly)
+            {
+                updated_order.sealed_data_commit_sha.clone()
+            } else {
+                updated_order
+                    .sealed_data_commit_sha
+                    .clone()
+                    .or_else(|| ws_after.data_repo_head_sha.clone())
+            },
         },
         scoped_git_token: scoped_tok,
     };
+
+    let expected_data_sha_strict = act_req.runtime_spec.expected_data_sha.clone();
 
     match agent_post_json::<_, ActivateWorkspaceResponse>(
         http,
@@ -919,7 +1069,49 @@ async fn activate_on_target(
     )
     .await
     {
-        Ok(_) => {
+        Ok(act_resp) => {
+            if let Some(ref exp_sha) = expected_data_sha_strict
+                && !exp_sha.is_empty()
+                && act_resp.checked_out_data_sha.as_deref() != Some(exp_sha.as_str())
+            {
+                let msg = format!(
+                    "target node checked out data SHA {:?}, expected sealed SHA {exp_sha}",
+                    act_resp.checked_out_data_sha
+                );
+                let _ = lease
+                    .update_migration_phase(
+                        &updated_order.order_id,
+                        MigrationPhase::Failed,
+                        updated_order.sealed_context_revision,
+                        updated_order.sealed_commit_sha.as_deref(),
+                        updated_order.sealed_context_digest.as_deref(),
+                        Some(&msg),
+                    )
+                    .await;
+                let _ = lease
+                    .set_workspace_status(
+                        &ws_after.workspace_id,
+                        WorkspaceStatus::Paused,
+                        Some(&msg),
+                    )
+                    .await;
+                return Err(TaskFlowError::DigestMismatch(msg));
+            }
+            let _ = lease
+                .mark_workspace_node_synced(&ws_after.workspace_id, &act_resp.checked_out_sha)
+                .await;
+            if act_resp.active_data_dir.is_some() || act_resp.checked_out_data_sha.is_some() {
+                let _ = lease
+                    .update_workspace_data_repo_state(
+                        &ws_after.workspace_id,
+                        act_resp.active_data_dir.as_deref(),
+                        act_resp.data_repo_branch.as_deref(),
+                        act_resp.checked_out_data_sha.as_deref(),
+                        act_resp.data_repo_dirty_count,
+                        act_resp.data_disk_used_mb,
+                    )
+                    .await;
+            }
             if !config.wait_for_heartbeat {
                 let _ = lease
                     .update_migration_phase(

@@ -25,9 +25,10 @@ use std::{
     },
 };
 use taskflow_proto::{
-    ContextFileEntry, TaskFlowError, TaskFlowResult, WorkspaceContextFile,
-    WorkspaceRetentionPolicy, WorkspaceSeedFile, normalize_and_validate_seed_path,
-    validate_seed_files_batch,
+    ContextFileEntry, TaskFlowError, TaskFlowResult, WorkspaceContextFile, WorkspaceFileEntry,
+    WorkspaceFileZone, WorkspaceRetentionPolicy, WorkspaceSeedFile, classify_workspace_file_zone,
+    normalize_and_validate_dir_path, normalize_and_validate_editable_workspace_path,
+    normalize_and_validate_seed_path, reject_reserved_dir_as_file_path, validate_seed_files_batch,
 };
 use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
@@ -206,6 +207,26 @@ impl GitObjKind {
             _ => None,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub enum WorkspaceFileOp {
+    Upsert {
+        path: String,
+        content: String,
+        base_sha256: Option<String>,
+    },
+    Mkdir {
+        path: String,
+    },
+    Rename {
+        from_path: String,
+        to_path: String,
+    },
+    Delete {
+        path: String,
+        recursive: bool,
+    },
 }
 
 pub struct BuiltinGitService {
@@ -740,6 +761,220 @@ impl BuiltinGitService {
         Ok(files)
     }
 
+    pub async fn list_dir_entries_at_commit(
+        &self,
+        workspace_id: &str,
+        commit_oid: &str,
+        dir: &str,
+        include_hidden: bool,
+        limit: usize,
+        offset: usize,
+    ) -> TaskFlowResult<(Vec<WorkspaceFileEntry>, usize, bool)> {
+        let clean_ws = Self::validate_workspace_id(workspace_id)?;
+        let clean_dir =
+            normalize_and_validate_dir_path(Some(dir)).map_err(TaskFlowError::InvalidRequest)?;
+        let ws_lock = self.workspace_lock(clean_ws).await;
+        let _guard = ws_lock.lock().await;
+        let repo = self.repo_path(clean_ws)?;
+        if !repo.exists() {
+            let mut entries = Vec::new();
+            if clean_dir.is_empty() {
+                entries.push(WorkspaceFileEntry {
+                    name: "artifacts".to_string(),
+                    path: "artifacts".to_string(),
+                    is_dir: true,
+                    zone: WorkspaceFileZone::Artifacts,
+                    size_bytes: 0,
+                    mtime: None,
+                    hidden: false,
+                    has_children: Some(false),
+                    ignored: false,
+                });
+            }
+            let total = entries.len();
+            return Ok((entries, total, false));
+        }
+
+        let root_tree_oid = Self::commit_tree_oid(&repo, commit_oid)?;
+        let target_tree_oid = if clean_dir.is_empty() {
+            Some(root_tree_oid.clone())
+        } else {
+            Self::find_tree_oid(&repo, &root_tree_oid, &clean_dir)?
+        };
+
+        let Some(tree_oid) = target_tree_oid else {
+            if Self::find_blob_in_tree(&repo, &root_tree_oid, &clean_dir)?.is_some() {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "path '{clean_dir}' is not a directory"
+                )));
+            }
+            if clean_dir == "artifacts" {
+                return Ok((Vec::new(), 0, false));
+            }
+            return Err(TaskFlowError::NotFound(format!(
+                "directory '{clean_dir}' not found in commit {commit_oid}"
+            )));
+        };
+
+        let (kind, data) = Self::read_loose_object(&repo, &tree_oid)?;
+        if kind != GitObjKind::Tree {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "path '{clean_dir}' is not a directory"
+            )));
+        }
+
+        struct RawSnapshotItem {
+            name: String,
+            rel_path: String,
+            oid: String,
+            is_dir: bool,
+            zone: WorkspaceFileZone,
+            hidden: bool,
+        }
+
+        let mut raw_items = Vec::new();
+        let mut saw_artifacts = false;
+        for (mode, name, oid) in Self::parse_tree_entries(&data)? {
+            if name.eq_ignore_ascii_case(".git") {
+                continue;
+            }
+            let rel_path = if clean_dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{clean_dir}/{name}")
+            };
+            if rel_path == "artifacts" {
+                saw_artifacts = true;
+            }
+            let (zone, hidden) = classify_workspace_file_zone(&rel_path);
+            if hidden && !include_hidden {
+                continue;
+            }
+            let is_dir = mode == "40000" || mode == "040000";
+            raw_items.push(RawSnapshotItem {
+                name,
+                rel_path,
+                oid,
+                is_dir,
+                zone,
+                hidden,
+            });
+        }
+
+        if clean_dir.is_empty() && !saw_artifacts {
+            raw_items.push(RawSnapshotItem {
+                name: "artifacts".to_string(),
+                rel_path: "artifacts".to_string(),
+                oid: String::new(),
+                is_dir: true,
+                zone: WorkspaceFileZone::Artifacts,
+                hidden: false,
+            });
+        }
+
+        raw_items.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                })
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
+        let total_in_dir = raw_items.len();
+        let bounded_limit = limit.clamp(1, 1000);
+        let bounded_offset = offset.min(total_in_dir);
+        let slice_end = (bounded_offset + bounded_limit).min(total_in_dir);
+        let has_more = slice_end < total_in_dir;
+
+        let paged = raw_items[bounded_offset..slice_end]
+            .iter()
+            .map(|item| {
+                let size_bytes = if item.is_dir || item.oid.is_empty() {
+                    0
+                } else if let Ok((GitObjKind::Blob, blob)) =
+                    Self::read_loose_object(&repo, &item.oid)
+                {
+                    blob.len() as u64
+                } else {
+                    0
+                };
+                let has_children = item.is_dir.then(|| {
+                    if item.oid.is_empty() {
+                        false
+                    } else {
+                        Self::tree_has_visible_child(&repo, &item.oid, include_hidden)
+                    }
+                });
+                WorkspaceFileEntry {
+                    name: item.name.clone(),
+                    path: item.rel_path.clone(),
+                    is_dir: item.is_dir,
+                    zone: item.zone,
+                    size_bytes,
+                    mtime: None,
+                    hidden: item.hidden,
+                    has_children,
+                    ignored: false,
+                }
+            })
+            .collect();
+
+        Ok((paged, total_in_dir, has_more))
+    }
+
+    pub async fn search_files_at_commit(
+        &self,
+        workspace_id: &str,
+        commit_oid: &str,
+        query: &str,
+        include_hidden: bool,
+        limit: usize,
+    ) -> TaskFlowResult<(Vec<WorkspaceFileEntry>, bool)> {
+        let q_lower = query.trim().to_ascii_lowercase();
+        let bounded_limit = limit.clamp(1, 200);
+        if q_lower.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+        let all = self.list_files_at_commit(workspace_id, commit_oid).await?;
+        let mut out = Vec::new();
+        let mut truncated = false;
+        for f in all {
+            if f.path
+                .split('/')
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case(".git"))
+            {
+                continue;
+            }
+            let (zone, hidden) = classify_workspace_file_zone(&f.path);
+            if hidden && !include_hidden {
+                continue;
+            }
+            if f.path.to_ascii_lowercase().contains(&q_lower) {
+                if out.len() >= bounded_limit {
+                    truncated = true;
+                    break;
+                }
+                let name = f.path.rsplit('/').next().unwrap_or(&f.path).to_string();
+                out.push(WorkspaceFileEntry {
+                    name,
+                    path: f.path,
+                    is_dir: false,
+                    zone,
+                    size_bytes: f.size_bytes,
+                    mtime: None,
+                    hidden,
+                    has_children: None,
+                    ignored: false,
+                });
+            }
+        }
+        Ok((out, truncated))
+    }
+
     pub async fn read_file_at_commit(
         &self,
         workspace_id: &str,
@@ -778,18 +1013,7 @@ impl BuiltinGitService {
         commit_message: &str,
     ) -> TaskFlowResult<ControlContextCommitOutput> {
         let clean_ws = Self::validate_workspace_id(workspace_id)?;
-        let clean_branch = branch.trim().trim_start_matches("refs/heads/");
-        if clean_branch.is_empty()
-            || clean_branch.starts_with('/')
-            || clean_branch.ends_with('/')
-            || clean_branch.contains("..")
-            || clean_branch.contains('\\')
-            || clean_branch.contains('\0')
-        {
-            return Err(TaskFlowError::InvalidRequest(format!(
-                "invalid target branch '{branch}'"
-            )));
-        }
+        let clean_branch = Self::validate_target_branch(branch)?;
         let validated_upserts = validate_seed_files_batch(upserts)?;
         let mut validated_deletes = Vec::with_capacity(deletes.len());
         for d in deletes {
@@ -802,9 +1026,10 @@ impl BuiltinGitService {
         Self::init_bare_repo_on_disk(&repo)?;
 
         let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut modes: BTreeMap<String, &'static str> = BTreeMap::new();
         if let Some(parent_oid) = parent_commit_oid.map(str::trim).filter(|s| !s.is_empty()) {
             let tree_oid = Self::commit_tree_oid(&repo, parent_oid)?;
-            Self::collect_tree_blobs(&repo, &tree_oid, "", &mut files)?;
+            Self::collect_tree_blobs(&repo, &tree_oid, "", &mut files, &mut modes)?;
         }
 
         for del_path in validated_deletes {
@@ -813,11 +1038,306 @@ impl BuiltinGitService {
                     "context file '{del_path}' not found in workspace {clean_ws}"
                 )));
             }
+            modes.remove(&del_path);
         }
         for up in validated_upserts {
             files.insert(up.path, up.content.into_bytes());
         }
 
+        Self::finalize_control_commit(
+            &repo,
+            clean_ws,
+            clean_branch,
+            parent_commit_oid,
+            epoch,
+            new_context_revision,
+            common_goal,
+            retention_policy,
+            files,
+            &modes,
+            commit_message,
+        )
+    }
+
+    fn ensure_no_ancestor_file_conflict(
+        files: &BTreeMap<String, Vec<u8>>,
+        target: &str,
+    ) -> TaskFlowResult<()> {
+        let mut cur = String::new();
+        let parts: Vec<&str> = target.split('/').collect();
+        for seg in &parts[..parts.len().saturating_sub(1)] {
+            if !cur.is_empty() {
+                cur.push('/');
+            }
+            cur.push_str(seg);
+            if files.contains_key(&cur) {
+                return Err(TaskFlowError::Conflict(format!(
+                    "path '{target}' conflicts with existing file '{cur}'"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn mutate_workspace_files_extended(
+        &self,
+        workspace_id: &str,
+        branch: &str,
+        parent_commit_oid: Option<&str>,
+        epoch: i64,
+        new_context_revision: i64,
+        common_goal: &str,
+        retention_policy: &WorkspaceRetentionPolicy,
+        ops: &[WorkspaceFileOp],
+        commit_message: &str,
+    ) -> TaskFlowResult<(ControlContextCommitOutput, Vec<String>)> {
+        let clean_ws = Self::validate_workspace_id(workspace_id)?;
+        let clean_branch = Self::validate_target_branch(branch)?;
+        if ops.is_empty() {
+            return Err(TaskFlowError::InvalidRequest(
+                "workspace file mutation requires at least one operation".into(),
+            ));
+        }
+
+        let ws_lock = self.workspace_lock(clean_ws).await;
+        let _guard = ws_lock.lock().await;
+        let repo = self.repo_path(clean_ws)?;
+        Self::init_bare_repo_on_disk(&repo)?;
+
+        let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut modes: BTreeMap<String, &'static str> = BTreeMap::new();
+        if let Some(parent_oid) = parent_commit_oid.map(str::trim).filter(|s| !s.is_empty()) {
+            let tree_oid = Self::commit_tree_oid(&repo, parent_oid)?;
+            Self::collect_tree_blobs(&repo, &tree_oid, "", &mut files, &mut modes)?;
+        }
+
+        let mut changed_paths = Vec::new();
+        for op in ops {
+            match op {
+                WorkspaceFileOp::Upsert {
+                    path,
+                    content,
+                    base_sha256,
+                } => {
+                    let clean_path = normalize_and_validate_editable_workspace_path(path)?;
+                    reject_reserved_dir_as_file_path(&clean_path)?;
+                    Self::ensure_no_ancestor_file_conflict(&files, &clean_path)?;
+                    let dir_prefix = format!("{clean_path}/");
+                    if files.keys().any(|k| k.starts_with(&dir_prefix)) {
+                        return Err(TaskFlowError::Conflict(format!(
+                            "cannot overwrite existing directory '{clean_path}' with a file"
+                        )));
+                    }
+                    if let Some(expected_sha) = base_sha256
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let current_sha = files.get(&clean_path).map(|b| sha256_hex_bytes(b));
+                        if current_sha.as_deref() != Some(expected_sha) {
+                            return Err(TaskFlowError::Conflict(format!(
+                                "file '{clean_path}' changed concurrently on control plane (expected sha256 {expected_sha}, got {:?})",
+                                current_sha
+                            )));
+                        }
+                    }
+                    if content.len() > 2 * 1024 * 1024 {
+                        return Err(TaskFlowError::InvalidRequest(format!(
+                            "file '{clean_path}' exceeds 2 MiB online edit limit"
+                        )));
+                    }
+                    files.insert(clean_path.clone(), content.as_bytes().to_vec());
+                    changed_paths.push(clean_path);
+                }
+                WorkspaceFileOp::Mkdir { path } => {
+                    let clean_dir = normalize_and_validate_editable_workspace_path(path)?;
+                    Self::ensure_no_ancestor_file_conflict(&files, &clean_dir)?;
+                    let prefix = format!("{clean_dir}/");
+                    let has_any = files.keys().any(|k| k.starts_with(&prefix));
+                    if files.contains_key(&clean_dir) {
+                        return Err(TaskFlowError::Conflict(format!(
+                            "cannot create directory '{clean_dir}': file already exists"
+                        )));
+                    }
+                    if has_any {
+                        return Err(TaskFlowError::Conflict(format!(
+                            "directory '{clean_dir}' already exists"
+                        )));
+                    }
+                    let keep_path = format!("{clean_dir}/.gitkeep");
+                    files.insert(keep_path.clone(), Vec::new());
+                    changed_paths.push(keep_path);
+                }
+                WorkspaceFileOp::Rename { from_path, to_path } => {
+                    let clean_from = normalize_and_validate_editable_workspace_path(from_path)?;
+                    let clean_to = normalize_and_validate_editable_workspace_path(to_path)?;
+                    let from_is_file = files.contains_key(&clean_from);
+                    let prefix_from = format!("{clean_from}/");
+                    let from_is_dir =
+                        !from_is_file && files.keys().any(|k| k.starts_with(&prefix_from));
+                    if !from_is_file && !from_is_dir {
+                        return Err(TaskFlowError::NotFound(format!(
+                            "source path '{clean_from}' not found"
+                        )));
+                    }
+                    if clean_from == clean_to {
+                        return Err(TaskFlowError::InvalidRequest(format!(
+                            "source and destination '{clean_to}' are identical"
+                        )));
+                    }
+                    Self::ensure_no_ancestor_file_conflict(&files, &clean_to)?;
+                    if from_is_file {
+                        reject_reserved_dir_as_file_path(&clean_to)?;
+                        if files.contains_key(&clean_to)
+                            || files.keys().any(|k| k.starts_with(&format!("{clean_to}/")))
+                        {
+                            return Err(TaskFlowError::Conflict(format!(
+                                "destination '{clean_to}' already exists"
+                            )));
+                        }
+                        let bytes = files.remove(&clean_from).expect("exists");
+                        if let Some(m) = modes.remove(&clean_from) {
+                            modes.insert(clean_to.clone(), m);
+                        }
+                        files.insert(clean_to.clone(), bytes);
+                        changed_paths.push(clean_from);
+                        changed_paths.push(clean_to);
+                    } else {
+                        if clean_to.starts_with(&prefix_from) {
+                            return Err(TaskFlowError::InvalidRequest(format!(
+                                "cannot rename directory '{clean_from}' into itself '{clean_to}'"
+                            )));
+                        }
+                        let moving: Vec<String> = files
+                            .keys()
+                            .filter(|k| k.starts_with(&prefix_from))
+                            .cloned()
+                            .collect();
+                        let prefix_to = format!("{clean_to}/");
+                        if files.contains_key(&clean_to)
+                            || files.keys().any(|k| k.starts_with(&prefix_to))
+                        {
+                            return Err(TaskFlowError::Conflict(format!(
+                                "destination directory '{clean_to}' already exists"
+                            )));
+                        }
+                        for old_k in moving {
+                            let suffix = &old_k[prefix_from.len()..];
+                            let new_k = format!("{clean_to}/{suffix}");
+                            if let Some(bytes) = files.remove(&old_k) {
+                                if let Some(m) = modes.remove(&old_k) {
+                                    modes.insert(new_k.clone(), m);
+                                }
+                                files.insert(new_k.clone(), bytes);
+                                changed_paths.push(old_k);
+                                changed_paths.push(new_k);
+                            }
+                        }
+                    }
+                }
+                WorkspaceFileOp::Delete { path, recursive } => {
+                    let clean_path = normalize_and_validate_editable_workspace_path(path)?;
+                    if files.remove(&clean_path).is_some() {
+                        modes.remove(&clean_path);
+                        changed_paths.push(clean_path);
+                    } else {
+                        let prefix = format!("{clean_path}/");
+                        let under: Vec<String> = files
+                            .keys()
+                            .filter(|k| k.starts_with(&prefix))
+                            .cloned()
+                            .collect();
+                        if under.is_empty() {
+                            return Err(TaskFlowError::NotFound(format!(
+                                "file or directory '{clean_path}' not found"
+                            )));
+                        }
+                        let own_keep = format!("{clean_path}/.gitkeep");
+                        let non_empty = under.iter().any(|k| k != &own_keep);
+                        if !recursive && non_empty {
+                            return Err(TaskFlowError::InvalidRequest(format!(
+                                "directory '{clean_path}' is not empty; pass recursive=true to delete"
+                            )));
+                        }
+                        for k in under {
+                            files.remove(&k);
+                            modes.remove(&k);
+                            changed_paths.push(k);
+                        }
+                    }
+                }
+            }
+        }
+
+        if changed_paths.is_empty() {
+            return Err(TaskFlowError::InvalidRequest(
+                "workspace file mutation produced no changes".into(),
+            ));
+        }
+
+        changed_paths.sort();
+        changed_paths.dedup();
+
+        let out = Self::finalize_control_commit(
+            &repo,
+            clean_ws,
+            clean_branch,
+            parent_commit_oid,
+            epoch,
+            new_context_revision,
+            common_goal,
+            retention_policy,
+            files,
+            &modes,
+            commit_message,
+        )?;
+        Ok((out, changed_paths))
+    }
+
+    fn validate_target_branch(branch: &str) -> TaskFlowResult<&str> {
+        let clean_branch = branch.trim().trim_start_matches("refs/heads/");
+        if clean_branch.is_empty()
+            || clean_branch.starts_with('/')
+            || clean_branch.ends_with('/')
+            || clean_branch.contains("..")
+            || clean_branch.contains('\\')
+            || clean_branch.contains('\0')
+        {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "invalid target branch '{branch}'"
+            )));
+        }
+        Ok(clean_branch)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_control_commit(
+        repo: &Path,
+        clean_ws: &str,
+        clean_branch: &str,
+        parent_commit_oid: Option<&str>,
+        epoch: i64,
+        new_context_revision: i64,
+        common_goal: &str,
+        retention_policy: &WorkspaceRetentionPolicy,
+        mut files: BTreeMap<String, Vec<u8>>,
+        modes: &BTreeMap<String, &'static str>,
+        commit_message: &str,
+    ) -> TaskFlowResult<ControlContextCommitOutput> {
+        let refname = format!("refs/heads/{clean_branch}");
+        let ref_path = repo.join(&refname);
+        if let Some(expected_parent) = parent_commit_oid.map(str::trim).filter(|s| !s.is_empty())
+            && ref_path.exists()
+            && let Ok(raw_head) = fs::read_to_string(&ref_path)
+        {
+            let cur_head = raw_head.trim();
+            if !cur_head.is_empty() && cur_head != expected_parent {
+                return Err(TaskFlowError::Conflict(format!(
+                    "concurrent branch advance on '{clean_branch}' (expected parent {expected_parent}, current ref {cur_head})"
+                )));
+            }
+        }
         // Keep `.gitignore` consistent with `GitWorkspaceService::ensure_workspace_layout`.
         let mut gitignore = files
             .get(".gitignore")
@@ -866,8 +1386,13 @@ impl BuiltinGitService {
                 .as_ref()
                 .map(|c| c.completed_task_refs.clone())
                 .unwrap_or_default(),
-            active_execution: existing_ctx.and_then(|c| c.active_execution),
+            active_execution: existing_ctx
+                .as_ref()
+                .and_then(|c| c.active_execution.clone()),
             retained_files_hashes,
+            process_data_anchor: existing_ctx
+                .as_ref()
+                .and_then(|c| c.process_data_anchor.clone()),
             updated_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         };
         let ctx_bytes = serde_json::to_vec_pretty(&updated_ctx).map_err(|e| {
@@ -876,7 +1401,7 @@ impl BuiltinGitService {
         files.insert(".taskflow/context.json".to_string(), ctx_bytes);
 
         let context_digest_sha256 = compute_in_memory_context_digest(&files);
-        let root_tree_oid = Self::write_tree_map(&repo, &files)?;
+        let root_tree_oid = Self::write_tree_map(repo, &files, modes)?;
 
         let ts = Utc::now().timestamp();
         let mut commit_payload = String::new();
@@ -894,10 +1419,8 @@ impl BuiltinGitService {
         commit_payload.push('\n');
 
         let commit_sha =
-            Self::write_loose_object(&repo, GitObjKind::Commit, commit_payload.as_bytes())?;
+            Self::write_loose_object(repo, GitObjKind::Commit, commit_payload.as_bytes())?;
 
-        let refname = format!("refs/heads/{clean_branch}");
-        let ref_path = repo.join(&refname);
         if let Some(parent_dir) = ref_path.parent() {
             fs::create_dir_all(parent_dir).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
         }
@@ -925,6 +1448,33 @@ impl BuiltinGitService {
         branch: &str,
         previous_oid: Option<&str>,
     ) -> TaskFlowResult<()> {
+        self.rollback_branch_ref_inner(workspace_id, branch, None, previous_oid)
+            .await
+    }
+
+    pub async fn rollback_branch_ref_if_matches(
+        &self,
+        workspace_id: &str,
+        branch: &str,
+        expected_current_oid: &str,
+        previous_oid: Option<&str>,
+    ) -> TaskFlowResult<()> {
+        self.rollback_branch_ref_inner(
+            workspace_id,
+            branch,
+            Some(expected_current_oid),
+            previous_oid,
+        )
+        .await
+    }
+
+    async fn rollback_branch_ref_inner(
+        &self,
+        workspace_id: &str,
+        branch: &str,
+        expected_current_oid: Option<&str>,
+        previous_oid: Option<&str>,
+    ) -> TaskFlowResult<()> {
         let clean_ws = Self::validate_workspace_id(workspace_id)?;
         let clean_branch = branch.trim().trim_start_matches("refs/heads/");
         if clean_branch.is_empty()
@@ -942,6 +1492,15 @@ impl BuiltinGitService {
         let _guard = ws_lock.lock().await;
         let repo = self.repo_path(clean_ws)?;
         let ref_path = repo.join("refs").join("heads").join(clean_branch);
+        if let Some(exp_cur) = expected_current_oid {
+            if !ref_path.exists() {
+                return Ok(());
+            }
+            let cur = fs::read_to_string(&ref_path).unwrap_or_default();
+            if cur.trim() != exp_cur.trim() {
+                return Ok(());
+            }
+        }
         if let Some(prev) = previous_oid.map(str::trim).filter(|s| !s.is_empty()) {
             if let Some(parent_dir) = ref_path.parent() {
                 fs::create_dir_all(parent_dir)
@@ -962,6 +1521,7 @@ impl BuiltinGitService {
         tree_oid: &str,
         prefix: &str,
         out: &mut BTreeMap<String, Vec<u8>>,
+        modes: &mut BTreeMap<String, &'static str>,
     ) -> TaskFlowResult<()> {
         let (kind, data) = Self::read_loose_object(repo, tree_oid)?;
         if kind != GitObjKind::Tree {
@@ -976,10 +1536,13 @@ impl BuiltinGitService {
                 format!("{prefix}/{name}")
             };
             if mode == "40000" || mode == "040000" {
-                Self::collect_tree_blobs(repo, &oid, &full_path, out)?;
+                Self::collect_tree_blobs(repo, &oid, &full_path, out, modes)?;
             } else {
                 let (bkind, blob) = Self::read_loose_object(repo, &oid)?;
                 if bkind == GitObjKind::Blob {
+                    if mode == "100755" || mode == "755" {
+                        modes.insert(full_path.clone(), "100755");
+                    }
                     out.insert(full_path, blob);
                 }
             }
@@ -987,18 +1550,26 @@ impl BuiltinGitService {
         Ok(())
     }
 
-    fn write_tree_map(repo: &Path, files: &BTreeMap<String, Vec<u8>>) -> TaskFlowResult<String> {
-        let mut blobs_here: Vec<(&str, &[u8])> = Vec::new();
-        let mut subdirs: BTreeMap<String, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
+    fn write_tree_map(
+        repo: &Path,
+        files: &BTreeMap<String, Vec<u8>>,
+        modes: &BTreeMap<String, &'static str>,
+    ) -> TaskFlowResult<String> {
+        type DirTreeEntries =
+            BTreeMap<String, (BTreeMap<String, Vec<u8>>, BTreeMap<String, &'static str>)>;
+        let mut blobs_here: Vec<(&str, &[u8], &'static str)> = Vec::new();
+        let mut subdirs: DirTreeEntries = BTreeMap::new();
 
         for (rel, bytes) in files {
+            let mode = modes.get(rel).copied().unwrap_or("100644");
             if let Some((head, rest)) = rel.split_once('/') {
-                subdirs
-                    .entry(head.to_string())
-                    .or_default()
-                    .insert(rest.to_string(), bytes.clone());
+                let entry = subdirs.entry(head.to_string()).or_default();
+                entry.0.insert(rest.to_string(), bytes.clone());
+                if mode != "100644" {
+                    entry.1.insert(rest.to_string(), mode);
+                }
             } else {
-                blobs_here.push((rel.as_str(), bytes.as_slice()));
+                blobs_here.push((rel.as_str(), bytes.as_slice(), mode));
             }
         }
 
@@ -1011,7 +1582,7 @@ impl BuiltinGitService {
         }
 
         let mut entries: Vec<RawTreeEntry> = Vec::with_capacity(blobs_here.len() + subdirs.len());
-        for (name, bytes) in blobs_here {
+        for (name, bytes, mode) in blobs_here {
             if subdirs.contains_key(name) {
                 return Err(TaskFlowError::InvalidRequest(format!(
                     "path collision between file and directory '{name}'"
@@ -1020,16 +1591,16 @@ impl BuiltinGitService {
             let oid_hex = Self::write_loose_object(repo, GitObjKind::Blob, bytes)?;
             entries.push(RawTreeEntry {
                 sort_key: name.to_string(),
-                mode: "100644",
+                mode,
                 name: name.to_string(),
                 oid_bytes: hex_decode_oid(&oid_hex)?,
             });
         }
-        for (dir_name, sub_files) in subdirs {
+        for (dir_name, (sub_files, sub_modes)) in subdirs {
             if sub_files.is_empty() {
                 continue;
             }
-            let sub_oid_hex = Self::write_tree_map(repo, &sub_files)?;
+            let sub_oid_hex = Self::write_tree_map(repo, &sub_files, &sub_modes)?;
             entries.push(RawTreeEntry {
                 sort_key: format!("{dir_name}/"),
                 mode: "40000",
@@ -1355,6 +1926,36 @@ impl BuiltinGitService {
             }
         }
         Ok(None)
+    }
+
+    fn find_tree_oid(repo: &Path, tree_oid: &str, rel_dir: &str) -> TaskFlowResult<Option<String>> {
+        let mut cur_oid = tree_oid.to_string();
+        for seg in rel_dir.split('/').filter(|s| !s.is_empty()) {
+            let (kind, data) = Self::read_loose_object(repo, &cur_oid)?;
+            if kind != GitObjKind::Tree {
+                return Ok(None);
+            }
+            let Some((_, _, child_oid)) = Self::parse_tree_entries(&data)?
+                .into_iter()
+                .find(|(mode, name, _)| name == seg && (mode == "40000" || mode == "040000"))
+            else {
+                return Ok(None);
+            };
+            cur_oid = child_oid;
+        }
+        Ok(Some(cur_oid))
+    }
+
+    fn tree_has_visible_child(repo: &Path, tree_oid: &str, include_hidden: bool) -> bool {
+        let Ok((GitObjKind::Tree, data)) = Self::read_loose_object(repo, tree_oid) else {
+            return false;
+        };
+        let Ok(entries) = Self::parse_tree_entries(&data) else {
+            return false;
+        };
+        entries.into_iter().any(|(_, name, _)| {
+            !name.eq_ignore_ascii_case(".git") && (include_hidden || !name.starts_with('.'))
+        })
     }
 
     fn collect_reachable_objects(

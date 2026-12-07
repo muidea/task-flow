@@ -136,6 +136,15 @@ impl AcpProcessClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        for key in [
+            "TASKFLOW_DATA_DIR",
+            "TASKFLOW_DATA_REPO_URL",
+            "TASKFLOW_DATA_BRANCH",
+        ] {
+            if !env.contains_key(key) {
+                cmd.env_remove(key);
+            }
+        }
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -608,6 +617,82 @@ fn parse_session_update(params: &Value) -> AcpNotificationEvent {
 const MAX_ACP_READ_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_MANAGED_TERMINALS: usize = 32;
 
+fn resolve_acp_path_contained(
+    ws_dir: &Path,
+    ws_env: &BTreeMap<String, String>,
+    raw_path: &str,
+    allow_root_itself: bool,
+) -> TaskFlowResult<(PathBuf, String, PathBuf, bool)> {
+    let trimmed = raw_path.trim();
+    let effective_raw_cow: std::borrow::Cow<'_, str> = {
+        let rest_opt = trimmed
+            .strip_prefix("${TASKFLOW_DATA_DIR}")
+            .or_else(|| trimmed.strip_prefix("$TASKFLOW_DATA_DIR"));
+        if let Some(rest) = rest_opt
+            && (rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\'))
+        {
+            let data_dir_str = ws_env
+                .get("TASKFLOW_DATA_DIR")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    TaskFlowError::InvalidRequest("TASKFLOW_DATA_DIR is not configured".into())
+                })?;
+            let joined = if rest.is_empty() {
+                data_dir_str.to_string()
+            } else {
+                format!("{}{}", data_dir_str.trim_end_matches(['/', '\\']), rest)
+            };
+            std::borrow::Cow::Owned(joined)
+        } else {
+            std::borrow::Cow::Borrowed(trimmed)
+        }
+    };
+    let effective_raw = effective_raw_cow.as_ref();
+
+    if allow_root_itself {
+        if let (Ok(canon_ws), Ok(canon_target)) = (
+            std::fs::canonicalize(ws_dir),
+            std::fs::canonicalize(Path::new(effective_raw)),
+        ) && canon_target == canon_ws
+        {
+            return Ok((ws_dir.to_path_buf(), String::new(), canon_ws, true));
+        }
+        if let Some(data_dir_str) = ws_env
+            .get("TASKFLOW_DATA_DIR")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            let data_dir = Path::new(data_dir_str);
+            if let (Ok(canon_data), Ok(canon_target)) = (
+                std::fs::canonicalize(data_dir),
+                std::fs::canonicalize(Path::new(effective_raw)),
+            ) && canon_target == canon_data
+            {
+                return Ok((data_dir.to_path_buf(), String::new(), canon_data, false));
+            }
+        }
+    }
+    match resolve_workspace_path_contained(ws_dir, effective_raw) {
+        Ok((clean, full)) => Ok((ws_dir.to_path_buf(), clean, full, true)),
+        Err(ws_err) => {
+            if Path::new(effective_raw).is_absolute()
+                && let Some(data_dir_str) = ws_env
+                    .get("TASKFLOW_DATA_DIR")
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+            {
+                let data_dir = Path::new(data_dir_str);
+                if let Ok((clean, full)) = resolve_workspace_path_contained(data_dir, effective_raw)
+                {
+                    return Ok((data_dir.to_path_buf(), clean, full, false));
+                }
+            }
+            Err(ws_err)
+        }
+    }
+}
+
 async fn handle_server_request(
     method: &str,
     params: &Value,
@@ -622,7 +707,7 @@ async fn handle_server_request(
                 .get("path")
                 .and_then(|v| v.as_str())
                 .ok_or((-32602, "missing 'path'".to_string()))?;
-            let (clean, full) = resolve_workspace_path_contained(ws_dir, raw_path)
+            let (_, clean, full, _) = resolve_acp_path_contained(ws_dir, ws_env, raw_path, false)
                 .map_err(|e| (-32001, e.to_string()))?;
             let meta = tokio::fs::metadata(&full)
                 .await
@@ -662,16 +747,23 @@ async fn handle_server_request(
                 .get("content")
                 .and_then(|v| v.as_str())
                 .ok_or((-32602, "missing 'content'".to_string()))?;
-            let (clean, full) = resolve_workspace_path_contained(ws_dir, raw_path)
-                .map_err(|e| (-32001, e.to_string()))?;
-            if clean == ".taskflow" || clean.starts_with(".taskflow/") {
+            let (root_dir, clean, full, is_ws_root) =
+                resolve_acp_path_contained(ws_dir, ws_env, raw_path, false)
+                    .map_err(|e| (-32001, e.to_string()))?;
+            if is_ws_root && (clean == ".taskflow" || clean.starts_with(".taskflow/")) {
                 return Err((
                     -32001,
                     "writing to '.taskflow' control metadata is not permitted".to_string(),
                 ));
             }
+            if clean == ".git" || clean.starts_with(".git/") {
+                return Err((
+                    -32001,
+                    "writing to '.git' directory is not permitted".to_string(),
+                ));
+            }
             if let Some(parent) = full.parent() {
-                let canon_root = std::fs::canonicalize(ws_dir)
+                let canon_root = std::fs::canonicalize(&root_dir)
                     .map_err(|e| (-32001, format!("canonicalize root: {e}")))?;
                 // Verify the deepest existing ancestor stays inside canon_root before mkdir.
                 let mut existing = Some(parent);
@@ -681,7 +773,7 @@ async fn handle_server_request(
                             (-32001, format!("canonicalize parent for '{clean}': {e}"))
                         })?;
                         if !canon_anc.starts_with(&canon_root) {
-                            return Err((-32001, format!("path '{clean}' escapes workspace root")));
+                            return Err((-32001, format!("path '{clean}' escapes allowed root")));
                         }
                         break;
                     }
@@ -693,7 +785,7 @@ async fn handle_server_request(
                 let canon_parent = std::fs::canonicalize(parent)
                     .map_err(|e| (-32001, format!("canonicalize parent for '{clean}': {e}")))?;
                 if !canon_parent.starts_with(&canon_root) {
-                    return Err((-32001, format!("path '{clean}' escapes workspace root")));
+                    return Err((-32001, format!("path '{clean}' escapes allowed root")));
                 }
             }
             authorize_client_tool_action(bridge_slot, "edit", &format!("write {clean}")).await?;
@@ -721,16 +813,9 @@ async fn handle_server_request(
                 if t.is_empty() || t == "." {
                     ws_dir.to_path_buf()
                 } else {
-                    let canon_ws = std::fs::canonicalize(ws_dir)
-                        .map_err(|e| (-32001, format!("workspace unavailable: {e}")))?;
-                    let canon_target = std::fs::canonicalize(Path::new(t)).ok();
-                    if canon_target.as_ref() == Some(&canon_ws) {
-                        canon_ws
-                    } else {
-                        let (_, resolved) = resolve_workspace_path_contained(ws_dir, t)
-                            .map_err(|e| (-32001, e.to_string()))?;
-                        resolved
-                    }
+                    let (_, _, resolved, _) = resolve_acp_path_contained(ws_dir, ws_env, t, true)
+                        .map_err(|e| (-32001, e.to_string()))?;
+                    resolved
                 }
             } else {
                 ws_dir.to_path_buf()
@@ -1128,5 +1213,58 @@ async fn authorize_client_tool_action(
             Err((-32001, format!("user rejected {kind}: {title}")))
         }
         _ => Err((-32001, format!("permission cancelled for {kind}: {title}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_acp_path_contained_supports_data_dir_and_blocks_escapes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("workspaces/ws-1");
+        let data_dir = tmp.path().join("data_pool/ws-1");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(data_dir.join("src")).unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "TASKFLOW_DATA_DIR".to_string(),
+            data_dir.to_string_lossy().to_string(),
+        );
+
+        let (_, clean_env, full_env, is_ws) =
+            resolve_acp_path_contained(&ws_dir, &env, "$TASKFLOW_DATA_DIR/src/main.rs", false)
+                .unwrap();
+        assert!(!is_ws);
+        assert_eq!(clean_env, "src/main.rs");
+        assert!(full_env.starts_with(&data_dir));
+
+        let (_, _, full_abs, is_ws_abs) = resolve_acp_path_contained(
+            &ws_dir,
+            &env,
+            &data_dir.join("src/main.rs").to_string_lossy(),
+            false,
+        )
+        .unwrap();
+        assert!(!is_ws_abs);
+        assert_eq!(full_abs, full_env);
+
+        let (_, _, root_cwd, is_ws_root) =
+            resolve_acp_path_contained(&ws_dir, &env, "$TASKFLOW_DATA_DIR", true).unwrap();
+        assert!(!is_ws_root);
+        assert_eq!(root_cwd, std::fs::canonicalize(&data_dir).unwrap());
+
+        let (_, clean_tf, _, is_ws_tf) =
+            resolve_acp_path_contained(&ws_dir, &env, ".taskflow/context.json", false).unwrap();
+        assert!(is_ws_tf);
+        assert_eq!(clean_tf, ".taskflow/context.json");
+
+        assert!(resolve_acp_path_contained(&ws_dir, &env, "../escape.txt", false).is_err());
+        assert!(
+            resolve_acp_path_contained(&ws_dir, &env, "$TASKFLOW_DATA_DIR/../escape.txt", false)
+                .is_err()
+        );
     }
 }

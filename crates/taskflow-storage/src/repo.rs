@@ -16,11 +16,12 @@ use taskflow_proto::{
     MigrationOrder, MigrationPhase, ModorchRuntimeSummary, NodeAdminStatus, NodeHealthStatus,
     NodeHeartbeatRequest, NodeHeartbeatResponse, OverviewAlertWorkspace, OverviewResponse,
     PatchNodeRequest, PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest,
-    PendingInteraction, ProposedTaskItem, ReleaseManifest, ReportWorkspaceStatusRequest,
-    SessionMode, TaskFlowError, TaskFlowResult, TaskItem, TaskItemAction, TaskItemStatus,
-    TaskPriority, TaskStatus, UpdateJob, UpdateJobStatus, UpdateRole, WorkTask, WorkerNode,
-    WorkerNodeView, Workspace, WorkspaceAction, WorkspaceListQuery, WorkspaceRetentionPolicy,
-    WorkspaceStatus, normalize_and_validate_work_dir, sanitize_session_key,
+    PendingInteraction, ProcessDataStoreConfig, ProposedTaskItem, ReleaseManifest,
+    ReportWorkspaceStatusRequest, SessionMode, TaskFlowError, TaskFlowResult, TaskItem,
+    TaskItemAction, TaskItemStatus, TaskPriority, TaskStatus, UpdateJob, UpdateJobStatus,
+    UpdateRole, WorkTask, WorkerNode, WorkerNodeView, Workspace, WorkspaceAction,
+    WorkspaceListQuery, WorkspaceRetentionPolicy, WorkspaceStatus, normalize_and_validate_work_dir,
+    sanitize_git_url_for_display, sanitize_session_key, validate_process_data_store_config,
     validate_seed_files_batch,
 };
 use tokio::sync::Mutex;
@@ -71,6 +72,7 @@ struct NodeRow {
     last_heartbeat_at: Option<String>,
     created_at: String,
     host_info_json: String,
+    data_roots_json: String,
 }
 
 #[derive(FromRow)]
@@ -96,6 +98,13 @@ struct WorkspaceRow {
     head_state_id: Option<String>,
     head_commit_sha: Option<String>,
     context_digest_sha256: Option<String>,
+    process_data_store_json: Option<String>,
+    active_data_dir: Option<String>,
+    data_repo_branch: Option<String>,
+    data_repo_head_sha: Option<String>,
+    data_repo_dirty_count: i64,
+    data_disk_used_mb: i64,
+    node_synced_commit_sha: Option<String>,
     active_task_id: Option<String>,
     active_item_id: Option<String>,
     pending_interaction_json: Option<String>,
@@ -162,6 +171,8 @@ struct StateRow {
     purged_ephemeral_count: i64,
     committed_by_node: Option<String>,
     commit_reason: String,
+    data_repo_branch: Option<String>,
+    data_repo_commit_sha: Option<String>,
     committed_at: String,
 }
 
@@ -179,6 +190,8 @@ struct MigrationRow {
     sealed_context_revision: Option<i64>,
     sealed_commit_sha: Option<String>,
     sealed_context_digest: Option<String>,
+    sealed_data_branch: Option<String>,
+    sealed_data_commit_sha: Option<String>,
     phase: String,
     operator: String,
     reason: String,
@@ -250,6 +263,87 @@ fn db_err(e: sqlx::Error) -> TaskFlowError {
     TaskFlowError::Internal(format!("database error: {e}"))
 }
 
+fn normalize_process_data_store(
+    raw: Option<ProcessDataStoreConfig>,
+    work_dir: &str,
+) -> TaskFlowResult<Option<ProcessDataStoreConfig>> {
+    let Some(mut ds) = raw else {
+        return Ok(None);
+    };
+    if !ds.enabled {
+        return Ok(Some(ds));
+    }
+    ds.git_repo_url = ds.git_repo_url.trim().to_string();
+    if ds.git_repo_url.is_empty() {
+        return Err(TaskFlowError::InvalidRequest(
+            "process_data_store.git_repo_url is required when enabled".into(),
+        ));
+    }
+    ds.base_ref = ds.base_ref.trim().to_string();
+    if ds.base_ref.is_empty() {
+        ds.base_ref = "main".to_string();
+    }
+    let clean_branch = ds
+        .work_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("taskflow/{work_dir}"));
+    ds.work_branch = Some(clean_branch);
+    validate_process_data_store_config(&ds)?;
+    ds.git_repo_url = sanitize_git_url_for_display(&ds.git_repo_url);
+    Ok(Some(ds))
+}
+
+/// Checks whether a worker node satisfies a workspace's `process_data_store` disk and storage-tag constraints.
+pub fn node_satisfies_process_data_store(
+    node_view: &WorkerNodeView,
+    pds: Option<&ProcessDataStoreConfig>,
+) -> TaskFlowResult<()> {
+    let Some(cfg) = pds.filter(|c| c.enabled) else {
+        return Ok(());
+    };
+    let node = &node_view.node;
+    if node.host_info.data_roots.is_empty() {
+        if !cfg.storage_tags.is_empty() {
+            return Err(TaskFlowError::NodeNotSchedulable(format!(
+                "node {} has no configured data_roots matching required storage_tags {:?}",
+                node.node_id, cfg.storage_tags
+            )));
+        }
+        if (node_view.disk_free_mb as u64) < cfg.required_disk_mb {
+            return Err(TaskFlowError::InsufficientDisk(format!(
+                "node {} has {} MB free disk, process_data_store requires {} MB",
+                node.node_id, node_view.disk_free_mb, cfg.required_disk_mb
+            )));
+        }
+        return Ok(());
+    }
+
+    let matched = node.host_info.data_roots.iter().any(|root| {
+        if !root.writable {
+            return false;
+        }
+        if cfg.required_disk_mb > 0
+            && (root.total_mb == 0 || (root.available_mb as u64) < cfg.required_disk_mb)
+        {
+            return false;
+        }
+        cfg.storage_tags.iter().all(|req_tag| {
+            let clean = req_tag.trim();
+            clean.is_empty() || root.tags.iter().any(|t| t.eq_ignore_ascii_case(clean))
+        })
+    });
+    if !matched {
+        return Err(TaskFlowError::InsufficientDisk(format!(
+            "node {} has no writable data_root matching required_disk_mb={} and storage_tags={:?}",
+            node.node_id, cfg.required_disk_mb, cfg.storage_tags
+        )));
+    }
+    Ok(())
+}
+
 impl NodeRow {
     fn into_model(self) -> TaskFlowResult<WorkerNode> {
         let capability_tags: Vec<String> =
@@ -260,7 +354,11 @@ impl NodeRow {
         let health_status = NodeHealthStatus::parse(&self.health_status).ok_or_else(|| {
             TaskFlowError::Internal(format!("bad health_status {}", self.health_status))
         })?;
-        let host_info: HostInfo = serde_json::from_str(&self.host_info_json).unwrap_or_default();
+        let mut host_info: HostInfo =
+            serde_json::from_str(&self.host_info_json).unwrap_or_default();
+        if host_info.data_roots.is_empty() {
+            host_info.data_roots = serde_json::from_str(&self.data_roots_json).unwrap_or_default();
+        }
         Ok(WorkerNode {
             node_id: self.node_id,
             name: self.name,
@@ -305,6 +403,10 @@ impl WorkspaceRow {
         } else {
             self.work_dir
         };
+        let process_data_store: Option<ProcessDataStoreConfig> = self
+            .process_data_store_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
         Ok(Workspace {
             workspace_id: self.workspace_id,
             name: self.name,
@@ -327,6 +429,13 @@ impl WorkspaceRow {
             head_state_id: self.head_state_id,
             head_commit_sha: self.head_commit_sha,
             context_digest_sha256: self.context_digest_sha256,
+            process_data_store,
+            active_data_dir: self.active_data_dir,
+            data_repo_branch: self.data_repo_branch,
+            data_repo_head_sha: self.data_repo_head_sha,
+            data_repo_dirty_count: self.data_repo_dirty_count.max(0) as u32,
+            data_disk_used_mb: self.data_disk_used_mb.max(0) as u64,
+            node_synced_commit_sha: self.node_synced_commit_sha,
             active_task_id: self.active_task_id,
             active_item_id: self.active_item_id,
             pending_interaction,
@@ -425,6 +534,8 @@ impl StateRow {
             purged_ephemeral_count: self.purged_ephemeral_count,
             committed_by_node: self.committed_by_node,
             commit_reason: self.commit_reason,
+            data_repo_branch: self.data_repo_branch,
+            data_repo_commit_sha: self.data_repo_commit_sha,
             committed_at: self.committed_at,
         }
     }
@@ -453,6 +564,8 @@ impl MigrationRow {
             sealed_context_revision: self.sealed_context_revision,
             sealed_commit_sha: self.sealed_commit_sha,
             sealed_context_digest: self.sealed_context_digest,
+            sealed_data_branch: self.sealed_data_branch,
+            sealed_data_commit_sha: self.sealed_data_commit_sha,
             phase,
             operator: self.operator,
             reason: self.reason,
@@ -469,6 +582,8 @@ const WORKSPACE_SELECT: &str = r#"
            priority, required_slots, disk_quota_mb, affinity_tags_json, status,
            assigned_node_id, current_epoch, instance_token, context_revision,
            head_state_id, head_commit_sha, context_digest_sha256,
+           process_data_store_json, active_data_dir, data_repo_branch, data_repo_head_sha,
+           data_repo_dirty_count, data_disk_used_mb, node_synced_commit_sha,
            active_task_id, active_item_id, pending_interaction_json,
            last_error, version, created_at, updated_at
     FROM workspaces
@@ -478,7 +593,7 @@ const NODE_SELECT: &str = r#"
     SELECT node_id, name, endpoint, zone, capability_tags_json, max_slots,
            cpu_usage_pct, mem_usage_pct, disk_total_mb, disk_used_mb,
            admin_status, health_status, last_report_seq, last_heartbeat_at, created_at,
-           host_info_json
+           host_info_json, data_roots_json
     FROM worker_nodes
 "#;
 
@@ -732,16 +847,21 @@ impl TaskFlowRepo {
             .host_info
             .as_ref()
             .and_then(|info| serde_json::to_string(info).ok());
+        let data_roots_opt_json = req
+            .host_info
+            .as_ref()
+            .and_then(|info| serde_json::to_string(&info.data_roots).ok());
 
         if existing.is_some() {
             if let Some(ref host_json) = host_info_opt_json {
+                let data_roots_json = data_roots_opt_json.as_deref().unwrap_or("[]");
                 sqlx::query(
                     r#"
                     UPDATE worker_nodes
                     SET name = ?, endpoint = ?, zone = ?, capability_tags_json = ?,
                         max_slots = ?, disk_total_mb = ?, disk_used_mb = ?,
                         admin_status = CASE WHEN admin_status = 'OFFLINE' THEN 'ONLINE' ELSE admin_status END,
-                        health_status = 'HEALTHY', last_report_seq = 0, last_heartbeat_at = ?, host_info_json = ?
+                        health_status = 'HEALTHY', last_report_seq = 0, last_heartbeat_at = ?, host_info_json = ?, data_roots_json = ?
                     WHERE node_id = ?
                     "#,
                 )
@@ -754,6 +874,7 @@ impl TaskFlowRepo {
                 .bind(req.disk_used_mb)
                 .bind(&now)
                 .bind(host_json)
+                .bind(data_roots_json)
                 .bind(&node_id)
                 .execute(&self.pool)
                 .await
@@ -784,13 +905,14 @@ impl TaskFlowRepo {
             }
         } else {
             let insert_host_json = host_info_opt_json.unwrap_or_else(|| "{}".to_string());
+            let insert_roots_json = data_roots_opt_json.unwrap_or_else(|| "[]".to_string());
             sqlx::query(
                 r#"
                 INSERT INTO worker_nodes (
                     node_id, name, endpoint, zone, capability_tags_json, max_slots,
                     disk_total_mb, disk_used_mb, admin_status, health_status, last_heartbeat_at, created_at,
-                    host_info_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ONLINE', 'HEALTHY', ?, ?, ?)
+                    host_info_json, data_roots_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ONLINE', 'HEALTHY', ?, ?, ?, ?)
                 "#,
             )
             .bind(&node_id)
@@ -804,6 +926,7 @@ impl TaskFlowRepo {
             .bind(&now)
             .bind(&now)
             .bind(&insert_host_json)
+            .bind(&insert_roots_json)
             .execute(&self.pool)
             .await
             .map_err(db_err)?;
@@ -952,12 +1075,14 @@ impl TaskFlowRepo {
         let now = now_utc_str();
         if let Some(ref info) = req.host_info {
             let host_json = serde_json::to_string(info).unwrap_or_else(|_| "{}".to_string());
+            let data_roots_json =
+                serde_json::to_string(&info.data_roots).unwrap_or_else(|_| "[]".to_string());
             sqlx::query(
                 r#"
                 UPDATE worker_nodes
                 SET cpu_usage_pct = ?, mem_usage_pct = ?, disk_total_mb = ?, disk_used_mb = ?,
                     health_status = 'HEALTHY', last_report_seq = ?, last_heartbeat_at = ?,
-                    host_info_json = ?
+                    host_info_json = ?, data_roots_json = ?
                 WHERE node_id = ?
                 "#,
             )
@@ -968,6 +1093,7 @@ impl TaskFlowRepo {
             .bind(req.report_seq)
             .bind(&now)
             .bind(&host_json)
+            .bind(&data_roots_json)
             .bind(node_id)
             .execute(&mut *tx)
             .await
@@ -1055,6 +1181,35 @@ impl TaskFlowRepo {
             if !valid_owner {
                 fenced_workspace_ids.push(report.workspace_id.clone());
                 continue;
+            }
+
+            if report.active_data_dir.is_some()
+                || report.data_repo_head_sha.is_some()
+                || report.data_repo_branch.is_some()
+                || report.synced_commit_sha.is_some()
+            {
+                sqlx::query(
+                    r#"
+                    UPDATE workspaces
+                    SET active_data_dir = COALESCE(?, active_data_dir),
+                        data_repo_branch = COALESCE(?, data_repo_branch),
+                        data_repo_head_sha = COALESCE(?, data_repo_head_sha),
+                        data_repo_dirty_count = ?,
+                        data_disk_used_mb = ?,
+                        node_synced_commit_sha = COALESCE(?, node_synced_commit_sha)
+                    WHERE workspace_id = ?
+                    "#,
+                )
+                .bind(&report.active_data_dir)
+                .bind(&report.data_repo_branch)
+                .bind(&report.data_repo_head_sha)
+                .bind(report.data_repo_dirty_count as i64)
+                .bind(report.data_disk_used_mb as i64)
+                .bind(&report.synced_commit_sha)
+                .bind(&report.workspace_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
             }
 
             if status == "ACTIVE"
@@ -1284,6 +1439,15 @@ impl TaskFlowRepo {
         let timeout_json = serde_json::to_string(&req.default_input_timeout)
             .map_err(|e| TaskFlowError::Internal(format!("serialize timeout policy: {e}")))?;
         let tags_json = serde_json::to_string(&req.affinity_tags).unwrap_or_else(|_| "[]".into());
+        let normalized_data_store =
+            normalize_process_data_store(req.process_data_store, &work_dir)?;
+        let data_store_json = normalized_data_store
+            .as_ref()
+            .and_then(|d| serde_json::to_string(d).ok());
+        let initial_data_branch = normalized_data_store
+            .as_ref()
+            .filter(|d| d.enabled)
+            .and_then(|d| d.work_branch.clone().or_else(|| Some(d.base_ref.clone())));
         let now = now_utc_str();
 
         let mut tx = self.begin_write().await?;
@@ -1306,9 +1470,10 @@ impl TaskFlowRepo {
                 workspace_id, name, work_dir, owner_group, common_goal, retention_policy_json,
                 git_source_json, default_input_timeout_json, allow_auto_plan_mutation,
                 priority, required_slots, disk_quota_mb, affinity_tags_json,
+                process_data_store_json, data_repo_branch,
                 status, assigned_node_id, current_epoch, context_revision,
                 version, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'UNBOUND', NULL, 0, 0, 1, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'UNBOUND', NULL, 0, 0, 1, ?, ?)
             "#,
         )
         .bind(&workspace_id)
@@ -1324,6 +1489,8 @@ impl TaskFlowRepo {
         .bind(req.required_slots as i32)
         .bind(req.disk_quota_mb as i64)
         .bind(&tags_json)
+        .bind(&data_store_json)
+        .bind(&initial_data_branch)
         .bind(&now)
         .bind(&now)
         .execute(&mut *tx)
@@ -1426,6 +1593,77 @@ impl TaskFlowRepo {
             .unwrap_or(ws.allow_auto_plan_mutation);
         let priority = req.priority.unwrap_or(ws.priority);
         let affinity_tags = req.affinity_tags.unwrap_or(ws.affinity_tags);
+        let prev_pds = ws.process_data_store.clone();
+        let process_data_store = if req.process_data_store.is_some() {
+            let next_pds = normalize_process_data_store(req.process_data_store, &work_dir)?;
+            let mut structural_change = false;
+            if prev_pds != next_pds {
+                let prev_en = prev_pds.as_ref().is_some_and(|c| c.enabled);
+                let next_en = next_pds.as_ref().is_some_and(|c| c.enabled);
+                if prev_en != next_en {
+                    structural_change = true;
+                } else if prev_en && next_en {
+                    let p = prev_pds.as_ref().unwrap();
+                    let n = next_pds.as_ref().unwrap();
+                    if p.git_repo_url != n.git_repo_url || p.work_branch != n.work_branch {
+                        structural_change = true;
+                    }
+                }
+            }
+            if structural_change
+                && (ws.status == WorkspaceStatus::Migrating
+                    || (ws.assigned_node_id.is_some() && ws.status != WorkspaceStatus::Unbound))
+            {
+                return Err(TaskFlowError::Conflict(format!(
+                    "cannot change process_data_store repo/branch/enabled on hosted or migrating workspace {workspace_id}"
+                )));
+            }
+            next_pds
+        } else {
+            ws.process_data_store
+        };
+        let data_store_json = process_data_store
+            .as_ref()
+            .and_then(|d| serde_json::to_string(d).ok());
+        let repo_or_branch_changed = {
+            let p_url = prev_pds.as_ref().map(|c| c.git_repo_url.as_str());
+            let n_url = process_data_store.as_ref().map(|c| c.git_repo_url.as_str());
+            let p_br = prev_pds.as_ref().and_then(|c| c.work_branch.as_deref());
+            let n_br = process_data_store
+                .as_ref()
+                .and_then(|c| c.work_branch.as_deref());
+            p_url != n_url || p_br != n_br
+        };
+        let (
+            active_data_dir,
+            data_repo_branch,
+            data_repo_head_sha,
+            data_repo_dirty_count,
+            data_disk_used_mb,
+        ) = match &process_data_store {
+            Some(ds) if ds.enabled => {
+                let next_branch = if repo_or_branch_changed || ws.data_repo_branch.is_none() {
+                    ds.work_branch.clone().or_else(|| Some(ds.base_ref.clone()))
+                } else {
+                    ws.data_repo_branch.clone()
+                };
+                let next_head = if prev_pds.as_ref().map(|c| c.git_repo_url.as_str())
+                    != Some(ds.git_repo_url.as_str())
+                {
+                    None
+                } else {
+                    ws.data_repo_head_sha.clone()
+                };
+                (
+                    ws.active_data_dir.clone(),
+                    next_branch,
+                    next_head,
+                    ws.data_repo_dirty_count as i64,
+                    ws.data_disk_used_mb as i64,
+                )
+            }
+            _ => (None, None, None, 0, 0),
+        };
         let now = now_utc_str();
 
         sqlx::query(
@@ -1433,7 +1671,10 @@ impl TaskFlowRepo {
             UPDATE workspaces
             SET name = ?, work_dir = ?, common_goal = ?, retention_policy_json = ?,
                 default_input_timeout_json = ?, allow_auto_plan_mutation = ?,
-                priority = ?, affinity_tags_json = ?, updated_at = ?, version = version + 1
+                priority = ?, affinity_tags_json = ?, process_data_store_json = ?,
+                active_data_dir = ?, data_repo_branch = ?, data_repo_head_sha = ?,
+                data_repo_dirty_count = ?, data_disk_used_mb = ?,
+                updated_at = ?, version = version + 1
             WHERE workspace_id = ?
             "#,
         )
@@ -1445,6 +1686,12 @@ impl TaskFlowRepo {
         .bind(if allow_auto_plan_mutation { 1 } else { 0 })
         .bind(priority.as_str())
         .bind(serde_json::to_string(&affinity_tags).unwrap_or_else(|_| "[]".into()))
+        .bind(&data_store_json)
+        .bind(&active_data_dir)
+        .bind(&data_repo_branch)
+        .bind(&data_repo_head_sha)
+        .bind(data_repo_dirty_count)
+        .bind(data_disk_used_mb)
         .bind(&now)
         .bind(workspace_id)
         .execute(&mut *tx)
@@ -3282,7 +3529,7 @@ impl TaskFlowRepo {
             SELECT state_id, workspace_id, parent_state_id, epoch, context_revision,
                    git_branch, git_commit_sha, context_digest_sha256, trigger_task_id,
                    trigger_item_id, active_item_cursor_json, purged_ephemeral_count,
-                   committed_by_node, commit_reason, committed_at
+                   committed_by_node, commit_reason, data_repo_branch, data_repo_commit_sha, committed_at
             FROM authoritative_workspace_states
             WHERE workspace_id = ?
             ORDER BY epoch DESC, context_revision DESC, committed_at DESC
@@ -3301,7 +3548,7 @@ impl TaskFlowRepo {
             SELECT state_id, workspace_id, parent_state_id, epoch, context_revision,
                    git_branch, git_commit_sha, context_digest_sha256, trigger_task_id,
                    trigger_item_id, active_item_cursor_json, purged_ephemeral_count,
-                   committed_by_node, commit_reason, committed_at
+                   committed_by_node, commit_reason, data_repo_branch, data_repo_commit_sha, committed_at
             FROM authoritative_workspace_states
             WHERE state_id = ?
             "#,
@@ -3332,10 +3579,19 @@ impl TaskFlowRepo {
         }
 
         let mut tx = self.begin_write().await?;
-        type WsGuardRow = (i64, Option<String>, Option<String>, Option<String>, i64);
+        type WsGuardRow = (
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i64,
+            Option<String>,
+            Option<String>,
+        );
         let ws_row: Option<WsGuardRow> = sqlx::query_as(
             r#"
-            SELECT current_epoch, instance_token, head_state_id, assigned_node_id, context_revision
+            SELECT current_epoch, instance_token, head_state_id, assigned_node_id, context_revision,
+                   data_repo_branch, data_repo_head_sha
             FROM workspaces
             WHERE workspace_id = ?
             "#,
@@ -3345,10 +3601,17 @@ impl TaskFlowRepo {
         .await
         .map_err(db_err)?;
 
-        let (current_epoch, instance_token, head_state_id, assigned_node_id, current_rev) = ws_row
-            .ok_or_else(|| {
-                TaskFlowError::NotFound(format!("workspace {workspace_id} not found"))
-            })?;
+        let (
+            current_epoch,
+            instance_token,
+            head_state_id,
+            assigned_node_id,
+            current_rev,
+            data_repo_branch,
+            data_repo_head_sha,
+        ) = ws_row.ok_or_else(|| {
+            TaskFlowError::NotFound(format!("workspace {workspace_id} not found"))
+        })?;
 
         if req.epoch != current_epoch {
             return Err(TaskFlowError::EpochFenced(format!(
@@ -3374,14 +3637,29 @@ impl TaskFlowRepo {
             serde_json::to_string(&req.active_item_cursor).unwrap_or_else(|_| "{}".into());
         let committed_by = req.committed_by_node.or(assigned_node_id);
 
+        let eff_data_branch = req
+            .data_repo_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or(data_repo_branch);
+        let eff_data_sha = req
+            .data_repo_commit_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or(data_repo_head_sha);
+
         let insert_res = sqlx::query(
             r#"
             INSERT INTO authoritative_workspace_states (
                 state_id, workspace_id, parent_state_id, epoch, context_revision,
                 git_branch, git_commit_sha, context_digest_sha256, trigger_task_id,
                 trigger_item_id, active_item_cursor_json, purged_ephemeral_count,
-                committed_by_node, commit_reason, committed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                committed_by_node, commit_reason, data_repo_branch, data_repo_commit_sha, committed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&state_id)
@@ -3398,6 +3676,8 @@ impl TaskFlowRepo {
         .bind(req.purged_ephemeral_count)
         .bind(&committed_by)
         .bind(req.commit_reason.as_str())
+        .bind(&eff_data_branch)
+        .bind(&eff_data_sha)
         .bind(&now)
         .execute(&mut *tx)
         .await;
@@ -3466,8 +3746,11 @@ impl TaskFlowRepo {
             UPDATE workspaces
             SET head_state_id = ?,
                 head_commit_sha = ?,
+                node_synced_commit_sha = ?,
                 context_digest_sha256 = ?,
                 context_revision = ?,
+                data_repo_branch = COALESCE(?, data_repo_branch),
+                data_repo_head_sha = COALESCE(?, data_repo_head_sha),
                 active_task_id = COALESCE(?, active_task_id),
                 active_item_id = COALESCE(?, active_item_id),
                 updated_at = ?,
@@ -3477,8 +3760,11 @@ impl TaskFlowRepo {
         )
         .bind(&state_id)
         .bind(&req.git_commit_sha)
+        .bind(&req.git_commit_sha)
         .bind(&req.context_digest_sha256)
         .bind(req.context_revision)
+        .bind(&req.data_repo_branch)
+        .bind(&req.data_repo_commit_sha)
         .bind(&req.trigger_task_id)
         .bind(&req.trigger_item_id)
         .bind(&now)
@@ -3600,6 +3886,253 @@ impl TaskFlowRepo {
 
         tx.commit().await.map_err(db_err)?;
         self.get_workspace(workspace_id).await
+    }
+
+    /// Commits a Control-authoritative online file edit regardless of whether the workspace is
+    /// unbound or currently hosted on a node (leaving `node_synced_commit_sha` untouched until
+    /// dispatched to the node). Rejects only while `MIGRATING`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_workspace_file_commit(
+        &self,
+        workspace_id: &str,
+        expected_epoch: i64,
+        expected_head_commit_sha: Option<&str>,
+        new_rev: i64,
+        git_branch: &str,
+        git_commit_sha: &str,
+        context_digest_sha256: &str,
+        commit_reason: CommitReason,
+    ) -> TaskFlowResult<Workspace> {
+        if git_commit_sha.len() != 40 {
+            return Err(TaskFlowError::InvalidRequest(
+                "git_commit_sha must be a 40-char hex hash".into(),
+            ));
+        }
+        if context_digest_sha256.len() != 64 {
+            return Err(TaskFlowError::InvalidRequest(
+                "context_digest_sha256 must be a 64-char hex hash".into(),
+            ));
+        }
+
+        let mut tx = self.begin_write().await?;
+        type WsGuardRow = (
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+            i64,
+            Option<String>,
+            Option<String>,
+        );
+        let ws_row: Option<WsGuardRow> = sqlx::query_as(
+            r#"
+            SELECT status, current_epoch, head_state_id, head_commit_sha, context_revision,
+                   data_repo_branch, data_repo_head_sha
+            FROM workspaces
+            WHERE workspace_id = ?
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let (
+            status,
+            current_epoch,
+            head_state_id,
+            head_commit_sha,
+            current_rev,
+            data_repo_branch,
+            data_repo_head_sha,
+        ) = ws_row.ok_or_else(|| {
+            TaskFlowError::NotFound(format!("workspace {workspace_id} not found"))
+        })?;
+
+        if let Some(expected_head) = expected_head_commit_sha
+            && head_commit_sha.as_deref() != Some(expected_head)
+        {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {workspace_id} head_commit_sha changed (expected {expected_head}, got {:?})",
+                head_commit_sha
+            )));
+        }
+
+        if status == WorkspaceStatus::Migrating.as_str() {
+            return Err(TaskFlowError::MigrationInProgress(format!(
+                "workspace {workspace_id} is migrating; edits are locked until migration completes"
+            )));
+        }
+        if current_epoch != expected_epoch {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {workspace_id} is at epoch {current_epoch}, expected {expected_epoch}"
+            )));
+        }
+        if new_rev <= current_rev {
+            return Err(TaskFlowError::Conflict(format!(
+                "context_revision {new_rev} must exceed current revision {current_rev}"
+            )));
+        }
+
+        let state_id = Uuid::new_v4().to_string();
+        let now = now_utc_str();
+
+        sqlx::query(
+            r#"
+            INSERT INTO authoritative_workspace_states (
+                state_id, workspace_id, parent_state_id, epoch, context_revision,
+                git_branch, git_commit_sha, context_digest_sha256, trigger_task_id,
+                trigger_item_id, active_item_cursor_json, purged_ephemeral_count,
+                committed_by_node, commit_reason, data_repo_branch, data_repo_commit_sha, committed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, '{}', 0, 'control', ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&state_id)
+        .bind(workspace_id)
+        .bind(&head_state_id)
+        .bind(expected_epoch)
+        .bind(new_rev)
+        .bind(git_branch)
+        .bind(git_commit_sha)
+        .bind(context_digest_sha256)
+        .bind(commit_reason.as_str())
+        .bind(&data_repo_branch)
+        .bind(&data_repo_head_sha)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        sqlx::query(
+            r#"
+            UPDATE workspaces
+            SET head_state_id = ?,
+                head_commit_sha = ?,
+                context_digest_sha256 = ?,
+                context_revision = ?,
+                updated_at = ?,
+                version = version + 1
+            WHERE workspace_id = ?
+            "#,
+        )
+        .bind(&state_id)
+        .bind(git_commit_sha)
+        .bind(context_digest_sha256)
+        .bind(new_rev)
+        .bind(&now)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        tx.commit().await.map_err(db_err)?;
+        self.get_workspace(workspace_id).await
+    }
+
+    pub async fn mark_workspace_node_synced(
+        &self,
+        workspace_id: &str,
+        synced_commit_sha: &str,
+    ) -> TaskFlowResult<Workspace> {
+        let now = now_utc_str();
+        sqlx::query(
+            r#"
+            UPDATE workspaces
+            SET node_synced_commit_sha = ?, updated_at = ?, version = version + 1
+            WHERE workspace_id = ?
+            "#,
+        )
+        .bind(synced_commit_sha)
+        .bind(&now)
+        .bind(workspace_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        self.get_workspace(workspace_id).await
+    }
+
+    pub async fn update_workspace_data_repo_state(
+        &self,
+        workspace_id: &str,
+        active_data_dir: Option<&str>,
+        data_repo_branch: Option<&str>,
+        data_repo_head_sha: Option<&str>,
+        data_repo_dirty_count: u32,
+        data_disk_used_mb: u64,
+    ) -> TaskFlowResult<Workspace> {
+        let now = now_utc_str();
+        sqlx::query(
+            r#"
+            UPDATE workspaces
+            SET active_data_dir = COALESCE(?, active_data_dir),
+                data_repo_branch = COALESCE(?, data_repo_branch),
+                data_repo_head_sha = COALESCE(?, data_repo_head_sha),
+                data_repo_dirty_count = ?,
+                data_disk_used_mb = ?,
+                updated_at = ?
+            WHERE workspace_id = ?
+            "#,
+        )
+        .bind(active_data_dir)
+        .bind(data_repo_branch)
+        .bind(data_repo_head_sha)
+        .bind(data_repo_dirty_count as i64)
+        .bind(data_disk_used_mb as i64)
+        .bind(&now)
+        .bind(workspace_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        self.get_workspace(workspace_id).await
+    }
+
+    pub async fn update_migration_data_seal(
+        &self,
+        order_id: &str,
+        sealed_data_branch: Option<&str>,
+        sealed_data_commit_sha: Option<&str>,
+        reason_suffix: Option<&str>,
+    ) -> TaskFlowResult<()> {
+        if let Some(suffix) = reason_suffix {
+            sqlx::query(
+                r#"
+                UPDATE migration_orders
+                SET sealed_data_branch = COALESCE(?, sealed_data_branch),
+                    sealed_data_commit_sha = COALESCE(?, sealed_data_commit_sha),
+                    reason = CASE
+                        WHEN INSTR(reason, ?) > 0 THEN reason
+                        WHEN reason = '' THEN ?
+                        ELSE reason || ' · ' || ?
+                    END
+                WHERE order_id = ?
+                "#,
+            )
+            .bind(sealed_data_branch)
+            .bind(sealed_data_commit_sha)
+            .bind(suffix)
+            .bind(suffix)
+            .bind(suffix)
+            .bind(order_id)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        } else {
+            sqlx::query(
+                r#"
+                UPDATE migration_orders
+                SET sealed_data_branch = COALESCE(?, sealed_data_branch),
+                    sealed_data_commit_sha = COALESCE(?, sealed_data_commit_sha)
+                WHERE order_id = ?
+                "#,
+            )
+            .bind(sealed_data_branch)
+            .bind(sealed_data_commit_sha)
+            .bind(order_id)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        }
+        Ok(())
     }
 
     fn check_node_capacity(
@@ -3729,6 +4262,7 @@ impl TaskFlowRepo {
                 ws.required_slots as i32,
                 ws.disk_quota_mb as i64,
             )?;
+            node_satisfies_process_data_store(&dst_view, ws.process_data_store.as_ref())?;
 
             // Enforce cross-OS affinity if source node is known and non-terminal items require same OS.
             if let Some(ref src_id) = ws.assigned_node_id {
@@ -3908,6 +4442,8 @@ impl TaskFlowRepo {
             UPDATE workspaces
             SET current_epoch = ?, instance_token = ?, assigned_node_id = ?,
                 status = ?, last_error = NULL, pending_interaction_json = NULL,
+                active_data_dir = NULL,
+                node_synced_commit_sha = NULL,
                 updated_at = ?, version = version + 1
             WHERE workspace_id = ?
             "#,
@@ -3944,6 +4480,7 @@ impl TaskFlowRepo {
             SELECT order_id, workspace_id, action_type, migration_mode, source_node_id,
                    target_node_id, from_epoch, to_epoch, base_context_revision,
                    sealed_context_revision, sealed_commit_sha, sealed_context_digest,
+                   sealed_data_branch, sealed_data_commit_sha,
                    phase, operator, reason, error_detail, started_at, finished_at
             FROM migration_orders
             WHERE order_id = ?
@@ -3963,6 +4500,7 @@ impl TaskFlowRepo {
             SELECT order_id, workspace_id, action_type, migration_mode, source_node_id,
                    target_node_id, from_epoch, to_epoch, base_context_revision,
                    sealed_context_revision, sealed_commit_sha, sealed_context_digest,
+                   sealed_data_branch, sealed_data_commit_sha,
                    phase, operator, reason, error_detail, started_at, finished_at
             FROM migration_orders
             ORDER BY started_at DESC, order_id DESC
@@ -3986,6 +4524,7 @@ impl TaskFlowRepo {
             SELECT order_id, workspace_id, action_type, migration_mode, source_node_id,
                    target_node_id, from_epoch, to_epoch, base_context_revision,
                    sealed_context_revision, sealed_commit_sha, sealed_context_digest,
+                   sealed_data_branch, sealed_data_commit_sha,
                    phase, operator, reason, error_detail, started_at, finished_at
             FROM migration_orders
             WHERE workspace_id = ?
@@ -4007,6 +4546,7 @@ impl TaskFlowRepo {
             SELECT order_id, workspace_id, action_type, migration_mode, source_node_id,
                    target_node_id, from_epoch, to_epoch, base_context_revision,
                    sealed_context_revision, sealed_commit_sha, sealed_context_digest,
+                   sealed_data_branch, sealed_data_commit_sha,
                    phase, operator, reason, error_detail, started_at, finished_at
             FROM migration_orders
             WHERE phase IN ('PRE_FETCHING', 'QUIESCING_SOURCE', 'ACTIVATING_TARGET')

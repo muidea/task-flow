@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>TaskFlow v2.0 — 工作区编排与跨节点迁移控制台</title>
+  <title>TaskFlow v2.1 — 工作区编排与跨节点迁移控制台</title>
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="icon" type="image/x-icon" href="./favicon.ico" />
   <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
@@ -302,13 +302,21 @@
                   <select id="fe-ws-switcher" aria-label="切换工作区" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-bold text-slate-900 max-w-xs sm:max-w-sm truncate focus:outline-none focus:border-indigo-500"></select>
                 </div>
                 <span id="fe-ws-status" class="px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-slate-100 text-slate-700">--</span>
-                <span class="px-2 py-0.5 rounded-full border border-slate-200 bg-slate-100 text-slate-700 text-[11px] font-semibold">只读</span>
+                <span id="fe-scope-mode-badge" class="px-2 py-0.5 rounded-full border border-emerald-200 bg-emerald-50 text-emerald-700 text-[11px] font-semibold">可编辑</span>
+                <div id="fe-scope-switch-wrap" class="inline-flex p-0.5 rounded-lg bg-slate-200/80 border border-slate-200 gap-0.5" title="切换工作目录与中间数据目录">
+                  <button type="button" data-fe-scope="workspace" class="seg-pill active px-2.5 py-1 rounded-md font-semibold">工作目录</button>
+                  <button type="button" data-fe-scope="data" class="seg-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">中间数据目录</button>
+                </div>
                 <span id="fe-source-badge" class="px-2 py-0.5 rounded-full border text-[11px] font-semibold bg-emerald-50 text-emerald-700 border-emerald-200">--</span>
               </div>
 
               <div class="flex flex-wrap items-center gap-1.5 shrink-0">
-                <input id="fe-upload-md-input" type="file" accept=".md,.markdown,text/markdown" multiple class="hidden" />
-                <button id="fe-upload-md-btn" type="button" class="hidden px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-medium">+ 上传文档</button>
+                <span id="fe-ws-ops-bar" class="inline-flex flex-wrap items-center gap-1.5">
+                  <button id="fe-new-file-btn" type="button" class="px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-medium">+ 新建文件</button>
+                  <button id="fe-new-dir-btn" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium">+ 新建目录</button>
+                  <input id="fe-upload-md-input" type="file" multiple class="hidden" />
+                  <button id="fe-upload-md-btn" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium">上传文件</button>
+                </span>
                 <button id="fe-act-detail" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">任务编排</button>
                 <button id="fe-act-console" type="button" class="px-2.5 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800 font-medium">交互工作台</button>
                 <button id="fe-act-context" type="button" class="px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-medium">上下文</button>
@@ -335,6 +343,10 @@
                   <button type="button" data-fe-source="live" class="seg-pill active px-2.5 py-1 rounded-md font-semibold">实时磁盘</button>
                   <button type="button" data-fe-source="git" class="seg-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">Git 快照</button>
                 </div>
+                <label id="fe-hide-ignored-wrap" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-white cursor-pointer select-none text-[11px] font-medium">
+                  <input id="fe-hide-ignored-chk" type="checkbox" class="rounded border-slate-300" />
+                  <span>隐藏忽略项</span>
+                </label>
                 <label class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-white cursor-pointer select-none text-[11px] font-medium">
                   <input id="fe-hidden-chk" type="checkbox" class="rounded border-slate-300" />
                   <span>隐藏文件</span>
@@ -349,13 +361,15 @@
             </div>
 
             <div id="fe-source-banner" class="px-4 py-2 border-b text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0"></div>
+            <div id="fe-sync-banner" class="hidden px-4 py-2 border-b border-amber-200 bg-amber-50/90 text-amber-900 text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0"></div>
+            <div id="fe-data-git-bar" class="hidden px-4 py-2 border-b border-cyan-200 bg-cyan-50/70 text-cyan-950 text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0"></div>
 
             <div id="fe-split-container" class="flex-1 min-h-0 flex overflow-hidden">
               <aside id="fe-tree-pane" style="width:300px;" class="min-w-[220px] max-w-[540px] shrink-0 bg-slate-50/50 border-r border-slate-200 flex flex-col min-h-0">
                 <div class="p-2.5 border-b border-slate-200 flex items-center gap-1.5 text-xs">
-                  <input id="fe-tree-search" type="search" placeholder="搜索文件或路径..." class="flex-1 min-w-0 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-500" />
-                  <button id="fe-expand-all" type="button" class="px-2 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-medium">展开</button>
-                  <button id="fe-collapse-all" type="button" class="px-2 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-medium">折叠</button>
+                  <input id="fe-tree-search" type="search" placeholder="搜索文件名或相对路径..." class="flex-1 min-w-0 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-500" />
+                  <button id="fe-search-clear-btn" type="button" class="hidden px-2 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] text-slate-500 shrink-0" title="清空搜索">✕</button>
+                  <button id="fe-collapse-all" type="button" class="px-2 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-medium shrink-0">全部折叠</button>
                 </div>
                 <div id="fe-tree-scroll" tabindex="0" role="tree" aria-label="工作目录树" class="flex-1 overflow-y-auto p-1.5 text-xs outline-none"></div>
                 <div id="fe-tree-footer" class="px-3 py-2 border-t border-slate-200 bg-slate-50 text-[11px] text-slate-500 flex items-center justify-between gap-2"></div>
@@ -367,7 +381,7 @@
                 <div class="px-4 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
                   <div id="fe-breadcrumbs" class="flex flex-wrap items-center gap-1"></div>
                   <div class="flex items-center gap-2 text-[11px] text-slate-400">
-                    <span class="hidden lg:inline">方向键导航 · 隐藏 .git 目录</span>
+                    <span class="hidden lg:inline">逐级展开 · 隐藏 .git 目录</span>
                     <button id="fe-copy-path-btn" type="button" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium">复制路径</button>
                   </div>
                 </div>
@@ -717,7 +731,7 @@
         <!-- Collapsed Advanced Options -->
         <div class="rounded-xl border border-slate-200 overflow-hidden">
           <button type="button" id="cw-adv-btn" class="w-full px-3.5 py-2.5 bg-slate-50 hover:bg-slate-100 flex items-center justify-between text-left font-semibold text-slate-700">
-            <span id="cw-adv-label">▸ 高级选项（调度节点、产物保留与试算、交互超时与资源配额）</span>
+            <span id="cw-adv-label">▸ 高级选项（调度节点、中间数据目录、产物保留与试算、交互超时与资源配额）</span>
             <span id="cw-adv-tag" class="text-[11px] text-slate-500 font-normal">已折叠</span>
           </button>
           <div id="cw-adv-body" class="hidden p-3.5 space-y-3 border-t border-slate-200 bg-white">
@@ -763,6 +777,54 @@
                 </div>
               </div>
               <div id="cw-node-compat" class="text-[11px]"></div>
+            </div>
+
+            <div class="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
+              <label class="flex items-center justify-between gap-2 cursor-pointer">
+                <div>
+                  <span class="font-bold text-slate-700">中间数据目录（独立远程 Git 仓库）</span>
+                  <p class="text-[11px] text-slate-500 mt-0.5">用于存放源码、构建/验证中间产物；由节点从 <code class="font-mono">data_roots</code> 选盘并通过独立远端 Git 跨节点恢复。</p>
+                </div>
+                <input id="cw-pds-enabled" type="checkbox" class="rounded border-slate-300 shrink-0" />
+              </label>
+              <div id="cw-pds-fields" class="hidden grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-slate-200">
+                <div class="sm:col-span-2">
+                  <label class="block font-medium text-slate-600 mb-1">中间数据 Git 仓库地址</label>
+                  <input id="cw-pds-url" placeholder="https://git.example.com/team/proj-data.git 或 file:///..." class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+                </div>
+                <div>
+                  <label class="block font-medium text-slate-600 mb-1">默认基准分支</label>
+                  <input id="cw-pds-base-ref" value="main" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+                </div>
+                <div>
+                  <label class="block font-medium text-slate-600 mb-1">工作分支（可选）</label>
+                  <input id="cw-pds-branch" placeholder="留空则跟随基准分支" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+                </div>
+                <div>
+                  <label class="block font-medium text-slate-600 mb-1">迁移推送策略</label>
+                  <select id="cw-pds-policy" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+                    <option value="AUTO_COMMIT_PUSH" selected>停机/迁移时自动提交并推送</option>
+                    <option value="REQUIRE_CLEAN_AND_PUSH">要求干净工作树并推送</option>
+                    <option value="MANUAL_PUSH_ONLY">仅手动推送（不自动提交）</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="block font-medium text-slate-600 mb-1">访问凭证 / Token（可选）</label>
+                  <input id="cw-pds-cred" type="password" placeholder="HTTP Bearer Token（可选）" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+                </div>
+                <div>
+                  <label class="block font-medium text-slate-600 mb-1">最低预留磁盘空间 (MB)</label>
+                  <input id="cw-pds-disk" type="number" min="0" value="0" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
+                </div>
+                <div>
+                  <label class="block font-medium text-slate-600 mb-1">存储根亲和标签（逗号分隔）</label>
+                  <input id="cw-pds-tags" placeholder="nvme,large-disk" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+                </div>
+                <div>
+                  <label class="block font-medium text-slate-600 mb-1">浅克隆深度 (Clone Depth)</label>
+                  <input id="cw-pds-clone-depth" type="number" min="0" placeholder="0 = 完整历史" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+                </div>
+              </div>
             </div>
 
             <div class="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
@@ -1203,12 +1265,100 @@
           <input id="pm-auto-plan" type="checkbox" class="rounded border-slate-300" />
           <span>允许智能体运行中提议追加任务</span>
         </label>
+        <div class="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
+          <label class="flex items-center justify-between gap-2 cursor-pointer">
+            <span class="font-bold text-slate-700">中间数据目录（独立远程 Git 仓库）</span>
+            <input id="pm-pds-enabled" type="checkbox" class="rounded border-slate-300" />
+          </label>
+          <div id="pm-pds-fields" class="hidden grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-slate-200">
+            <div class="sm:col-span-2">
+              <label class="block font-medium text-slate-600 mb-1">中间数据 Git 仓库地址</label>
+              <input id="pm-pds-url" placeholder="https://git.example.com/team/proj-data.git" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+            </div>
+            <div>
+              <label class="block font-medium text-slate-600 mb-1">默认基准分支</label>
+              <input id="pm-pds-base-ref" value="main" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+            </div>
+            <div>
+              <label class="block font-medium text-slate-600 mb-1">工作分支（可选）</label>
+              <input id="pm-pds-branch" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+            </div>
+            <div>
+              <label class="block font-medium text-slate-600 mb-1">迁移推送策略</label>
+              <select id="pm-pds-policy" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+                <option value="AUTO_COMMIT_PUSH">停机/迁移时自动提交并推送</option>
+                <option value="REQUIRE_CLEAN_AND_PUSH">要求干净工作树并推送</option>
+                <option value="MANUAL_PUSH_ONLY">仅手动推送（不自动提交）</option>
+              </select>
+            </div>
+            <div>
+              <label class="block font-medium text-slate-600 mb-1">访问凭证 / Token（可选）</label>
+              <input id="pm-pds-cred" type="password" placeholder="留空保留原有凭证" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+            </div>
+            <div>
+              <label class="block font-medium text-slate-600 mb-1">最低预留磁盘空间 (MB)</label>
+              <input id="pm-pds-disk" type="number" min="0" value="0" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
+            </div>
+            <div>
+              <label class="block font-medium text-slate-600 mb-1">存储根亲和标签（逗号分隔）</label>
+              <input id="pm-pds-tags" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+            </div>
+            <div>
+              <label class="block font-medium text-slate-600 mb-1">浅克隆深度 (Clone Depth)</label>
+              <input id="pm-pds-clone-depth" type="number" min="0" placeholder="0 = 完整历史" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+            </div>
+          </div>
+        </div>
       </div>
       <div class="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2">
         <button type="button" data-close-modal="patch-workspace-modal" class="px-4 py-2 rounded-lg border border-slate-200 bg-white">取消</button>
         <button type="submit" class="px-4 py-2 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">保存</button>
       </div>
     </form>
+  </div>
+
+  <!-- Workspace File Operation Modal (New File / Mkdir / Rename) -->
+  <div id="fe-file-op-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-50">
+    <form id="fe-file-op-form" class="bg-white rounded-2xl max-w-md w-full overflow-hidden shadow-2xl text-xs">
+      <div class="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-2">
+        <h3 id="fe-file-op-title" class="text-sm font-bold text-slate-900">新建文件</h3>
+        <button type="button" data-close-modal="fe-file-op-modal" class="px-2 py-0.5 rounded-lg border border-slate-200 hover:bg-slate-50">×</button>
+      </div>
+      <div class="p-5 space-y-3">
+        <div id="fe-file-op-from-wrap" class="hidden">
+          <label class="block font-medium text-slate-600 mb-1">原路径</label>
+          <div id="fe-file-op-from" class="px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 font-mono text-slate-700 break-all"></div>
+        </div>
+        <div>
+          <label id="fe-file-op-label" class="block font-medium text-slate-700 mb-1">相对路径</label>
+          <input id="fe-file-op-input" type="text" required placeholder="例如 docs/plan.md" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono focus:outline-none focus:border-indigo-500" />
+          <p class="text-[11px] text-slate-500 mt-1">禁止写入 <code class="font-mono">.git/</code>、<code class="font-mono">.taskflow/</code> 与 <code class="font-mono">tmp/</code>。</p>
+        </div>
+      </div>
+      <div class="px-5 py-3 border-t border-slate-200 bg-slate-50 flex justify-end gap-2">
+        <button type="button" data-close-modal="fe-file-op-modal" class="px-3.5 py-1.5 rounded-lg border border-slate-200 bg-white">取消</button>
+        <button type="submit" id="fe-file-op-submit" class="px-4 py-1.5 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">确定</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Workspace Sync 409 Conflict Resolution Modal -->
+  <div id="fe-conflict-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-[55]">
+    <div class="bg-white rounded-2xl max-w-4xl w-full max-h-[88vh] flex flex-col overflow-hidden shadow-2xl text-xs">
+      <div class="px-5 py-4 border-b border-rose-200 bg-rose-50/70 flex items-center justify-between gap-2">
+        <div>
+          <h3 class="text-sm font-bold text-rose-900">分派冲突：节点存在未提交的本地修改</h3>
+          <p id="fe-conflict-sub" class="text-[11px] text-rose-700 mt-0.5">--</p>
+        </div>
+        <button type="button" data-close-modal="fe-conflict-modal" class="px-2.5 py-1 rounded-lg border border-rose-200 bg-white text-rose-800 hover:bg-rose-50">×</button>
+      </div>
+      <div id="fe-conflict-body" class="flex-1 overflow-y-auto p-5 space-y-4"></div>
+      <div class="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-end gap-2">
+        <button type="button" data-close-modal="fe-conflict-modal" class="px-4 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium">放弃本次分派（保留节点改动）</button>
+        <button type="button" id="fe-conflict-reload-btn" class="px-4 py-2 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-medium">拉取最新状态</button>
+        <button type="button" id="fe-conflict-force-btn" class="px-4 py-2 rounded-lg bg-rose-600 text-white font-semibold hover:bg-rose-700">以控制台为准覆盖分派</button>
+      </div>
+    </div>
   </div>
 
   <!-- Markdown / Supplemental Doc Preview Modal -->

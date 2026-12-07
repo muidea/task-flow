@@ -915,6 +915,15 @@ fn build_pty_command(
     let mut cmd = CommandBuilder::new("sh");
     cmd.args(["-c", command_line]);
     cmd.cwd(cwd);
+    for key in [
+        "TASKFLOW_DATA_DIR",
+        "TASKFLOW_DATA_REPO_URL",
+        "TASKFLOW_DATA_BRANCH",
+    ] {
+        if !env.contains_key(key) {
+            cmd.env_remove(key);
+        }
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -939,6 +948,15 @@ pub fn build_tokio_shell_command(
         c
     };
     cmd.current_dir(cwd);
+    for key in [
+        "TASKFLOW_DATA_DIR",
+        "TASKFLOW_DATA_REPO_URL",
+        "TASKFLOW_DATA_BRANCH",
+    ] {
+        if !env.contains_key(key) {
+            cmd.env_remove(key);
+        }
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }

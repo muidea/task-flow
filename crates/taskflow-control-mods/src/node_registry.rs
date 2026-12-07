@@ -9,7 +9,8 @@ use modorch::{prelude::*, *};
 use serde::Deserialize;
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 use taskflow_proto::{
-    GitRepoSource, NodeAdminStatus, NodeHealthStatus, QuiesceWorkspaceRequest, WorkspaceStatus,
+    GitRepoSource, NodeAdminStatus, NodeHealthStatus, QuiesceWorkspaceRequest,
+    QuiesceWorkspaceResponse, WorkspaceStatus,
     topics::{
         CONTROL_NODES_HEARTBEAT, CONTROL_NODES_PATCH, CONTROL_NODES_REGISTER, MIGRATION_GC,
         NODE_HEALTH_CHANGED,
@@ -333,6 +334,7 @@ impl SerialHandler for NodeRegistryHandler {
                                         };
                                         let q_req = QuiesceWorkspaceRequest {
                                             workspace_id: ws.workspace_id.clone(),
+                                            work_dir: Some(ws.work_dir.clone()),
                                             epoch: ws.current_epoch,
                                             instance_token: ws
                                                 .instance_token
@@ -343,6 +345,7 @@ impl SerialHandler for NodeRegistryHandler {
                                             scoped_git_token: tok,
                                             timeout_sec: 15,
                                             reason: Some("node set to OFFLINE".into()),
+                                            process_data_store: ws.process_data_store.clone(),
                                         };
                                         let url = format!(
                                             "{ep}/agent/v1/workspaces/{}/quiesce",
@@ -355,12 +358,42 @@ impl SerialHandler for NodeRegistryHandler {
                                                 cfg.cluster_token.trim(),
                                             );
                                         }
-                                        if let Err(err) = builder.send().await {
-                                            tracing::warn!(
-                                                workspace_id = %ws.workspace_id,
-                                                error = %err,
-                                                "graceful quiesce on node OFFLINE failed"
-                                            );
+                                        match builder.send().await {
+                                            Ok(resp) if resp.status().is_success() => {
+                                                if let Ok(q_resp) =
+                                                    resp.json::<QuiesceWorkspaceResponse>().await
+                                                    && (q_resp.data_repo_branch.is_some()
+                                                        || q_resp.final_data_commit_sha.is_some())
+                                                {
+                                                    let _ = lease
+                                                        .update_workspace_data_repo_state(
+                                                            &ws.workspace_id,
+                                                            None,
+                                                            q_resp.data_repo_branch.as_deref(),
+                                                            q_resp.final_data_commit_sha.as_deref(),
+                                                            0,
+                                                            ws.data_disk_used_mb,
+                                                        )
+                                                        .await;
+                                                }
+                                            }
+                                            Ok(resp) => {
+                                                let st = resp.status();
+                                                let txt = resp.text().await.unwrap_or_default();
+                                                tracing::warn!(
+                                                    workspace_id = %ws.workspace_id,
+                                                    status = %st,
+                                                    error = %txt,
+                                                    "graceful quiesce on node OFFLINE returned non-2xx"
+                                                );
+                                            }
+                                            Err(err) => {
+                                                tracing::warn!(
+                                                    workspace_id = %ws.workspace_id,
+                                                    error = %err,
+                                                    "graceful quiesce on node OFFLINE failed"
+                                                );
+                                            }
                                         }
                                     }
                                     let _ = lease

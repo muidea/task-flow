@@ -13,8 +13,8 @@ use std::{num::NonZeroUsize, time::Duration};
 use taskflow_proto::{
     ActivateWorkspaceRequest, ActivateWorkspaceResponse, AgentWorkspaceActionRequest, CommitReason,
     ExecuteWorkspaceItemRequest, GitRepoSource, MigrateWorkspaceRequest, MigrationMode,
-    NodeHealthStatus, TaskFlowError, TaskItemAction, TaskStatus, UpdateRole, WorkspaceAction,
-    WorkspaceRuntimeSpec, WorkspaceStatus,
+    NodeHealthStatus, SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, TaskFlowError,
+    TaskItemAction, TaskStatus, UpdateRole, WorkspaceAction, WorkspaceRuntimeSpec, WorkspaceStatus,
     topics::{
         CONTROL_ITEMS_ACTION, CONTROL_PROPOSALS_SUBMIT, CONTROL_WORKSPACES_ACTION,
         CONTROL_WORKSPACES_HANDOVER, CONTROL_WORKSPACES_REPORT, CONTROL_WORKSPACES_STATE_COMMIT,
@@ -912,6 +912,86 @@ async fn resolve_git_activation_source_async(
     }
 }
 
+async fn sync_pending_workspace_edits_if_needed(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    http: &reqwest::Client,
+    cluster_token: &str,
+    control_advertise_url: Option<&str>,
+    ws: &taskflow_proto::Workspace,
+    node_endpoint: &str,
+) {
+    let ep = node_endpoint.trim_end_matches('/');
+    if ep.starts_with("sim://") {
+        return;
+    }
+    let Some(ref target_sha) = ws.head_commit_sha else {
+        return;
+    };
+    if ws.node_synced_commit_sha.as_deref() == Some(target_sha.as_str()) {
+        return;
+    }
+    let GitRepoSource::BuiltinManaged { .. } = ws.git_source else {
+        return;
+    };
+    let Some(ref node_id) = ws.assigned_node_id else {
+        return;
+    };
+    let Some(gh) = git_handle else {
+        return;
+    };
+    let Ok(gl) = gh.acquire() else {
+        return;
+    };
+    let repo_url = gl.resolve_git_repo_url(&ws.workspace_id, control_advertise_url, ep);
+    let scoped_tok = gl
+        .issue_scoped_token(&ws.workspace_id, node_id, ws.current_epoch, Some(300))
+        .await;
+    let sync_req = SyncWorkspaceFilesRequest {
+        workspace_id: ws.workspace_id.clone(),
+        work_dir: Some(ws.work_dir.clone()),
+        epoch: ws.current_epoch,
+        instance_token: ws.instance_token.clone().unwrap_or_default(),
+        git_repo_url: repo_url,
+        scoped_git_token: Some(scoped_tok),
+        target_commit_sha: target_sha.clone(),
+        target_context_revision: ws.context_revision,
+        changed_paths: Vec::new(),
+        force_overwrite: false,
+    };
+    let url = format!("{ep}/agent/v1/workspaces/{}/files/sync", ws.workspace_id);
+    let mut builder = http.post(&url).json(&sync_req);
+    if !cluster_token.trim().is_empty() {
+        builder = builder.header("X-TaskFlow-Cluster-Token", cluster_token.trim());
+    }
+    match builder.send().await {
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(sync_resp) = resp.json::<SyncWorkspaceFilesResponse>().await
+                && sync_resp.conflict_paths.is_empty()
+                && let Ok(lease) = repo_handle.acquire()
+            {
+                let _ = lease
+                    .mark_workspace_node_synced(&ws.workspace_id, &sync_resp.synced_commit_sha)
+                    .await;
+            }
+        }
+        Ok(resp) => {
+            tracing::warn!(
+                workspace_id = %ws.workspace_id,
+                status = %resp.status(),
+                "auto-dispatch of pending control edits skipped due to node response"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                workspace_id = %ws.workspace_id,
+                error = %err,
+                "auto-dispatch of pending control edits failed"
+            );
+        }
+    }
+}
+
 async fn dispatch_next_runnable_item(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
@@ -942,17 +1022,30 @@ async fn dispatch_next_runnable_item(
     {
         return Ok(());
     }
+    let Ok(node) = lease.get_node(node_id).await else {
+        return Ok(());
+    };
+    if node.node.health_status != NodeHealthStatus::Healthy {
+        return Ok(());
+    }
+    sync_pending_workspace_edits_if_needed(
+        repo_handle,
+        git_handle,
+        http,
+        cluster_token,
+        control_advertise_url,
+        &ws,
+        &node.node.endpoint,
+    )
+    .await;
     let Ok(Some((task, item))) = lease
         .next_runnable_item_preferring(workspace_id, preferred_item_id)
         .await
     else {
         return Ok(());
     };
-    let Ok(node) = lease.get_node(node_id).await else {
-        return Ok(());
-    };
     let ep = node.node.endpoint.trim_end_matches('/').to_string();
-    if ep.starts_with("sim://") || node.node.health_status != NodeHealthStatus::Healthy {
+    if ep.starts_with("sim://") {
         return Ok(());
     }
     let req = ExecuteWorkspaceItemRequest {
@@ -1091,6 +1184,9 @@ async fn reactivate_fenced_workspace(
             active_task,
             active_item,
             completed_task_refs,
+            process_data_store: ws.process_data_store.clone(),
+            expected_data_branch: ws.data_repo_branch.clone(),
+            expected_data_sha: ws.data_repo_head_sha.clone(),
         },
         scoped_git_token,
     };
@@ -1103,6 +1199,21 @@ async fn reactivate_fenced_workspace(
     match builder.send().await {
         Ok(resp) if resp.status().is_success() => {
             if let Ok(act_resp) = resp.json::<ActivateWorkspaceResponse>().await {
+                let _ = lease
+                    .mark_workspace_node_synced(&ws.workspace_id, &act_resp.checked_out_sha)
+                    .await;
+                if act_resp.active_data_dir.is_some() || act_resp.checked_out_data_sha.is_some() {
+                    let _ = lease
+                        .update_workspace_data_repo_state(
+                            &ws.workspace_id,
+                            act_resp.active_data_dir.as_deref(),
+                            act_resp.data_repo_branch.as_deref(),
+                            act_resp.checked_out_data_sha.as_deref(),
+                            act_resp.data_repo_dirty_count,
+                            act_resp.data_disk_used_mb,
+                        )
+                        .await;
+                }
                 tracing::info!(
                     workspace_id = %workspace_id,
                     epoch = act_resp.epoch,

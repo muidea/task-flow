@@ -12,6 +12,12 @@ pub struct PrefetchWorkspaceRequest {
     pub target_sha: String,
     #[serde(default)]
     pub scoped_git_token: Option<String>,
+    #[serde(default)]
+    pub process_data_store: Option<ProcessDataStoreConfig>,
+    #[serde(default)]
+    pub target_data_branch: Option<String>,
+    #[serde(default)]
+    pub target_data_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -19,11 +25,17 @@ pub struct PrefetchWorkspaceResponse {
     pub workspace_id: String,
     pub fetched_sha: String,
     pub duration_ms: u64,
+    #[serde(default)]
+    pub selected_data_root: Option<String>,
+    #[serde(default)]
+    pub fetched_data_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuiesceWorkspaceRequest {
     pub workspace_id: String,
+    #[serde(default)]
+    pub work_dir: Option<String>,
     pub epoch: i64,
     pub instance_token: String,
     pub retention_policy: WorkspaceRetentionPolicy,
@@ -34,6 +46,8 @@ pub struct QuiesceWorkspaceRequest {
     pub timeout_sec: u64,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default)]
+    pub process_data_store: Option<ProcessDataStoreConfig>,
 }
 
 fn default_quiesce_timeout() -> u64 {
@@ -50,6 +64,12 @@ pub struct QuiesceWorkspaceResponse {
     pub final_context_revision: i64,
     pub final_state_id: Option<String>,
     pub purged_ephemeral_count: i64,
+    #[serde(default)]
+    pub data_repo_branch: Option<String>,
+    #[serde(default)]
+    pub final_data_commit_sha: Option<String>,
+    #[serde(default)]
+    pub data_repo_auto_committed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +90,12 @@ pub struct WorkspaceRuntimeSpec {
     pub active_item: Option<TaskItem>,
     #[serde(default)]
     pub completed_task_refs: BTreeMap<String, String>,
+    #[serde(default)]
+    pub process_data_store: Option<ProcessDataStoreConfig>,
+    #[serde(default)]
+    pub expected_data_branch: Option<String>,
+    #[serde(default)]
+    pub expected_data_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,6 +123,16 @@ pub struct ActivateWorkspaceResponse {
     pub context_revision: i64,
     pub status: WorkspaceStatus,
     pub pid: Option<u32>,
+    #[serde(default)]
+    pub active_data_dir: Option<String>,
+    #[serde(default)]
+    pub data_repo_branch: Option<String>,
+    #[serde(default)]
+    pub checked_out_data_sha: Option<String>,
+    #[serde(default)]
+    pub data_repo_dirty_count: u32,
+    #[serde(default)]
+    pub data_disk_used_mb: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,4 +215,68 @@ pub struct WorkspaceRecoveryContextResponse {
     pub active_task: Option<WorkTask>,
     #[serde(default)]
     pub active_item: Option<TaskItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConflictFileDetail {
+    pub path: String,
+    #[serde(default)]
+    pub control_content: Option<String>,
+    #[serde(default)]
+    pub node_content: Option<String>,
+    #[serde(default)]
+    pub node_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncWorkspaceFilesRequest {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub work_dir: Option<String>,
+    pub epoch: i64,
+    pub instance_token: String,
+    pub git_repo_url: String,
+    #[serde(default)]
+    pub scoped_git_token: Option<String>,
+    pub target_commit_sha: String,
+    pub target_context_revision: i64,
+    #[serde(default)]
+    pub changed_paths: Vec<String>,
+    #[serde(default)]
+    pub force_overwrite: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncWorkspaceFilesResponse {
+    pub workspace_id: String,
+    pub epoch: i64,
+    pub synced_commit_sha: String,
+    pub context_digest_sha256: String,
+    #[serde(default)]
+    pub conflict_paths: Vec<String>,
+    #[serde(default)]
+    pub conflicts: Vec<ConflictFileDetail>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushDataRepoRequest {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub work_dir: Option<String>,
+    #[serde(default)]
+    pub epoch: i64,
+    #[serde(default)]
+    pub instance_token: String,
+    pub process_data_store: ProcessDataStoreConfig,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushDataRepoResponse {
+    pub workspace_id: String,
+    pub data_repo_branch: String,
+    pub head_commit_sha: String,
+    pub pushed_changes: bool,
+    pub dirty_count: u32,
 }

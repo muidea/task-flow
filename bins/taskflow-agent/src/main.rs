@@ -67,6 +67,9 @@ struct Cli {
     /// Scratch directory root (env: TASKFLOW_SCRATCH_ROOT)
     #[arg(long)]
     scratch_root: Option<String>,
+    /// Process data storage roots pool (JSON array or comma-separated paths, env: TASKFLOW_DATA_ROOTS)
+    #[arg(long)]
+    data_roots: Option<String>,
 
     /// Hosting mode: auto | systemd | win-service | manual
     #[arg(long, default_value = "auto")]
@@ -117,6 +120,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_slots: cli.max_slots,
         workspace_root: cli.workspace_root,
         scratch_root: cli.scratch_root,
+        data_roots: cli.data_roots,
         capability_tags: cli.tags,
         interval_secs: cli.interval_secs,
         auto_register: None,

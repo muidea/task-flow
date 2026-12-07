@@ -1579,6 +1579,7 @@ mod tests {
                         assigned_node_id: Some(nid.into()),
                         work_dir: None,
                         seed_files: vec![],
+                        process_data_store: None,
                     },
                     None,
                 )
