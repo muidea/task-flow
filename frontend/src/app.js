@@ -9814,15 +9814,32 @@ function normalizeBindingForRequest(b) {
   };
 }
 
+function syncResourcesPrimaryCta(activeSubTab) {
+  const isCreds = activeSubTab === 'credentials';
+  const createResBtn = document.getElementById('open-create-resource-btn');
+  const createCredBtn = document.getElementById('open-create-credential-btn');
+  const primaryCls =
+    'px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-900 text-white hover:bg-slate-800 font-semibold';
+  const secondaryCls =
+    'px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold text-slate-700';
+  if (createResBtn) createResBtn.className = isCreds ? secondaryCls : primaryCls;
+  if (createCredBtn) createCredBtn.className = isCreds ? primaryCls : secondaryCls;
+}
+
 function setResourcesSubTab(sub, { updateHash = true } = {}) {
   const next = sub === 'credentials' ? 'credentials' : 'assets';
   state.resourcesSubTab = next;
   document.getElementById('res-subview-assets')?.classList.toggle('hidden', next !== 'assets');
   document.getElementById('res-subview-credentials')?.classList.toggle('hidden', next !== 'credentials');
+  document.getElementById('res-toolbar-filter-assets')?.classList.toggle('hidden', next !== 'assets');
+  document
+    .getElementById('res-toolbar-filter-credentials')
+    ?.classList.toggle('hidden', next !== 'credentials');
   document.getElementById('res-subtab-assets')?.classList.toggle('active', next === 'assets');
   document.getElementById('res-subtab-assets')?.classList.toggle('text-slate-600', next !== 'assets');
   document.getElementById('res-subtab-credentials')?.classList.toggle('active', next === 'credentials');
   document.getElementById('res-subtab-credentials')?.classList.toggle('text-slate-600', next !== 'credentials');
+  syncResourcesPrimaryCta(next);
   renderResourcesPage();
   if (updateHash && !state._applyingRoute) {
     syncHash();
@@ -9887,15 +9904,25 @@ function wireCredPicker(pickId, inputId) {
 function renderResourcesPage() {
   const assetsEl = document.getElementById('res-stat-assets');
   const credsEl = document.getElementById('res-stat-creds');
-  const bindEl = document.getElementById('res-stat-bindings');
+  const wsMountsEl = document.getElementById('res-stat-ws-mounts');
+  const credRefsEl = document.getElementById('res-stat-cred-refs');
   if (assetsEl) assetsEl.textContent = String(state.resources.length);
   if (credsEl) credsEl.textContent = String(state.credentials.length);
-  if (bindEl) {
-    const totalRefs =
-      state.resources.reduce((acc, r) => acc + Number(r.bound_workspace_count || 0), 0) +
-      state.credentials.reduce((acc, c) => acc + Number(c.reference_count || 0), 0);
-    bindEl.textContent = String(totalRefs);
+  if (wsMountsEl) {
+    const wsMounts = state.resources.reduce(
+      (acc, r) => acc + Number(r.bound_workspace_count || 0),
+      0
+    );
+    wsMountsEl.textContent = String(wsMounts);
   }
+  if (credRefsEl) {
+    const credRefs = state.credentials.reduce(
+      (acc, c) => acc + Number(c.reference_count || 0),
+      0
+    );
+    credRefsEl.textContent = String(credRefs);
+  }
+  syncResourcesPrimaryCta(state.resourcesSubTab);
 
   state.resFilters.group = syncSelectGroupOptions(
     document.getElementById('res-filter-group'),
@@ -9928,7 +9955,11 @@ function renderResourceCards() {
     const kind = r.spec?.kind || 'KV_CONFIG';
     if (f.kind !== 'all' && kind !== f.kind) return false;
     if (f.group !== 'all' && r.owner_group !== f.group) return false;
-    if (tag && !(r.tags || []).some(t => t.toLowerCase().includes(tag))) return false;
+    if (tag) {
+      const envTag = r.spec?.environment ? `env:${r.spec.environment}` : '';
+      const allTags = [...(r.tags || []), ...(envTag ? [envTag] : [])];
+      if (!allTags.some(t => t.toLowerCase().includes(tag))) return false;
+    }
     if (q) {
       const hay = [
         r.resource_id,
@@ -9938,6 +9969,7 @@ function renderResourceCards() {
         r.description,
         r.spec?.host,
         r.spec?.endpoint_url,
+        r.spec?.environment,
         ...(r.tags || []),
       ]
         .filter(Boolean)
@@ -9950,9 +9982,13 @@ function renderResourceCards() {
 
   if (!filtered.length) {
     grid.innerHTML = `
-      <div class="col-span-full bg-white rounded-2xl border border-dashed border-slate-300 p-8 text-center text-xs text-slate-500 space-y-2">
-        <div>${state.resources.length ? '当前筛选条件下无匹配共享资产' : '尚未添加任何共享资产（服务器 / 服务端点 / 通用配置）'}</div>
-        <button type="button" data-res-open-create="1" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white font-semibold">+ 新建共享资产</button>
+      <div class="col-span-full bg-white rounded-2xl border border-dashed border-slate-300 p-8 text-center text-xs text-slate-500 space-y-2.5">
+        <div class="font-semibold text-slate-700">${state.resources.length ? '当前筛选条件下无匹配共享资产' : '尚未添加任何共享资产（服务器 / 服务端点 / 通用配置）'}</div>
+        <div class="text-[11px] text-slate-400">单资产支持多用途凭据槽位（<code class="badge-mono">ssh / sudo / api</code> 等）与跳板机链式挂载，并可按分组或标签一键挂载到工作区。</div>
+        <div class="flex flex-wrap items-center justify-center gap-2">
+          ${state.resources.length ? '<button type="button" data-res-clear-filter="1" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold">清空筛选</button>' : ''}
+          <button type="button" data-res-open-create="1" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white font-semibold hover:bg-slate-800">+ 新建共享资产</button>
+        </div>
       </div>
     `;
     return;
@@ -9964,15 +10000,25 @@ function renderResourceCards() {
       const km = RES_KIND_META[spec.kind] || RES_KIND_META.KV_CONFIG;
       const slots = Array.isArray(spec.credential_slots) ? spec.credential_slots : [];
       const bastion = spec.bastion_resource_id ? resById[spec.bastion_resource_id] : null;
+      const wsCount = Number(r.bound_workspace_count || 0);
+      const bastionDepCount = state.resources.filter(
+        other => other.resource_id !== r.resource_id && other.spec?.bastion_resource_id === r.resource_id
+      ).length;
+      const refTotal = wsCount + bastionDepCount;
+
       let endpointLine = '';
       if (spec.kind === 'SERVER') {
+        const hasHost = Boolean((spec.host || '').trim());
+        const addr = `${spec.host || '--'}:${spec.port || 22}`;
         endpointLine = `<div class="badge-mono text-[11px] text-slate-800 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2">
-          <span class="truncate">${esc(spec.host || '--')}:${esc(spec.port || 22)}</span>
-          ${spec.environment ? `<span class="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] text-slate-600">${esc(spec.environment)}</span>` : ''}
+          <span class="truncate font-semibold">${esc(addr)}</span>
+          ${hasHost ? `<button type="button" data-res-copy="${esc(addr)}" class="res-copy-btn px-1.5 py-0.5 rounded border text-[10px] font-sans font-semibold shrink-0" title="复制主机与端口">复制</button>` : ''}
         </div>`;
       } else if (spec.kind === 'ENDPOINT') {
-        endpointLine = `<div class="badge-mono text-[11px] text-slate-800 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 truncate" title="${esc(spec.endpoint_url || '')}">
-          <span class="font-semibold text-violet-700">${esc(spec.protocol || 'https')}</span> · ${esc(spec.endpoint_url || '--')}
+        const epUrl = spec.endpoint_url || '';
+        endpointLine = `<div class="badge-mono text-[11px] text-slate-800 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2">
+          <span class="truncate" title="${esc(epUrl)}"><span class="font-semibold text-violet-700">${esc(spec.protocol || 'https')}</span> · ${esc(epUrl || '--')}</span>
+          ${epUrl ? `<button type="button" data-res-copy="${esc(epUrl)}" class="res-copy-btn px-1.5 py-0.5 rounded border text-[10px] font-sans font-semibold shrink-0" title="复制端点 URL">复制</button>` : ''}
         </div>`;
       } else {
         const kvKeys = Object.keys(spec.entries || {});
@@ -9982,23 +10028,36 @@ function renderResourceCards() {
       }
 
       const slotsHtml = slots.length
-        ? `<div class="space-y-1">
+        ? `<div class="space-y-1.5">
              <div class="text-[10px] font-semibold text-slate-500">凭据槽位 (${slots.length})</div>
              ${slots
                .map(sl => {
                  const c = credById[sl.credential_id];
-                 return `<div class="flex items-center justify-between gap-1.5 px-2 py-1 rounded-lg bg-slate-50 border border-slate-200 text-[11px]">
-                   <span class="badge-mono font-semibold text-indigo-700 shrink-0">${esc(sl.role)}</span>
-                   <span class="truncate text-slate-700 flex-1">${c ? esc(c.name) : esc(sl.credential_id)}</span>
-                   <span class="badge-mono text-[10px] text-slate-500 shrink-0">${c ? esc(c.masked_preview) : ''}</span>
+                 const cm = c ? CRED_KIND_META[c.kind] : null;
+                 return `<div class="px-2.5 py-1.5 rounded-xl bg-slate-50 border border-slate-200 space-y-0.5">
+                   <div class="flex items-center gap-1.5 min-w-0">
+                     <span class="badge-mono px-1.5 py-0 rounded bg-indigo-50 border border-indigo-200 text-[10px] font-bold text-indigo-700 shrink-0">${esc(sl.role)}</span>
+                     <span class="truncate font-semibold text-slate-700 text-[11px] flex-1">${c ? esc(c.name) : esc(sl.credential_id)}</span>
+                     ${cm ? `<span class="px-1.5 py-0 rounded-full border text-[10px] font-semibold shrink-0 ${cm.cls}">${esc(cm.label)}</span>` : ''}
+                   </div>
+                   <div class="badge-mono text-[10px] text-slate-500 truncate pl-0.5">${esc(c ? c.masked_preview : '凭据缺失')}</div>
                  </div>`;
                })
                .join('')}
            </div>`
         : '';
 
+      const refBtn = `<button type="button" data-res-refs="${esc(r.resource_id)}" class="res-ref-btn ${refTotal > 0 ? 'is-active' : ''}" title="${refTotal > 0 ? `工作区挂载 ${wsCount} · 跳板依赖 ${bastionDepCount}，点击反查详情` : '暂无直接引用或跳板依赖'}">
+        ${refTotal > 0 ? `${refTotal} 引用 ↗` : '0 引用'}
+      </button>`;
+
+      const delBtn =
+        refTotal > 0
+          ? `<button type="button" data-res-del="${esc(r.resource_id)}" class="res-del-guarded px-2.5 py-1 rounded-lg border font-medium" title="当前存在引用，点击查看引用明细">🔒 删除</button>`
+          : `<button type="button" data-res-del="${esc(r.resource_id)}" class="px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 font-medium">删除</button>`;
+
       return `
-        <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-4 flex flex-col justify-between gap-3 text-xs hover:border-indigo-200 transition">
+        <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-4 flex flex-col justify-between gap-3 text-xs hover:border-indigo-200 hover:shadow-md transition">
           <div class="space-y-2.5">
             <div class="flex items-start justify-between gap-2">
               <div class="min-w-0">
@@ -10010,9 +10069,7 @@ function renderResourceCards() {
                 <h3 class="text-sm font-bold text-slate-900 mt-1 truncate">${esc(r.name)}</h3>
                 <div class="badge-mono text-[10px] text-slate-400 truncate">${esc(r.resource_id)}</div>
               </div>
-              <button type="button" data-res-refs="${esc(r.resource_id)}" class="px-2 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[10px] font-semibold text-slate-700 shrink-0" title="点击反查使用中的工作区与跳板依赖">
-                ${Number(r.bound_workspace_count || 0)} 引用
-              </button>
+              ${refBtn}
             </div>
             ${endpointLine}
             ${
@@ -10022,6 +10079,11 @@ function renderResourceCards() {
             }
             <div class="flex flex-wrap items-center gap-1 text-[10px]">
               <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-medium">组: ${esc(r.owner_group || 'default')}</span>
+              ${
+                spec.environment
+                  ? `<span class="badge-mono px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-medium">env: ${esc(spec.environment)}</span>`
+                  : ''
+              }
               ${(r.tags || []).map(t => `<span class="badge-mono px-1.5 py-0.5 rounded bg-cyan-50 text-cyan-800 border border-cyan-200">${esc(t)}</span>`).join('')}
             </div>
             ${slotsHtml}
@@ -10031,7 +10093,7 @@ function renderResourceCards() {
             <span class="text-slate-400">${formatTimeHtml(r.updated_at)}</span>
             <div class="flex items-center gap-1.5">
               <button type="button" data-res-edit="${esc(r.resource_id)}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium">编辑</button>
-              <button type="button" data-res-del="${esc(r.resource_id)}" class="px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 font-medium">删除</button>
+              ${delBtn}
             </div>
           </div>
         </div>
@@ -10096,15 +10158,18 @@ function renderCredentialsTable() {
             <div class="text-[10px] text-slate-400">${c.rotated_at ? `轮换于 ${esc(formatTime(c.rotated_at))}` : esc(formatTime(c.updated_at))}</div>
           </td>
           <td class="py-2.5 px-3">
-            <button type="button" data-cred-refs="${esc(c.credential_id)}" class="px-2 py-0.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-[11px] font-semibold text-slate-700">
-              ${Number(c.reference_count || 0)} 引用
+            <button type="button" data-cred-refs="${esc(c.credential_id)}" class="res-ref-btn ${Number(c.reference_count || 0) > 0 ? 'is-active' : ''}" title="${Number(c.reference_count || 0) > 0 ? '点击反查引用中的资产、工作区与 Git/PDS' : '当前无引用'}">
+              ${Number(c.reference_count || 0) > 0 ? `${Number(c.reference_count || 0)} 引用 ↗` : '0 引用'}
             </button>
           </td>
           <td class="py-2.5 px-4 text-right whitespace-nowrap space-x-1">
             <button type="button" data-cred-rotate="${esc(c.credential_id)}" class="px-2 py-1 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 font-semibold">轮换</button>
-            <button type="button" data-cred-refs="${esc(c.credential_id)}" class="px-2 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50">引用</button>
             <button type="button" data-cred-edit="${esc(c.credential_id)}" class="px-2 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50">编辑</button>
-            <button type="button" data-cred-del="${esc(c.credential_id)}" class="px-2 py-1 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100">删除</button>
+            ${
+              Number(c.reference_count || 0) > 0
+                ? `<button type="button" data-cred-del="${esc(c.credential_id)}" class="res-del-guarded px-2 py-1 rounded-lg border font-medium" title="当前被 ${Number(c.reference_count || 0)} 处引用，点击查看引用明细">🔒 删除</button>`
+                : `<button type="button" data-cred-del="${esc(c.credential_id)}" class="px-2 py-1 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100">删除</button>`
+            }
           </td>
         </tr>
       `;
@@ -10655,12 +10720,12 @@ function closeResourceRefsDrawer() {
   closeModal('resource-refs-drawer');
 }
 
-async function openReferencesDrawer(type, id, conflictNotice = '') {
+async function openReferencesDrawer(type, id, conflictNotice = '', prefetchedResp = null) {
   try {
     const isCred = type === 'credential';
-    const resp = isCred
-      ? await api.getCredentialReferences(id)
-      : await api.getResourceReferences(id);
+    const resp =
+      prefetchedResp ||
+      (isCred ? await api.getCredentialReferences(id) : await api.getResourceReferences(id));
     const titleEl = document.getElementById('rref-title');
     const subEl = document.getElementById('rref-sub');
     const hintEl = document.getElementById('rref-delete-hint');
@@ -10730,11 +10795,40 @@ async function openReferencesDrawer(type, id, conflictNotice = '') {
   }
 }
 
-function handleDeleteResource(resId) {
+async function handleDeleteResource(resId) {
+  if (state._deletePrecheckBusy) return;
   const res = state.resources.find(r => r.resource_id === resId);
+  const bastionDepCount = state.resources.filter(
+    other => other.resource_id !== resId && other.spec?.bastion_resource_id === resId
+  ).length;
+  const refTotal = Number(res?.bound_workspace_count || 0) + bastionDepCount;
+  let selectorOnly = false;
+  if (refTotal > 0) {
+    state._deletePrecheckBusy = true;
+    try {
+      const refs = await api.getResourceReferences(resId);
+      if (Number(refs.direct_reference_count || 0) > 0) {
+        toast('资产存在直接引用或被用作跳板机，请先解除引用', true);
+        await openReferencesDrawer(
+          'resource',
+          resId,
+          `当前存在 ${refs.direct_reference_count} 处直接引用或跳板依赖，请先解除引用后再删除`,
+          refs
+        );
+        return;
+      }
+      selectorOnly = Number(refs.selector_match_count || 0) > 0;
+    } catch (_) {
+      // Fall back to standard delete confirmation & backend 409 handling if pre-check fails.
+    } finally {
+      state._deletePrecheckBusy = false;
+    }
+  }
   openConfirm({
     title: '确认删除共享资产',
-    sub: '如存在工作区直接挂载或作为其他服务器跳板机将被拒绝',
+    sub: selectorOnly
+      ? '当前仅通过标签/分组规则匹配工作区，删除后将自动触发受影响工作区重新同步'
+      : '如存在工作区直接挂载或作为其他服务器跳板机将被拒绝',
     message: `确认删除共享资产「${res?.name || resId}」？`,
     target: resId,
     confirmText: '确认删除',
@@ -10760,8 +10854,30 @@ function handleDeleteResource(resId) {
   });
 }
 
-function handleDeleteCredential(credId) {
+async function handleDeleteCredential(credId) {
+  if (state._deletePrecheckBusy) return;
   const cred = state.credentials.find(c => c.credential_id === credId);
+  if (Number(cred?.reference_count || 0) > 0) {
+    state._deletePrecheckBusy = true;
+    try {
+      const refs = await api.getCredentialReferences(credId);
+      if (Number(refs.reference_count || 0) > 0) {
+        toast('该凭据仍在被引用，请先解绑引用后再删除', true);
+        await openReferencesDrawer(
+          'credential',
+          credId,
+          `当前存在 ${refs.reference_count} 处资产槽位、工作区或 Git/PDS 引用，请先解除引用后再删除`,
+          refs
+        );
+        return;
+      }
+      if (cred) cred.reference_count = 0;
+    } catch (_) {
+      // Fall back to standard delete confirmation & backend 409 handling if pre-check fails.
+    } finally {
+      state._deletePrecheckBusy = false;
+    }
+  }
   openConfirm({
     title: '确认删除凭据',
     sub: '删除前会校验资产槽位、工作区及 Git/PDS 引用保护',
@@ -11158,7 +11274,57 @@ document.getElementById('cred-filter-reset')?.addEventListener('click', () => {
   renderCredentialsTable();
 });
 
+function setResourcesHelpOpen(open) {
+  const wrap = document.getElementById('res-help-wrap');
+  const btn = document.getElementById('res-help-btn');
+  if (wrap) wrap.classList.toggle('open', open);
+  if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+
+document.getElementById('res-help-btn')?.addEventListener('click', e => {
+  e.stopPropagation();
+  const isOpen = document.getElementById('res-help-wrap')?.classList.contains('open');
+  setResourcesHelpOpen(!isOpen);
+});
+document.addEventListener('click', e => {
+  const helpWrap = document.getElementById('res-help-wrap');
+  if (helpWrap && !helpWrap.contains(e.target)) {
+    setResourcesHelpOpen(false);
+  }
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
+    setResourcesHelpOpen(false);
+  }
+});
+
 document.getElementById('res-assets-grid')?.addEventListener('click', async e => {
+  const clearFilterBtn = e.target.closest('[data-res-clear-filter]');
+  if (clearFilterBtn) {
+    document.getElementById('res-filter-reset')?.click();
+    return;
+  }
+  const copyBtn = e.target.closest('[data-res-copy]');
+  if (copyBtn) {
+    const val = copyBtn.dataset.resCopy || '';
+    if (!val) return;
+    try {
+      await copyTextWithFallback(val);
+      if (copyBtn._resetTimer) clearTimeout(copyBtn._resetTimer);
+      copyBtn.textContent = '已复制';
+      copyBtn.classList.add('copied');
+      copyBtn._resetTimer = setTimeout(() => {
+        copyBtn._resetTimer = null;
+        if (!copyBtn.isConnected) return;
+        copyBtn.textContent = '复制';
+        copyBtn.classList.remove('copied');
+      }, 1500);
+      toast(`已复制：${val}`);
+    } catch (_) {
+      toast('复制失败，请手动选中复制', true);
+    }
+    return;
+  }
   const openCreate = e.target.closest('[data-res-open-create]');
   if (openCreate) return openResourceEditor();
   const refs = e.target.closest('[data-res-refs]');

@@ -299,29 +299,31 @@
 
         <!-- TAB 4: Shared Resources & Credentials Vault -->
         <section id="tab-resources" class="tab-panel hidden space-y-4">
-          <div class="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-3 text-xs">
-            <div class="flex flex-wrap items-center gap-3">
-              <div class="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5">
-                <button id="res-subtab-assets" type="button" class="res-subtab active px-3 py-1.5 rounded-md font-semibold">共享资产目录</button>
-                <button id="res-subtab-credentials" type="button" class="res-subtab px-3 py-1.5 rounded-md font-semibold text-slate-600">凭据保险库</button>
+          <div class="bg-white rounded-2xl border border-slate-200 shadow-sm text-xs">
+            <div class="p-3.5 flex flex-wrap items-center justify-between gap-3">
+              <div class="flex flex-wrap items-center gap-3">
+                <div class="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5">
+                  <button id="res-subtab-assets" type="button" class="res-subtab active px-3 py-1.5 rounded-md font-semibold inline-flex items-center gap-1.5">
+                    <span>共享资产目录</span>
+                    <span id="res-stat-assets" class="res-tab-badge">0</span>
+                  </button>
+                  <button id="res-subtab-credentials" type="button" class="res-subtab px-3 py-1.5 rounded-md font-semibold text-slate-600 inline-flex items-center gap-1.5">
+                    <span>凭据保险库</span>
+                    <span id="res-stat-creds" class="res-tab-badge">0</span>
+                  </button>
+                </div>
+                <div class="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
+                  <span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-slate-100 border border-slate-200" title="按资产统计的工作区挂载总次数（不含资产间跳板机依赖）">工作区挂载 <strong id="res-stat-ws-mounts" class="text-slate-900">0</strong></span>
+                  <span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-slate-100 border border-slate-200">凭据被引用 <strong id="res-stat-cred-refs" class="text-slate-900">0</strong></span>
+                </div>
               </div>
-              <div class="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
-                <span>资产：<strong id="res-stat-assets" class="text-slate-900">0</strong></span>
-                <span>·</span>
-                <span>凭据：<strong id="res-stat-creds" class="text-slate-900">0</strong></span>
-                <span>·</span>
-                <span>引用计数：<strong id="res-stat-bindings" class="text-slate-900">0</strong></span>
+              <div class="flex flex-wrap items-center gap-2">
+                <button id="open-create-credential-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold text-slate-700">+ 新增凭据</button>
+                <button id="open-create-resource-btn" type="button" class="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-900 text-white hover:bg-slate-800 font-semibold">+ 新建共享资产</button>
               </div>
             </div>
-            <div class="flex flex-wrap items-center gap-2">
-              <button id="open-create-credential-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold text-slate-700">+ 新增凭据</button>
-              <button id="open-create-resource-btn" type="button" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800 font-semibold">+ 新建共享资产</button>
-            </div>
-          </div>
-
-          <!-- Sub-view A: Shared Assets Catalog -->
-          <div id="res-subview-assets" class="space-y-4">
-            <div class="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-2.5 text-xs">
+            <div class="border-t border-slate-200"></div>
+            <div id="res-toolbar-filter-assets" class="p-3 bg-slate-50/40 rounded-b-2xl flex flex-wrap items-center justify-between gap-2.5">
               <div class="flex flex-wrap items-center gap-2">
                 <div class="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5">
                   <button type="button" data-kind="all" class="res-kind-pill active px-2.5 py-1 rounded-md font-semibold">全部</button>
@@ -329,25 +331,22 @@
                   <button type="button" data-kind="ENDPOINT" class="res-kind-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">服务端点</button>
                   <button type="button" data-kind="KV_CONFIG" class="res-kind-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">通用配置</button>
                 </div>
-                <select id="res-filter-group" class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+                <select id="res-filter-group" class="res-select px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
                   <option value="all">全部分组</option>
                 </select>
-                <input id="res-filter-tag" placeholder="按标签筛选，如 env:prod" class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono w-40" />
-                <input id="res-filter-q" placeholder="搜索名称 / 别名 / 主机..." class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white w-48" />
+                <input id="res-filter-tag" placeholder="按标签筛选，如 env:prod" class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono w-56" />
+                <input id="res-filter-q" placeholder="搜索名称 / 别名 / 主机..." class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white w-60" />
                 <button id="res-filter-reset" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600">重置</button>
               </div>
-              <span class="text-[11px] text-slate-500">单资产支持多用途凭据槽位（ssh / sudo / api 等）与跳板机链式挂载</span>
+              <div id="res-help-wrap" class="res-help-wrap ml-auto">
+                <button id="res-help-btn" type="button" class="res-help-btn" aria-expanded="false" aria-controls="res-help-popover" title="多凭据槽位与跳板机链说明">?</button>
+                <div id="res-help-popover" class="res-help-popover">
+                  <div class="font-bold text-white mb-1">多凭据槽位与跳板机链</div>
+                  <div>单资产支持多用途凭据槽位（如 <code class="badge-mono">ssh</code> / <code class="badge-mono">sudo</code> / <code class="badge-mono">api</code>）与跳板机 <code class="badge-mono">ProxyJump</code> 链式挂载；右上角「引用」可反查使用中的工作区与依赖资产。</div>
+                </div>
+              </div>
             </div>
-            <div id="res-assets-grid" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4"></div>
-          </div>
-
-          <!-- Sub-view B: Credentials Vault -->
-          <div id="res-subview-credentials" class="hidden space-y-4">
-            <div class="px-4 py-2.5 rounded-2xl border border-cyan-200 bg-cyan-50/70 text-cyan-900 text-xs flex flex-wrap items-center justify-between gap-2">
-              <span><strong>零明文回显边界</strong>：密文采用 <code class="font-mono">ChaCha20-Poly1305 AEAD</code> 静态加密落盘，页面与 GET 接口仅展示脱敏摘要，永不回显明文。</span>
-              <span class="text-[11px] text-cyan-800">支持工作区多凭据共存及按用途槽位复用</span>
-            </div>
-            <div class="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-2.5 text-xs">
+            <div id="res-toolbar-filter-credentials" class="hidden p-3 bg-slate-50/40 rounded-b-2xl flex flex-wrap items-center justify-between gap-2.5">
               <div class="flex flex-wrap items-center gap-2">
                 <div class="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5">
                   <button type="button" data-kind="all" class="cred-kind-pill active px-2.5 py-1 rounded-md font-semibold">全部</button>
@@ -356,12 +355,25 @@
                   <button type="button" data-kind="SSH_KEY" class="cred-kind-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">SSH 私钥</button>
                   <button type="button" data-kind="KV_SECRET" class="cred-kind-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">组合秘钥包</button>
                 </div>
-                <select id="cred-filter-group" class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+                <select id="cred-filter-group" class="res-select px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
                   <option value="all">全部分组</option>
                 </select>
-                <input id="cred-filter-q" placeholder="搜索凭据名称 / ID / 标签..." class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white w-48" />
+                <input id="cred-filter-q" placeholder="搜索凭据名称 / ID / 标签..." class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white w-60" />
                 <button id="cred-filter-reset" type="button" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600">重置</button>
               </div>
+            </div>
+          </div>
+
+          <!-- Sub-view A: Shared Assets Catalog -->
+          <div id="res-subview-assets" class="space-y-4">
+            <div id="res-assets-grid" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-4"></div>
+          </div>
+
+          <!-- Sub-view B: Credentials Vault -->
+          <div id="res-subview-credentials" class="hidden space-y-4">
+            <div class="px-4 py-2.5 rounded-2xl border border-cyan-200 bg-cyan-50/70 text-cyan-900 text-xs flex flex-wrap items-center justify-between gap-2">
+              <span><strong>零明文回显边界</strong>：密文采用 <code class="font-mono">ChaCha20-Poly1305 AEAD</code> 静态加密落盘，页面与 GET 接口仅展示脱敏摘要，永不回显明文。</span>
+              <span class="text-[11px] text-cyan-800">支持工作区多凭据共存及按用途槽位复用</span>
             </div>
             <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
               <div class="overflow-x-auto">

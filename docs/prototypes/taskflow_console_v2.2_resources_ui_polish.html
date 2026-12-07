@@ -1,0 +1,2699 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TaskFlow v0.2.0-rc.27 — 基础数据与凭据管理（UI 优化交互原型）</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Ccircle cx='10' cy='10' r='2.5' fill='%23fff'/%3E%3Ccircle cx='22' cy='10' r='2.5' fill='%23fff'/%3E%3Ccircle cx='16' cy='22' r='2.5' fill='%23fff'/%3E%3Cpath d='M10 10l12 0M10 10l6 12M22 10l-6 12' stroke='%23fff' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E" />
+  <style>
+    :root {
+      --bg-page: #f8fafc;
+      --surface: #ffffff;
+      --surface-soft: #f1f5f9;
+      --sidebar: #0f172a;
+      --sidebar-border: #1e293b;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text: #0f172a;
+      --text-sec: #334155;
+      --text-muted: #475569;
+      --text-soft: #64748b;
+      --text-faint: #94a3b8;
+      --blue: #2563eb;
+      --blue-soft: #eff6ff;
+      --blue-border: #bfdbfe;
+      --indigo: #4f46e5;
+      --indigo-dark: #4338ca;
+      --indigo-soft: #eef2ff;
+      --indigo-border: #c7d2fe;
+      --violet: #7c3aed;
+      --violet-soft: #f5f3ff;
+      --violet-border: #ddd6fe;
+      --cyan: #0e7490;
+      --cyan-soft: #ecfeff;
+      --cyan-border: #a5f3fc;
+      --emerald: #059669;
+      --emerald-soft: #ecfdf5;
+      --emerald-border: #a7f3d0;
+      --amber: #b45309;
+      --amber-soft: #fffbeb;
+      --amber-border: #fde68a;
+      --rose: #be123c;
+      --rose-soft: #fff1f2;
+      --rose-border: #fecdd3;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "PingFang SC", "Microsoft YaHei", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --radius-lg: 12px;
+      --radius-xl: 16px;
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+      --shadow-md: 0 4px 12px rgba(15, 23, 42, 0.08);
+      --shadow-2xl: 0 24px 48px rgba(15, 23, 42, 0.22);
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background: var(--bg-page);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    button, input, select, textarea {
+      font-family: inherit;
+      font-size: inherit;
+      color: inherit;
+    }
+    button { cursor: pointer; }
+    .mono { font-family: var(--font-mono); }
+    .hidden { display: none !important; }
+    .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    /* Shell Layout */
+    .app-shell {
+      display: flex;
+      min-height: 100vh;
+    }
+
+    /* Sidebar */
+    .sidebar {
+      width: 240px;
+      background: var(--sidebar);
+      color: #f1f5f9;
+      border-right: 1px solid var(--sidebar-border);
+      display: flex;
+      flex-direction: column;
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      flex-shrink: 0;
+      transition: width 180ms ease;
+      z-index: 30;
+    }
+    .sidebar.collapsed { width: 68px; }
+    .sidebar.collapsed .sb-label { display: none; }
+    .sidebar.collapsed .nav-btn { justify-content: center; padding: 10px 8px; }
+    .sidebar.collapsed .collapse-icon { transform: rotate(180deg); }
+
+    .sb-head {
+      height: 56px;
+      padding: 0 16px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      border-bottom: 1px solid var(--sidebar-border);
+    }
+    .sb-logo {
+      width: 32px;
+      height: 32px;
+      border-radius: 9px;
+      background: linear-gradient(135deg, #2563eb, #4f46e5);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      box-shadow: 0 2px 6px rgba(37, 99, 235, 0.35);
+    }
+    .sb-title { font-weight: 700; font-size: 14px; color: #fff; line-height: 1.2; }
+    .sb-ver { font-size: 11px; color: #94a3b8; line-height: 1.2; }
+
+    .sb-nav {
+      flex: 1;
+      padding: 16px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      overflow-y: auto;
+    }
+    .nav-btn {
+      width: 100%;
+      border: 0;
+      background: transparent;
+      color: #cbd5e1;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 9px;
+      font-size: 12px;
+      font-weight: 500;
+      transition: background 140ms ease, color 140ms ease;
+      text-align: left;
+    }
+    .nav-btn:hover { background: #1e293b; color: #fff; }
+    .nav-btn.active { background: var(--blue); color: #fff; font-weight: 600; }
+    .nav-pill {
+      margin-left: auto;
+      padding: 1px 8px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.65);
+      color: #cbd5e1;
+      font-size: 10px;
+      font-weight: 600;
+    }
+    .nav-btn.active .nav-pill {
+      background: rgba(255, 255, 255, 0.22);
+      color: #fff;
+    }
+
+    .sb-foot {
+      padding: 12px;
+      border-top: 1px solid var(--sidebar-border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .conn-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: #064e3b;
+      color: #a7f3d0;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid #047857;
+    }
+    .conn-dot { width: 6px; height: 6px; border-radius: 999px; background: #34d399; }
+    .collapse-btn {
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      border: 1px solid #334155;
+      background: #1e293b;
+      color: #cbd5e1;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .collapse-btn:hover { background: #334155; color: #fff; }
+
+    /* Main Column */
+    .main-col {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .topbar {
+      min-height: 60px;
+      padding: 10px 24px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .topbar-left { min-width: 0; }
+    .topbar-title-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .topbar-title {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 700;
+      color: var(--text);
+    }
+    .meta-tag {
+      padding: 1px 7px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface-soft);
+      color: var(--text-muted);
+      font-size: 11px;
+      font-family: var(--font-mono);
+    }
+    .topbar-sub {
+      margin: 2px 0 0;
+      font-size: 12px;
+      color: var(--text-soft);
+    }
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .content-wrap {
+      padding: 20px 24px 36px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 7px 12px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-sec);
+      font-size: 12px;
+      font-weight: 600;
+      transition: all 140ms ease;
+      white-space: nowrap;
+    }
+    .btn:hover { background: var(--surface-soft); border-color: var(--border-strong); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-dark {
+      background: #0f172a;
+      border-color: #0f172a;
+      color: #fff;
+    }
+    .btn-dark:hover { background: #1e293b; border-color: #1e293b; }
+    .btn-indigo {
+      background: var(--indigo);
+      border-color: var(--indigo);
+      color: #fff;
+    }
+    .btn-indigo:hover { background: var(--indigo-dark); border-color: var(--indigo-dark); }
+    .btn-indigo-soft {
+      background: var(--indigo-soft);
+      border-color: var(--indigo-border);
+      color: var(--indigo-dark);
+    }
+    .btn-indigo-soft:hover { background: #e0e7ff; }
+    .btn-rose-soft {
+      background: var(--rose-soft);
+      border-color: var(--rose-border);
+      color: var(--rose);
+    }
+    .btn-rose-soft:hover { background: #ffe4e6; }
+    .btn-guarded {
+      background: #f8fafc;
+      border-color: #e2e8f0;
+      color: #94a3b8;
+    }
+    .btn-guarded:hover {
+      background: #fff1f2;
+      border-color: #fecdd3;
+      color: #be123c;
+    }
+    .btn-sm { padding: 5px 10px; font-size: 11px; border-radius: 8px; }
+    .btn-xs { padding: 3px 8px; font-size: 11px; border-radius: 7px; }
+
+    /* Unified Two-Tier Toolbar Card (Optimization 4) */
+    .toolbar-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-xl);
+      box-shadow: var(--shadow-sm);
+      overflow: visible;
+    }
+    .toolbar-top {
+      padding: 12px 16px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .toolbar-top-left {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 14px;
+    }
+    .toolbar-divider {
+      height: 1px;
+      background: var(--border);
+    }
+    .toolbar-bottom {
+      padding: 10px 16px;
+      background: #fcfdff;
+      border-radius: 0 0 var(--radius-xl) var(--radius-xl);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .filter-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      flex: 1;
+      min-width: 0;
+    }
+
+    /* Segmented Tabs with Live Counters (Optimization 2) */
+    .seg-group {
+      display: inline-flex;
+      padding: 3px;
+      border-radius: 10px;
+      background: var(--surface-soft);
+      border: 1px solid var(--border);
+      gap: 3px;
+    }
+    .seg-tab {
+      border: 0;
+      background: transparent;
+      color: var(--text-muted);
+      padding: 6px 12px;
+      border-radius: 7px;
+      font-size: 12px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: all 140ms ease;
+    }
+    .seg-tab:hover { color: var(--text); }
+    .seg-tab.active {
+      background: var(--surface);
+      color: var(--text);
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+    }
+    .tab-badge {
+      padding: 0 6px;
+      height: 18px;
+      min-width: 18px;
+      border-radius: 999px;
+      background: #e2e8f0;
+      color: var(--text-sec);
+      font-size: 10px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .seg-tab.active .tab-badge {
+      background: var(--indigo-soft);
+      color: var(--indigo-dark);
+    }
+
+    .summary-metrics {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      font-size: 11px;
+      color: var(--text-soft);
+    }
+    .metric-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: var(--surface-soft);
+      border: 1px solid var(--border);
+    }
+    .metric-chip strong { color: var(--text); font-weight: 700; }
+
+    /* Kind Pills */
+    .kind-pill {
+      border: 0;
+      background: transparent;
+      color: var(--text-muted);
+      padding: 5px 10px;
+      border-radius: 7px;
+      font-size: 11px;
+      font-weight: 600;
+      transition: all 130ms ease;
+    }
+    .kind-pill:hover { color: var(--text); }
+    .kind-pill.active {
+      background: var(--surface);
+      color: var(--indigo-dark);
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.07);
+    }
+
+    /* Inputs & Custom Select (Optimizations 1 & 7) */
+    .ctrl-input, .ctrl-select {
+      height: 32px;
+      padding: 0 10px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      font-size: 12px;
+      color: var(--text);
+      outline: none;
+      transition: border-color 140ms ease, box-shadow 140ms ease;
+    }
+    .ctrl-input:focus, .ctrl-select:focus, .field-input:focus, .field-select:focus, .field-textarea:focus {
+      border-color: var(--indigo);
+      box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.12);
+    }
+    .ctrl-select, .field-select {
+      appearance: none;
+      -webkit-appearance: none;
+      padding-right: 28px;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+      background-repeat: no-repeat;
+      background-position: right 8px center;
+      background-size: 14px;
+    }
+    .input-tag-wide { min-width: 224px; }
+    .input-search-wide { min-width: 236px; flex: 0 1 260px; }
+
+    /* Help Tooltip Trigger (Optimization 6) */
+    .help-wrap {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      flex-shrink: 0;
+    }
+    .help-btn {
+      width: 26px;
+      height: 26px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-soft);
+      font-size: 11px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .help-btn:hover { background: var(--indigo-soft); color: var(--indigo-dark); border-color: var(--indigo-border); }
+    .help-popover {
+      position: absolute;
+      right: 0;
+      top: calc(100% + 8px);
+      width: 300px;
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: #0f172a;
+      color: #e2e8f0;
+      font-size: 11px;
+      line-height: 1.55;
+      box-shadow: var(--shadow-2xl);
+      z-index: 40;
+      opacity: 0;
+      pointer-events: none;
+      transform: translateY(-4px);
+      transition: all 140ms ease;
+    }
+    .help-wrap:hover .help-popover,
+    .help-wrap.open .help-popover {
+      opacity: 1;
+      pointer-events: auto;
+      transform: translateY(0);
+    }
+
+    /* Assets Grid: 1 -> 2 -> 3 -> 4 Columns (Optimization 5) */
+    .assets-grid {
+      display: grid;
+      grid-template-columns: repeat(1, minmax(0, 1fr));
+      gap: 16px;
+    }
+    @media (min-width: 768px) {
+      .assets-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (min-width: 1200px) {
+      .assets-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+    @media (min-width: 1560px) {
+      .assets-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    }
+
+    /* Asset Card */
+    .asset-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-xl);
+      padding: 16px;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 12px;
+      transition: border-color 140ms ease, box-shadow 140ms ease;
+    }
+    .asset-card:hover {
+      border-color: var(--indigo-border);
+      box-shadow: var(--shadow-md);
+    }
+    .card-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .card-badges {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      font-size: 10px;
+      font-weight: 600;
+      line-height: 1.4;
+    }
+    .pill-blue { background: var(--blue-soft); color: #1d4ed8; border-color: var(--blue-border); }
+    .pill-violet { background: var(--violet-soft); color: var(--violet); border-color: var(--violet-border); }
+    .pill-emerald { background: var(--emerald-soft); color: var(--emerald); border-color: var(--emerald-border); }
+    .pill-amber { background: var(--amber-soft); color: var(--amber); border-color: var(--amber-border); }
+    .pill-cyan { background: var(--cyan-soft); color: var(--cyan); border-color: var(--cyan-border); }
+    .pill-slate { background: var(--surface-soft); color: var(--text-sec); border-color: var(--border); }
+    .pill-rose { background: var(--rose-soft); color: var(--rose); border-color: var(--rose-border); }
+    .alias-chip {
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: var(--indigo-soft);
+      border: 1px solid var(--indigo-border);
+      color: var(--indigo-dark);
+      font-size: 10px;
+      font-weight: 600;
+      font-family: var(--font-mono);
+    }
+    .rev-text { font-size: 10px; color: var(--text-faint); }
+    .card-title {
+      margin: 6px 0 2px;
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--text);
+    }
+    .card-id {
+      font-size: 10px;
+      color: var(--text-faint);
+      font-family: var(--font-mono);
+    }
+
+    /* Interactive Ref Button (Optimization 3) */
+    .ref-btn {
+      border: 1px solid var(--border);
+      background: var(--surface-soft);
+      color: var(--text-soft);
+      padding: 4px 9px;
+      border-radius: 8px;
+      font-size: 11px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+      transition: all 140ms ease;
+    }
+    .ref-btn:hover { background: #e2e8f0; color: var(--text); }
+    .ref-btn.is-active {
+      background: var(--indigo-soft);
+      border-color: var(--indigo-border);
+      color: var(--indigo-dark);
+    }
+    .ref-btn.is-active:hover {
+      background: #e0e7ff;
+      border-color: #a5b4fc;
+      transform: translateY(-1px);
+    }
+
+    /* Endpoint Copy Box (Optimization 6) */
+    .endpoint-box {
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 7px 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+    }
+    .copy-btn {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-soft);
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-size: 10px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      flex-shrink: 0;
+    }
+    .copy-btn:hover { color: var(--indigo-dark); border-color: var(--indigo-border); background: var(--indigo-soft); }
+    .copy-btn.copied { color: var(--emerald); border-color: var(--emerald-border); background: var(--emerald-soft); }
+
+    /* Meta Tag Line (Optimization 6: explicit env: prefix) */
+    .meta-line {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      font-size: 10px;
+    }
+    .tag-box {
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-weight: 600;
+    }
+
+    /* Compact Two-Line Credential Slot (Optimization 5) */
+    .slots-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .slots-title {
+      font-size: 10px;
+      font-weight: 600;
+      color: var(--text-soft);
+    }
+    .slot-item {
+      padding: 7px 10px;
+      border-radius: 10px;
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .slot-line1 {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .slot-role {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 700;
+      color: var(--indigo-dark);
+      background: var(--indigo-soft);
+      border: 1px solid var(--indigo-border);
+      padding: 0 5px;
+      border-radius: 5px;
+      flex-shrink: 0;
+    }
+    .slot-name {
+      font-weight: 600;
+      color: var(--text-sec);
+      font-size: 11px;
+    }
+    .slot-line2 {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--text-soft);
+      padding-left: 2px;
+    }
+
+    .card-foot {
+      padding-top: 10px;
+      border-top: 1px solid #f1f5f9;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+    }
+    .card-time { color: var(--text-faint); }
+    .card-ops { display: flex; align-items: center; gap: 6px; }
+
+    /* Banner & Table */
+    .security-banner {
+      padding: 10px 14px;
+      border-radius: var(--radius-xl);
+      border: 1px solid var(--cyan-border);
+      background: #ecfeffcc;
+      color: #164e63;
+      font-size: 12px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .table-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-xl);
+      box-shadow: var(--shadow-sm);
+      overflow: hidden;
+    }
+    .table-scroll { overflow-x: auto; }
+    table.data-table {
+      width: 100%;
+      border-collapse: collapse;
+      text-align: left;
+      font-size: 12px;
+    }
+    .data-table thead th {
+      background: #f8fafc;
+      color: var(--text-muted);
+      font-weight: 600;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    .data-table tbody td {
+      padding: 11px 14px;
+      border-bottom: 1px solid #f1f5f9;
+      vertical-align: middle;
+    }
+    .data-table tbody tr:hover { background: #f8fafc; }
+
+    /* Empty State */
+    .empty-state {
+      grid-column: 1 / -1;
+      background: var(--surface);
+      border: 1px dashed var(--border-strong);
+      border-radius: var(--radius-xl);
+      padding: 36px 20px;
+      text-align: center;
+      color: var(--text-soft);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+    }
+
+    /* Modals & Drawer */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.56);
+      backdrop-filter: blur(2px);
+      z-index: 60;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    .modal-card {
+      background: var(--surface);
+      border-radius: 18px;
+      width: 100%;
+      max-width: 680px;
+      max-height: 90vh;
+      display: flex;
+      flex-direction: column;
+      box-shadow: var(--shadow-2xl);
+      overflow: hidden;
+    }
+    .modal-card.narrow { max-width: 520px; }
+    .modal-head {
+      padding: 14px 20px;
+      border-bottom: 1px solid var(--border);
+      background: #f8fafc;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .modal-title { margin: 0; font-size: 14px; font-weight: 700; }
+    .modal-close {
+      border: 0;
+      background: transparent;
+      color: var(--text-soft);
+      font-size: 18px;
+      line-height: 1;
+      padding: 4px 8px;
+      border-radius: 8px;
+    }
+    .modal-close:hover { background: #e2e8f0; color: var(--text); }
+    .modal-body {
+      padding: 18px 20px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .modal-foot {
+      padding: 12px 20px;
+      border-top: 1px solid var(--border);
+      background: #f8fafc;
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.45);
+      z-index: 55;
+      display: flex;
+      justify-content: flex-end;
+    }
+    .drawer-panel {
+      width: 100%;
+      max-width: 780px;
+      height: 100%;
+      background: var(--surface);
+      box-shadow: var(--shadow-2xl);
+      display: flex;
+      flex-direction: column;
+    }
+
+    .form-grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+    @media (max-width: 640px) {
+      .form-grid-2 { grid-template-columns: 1fr; }
+    }
+    .field-label {
+      display: block;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-sec);
+      margin-bottom: 5px;
+    }
+    .field-input, .field-select, .field-textarea {
+      width: 100%;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 7px 10px;
+      background: var(--surface);
+      outline: none;
+      font-size: 12px;
+    }
+    .field-textarea { min-height: 84px; resize: vertical; }
+
+    .secret-wrap { position: relative; }
+    .secret-toggle {
+      position: absolute;
+      right: 8px;
+      top: 50%;
+      transform: translateY(-50%);
+      border: 0;
+      background: var(--surface-soft);
+      color: var(--text-muted);
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-size: 10px;
+      font-weight: 600;
+    }
+
+    /* Toast */
+    .toast-stack {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      z-index: 80;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      pointer-events: none;
+    }
+    .toast {
+      pointer-events: auto;
+      padding: 10px 14px;
+      border-radius: 12px;
+      background: #0f172a;
+      color: #fff;
+      font-size: 12px;
+      font-weight: 500;
+      box-shadow: var(--shadow-2xl);
+      border: 1px solid #334155;
+      max-width: 380px;
+      animation: toast-in 160ms ease-out;
+    }
+    .toast.ok { border-color: #059669; }
+    .toast.warn { background: #78350f; border-color: #d97706; }
+    .toast.err { background: #881337; border-color: #e11d48; }
+    @keyframes toast-in {
+      from { opacity: 0; transform: translateY(8px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    /* Workspace list preview view */
+    .ws-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-xl);
+      padding: 16px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      box-shadow: var(--shadow-sm);
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Sidebar -->
+    <aside id="sidebar" class="sidebar">
+      <div class="sb-head">
+        <div class="sb-logo">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/>
+            <path d="M8.2 7.5 11 15.8M15.8 7.5 13 15.8M8.5 6h7"/>
+          </svg>
+        </div>
+        <div class="sb-label truncate">
+          <div class="sb-title">TaskFlow</div>
+          <div class="sb-ver">控制台 v0.2.0-rc.27</div>
+        </div>
+      </div>
+
+      <nav class="sb-nav">
+        <button type="button" data-main-tab="overview" class="nav-btn">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+          <span class="sb-label">监控总览</span>
+        </button>
+        <button type="button" data-main-tab="workspaces" class="nav-btn">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
+          <span class="sb-label">工作区管理</span>
+          <span id="nav-ws-count" class="nav-pill sb-label">1</span>
+        </button>
+        <button type="button" data-main-tab="topology" class="nav-btn">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="7" rx="1.5"/><rect x="2" y="14" width="20" height="7" rx="1.5"/><circle cx="6" cy="6.5" r="1"/><circle cx="6" cy="17.5" r="1"/></svg>
+          <span class="sb-label">节点与迁移</span>
+          <span class="nav-pill sb-label">2</span>
+        </button>
+        <button type="button" data-main-tab="resources" class="nav-btn active">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg>
+          <span class="sb-label">基础数据</span>
+          <span id="nav-res-count" class="nav-pill sb-label">9</span>
+        </button>
+      </nav>
+
+      <div class="sb-foot">
+        <div class="conn-pill sb-label">
+          <span class="conn-dot"></span>
+          <span>服务已连接</span>
+        </div>
+        <button id="collapse-sidebar-btn" type="button" class="collapse-btn" title="收起或展开侧边栏">
+          <svg class="collapse-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Column -->
+    <div class="main-col">
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="topbar-title-row">
+            <h1 id="page-title" class="topbar-title">基础数据与凭据管理</h1>
+            <span class="meta-tag">v0.2.0-rc.27</span>
+            <span class="meta-tag">免密模式</span>
+          </div>
+          <p id="page-subtitle" class="topbar-sub">共享服务器、服务接口、通用配置与多凭证加密托管（UI 优化交互原型）</p>
+        </div>
+        <div class="topbar-actions">
+          <button id="header-node-btn" type="button" class="btn btn-dark">+ 接入节点</button>
+          <button id="header-new-ws-btn" type="button" class="btn btn-indigo">+ 新建工作区</button>
+        </div>
+      </header>
+
+      <main class="content-wrap">
+        <!-- TAB: Resources & Credentials -->
+        <section id="view-resources" class="space-y-4" style="display:flex;flex-direction:column;gap:16px;">
+          <!-- Unified Two-Tier Toolbar (Optimization 4) -->
+          <div class="toolbar-card">
+            <div class="toolbar-top">
+              <div class="toolbar-top-left">
+                <!-- Live count badges inside sub-tabs (Optimization 2) -->
+                <div class="seg-group">
+                  <button id="res-subtab-assets" type="button" class="seg-tab active">
+                    <span>共享资产目录</span>
+                    <span id="subtab-assets-badge" class="tab-badge">0</span>
+                  </button>
+                  <button id="res-subtab-credentials" type="button" class="seg-tab">
+                    <span>凭据保险库</span>
+                    <span id="subtab-creds-badge" class="tab-badge">0</span>
+                  </button>
+                </div>
+
+                <!-- Disambiguated metrics (Optimization 2) -->
+                <div class="summary-metrics">
+                  <span class="metric-chip">工作区挂载 <strong id="stat-ws-mounts">0</strong></span>
+                  <span class="metric-chip">凭据被引用 <strong id="stat-cred-refs">0</strong></span>
+                </div>
+              </div>
+
+              <!-- Dynamic primary CTA emphasis (Optimization 4) -->
+              <div style="display:flex;align-items:center;gap:8px;">
+                <button id="open-create-credential-btn" type="button" class="btn">+ 新增凭据</button>
+                <button id="open-create-resource-btn" type="button" class="btn btn-dark">+ 新建共享资产</button>
+              </div>
+            </div>
+
+            <div class="toolbar-divider"></div>
+
+            <!-- Filter Bar A: Assets -->
+            <div id="toolbar-filter-assets" class="toolbar-bottom">
+              <div class="filter-row">
+                <div class="seg-group" id="res-kind-group">
+                  <button type="button" data-res-kind="all" class="kind-pill active">全部</button>
+                  <button type="button" data-res-kind="SERVER" class="kind-pill">服务器</button>
+                  <button type="button" data-res-kind="ENDPOINT" class="kind-pill">服务端点</button>
+                  <button type="button" data-res-kind="KV_CONFIG" class="kind-pill">通用配置</button>
+                </div>
+                <select id="res-filter-group" class="ctrl-select" aria-label="按分组筛选">
+                  <option value="all">全部分组</option>
+                </select>
+                <!-- Widened tag input (Optimization 1) -->
+                <input id="res-filter-tag" class="ctrl-input mono input-tag-wide" placeholder="按标签筛选，如 env:prod" />
+                <input id="res-filter-q" class="ctrl-input input-search-wide" placeholder="搜索名称 / 别名 / 主机..." />
+                <button id="res-filter-reset" type="button" class="btn btn-sm">重置</button>
+              </div>
+
+              <!-- Compact Help Tooltip replacing static wide hint text (Optimization 6) -->
+              <div class="help-wrap" id="res-help-wrap">
+                <button id="res-help-btn" type="button" class="help-btn" title="说明">?</button>
+                <div class="help-popover">
+                  <div style="font-weight:700;color:#fff;margin-bottom:4px;">多凭据槽位与跳板机链</div>
+                  单资产支持多用途凭据槽位（如 <code class="mono">ssh</code> / <code class="mono">sudo</code> / <code class="mono">api</code>）与跳板机 <code class="mono">ProxyJump</code> 链式挂载；右上角「引用」可反查使用中的工作区与依赖资产。
+                </div>
+              </div>
+            </div>
+
+            <!-- Filter Bar B: Credentials -->
+            <div id="toolbar-filter-credentials" class="toolbar-bottom hidden">
+              <div class="filter-row">
+                <div class="seg-group" id="cred-kind-group">
+                  <button type="button" data-cred-kind="all" class="kind-pill active">全部</button>
+                  <button type="button" data-cred-kind="PASSWORD" class="kind-pill">账号密码</button>
+                  <button type="button" data-cred-kind="API_TOKEN" class="kind-pill">API Token</button>
+                  <button type="button" data-cred-kind="SSH_KEY" class="kind-pill">SSH 私钥</button>
+                  <button type="button" data-cred-kind="KV_SECRET" class="kind-pill">组合秘钥包</button>
+                </div>
+                <select id="cred-filter-group" class="ctrl-select" aria-label="按凭据分组筛选">
+                  <option value="all">全部分组</option>
+                </select>
+                <input id="cred-filter-q" class="ctrl-input input-search-wide" placeholder="搜索凭据名称 / ID / 标签..." />
+                <button id="cred-filter-reset" type="button" class="btn btn-sm">重置</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sub-view A: Assets Grid -->
+          <div id="res-subview-assets">
+            <div id="res-assets-grid" class="assets-grid"></div>
+          </div>
+
+          <!-- Sub-view B: Credentials Table -->
+          <div id="res-subview-credentials" class="hidden" style="display:flex;flex-direction:column;gap:14px;">
+            <div class="security-banner">
+              <span><strong>零明文回显边界</strong>：密文采用 <code class="mono">ChaCha20-Poly1305 AEAD</code> 静态加密落盘，页面与 GET 接口仅展示脱敏摘要，永不回显明文。</span>
+              <span style="font-size:11px;">支持工作区多凭据共存及按用途槽位复用</span>
+            </div>
+            <div class="table-card">
+              <div class="table-scroll">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>凭据名称 / ID</th>
+                      <th>类型与认证头</th>
+                      <th>掩码摘要（永不回显明文）</th>
+                      <th>分组与标签</th>
+                      <th>版本与轮换</th>
+                      <th>引用保护</th>
+                      <th style="text-align:right;">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="res-creds-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB: Workspaces Preview (for testing pending_sync & drawer jumps) -->
+        <section id="view-workspaces" class="hidden" style="display:flex;flex-direction:column;gap:14px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+            <div>
+              <h2 style="margin:0;font-size:14px;font-weight:700;">工作区与挂载资源联动示例</h2>
+              <p style="margin:2px 0 0;font-size:12px;color:var(--text-soft);">用于演示凭据轮转后的待同步横幅（pending_sync）与工作区资源绑定抽屉</p>
+            </div>
+            <button id="ws-back-to-res-btn" type="button" class="btn">← 返回基础数据</button>
+          </div>
+          <div id="ws-list-container" style="display:flex;flex-direction:column;gap:12px;"></div>
+        </section>
+
+        <!-- TAB: Placeholder Overview / Topology -->
+        <section id="view-placeholder" class="hidden">
+          <div class="empty-state" style="background:#fff;">
+            <div id="placeholder-text" style="font-size:13px;font-weight:600;color:var(--text);">当前原型聚焦于「基础数据与凭据管理」交互优化</div>
+            <div style="font-size:12px;">你可以点击左侧「基础数据」或「工作区管理」体验全部交互流程</div>
+            <button id="placeholder-go-res" type="button" class="btn btn-dark">回到基础数据</button>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- MODAL 1: Create / Edit Shared Resource -->
+  <div id="modal-res-edit" class="modal-backdrop hidden">
+    <form id="res-edit-form" class="modal-card" novalidate>
+      <div class="modal-head">
+        <h3 id="re-modal-title" class="modal-title">新建共享资产</h3>
+        <button type="button" class="modal-close" data-close-modal="modal-res-edit">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-grid-2">
+          <div>
+            <label class="field-label" for="re-kind">资产类型</label>
+            <select id="re-kind" class="field-select">
+              <option value="SERVER">服务器 (SERVER)</option>
+              <option value="ENDPOINT">服务端点 (ENDPOINT)</option>
+              <option value="KV_CONFIG">通用配置 (KV_CONFIG)</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="re-group">所属资产组</label>
+            <input id="re-group" class="field-input" value="default" placeholder="如 default / cloud-prod" />
+          </div>
+        </div>
+
+        <div class="form-grid-2">
+          <div>
+            <label class="field-label" for="re-name">资产名称 *</label>
+            <input id="re-name" class="field-input" placeholder="如 huaweiCloud / OpenAI 内部网关" />
+          </div>
+          <div>
+            <label class="field-label" for="re-alias">默认注入别名 *</label>
+            <input id="re-alias" class="field-input mono" placeholder="如 huaweiCloud / prod_web_01" />
+          </div>
+        </div>
+
+        <div class="form-grid-2">
+          <div>
+            <label class="field-label" for="re-tags">标签（逗号分隔）</label>
+            <input id="re-tags" class="field-input mono" placeholder="env:prod, region:cn-east" />
+          </div>
+          <div>
+            <label class="field-label" for="re-desc">备注说明</label>
+            <input id="re-desc" class="field-input" placeholder="可选描述信息" />
+          </div>
+        </div>
+
+        <!-- SERVER Fields -->
+        <div id="re-server-fields" style="display:flex;flex-direction:column;gap:12px;padding:12px;border-radius:12px;background:#f8fafc;border:1px solid var(--border);">
+          <div class="form-grid-2">
+            <div>
+              <label class="field-label" for="re-srv-host">主机地址 / IP *</label>
+              <input id="re-srv-host" class="field-input mono" placeholder="如 111.91.16.183" />
+            </div>
+            <div>
+              <label class="field-label" for="re-srv-port">SSH 端口</label>
+              <input id="re-srv-port" type="number" class="field-input mono" value="22" min="1" max="65535" />
+            </div>
+          </div>
+          <div class="form-grid-2">
+            <div>
+              <label class="field-label" for="re-srv-env">环境标识 (env:)</label>
+              <input id="re-srv-env" class="field-input mono" placeholder="如 xray / prod / staging" />
+            </div>
+            <div>
+              <label class="field-label" for="re-srv-bastion">跳板机 (ProxyJump)</label>
+              <select id="re-srv-bastion" class="field-select">
+                <option value="">无跳板机（直连）</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <!-- ENDPOINT Fields -->
+        <div id="re-endpoint-fields" class="hidden" style="display:flex;flex-direction:column;gap:12px;padding:12px;border-radius:12px;background:#f8fafc;border:1px solid var(--border);">
+          <div class="form-grid-2">
+            <div>
+              <label class="field-label" for="re-ep-protocol">协议</label>
+              <select id="re-ep-protocol" class="field-select">
+                <option value="https">HTTPS</option>
+                <option value="http">HTTP</option>
+                <option value="grpc">gRPC</option>
+                <option value="postgres">PostgreSQL</option>
+                <option value="redis">Redis</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="re-ep-env">环境标识 (env:)</label>
+              <input id="re-ep-env" class="field-input mono" placeholder="如 prod / internal" />
+            </div>
+          </div>
+          <div>
+            <label class="field-label" for="re-ep-url">端点 URL *</label>
+            <input id="re-ep-url" class="field-input mono" placeholder="https://api.internal.example/v1" />
+          </div>
+        </div>
+
+        <!-- KV_CONFIG Fields -->
+        <div id="re-kv-fields" class="hidden" style="display:flex;flex-direction:column;gap:8px;padding:12px;border-radius:12px;background:#f8fafc;border:1px solid var(--border);">
+          <div style="display:flex;align-items:center;justify-content:space-between;">
+            <span style="font-size:11px;font-weight:700;color:var(--text-sec);">非密键值对配置</span>
+            <button id="re-add-kv-btn" type="button" class="btn btn-xs">+ 添加键值</button>
+          </div>
+          <div id="re-kv-rows" style="display:flex;flex-direction:column;gap:6px;"></div>
+        </div>
+
+        <!-- Multi-Credential Slots -->
+        <div id="re-slots-section" style="display:flex;flex-direction:column;gap:8px;padding:12px;border-radius:12px;background:#eef2ff55;border:1px solid var(--indigo-border);">
+          <div style="display:flex;align-items:center;justify-content:space-between;">
+            <span style="font-size:11px;font-weight:700;color:var(--indigo-dark);">多用途凭据槽位（ssh / sudo / api 等）</span>
+            <button id="re-add-slot-btn" type="button" class="btn btn-xs btn-indigo-soft">+ 添加凭据槽位</button>
+          </div>
+          <div id="re-slot-rows" style="display:flex;flex-direction:column;gap:6px;"></div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-close-modal="modal-res-edit">取消</button>
+        <button id="re-submit-btn" type="submit" class="btn btn-dark">保存共享资产</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- MODAL 2: Create Credential -->
+  <div id="modal-cred-create" class="modal-backdrop hidden">
+    <form id="cred-create-form" class="modal-card" novalidate>
+      <div class="modal-head">
+        <h3 class="modal-title">新增加密凭据</h3>
+        <button type="button" class="modal-close" data-close-modal="modal-cred-create">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-grid-2">
+          <div>
+            <label class="field-label" for="ce-kind">凭据类型</label>
+            <select id="ce-kind" class="field-select">
+              <option value="PASSWORD">账号密码 (PASSWORD)</option>
+              <option value="API_TOKEN">API Token (API_TOKEN)</option>
+              <option value="SSH_KEY">SSH 私钥 (SSH_KEY)</option>
+              <option value="KV_SECRET">组合秘钥包 (KV_SECRET)</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="ce-group">所属分组</label>
+            <input id="ce-group" class="field-input" value="default" placeholder="default" />
+          </div>
+        </div>
+        <div class="form-grid-2">
+          <div>
+            <label class="field-label" for="ce-name">凭据名称 *</label>
+            <input id="ce-name" class="field-input" placeholder="如 rootKey / cf_dns_token" />
+          </div>
+          <div>
+            <label class="field-label" for="ce-tags">标签（逗号分隔）</label>
+            <input id="ce-tags" class="field-input mono" placeholder="env:prod, ssh" />
+          </div>
+        </div>
+
+        <!-- PASSWORD -->
+        <div id="ce-fields-password" class="form-grid-2">
+          <div>
+            <label class="field-label" for="ce-pw-user">用户名 *</label>
+            <input id="ce-pw-user" class="field-input mono" placeholder="ops" />
+          </div>
+          <div>
+            <label class="field-label" for="ce-pw-pass">密码 *</label>
+            <div class="secret-wrap">
+              <input id="ce-pw-pass" type="password" class="field-input mono" placeholder="输入密码（落盘 AEAD 加密）" />
+              <button type="button" class="secret-toggle" data-toggle-secret="ce-pw-pass">显示</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- API_TOKEN -->
+        <div id="ce-fields-token" class="hidden" style="display:flex;flex-direction:column;gap:10px;">
+          <div class="form-grid-2">
+            <div>
+              <label class="field-label" for="ce-tok-scheme">认证前缀 (Scheme)</label>
+              <select id="ce-tok-scheme" class="field-select">
+                <option value="Bearer">Bearer</option>
+                <option value="Token">Token</option>
+                <option value="ApiKey">ApiKey</option>
+                <option value="None">无前缀</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="ce-tok-header">Header 名</label>
+              <input id="ce-tok-header" class="field-input mono" value="Authorization" />
+            </div>
+          </div>
+          <div>
+            <label class="field-label" for="ce-tok-val">API Token 明文 *</label>
+            <div class="secret-wrap">
+              <input id="ce-tok-val" type="password" class="field-input mono" placeholder="sk-... / ghp_..." />
+              <button type="button" class="secret-toggle" data-toggle-secret="ce-tok-val">显示</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- SSH_KEY -->
+        <div id="ce-fields-ssh" class="hidden" style="display:flex;flex-direction:column;gap:10px;">
+          <div class="form-grid-2">
+            <div>
+              <label class="field-label" for="ce-ssh-user">SSH 用户名 *</label>
+              <input id="ce-ssh-user" class="field-input mono" value="root" />
+            </div>
+            <div>
+              <label class="field-label" for="ce-ssh-pass">私钥口令（可选）</label>
+              <input id="ce-ssh-pass" type="password" class="field-input mono" placeholder="无口令可留空" />
+            </div>
+          </div>
+          <div>
+            <label class="field-label" for="ce-ssh-key">SSH 私钥文本 *</label>
+            <textarea id="ce-ssh-key" class="field-textarea mono" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
+          </div>
+        </div>
+
+        <!-- KV_SECRET -->
+        <div id="ce-fields-kv" class="hidden" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;">
+            <span style="font-size:11px;font-weight:700;color:var(--text-sec);">秘钥键值对（每项独立加密与脱敏）</span>
+            <button id="ce-add-kv-btn" type="button" class="btn btn-xs">+ 添加秘钥项</button>
+          </div>
+          <div id="ce-kv-rows" style="display:flex;flex-direction:column;gap:6px;"></div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-close-modal="modal-cred-create">取消</button>
+        <button type="submit" class="btn btn-dark">加密保存凭据</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- MODAL 3: Rotate Credential -->
+  <div id="modal-cred-rotate" class="modal-backdrop hidden">
+    <form id="cred-rotate-form" class="modal-card narrow" novalidate>
+      <div class="modal-head">
+        <h3 id="cr-title" class="modal-title">轮转凭据密文</h3>
+        <button type="button" class="modal-close" data-close-modal="modal-cred-rotate">×</button>
+      </div>
+      <div class="modal-body">
+        <div style="padding:10px 12px;border-radius:10px;background:var(--amber-soft);border:1px solid var(--amber-border);color:var(--amber);font-size:11px;">
+          轮转凭据不会中断运行中的工作区，受影响工作区将标记 <code class="mono">pending_sync</code> 并在下次任务前或手动同步时生效。
+        </div>
+        <div id="cr-body-fields" style="display:flex;flex-direction:column;gap:10px;"></div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-close-modal="modal-cred-rotate">取消</button>
+        <button type="submit" class="btn btn-indigo">确认轮转</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- MODAL 4: References Inspector & Smart Delete Guard (Optimization 3) -->
+  <div id="modal-refs" class="modal-backdrop hidden">
+    <div class="modal-card narrow">
+      <div class="modal-head">
+        <h3 id="refs-modal-title" class="modal-title">引用关系检查</h3>
+        <button type="button" class="modal-close" data-close-modal="modal-refs">×</button>
+      </div>
+      <div class="modal-body">
+        <div id="refs-guard-banner" class="hidden" style="padding:10px 12px;border-radius:10px;background:var(--rose-soft);border:1px solid var(--rose-border);color:var(--rose);font-size:11px;"></div>
+        <div id="refs-list" style="display:flex;flex-direction:column;gap:8px;"></div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-close-modal="modal-refs">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 5: Confirm Delete -->
+  <div id="modal-confirm-del" class="modal-backdrop hidden">
+    <div class="modal-card narrow">
+      <div class="modal-head">
+        <h3 class="modal-title">确认删除</h3>
+        <button type="button" class="modal-close" data-close-modal="modal-confirm-del">×</button>
+      </div>
+      <div class="modal-body">
+        <p id="del-confirm-msg" style="margin:0;font-size:12px;color:var(--text-sec);"></p>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-close-modal="modal-confirm-del">取消</button>
+        <button id="del-confirm-btn" type="button" class="btn btn-rose-soft">确认删除</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 6: Quick New Workspace Preview -->
+  <div id="modal-new-ws" class="modal-backdrop hidden">
+    <form id="new-ws-form" class="modal-card narrow" novalidate>
+      <div class="modal-head">
+        <h3 class="modal-title">新建工作区（含 Git / PDS 凭据引用）</h3>
+        <button type="button" class="modal-close" data-close-modal="modal-new-ws">×</button>
+      </div>
+      <div class="modal-body">
+        <div>
+          <label class="field-label" for="nw-name">工作区名称 *</label>
+          <input id="nw-name" class="field-input" placeholder="如 xray-cluster-deploy" />
+        </div>
+        <div class="form-grid-2">
+          <div>
+            <label class="field-label" for="nw-git-cred">Git 仓库凭据引用 (cred:)</label>
+            <select id="nw-git-cred" class="field-select"></select>
+          </div>
+          <div>
+            <label class="field-label" for="nw-group">按组自动挂载共享资源</label>
+            <select id="nw-group" class="field-select">
+              <option value="">不自动绑定</option>
+              <option value="default">default 组全部资产</option>
+            </select>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-close-modal="modal-new-ws">取消</button>
+        <button type="submit" class="btn btn-indigo">创建工作区</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- DRAWER: Workspace Resource Bindings -->
+  <div id="ws-bindings-drawer" class="drawer-backdrop hidden">
+    <div class="drawer-panel">
+      <div class="modal-head">
+        <div>
+          <h3 id="drawer-ws-title" class="modal-title">工作区挂载资源预览</h3>
+          <div id="drawer-ws-sub" style="font-size:11px;color:var(--text-soft);"></div>
+        </div>
+        <button type="button" class="modal-close" data-close-modal="ws-bindings-drawer">×</button>
+      </div>
+      <div class="modal-body" style="flex:1;">
+        <div id="drawer-pending-banner" class="hidden" style="padding:10px 12px;border-radius:10px;background:var(--amber-soft);border:1px solid var(--amber-border);color:var(--amber);display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px;">
+          <span><strong>待同步变更</strong>：共享资源或凭据已更新，当前与节点已物化版本不一致。</span>
+          <button id="drawer-sync-now-btn" type="button" class="btn btn-sm btn-indigo">立即同步到节点</button>
+        </div>
+        <div style="font-size:12px;font-weight:700;color:var(--text-sec);">已挂载资产与环境变量预览（零明文）</div>
+        <div id="drawer-bindings-list" style="display:flex;flex-direction:column;gap:8px;"></div>
+        <div style="font-size:12px;font-weight:700;color:var(--text-sec);margin-top:6px;">注入环境变量预览</div>
+        <div id="drawer-env-list" style="display:flex;flex-direction:column;gap:6px;"></div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-close-modal="ws-bindings-drawer">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-stack" class="toast-stack"></div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      const KIND_META = {
+        SERVER: { label: '服务器', cls: 'pill-blue' },
+        ENDPOINT: { label: '服务端点', cls: 'pill-violet' },
+        KV_CONFIG: { label: '通用配置', cls: 'pill-emerald' },
+      };
+
+      const CRED_META = {
+        PASSWORD: { label: '账号密码', cls: 'pill-amber' },
+        API_TOKEN: { label: 'API Token', cls: 'pill-violet' },
+        SSH_KEY: { label: 'SSH 私钥', cls: 'pill-emerald' },
+        KV_SECRET: { label: '组合秘钥包', cls: 'pill-cyan' },
+      };
+
+      const state = {
+        mainTab: 'resources',
+        subTab: 'assets',
+        resFilters: { kind: 'all', group: 'all', tag: '', q: '' },
+        credFilters: { kind: 'all', group: 'all', q: '' },
+        editingResId: null,
+        rotatingCredId: null,
+        pendingDel: null,
+        activeDrawerWsId: null,
+        credentials: [
+          {
+            credential_id: 'CRED-ROOTKEY-01',
+            name: 'rootKey',
+            kind: 'SSH_KEY',
+            owner_group: 'default',
+            tags: ['ssh', 'xray'],
+            masked_preview: 'user: root | SSH key (1674 bytes)',
+            revision: 2,
+            updated_at: '28 分钟前',
+          },
+          {
+            credential_id: 'CRED-CF-DNS-02',
+            name: 'cf_dns_token',
+            kind: 'API_TOKEN',
+            owner_group: 'default',
+            tags: ['dns', 'cloudflare'],
+            header_name: 'Authorization',
+            scheme: 'Bearer',
+            masked_preview: 'Bearer cftk_****89a2',
+            revision: 1,
+            updated_at: '1 小时前',
+          },
+          {
+            credential_id: 'CRED-OPS-PASS-03',
+            name: 'ops_sudo_pass',
+            kind: 'PASSWORD',
+            owner_group: 'cloud-prod',
+            tags: ['sudo'],
+            masked_preview: 'user: ops | ********',
+            revision: 1,
+            updated_at: '2 小时前',
+          },
+          {
+            credential_id: 'CRED-LLM-KV-04',
+            name: 'llm_gateway_keys',
+            kind: 'KV_SECRET',
+            owner_group: 'ai-infra',
+            tags: ['llm', 'gateway'],
+            masked_preview: '2 keys (OPENAI_API_KEY, ORG_ID)',
+            revision: 3,
+            updated_at: '昨天',
+          },
+        ],
+        resources: [
+          {
+            resource_id: 'SRV-EACAEFB1',
+            name: 'huaweiCloud',
+            default_alias: 'huaweiCloud',
+            owner_group: 'default',
+            tags: [],
+            description: '',
+            revision: 2,
+            updated_at: '30 分钟前',
+            spec: {
+              kind: 'SERVER',
+              host: '111.91.16.183',
+              port: 1212,
+              environment: 'xray',
+              bastion_resource_id: '',
+              credential_slots: [{ role: 'ssh', credential_id: 'CRED-ROOTKEY-01' }],
+            },
+          },
+          {
+            resource_id: 'SRV-4A9186E5',
+            name: 'x800.muidea.com',
+            default_alias: 'x800',
+            owner_group: 'default',
+            tags: [],
+            description: '',
+            revision: 1,
+            updated_at: '32 分钟前',
+            spec: {
+              kind: 'SERVER',
+              host: '185.186.147.90',
+              port: 1212,
+              environment: 'xray',
+              bastion_resource_id: '',
+              credential_slots: [{ role: 'ssh', credential_id: 'CRED-ROOTKEY-01' }],
+            },
+          },
+          {
+            resource_id: 'SRV-2D3C8351',
+            name: 'x600.muidea.com',
+            default_alias: 'x600',
+            owner_group: 'default',
+            tags: [],
+            description: '',
+            revision: 1,
+            updated_at: '33 分钟前',
+            spec: {
+              kind: 'SERVER',
+              host: '75.127.14.33',
+              port: 1212,
+              environment: 'xray',
+              bastion_resource_id: '',
+              credential_slots: [{ role: 'ssh', credential_id: 'CRED-ROOTKEY-01' }],
+            },
+          },
+          {
+            resource_id: 'EP-GATEWAY-01',
+            name: 'OpenAI 内部网关',
+            default_alias: 'llm_gw',
+            owner_group: 'ai-infra',
+            tags: ['env:prod', 'llm'],
+            description: '示例未引用端点，可直接测试删除与多凭据槽位',
+            revision: 1,
+            updated_at: '2 小时前',
+            spec: {
+              kind: 'ENDPOINT',
+              protocol: 'https',
+              endpoint_url: 'https://llm-gw.internal/v1',
+              environment: 'prod',
+              credential_slots: [
+                { role: 'api', credential_id: 'CRED-LLM-KV-04' },
+                { role: 'dns', credential_id: 'CRED-CF-DNS-02' },
+              ],
+            },
+          },
+          {
+            resource_id: 'KVC-XRAY-01',
+            name: 'Xray 集群参数',
+            default_alias: 'xray_cfg',
+            owner_group: 'default',
+            tags: ['env:xray'],
+            description: '端口与日志级别等非密公共参数',
+            revision: 1,
+            updated_at: '1 天前',
+            spec: {
+              kind: 'KV_CONFIG',
+              entries: { XRAY_PORT: '443', LOG_LEVEL: 'info', TLS_MODE: 'reality' },
+            },
+          },
+        ],
+        workspaces: [
+          {
+            workspace_id: 'WS-XRAY-OPS',
+            name: 'xray-nodes-maintenance',
+            status: 'ACTIVE',
+            node_id: 'node-hz-01',
+            pending_sync: false,
+            git_credential_id: null,
+            bound_resource_ids: ['SRV-EACAEFB1', 'SRV-4A9186E5', 'SRV-2D3C8351', 'KVC-XRAY-01'],
+          },
+        ],
+      };
+
+      function esc(str) {
+        return String(str ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      }
+
+      function toast(msg, type = 'ok') {
+        const stack = document.getElementById('toast-stack');
+        const el = document.createElement('div');
+        el.className = 'toast ' + type;
+        el.textContent = msg;
+        stack.appendChild(el);
+        setTimeout(() => el.remove(), 3200);
+      }
+
+      function getResourceRefs(resId) {
+        const wsRefs = state.workspaces
+          .filter(w => w.bound_resource_ids.includes(resId))
+          .map(w => ({ kind: 'WORKSPACE', id: w.workspace_id, name: w.name, status: w.status }));
+        const bastionRefs = state.resources
+          .filter(r => r.spec?.bastion_resource_id === resId)
+          .map(r => ({ kind: 'BASTION_DEP', id: r.resource_id, name: r.name }));
+        return { wsRefs, bastionRefs, total: wsRefs.length + bastionRefs.length };
+      }
+
+      function getCredentialRefs(credId) {
+        const resRefs = state.resources
+          .filter(r => (r.spec?.credential_slots || []).some(s => s.credential_id === credId))
+          .map(r => ({
+            kind: 'SHARED_RESOURCE',
+            id: r.resource_id,
+            name: r.name,
+            roles: (r.spec?.credential_slots || []).filter(s => s.credential_id === credId).map(s => s.role),
+          }));
+        const wsGitRefs = state.workspaces
+          .filter(w => w.git_credential_id === credId)
+          .map(w => ({ kind: 'WORKSPACE_GIT', id: w.workspace_id, name: w.name }));
+        return { resRefs, wsGitRefs, total: resRefs.length + wsGitRefs.length };
+      }
+
+      function syncGroupSelect(selectEl, items, currentVal) {
+        const groups = [...new Set(items.map(i => i.owner_group || 'default'))].sort();
+        const nextVal = groups.includes(currentVal) ? currentVal : 'all';
+        selectEl.innerHTML = `<option value="all">全部分组</option>` +
+          groups.map(g => `<option value="${esc(g)}">${esc(g)}</option>`).join('');
+        selectEl.value = nextVal;
+        return nextVal;
+      }
+
+      function renderAll() {
+        const totalWsMounts = state.resources.reduce((acc, r) => acc + getResourceRefs(r.resource_id).total, 0);
+        const totalCredRefs = state.credentials.reduce((acc, c) => acc + getCredentialRefs(c.credential_id).total, 0);
+
+        document.getElementById('subtab-assets-badge').textContent = String(state.resources.length);
+        document.getElementById('subtab-creds-badge').textContent = String(state.credentials.length);
+        document.getElementById('stat-ws-mounts').textContent = String(totalWsMounts);
+        document.getElementById('stat-cred-refs').textContent = String(totalCredRefs);
+        document.getElementById('nav-res-count').textContent = String(state.resources.length + state.credentials.length);
+        document.getElementById('nav-ws-count').textContent = String(state.workspaces.length);
+
+        state.resFilters.group = syncGroupSelect(document.getElementById('res-filter-group'), state.resources, state.resFilters.group);
+        state.credFilters.group = syncGroupSelect(document.getElementById('cred-filter-group'), state.credentials, state.credFilters.group);
+
+        // Dynamic primary CTA emphasis (Optimization 4)
+        const createCredBtn = document.getElementById('open-create-credential-btn');
+        const createResBtn = document.getElementById('open-create-resource-btn');
+        if (state.subTab === 'assets') {
+          createResBtn.className = 'btn btn-dark';
+          createCredBtn.className = 'btn';
+        } else {
+          createCredBtn.className = 'btn btn-dark';
+          createResBtn.className = 'btn';
+        }
+
+        renderResourceCards();
+        renderCredentialsTable();
+        renderWorkspacesView();
+      }
+
+      function renderResourceCards() {
+        const grid = document.getElementById('res-assets-grid');
+        const f = state.resFilters;
+        const q = f.q.trim().toLowerCase();
+        const tag = f.tag.trim().toLowerCase();
+        const credById = Object.fromEntries(state.credentials.map(c => [c.credential_id, c]));
+        const resById = Object.fromEntries(state.resources.map(r => [r.resource_id, r]));
+
+        const filtered = state.resources.filter(r => {
+          const spec = r.spec || {};
+          if (f.kind !== 'all' && spec.kind !== f.kind) return false;
+          if (f.group !== 'all' && (r.owner_group || 'default') !== f.group) return false;
+          if (tag) {
+            const envTag = spec.environment ? `env:${spec.environment}` : '';
+            const allTags = [...(r.tags || []), ...(envTag ? [envTag] : [])];
+            if (!allTags.some(t => t.toLowerCase().includes(tag))) return false;
+          }
+          if (q) {
+            const hay = [r.resource_id, r.name, r.default_alias, r.owner_group, r.description, spec.host, spec.endpoint_url, spec.environment, ...(r.tags || [])]
+              .filter(Boolean).join(' ').toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        });
+
+        if (!filtered.length) {
+          grid.innerHTML = `
+            <div class="empty-state">
+              <div style="font-weight:600;color:var(--text-sec);">${state.resources.length ? '当前筛选条件下无匹配共享资产' : '尚未添加任何共享资产（服务器 / 服务端点 / 通用配置）'}</div>
+              <div style="font-size:11px;max-width:460px;">单资产支持多用途凭据槽位（<code class="mono">ssh / sudo / api</code> 等）与跳板机链式挂载，并可按分组或标签一键挂载到工作区。</div>
+              <button type="button" data-action="create-res" class="btn btn-dark">+ 新建共享资产</button>
+            </div>
+          `;
+          return;
+        }
+
+        grid.innerHTML = filtered.map(r => {
+          const spec = r.spec || {};
+          const km = KIND_META[spec.kind] || KIND_META.KV_CONFIG;
+          const refs = getResourceRefs(r.resource_id);
+          const slots = Array.isArray(spec.credential_slots) ? spec.credential_slots : [];
+          const bastion = spec.bastion_resource_id ? resById[spec.bastion_resource_id] : null;
+
+          // Endpoint / Host line with 1-click Copy (Optimization 6)
+          let endpointBox = '';
+          if (spec.kind === 'SERVER') {
+            const addr = `${spec.host || '--'}:${spec.port || 22}`;
+            endpointBox = `
+              <div class="endpoint-box">
+                <span class="mono truncate" style="font-weight:600;color:var(--text);">${esc(addr)}</span>
+                <button type="button" class="copy-btn" data-copy="${esc(addr)}" title="复制主机与端口">复制</button>
+              </div>
+            `;
+          } else if (spec.kind === 'ENDPOINT') {
+            endpointBox = `
+              <div class="endpoint-box">
+                <span class="mono truncate" title="${esc(spec.endpoint_url)}">
+                  <strong style="color:var(--violet);">${esc(spec.protocol || 'https')}</strong> · ${esc(spec.endpoint_url)}
+                </span>
+                <button type="button" class="copy-btn" data-copy="${esc(spec.endpoint_url || '')}" title="复制端点 URL">复制</button>
+              </div>
+            `;
+          } else {
+            const kvKeys = Object.keys(spec.entries || {});
+            endpointBox = `
+              <div class="endpoint-box">
+                <span class="truncate" style="color:var(--text-muted);">
+                  配置项 (${kvKeys.length})：<code class="mono">${esc(kvKeys.slice(0, 4).join(', ') || '空')}${kvKeys.length > 4 ? ' ...' : ''}</code>
+                </span>
+              </div>
+            `;
+          }
+
+          // Compact Two-Line Credential Slots (Optimization 5)
+          const slotsHtml = slots.length ? `
+            <div class="slots-wrap">
+              <div class="slots-title">凭据槽位 (${slots.length})</div>
+              ${slots.map(sl => {
+                const c = credById[sl.credential_id];
+                const cm = c ? (CRED_META[c.kind] || { label: c.kind, cls: 'pill-slate' }) : null;
+                return `
+                  <div class="slot-item">
+                    <div class="slot-line1">
+                      <span class="slot-role">${esc(sl.role)}</span>
+                      <span class="slot-name truncate">${esc(c ? c.name : sl.credential_id)}</span>
+                      ${cm ? `<span class="pill ${cm.cls}" style="margin-left:auto;">${esc(cm.label)}</span>` : ''}
+                    </div>
+                    <div class="slot-line2 truncate">${esc(c ? c.masked_preview : '凭据缺失')}</div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          ` : '';
+
+          // Explicit env: prefix + group + tags (Optimization 6)
+          const envBadge = spec.environment
+            ? `<span class="tag-box pill-indigo-soft" style="background:var(--indigo-soft);color:var(--indigo-dark);border:1px solid var(--indigo-border);font-family:var(--font-mono);">env: ${esc(spec.environment)}</span>`
+            : '';
+
+          // Smart reference badge + guarded delete (Optimization 3)
+          const refBtnCls = refs.total > 0 ? 'ref-btn is-active' : 'ref-btn';
+          const refLabel = refs.total > 0 ? `${refs.total} 引用 ↗` : '0 引用';
+          const delBtn = refs.total > 0
+            ? `<button type="button" class="btn btn-xs btn-guarded" data-action="res-del-blocked" data-id="${esc(r.resource_id)}" title="被 ${refs.total} 处引用中，点击查看引用明细">🔒 删除</button>`
+            : `<button type="button" class="btn btn-xs btn-rose-soft" data-action="res-del" data-id="${esc(r.resource_id)}">删除</button>`;
+
+          return `
+            <article class="asset-card">
+              <div style="display:flex;flex-direction:column;gap:10px;">
+                <div class="card-head">
+                  <div style="min-width:0;">
+                    <div class="card-badges">
+                      <span class="pill ${km.cls}">${esc(km.label)}</span>
+                      <span class="alias-chip">${esc(r.default_alias)}</span>
+                      <span class="rev-text">rev ${r.revision || 1}</span>
+                    </div>
+                    <h3 class="card-title truncate">${esc(r.name)}</h3>
+                    <div class="card-id truncate">${esc(r.resource_id)}</div>
+                  </div>
+                  <button type="button" class="${refBtnCls}" data-action="res-refs" data-id="${esc(r.resource_id)}" title="${refs.total > 0 ? '点击反查使用中的工作区与依赖' : '暂无引用'}">
+                    ${refLabel}
+                  </button>
+                </div>
+
+                ${endpointBox}
+
+                ${bastion ? `<div class="pill pill-amber" style="border-radius:8px;justify-content:flex-start;padding:4px 8px;">跳板机：${esc(bastion.name)} (${esc(bastion.default_alias)})</div>` : ''}
+
+                <div class="meta-line">
+                  <span class="tag-box" style="background:#f1f5f9;color:var(--text-sec);">组: ${esc(r.owner_group || 'default')}</span>
+                  ${envBadge}
+                  ${(r.tags || []).map(t => `<span class="tag-box mono" style="background:var(--cyan-soft);color:var(--cyan);border:1px solid var(--cyan-border);">${esc(t)}</span>`).join('')}
+                </div>
+
+                ${slotsHtml}
+                ${r.description ? `<p style="margin:0;font-size:11px;color:var(--text-soft);">${esc(r.description)}</p>` : ''}
+              </div>
+
+              <div class="card-foot">
+                <span class="card-time">${esc(r.updated_at || '刚刚')}</span>
+                <div class="card-ops">
+                  <button type="button" class="btn btn-xs" data-action="res-edit" data-id="${esc(r.resource_id)}">编辑</button>
+                  ${delBtn}
+                </div>
+              </div>
+            </article>
+          `;
+        }).join('');
+      }
+
+      function renderCredentialsTable() {
+        const tbody = document.getElementById('res-creds-tbody');
+        const f = state.credFilters;
+        const q = f.q.trim().toLowerCase();
+
+        const filtered = state.credentials.filter(c => {
+          if (f.kind !== 'all' && c.kind !== f.kind) return false;
+          if (f.group !== 'all' && (c.owner_group || 'default') !== f.group) return false;
+          if (q) {
+            const hay = [c.credential_id, c.name, c.owner_group, ...(c.tags || [])].filter(Boolean).join(' ').toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        });
+
+        if (!filtered.length) {
+          tbody.innerHTML = `<tr><td colspan="7" style="padding:36px;text-align:center;color:var(--text-soft);">当前筛选条件下无匹配凭据</td></tr>`;
+          return;
+        }
+
+        tbody.innerHTML = filtered.map(c => {
+          const cm = CRED_META[c.kind] || { label: c.kind, cls: 'pill-slate' };
+          const refs = getCredentialRefs(c.credential_id);
+          const hdrHint = c.kind === 'API_TOKEN' ? `<div class="mono" style="font-size:10px;color:var(--text-soft);margin-top:3px;">${esc(c.header_name || 'Authorization')}: ${esc(c.scheme || 'Bearer')}</div>` : '';
+          const refCls = refs.total > 0 ? 'ref-btn is-active' : 'ref-btn';
+          const delBtn = refs.total > 0
+            ? `<button type="button" class="btn btn-xs btn-guarded" data-action="cred-del-blocked" data-id="${esc(c.credential_id)}" title="被 ${refs.total} 处引用中，点击查看引用明细">🔒 删除</button>`
+            : `<button type="button" class="btn btn-xs btn-rose-soft" data-action="cred-del" data-id="${esc(c.credential_id)}">删除</button>`;
+
+          return `
+            <tr>
+              <td>
+                <div style="font-weight:700;color:var(--text);">${esc(c.name)}</div>
+                <div class="mono" style="font-size:10px;color:var(--text-faint);">${esc(c.credential_id)}</div>
+              </td>
+              <td>
+                <span class="pill ${cm.cls}">${esc(cm.label)}</span>
+                ${hdrHint}
+              </td>
+              <td>
+                <span class="mono" style="padding:3px 8px;border-radius:7px;background:#f1f5f9;border:1px solid var(--border);font-size:11px;color:var(--text-sec);">${esc(c.masked_preview)}</span>
+              </td>
+              <td>
+                <div style="display:flex;flex-wrap:wrap;gap:4px;font-size:10px;">
+                  <span class="tag-box" style="background:#f1f5f9;color:var(--text-sec);">组: ${esc(c.owner_group || 'default')}</span>
+                  ${(c.tags || []).map(t => `<span class="tag-box mono" style="background:var(--cyan-soft);color:var(--cyan);border:1px solid var(--cyan-border);">${esc(t)}</span>`).join('')}
+                </div>
+              </td>
+              <td>
+                <div style="font-weight:600;">rev ${c.revision}</div>
+                <div style="font-size:10px;color:var(--text-faint);">${esc(c.updated_at)}</div>
+              </td>
+              <td>
+                <button type="button" class="${refCls}" data-action="cred-refs" data-id="${esc(c.credential_id)}">
+                  ${refs.total > 0 ? `${refs.total} 引用 ↗` : '0 引用'}
+                </button>
+              </td>
+              <td style="text-align:right;">
+                <div style="display:inline-flex;gap:6px;">
+                  <button type="button" class="btn btn-xs btn-indigo-soft" data-action="cred-rotate" data-id="${esc(c.credential_id)}">轮转密文</button>
+                  ${delBtn}
+                </div>
+              </td>
+            </tr>
+          `;
+        }).join('');
+      }
+
+      function renderWorkspacesView() {
+        const wrap = document.getElementById('ws-list-container');
+        wrap.innerHTML = state.workspaces.map(w => {
+          const gitCred = w.git_credential_id ? state.credentials.find(c => c.credential_id === w.git_credential_id) : null;
+          return `
+            <div class="ws-card">
+              <div style="display:flex;flex-direction:column;gap:4px;">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <span style="font-weight:700;font-size:14px;">${esc(w.name)}</span>
+                  <span class="mono" style="font-size:11px;color:var(--text-faint);">${esc(w.workspace_id)}</span>
+                  <span class="pill pill-emerald">${esc(w.status)}</span>
+                  ${w.pending_sync ? `<span class="pill pill-amber">pending_sync</span>` : `<span class="pill pill-slate">已同步</span>`}
+                </div>
+                <div style="font-size:11px;color:var(--text-soft);">
+                  托管节点：<code class="mono">${esc(w.node_id)}</code> · 挂载共享资产：<strong>${w.bound_resource_ids.length}</strong> 项
+                  ${gitCred ? `· Git 凭据：<code class="mono">cred:${esc(gitCred.name)}</code>` : ''}
+                </div>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <button type="button" class="btn btn-indigo-soft" data-action="open-ws-drawer" data-id="${esc(w.workspace_id)}">查看挂载与环境变量</button>
+              </div>
+            </div>
+          `;
+        }).join('');
+      }
+
+      function switchMainTab(tab) {
+        state.mainTab = tab;
+        document.querySelectorAll('.nav-btn').forEach(btn => {
+          btn.classList.toggle('active', btn.dataset.mainTab === tab);
+        });
+        document.getElementById('view-resources').classList.toggle('hidden', tab !== 'resources');
+        document.getElementById('view-workspaces').classList.toggle('hidden', tab !== 'workspaces');
+        document.getElementById('view-placeholder').classList.toggle('hidden', tab === 'resources' || tab === 'workspaces');
+        if (tab === 'resources') {
+          document.getElementById('page-title').textContent = '基础数据与凭据管理';
+          document.getElementById('page-subtitle').textContent = '共享服务器、服务接口、通用配置与多凭证加密托管（UI 优化交互原型）';
+        } else if (tab === 'workspaces') {
+          document.getElementById('page-title').textContent = '工作区管理';
+          document.getElementById('page-subtitle').textContent = '查看工作区挂载共享资产、凭据轮转后的 pending_sync 状态与手动同步';
+        } else {
+          document.getElementById('page-title').textContent = tab === 'overview' ? '监控总览' : '节点与迁移';
+          document.getElementById('page-subtitle').textContent = '当前原型聚焦于「基础数据与凭据管理」交互打磨';
+        }
+      }
+
+      function switchSubTab(sub) {
+        state.subTab = sub;
+        document.getElementById('res-subtab-assets').classList.toggle('active', sub === 'assets');
+        document.getElementById('res-subtab-credentials').classList.toggle('active', sub === 'credentials');
+        document.getElementById('res-subview-assets').classList.toggle('hidden', sub !== 'assets');
+        document.getElementById('res-subview-credentials').classList.toggle('hidden', sub !== 'credentials');
+        document.getElementById('toolbar-filter-assets').classList.toggle('hidden', sub !== 'assets');
+        document.getElementById('toolbar-filter-credentials').classList.toggle('hidden', sub !== 'credentials');
+        renderAll();
+      }
+
+      function openModal(id) { document.getElementById(id).classList.remove('hidden'); }
+      function closeModal(id) { document.getElementById(id).classList.add('hidden'); }
+
+      // Open Create/Edit Resource Modal
+      function openResourceModal(resId = null) {
+        state.editingResId = resId;
+        const res = resId ? state.resources.find(r => r.resource_id === resId) : null;
+        document.getElementById('re-modal-title').textContent = res ? `编辑共享资产 (${res.name})` : '新建共享资产';
+        document.getElementById('re-kind').disabled = !!res;
+
+        // Populate bastion options
+        const bastionSel = document.getElementById('re-srv-bastion');
+        const servers = state.resources.filter(r => r.spec?.kind === 'SERVER' && r.resource_id !== resId);
+        bastionSel.innerHTML = `<option value="">无跳板机（直连）</option>` +
+          servers.map(s => `<option value="${esc(s.resource_id)}">${esc(s.name)} (${esc(s.spec.host)}:${s.spec.port})</option>`).join('');
+
+        if (res) {
+          const sp = res.spec || {};
+          document.getElementById('re-kind').value = sp.kind || 'SERVER';
+          document.getElementById('re-group').value = res.owner_group || 'default';
+          document.getElementById('re-name').value = res.name || '';
+          document.getElementById('re-alias').value = res.default_alias || '';
+          document.getElementById('re-tags').value = (res.tags || []).join(', ');
+          document.getElementById('re-desc').value = res.description || '';
+          document.getElementById('re-srv-host').value = sp.host || '';
+          document.getElementById('re-srv-port').value = sp.port || 22;
+          document.getElementById('re-srv-env').value = sp.environment || '';
+          bastionSel.value = sp.bastion_resource_id || '';
+          document.getElementById('re-ep-protocol').value = sp.protocol || 'https';
+          document.getElementById('re-ep-url').value = sp.endpoint_url || '';
+          document.getElementById('re-ep-env').value = sp.environment || '';
+          renderKvEditor('re-kv-rows', sp.entries || {});
+          renderSlotEditor(sp.credential_slots || []);
+        } else {
+          document.getElementById('re-kind').value = 'SERVER';
+          document.getElementById('re-group').value = 'default';
+          document.getElementById('re-name').value = '';
+          document.getElementById('re-alias').value = '';
+          document.getElementById('re-tags').value = '';
+          document.getElementById('re-desc').value = '';
+          document.getElementById('re-srv-host').value = '';
+          document.getElementById('re-srv-port').value = '22';
+          document.getElementById('re-srv-env').value = '';
+          bastionSel.value = '';
+          document.getElementById('re-ep-protocol').value = 'https';
+          document.getElementById('re-ep-url').value = '';
+          document.getElementById('re-ep-env').value = '';
+          renderKvEditor('re-kv-rows', { ENV: 'prod' });
+          renderSlotEditor(state.credentials[0] ? [{ role: 'ssh', credential_id: state.credentials[0].credential_id }] : []);
+        }
+        syncResKindFields();
+        openModal('modal-res-edit');
+      }
+
+      function syncResKindFields() {
+        const kind = document.getElementById('re-kind').value;
+        document.getElementById('re-server-fields').classList.toggle('hidden', kind !== 'SERVER');
+        document.getElementById('re-endpoint-fields').classList.toggle('hidden', kind !== 'ENDPOINT');
+        document.getElementById('re-kv-fields').classList.toggle('hidden', kind !== 'KV_CONFIG');
+        document.getElementById('re-slots-section').classList.toggle('hidden', kind === 'KV_CONFIG');
+      }
+
+      function renderKvEditor(containerId, entriesObj) {
+        const box = document.getElementById(containerId);
+        const rows = Object.entries(entriesObj || {});
+        box.innerHTML = '';
+        (rows.length ? rows : [['', '']]).forEach(([k, v]) => appendKvRow(containerId, k, v));
+      }
+
+      function appendKvRow(containerId, k = '', v = '') {
+        const box = document.getElementById(containerId);
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;gap:6px;align-items:center;';
+        row.innerHTML = `
+          <input class="field-input mono kv-key" placeholder="KEY" value="${esc(k)}" style="flex:1;" />
+          <input class="field-input mono kv-val" placeholder="VALUE" value="${esc(v)}" style="flex:1.3;" />
+          <button type="button" class="btn btn-xs" onclick="this.parentElement.remove()">×</button>
+        `;
+        box.appendChild(row);
+      }
+
+      function renderSlotEditor(slots) {
+        const box = document.getElementById('re-slot-rows');
+        box.innerHTML = '';
+        (slots || []).forEach(sl => appendSlotRow(sl.role, sl.credential_id));
+      }
+
+      function appendSlotRow(role = 'ssh', credId = '') {
+        const box = document.getElementById('re-slot-rows');
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;gap:6px;align-items:center;';
+        const opts = state.credentials.map(c =>
+          `<option value="${esc(c.credential_id)}" ${c.credential_id === credId ? 'selected' : ''}>${esc(c.name)} [${esc(c.kind)}]</option>`
+        ).join('');
+        row.innerHTML = `
+          <input class="field-input mono slot-role-input" value="${esc(role)}" placeholder="角色 (ssh/sudo/api)" style="width:110px;flex-shrink:0;" />
+          <select class="field-select slot-cred-select" style="flex:1;">${opts}</select>
+          <button type="button" class="btn btn-xs" onclick="this.parentElement.remove()">×</button>
+        `;
+        box.appendChild(row);
+      }
+
+      function syncCredKindFields() {
+        const k = document.getElementById('ce-kind').value;
+        document.getElementById('ce-fields-password').classList.toggle('hidden', k !== 'PASSWORD');
+        document.getElementById('ce-fields-token').classList.toggle('hidden', k !== 'API_TOKEN');
+        document.getElementById('ce-fields-ssh').classList.toggle('hidden', k !== 'SSH_KEY');
+        document.getElementById('ce-fields-kv').classList.toggle('hidden', k !== 'KV_SECRET');
+      }
+
+      function openRefsInspector(type, id) {
+        const isRes = type === 'res';
+        const item = isRes
+          ? state.resources.find(r => r.resource_id === id)
+          : state.credentials.find(c => c.credential_id === id);
+        if (!item) return;
+
+        document.getElementById('refs-modal-title').textContent = `引用检查：${item.name}`;
+        const listEl = document.getElementById('refs-list');
+        const banner = document.getElementById('refs-guard-banner');
+        const rows = [];
+
+        if (isRes) {
+          const refs = getResourceRefs(id);
+          refs.wsRefs.forEach(w => {
+            rows.push(`
+              <div style="padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:#f8fafc;display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                <div>
+                  <div style="font-weight:700;">工作区：${esc(w.name)}</div>
+                  <div class="mono" style="font-size:10px;color:var(--text-soft);">${esc(w.id)} · 状态 ${esc(w.status)}</div>
+                </div>
+                <div style="display:flex;gap:6px;">
+                  <button type="button" class="btn btn-xs btn-indigo-soft" data-action="jump-ws-drawer" data-ws="${esc(w.id)}">查看挂载</button>
+                  <button type="button" class="btn btn-xs btn-rose-soft" data-action="demo-unbind-res" data-ws="${esc(w.id)}" data-res="${esc(id)}">演示解绑</button>
+                </div>
+              </div>
+            `);
+          });
+          refs.bastionRefs.forEach(b => {
+            rows.push(`
+              <div style="padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:#fffbeb;display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                <div>
+                  <div style="font-weight:700;">下游服务器跳板依赖：${esc(b.name)}</div>
+                  <div class="mono" style="font-size:10px;color:var(--text-soft);">${esc(b.id)}</div>
+                </div>
+              </div>
+            `);
+          });
+          if (refs.total > 0) {
+            banner.classList.remove('hidden');
+            banner.innerHTML = `当前存在 <strong>${refs.total}</strong> 处活跃引用，直接删除将触发服务端 <code class="mono">409 Conflict</code> 删除保护。可先在此解除引用后删除。`;
+          } else {
+            banner.classList.add('hidden');
+          }
+        } else {
+          const refs = getCredentialRefs(id);
+          refs.resRefs.forEach(r => {
+            rows.push(`
+              <div style="padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:#f8fafc;display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                <div>
+                  <div style="font-weight:700;">共享资产槽位：${esc(r.name)}</div>
+                  <div class="mono" style="font-size:10px;color:var(--text-soft);">${esc(r.id)} · role: ${esc(r.roles.join(', '))}</div>
+                </div>
+              </div>
+            `);
+          });
+          refs.wsGitRefs.forEach(w => {
+            rows.push(`
+              <div style="padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:#f8fafc;display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                <div>
+                  <div style="font-weight:700;">工作区 Git 凭据引用：${esc(w.name)}</div>
+                  <div class="mono" style="font-size:10px;color:var(--text-soft);">cred:${esc(id)}</div>
+                </div>
+              </div>
+            `);
+          });
+          if (refs.total > 0) {
+            banner.classList.remove('hidden');
+            banner.innerHTML = `当前被 <strong>${refs.total}</strong> 处资产槽位或工作区引用，删除操作已被安全拦截（409）。`;
+          } else {
+            banner.classList.add('hidden');
+          }
+        }
+
+        listEl.innerHTML = rows.length ? rows.join('') : `<div style="padding:18px;text-align:center;color:var(--text-soft);">暂无任何引用，当前可安全删除。</div>`;
+        openModal('modal-refs');
+      }
+
+      function openRotateModal(credId) {
+        const cred = state.credentials.find(c => c.credential_id === credId);
+        if (!cred) return;
+        state.rotatingCredId = credId;
+        document.getElementById('cr-title').textContent = `轮转凭据：${cred.name} (rev ${cred.revision})`;
+        const body = document.getElementById('cr-body-fields');
+        if (cred.kind === 'SSH_KEY') {
+          body.innerHTML = `
+            <div>
+              <label class="field-label" for="cr-ssh-user">SSH 用户名</label>
+              <input id="cr-ssh-user" class="field-input mono" value="root" />
+            </div>
+            <div>
+              <label class="field-label" for="cr-ssh-key">新 SSH 私钥 *</label>
+              <textarea id="cr-ssh-key" class="field-textarea mono" placeholder="输入新的 OPENSSH 私钥内容..."></textarea>
+            </div>
+          `;
+        } else if (cred.kind === 'API_TOKEN') {
+          body.innerHTML = `
+            <div>
+              <label class="field-label" for="cr-tok-val">新 API Token *</label>
+              <input id="cr-tok-val" type="password" class="field-input mono" placeholder="输入轮转后的新 Token" />
+            </div>
+          `;
+        } else if (cred.kind === 'PASSWORD') {
+          body.innerHTML = `
+            <div>
+              <label class="field-label" for="cr-pw-user">用户名</label>
+              <input id="cr-pw-user" class="field-input mono" value="ops" />
+            </div>
+            <div>
+              <label class="field-label" for="cr-pw-val">新密码 *</label>
+              <input id="cr-pw-val" type="password" class="field-input mono" placeholder="输入新密码" />
+            </div>
+          `;
+        } else {
+          body.innerHTML = `
+            <div>
+              <label class="field-label" for="cr-kv-json">新秘钥摘要备注 *</label>
+              <input id="cr-kv-json" class="field-input mono" placeholder="如 OPENAI_API_KEY, ORG_ID" value="OPENAI_API_KEY, ORG_ID" />
+            </div>
+          `;
+        }
+        openModal('modal-cred-rotate');
+      }
+
+      function openWsDrawer(wsId) {
+        const ws = state.workspaces.find(w => w.workspace_id === wsId);
+        if (!ws) return;
+        state.activeDrawerWsId = wsId;
+        document.getElementById('drawer-ws-title').textContent = `工作区挂载：${ws.name}`;
+        document.getElementById('drawer-ws-sub').textContent = `${ws.workspace_id} · 节点 ${ws.node_id} · 状态 ${ws.status}`;
+        document.getElementById('drawer-pending-banner').classList.toggle('hidden', !ws.pending_sync);
+
+        const boundRes = ws.bound_resource_ids
+          .map(rid => state.resources.find(r => r.resource_id === rid))
+          .filter(Boolean);
+        document.getElementById('drawer-bindings-list').innerHTML = boundRes.length
+          ? boundRes.map(r => `
+              <div style="padding:8px 12px;border-radius:10px;border:1px solid var(--border);background:#f8fafc;display:flex;align-items:center;justify-content:space-between;">
+                <div>
+                  <strong>${esc(r.name)}</strong>
+                  <span class="alias-chip" style="margin-left:6px;">${esc(r.default_alias)}</span>
+                </div>
+                <span style="font-size:11px;color:var(--text-soft);">rev ${r.revision}</span>
+              </div>
+            `).join('')
+          : `<div style="color:var(--text-soft);font-size:12px;">暂未挂载任何共享资产</div>`;
+
+        const envRows = [];
+        boundRes.forEach(r => {
+          const upper = r.default_alias.toUpperCase().replace(/[^A-Z0-9]+/g, '_');
+          if (r.spec?.kind === 'SERVER') {
+            envRows.push({ key: `TF_SRV_${upper}_HOST`, val: `${r.spec.host}:${r.spec.port}`, secret: false });
+            envRows.push({ key: `TF_SRV_${upper}_SSH_KEY_FILE`, val: `tmp/.taskflow-runtime/ssh/${r.default_alias}_ssh.key`, secret: false });
+          } else if (r.spec?.kind === 'KV_CONFIG') {
+            Object.entries(r.spec.entries || {}).forEach(([k, v]) => envRows.push({ key: k, val: v, secret: false }));
+          }
+        });
+        document.getElementById('drawer-env-list').innerHTML = envRows.map(e => `
+          <div style="padding:6px 10px;border-radius:8px;border:1px solid var(--border);display:flex;justify-content:space-between;gap:10px;font-size:11px;">
+            <code class="mono" style="font-weight:600;color:var(--indigo-dark);">${esc(e.key)}</code>
+            <code class="mono truncate" style="color:var(--text-soft);">${esc(e.val)}</code>
+          </div>
+        `).join('');
+        openModal('ws-bindings-drawer');
+      }
+
+      // Event Bindings
+      document.querySelectorAll('.nav-btn').forEach(btn => {
+        btn.addEventListener('click', () => switchMainTab(btn.dataset.mainTab));
+      });
+      document.getElementById('collapse-sidebar-btn').addEventListener('click', () => {
+        document.getElementById('sidebar').classList.toggle('collapsed');
+      });
+      document.getElementById('res-subtab-assets').addEventListener('click', () => switchSubTab('assets'));
+      document.getElementById('res-subtab-credentials').addEventListener('click', () => switchSubTab('credentials'));
+      document.getElementById('ws-back-to-res-btn').addEventListener('click', () => switchMainTab('resources'));
+      document.getElementById('placeholder-go-res').addEventListener('click', () => switchMainTab('resources'));
+
+      document.getElementById('res-help-btn').addEventListener('click', e => {
+        e.stopPropagation();
+        document.getElementById('res-help-wrap').classList.toggle('open');
+      });
+      document.addEventListener('click', () => {
+        document.getElementById('res-help-wrap').classList.remove('open');
+      });
+
+      document.querySelectorAll('[data-res-kind]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.resFilters.kind = btn.dataset.resKind;
+          document.querySelectorAll('[data-res-kind]').forEach(b => b.classList.toggle('active', b === btn));
+          renderResourceCards();
+        });
+      });
+      document.querySelectorAll('[data-cred-kind]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.credFilters.kind = btn.dataset.credKind;
+          document.querySelectorAll('[data-cred-kind]').forEach(b => b.classList.toggle('active', b === btn));
+          renderCredentialsTable();
+        });
+      });
+      document.getElementById('res-filter-group').addEventListener('change', e => {
+        state.resFilters.group = e.target.value;
+        renderResourceCards();
+      });
+      document.getElementById('res-filter-tag').addEventListener('input', e => {
+        state.resFilters.tag = e.target.value;
+        renderResourceCards();
+      });
+      document.getElementById('res-filter-q').addEventListener('input', e => {
+        state.resFilters.q = e.target.value;
+        renderResourceCards();
+      });
+      document.getElementById('res-filter-reset').addEventListener('click', () => {
+        state.resFilters = { kind: 'all', group: 'all', tag: '', q: '' };
+        document.querySelectorAll('[data-res-kind]').forEach(b => b.classList.toggle('active', b.dataset.resKind === 'all'));
+        document.getElementById('res-filter-tag').value = '';
+        document.getElementById('res-filter-q').value = '';
+        renderAll();
+      });
+      document.getElementById('cred-filter-group').addEventListener('change', e => {
+        state.credFilters.group = e.target.value;
+        renderCredentialsTable();
+      });
+      document.getElementById('cred-filter-q').addEventListener('input', e => {
+        state.credFilters.q = e.target.value;
+        renderCredentialsTable();
+      });
+      document.getElementById('cred-filter-reset').addEventListener('click', () => {
+        state.credFilters = { kind: 'all', group: 'all', q: '' };
+        document.querySelectorAll('[data-cred-kind]').forEach(b => b.classList.toggle('active', b.dataset.credKind === 'all'));
+        document.getElementById('cred-filter-q').value = '';
+        renderAll();
+      });
+
+      document.getElementById('open-create-resource-btn').addEventListener('click', () => openResourceModal(null));
+      document.getElementById('open-create-credential-btn').addEventListener('click', () => {
+        document.getElementById('cred-create-form').reset();
+        renderKvEditor('ce-kv-rows', { TOKEN: '' });
+        syncCredKindFields();
+        openModal('modal-cred-create');
+      });
+
+      document.getElementById('re-kind').addEventListener('change', syncResKindFields);
+      document.getElementById('re-add-kv-btn').addEventListener('click', () => appendKvRow('re-kv-rows'));
+      document.getElementById('re-add-slot-btn').addEventListener('click', () => appendSlotRow('api'));
+      document.getElementById('ce-kind').addEventListener('change', syncCredKindFields);
+      document.getElementById('ce-add-kv-btn').addEventListener('click', () => appendKvRow('ce-kv-rows'));
+
+      document.querySelectorAll('[data-close-modal]').forEach(btn => {
+        btn.addEventListener('click', () => closeModal(btn.dataset.closeModal));
+      });
+      document.querySelectorAll('[data-toggle-secret]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const inp = document.getElementById(btn.dataset.toggleSecret);
+          const show = inp.type === 'password';
+          inp.type = show ? 'text' : 'password';
+          btn.textContent = show ? '隐藏' : '显示';
+        });
+      });
+
+      document.getElementById('header-node-btn').addEventListener('click', () => {
+        toast('当前原型聚焦于「基础数据与凭据管理」UI 交互展示');
+      });
+      document.getElementById('header-new-ws-btn').addEventListener('click', () => {
+        const sel = document.getElementById('nw-git-cred');
+        sel.innerHTML = `<option value="">不使用共享凭据</option>` +
+          state.credentials.filter(c => c.kind !== 'SSH_KEY').map(c =>
+            `<option value="${esc(c.credential_id)}">${esc(c.name)} (${esc(c.kind)})</option>`
+          ).join('');
+        openModal('modal-new-ws');
+      });
+
+      document.getElementById('new-ws-form').addEventListener('submit', e => {
+        e.preventDefault();
+        const name = document.getElementById('nw-name').value.trim();
+        if (!name) return toast('请输入工作区名称', 'warn');
+        const gitCred = document.getElementById('nw-git-cred').value || null;
+        const autoGroup = document.getElementById('nw-group').value;
+        const boundIds = autoGroup ? state.resources.filter(r => r.owner_group === autoGroup).map(r => r.resource_id) : [];
+        const wsId = 'WS-' + Math.random().toString(16).slice(2, 8).toUpperCase();
+        state.workspaces.unshift({
+          workspace_id: wsId,
+          name,
+          status: 'ACTIVE',
+          node_id: 'node-hz-01',
+          pending_sync: false,
+          git_credential_id: gitCred,
+          bound_resource_ids: boundIds,
+        });
+        closeModal('modal-new-ws');
+        renderAll();
+        toast(`已创建工作区 ${name}（挂载 ${boundIds.length} 项共享资产）`);
+      });
+
+      document.getElementById('res-edit-form').addEventListener('submit', e => {
+        e.preventDefault();
+        const kind = document.getElementById('re-kind').value;
+        const name = document.getElementById('re-name').value.trim();
+        const alias = document.getElementById('re-alias').value.trim();
+        const group = document.getElementById('re-group').value.trim() || 'default';
+        const tags = document.getElementById('re-tags').value.split(',').map(s => s.trim()).filter(Boolean);
+        const description = document.getElementById('re-desc').value.trim();
+        if (!name || !alias) return toast('请填写资产名称与默认别名', 'warn');
+
+        const slots = [...document.querySelectorAll('#re-slot-rows > div')].map(r => ({
+          role: r.querySelector('.slot-role-input').value.trim() || 'default',
+          credential_id: r.querySelector('.slot-cred-select').value,
+        })).filter(s => s.credential_id);
+
+        let spec;
+        if (kind === 'SERVER') {
+          const host = document.getElementById('re-srv-host').value.trim();
+          const port = Number(document.getElementById('re-srv-port').value || 22);
+          if (!host) return toast('请填写服务器主机地址', 'warn');
+          spec = {
+            kind: 'SERVER',
+            host,
+            port,
+            environment: document.getElementById('re-srv-env').value.trim(),
+            bastion_resource_id: document.getElementById('re-srv-bastion').value,
+            credential_slots: slots,
+          };
+        } else if (kind === 'ENDPOINT') {
+          const url = document.getElementById('re-ep-url').value.trim();
+          if (!url) return toast('请填写端点 URL', 'warn');
+          spec = {
+            kind: 'ENDPOINT',
+            protocol: document.getElementById('re-ep-protocol').value,
+            endpoint_url: url,
+            environment: document.getElementById('re-ep-env').value.trim(),
+            credential_slots: slots,
+          };
+        } else {
+          const entries = {};
+          document.querySelectorAll('#re-kv-rows > div').forEach(r => {
+            const k = r.querySelector('.kv-key').value.trim();
+            const v = r.querySelector('.kv-val').value;
+            if (k) entries[k] = v;
+          });
+          spec = { kind: 'KV_CONFIG', entries };
+        }
+
+        if (state.editingResId) {
+          const target = state.resources.find(r => r.resource_id === state.editingResId);
+          if (target) {
+            target.name = name;
+            target.default_alias = alias;
+            target.owner_group = group;
+            target.tags = tags;
+            target.description = description;
+            target.spec = spec;
+            target.revision = (target.revision || 1) + 1;
+            target.updated_at = '刚刚';
+            state.workspaces.forEach(w => {
+              if (w.bound_resource_ids.includes(target.resource_id)) w.pending_sync = true;
+            });
+          }
+          toast(`已更新共享资产 ${name}（rev ${target.revision}）`);
+        } else {
+          const prefix = kind === 'SERVER' ? 'SRV' : (kind === 'ENDPOINT' ? 'EP' : 'KVC');
+          state.resources.unshift({
+            resource_id: `${prefix}-${Math.random().toString(16).slice(2, 10).toUpperCase()}`,
+            name,
+            default_alias: alias,
+            owner_group: group,
+            tags,
+            description,
+            revision: 1,
+            updated_at: '刚刚',
+            spec,
+          });
+          toast(`已创建共享资产 ${name}`);
+        }
+        closeModal('modal-res-edit');
+        renderAll();
+      });
+
+      document.getElementById('cred-create-form').addEventListener('submit', e => {
+        e.preventDefault();
+        const kind = document.getElementById('ce-kind').value;
+        const name = document.getElementById('ce-name').value.trim();
+        const group = document.getElementById('ce-group').value.trim() || 'default';
+        const tags = document.getElementById('ce-tags').value.split(',').map(s => s.trim()).filter(Boolean);
+        if (!name) return toast('请填写凭据名称', 'warn');
+
+        let masked = '****';
+        let extra = {};
+        if (kind === 'PASSWORD') {
+          const u = document.getElementById('ce-pw-user').value.trim();
+          const p = document.getElementById('ce-pw-pass').value;
+          if (!u || !p) return toast('请填写用户名与密码', 'warn');
+          masked = `user: ${u} | ********`;
+        } else if (kind === 'API_TOKEN') {
+          const scheme = document.getElementById('ce-tok-scheme').value;
+          const header = document.getElementById('ce-tok-header').value.trim() || 'Authorization';
+          const tok = document.getElementById('ce-tok-val').value.trim();
+          if (!tok) return toast('请填写 API Token', 'warn');
+          extra = { header_name: header, scheme };
+          masked = `${scheme} ${tok.slice(0, 4)}****${tok.slice(-4)}`;
+        } else if (kind === 'SSH_KEY') {
+          const u = document.getElementById('ce-ssh-user').value.trim();
+          const key = document.getElementById('ce-ssh-key').value.trim();
+          if (!u || !key) return toast('请填写 SSH 用户名与私钥', 'warn');
+          masked = `user: ${u} | SSH key (${key.length} bytes)`;
+        } else {
+          const keys = [];
+          document.querySelectorAll('#ce-kv-rows > div').forEach(r => {
+            const k = r.querySelector('.kv-key').value.trim();
+            if (k) keys.push(k);
+          });
+          if (!keys.length) return toast('请至少添加一条秘钥键值对', 'warn');
+          masked = `${keys.length} keys (${keys.join(', ')})`;
+        }
+
+        state.credentials.unshift({
+          credential_id: `CRED-${Math.random().toString(16).slice(2, 10).toUpperCase()}`,
+          name,
+          kind,
+          owner_group: group,
+          tags,
+          ...extra,
+          masked_preview: masked,
+          revision: 1,
+          updated_at: '刚刚',
+        });
+        closeModal('modal-cred-create');
+        switchSubTab('credentials');
+        toast(`凭据 ${name} 已加密保存（页面仅保留脱敏摘要）`);
+      });
+
+      document.getElementById('cred-rotate-form').addEventListener('submit', e => {
+        e.preventDefault();
+        const cred = state.credentials.find(c => c.credential_id === state.rotatingCredId);
+        if (!cred) return;
+        cred.revision += 1;
+        cred.updated_at = '刚刚';
+        if (cred.kind === 'SSH_KEY') {
+          const key = document.getElementById('cr-ssh-key').value.trim();
+          const u = document.getElementById('cr-ssh-user').value.trim() || 'root';
+          if (!key) return toast('请输入新 SSH 私钥', 'warn');
+          cred.masked_preview = `user: ${u} | SSH key (${key.length} bytes)`;
+        } else if (cred.kind === 'API_TOKEN') {
+          const tok = document.getElementById('cr-tok-val').value.trim();
+          if (!tok) return toast('请输入新 Token', 'warn');
+          cred.masked_preview = `${cred.scheme || 'Bearer'} ${tok.slice(0, 4)}****${tok.slice(-4)}`;
+        } else if (cred.kind === 'PASSWORD') {
+          const u = document.getElementById('cr-pw-user').value.trim() || 'ops';
+          const p = document.getElementById('cr-pw-val').value;
+          if (!p) return toast('请输入新密码', 'warn');
+          cred.masked_preview = `user: ${u} | ********`;
+        }
+        let affected = 0;
+        const usingResIds = state.resources
+          .filter(r => (r.spec?.credential_slots || []).some(s => s.credential_id === cred.credential_id))
+          .map(r => r.resource_id);
+        state.workspaces.forEach(w => {
+          if (w.git_credential_id === cred.credential_id || w.bound_resource_ids.some(id => usingResIds.includes(id))) {
+            w.pending_sync = true;
+            affected += 1;
+          }
+        });
+        closeModal('modal-cred-rotate');
+        renderAll();
+        toast(`凭据 ${cred.name} 已轮转至 rev ${cred.revision}（${affected} 个活跃工作区标记 pending_sync）`);
+      });
+
+      document.getElementById('del-confirm-btn').addEventListener('click', () => {
+        if (!state.pendingDel) return;
+        const { type, id } = state.pendingDel;
+        if (type === 'res') {
+          state.resources = state.resources.filter(r => r.resource_id !== id);
+          toast('已删除共享资产');
+        } else {
+          state.credentials = state.credentials.filter(c => c.credential_id !== id);
+          toast('已删除凭据');
+        }
+        state.pendingDel = null;
+        closeModal('modal-confirm-del');
+        renderAll();
+      });
+
+      document.getElementById('drawer-sync-now-btn').addEventListener('click', () => {
+        const ws = state.workspaces.find(w => w.workspace_id === state.activeDrawerWsId);
+        if (!ws) return;
+        ws.pending_sync = false;
+        openWsDrawer(ws.workspace_id);
+        renderWorkspacesView();
+        toast(`已向 ${ws.node_id} 强制同步最新资源束`);
+      });
+
+      // Global Delegated Clicks
+      document.addEventListener('click', e => {
+        const copyBtn = e.target.closest('[data-copy]');
+        if (copyBtn) {
+          const text = copyBtn.dataset.copy;
+          if (navigator.clipboard?.writeText) navigator.clipboard.writeText(text).catch(() => {});
+          copyBtn.textContent = '已复制';
+          copyBtn.classList.add('copied');
+          setTimeout(() => {
+            copyBtn.textContent = '复制';
+            copyBtn.classList.remove('copied');
+          }, 1500);
+          toast(`已复制：${text}`);
+          return;
+        }
+
+        const actBtn = e.target.closest('[data-action]');
+        if (!actBtn) return;
+        const act = actBtn.dataset.action;
+        const id = actBtn.dataset.id;
+
+        if (act === 'create-res') return openResourceModal(null);
+        if (act === 'res-edit') return openResourceModal(id);
+        if (act === 'res-refs' || act === 'res-del-blocked') return openRefsInspector('res', id);
+        if (act === 'cred-refs' || act === 'cred-del-blocked') return openRefsInspector('cred', id);
+        if (act === 'cred-rotate') return openRotateModal(id);
+        if (act === 'open-ws-drawer') return openWsDrawer(id);
+
+        if (act === 'res-del') {
+          const res = state.resources.find(r => r.resource_id === id);
+          state.pendingDel = { type: 'res', id };
+          document.getElementById('del-confirm-msg').textContent = `确认删除共享资产「${res?.name || id}」？当前无工作区引用。`;
+          return openModal('modal-confirm-del');
+        }
+        if (act === 'cred-del') {
+          const cred = state.credentials.find(c => c.credential_id === id);
+          state.pendingDel = { type: 'cred', id };
+          document.getElementById('del-confirm-msg').textContent = `确认删除凭据「${cred?.name || id}」？当前无资产或工作区引用。`;
+          return openModal('modal-confirm-del');
+        }
+        if (act === 'demo-unbind-res') {
+          const ws = state.workspaces.find(w => w.workspace_id === actBtn.dataset.ws);
+          const resId = actBtn.dataset.res;
+          if (ws) {
+            ws.bound_resource_ids = ws.bound_resource_ids.filter(x => x !== resId);
+            ws.pending_sync = true;
+          }
+          renderAll();
+          openRefsInspector('res', resId);
+          toast('已解除工作区绑定，现在可直接删除该资产');
+        }
+        if (act === 'jump-ws-drawer') {
+          closeModal('modal-refs');
+          switchMainTab('workspaces');
+          openWsDrawer(actBtn.dataset.ws);
+        }
+      });
+
+      renderAll();
+    })();
+  </script>
+</body>
+</html>
