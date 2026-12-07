@@ -786,7 +786,7 @@ pub async fn probe_path_disk_mb(path: &Path) -> Option<(i64, i64, String)> {
         } else {
             abs_probe
         };
-        return Some((total_mb.max(0), available_mb.max(0), mount_point));
+        Some((total_mb.max(0), available_mb.max(0), mount_point))
     }
 
     #[cfg(not(any(unix, target_os = "windows")))]
