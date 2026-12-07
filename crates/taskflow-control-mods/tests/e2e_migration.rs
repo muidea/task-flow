@@ -5869,6 +5869,7 @@ async fn e2e_workspace_online_edit_dispatch_running_pending_and_conflict() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn e2e_online_edit_while_active_auto_reconciles_on_task_completion() {
     let tmp = TempDir::new().unwrap();
     let ctrl_dir = tmp.path().join("control");
@@ -6116,6 +6117,7 @@ async fn e2e_online_edit_while_active_auto_reconciles_on_task_completion() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn e2e_paused_migration_flushes_data_dir_before_handover() {
     let tmp = TempDir::new().unwrap();
     let ctrl_dir = tmp.path().join("control");

@@ -1361,8 +1361,7 @@ async fn p0_traversal_symlink_large_gitignore_and_empty_remote_branch() {
     use std::process::Command as StdCommand;
     use taskflow_proto::{
         ActivateWorkspaceRequest, DataRepoSyncPolicy, DataRootConfig, MigrationMode,
-        ProcessDataStoreConfig, SyncWorkspaceFilesRequest, WorkspaceContextFile,
-        WorkspaceFileScope, WorkspaceRuntimeSpec,
+        ProcessDataStoreConfig, WorkspaceContextFile, WorkspaceFileScope, WorkspaceRuntimeSpec,
     };
 
     let tmp = tempfile::tempdir().unwrap();
@@ -1534,6 +1533,7 @@ async fn p0_traversal_symlink_large_gitignore_and_empty_remote_branch() {
         })
         .await
         .unwrap();
+    assert!(act_out.workspace_dir.join("docs/spec.md").exists());
 
     // 3) Large .gitignore check (>2500 ignored files) avoids pipe deadlock & hides ignored files.
     fs::write(data_dir.join(".gitignore"), b"*.gen\n").unwrap();
@@ -1561,6 +1561,7 @@ async fn p0_traversal_symlink_large_gitignore_and_empty_remote_branch() {
     // 4) Symlink escape inside workspace is not read during sync conflict inspection.
     #[cfg(unix)]
     {
+        use taskflow_proto::SyncWorkspaceFilesRequest;
         let secret_host = tmp.path().join("host-secret.txt");
         fs::write(&secret_host, b"HOST_SECRET_CONTENT").unwrap();
         let target_in_ws = act_out.workspace_dir.join("docs/spec.md");

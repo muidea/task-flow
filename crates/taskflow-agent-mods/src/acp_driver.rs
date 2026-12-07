@@ -1239,7 +1239,7 @@ mod tests {
                 .unwrap();
         assert!(!is_ws);
         assert_eq!(clean_env, "src/main.rs");
-        assert!(full_env.starts_with(&data_dir));
+        assert!(full_env.starts_with(std::fs::canonicalize(&data_dir).unwrap()));
 
         let (_, _, full_abs, is_ws_abs) = resolve_acp_path_contained(
             &ws_dir,
