@@ -655,7 +655,7 @@
 
   <!-- Create Workspace Modal (Streamlined Default + Supplemental .md + Collapsed Advanced) -->
   <div id="create-workspace-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-50">
-    <form id="new-workspace-form" class="bg-white rounded-2xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl text-xs">
+    <form id="new-workspace-form" novalidate class="bg-white rounded-2xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl text-xs">
       <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
         <div>
           <h3 class="text-sm font-bold text-slate-900">新建工作区</h3>
@@ -757,7 +757,7 @@
                 </div>
                 <div>
                   <label class="block font-medium text-slate-600 mb-1">磁盘配额 (MB)</label>
-                  <input id="cw-disk" name="disk_quota_mb" type="number" min="128" step="256" value="2048" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
+                  <input id="cw-disk" name="disk_quota_mb" type="number" min="128" step="1" value="2048" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
                 </div>
                 <div>
                   <label class="block font-medium text-slate-600 mb-1">亲和标签（逗号分隔）</label>
@@ -1179,7 +1179,7 @@
 
   <!-- Workspace Settings (PATCH) Modal -->
   <div id="patch-workspace-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-50">
-    <form id="patch-workspace-form" class="bg-white rounded-2xl max-w-xl w-full max-h-[88vh] flex flex-col overflow-hidden shadow-2xl text-xs">
+    <form id="patch-workspace-form" novalidate class="bg-white rounded-2xl max-w-xl w-full max-h-[88vh] flex flex-col overflow-hidden shadow-2xl text-xs">
       <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2">
         <h3 id="pm-title" class="text-sm font-bold text-slate-900">工作区设置</h3>
         <button type="button" data-close-modal="patch-workspace-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">×</button>

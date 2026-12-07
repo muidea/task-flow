@@ -5927,15 +5927,19 @@ document.getElementById('cw-md-clear-btn')?.addEventListener('click', () => {
   renderCwMdList();
 });
 
-document.getElementById('cw-adv-btn')?.addEventListener('click', () => {
-  state.cwAdvOpen = !state.cwAdvOpen;
+function setCwAdvOpen(open) {
+  state.cwAdvOpen = Boolean(open);
   document.getElementById('cw-adv-body')?.classList.toggle('hidden', !state.cwAdvOpen);
   const lbl = document.getElementById('cw-adv-label');
   if (lbl) {
-    lbl.textContent = `${state.cwAdvOpen ? '▾' : '▸'} 高级选项（调度节点、产物保留与试算、交互超时与资源配额）`;
+    lbl.textContent = `${state.cwAdvOpen ? '▾' : '▸'} 高级选项（调度节点、中间数据目录、产物保留与试算、交互超时与资源配额）`;
   }
   const tag = document.getElementById('cw-adv-tag');
   if (tag) tag.textContent = state.cwAdvOpen ? '已展开' : '已折叠';
+}
+
+document.getElementById('cw-adv-btn')?.addEventListener('click', () => {
+  setCwAdvOpen(!state.cwAdvOpen);
 });
 
 document.getElementById('cw-dryrun-btn')?.addEventListener('click', () => {
@@ -6023,6 +6027,18 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
   e.preventDefault();
   const wsId = state.patchWsId;
   if (!wsId) return;
+  const pmName = document.getElementById('pm-name')?.value.trim() || '';
+  if (!pmName) {
+    toast('请填写工作区名称', true);
+    document.getElementById('pm-name')?.focus();
+    return;
+  }
+  const pmGoal = document.getElementById('pm-goal')?.value.trim() || '';
+  if (!pmGoal) {
+    toast('请填写工作区目标', true);
+    document.getElementById('pm-goal')?.focus();
+    return;
+  }
   const existingWs =
     state.wsDetail?.workspace?.workspace_id === wsId
       ? state.wsDetail.workspace
@@ -6047,10 +6063,16 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
           ...(prevRp.max_file_count != null ? { max_file_count: prevRp.max_file_count } : {}),
         };
   const tp = document.getElementById('pm-timeout')?.value || 'KEEP_WAITING';
+  const pmTimeoutSecs = Number(document.getElementById('pm-timeout-secs')?.value || 1800);
+  if (tp !== 'KEEP_WAITING' && (!Number.isFinite(pmTimeoutSecs) || pmTimeoutSecs < 10)) {
+    toast('超时时间不能小于 10 秒', true);
+    document.getElementById('pm-timeout-secs')?.focus();
+    return;
+  }
   const timeoutPolicy =
     tp === 'KEEP_WAITING'
       ? { policy: 'KEEP_WAITING' }
-      : { policy: tp, after_secs: Number(document.getElementById('pm-timeout-secs')?.value || 1800) };
+      : { policy: tp, after_secs: Math.floor(pmTimeoutSecs) };
 
   const pmWorkDirVal = document.getElementById('pm-work-dir')?.disabled
     ? undefined
@@ -6065,10 +6087,10 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
   }
   try {
     await api.patchWorkspace(wsId, {
-      name: document.getElementById('pm-name')?.value.trim(),
+      name: pmName,
       ...(pmWorkDirVal ? { work_dir: pmWorkDirVal } : {}),
       priority: document.getElementById('pm-prio')?.value,
-      common_goal: document.getElementById('pm-goal')?.value.trim(),
+      common_goal: pmGoal,
       affinity_tags: splitCsv(document.getElementById('pm-tags')?.value),
       retention_policy: retentionPolicy,
       default_input_timeout: timeoutPolicy,
@@ -6984,7 +7006,17 @@ document.getElementById('new-workspace-form')?.addEventListener('submit', async 
   const submitBtn = document.getElementById('cw-submit-btn');
   const reqId = makeKey('req');
   const name = document.getElementById('cw-name')?.value.trim() || '';
+  if (!name) {
+    toast('请填写工作区名称', true);
+    document.getElementById('cw-name')?.focus();
+    return;
+  }
   const goal = document.getElementById('cw-goal')?.value.trim() || '';
+  if (!goal) {
+    toast('请填写工作区目标', true);
+    document.getElementById('cw-goal')?.focus();
+    return;
+  }
   const isExt = state.cwGitSource === 'EXTERNAL';
   const baseRef = (document.getElementById('cw-ext-branch')?.value || 'main').trim() || 'main';
   const extUrl = (document.getElementById('cw-ext-url')?.value || '').trim();
@@ -7020,12 +7052,19 @@ document.getElementById('new-workspace-form')?.addEventListener('submit', async 
         };
 
   const tp = document.getElementById('cw-timeout-policy')?.value || 'KEEP_WAITING';
+  const cwTimeoutSecs = Number(document.getElementById('cw-timeout-secs')?.value || 1800);
+  if (tp !== 'KEEP_WAITING' && (!Number.isFinite(cwTimeoutSecs) || cwTimeoutSecs < 10)) {
+    setCwAdvOpen(true);
+    toast('超时时间不能小于 10 秒', true);
+    document.getElementById('cw-timeout-secs')?.focus();
+    return;
+  }
   const timeoutPolicy =
     tp === 'KEEP_WAITING'
       ? { policy: 'KEEP_WAITING' }
       : {
           policy: tp,
-          after_secs: Number(document.getElementById('cw-timeout-secs')?.value || 1800),
+          after_secs: Math.floor(cwTimeoutSecs),
         };
 
   const customWsId = (document.getElementById('cw-id')?.value || '').trim();
@@ -7033,7 +7072,19 @@ document.getElementById('new-workspace-form')?.addEventListener('submit', async 
   const ownerGroup = (document.getElementById('cw-group')?.value || 'default').trim() || 'default';
   const priority = document.getElementById('cw-prio')?.value || 'P1';
   const requiredSlots = Number(document.getElementById('cw-slots')?.value || 1);
+  if (!Number.isFinite(requiredSlots) || requiredSlots < 1 || requiredSlots > 32) {
+    setCwAdvOpen(true);
+    toast('并发槽位需在 1 ~ 32 之间', true);
+    document.getElementById('cw-slots')?.focus();
+    return;
+  }
   const diskQuotaMb = Number(document.getElementById('cw-disk')?.value || 2048);
+  if (!Number.isFinite(diskQuotaMb) || diskQuotaMb < 128) {
+    setCwAdvOpen(true);
+    toast('磁盘配额不能小于 128 MB', true);
+    document.getElementById('cw-disk')?.focus();
+    return;
+  }
   const affinityTags = splitCsv(document.getElementById('cw-tags')?.value);
   const allowAutoPlan = Boolean(document.getElementById('cw-auto-plan')?.checked);
   const initialNode = (document.getElementById('new-ws-node-select')?.value || '').trim() || null;
@@ -7056,7 +7107,9 @@ document.getElementById('new-workspace-form')?.addEventListener('submit', async 
     : [];
   const pdsCreate = readProcessDataStoreForm('cw');
   if (pdsCreate.enabled && !pdsCreate.git_repo_url) {
+    setCwAdvOpen(true);
     toast('启用中间数据目录时请填写远端 Git 仓库地址', true);
+    document.getElementById('cw-pds-url')?.focus();
     return;
   }
 
