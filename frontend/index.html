@@ -36,6 +36,11 @@
           <span class="sb-label flex-1 text-left">监控总览</span>
           <span id="nav-overview-badge" class="sb-label hidden px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-rose-600 text-white">0</span>
         </button>
+        <button data-tab="drafts" type="button" class="nav-btn w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition">
+          <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16v12H7l-3 3V4z"/><path d="M8 9h8M8 12h5"/></svg>
+          <span class="sb-label flex-1 text-left">临时草案</span>
+          <span id="nav-drafts-badge" class="sb-label hidden px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-indigo-600 text-white">0</span>
+        </button>
         <button data-tab="workspaces" type="button" class="nav-btn w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition">
           <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
           <span class="sb-label flex-1 text-left">工作区管理</span>
@@ -82,6 +87,7 @@
           </div>
 
           <div class="flex flex-wrap items-center gap-2 text-xs">
+            <button id="open-quick-capture-btn" type="button" class="px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-medium hover:bg-emerald-700" title="快捷键 Alt+N">+ 随手记 <span class="badge-mono opacity-80 text-[10px]">Alt+N</span></button>
             <button id="open-create-node-btn" type="button" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white font-medium hover:bg-slate-800">+ 接入节点</button>
             <button id="open-create-workspace-btn" type="button" class="px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-medium hover:bg-indigo-700">+ 新建工作区</button>
           </div>
@@ -394,6 +400,58 @@
               </div>
             </div>
           </div>
+        </section>
+
+        <!-- TAB: Drafts Inbox & Triage (v2.3) -->
+        <section id="tab-drafts" class="tab-panel hidden space-y-4">
+          <div id="draft-kpi-grid" class="grid grid-cols-2 lg:grid-cols-4 gap-3.5"></div>
+
+          <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-3.5 space-y-3 text-xs">
+            <div class="flex flex-wrap items-center justify-between gap-2.5">
+              <div id="draft-status-tabs" class="inline-flex flex-wrap p-0.5 rounded-xl bg-slate-100 border border-slate-200 gap-0.5"></div>
+              <div class="flex flex-wrap items-center gap-2">
+                <span id="draft-triage-mode-pill" class="px-2.5 py-1 rounded-full text-[11px] font-semibold border border-emerald-200 bg-emerald-50 text-emerald-700">整理引擎：--</span>
+                <button id="open-draft-triage-settings-btn" type="button" class="px-3 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-semibold">整理引擎设置</button>
+                <button id="open-draft-webhook-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold">Webhook / 快捷指令</button>
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <select id="draft-filter-domain" class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+                <option value="ALL">全部领域</option>
+                <option value="WORK">工作 (WORK)</option>
+                <option value="LIFE">生活 (LIFE)</option>
+                <option value="PERSONAL">个人 (PERSONAL)</option>
+                <option value="OTHER">其他 (OTHER)</option>
+              </select>
+              <select id="draft-filter-kind" class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+                <option value="ALL">全部类型</option>
+                <option value="IDEA">想法 (IDEA)</option>
+                <option value="ISSUE">问题 (ISSUE)</option>
+                <option value="TODO">待办 (TODO)</option>
+                <option value="NOTE">备忘 (NOTE)</option>
+              </select>
+              <select id="draft-filter-workspace" class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+                <option value="ALL">全部匹配工作区</option>
+              </select>
+              <input id="draft-filter-search" type="search" placeholder="搜索编号、标题、正文、标签或匹配理由..." class="flex-1 min-w-[200px] px-3 py-1.5 border border-slate-200 rounded-lg bg-white" />
+            </div>
+          </div>
+
+          <div id="draft-batch-bar" class="hidden sticky top-16 z-20 bg-slate-900 text-slate-100 rounded-2xl px-4 py-2.5 shadow-lg flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div class="flex items-center gap-3">
+              <span id="draft-batch-count" class="font-bold">已选 0 条草案</span>
+              <span class="text-[11px] text-slate-400">支持将多条关联草案合并统一整理后正式分派</span>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <button id="draft-batch-merge-btn" type="button" class="px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold disabled:opacity-45">合并选中草案</button>
+              <button id="draft-batch-retriage-btn" type="button" class="px-3 py-1 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-100">批量重整理</button>
+              <button id="draft-batch-keep-btn" type="button" class="px-3 py-1 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-100">保留备忘</button>
+              <button id="draft-batch-archive-btn" type="button" class="px-3 py-1 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-100">归档</button>
+              <button id="draft-batch-clear-btn" type="button" class="px-2.5 py-1 rounded-lg text-slate-300 hover:text-white">取消选择</button>
+            </div>
+          </div>
+
+          <div id="draft-list" class="space-y-3"></div>
         </section>
 
         <!-- TAB 5 (Sub-View): Workspace Read-Only File Explorer Main View -->
@@ -884,6 +942,10 @@
                   <input id="cw-tags" name="affinity_tags" placeholder="Process,Git-Sync" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
                 </div>
                 <div>
+                  <label class="block font-medium text-slate-600 mb-1">草案路由关键词（可选，逗号分隔）</label>
+                  <input id="cw-routing-keywords" name="routing_keywords" placeholder="草案,收件箱,气泡" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
+                </div>
+                <div>
                   <label class="block font-medium text-slate-600 mb-1">分组 / 自定义编号（可选）</label>
                   <div class="flex gap-1.5">
                     <input id="cw-group" name="owner_group" value="default" placeholder="分组" class="w-1/2 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
@@ -1348,6 +1410,10 @@
         <div>
           <label class="block font-medium text-slate-700 mb-1">亲和标签（逗号分隔）</label>
           <input id="pm-tags" type="text" class="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono" />
+        </div>
+        <div>
+          <label class="block font-medium text-slate-700 mb-1">草案路由关键词（用于自动匹配推荐）</label>
+          <input id="pm-routing-keywords" type="text" placeholder="草案,收件箱,控制台" class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
         </div>
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <div>
@@ -1987,6 +2053,141 @@
         <button id="wrb-cancel-btn" type="button" class="px-4 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50">取消</button>
         <button id="wrb-save-btn" type="button" class="px-4 py-2 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">保存挂载配置</button>
       </div>
+    </div>
+  </div>
+
+  <!-- v2.3 Draft Inbox Drawers & Modals (Drawers z-50, Modals z-[55], Preview z-[58]) -->
+  <div id="draft-detail-drawer" class="fixed inset-0 hidden justify-end bg-slate-900/45 z-50">
+    <div class="bg-white w-full max-w-2xl h-full border-l border-slate-200 shadow-2xl flex flex-col overflow-hidden text-xs">
+      <div class="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3 shrink-0">
+        <div class="min-w-0">
+          <div id="dd-id" class="badge-mono text-[11px] text-slate-500">--</div>
+          <h3 id="dd-heading" class="text-sm font-bold text-slate-900 truncate">草案详情</h3>
+        </div>
+        <button type="button" data-close-modal="draft-detail-drawer" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">关闭</button>
+      </div>
+      <div id="draft-detail-body" class="p-5 overflow-y-auto flex-1 space-y-3"></div>
+      <div id="draft-detail-foot" class="px-5 py-3 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 shrink-0"></div>
+    </div>
+  </div>
+
+  <div id="draft-triage-settings-drawer" class="fixed inset-0 hidden justify-end bg-slate-900/45 z-50">
+    <div class="bg-white w-full max-w-xl h-full border-l border-slate-200 shadow-2xl flex flex-col overflow-hidden text-xs">
+      <div class="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3 shrink-0">
+        <div>
+          <h3 class="text-sm font-bold text-slate-900">自动整理引擎设置</h3>
+          <p class="text-[11px] text-slate-500">支持内置规则、共享资源 LLM API 与集群无状态 ACP Agent</p>
+        </div>
+        <button type="button" data-close-modal="draft-triage-settings-drawer" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">关闭</button>
+      </div>
+      <div id="draft-triage-settings-body" class="p-5 overflow-y-auto flex-1 space-y-3"></div>
+      <div class="px-5 py-3 border-t border-slate-200 bg-slate-50 flex items-center justify-between gap-2 shrink-0">
+        <button id="draft-triage-test-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 font-semibold">测试连通性</button>
+        <div class="flex gap-2">
+          <button type="button" data-close-modal="draft-triage-settings-drawer" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white">取消</button>
+          <button id="draft-triage-save-btn" type="button" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">保存设置</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="draft-webhook-drawer" class="fixed inset-0 hidden justify-end bg-slate-900/45 z-50">
+    <div class="bg-white w-full max-w-2xl h-full border-l border-slate-200 shadow-2xl flex flex-col overflow-hidden text-xs">
+      <div class="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3 shrink-0">
+        <div>
+          <h3 class="text-sm font-bold text-slate-900">外部 Webhook / 快捷指令接入</h3>
+          <p class="text-[11px] text-slate-500">最小权限 ingest_token，仅可投递草案与附件，支持 Idempotency-Key 去重</p>
+        </div>
+        <button type="button" data-close-modal="draft-webhook-drawer" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">关闭</button>
+      </div>
+      <div id="draft-webhook-body" class="p-5 overflow-y-auto flex-1 space-y-3"></div>
+    </div>
+  </div>
+
+  <div id="quick-capture-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-[55]">
+    <div class="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-2xl overflow-hidden text-xs">
+      <div class="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3">
+        <div>
+          <h3 class="text-sm font-bold text-slate-900">+ 随手记 · 临时草案记录</h3>
+          <p class="text-[11px] text-slate-500 mt-0.5">先零摩擦记录，后台自动整理分类与匹配工作区；支持 Ctrl+V 粘贴截图与 Ctrl+Enter 提交</p>
+        </div>
+        <button type="button" data-close-modal="quick-capture-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">关闭</button>
+      </div>
+      <div class="p-5 space-y-3">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="text-[11px] text-slate-500">快捷语法：</span>
+          <button type="button" class="qc-chip px-2 py-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-indigo-50 text-slate-700" data-token="@工作 ">@工作</button>
+          <button type="button" class="qc-chip px-2 py-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-emerald-50 text-slate-700" data-token="@生活 ">@生活</button>
+          <button type="button" class="qc-chip px-2 py-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-cyan-50 text-slate-700" data-token="@个人 ">@个人</button>
+          <button type="button" class="qc-chip px-2 py-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-rose-50 text-slate-700" data-token="!P1 ">!P1</button>
+          <button type="button" class="qc-chip px-2 py-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-indigo-50 text-slate-700" data-token="+待排查 ">+待排查</button>
+        </div>
+        <textarea id="qc-content" rows="5" placeholder="记下此刻的想法、线上报错、截图说明或生活备忘...&#10;支持 #工作区名、@工作/@生活、!P0~P3、+标签 快捷标记，可直接 Ctrl+V 粘贴截图" class="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white focus:outline-none focus:border-indigo-500"></textarea>
+        <div id="qc-dropzone" class="md-dropzone p-3 text-center space-y-2">
+          <div class="flex flex-wrap items-center justify-center gap-2 text-slate-600">
+            <span>直接 <b>Ctrl+V</b> 粘贴剪贴板截图、拖拽文件到此处，或</span>
+            <label class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 font-semibold cursor-pointer hover:bg-indigo-100">
+              选择附件
+              <input id="qc-file-input" type="file" multiple class="hidden" />
+            </label>
+          </div>
+          <div id="qc-att-preview" class="flex flex-wrap items-center justify-center gap-2"></div>
+        </div>
+      </div>
+      <div class="px-5 py-3 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
+        <span class="text-[11px] text-slate-500">当前整理引擎：<code id="qc-engine-label" class="badge-mono text-slate-700">--</code></span>
+        <div class="flex gap-2">
+          <button type="button" data-close-modal="quick-capture-modal" class="px-3.5 py-1.5 rounded-lg border border-slate-200 bg-white">取消</button>
+          <button id="qc-submit-btn" type="button" class="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold">保存并自动整理 (Ctrl+Enter)</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="draft-merge-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-[55]">
+    <div class="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden text-xs">
+      <div class="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between shrink-0">
+        <div>
+          <h3 class="text-sm font-bold text-slate-900">合并多条临时草案</h3>
+          <p class="text-[11px] text-slate-500">生成统一草案并重新自动整理；源草案将保留在「已合并溯源」中</p>
+        </div>
+        <button type="button" data-close-modal="draft-merge-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">关闭</button>
+      </div>
+      <div id="draft-merge-body" class="p-5 overflow-y-auto space-y-3"></div>
+      <div class="px-5 py-3 border-t border-slate-200 bg-slate-50 flex justify-end gap-2 shrink-0">
+        <button type="button" data-close-modal="draft-merge-modal" class="px-3.5 py-1.5 rounded-lg border border-slate-200 bg-white">取消</button>
+        <button id="draft-merge-confirm-btn" type="button" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">确认合并并重整理</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="draft-dispatch-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-[55]">
+    <div class="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden text-xs">
+      <div class="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between shrink-0">
+        <div>
+          <h3 class="text-sm font-bold text-slate-900">正式分派到工作区 &amp; 附件同步交接</h3>
+          <p class="text-[11px] text-slate-500">默认创建 L2 WorkTask + L3 TaskItem，并将 DRAFT.md 与附件交接至工作区 drafts/ 目录</p>
+        </div>
+        <button type="button" data-close-modal="draft-dispatch-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">关闭</button>
+      </div>
+      <div id="draft-dispatch-body" class="p-5 overflow-y-auto space-y-3"></div>
+      <div class="px-5 py-3 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <span class="text-[11px] text-slate-500">交接后由目标工作区作为附件单一事实源</span>
+        <div class="flex gap-2">
+          <button type="button" data-close-modal="draft-dispatch-modal" class="px-3.5 py-1.5 rounded-lg border border-slate-200 bg-white">取消</button>
+          <button id="draft-dispatch-confirm-btn" type="button" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold disabled:opacity-45">确认正式分派并交接</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="draft-att-preview-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-[58]">
+    <div class="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden text-xs">
+      <div class="px-5 py-3 border-b border-slate-200 flex items-center justify-between shrink-0">
+        <span id="draft-att-prev-title" class="badge-mono font-bold text-slate-900 truncate">附件预览</span>
+        <button type="button" data-close-modal="draft-att-preview-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">关闭</button>
+      </div>
+      <div id="draft-att-prev-body" class="p-5 overflow-y-auto space-y-3"></div>
     </div>
   </div>
 

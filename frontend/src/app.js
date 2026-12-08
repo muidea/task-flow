@@ -1,6 +1,8 @@
 import { TaskFlowApiClient } from './api.js';
+import { initDraftsModule } from './drafts.js';
 
 const api = new TaskFlowApiClient();
+let draftsMod = null;
 
 const WORKSPACE_STATES = [
   'UNBOUND',
@@ -116,6 +118,10 @@ const TAB_HEADERS = {
   overview: {
     title: '监控总览',
     subtitle: '集群工作区、节点负载与运行状态总览',
+  },
+  drafts: {
+    title: '临时草案收件箱',
+    subtitle: '随手记录日常工作与生活想法问题，自动整理分类并按需分派到目标 Workspace',
   },
   workspaces: {
     title: '工作区管理',
@@ -331,6 +337,7 @@ function closeModal(id) {
       syncCredInputType(inp);
     }
   }
+  draftsMod?.cleanupModal?.(id);
 }
 
 function openConfirm({
@@ -1142,6 +1149,8 @@ function openPatchWorkspaceModal(wsId) {
   document.getElementById('pm-prio').value = ws.priority || 'P1';
   document.getElementById('pm-goal').value = ws.common_goal || '';
   document.getElementById('pm-tags').value = (ws.affinity_tags || []).join(',');
+  const pmKwEl = document.getElementById('pm-routing-keywords');
+  if (pmKwEl) pmKwEl.value = (ws.routing_keywords || []).join(',');
   const rp = ws.retention_policy || { mode: 'CONTEXT_ONLY' };
   document.getElementById('pm-ret-mode').value = rp.mode || 'CONTEXT_ONLY';
   document.getElementById('pm-allow').value = (rp.allow_globs || []).join(',');
@@ -1362,6 +1371,10 @@ async function applyHashRoute() {
       switchTab('overview', { updateHash: false });
       return;
     }
+    if (segs[0] === 'drafts') {
+      switchTab('drafts', { updateHash: false });
+      return;
+    }
     if (segs[0] === 'workspaces') {
       if (segs[1] && segs[2] === 'console') {
         await openLiveConsole(segs[1], { updateHash: false });
@@ -1471,6 +1484,9 @@ function switchTab(tab, opts = {}) {
   }
   if (normalized === 'resources') {
     renderResourcesPage();
+  }
+  if (normalized === 'drafts') {
+    draftsMod?.loadDraftsView();
   }
   if (updateHash && !state._applyingRoute) {
     syncHash();
@@ -1810,6 +1826,7 @@ async function refreshData() {
     if (profilesResp && Array.isArray(profilesResp.profiles)) {
       state.clusterProfiles = profilesResp.profiles;
     }
+    draftsMod?.refreshDraftsBadge();
 
     if (state.openWsId && !state.wdEditingItemId) {
       const targetWsId = state.openWsId;
@@ -7183,6 +7200,8 @@ document.getElementById('audit-filter-node')?.addEventListener('change', e => {
 
 document.getElementById('open-create-workspace-btn')?.addEventListener('click', () => {
   state.cwResourceBindings = [];
+  const kwEl = document.getElementById('cw-routing-keywords');
+  if (kwEl) kwEl.value = '';
   ['cw-ext-cred', 'cw-pds-cred'].forEach(cid => {
     const inp = document.getElementById(cid);
     if (inp) {
@@ -7413,6 +7432,7 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
       priority: document.getElementById('pm-prio')?.value,
       common_goal: pmGoal,
       affinity_tags: splitCsv(document.getElementById('pm-tags')?.value),
+      routing_keywords: splitCsv(document.getElementById('pm-routing-keywords')?.value),
       retention_policy: retentionPolicy,
       default_input_timeout: timeoutPolicy,
       allow_auto_plan_mutation: Boolean(document.getElementById('pm-auto-plan')?.checked),
@@ -8561,6 +8581,7 @@ document.getElementById('new-workspace-form')?.addEventListener('submit', async 
         required_slots: requiredSlots,
         disk_quota_mb: diskQuotaMb,
         affinity_tags: affinityTags,
+        routing_keywords: splitCsv(document.getElementById('cw-routing-keywords')?.value),
         ...(seedFiles.length ? { seed_files: seedFiles } : {}),
         ...(pdsCreate.enabled ? { process_data_store: pdsCreate } : {}),
         ...(state.cwResourceBindings.length ? { resource_bindings: state.cwResourceBindings } : {}),
@@ -10895,6 +10916,10 @@ document.addEventListener('keydown', e => {
     return;
   }
   const modalOrder = [
+    'draft-att-preview-modal',
+    'draft-dispatch-modal',
+    'draft-merge-modal',
+    'quick-capture-modal',
     'confirm-modal',
     'ws-resource-bind-modal',
     'credential-rotate-modal',
@@ -10919,6 +10944,9 @@ document.addEventListener('keydown', e => {
     }
   }
   const drawers = [
+    ['draft-webhook-drawer', () => closeModal('draft-webhook-drawer')],
+    ['draft-triage-settings-drawer', () => closeModal('draft-triage-settings-drawer')],
+    ['draft-detail-drawer', () => closeModal('draft-detail-drawer')],
     ['resource-refs-drawer', closeResourceRefsDrawer],
     ['update-jobs-drawer-backdrop', closeUpdateDrawer],
     ['host-drawer-backdrop', closeHostDrawer],
@@ -13119,3 +13147,54 @@ document.getElementById('wrb-save-btn')?.addEventListener('click', async () => {
 wireCredPicker('cw-ext-cred-pick', 'cw-ext-cred');
 wireCredPicker('cw-pds-cred-pick', 'cw-pds-cred');
 wireCredPicker('pm-pds-cred-pick', 'pm-pds-cred');
+
+function openCreateWorkspacePrefill(draft) {
+  state.cwResourceBindings = [];
+  ['cw-ext-cred', 'cw-pds-cred'].forEach(cid => {
+    const inp = document.getElementById(cid);
+    if (inp) {
+      inp.value = '';
+      syncCredInputType(inp);
+    }
+  });
+  const nameEl = document.getElementById('cw-name');
+  const goalEl = document.getElementById('cw-goal');
+  const kwEl = document.getElementById('cw-routing-keywords');
+  if (nameEl) nameEl.value = draft?.title || '';
+  if (goalEl) goalEl.value = draft?.organized_summary || draft?.raw_content || '';
+  if (kwEl) kwEl.value = (draft?.tags || []).join(',');
+  renderCwResSummary();
+  populateCredentialPickers();
+  updateCreateDefaultsUI();
+  renderCwMdList();
+  openModal('create-workspace-modal');
+}
+
+draftsMod = initDraftsModule({
+  api,
+  state,
+  esc,
+  toast,
+  openModal,
+  closeModal,
+  copyTextWithFallback,
+  refreshData,
+  openWorkspaceFiles: (wsId, path) => openWorkspaceFilesView(wsId, { path }),
+  openCreateWorkspacePrefill,
+});
+
+[
+  'quick-capture-modal',
+  'draft-merge-modal',
+  'draft-dispatch-modal',
+  'draft-att-preview-modal',
+  'draft-detail-drawer',
+  'draft-triage-settings-drawer',
+  'draft-webhook-drawer',
+].forEach(id => {
+  document.getElementById(id)?.addEventListener('click', e => {
+    if (e.target === e.currentTarget) {
+      closeModal(id);
+    }
+  });
+});

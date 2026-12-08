@@ -106,6 +106,7 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
                 required_slots: 1,
                 disk_quota_mb: 1024,
                 affinity_tags: vec![],
+                routing_keywords: vec![],
                 assigned_node_id: None,
                 work_dir: None,
                 seed_files: vec![],
@@ -138,6 +139,7 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
         required_slots: 2,
         disk_quota_mb: 2048,
         affinity_tags: vec!["GPU".into()],
+        routing_keywords: vec![],
         assigned_node_id: None,
         work_dir: None,
         seed_files: vec![],
@@ -475,6 +477,7 @@ async fn migration_handover_gc_and_slot_checks() {
                 required_slots: 1,
                 disk_quota_mb: 512,
                 affinity_tags: vec![],
+                routing_keywords: vec![],
                 assigned_node_id: None,
                 work_dir: None,
                 seed_files: vec![],
@@ -756,6 +759,7 @@ async fn accept_proposed_items_idempotent_compensation_and_skip_from_running() {
                 required_slots: 1,
                 disk_quota_mb: 512,
                 affinity_tags: vec![],
+                routing_keywords: vec![],
                 assigned_node_id: None,
                 work_dir: None,
                 seed_files: vec![],
@@ -1030,6 +1034,7 @@ async fn delete_workspace_rejects_active_migration_in_prefetch_phase() {
                 required_slots: 1,
                 disk_quota_mb: 512,
                 affinity_tags: vec![],
+                routing_keywords: vec![],
                 assigned_node_id: None,
                 work_dir: None,
                 seed_files: vec![],
@@ -1107,6 +1112,7 @@ async fn heartbeat_completes_activating_migration_even_after_fast_workspace_comp
                 required_slots: 1,
                 disk_quota_mb: 512,
                 affinity_tags: vec![],
+                routing_keywords: vec![],
                 assigned_node_id: None,
                 work_dir: None,
                 seed_files: vec![],
@@ -1229,6 +1235,7 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
                         required_slots: 1,
                         disk_quota_mb: 512,
                         affinity_tags: vec![],
+                        routing_keywords: vec![],
                         assigned_node_id: None,
                         work_dir: None,
                         seed_files: vec![],
@@ -1318,6 +1325,7 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
                 required_slots: 1,
                 disk_quota_mb: 512,
                 affinity_tags: vec![],
+                routing_keywords: vec![],
                 assigned_node_id: None,
                 work_dir: Some("./team-a\\proj-1".into()),
                 seed_files: vec![],
@@ -1345,6 +1353,7 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
                 required_slots: 1,
                 disk_quota_mb: 512,
                 affinity_tags: vec![],
+                routing_keywords: vec![],
                 assigned_node_id: None,
                 work_dir: Some("TEAM-A/proj-1".into()),
                 seed_files: vec![],
@@ -1373,6 +1382,7 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
                     required_slots: 1,
                     disk_quota_mb: 512,
                     affinity_tags: vec![],
+                    routing_keywords: vec![],
                     assigned_node_id: None,
                     work_dir: Some(bad.into()),
                     seed_files: vec![],
@@ -1577,6 +1587,7 @@ async fn pause_resume_reconciles_completed_and_resets_paused_items() {
                 required_slots: 1,
                 disk_quota_mb: 256,
                 affinity_tags: vec![],
+                routing_keywords: vec![],
                 assigned_node_id: None,
                 work_dir: None,
                 seed_files: vec![],
@@ -1688,6 +1699,7 @@ async fn pause_resume_reconciles_completed_and_resets_paused_items() {
                 required_slots: 1,
                 disk_quota_mb: 256,
                 affinity_tags: vec![],
+                routing_keywords: vec![],
                 assigned_node_id: None,
                 work_dir: None,
                 seed_files: vec![],
@@ -1819,6 +1831,7 @@ async fn acp_driver_config_persists_and_ensure_session_turn_reuses_idle_item() {
                 required_slots: 1,
                 disk_quota_mb: 500,
                 affinity_tags: vec![],
+                routing_keywords: vec![],
                 assigned_node_id: None,
                 work_dir: None,
                 seed_files: vec![],
@@ -1903,6 +1916,7 @@ async fn acp_driver_config_persists_and_ensure_session_turn_reuses_idle_item() {
                 required_slots: 1,
                 disk_quota_mb: 500,
                 affinity_tags: vec![],
+                routing_keywords: vec![],
                 assigned_node_id: None,
                 work_dir: None,
                 seed_files: vec![],
@@ -2030,6 +2044,7 @@ async fn next_runnable_item_preferring_and_pending_acp_turn_reuse() {
                 },
                 seed_files: vec![],
                 affinity_tags: vec![],
+                routing_keywords: vec![],
                 priority: TaskPriority::P2,
                 required_slots: 1,
                 disk_quota_mb: 1024,
@@ -2204,6 +2219,7 @@ async fn node_view_distinguishes_hosted_vs_busy_workspaces() {
                 required_slots: 1,
                 disk_quota_mb: 500,
                 affinity_tags: vec![],
+                routing_keywords: vec![],
                 assigned_node_id: Some("n-busy-test".into()),
                 work_dir: None,
                 seed_files: vec![],
@@ -2284,6 +2300,7 @@ async fn node_view_distinguishes_hosted_vs_busy_workspaces() {
                 required_slots: 1,
                 disk_quota_mb: 500,
                 affinity_tags: vec![],
+                routing_keywords: vec![],
                 assigned_node_id: Some("n-busy-test".into()),
                 work_dir: None,
                 seed_files: vec![],
@@ -2390,6 +2407,7 @@ async fn failed_item_with_ready_sibling_rolls_up_to_blocked_and_heartbeat_heals_
                 required_slots: 1,
                 disk_quota_mb: 500,
                 affinity_tags: vec![],
+                routing_keywords: vec![],
                 assigned_node_id: Some("n-heal".into()),
                 work_dir: None,
                 seed_files: vec![],
@@ -2624,6 +2642,7 @@ async fn pds_admission_patch_guards_and_authoritative_data_sha_persistence() {
                 required_slots: 1,
                 disk_quota_mb: 512,
                 affinity_tags: vec![],
+                routing_keywords: vec![],
                 assigned_node_id: None,
                 seed_files: vec![],
                 process_data_store: Some(bad_cred_pds),
@@ -2664,6 +2683,7 @@ async fn pds_admission_patch_guards_and_authoritative_data_sha_persistence() {
                 required_slots: 1,
                 disk_quota_mb: 512,
                 affinity_tags: vec![],
+                routing_keywords: vec![],
                 assigned_node_id: None,
                 seed_files: vec![],
                 process_data_store: Some(pds.clone()),
@@ -2888,6 +2908,7 @@ async fn blocked_workspace_recovery_restores_failed_acp_and_pty_items() {
                 required_slots: 1,
                 disk_quota_mb: 500,
                 affinity_tags: vec![],
+                routing_keywords: vec![],
                 assigned_node_id: Some("n-blk".into()),
                 work_dir: None,
                 seed_files: vec![],
@@ -3024,6 +3045,7 @@ async fn blocked_workspace_recovery_restores_failed_acp_and_pty_items() {
                 required_slots: 1,
                 disk_quota_mb: 500,
                 affinity_tags: vec![],
+                routing_keywords: vec![],
                 assigned_node_id: Some("n-blk".into()),
                 work_dir: None,
                 seed_files: vec![],
@@ -3119,4 +3141,608 @@ async fn blocked_workspace_recovery_restores_failed_acp_and_pty_items() {
     let it_pty_after = repo.get_task_item(&it_pty.item_id).await.unwrap();
     assert_eq!(it_pty_after.status, TaskItemStatus::Ready);
     assert!(it_pty_after.last_error.is_none());
+}
+
+#[tokio::test]
+async fn workspace_routing_keywords_persist_and_patch() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("ws-rk".into()),
+                name: "Routing Test".into(),
+                owner_group: "core".into(),
+                common_goal: "test routing keywords".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec!["rust".into()],
+                routing_keywords: vec![" 草案 ".into(), "收件箱".into(), "草案".into(), "".into()],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws.routing_keywords, vec!["草案", "收件箱"]);
+
+    let patched = repo
+        .patch_workspace(
+            &ws.workspace_id,
+            PatchWorkspaceRequest {
+                routing_keywords: Some(vec!["气泡".into(), "立即发送".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(patched.routing_keywords, vec!["气泡", "立即发送"]);
+}
+
+#[tokio::test]
+async fn draft_crud_locked_fields_triage_and_merge_roundtrip() {
+    use taskflow_proto::{
+        DraftDispatchMode, DraftDomain, DraftKind, DraftListQuery, DraftMatchCandidate,
+        DraftSource, DraftStatus, DraftTriageMode, DraftTriageStatus, MergeDraftsRequest,
+        PatchDraftRequest,
+    };
+    use taskflow_storage::{CreateDraftRecord, DraftTriageUpdate, NewDraftAttachmentRecord};
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+
+    let d1 = repo
+        .create_draft(CreateDraftRecord {
+            draft_id: None,
+            raw_content: "first draft content".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: None,
+            domain: None,
+            kind: None,
+            tags: vec!["acp".into()],
+            priority: None,
+            initial_locked_fields: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(d1.status, DraftStatus::Captured);
+
+    let att1 = repo
+        .add_draft_attachment(NewDraftAttachmentRecord {
+            attachment_id: None,
+            draft_id: d1.draft_id.clone(),
+            original_filename: "snap.png".into(),
+            mime_type: "image/png".into(),
+            size_bytes: 1200,
+            sha256: sha256_hex('a'),
+            storage_rel_path: format!("{}/att1", d1.draft_id),
+        })
+        .await
+        .unwrap();
+
+    // User edits & locks `title` and `domain`.
+    let edited = repo
+        .patch_draft(
+            &d1.draft_id,
+            PatchDraftRequest {
+                title: Some("用户锁定标题".into()),
+                domain: Some(DraftDomain::Life),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(edited.user_locked_fields.contains(&"title".to_string()));
+    assert!(edited.user_locked_fields.contains(&"domain".to_string()));
+
+    // Normal triage preserves locked fields.
+    let triaged = repo
+        .apply_draft_triage_result(
+            &d1.draft_id,
+            DraftTriageUpdate {
+                title: Some("AI 生成标题".into()),
+                organized_summary: Some("整理摘要".into()),
+                action_items: vec!["核对".into()],
+                domain: Some(DraftDomain::Work),
+                kind: Some(DraftKind::Issue),
+                tags: vec!["acp".into(), "气泡".into()],
+                priority: Some(TaskPriority::P1),
+                triage_status: DraftTriageStatus::Done,
+                triage_provider: DraftTriageMode::RulesOnly,
+                triage_error: None,
+                matched_workspace_id: Some("ws-1".into()),
+                match_confidence: Some(0.92),
+                match_reason: Some("keyword hit".into()),
+                match_candidates: vec![DraftMatchCandidate {
+                    workspace_id: "ws-1".into(),
+                    workspace_name: "WS 1".into(),
+                    confidence: 0.92,
+                    reason: "keyword hit".into(),
+                }],
+                suggested_dispatch_mode: Some(DraftDispatchMode::WorkTask),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(triaged.status, DraftStatus::Triaged);
+    assert_eq!(triaged.title.as_deref(), Some("用户锁定标题"));
+    assert_eq!(triaged.domain, Some(DraftDomain::Life));
+    assert_eq!(triaged.kind, Some(DraftKind::Issue));
+
+    // Force overwrite clears locks and applies new values.
+    let forced = repo
+        .apply_draft_triage_result(
+            &d1.draft_id,
+            DraftTriageUpdate {
+                title: Some("强制刷新标题".into()),
+                organized_summary: None,
+                action_items: vec![],
+                domain: Some(DraftDomain::Work),
+                kind: Some(DraftKind::Idea),
+                tags: vec!["气泡".into()],
+                priority: Some(TaskPriority::P2),
+                triage_status: DraftTriageStatus::Done,
+                triage_provider: DraftTriageMode::LlmApi,
+                triage_error: None,
+                matched_workspace_id: None,
+                match_confidence: None,
+                match_reason: None,
+                match_candidates: vec![],
+                suggested_dispatch_mode: None,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(forced.title.as_deref(), Some("强制刷新标题"));
+    assert_eq!(forced.domain, Some(DraftDomain::Work));
+    assert!(forced.user_locked_fields.is_empty());
+
+    // Create second draft with P0 + attachment and merge both.
+    let d2 = repo
+        .create_draft(CreateDraftRecord {
+            draft_id: None,
+            raw_content: "second draft content".into(),
+            source: DraftSource::Webhook,
+            source_token_id: None,
+            external_ref: None,
+            title: None,
+            domain: None,
+            kind: None,
+            tags: vec!["日志".into(), "气泡".into()],
+            priority: Some(TaskPriority::P0),
+            initial_locked_fields: None,
+        })
+        .await
+        .unwrap();
+
+    let (merged, copy_pairs) = repo
+        .merge_drafts(&MergeDraftsRequest {
+            draft_ids: vec![d1.draft_id.clone(), d2.draft_id.clone()],
+            title: Some("合并测试标题".into()),
+            raw_content_override: None,
+            auto_triage: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(merged.source, DraftSource::Merge);
+    assert_eq!(merged.priority, Some(TaskPriority::P0));
+    assert_eq!(merged.merged_from_ids.len(), 2);
+    assert_eq!(merged.attachments.len(), 1);
+    assert_eq!(
+        merged.attachments[0].original_filename,
+        att1.original_filename
+    );
+    assert_eq!(copy_pairs.len(), 1);
+    assert!(copy_pairs[0].0.contains(&d1.draft_id));
+    assert!(copy_pairs[0].1.contains(&merged.draft_id));
+
+    let src1_after = repo.get_draft(&d1.draft_id).await.unwrap();
+    assert_eq!(src1_after.status, DraftStatus::Merged);
+    assert_eq!(
+        src1_after.merged_into_draft_id.as_deref(),
+        Some(merged.draft_id.as_str())
+    );
+
+    let list_merged = repo
+        .list_drafts(&DraftListQuery {
+            status: Some("MERGED".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(list_merged.entries.len(), 2);
+    assert_eq!(list_merged.counts.merged, 2);
+}
+
+#[tokio::test]
+async fn draft_dispatch_handover_triage_settings_and_ingest_tokens() {
+    use taskflow_proto::{
+        AttachmentHandoverStatus, CreateDraftIngestTokenRequest, DraftDomain, DraftKind,
+        DraftSource, DraftStatus, DraftTriageMode, PatchDraftIngestTokenRequest,
+        UpdateDraftTriageSettingsRequest,
+    };
+    use taskflow_storage::{
+        AttachmentHandoverUpdate, CreateDraftRecord, DraftDispatchRecord, NewDraftAttachmentRecord,
+    };
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+
+    // Triage settings roundtrip.
+    let initial_cfg = repo.get_draft_triage_settings().await.unwrap();
+    assert_eq!(initial_cfg.mode, DraftTriageMode::RulesOnly);
+    let updated_cfg = repo
+        .update_draft_triage_settings(UpdateDraftTriageSettingsRequest {
+            mode: DraftTriageMode::LlmApi,
+            llm_endpoint_resource_id: Some("res-llm-1".into()),
+            llm_model_override: Some("gpt-4.1-mini".into()),
+            llm_timeout_secs: Some(30),
+            enable_vision_for_images: Some(true),
+            acp_agent_profile: Some("agy".into()),
+            acp_preferred_node_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(updated_cfg.mode, DraftTriageMode::LlmApi);
+    assert!(updated_cfg.enable_vision_for_images);
+    assert_eq!(updated_cfg.llm_timeout_secs, 30);
+
+    // Ingest token lifecycle & verification.
+    let created_tok = repo
+        .create_draft_ingest_token(CreateDraftIngestTokenRequest {
+            name: "iOS Shortcut".into(),
+            default_source: Some(DraftSource::Shortcut),
+            default_domain: Some(DraftDomain::Life),
+            default_kind: Some(DraftKind::Todo),
+            default_tags: Some(vec!["mobile".into()]),
+            default_workspace_hint: Some("ws-app".into()),
+        })
+        .await
+        .unwrap();
+    assert!(created_tok.plaintext_token.starts_with("tf_in_"));
+    let verified = repo
+        .verify_draft_ingest_token(&created_tok.plaintext_token)
+        .await
+        .unwrap()
+        .expect("token should verify");
+    assert_eq!(verified.token_id, created_tok.token.token_id);
+
+    // Deduplicated lookup on (source_token_id, external_ref).
+    let d_in = repo
+        .create_draft(CreateDraftRecord {
+            draft_id: None,
+            raw_content: "from shortcut".into(),
+            source: DraftSource::Shortcut,
+            source_token_id: Some(verified.token_id.clone()),
+            external_ref: Some("ext-001".into()),
+            title: None,
+            domain: None,
+            kind: None,
+            tags: vec![],
+            priority: None,
+            initial_locked_fields: None,
+        })
+        .await
+        .unwrap();
+    let dup = repo
+        .find_draft_by_ingest_ref(&verified.token_id, "ext-001")
+        .await
+        .unwrap()
+        .expect("dedup lookup hit");
+    assert_eq!(dup.draft_id, d_in.draft_id);
+
+    // Rotate invalidates old token; patch disables token.
+    let rotated = repo
+        .rotate_draft_ingest_token(&verified.token_id)
+        .await
+        .unwrap();
+    assert_ne!(rotated.plaintext_token, created_tok.plaintext_token);
+    assert!(
+        repo.verify_draft_ingest_token(&created_tok.plaintext_token)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        repo.verify_draft_ingest_token(&rotated.plaintext_token)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    repo.patch_draft_ingest_token(
+        &verified.token_id,
+        PatchDraftIngestTokenRequest {
+            enabled: Some(false),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        repo.verify_draft_ingest_token(&rotated.plaintext_token)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Attachment handover & deletion guard after formal dispatch.
+    let att = repo
+        .add_draft_attachment(NewDraftAttachmentRecord {
+            attachment_id: None,
+            draft_id: d_in.draft_id.clone(),
+            original_filename: "bug.png".into(),
+            mime_type: "image/png".into(),
+            size_bytes: 2048,
+            sha256: sha256_hex('b'),
+            storage_rel_path: format!("{}/att_bug", d_in.draft_id),
+        })
+        .await
+        .unwrap();
+
+    let (dispatched, cleanup_paths) = repo
+        .mark_draft_dispatched(DraftDispatchRecord {
+            draft_id: d_in.draft_id.clone(),
+            workspace_id: "ws-target".into(),
+            task_id: Some("WT-1".into()),
+            item_id: Some("TI-1".into()),
+            session_key: None,
+            commit_sha: Some(sha1_hex('c')),
+            attachment_updates: vec![AttachmentHandoverUpdate {
+                attachment_id: att.attachment_id.clone(),
+                handover_status: AttachmentHandoverStatus::HandedOver,
+                handover_workspace_id: Some("ws-target".into()),
+                handover_rel_path: Some(format!("drafts/{}/bug.png", d_in.draft_id)),
+                handover_commit_sha: Some(sha1_hex('c')),
+            }],
+        })
+        .await
+        .unwrap();
+    assert_eq!(dispatched.status, DraftStatus::Dispatched);
+    assert_eq!(cleanup_paths, vec![format!("{}/att_bug", d_in.draft_id)]);
+    assert_eq!(
+        dispatched.attachments[0].handover_status,
+        AttachmentHandoverStatus::HandedOver
+    );
+
+    let (att_after, rel_after) = repo
+        .get_draft_attachment_with_path(&d_in.draft_id, &att.attachment_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        att_after.handover_rel_path.as_deref(),
+        Some(format!("drafts/{}/bug.png", d_in.draft_id).as_str())
+    );
+    assert!(rel_after.is_none());
+
+    let del_err = repo
+        .delete_draft_attachment(&d_in.draft_id, &att.attachment_id)
+        .await
+        .unwrap_err();
+    assert!(matches!(del_err, TaskFlowError::InvalidRequest(_)));
+}
+
+#[tokio::test]
+async fn draft_security_locking_atomicity_and_query_edge_cases() {
+    use taskflow_proto::{
+        CreateDraftIngestTokenRequest, DraftDomain, DraftKind, DraftListQuery, DraftSource,
+        DraftStatus, PatchDraftIngestTokenRequest, PatchDraftRequest, TaskPriority,
+    };
+    use taskflow_storage::{CreateDraftRecord, DraftDispatchRecord};
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+
+    // 1. Atomic ingest idempotency & empty external_ref normalization + unlocked token defaults.
+    let tok = repo
+        .create_draft_ingest_token(CreateDraftIngestTokenRequest {
+            name: "Hook".into(),
+            default_source: Some(DraftSource::Webhook),
+            default_domain: Some(DraftDomain::Life),
+            default_kind: Some(DraftKind::Todo),
+            default_tags: Some(vec!["default-tag".into()]),
+            default_workspace_hint: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(tok.plaintext_token.len(), "tf_in_".len() + 64);
+
+    let (d1, dedup1) = repo
+        .create_or_get_draft_by_ingest_ref(CreateDraftRecord {
+            draft_id: None,
+            raw_content: "100% latency spike in foo_bar".into(),
+            source: DraftSource::Webhook,
+            source_token_id: Some(tok.token.token_id.clone()),
+            external_ref: Some("idem-atomic-1".into()),
+            title: None,
+            domain: Some(DraftDomain::Life),
+            kind: Some(DraftKind::Todo),
+            tags: vec!["default-tag".into()],
+            priority: None,
+            initial_locked_fields: Some(vec![]),
+        })
+        .await
+        .unwrap();
+    assert!(!dedup1);
+    assert!(d1.user_locked_fields.is_empty());
+
+    let (d1_again, dedup2) = repo
+        .create_or_get_draft_by_ingest_ref(CreateDraftRecord {
+            draft_id: None,
+            raw_content: "duplicate retry".into(),
+            source: DraftSource::Webhook,
+            source_token_id: Some(tok.token.token_id.clone()),
+            external_ref: Some("idem-atomic-1".into()),
+            title: None,
+            domain: None,
+            kind: None,
+            tags: vec![],
+            priority: None,
+            initial_locked_fields: Some(vec![]),
+        })
+        .await
+        .unwrap();
+    assert!(dedup2);
+    assert_eq!(d1_again.draft_id, d1.draft_id);
+
+    // Empty external_ref normalized to None does not conflict across two calls.
+    let (_, e1) = repo
+        .create_or_get_draft_by_ingest_ref(CreateDraftRecord {
+            draft_id: None,
+            raw_content: "empty ref one".into(),
+            source: DraftSource::Webhook,
+            source_token_id: Some(tok.token.token_id.clone()),
+            external_ref: Some("   ".into()),
+            title: None,
+            domain: None,
+            kind: None,
+            tags: vec![],
+            priority: None,
+            initial_locked_fields: Some(vec![]),
+        })
+        .await
+        .unwrap();
+    let (_, e2) = repo
+        .create_or_get_draft_by_ingest_ref(CreateDraftRecord {
+            draft_id: None,
+            raw_content: "empty ref two".into(),
+            source: DraftSource::Webhook,
+            source_token_id: Some(tok.token.token_id.clone()),
+            external_ref: Some("".into()),
+            title: None,
+            domain: None,
+            kind: None,
+            tags: vec![],
+            priority: None,
+            initial_locked_fields: Some(vec![]),
+        })
+        .await
+        .unwrap();
+    assert!(!e1 && !e2);
+
+    // 2. Patch only locks fields that actually changed.
+    let patched = repo
+        .patch_draft(
+            &d1.draft_id,
+            PatchDraftRequest {
+                title: Some("Only Title Edited".into()),
+                domain: d1.domain,
+                kind: d1.kind,
+                tags: Some(d1.tags.clone()),
+                lock_edited_fields: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(patched.user_locked_fields, vec!["title".to_string()]);
+
+    // 3. LIKE wildcard escaping + invalid status/domain filter error.
+    let wild_pct = repo
+        .list_drafts(&DraftListQuery {
+            q: Some("%".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(wild_pct.entries.len(), 1);
+    assert_eq!(wild_pct.entries[0].draft_id, d1.draft_id);
+
+    let bad_status = repo
+        .list_drafts(&DraftListQuery {
+            status: Some("NOT_A_STATUS".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(bad_status, TaskFlowError::InvalidRequest(_)));
+
+    // 4. Token PATCH rejects whitespace-only name and supports clearing default_domain.
+    let bad_tok_patch = repo
+        .patch_draft_ingest_token(
+            &tok.token.token_id,
+            PatchDraftIngestTokenRequest {
+                name: Some("   ".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(bad_tok_patch, TaskFlowError::InvalidRequest(_)));
+
+    let cleared_tok = repo
+        .patch_draft_ingest_token(
+            &tok.token.token_id,
+            PatchDraftIngestTokenRequest {
+                clear_default_domain: Some(true),
+                clear_default_kind: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(cleared_tok.default_domain.is_none());
+    assert!(cleared_tok.default_kind.is_none());
+
+    // 5. Double dispatch & editing finalized drafts are rejected with Conflict.
+    repo.mark_draft_dispatched(DraftDispatchRecord {
+        draft_id: d1.draft_id.clone(),
+        workspace_id: "ws-x".into(),
+        task_id: None,
+        item_id: None,
+        session_key: Some("main".into()),
+        commit_sha: None,
+        attachment_updates: vec![],
+    })
+    .await
+    .unwrap();
+
+    let double_disp = repo
+        .mark_draft_dispatched(DraftDispatchRecord {
+            draft_id: d1.draft_id.clone(),
+            workspace_id: "ws-x".into(),
+            task_id: None,
+            item_id: None,
+            session_key: None,
+            commit_sha: None,
+            attachment_updates: vec![],
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(double_disp, TaskFlowError::Conflict(_)));
+
+    let edit_final = repo
+        .patch_draft(
+            &d1.draft_id,
+            PatchDraftRequest {
+                title: Some("Should Fail".into()),
+                priority: Some(TaskPriority::P0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(edit_final, TaskFlowError::Conflict(_)));
+
+    let ok_archive = repo
+        .patch_draft(
+            &d1.draft_id,
+            PatchDraftRequest {
+                status: Some(DraftStatus::Archived),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_archive.status, DraftStatus::Archived);
 }

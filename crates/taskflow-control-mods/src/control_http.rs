@@ -97,6 +97,8 @@ pub struct ControlHttpConfig {
     #[serde(default)]
     pub control_advertise_url: Option<String>,
     #[serde(default)]
+    pub draft_attachments_dir: Option<String>,
+    #[serde(default)]
     pub update: UpdateCoordinatorConfig,
 }
 
@@ -117,6 +119,7 @@ impl Default for ControlHttpConfig {
             admin_api_token: String::new(),
             cluster_token: String::new(),
             control_advertise_url: None,
+            draft_attachments_dir: None,
             update: UpdateCoordinatorConfig::default(),
         }
     }
@@ -333,6 +336,29 @@ impl Module for ControlHttpModule {
         }
         let update_coord = self.update_coord.clone();
 
+        let draft_attachments_dir = self
+            .config
+            .draft_attachments_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                git_handle
+                    .acquire()
+                    .ok()
+                    .and_then(|gl| gl.repos_dir().parent().map(|p| p.join("draft-attachments")))
+                    .unwrap_or_else(|| std::path::PathBuf::from("./data/draft-attachments"))
+            });
+        std::fs::create_dir_all(&draft_attachments_dir).map_err(|e| {
+            FrameworkError::InvalidConfig(format!("create draft_attachments_dir failed: {e}"))
+        })?;
+        if let Ok(lease) = repo_handle.acquire()
+            && let Err(err) = lease.reset_stale_running_draft_triages().await
+        {
+            tracing::warn!(error = %err, "failed to reset stale running draft triages on startup");
+        }
+
         let state = HttpState {
             repo_handle: repo_handle.clone(),
             git_handle,
@@ -343,6 +369,9 @@ impl Module for ControlHttpModule {
             control_advertise_url: self.config.control_advertise_url.clone(),
             admin_api_token: self.config.admin_api_token.trim().to_string(),
             cluster_token: self.config.cluster_token.trim().to_string(),
+            draft_attachments_dir,
+            dispatching_drafts: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
+            ingest_inflight: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             int_http: reqwest::Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(10))
@@ -426,17 +455,20 @@ fn strip_cr(input: &[u8]) -> Vec<u8> {
 }
 
 #[derive(Clone)]
-struct HttpState {
-    repo_handle: ServiceHandle<TaskFlowRepo>,
-    git_handle: ServiceHandle<BuiltinGitService>,
-    external: ExternalEventHub,
+pub(crate) struct HttpState {
+    pub(crate) repo_handle: ServiceHandle<TaskFlowRepo>,
+    pub(crate) git_handle: ServiceHandle<BuiltinGitService>,
+    pub(crate) external: ExternalEventHub,
     runtime_health: RuntimeHealthSlot,
     update_coord: Arc<UpdateCoordinator>,
     local_health_url: String,
     control_advertise_url: Option<String>,
-    admin_api_token: String,
-    cluster_token: String,
-    int_http: reqwest::Client,
+    pub(crate) admin_api_token: String,
+    pub(crate) cluster_token: String,
+    pub(crate) draft_attachments_dir: std::path::PathBuf,
+    pub(crate) dispatching_drafts: Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
+    pub(crate) ingest_inflight: Arc<tokio::sync::Mutex<std::collections::HashMap<String, usize>>>,
+    pub(crate) int_http: reqwest::Client,
     stream_http: reqwest::Client,
 }
 
@@ -667,11 +699,12 @@ fn build_router(state: HttpState) -> Router {
             "/internal/v1/workspaces/{ws_id}/proposals",
             post(post_submit_proposals),
         )
+        .merge(crate::draft_http::draft_routes())
         .merge(git_routes)
         .with_state(state)
 }
 
-struct AppHttpError(TaskFlowError);
+pub(crate) struct AppHttpError(pub(crate) TaskFlowError);
 
 impl From<TaskFlowError> for AppHttpError {
     fn from(value: TaskFlowError) -> Self {
@@ -692,7 +725,7 @@ impl IntoResponse for AppHttpError {
     }
 }
 
-fn check_admin_auth(s: &HttpState, headers: &HeaderMap) -> Result<(), AppHttpError> {
+pub(crate) fn check_admin_auth(s: &HttpState, headers: &HeaderMap) -> Result<(), AppHttpError> {
     if s.admin_api_token.is_empty() {
         return Ok(());
     }
@@ -2583,7 +2616,7 @@ async fn sync_workspace_files_to_node(
     Ok(parsed)
 }
 
-async fn commit_and_maybe_dispatch_workspace_files(
+pub(crate) async fn commit_and_maybe_dispatch_workspace_files(
     s: &HttpState,
     ws_id: &str,
     ops: Vec<WorkspaceFileOp>,
@@ -3310,6 +3343,14 @@ async fn post_submit_workspace_turn(
     Json(req): Json<SubmitWorkspaceTurnRequest>,
 ) -> Result<Json<SubmitWorkspaceTurnResponse>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
+    submit_workspace_turn_inner(&s, ws_id, req).await.map(Json)
+}
+
+pub(crate) async fn submit_workspace_turn_inner(
+    s: &HttpState,
+    ws_id: String,
+    req: SubmitWorkspaceTurnRequest,
+) -> Result<SubmitWorkspaceTurnResponse, AppHttpError> {
     let prompt_trimmed = req.prompt.trim().to_string();
     if prompt_trimmed.is_empty() {
         return Err(TaskFlowError::InvalidRequest("prompt cannot be empty".into()).into());
@@ -3507,14 +3548,14 @@ async fn post_submit_workspace_turn(
             updated_ws.current_epoch
         };
 
-        return Ok(Json(SubmitWorkspaceTurnResponse {
+        return Ok(SubmitWorkspaceTurnResponse {
             workspace_id: ws_id,
             task_id: task.task_id,
             item_id: updated_item.item_id,
             session_key,
             dispatched_action: "START_OR_RESUME".to_string(),
             epoch,
-        }));
+        });
     }
 
     if reused_idle {
@@ -3593,40 +3634,40 @@ async fn post_submit_workspace_turn(
 
         match input_res {
             Ok(_) => {
-                return Ok(Json(SubmitWorkspaceTurnResponse {
+                return Ok(SubmitWorkspaceTurnResponse {
                     workspace_id: ws_id,
                     task_id: task.task_id,
                     item_id: updated_item.item_id,
                     session_key,
                     dispatched_action: "SEND_TURN".to_string(),
                     epoch: ws.current_epoch,
-                }));
+                });
             }
             Err(AppHttpError(TaskFlowError::Conflict(_)))
             | Err(AppHttpError(TaskFlowError::NotFound(_))) => {
                 // Handled below via execute fallback.
-                fallback_execute_acp_turn(&s, &lease, &ws, &task, &updated_item).await?;
-                return Ok(Json(SubmitWorkspaceTurnResponse {
+                fallback_execute_acp_turn(s, &lease, &ws, &task, &updated_item).await?;
+                return Ok(SubmitWorkspaceTurnResponse {
                     workspace_id: ws_id,
                     task_id: task.task_id,
                     item_id: updated_item.item_id,
                     session_key,
                     dispatched_action: "SEND_TURN".to_string(),
                     epoch: ws.current_epoch,
-                }));
+                });
             }
             Err(AppHttpError(TaskFlowError::EpochFenced(ref msg)))
                 if msg.contains("no active") || msg.contains("not hosted") =>
             {
-                fallback_execute_acp_turn(&s, &lease, &ws, &task, &updated_item).await?;
-                return Ok(Json(SubmitWorkspaceTurnResponse {
+                fallback_execute_acp_turn(s, &lease, &ws, &task, &updated_item).await?;
+                return Ok(SubmitWorkspaceTurnResponse {
                     workspace_id: ws_id,
                     task_id: task.task_id,
                     item_id: updated_item.item_id,
                     session_key,
                     dispatched_action: "SEND_TURN".to_string(),
                     epoch: ws.current_epoch,
-                }));
+                });
             }
             Err(e) => return Err(e),
         }
@@ -3650,14 +3691,14 @@ async fn post_submit_workspace_turn(
     let reply = h.wait(Duration::from_secs(35)).await.map_err(map_hub_err)?;
     let _: Value = decode_reply(reply)?;
 
-    Ok(Json(SubmitWorkspaceTurnResponse {
+    Ok(SubmitWorkspaceTurnResponse {
         workspace_id: ws_id,
         task_id: task.task_id,
         item_id: item.item_id,
         session_key,
         dispatched_action: "DISPATCH_ITEM".to_string(),
         epoch: ws.current_epoch,
-    }))
+    })
 }
 
 async fn fallback_execute_acp_turn(
@@ -3909,6 +3950,34 @@ async fn list_task_items(
     Ok(Json(lease.list_task_items(&task_id).await?))
 }
 
+pub(crate) fn notify_task_item_created(s: &HttpState, ws: &Workspace) {
+    let ws_id = ws.workspace_id.clone();
+    if ws.status == WorkspaceStatus::Unbound {
+        let _ = s.external.publish(
+            WORKSPACE_SCHEDULABLE,
+            Destination::Broadcast,
+            WorkspaceSchedulableEvent {
+                workspace_id: ws_id,
+            },
+            MessageOptions::default(),
+            PublishPolicy::DropNewest,
+        );
+    } else if ws.status == WorkspaceStatus::Idle {
+        let _ = s.external.command(
+            CONTROL_WORKSPACES_DISPATCH_NEXT,
+            Destination::Component(ComponentRef::module("state-ledger")),
+            WorkspaceDispatchNextMsg {
+                workspace_id: ws_id.clone(),
+                preferred_item_id: None,
+            },
+            MessageOptions {
+                lane_key: Some(ws_id),
+                ..Default::default()
+            },
+        );
+    }
+}
+
 async fn create_task_item(
     State(s): State<HttpState>,
     headers: HeaderMap,
@@ -3926,30 +3995,7 @@ async fn create_task_item(
         (item, ws)
     };
     if let Some(ws) = ws {
-        if ws.status == WorkspaceStatus::Unbound {
-            let _ = s.external.publish(
-                WORKSPACE_SCHEDULABLE,
-                Destination::Broadcast,
-                WorkspaceSchedulableEvent {
-                    workspace_id: ws_id,
-                },
-                MessageOptions::default(),
-                PublishPolicy::DropNewest,
-            );
-        } else if ws.status == WorkspaceStatus::Idle {
-            let _ = s.external.command(
-                CONTROL_WORKSPACES_DISPATCH_NEXT,
-                Destination::Component(ComponentRef::module("state-ledger")),
-                WorkspaceDispatchNextMsg {
-                    workspace_id: ws_id.clone(),
-                    preferred_item_id: None,
-                },
-                MessageOptions {
-                    lane_key: Some(ws_id),
-                    ..Default::default()
-                },
-            );
-        }
+        notify_task_item_created(&s, &ws);
     }
     Ok((StatusCode::CREATED, Json(item)))
 }

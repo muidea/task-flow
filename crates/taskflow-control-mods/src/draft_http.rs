@@ -1,0 +1,2052 @@
+use crate::{
+    builtin_git::WorkspaceFileOp,
+    control_http::{
+        AppHttpError, HttpState, check_admin_auth, commit_and_maybe_dispatch_workspace_files,
+        notify_task_item_created, submit_workspace_turn_inner,
+    },
+    draft_triage::{execute_draft_triage, test_triage_settings},
+};
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::Response,
+    routing::{get, patch, post},
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use serde::Deserialize;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path as FsPath,
+    sync::Arc,
+};
+use taskflow_proto::{
+    AttachmentHandoverStatus, CreateDraftIngestTokenRequest, CreateDraftIngestTokenResponse,
+    CreateDraftRequest, CreateTaskItemRequest, CreateWorkTaskRequest, DispatchDraftRequest,
+    DispatchDraftResponse, DraftAttachment, DraftDispatchMode, DraftDomain, DraftEntry, DraftKind,
+    DraftListQuery, DraftListResponse, DraftSource, DraftStatus, DraftTriageSettings,
+    ExecutionDriverMode, GitRepoSource, IngestDraftRequest, IngestDraftResponse,
+    MergeDraftsRequest, PatchDraftIngestTokenRequest, PatchDraftRequest, RetriageDraftRequest,
+    SubmitWorkspaceTurnRequest, TaskFlowError, TaskFlowResult, TaskPriority,
+    TestDraftTriageSettingsResponse, UpdateDraftTriageSettingsRequest, WorkspaceStatus,
+    build_content_disposition_attachment, sanitize_attachment_filename,
+};
+use taskflow_storage::{
+    AttachmentHandoverUpdate, CreateDraftRecord, DraftDispatchRecord, MAX_DRAFT_ATTACHMENTS_COUNT,
+    MAX_DRAFT_ATTACHMENTS_TOTAL_BYTES_U64, MAX_DRAFT_RAW_CONTENT_BYTES, NewDraftAttachmentRecord,
+};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+const MAX_DRAFT_ATTACHMENTS_TOTAL_BYTES: usize = MAX_DRAFT_ATTACHMENTS_TOTAL_BYTES_U64 as usize;
+const MAX_DRAFT_BODY_LIMIT: usize = 64 * 1024 * 1024;
+const MAX_INGEST_INFLIGHT_PER_TOKEN: usize = 4;
+
+pub(crate) fn draft_routes() -> Router<HttpState> {
+    Router::new()
+        .route(
+            "/api/v1/drafts",
+            get(list_drafts)
+                .post(create_draft)
+                .layer(DefaultBodyLimit::max(MAX_DRAFT_BODY_LIMIT)),
+        )
+        .route(
+            "/api/v1/drafts/triage-settings",
+            get(get_triage_settings).put(put_triage_settings),
+        )
+        .route(
+            "/api/v1/drafts/triage-settings/test",
+            post(post_test_triage),
+        )
+        .route(
+            "/api/v1/drafts/ingest-tokens",
+            get(list_ingest_tokens).post(create_ingest_token),
+        )
+        .route(
+            "/api/v1/drafts/ingest-tokens/{token_id}",
+            patch(patch_ingest_token).delete(delete_ingest_token),
+        )
+        .route(
+            "/api/v1/drafts/ingest-tokens/{token_id}/rotate",
+            post(rotate_ingest_token),
+        )
+        .route("/api/v1/drafts/merge", post(merge_drafts))
+        .route(
+            "/api/v1/drafts/{draft_id}",
+            get(get_draft).patch(patch_draft).delete(delete_draft),
+        )
+        .route("/api/v1/drafts/{draft_id}/triage", post(retriage_draft))
+        .route("/api/v1/drafts/{draft_id}/dispatch", post(dispatch_draft))
+        .route(
+            "/api/v1/drafts/{draft_id}/attachments",
+            post(upload_draft_attachments).layer(DefaultBodyLimit::max(MAX_DRAFT_BODY_LIMIT)),
+        )
+        .route(
+            "/api/v1/drafts/{draft_id}/attachments/{att_id}",
+            get(download_or_preview_attachment).delete(delete_draft_attachment),
+        )
+        .route(
+            "/api/v1/ingest/drafts",
+            post(ingest_external_draft).layer(DefaultBodyLimit::max(MAX_DRAFT_BODY_LIMIT)),
+        )
+}
+
+struct DispatchDraftGuard {
+    set: Arc<Mutex<HashSet<String>>>,
+    draft_id: String,
+}
+
+impl DispatchDraftGuard {
+    async fn acquire(set: Arc<Mutex<HashSet<String>>>, draft_id: &str) -> TaskFlowResult<Self> {
+        let mut g = set.lock().await;
+        if !g.insert(draft_id.to_string()) {
+            return Err(TaskFlowError::Conflict(format!(
+                "draft '{draft_id}' dispatch is already in progress"
+            )));
+        }
+        drop(g);
+        Ok(Self {
+            set,
+            draft_id: draft_id.to_string(),
+        })
+    }
+}
+
+impl Drop for DispatchDraftGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.set.try_lock() {
+            g.remove(&self.draft_id);
+        } else {
+            let set = self.set.clone();
+            let draft_id = self.draft_id.clone();
+            tokio::spawn(async move {
+                set.lock().await.remove(&draft_id);
+            });
+        }
+    }
+}
+
+struct IngestInflightGuard {
+    map: Arc<Mutex<HashMap<String, usize>>>,
+    token_id: String,
+}
+
+impl IngestInflightGuard {
+    async fn acquire(
+        map: Arc<Mutex<HashMap<String, usize>>>,
+        token_id: &str,
+    ) -> TaskFlowResult<Self> {
+        let mut g = map.lock().await;
+        let cur = g.get(token_id).copied().unwrap_or(0);
+        if cur >= MAX_INGEST_INFLIGHT_PER_TOKEN {
+            return Err(TaskFlowError::Conflict(format!(
+                "too many concurrent ingest requests for token '{token_id}'"
+            )));
+        }
+        g.insert(token_id.to_string(), cur + 1);
+        drop(g);
+        Ok(Self {
+            map,
+            token_id: token_id.to_string(),
+        })
+    }
+}
+
+impl Drop for IngestInflightGuard {
+    fn drop(&mut self) {
+        let decrement = |g: &mut HashMap<String, usize>, id: &str| {
+            if let Some(v) = g.get_mut(id) {
+                if *v <= 1 {
+                    g.remove(id);
+                } else {
+                    *v -= 1;
+                }
+            }
+        };
+        if let Ok(mut g) = self.map.try_lock() {
+            decrement(&mut g, &self.token_id);
+        } else {
+            let map = self.map.clone();
+            let token_id = self.token_id.clone();
+            tokio::spawn(async move {
+                let mut g = map.lock().await;
+                if let Some(v) = g.get_mut(&token_id) {
+                    if *v <= 1 {
+                        g.remove(&token_id);
+                    } else {
+                        *v -= 1;
+                    }
+                }
+            });
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ParsedMultipartForm {
+    fields: HashMap<String, String>,
+    files: Vec<MultipartFilePart>,
+}
+
+#[derive(Debug, Clone)]
+struct MultipartFilePart {
+    filename: String,
+    content_type: String,
+    data: Vec<u8>,
+}
+
+fn find_subslice(hay: &[u8], needle: &[u8], start: usize) -> Option<usize> {
+    if needle.is_empty() || start + needle.len() > hay.len() {
+        return None;
+    }
+    hay[start..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|pos| start + pos)
+}
+
+fn split_header_params_unquoted(input: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = input.as_bytes();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+        } else if b == b'"' {
+            in_quotes = true;
+        } else if b == b';' {
+            parts.push(&input[start..i]);
+            start = i + 1;
+        }
+    }
+    parts.push(&input[start..]);
+    parts
+}
+
+fn unquote_param_value(raw: &str) -> String {
+    let t = raw.trim();
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        let inner = &t[1..t.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\'
+                && let Some(next) = chars.next()
+            {
+                out.push(next);
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else {
+        t.to_string()
+    }
+}
+
+fn decode_rfc5987_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let encoded = if let Some((_, rest)) = trimmed.split_once("''") {
+        rest
+    } else {
+        trimmed
+    };
+    let mut bytes = Vec::with_capacity(encoded.len());
+    let b = encoded.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Ok(hex) = std::str::from_utf8(&b[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            bytes.push(val);
+            i += 3;
+            continue;
+        }
+        bytes.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn extract_multipart_boundary(content_type: &str) -> Option<String> {
+    for param in split_header_params_unquoted(content_type)
+        .into_iter()
+        .skip(1)
+    {
+        let p = param.trim();
+        if let Some((k, v)) = p.split_once('=')
+            && k.trim().eq_ignore_ascii_case("boundary")
+        {
+            let cleaned = unquote_param_value(v).trim().to_string();
+            if !cleaned.is_empty() && cleaned.len() <= 128 {
+                return Some(cleaned);
+            }
+        }
+    }
+    None
+}
+
+fn parse_disposition_params(header_val: &str) -> (Option<String>, Option<String>, bool) {
+    let mut field_name = None;
+    let mut filename = None;
+    let mut filename_ext = None;
+    let mut had_filename = false;
+
+    for part in split_header_params_unquoted(header_val).into_iter().skip(1) {
+        let p = part.trim();
+        if let Some((k, v)) = p.split_once('=') {
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("name") {
+                field_name = Some(unquote_param_value(v));
+            } else if key.eq_ignore_ascii_case("filename") {
+                had_filename = true;
+                filename = Some(unquote_param_value(v));
+            } else if key.eq_ignore_ascii_case("filename*") {
+                had_filename = true;
+                if let Some(decoded) = decode_rfc5987_value(v) {
+                    filename_ext = Some(decoded);
+                }
+            }
+        }
+    }
+
+    let chosen_filename = filename_ext
+        .filter(|s| !s.is_empty())
+        .or_else(|| filename.filter(|s| !s.is_empty()));
+    (field_name, chosen_filename, had_filename)
+}
+
+/// Find the next valid RFC 7578 boundary delimiter match at or after `from`.
+/// Returns `(delim_start_index, preceding_newline_len)`.
+fn find_valid_boundary(
+    body: &[u8],
+    delimiter: &[u8],
+    from: usize,
+    is_first: bool,
+) -> Option<(usize, usize)> {
+    let mut cursor = from;
+    while let Some(pos) = find_subslice(body, delimiter, cursor) {
+        let pre_len = if is_first && pos == 0 {
+            0usize
+        } else if pos >= 2 && &body[pos - 2..pos] == b"\r\n" {
+            2usize
+        } else if pos >= 1 && body[pos - 1] == b'\n' {
+            1usize
+        } else {
+            cursor = pos + 1;
+            continue;
+        };
+
+        let mut after = pos + delimiter.len();
+        if body[after..].starts_with(b"--") {
+            return Some((pos, pre_len));
+        }
+        while after < body.len() && matches!(body[after], b' ' | b'\t') {
+            after += 1;
+        }
+        if body[after..].starts_with(b"\r\n") || body[after..].starts_with(b"\n") {
+            return Some((pos, pre_len));
+        }
+        cursor = pos + 1;
+    }
+    None
+}
+
+/// Pure-Rust RFC 7578 `multipart/form-data` parser requiring zero extra crate dependencies.
+fn parse_multipart_form_data(
+    content_type: &str,
+    body: &[u8],
+) -> TaskFlowResult<ParsedMultipartForm> {
+    let boundary = extract_multipart_boundary(content_type).ok_or_else(|| {
+        TaskFlowError::InvalidRequest("missing multipart boundary in Content-Type".into())
+    })?;
+    let delimiter = format!("--{boundary}").into_bytes();
+    let mut form = ParsedMultipartForm::default();
+
+    let (mut pos, _) = find_valid_boundary(body, &delimiter, 0, true).ok_or_else(|| {
+        TaskFlowError::InvalidRequest("invalid multipart payload: boundary not found".into())
+    })?;
+
+    loop {
+        let after_delim = pos + delimiter.len();
+        if body[after_delim..].starts_with(b"--") {
+            break;
+        }
+        let mut line_scan = after_delim;
+        while line_scan < body.len() && matches!(body[line_scan], b' ' | b'\t') {
+            line_scan += 1;
+        }
+        let part_start = if body[line_scan..].starts_with(b"\r\n") {
+            line_scan + 2
+        } else if body[line_scan..].starts_with(b"\n") {
+            line_scan + 1
+        } else {
+            return Err(TaskFlowError::InvalidRequest(
+                "malformed multipart part separator".into(),
+            ));
+        };
+
+        let (next_delim, pre_nl_len) = find_valid_boundary(body, &delimiter, part_start, false)
+            .ok_or_else(|| TaskFlowError::InvalidRequest("unterminated multipart body".into()))?;
+        let part_end = next_delim.saturating_sub(pre_nl_len);
+        if part_end < part_start {
+            return Err(TaskFlowError::InvalidRequest(
+                "malformed multipart part boundary".into(),
+            ));
+        }
+        let raw_part = &body[part_start..part_end];
+
+        let crlf_sep = find_subslice(raw_part, b"\r\n\r\n", 0).map(|i| (i, 4usize));
+        let lf_sep = find_subslice(raw_part, b"\n\n", 0).map(|i| (i, 2usize));
+        let (sep, sep_len) = match (crlf_sep, lf_sep) {
+            (Some(a), Some(b)) => {
+                if a.0 <= b.0 {
+                    a
+                } else {
+                    b
+                }
+            }
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => {
+                return Err(TaskFlowError::InvalidRequest(
+                    "malformed multipart headers".into(),
+                ));
+            }
+        };
+        let hdr_bytes = &raw_part[..sep];
+        let data_bytes = &raw_part[sep + sep_len..];
+
+        let hdr_text = std::str::from_utf8(hdr_bytes).map_err(|_| {
+            TaskFlowError::InvalidRequest("multipart headers are not valid UTF-8".into())
+        })?;
+        let mut field_name: Option<String> = None;
+        let mut filename: Option<String> = None;
+        let mut had_filename = false;
+        let mut part_ct = "application/octet-stream".to_string();
+
+        for line in hdr_text.lines() {
+            let line = line.trim_end_matches('\r');
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-disposition") {
+                    let (n, f, hf) = parse_disposition_params(v);
+                    field_name = n;
+                    filename = f;
+                    had_filename = hf;
+                } else if k.trim().eq_ignore_ascii_case("content-type") {
+                    let ct = v.trim();
+                    if !ct.is_empty() {
+                        part_ct = ct.to_string();
+                    }
+                }
+            }
+        }
+
+        if had_filename {
+            if let Some(fname) = filename {
+                if form.files.len() >= MAX_DRAFT_ATTACHMENTS_COUNT {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "too many multipart attachments (max {MAX_DRAFT_ATTACHMENTS_COUNT})"
+                    )));
+                }
+                form.files.push(MultipartFilePart {
+                    filename: sanitize_attachment_filename(&fname),
+                    content_type: part_ct,
+                    data: data_bytes.to_vec(),
+                });
+            } else if !data_bytes.is_empty() {
+                if form.files.len() >= MAX_DRAFT_ATTACHMENTS_COUNT {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "too many multipart attachments (max {MAX_DRAFT_ATTACHMENTS_COUNT})"
+                    )));
+                }
+                form.files.push(MultipartFilePart {
+                    filename: "attachment.bin".to_string(),
+                    content_type: part_ct,
+                    data: data_bytes.to_vec(),
+                });
+            }
+        } else if let Some(name) = field_name {
+            let text = String::from_utf8_lossy(data_bytes).into_owned();
+            form.fields.insert(name, text);
+        }
+
+        pos = next_delim;
+    }
+
+    Ok(form)
+}
+
+fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    let d = h.finalize();
+    d.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn is_valid_mime_token(mime_base: &str) -> bool {
+    let Some((major, minor)) = mime_base.split_once('/') else {
+        return false;
+    };
+    let valid_part = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 64
+            && s.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-'
+                    )
+            })
+    };
+    valid_part(major) && valid_part(minor) && HeaderValue::from_str(mime_base).is_ok()
+}
+
+fn is_active_dangerous_mime(mime_base: &str) -> bool {
+    matches!(
+        mime_base,
+        "text/html"
+            | "application/xhtml+xml"
+            | "image/svg+xml"
+            | "text/xml"
+            | "application/xml"
+            | "text/javascript"
+            | "application/javascript"
+    )
+}
+
+fn infer_safe_mime_type(provided: &str, filename: &str) -> String {
+    let clean = provided
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !clean.is_empty() && clean != "application/octet-stream" && is_valid_mime_token(&clean) {
+        if is_active_dangerous_mime(&clean) {
+            return "application/octet-stream".to_string();
+        }
+        return clean;
+    }
+    let ext = FsPath::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "txt" | "log" | "md" => "text/plain; charset=utf-8",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        _ => "application/octet-stream",
+    }
+    .to_string()
+}
+
+fn validate_raw_content_bounds(raw_content: &str) -> TaskFlowResult<()> {
+    if raw_content.len() > MAX_DRAFT_RAW_CONTENT_BYTES {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "draft raw_content exceeds {} KiB limit",
+            MAX_DRAFT_RAW_CONTENT_BYTES / 1024
+        )));
+    }
+    Ok(())
+}
+
+fn prevalidate_uploaded_attachments(
+    existing_count: usize,
+    existing_total_bytes: usize,
+    files: &[MultipartFilePart],
+) -> TaskFlowResult<()> {
+    if existing_count.saturating_add(files.len()) > MAX_DRAFT_ATTACHMENTS_COUNT {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "draft exceeds maximum {MAX_DRAFT_ATTACHMENTS_COUNT} attachments"
+        )));
+    }
+    let mut running_total = existing_total_bytes;
+    for f in files {
+        if f.data.len() > MAX_ATTACHMENT_BYTES {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "attachment '{}' exceeds {} MiB limit",
+                f.filename,
+                MAX_ATTACHMENT_BYTES / (1024 * 1024)
+            )));
+        }
+        running_total = running_total.saturating_add(f.data.len());
+        if running_total > MAX_DRAFT_ATTACHMENTS_TOTAL_BYTES {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "draft total attachments exceed {} MiB limit",
+                MAX_DRAFT_ATTACHMENTS_TOTAL_BYTES / (1024 * 1024)
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn store_attachment_bytes_on_disk(
+    base_dir: &FsPath,
+    draft_id: &str,
+    attachment_id: &str,
+    bytes: &[u8],
+) -> TaskFlowResult<String> {
+    let clean_draft = sanitize_attachment_filename(draft_id);
+    let clean_att = sanitize_attachment_filename(attachment_id);
+    let rel = format!("{clean_draft}/{clean_att}");
+    let draft_dir = base_dir.join(&clean_draft);
+    std::fs::create_dir_all(&draft_dir)
+        .map_err(|e| TaskFlowError::Internal(format!("create draft attachment dir failed: {e}")))?;
+    let target = draft_dir.join(&clean_att);
+    std::fs::write(&target, bytes)
+        .map_err(|e| TaskFlowError::Internal(format!("write draft attachment failed: {e}")))?;
+    Ok(rel)
+}
+
+fn remove_local_attachments(base_dir: &FsPath, rel_paths: &[String]) {
+    let mut dirs = HashSet::new();
+    for rel in rel_paths {
+        let p = base_dir.join(rel);
+        let _ = std::fs::remove_file(&p);
+        if let Some(parent) = p.parent() {
+            dirs.insert(parent.to_path_buf());
+        }
+    }
+    for dir in dirs {
+        if dir != base_dir {
+            let _ = std::fs::remove_dir(&dir);
+        }
+    }
+}
+
+fn stage_copied_attachments(base_dir: &FsPath, pairs: &[(String, String)]) -> TaskFlowResult<()> {
+    let mut created_dsts: Vec<String> = Vec::with_capacity(pairs.len());
+    for (src_rel, dst_rel) in pairs {
+        let src = base_dir.join(src_rel);
+        if !src.exists() {
+            remove_local_attachments(base_dir, &created_dsts);
+            return Err(TaskFlowError::Internal(format!(
+                "source draft attachment file '{src_rel}' is missing on disk"
+            )));
+        }
+        let dst = base_dir.join(dst_rel);
+        if let Some(parent) = dst.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            remove_local_attachments(base_dir, &created_dsts);
+            return Err(TaskFlowError::Internal(format!(
+                "create merged attachment dir failed: {e}"
+            )));
+        }
+        if let Err(e) = std::fs::copy(&src, &dst) {
+            remove_local_attachments(base_dir, &created_dsts);
+            return Err(TaskFlowError::Internal(format!(
+                "copy merged attachment failed: {e}"
+            )));
+        }
+        created_dsts.push(dst_rel.clone());
+    }
+    Ok(())
+}
+
+async fn save_uploaded_attachments(
+    s: &HttpState,
+    draft_id: &str,
+    existing_count: usize,
+    existing_total_bytes: usize,
+    files: Vec<MultipartFilePart>,
+) -> TaskFlowResult<Vec<DraftAttachment>> {
+    prevalidate_uploaded_attachments(existing_count, existing_total_bytes, &files)?;
+
+    let mut saved: Vec<DraftAttachment> = Vec::with_capacity(files.len());
+    let mut written_rels: Vec<String> = Vec::with_capacity(files.len());
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+
+    for f in files {
+        let att_id = format!(
+            "ATT-{}",
+            Uuid::new_v4().simple().to_string()[..8].to_ascii_uppercase()
+        );
+        let safe_name = sanitize_attachment_filename(&f.filename);
+        let mime_type = infer_safe_mime_type(&f.content_type, &safe_name);
+        let sha256 = sha256_hex_bytes(&f.data);
+        let size_bytes = f.data.len() as u64;
+        let rel = match store_attachment_bytes_on_disk(
+            &s.draft_attachments_dir,
+            draft_id,
+            &att_id,
+            &f.data,
+        ) {
+            Ok(r) => {
+                written_rels.push(r.clone());
+                r
+            }
+            Err(e) => {
+                for old in &saved {
+                    let _ = lease
+                        .delete_draft_attachment(draft_id, &old.attachment_id)
+                        .await;
+                }
+                remove_local_attachments(&s.draft_attachments_dir, &written_rels);
+                return Err(e);
+            }
+        };
+        match lease
+            .add_draft_attachment(NewDraftAttachmentRecord {
+                attachment_id: Some(att_id),
+                draft_id: draft_id.to_string(),
+                original_filename: safe_name,
+                mime_type,
+                size_bytes,
+                sha256,
+                storage_rel_path: rel,
+            })
+            .await
+        {
+            Ok(att) => saved.push(att),
+            Err(e) => {
+                for old in &saved {
+                    let _ = lease
+                        .delete_draft_attachment(draft_id, &old.attachment_id)
+                        .await;
+                }
+                remove_local_attachments(&s.draft_attachments_dir, &written_rels);
+                return Err(e);
+            }
+        }
+    }
+    Ok(saved)
+}
+
+fn parse_tags_field(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.starts_with('[')
+        && let Ok(v) = serde_json::from_str::<Vec<String>>(trimmed)
+    {
+        return v;
+    }
+    trimmed
+        .split([',', '，'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn build_draft_handover_markdown(
+    draft: &DraftEntry,
+    handover_files: &[(String, String)],
+) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "# [{}] {}\n\n",
+        draft.draft_id,
+        draft.title.as_deref().unwrap_or("临时草案交接")
+    ));
+    out.push_str(&format!(
+        "- 来源: `{}`\n- 领域 / 类型: `{}` / `{}`\n- 优先级: `{}`\n",
+        draft.source.as_str(),
+        draft.domain.map(|d| d.as_str()).unwrap_or("WORK"),
+        draft.kind.map(|k| k.as_str()).unwrap_or("NOTE"),
+        draft.priority.map(|p| p.as_str()).unwrap_or("P2"),
+    ));
+    if !draft.tags.is_empty() {
+        out.push_str(&format!("- 标签: {}\n", draft.tags.join(", ")));
+    }
+    if let Some(ref ext) = draft.external_ref {
+        out.push_str(&format!("- 外部参考号: `{ext}`\n"));
+    }
+    out.push('\n');
+    if let Some(ref summary) = draft.organized_summary {
+        out.push_str("## 整理摘要\n\n");
+        out.push_str(summary);
+        out.push_str("\n\n");
+    }
+    if !draft.action_items.is_empty() {
+        out.push_str("## 行动项\n\n");
+        for item in &draft.action_items {
+            out.push_str(&format!("- [ ] {item}\n"));
+        }
+        out.push('\n');
+    }
+    if !handover_files.is_empty() {
+        out.push_str("## 交接附件清单\n\n");
+        for (orig, rel) in handover_files {
+            out.push_str(&format!("- `{orig}` -> `{rel}`\n"));
+        }
+        out.push('\n');
+    }
+    out.push_str("## 原始记录（只读留存）\n\n");
+    out.push_str(&draft.raw_content);
+    out.push('\n');
+    out
+}
+
+fn build_dispatched_prompt(
+    draft: &DraftEntry,
+    handover_rel_paths: &[String],
+    retained_filenames: &[String],
+) -> String {
+    let mut p = format!(
+        "【来自 L0 临时草案 {} 的正式分派】\n标题：{}\n",
+        draft.draft_id,
+        draft.title.as_deref().unwrap_or("（未命名）")
+    );
+    if let Some(ref summary) = draft.organized_summary {
+        p.push_str(&format!("整理摘要：{summary}\n"));
+    }
+    if !draft.action_items.is_empty() {
+        p.push_str("建议行动项：\n");
+        for (i, item) in draft.action_items.iter().enumerate() {
+            p.push_str(&format!("{}. {item}\n", i + 1));
+        }
+    }
+    if !handover_rel_paths.is_empty() {
+        p.push_str("已交接工作区文件清单（相对工作区根目录）：\n");
+        for rel in handover_rel_paths {
+            p.push_str(&format!("- {rel}\n"));
+        }
+    } else if !retained_filenames.is_empty() {
+        p.push_str(
+            "注意：目标工作区为外部 Git 仓库，以下附件已保留在 Control 控制台供人工按需下载，工作区本地目录中不会自动生成：\n",
+        );
+        for name in retained_filenames {
+            p.push_str(&format!("- {name}\n"));
+        }
+    }
+    p.push_str(&format!("\n原始记录全文：\n{}", draft.raw_content));
+    p
+}
+
+// -----------------------------------------------------------------------------
+// Admin Draft APIs
+// -----------------------------------------------------------------------------
+
+async fn list_drafts(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Query(q): Query<DraftListQuery>,
+) -> Result<Json<DraftListResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(lease.list_drafts(&q).await?))
+}
+
+async fn get_draft(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(draft_id): Path<String>,
+) -> Result<Json<DraftEntry>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(lease.get_draft(&draft_id).await?))
+}
+
+async fn create_draft(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, Json<DraftEntry>), AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json");
+
+    let (record, files, auto_triage, workspace_hint) = if ct
+        .to_ascii_lowercase()
+        .starts_with("multipart/form-data")
+    {
+        let form = parse_multipart_form_data(ct, &body)?;
+        let req_meta: CreateDraftRequest = if let Some(meta_raw) = form.fields.get("metadata") {
+            serde_json::from_str(meta_raw)
+                .map_err(|e| TaskFlowError::InvalidRequest(format!("invalid metadata JSON: {e}")))?
+        } else {
+            CreateDraftRequest::default()
+        };
+        let raw_content = form
+            .fields
+            .get("raw_content")
+            .or_else(|| form.fields.get("content"))
+            .cloned()
+            .unwrap_or(req_meta.raw_content);
+        let title = form
+            .fields
+            .get("title")
+            .cloned()
+            .filter(|t| !t.trim().is_empty())
+            .or(req_meta.title);
+        let domain = form
+            .fields
+            .get("domain")
+            .and_then(|d| DraftDomain::parse(d))
+            .or(req_meta.domain);
+        let kind = form
+            .fields
+            .get("kind")
+            .and_then(|k| DraftKind::parse(k))
+            .or(req_meta.kind);
+        let priority = form
+            .fields
+            .get("priority")
+            .and_then(|p| TaskPriority::parse(&p.trim().to_ascii_uppercase()))
+            .or(req_meta.priority);
+        let tags = form
+            .fields
+            .get("tags")
+            .map(|t| parse_tags_field(t))
+            .or(req_meta.tags)
+            .unwrap_or_default();
+        let source = form
+            .fields
+            .get("source")
+            .and_then(|src| DraftSource::parse(src))
+            .or(req_meta.source)
+            .unwrap_or(DraftSource::WebQuick);
+        let auto_triage = form
+            .fields
+            .get("auto_triage")
+            .map(|v| v.trim() != "false" && v.trim() != "0")
+            .or(req_meta.auto_triage)
+            .unwrap_or(true);
+        let hint = form.fields.get("workspace_hint").cloned();
+
+        if raw_content.trim().is_empty() && form.files.is_empty() {
+            return Err(TaskFlowError::InvalidRequest(
+                "draft requires raw_content or at least one attachment".into(),
+            )
+            .into());
+        }
+        let rec = CreateDraftRecord {
+            draft_id: None,
+            raw_content: if raw_content.trim().is_empty() {
+                "（附件记录）".to_string()
+            } else {
+                raw_content
+            },
+            source,
+            source_token_id: None,
+            external_ref: None,
+            title,
+            domain,
+            kind,
+            tags,
+            priority,
+            initial_locked_fields: None,
+        };
+        (rec, form.files, auto_triage, hint)
+    } else {
+        let req: CreateDraftRequest = serde_json::from_slice(&body)
+            .map_err(|e| TaskFlowError::InvalidRequest(format!("invalid JSON body: {e}")))?;
+        if req.raw_content.trim().is_empty() {
+            return Err(TaskFlowError::InvalidRequest("raw_content cannot be empty".into()).into());
+        }
+        let rec = CreateDraftRecord {
+            draft_id: None,
+            raw_content: req.raw_content,
+            source: req.source.unwrap_or(DraftSource::WebQuick),
+            source_token_id: None,
+            external_ref: None,
+            title: req.title,
+            domain: req.domain,
+            kind: req.kind,
+            tags: req.tags.unwrap_or_default(),
+            priority: req.priority,
+            initial_locked_fields: None,
+        };
+        (rec, Vec::new(), req.auto_triage.unwrap_or(true), None)
+    };
+
+    validate_raw_content_bounds(&record.raw_content)?;
+    prevalidate_uploaded_attachments(0, 0, &files)?;
+
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let mut created = lease.create_draft(record).await?;
+    if !files.is_empty() {
+        if let Err(err) = save_uploaded_attachments(&s, &created.draft_id, 0, 0, files).await {
+            let _ = lease.delete_draft(&created.draft_id).await;
+            return Err(err.into());
+        }
+        created = lease.get_draft(&created.draft_id).await?;
+    }
+    if auto_triage {
+        created = execute_draft_triage(
+            &lease,
+            &s.int_http,
+            &s.cluster_token,
+            &created.draft_id,
+            workspace_hint.as_deref(),
+            false,
+        )
+        .await?;
+    }
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn patch_draft(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(draft_id): Path<String>,
+    Json(req): Json<PatchDraftRequest>,
+) -> Result<Json<DraftEntry>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(lease.patch_draft(&draft_id, req).await?))
+}
+
+async fn delete_draft(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(draft_id): Path<String>,
+) -> Result<StatusCode, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let rel_paths = lease.delete_draft(&draft_id).await?;
+    remove_local_attachments(&s.draft_attachments_dir, &rel_paths);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn retriage_draft(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(draft_id): Path<String>,
+    req_opt: Option<Json<RetriageDraftRequest>>,
+) -> Result<Json<DraftEntry>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let force_overwrite = req_opt.map(|r| r.force_overwrite).unwrap_or(false);
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let updated = execute_draft_triage(
+        &lease,
+        &s.int_http,
+        &s.cluster_token,
+        &draft_id,
+        None,
+        force_overwrite,
+    )
+    .await?;
+    Ok(Json(updated))
+}
+
+async fn upload_draft_attachments(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(draft_id): Path<String>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<Vec<DraftAttachment>>), AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let existing = lease.get_draft(&draft_id).await?;
+    if matches!(
+        existing.status,
+        DraftStatus::Dispatched | DraftStatus::Merged
+    ) {
+        return Err(TaskFlowError::Conflict(format!(
+            "draft '{draft_id}' is already {} and cannot accept attachments",
+            existing.status.as_str()
+        ))
+        .into());
+    }
+    let existing_count = existing.attachments.len();
+    let existing_total: usize = existing
+        .attachments
+        .iter()
+        .map(|a| a.size_bytes as usize)
+        .sum();
+
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let files = if ct.to_ascii_lowercase().starts_with("multipart/form-data") {
+        parse_multipart_form_data(ct, &body)?.files
+    } else {
+        #[derive(Deserialize)]
+        struct JsonAttUpload {
+            attachments: Vec<taskflow_proto::IngestAttachmentPayload>,
+        }
+        let parsed: JsonAttUpload = serde_json::from_slice(&body).map_err(|e| {
+            TaskFlowError::InvalidRequest(format!("expected multipart or JSON attachments: {e}"))
+        })?;
+        if existing_count.saturating_add(parsed.attachments.len()) > MAX_DRAFT_ATTACHMENTS_COUNT {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "draft exceeds maximum {MAX_DRAFT_ATTACHMENTS_COUNT} attachments"
+            ))
+            .into());
+        }
+        let mut list = Vec::with_capacity(parsed.attachments.len());
+        for a in parsed.attachments {
+            let bytes = BASE64.decode(a.content_base64.trim()).map_err(|e| {
+                TaskFlowError::InvalidRequest(format!(
+                    "invalid base64 attachment '{}': {e}",
+                    a.filename
+                ))
+            })?;
+            list.push(MultipartFilePart {
+                filename: sanitize_attachment_filename(&a.filename),
+                content_type: a.mime_type,
+                data: bytes,
+            });
+        }
+        list
+    };
+    if files.is_empty() {
+        return Err(TaskFlowError::InvalidRequest("no attachment files uploaded".into()).into());
+    }
+    let saved =
+        save_uploaded_attachments(&s, &draft_id, existing_count, existing_total, files).await?;
+    Ok((StatusCode::CREATED, Json(saved)))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AttachmentPreviewQuery {
+    #[serde(default)]
+    inline: Option<bool>,
+}
+
+async fn download_or_preview_attachment(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path((draft_id, att_id)): Path<(String, String)>,
+    Query(q): Query<AttachmentPreviewQuery>,
+) -> Result<Response, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let (att, maybe_rel) = lease
+        .get_draft_attachment_with_path(&draft_id, &att_id)
+        .await?;
+
+    let bytes: Vec<u8> = if att.handover_status == AttachmentHandoverStatus::HandedOver {
+        let ws_id = att.handover_workspace_id.as_deref().ok_or_else(|| {
+            TaskFlowError::Internal("handed-over attachment missing workspace_id".into())
+        })?;
+        let rel_path = att.handover_rel_path.as_deref().ok_or_else(|| {
+            TaskFlowError::Internal("handed-over attachment missing rel_path".into())
+        })?;
+        let commit_sha = match att.handover_commit_sha.clone() {
+            Some(c) if !c.trim().is_empty() => c,
+            _ => lease
+                .get_workspace(ws_id)
+                .await?
+                .head_commit_sha
+                .ok_or_else(|| TaskFlowError::NotFound("workspace has no commit yet".into()))?,
+        };
+        let gl = s
+            .git_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        gl.read_file_at_commit(ws_id, &commit_sha, rel_path)
+            .await?
+            .ok_or_else(|| {
+                TaskFlowError::NotFound(format!(
+                    "handed-over attachment '{rel_path}' not found at commit {commit_sha}"
+                ))
+            })?
+    } else {
+        let rel = maybe_rel
+            .ok_or_else(|| TaskFlowError::NotFound("local draft attachment path missing".into()))?;
+        let path = s.draft_attachments_dir.join(rel);
+        std::fs::read(&path)
+            .map_err(|e| TaskFlowError::NotFound(format!("read draft attachment failed: {e}")))?
+    };
+
+    let safe_mime = infer_safe_mime_type(&att.mime_type, &att.original_filename);
+    let allow_inline = q.inline.unwrap_or(false)
+        && matches!(
+            safe_mime.as_str(),
+            "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+        );
+    let disposition = if allow_inline {
+        "inline".to_string()
+    } else {
+        build_content_disposition_attachment(&att.original_filename)
+    };
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, safe_mime)
+        .header(header::CONTENT_DISPOSITION, disposition)
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Content-Security-Policy", "default-src 'none'; sandbox")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(axum::body::Body::from(bytes))
+        .map_err(|e| {
+            TaskFlowError::Internal(format!("build attachment response failed: {e}")).into()
+        })
+}
+
+async fn delete_draft_attachment(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path((draft_id, att_id)): Path<(String, String)>,
+) -> Result<StatusCode, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    if let Some(rel) = lease.delete_draft_attachment(&draft_id, &att_id).await? {
+        remove_local_attachments(&s.draft_attachments_dir, &[rel]);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn merge_drafts(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Json(req): Json<MergeDraftsRequest>,
+) -> Result<(StatusCode, Json<DraftEntry>), AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let plan = lease.prepare_merge_drafts(&req).await?;
+    stage_copied_attachments(&s.draft_attachments_dir, &plan.copy_pairs)?;
+    let mut merged = match lease.commit_merge_drafts(&req, &plan).await {
+        Ok(m) => m,
+        Err(e) => {
+            let dsts: Vec<String> = plan.copy_pairs.iter().map(|(_, d)| d.clone()).collect();
+            remove_local_attachments(&s.draft_attachments_dir, &dsts);
+            return Err(e.into());
+        }
+    };
+    if req.auto_triage.unwrap_or(true) {
+        merged = execute_draft_triage(
+            &lease,
+            &s.int_http,
+            &s.cluster_token,
+            &merged.draft_id,
+            None,
+            false,
+        )
+        .await?;
+    }
+    Ok((StatusCode::CREATED, Json(merged)))
+}
+
+async fn dispatch_draft(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(draft_id): Path<String>,
+    Json(req): Json<DispatchDraftRequest>,
+) -> Result<Json<DispatchDraftResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let _dispatch_guard =
+        DispatchDraftGuard::acquire(s.dispatching_drafts.clone(), &draft_id).await?;
+
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let draft = lease.get_draft(&draft_id).await?;
+    if matches!(draft.status, DraftStatus::Dispatched | DraftStatus::Merged) {
+        return Err(TaskFlowError::Conflict(format!(
+            "draft '{draft_id}' is already {}",
+            draft.status.as_str()
+        ))
+        .into());
+    }
+
+    if req.mode == DraftDispatchMode::KeepNote {
+        let updated = lease
+            .patch_draft(
+                &draft_id,
+                PatchDraftRequest {
+                    status: Some(DraftStatus::Kept),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        return Ok(Json(DispatchDraftResponse {
+            draft: updated,
+            created_task_id: None,
+            created_item_id: None,
+            handover_dir: None,
+            handover_commit_sha: None,
+            node_sync_state: "KEPT_NOTE".to_string(),
+        }));
+    }
+
+    if req.mode == DraftDispatchMode::NewWorkspacePrefill {
+        return Ok(Json(DispatchDraftResponse {
+            draft,
+            created_task_id: None,
+            created_item_id: None,
+            handover_dir: None,
+            handover_commit_sha: None,
+            node_sync_state: "PREFILL_ONLY".to_string(),
+        }));
+    }
+
+    let ws_id = req.workspace_id.trim();
+    if ws_id.is_empty() {
+        return Err(
+            TaskFlowError::InvalidRequest("workspace_id is required for dispatch".into()).into(),
+        );
+    }
+    let ws = lease.get_workspace(ws_id).await?;
+    if ws.status == WorkspaceStatus::Migrating {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace '{}' is currently migrating; dispatch rejected",
+            ws.workspace_id
+        ))
+        .into());
+    }
+
+    // Validate optional `existing_task_id` BEFORE performing any Git commit or file handover.
+    let validated_existing_task_id = if req.mode != DraftDispatchMode::AcpTurn
+        && let Some(existing_tid) = req
+            .existing_task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+    {
+        let wt = lease.get_work_task(existing_tid).await?;
+        if wt.workspace_id != ws.workspace_id {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "existing_task_id '{existing_tid}' does not belong to workspace '{}'",
+                ws.workspace_id
+            ))
+            .into());
+        }
+        Some(wt.task_id)
+    } else {
+        None
+    };
+
+    let do_handover = req.handover_attachments.unwrap_or(true);
+    let is_builtin = matches!(ws.git_source, GitRepoSource::BuiltinManaged { .. });
+    if req.mode == DraftDispatchMode::AcpTurn
+        && do_handover
+        && is_builtin
+        && ws.assigned_node_id.is_some()
+        && matches!(
+            ws.status,
+            WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput
+        )
+    {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace '{}' is currently executing; cannot sync handover files for immediate ACP_TURN dispatch",
+            ws.workspace_id
+        ))
+        .into());
+    }
+
+    let mut handover_rel_paths = Vec::new();
+    let mut retained_filenames = Vec::new();
+    let mut handover_dir: Option<String> = None;
+    let mut handover_commit_sha: Option<String> = None;
+    let mut attachment_updates: Vec<AttachmentHandoverUpdate> = Vec::new();
+    let mut node_sync_state = "NO_HANDOVER".to_string();
+    let mut node_ready_for_exec = true;
+
+    if do_handover {
+        if is_builtin {
+            let dir_prefix = format!("drafts/{}", draft.draft_id);
+            handover_dir = Some(format!("{dir_prefix}/"));
+
+            let mut used_names = HashSet::new();
+            used_names.insert("draft.md".to_string());
+            let mut att_payloads: Vec<(DraftAttachment, String, Vec<u8>)> =
+                Vec::with_capacity(draft.attachments.len());
+            let mut manifest_pairs: Vec<(String, String)> =
+                Vec::with_capacity(draft.attachments.len());
+
+            for att in &draft.attachments {
+                let (_, maybe_rel) = lease
+                    .get_draft_attachment_with_path(&draft.draft_id, &att.attachment_id)
+                    .await?;
+                let Some(rel) = maybe_rel else {
+                    continue;
+                };
+                let bytes = std::fs::read(s.draft_attachments_dir.join(&rel)).map_err(|e| {
+                    TaskFlowError::Internal(format!(
+                        "read attachment '{}' for handover failed: {e}",
+                        att.attachment_id
+                    ))
+                })?;
+
+                let base_name = sanitize_attachment_filename(&att.original_filename);
+                let mut target_name = base_name.clone();
+                if !used_names.insert(target_name.to_ascii_lowercase()) {
+                    let short = &att.attachment_id[att.attachment_id.len().saturating_sub(4)..];
+                    let mut attempt = 0usize;
+                    loop {
+                        let cand = if attempt == 0 {
+                            sanitize_attachment_filename(&format!("{short}-{base_name}"))
+                        } else {
+                            sanitize_attachment_filename(&format!("{short}-{attempt}-{base_name}"))
+                        };
+                        if used_names.insert(cand.to_ascii_lowercase()) {
+                            target_name = cand;
+                            break;
+                        }
+                        attempt += 1;
+                    }
+                }
+                let target_rel = format!("{dir_prefix}/{target_name}");
+                handover_rel_paths.push(target_rel.clone());
+                manifest_pairs.push((att.original_filename.clone(), target_rel.clone()));
+                att_payloads.push((att.clone(), target_rel, bytes));
+            }
+
+            let mut ops = Vec::with_capacity(1 + att_payloads.len());
+            let draft_md = build_draft_handover_markdown(&draft, &manifest_pairs);
+            let md_path = format!("{dir_prefix}/DRAFT.md");
+            handover_rel_paths.insert(0, md_path.clone());
+            ops.push(WorkspaceFileOp::UpsertBytes {
+                path: md_path,
+                content: draft_md.into_bytes(),
+            });
+            for (_, rel_path, bytes) in &att_payloads {
+                ops.push(WorkspaceFileOp::UpsertBytes {
+                    path: rel_path.clone(),
+                    content: bytes.clone(),
+                });
+            }
+            let msg = format!("handover draft {}", draft.draft_id);
+            let mut_res = commit_and_maybe_dispatch_workspace_files(
+                &s,
+                &ws.workspace_id,
+                ops,
+                None,
+                &msg,
+                true,
+            )
+            .await?;
+
+            handover_commit_sha = Some(mut_res.commit_sha.clone());
+            node_sync_state = if mut_res.dispatched {
+                "SYNCED".to_string()
+            } else if mut_res.workspace.assigned_node_id.is_none() {
+                "UNBOUND_QUEUED".to_string()
+            } else {
+                node_ready_for_exec = false;
+                "PENDING_SYNC".to_string()
+            };
+
+            for (att, target_rel, _) in att_payloads {
+                attachment_updates.push(AttachmentHandoverUpdate {
+                    attachment_id: att.attachment_id,
+                    handover_status: AttachmentHandoverStatus::HandedOver,
+                    handover_workspace_id: Some(ws.workspace_id.clone()),
+                    handover_rel_path: Some(target_rel),
+                    handover_commit_sha: Some(mut_res.commit_sha.clone()),
+                });
+            }
+        } else {
+            node_sync_state = "RETAINED_FALLBACK".to_string();
+            for att in &draft.attachments {
+                retained_filenames.push(att.original_filename.clone());
+                attachment_updates.push(AttachmentHandoverUpdate {
+                    attachment_id: att.attachment_id.clone(),
+                    handover_status: AttachmentHandoverStatus::RetainedFallback,
+                    handover_workspace_id: Some(ws.workspace_id.clone()),
+                    handover_rel_path: None,
+                    handover_commit_sha: None,
+                });
+            }
+        }
+    }
+
+    if req.mode == DraftDispatchMode::AcpTurn && !node_ready_for_exec {
+        return Err(TaskFlowError::Conflict(format!(
+            "handover commit '{}' queued (PENDING_SYNC) because bound node could not sync immediately; retry dispatch or sync workspace files first",
+            handover_commit_sha.as_deref().unwrap_or("")
+        ))
+        .into());
+    }
+
+    let prompt = build_dispatched_prompt(&draft, &handover_rel_paths, &retained_filenames);
+    let agent_profile = req
+        .agent_profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("agy")
+        .to_string();
+
+    let (created_task_id, created_item_id, dispatched_session_key) = match req.mode {
+        DraftDispatchMode::AcpTurn => {
+            let short = draft
+                .draft_id
+                .rsplit('-')
+                .next()
+                .unwrap_or("draft")
+                .to_ascii_lowercase();
+            let session_key = if req.session_target.as_deref() == Some("main") {
+                "main".to_string()
+            } else {
+                format!("draft-{short}")
+            };
+            let turn_resp = submit_workspace_turn_inner(
+                &s,
+                ws.workspace_id.clone(),
+                SubmitWorkspaceTurnRequest {
+                    prompt,
+                    session_key: Some(session_key.clone()),
+                    agent_profile: Some(agent_profile),
+                    permission_mode: None,
+                    target_node_id: None,
+                    idempotency_key: Some(format!("draft-dispatch-{}", draft.draft_id)),
+                },
+            )
+            .await?;
+            (
+                Some(turn_resp.task_id),
+                Some(turn_resp.item_id),
+                Some(turn_resp.session_key),
+            )
+        }
+        _ => {
+            let task_name = req
+                .task_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+                .or_else(|| draft.title.clone())
+                .unwrap_or_else(|| format!("草案任务 {}", draft.draft_id));
+            let task_id = if let Some(tid) = validated_existing_task_id {
+                tid
+            } else {
+                let wt = lease
+                    .create_work_task(
+                        &ws.workspace_id,
+                        CreateWorkTaskRequest {
+                            task_id: None,
+                            seq_order: None,
+                            name: task_name.clone(),
+                            goal_description: draft
+                                .organized_summary
+                                .clone()
+                                .unwrap_or_else(|| draft.raw_content.chars().take(240).collect()),
+                            priority: draft.priority.unwrap_or(TaskPriority::P2),
+                            task_params: json!({
+                                "source_draft_id": draft.draft_id,
+                                "handover_dir": handover_dir,
+                            }),
+                        },
+                    )
+                    .await?;
+                wt.task_id
+            };
+
+            let driver_cfg = json!({
+                "agent_profile": agent_profile,
+                "session_key": "main",
+                "prompt": prompt,
+            });
+            let item = lease
+                .create_task_item(
+                    &ws.workspace_id,
+                    &task_id,
+                    CreateTaskItemRequest {
+                        item_id: None,
+                        step_index: None,
+                        name: task_name,
+                        depends_on: vec![],
+                        exec_type: "PROCESS".to_string(),
+                        driver_mode: ExecutionDriverMode::AcpAgent,
+                        driver_config: Some(driver_cfg),
+                        exec_command: String::new(),
+                        quiesce_hook_cmd: None,
+                        env_overrides: Default::default(),
+                        resumable: true,
+                        cross_platform: true,
+                    },
+                )
+                .await?;
+            if req.trigger_immediately.unwrap_or(false)
+                && node_ready_for_exec
+                && let Ok(latest_ws) = lease.get_workspace(&ws.workspace_id).await
+            {
+                notify_task_item_created(&s, &latest_ws);
+            }
+            (Some(task_id), Some(item.item_id), None)
+        }
+    };
+
+    let (updated_draft, cleanup_paths) = lease
+        .mark_draft_dispatched(DraftDispatchRecord {
+            draft_id: draft.draft_id.clone(),
+            workspace_id: ws.workspace_id.clone(),
+            task_id: created_task_id.clone(),
+            item_id: created_item_id.clone(),
+            session_key: dispatched_session_key,
+            commit_sha: handover_commit_sha.clone(),
+            attachment_updates,
+        })
+        .await?;
+    remove_local_attachments(&s.draft_attachments_dir, &cleanup_paths);
+
+    Ok(Json(DispatchDraftResponse {
+        draft: updated_draft,
+        created_task_id,
+        created_item_id,
+        handover_dir,
+        handover_commit_sha,
+        node_sync_state,
+    }))
+}
+
+async fn get_triage_settings(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+) -> Result<Json<DraftTriageSettings>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(lease.get_draft_triage_settings().await?))
+}
+
+async fn put_triage_settings(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateDraftTriageSettingsRequest>,
+) -> Result<Json<DraftTriageSettings>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(lease.update_draft_triage_settings(req).await?))
+}
+
+async fn post_test_triage(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    candidate: Option<Json<UpdateDraftTriageSettingsRequest>>,
+) -> Result<Json<TestDraftTriageSettingsResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(
+        test_triage_settings(
+            &lease,
+            &s.int_http,
+            &s.cluster_token,
+            candidate.map(|c| c.0),
+        )
+        .await?,
+    ))
+}
+
+async fn list_ingest_tokens(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<taskflow_proto::DraftIngestTokenSummary>>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(lease.list_draft_ingest_tokens().await?))
+}
+
+async fn create_ingest_token(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateDraftIngestTokenRequest>,
+) -> Result<(StatusCode, Json<CreateDraftIngestTokenResponse>), AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(lease.create_draft_ingest_token(req).await?),
+    ))
+}
+
+async fn patch_ingest_token(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(token_id): Path<String>,
+    Json(req): Json<PatchDraftIngestTokenRequest>,
+) -> Result<Json<taskflow_proto::DraftIngestTokenSummary>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(lease.patch_draft_ingest_token(&token_id, req).await?))
+}
+
+async fn rotate_ingest_token(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(token_id): Path<String>,
+) -> Result<Json<CreateDraftIngestTokenResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(lease.rotate_draft_ingest_token(&token_id).await?))
+}
+
+async fn delete_ingest_token(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(token_id): Path<String>,
+) -> Result<StatusCode, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    lease.delete_draft_ingest_token(&token_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// -----------------------------------------------------------------------------
+// External Webhook / Shortcuts Ingest API (`draft_ingest_tokens` Bearer Auth)
+// -----------------------------------------------------------------------------
+
+async fn ingest_external_draft(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, Json<IngestDraftResponse>), AppHttpError> {
+    let raw_auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim();
+    let bearer = raw_auth
+        .strip_prefix("Bearer ")
+        .or_else(|| raw_auth.strip_prefix("bearer "))
+        .map(str::trim)
+        .unwrap_or("");
+    if bearer.is_empty() {
+        return Err(TaskFlowError::Unauthorized("missing ingest Bearer token".into()).into());
+    }
+
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let tok = lease
+        .verify_draft_ingest_token(bearer)
+        .await?
+        .ok_or_else(|| TaskFlowError::Unauthorized("invalid or disabled ingest token".into()))?;
+    let _inflight_guard =
+        IngestInflightGuard::acquire(s.ingest_inflight.clone(), &tok.token_id).await?;
+
+    let header_idem = headers
+        .get("Idempotency-Key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json");
+
+    let (req, files) = if ct.to_ascii_lowercase().starts_with("multipart/form-data") {
+        let form = parse_multipart_form_data(ct, &body)?;
+        let mut req: IngestDraftRequest = if let Some(meta_raw) = form.fields.get("metadata") {
+            serde_json::from_str(meta_raw)
+                .map_err(|e| TaskFlowError::InvalidRequest(format!("invalid metadata JSON: {e}")))?
+        } else {
+            IngestDraftRequest::default()
+        };
+        if let Some(c) = form
+            .fields
+            .get("content")
+            .or_else(|| form.fields.get("raw_content"))
+        {
+            req.content = c.clone();
+        }
+        if let Some(t) = form.fields.get("title").filter(|v| !v.trim().is_empty()) {
+            req.title = Some(t.clone());
+        }
+        if let Some(d) = form
+            .fields
+            .get("domain")
+            .and_then(|v| DraftDomain::parse(v))
+        {
+            req.domain = Some(d);
+        }
+        if let Some(k) = form.fields.get("kind").and_then(|v| DraftKind::parse(v)) {
+            req.kind = Some(k);
+        }
+        if let Some(tags) = form.fields.get("tags") {
+            req.tags = Some(parse_tags_field(tags));
+        }
+        if let Some(hint) = form
+            .fields
+            .get("workspace_hint")
+            .filter(|v| !v.trim().is_empty())
+        {
+            req.workspace_hint = Some(hint.clone());
+        }
+        if let Some(ext) = form
+            .fields
+            .get("external_ref")
+            .filter(|v| !v.trim().is_empty())
+        {
+            req.external_ref = Some(ext.clone());
+        }
+        (req, form.files)
+    } else {
+        let req: IngestDraftRequest = serde_json::from_slice(&body)
+            .map_err(|e| TaskFlowError::InvalidRequest(format!("invalid JSON body: {e}")))?;
+        if req.attachments.len() > MAX_DRAFT_ATTACHMENTS_COUNT {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "draft exceeds maximum {MAX_DRAFT_ATTACHMENTS_COUNT} attachments"
+            ))
+            .into());
+        }
+        let mut decoded = Vec::with_capacity(req.attachments.len());
+        for a in &req.attachments {
+            let bytes = BASE64.decode(a.content_base64.trim()).map_err(|e| {
+                TaskFlowError::InvalidRequest(format!(
+                    "invalid base64 attachment '{}': {e}",
+                    a.filename
+                ))
+            })?;
+            decoded.push(MultipartFilePart {
+                filename: sanitize_attachment_filename(&a.filename),
+                content_type: a.mime_type.clone(),
+                data: bytes,
+            });
+        }
+        (req, decoded)
+    };
+
+    if req.content.trim().is_empty() && files.is_empty() {
+        return Err(TaskFlowError::InvalidRequest(
+            "ingest draft requires content or at least one attachment".into(),
+        )
+        .into());
+    }
+    let final_raw_content = if req.content.trim().is_empty() {
+        "（外部附件推送）".to_string()
+    } else {
+        req.content
+    };
+    validate_raw_content_bounds(&final_raw_content)?;
+    prevalidate_uploaded_attachments(0, 0, &files)?;
+
+    let external_ref = req
+        .external_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(header_idem);
+
+    // Only lock explicit per-request overrides, leaving token defaults enrichable by auto-triage.
+    let mut initial_locked = Vec::new();
+    if req.title.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        initial_locked.push("title".to_string());
+    }
+    if req.domain.is_some() {
+        initial_locked.push("domain".to_string());
+    }
+    if req.kind.is_some() {
+        initial_locked.push("kind".to_string());
+    }
+    if req.tags.as_ref().is_some_and(|t| !t.is_empty()) {
+        initial_locked.push("tags".to_string());
+    }
+
+    let mut merged_tags = tok.default_tags.clone();
+    if let Some(t) = req.tags {
+        merged_tags.extend(t);
+    }
+    let workspace_hint = req
+        .workspace_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(tok.default_workspace_hint.clone());
+
+    let (mut created, deduplicated) = lease
+        .create_or_get_draft_by_ingest_ref(CreateDraftRecord {
+            draft_id: None,
+            raw_content: final_raw_content,
+            source: tok.default_source,
+            source_token_id: Some(tok.token_id.clone()),
+            external_ref,
+            title: req.title,
+            domain: req.domain.or(tok.default_domain),
+            kind: req.kind.or(tok.default_kind),
+            tags: merged_tags,
+            priority: None,
+            initial_locked_fields: Some(initial_locked),
+        })
+        .await?;
+
+    if deduplicated {
+        return Ok((
+            StatusCode::OK,
+            Json(IngestDraftResponse {
+                draft: created,
+                deduplicated: true,
+            }),
+        ));
+    }
+
+    if !files.is_empty()
+        && let Err(err) = save_uploaded_attachments(&s, &created.draft_id, 0, 0, files).await
+    {
+        let _ = lease.delete_draft(&created.draft_id).await;
+        return Err(err.into());
+    }
+    created = execute_draft_triage(
+        &lease,
+        &s.int_http,
+        &s.cluster_token,
+        &created.draft_id,
+        workspace_hint.as_deref(),
+        false,
+    )
+    .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(IngestDraftResponse {
+            draft: created,
+            deduplicated: false,
+        }),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_multipart_handles_fields_and_binary_files() {
+        let boundary = "----TaskFlowBoundary1234";
+        let ct = format!("multipart/form-data; boundary=\"{boundary}\"");
+        let mut payload = Vec::new();
+        payload.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"content\"\r\n\r\n@工作 !P1 multipart test\r\n"
+            )
+            .as_bytes(),
+        );
+        payload.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"../../evil/shot.png\"\r\nContent-Type: image/png\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        payload.extend_from_slice(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+        payload.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let parsed = parse_multipart_form_data(&ct, &payload).unwrap();
+        assert_eq!(
+            parsed.fields.get("content").map(String::as_str),
+            Some("@工作 !P1 multipart test")
+        );
+        assert_eq!(parsed.files.len(), 1);
+        assert_eq!(parsed.files[0].filename, "shot.png");
+        assert_eq!(parsed.files[0].content_type, "image/png");
+        assert_eq!(
+            parsed.files[0].data,
+            vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        );
+    }
+
+    #[test]
+    fn parse_multipart_handles_edge_cases_and_mime_downgrade() {
+        let boundary = "Bnd999";
+        let ct = format!("multipart/form-data; boundary={boundary}");
+        let mut payload = Vec::new();
+        // Embedded `--Bnd999` inside body + binary trailing `\r` before LF-only `\n--Bnd999`
+        payload.extend_from_slice(
+            format!(
+                "--{boundary}\nContent-Disposition: form-data; name=\"content\"\n\nline with --{boundary} inside\r\n\r\nend\r\n--{boundary}\nContent-Disposition: form-data; name=\"files\"; filename=\"a;b.svg\"; filename*=UTF-8''%E6%B5%8B%E8%AF%95%3B%E5%9B%BE.svg\nContent-Type: image/svg+xml\n\n<svg/>\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"bin.dat\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        payload.extend_from_slice(&[0x01, 0x02, b'\r']);
+        payload.extend_from_slice(
+            format!(
+                "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"empty\"; filename=\"\"\r\nContent-Type: application/octet-stream\r\n\r\n\r\n--{boundary}--\r\n"
+            )
+            .as_bytes(),
+        );
+
+        let parsed = parse_multipart_form_data(&ct, &payload).unwrap();
+        assert_eq!(
+            parsed.fields.get("content").map(String::as_str),
+            Some("line with --Bnd999 inside\r\n\r\nend")
+        );
+        assert_eq!(parsed.files.len(), 2);
+        assert_eq!(parsed.files[0].filename, "测试;图.svg");
+        assert_eq!(parsed.files[1].filename, "bin.dat");
+        assert_eq!(parsed.files[1].data, vec![0x01, 0x02, b'\r']);
+        assert_eq!(
+            infer_safe_mime_type(&parsed.files[0].content_type, &parsed.files[0].filename),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            infer_safe_mime_type("text/html; charset=utf-8", "x.html"),
+            "application/octet-stream"
+        );
+    }
+
+    #[test]
+    fn parse_multipart_rejects_missing_boundary() {
+        let err = parse_multipart_form_data("multipart/form-data", b"abc").unwrap_err();
+        assert!(matches!(err, TaskFlowError::InvalidRequest(_)));
+    }
+}

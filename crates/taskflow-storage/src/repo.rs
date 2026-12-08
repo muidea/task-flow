@@ -93,6 +93,7 @@ struct WorkspaceRow {
     required_slots: i32,
     disk_quota_mb: i64,
     affinity_tags_json: String,
+    routing_keywords_json: String,
     status: String,
     assigned_node_id: Option<String>,
     current_epoch: i64,
@@ -396,6 +397,8 @@ impl WorkspaceRow {
         let priority = TaskPriority::parse(&self.priority).unwrap_or(TaskPriority::P2);
         let affinity_tags: Vec<String> =
             serde_json::from_str(&self.affinity_tags_json).unwrap_or_default();
+        let routing_keywords: Vec<String> =
+            serde_json::from_str(&self.routing_keywords_json).unwrap_or_default();
         let status = WorkspaceStatus::parse(&self.status).ok_or_else(|| {
             TaskFlowError::Internal(format!("bad workspace status {}", self.status))
         })?;
@@ -426,6 +429,7 @@ impl WorkspaceRow {
             required_slots: self.required_slots.max(1) as u32,
             disk_quota_mb: self.disk_quota_mb.max(128) as u64,
             affinity_tags,
+            routing_keywords,
             status,
             assigned_node_id: self.assigned_node_id,
             current_epoch: self.current_epoch,
@@ -586,7 +590,7 @@ impl MigrationRow {
 const WORKSPACE_SELECT: &str = r#"
     SELECT workspace_id, name, work_dir, owner_group, common_goal, retention_policy_json,
            git_source_json, default_input_timeout_json, allow_auto_plan_mutation,
-           priority, required_slots, disk_quota_mb, affinity_tags_json, status,
+           priority, required_slots, disk_quota_mb, affinity_tags_json, routing_keywords_json, status,
            assigned_node_id, current_epoch, instance_token, context_revision,
            head_state_id, head_commit_sha, context_digest_sha256,
            process_data_store_json, active_data_dir, data_repo_branch, data_repo_head_sha,
@@ -1512,6 +1516,8 @@ impl TaskFlowRepo {
         let timeout_json = serde_json::to_string(&req.default_input_timeout)
             .map_err(|e| TaskFlowError::Internal(format!("serialize timeout policy: {e}")))?;
         let tags_json = serde_json::to_string(&req.affinity_tags).unwrap_or_else(|_| "[]".into());
+        let clean_keywords = crate::drafts_repo::normalize_string_list(req.routing_keywords);
+        let keywords_json = serde_json::to_string(&clean_keywords).unwrap_or_else(|_| "[]".into());
         let normalized_data_store =
             normalize_process_data_store(req.process_data_store, &work_dir)?;
         let data_store_json = normalized_data_store
@@ -1555,11 +1561,11 @@ impl TaskFlowRepo {
             INSERT INTO workspaces (
                 workspace_id, name, work_dir, owner_group, common_goal, retention_policy_json,
                 git_source_json, default_input_timeout_json, allow_auto_plan_mutation,
-                priority, required_slots, disk_quota_mb, affinity_tags_json,
+                priority, required_slots, disk_quota_mb, affinity_tags_json, routing_keywords_json,
                 process_data_store_json, data_repo_branch,
                 status, assigned_node_id, current_epoch, context_revision,
                 version, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'UNBOUND', NULL, 0, 0, 1, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'UNBOUND', NULL, 0, 0, 1, ?, ?)
             "#,
         )
         .bind(&workspace_id)
@@ -1575,6 +1581,7 @@ impl TaskFlowRepo {
         .bind(req.required_slots as i32)
         .bind(req.disk_quota_mb as i64)
         .bind(&tags_json)
+        .bind(&keywords_json)
         .bind(&data_store_json)
         .bind(&initial_data_branch)
         .bind(&now)
@@ -1684,6 +1691,10 @@ impl TaskFlowRepo {
             .unwrap_or(ws.allow_auto_plan_mutation);
         let priority = req.priority.unwrap_or(ws.priority);
         let affinity_tags = req.affinity_tags.unwrap_or(ws.affinity_tags);
+        let routing_keywords = req
+            .routing_keywords
+            .map(crate::drafts_repo::normalize_string_list)
+            .unwrap_or(ws.routing_keywords);
         let prev_pds = ws.process_data_store.clone();
         let process_data_store = if req.process_data_store.is_some() {
             let next_pds = normalize_process_data_store(req.process_data_store, &work_dir)?;
@@ -1762,7 +1773,7 @@ impl TaskFlowRepo {
             UPDATE workspaces
             SET name = ?, work_dir = ?, common_goal = ?, retention_policy_json = ?,
                 default_input_timeout_json = ?, allow_auto_plan_mutation = ?,
-                priority = ?, affinity_tags_json = ?, process_data_store_json = ?,
+                priority = ?, affinity_tags_json = ?, routing_keywords_json = ?, process_data_store_json = ?,
                 active_data_dir = ?, data_repo_branch = ?, data_repo_head_sha = ?,
                 data_repo_dirty_count = ?, data_disk_used_mb = ?,
                 updated_at = ?, version = version + 1
@@ -1777,6 +1788,7 @@ impl TaskFlowRepo {
         .bind(if allow_auto_plan_mutation { 1 } else { 0 })
         .bind(priority.as_str())
         .bind(serde_json::to_string(&affinity_tags).unwrap_or_else(|_| "[]".into()))
+        .bind(serde_json::to_string(&routing_keywords).unwrap_or_else(|_| "[]".into()))
         .bind(&data_store_json)
         .bind(&active_data_dir)
         .bind(&data_repo_branch)

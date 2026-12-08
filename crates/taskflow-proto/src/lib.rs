@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod api;
+pub mod drafts;
 pub mod error;
 pub mod model;
 pub mod resources;
@@ -10,6 +11,7 @@ pub mod update;
 
 pub use agent::*;
 pub use api::*;
+pub use drafts::*;
 pub use error::*;
 pub use model::*;
 pub use resources::*;

@@ -5,6 +5,7 @@ use axum::{
 
 const INDEX_HTML: &[u8] = include_bytes!("../../../frontend/index.html");
 const API_JS: &[u8] = include_bytes!("../../../frontend/src/api.js");
+const DRAFTS_JS: &[u8] = include_bytes!("../../../frontend/src/drafts.js");
 const APP_JS: &[u8] = include_bytes!("../../../frontend/src/app.js");
 const STYLES_CSS: &[u8] = include_bytes!("../../../frontend/src/styles.css");
 const TAILWIND_JS: &[u8] = include_bytes!("../../../frontend/vendor/tailwindcss.js");
@@ -37,6 +38,11 @@ pub async fn serve_embedded(uri: Uri) -> Response {
         "/src/api.js" => {
             static_response(API_JS, "application/javascript; charset=utf-8", "no-cache")
         }
+        "/src/drafts.js" => static_response(
+            DRAFTS_JS,
+            "application/javascript; charset=utf-8",
+            "no-cache",
+        ),
         "/src/app.js" => {
             static_response(APP_JS, "application/javascript; charset=utf-8", "no-cache")
         }
@@ -77,6 +83,11 @@ mod tests {
             ),
             (
                 "/src/api.js",
+                StatusCode::OK,
+                Some("application/javascript; charset=utf-8"),
+            ),
+            (
+                "/src/drafts.js",
                 StatusCode::OK,
                 Some("application/javascript; charset=utf-8"),
             ),

@@ -3,6 +3,8 @@
 pub mod auto_scheduler;
 pub mod builtin_git;
 pub mod control_http;
+pub mod draft_http;
+pub mod draft_triage;
 pub mod embedded_ui;
 pub mod hosting_proxy;
 pub mod messages;

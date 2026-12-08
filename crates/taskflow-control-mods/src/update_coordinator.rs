@@ -1576,6 +1576,7 @@ mod tests {
                         required_slots: 1,
                         disk_quota_mb: 256,
                         affinity_tags: vec![],
+                        routing_keywords: vec![],
                         assigned_node_id: Some(nid.into()),
                         work_dir: None,
                         seed_files: vec![],

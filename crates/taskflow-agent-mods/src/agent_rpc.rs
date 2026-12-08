@@ -1,15 +1,15 @@
 use crate::{
     git_workspace::GitWorkspaceService,
     messages::{
-        UpgradeQuiesceMsg, WorkspaceActionMsg, WorkspaceActivateMsg, WorkspaceExecuteItemMsg,
-        WorkspaceFencedEvent, WorkspaceGcMsg, WorkspaceInputMsg, WorkspacePrefetchMsg,
-        WorkspacePushDataRepoMsg, WorkspaceQuiesceMsg, WorkspaceRuntimeQueryMsg,
-        WorkspaceStreamSubscribeMsg, WorkspaceStreamSubscription, WorkspaceSyncFilesMsg,
-        WorkspaceSyncResourcesMsg, WorkspacesSnapshotMsg, decode_reply,
+        AgentTriageRunMsg, UpgradeQuiesceMsg, WorkspaceActionMsg, WorkspaceActivateMsg,
+        WorkspaceExecuteItemMsg, WorkspaceFencedEvent, WorkspaceGcMsg, WorkspaceInputMsg,
+        WorkspacePrefetchMsg, WorkspacePushDataRepoMsg, WorkspaceQuiesceMsg,
+        WorkspaceRuntimeQueryMsg, WorkspaceStreamSubscribeMsg, WorkspaceStreamSubscription,
+        WorkspaceSyncFilesMsg, WorkspaceSyncResourcesMsg, WorkspacesSnapshotMsg, decode_reply,
     },
     session_supervisor::{
-        AGENT_WORKSPACE_DATA_PUSH, AGENT_WORKSPACE_INPUT, AGENT_WORKSPACE_RUNTIME_QUERY,
-        AGENT_WORKSPACE_STREAM_SUB, AGENT_WORKSPACE_SYNC_FILES,
+        AGENT_TRIAGE_RUN, AGENT_WORKSPACE_DATA_PUSH, AGENT_WORKSPACE_INPUT,
+        AGENT_WORKSPACE_RUNTIME_QUERY, AGENT_WORKSPACE_STREAM_SUB, AGENT_WORKSPACE_SYNC_FILES,
     },
 };
 use axum::{
@@ -39,12 +39,13 @@ use std::{
     time::Duration,
 };
 use taskflow_proto::{
-    ActivateWorkspaceRequest, ActivateWorkspaceResponse, AgentUpgradeRequest, AgentUpgradeResponse,
-    AgentWorkspaceActionRequest, AgentWorkspaceActionResponse, ApiErrorBody, ConsoleStreamEvent,
-    DataRepoStatusSummary, ExecuteWorkspaceItemRequest, ExecuteWorkspaceItemResponse,
-    GcWorkspaceRequest, GcWorkspaceResponse, HostedWorkspaceReport, HostedWorkspaceSnapshot,
-    HostingMode, PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, PushDataRepoRequest,
-    PushDataRepoResponse, QuiesceWorkspaceRequest, QuiesceWorkspaceResponse, RuntimeSnapshotQuery,
+    ActivateWorkspaceRequest, ActivateWorkspaceResponse, AgentTriageRequest, AgentTriageResponse,
+    AgentUpgradeRequest, AgentUpgradeResponse, AgentWorkspaceActionRequest,
+    AgentWorkspaceActionResponse, ApiErrorBody, ConsoleStreamEvent, DataRepoStatusSummary,
+    ExecuteWorkspaceItemRequest, ExecuteWorkspaceItemResponse, GcWorkspaceRequest,
+    GcWorkspaceResponse, HostedWorkspaceReport, HostedWorkspaceSnapshot, HostingMode,
+    PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, PushDataRepoRequest, PushDataRepoResponse,
+    QuiesceWorkspaceRequest, QuiesceWorkspaceResponse, RuntimeSnapshotQuery,
     SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, SyncWorkspaceResourcesRequest,
     SyncWorkspaceResourcesResponse, TaskFlowError, TaskFlowResult, UpdateRole, WorkspaceAction,
     WorkspaceFileContentQuery, WorkspaceFileContentResponse, WorkspaceFileDownloadQuery,
@@ -304,6 +305,7 @@ impl Module for AgentRpcModule {
                 "/agent/v1/workspaces/{ws_id}/data-repo/push",
                 post(post_push_data_repo),
             )
+            .route("/agent/v1/triage/run", post(post_triage_run))
             .route("/agent/v1/upgrade", post(post_upgrade))
             .with_state(AgentRpcState {
                 external,
@@ -1195,6 +1197,38 @@ async fn get_workspace_file_content(
     .await
     .map_err(|e| TaskFlowError::Internal(format!("read preview task join error: {e}")))??;
     Ok(Json(resp))
+}
+
+async fn post_triage_run(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    Json(req): Json<AgentTriageRequest>,
+) -> Result<Json<AgentTriageResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    reject_if_upgrading(&s.upgrade_in_progress)?;
+    let lane_idx = req
+        .draft_id
+        .bytes()
+        .fold(0u64, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u64))
+        % 4;
+    let lane = format!("__triage_{lane_idx}__");
+    let handle = s
+        .external
+        .request::<_, Value>(
+            AGENT_TRIAGE_RUN,
+            Destination::Component(ComponentRef::module("session-supervisor")),
+            AgentTriageRunMsg { req },
+            MessageOptions {
+                lane_key: Some(lane),
+                ..Default::default()
+            },
+        )
+        .map_err(map_err)?;
+    let reply = handle
+        .wait(Duration::from_secs(60))
+        .await
+        .map_err(map_err)?;
+    Ok(Json(decode_reply(reply)?))
 }
 
 async fn get_workspace_file_download(

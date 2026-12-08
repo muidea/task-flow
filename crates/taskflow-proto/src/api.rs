@@ -472,6 +472,8 @@ pub struct CreateWorkspaceRequest {
     #[serde(default)]
     pub affinity_tags: Vec<String>,
     #[serde(default)]
+    pub routing_keywords: Vec<String>,
+    #[serde(default)]
     pub assigned_node_id: Option<String>,
     #[serde(default)]
     pub work_dir: Option<String>,
@@ -505,6 +507,8 @@ pub struct PatchWorkspaceRequest {
     pub allow_auto_plan_mutation: Option<bool>,
     pub priority: Option<TaskPriority>,
     pub affinity_tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub routing_keywords: Option<Vec<String>>,
     #[serde(default)]
     pub process_data_store: Option<ProcessDataStoreConfig>,
 }

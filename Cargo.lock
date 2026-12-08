@@ -2336,6 +2336,7 @@ name = "taskflow-control-mods"
 version = "0.2.0-rc.30"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "chrono",
  "flate2",
  "futures-util",

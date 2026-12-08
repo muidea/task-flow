@@ -100,6 +100,7 @@ pub type SharedRedactor = Arc<std::sync::RwLock<Arc<crate::runtime_resources::Se
 pub struct AcpProcessClient {
     command: String,
     workspace_dir: PathBuf,
+    sandboxed: bool,
     writer_tx: tokio::sync::mpsc::UnboundedSender<String>,
     next_id: AtomicU64,
     pending: PendingMap,
@@ -117,10 +118,20 @@ impl Drop for AcpProcessClient {
         self.reader_task.abort();
         self.stderr_task.abort();
         self.writer_task.abort();
-        if let Ok(mut guard) = self.child.try_lock() {
-            if let Some(mut c) = guard.take() {
-                let _ = c.start_kill();
+        if let Ok(mut guard) = self.child.try_lock()
+            && let Some(mut c) = guard.take()
+        {
+            #[cfg(unix)]
+            if self.sandboxed
+                && let Some(pid) = c.id()
+            {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", &format!("-{pid}")])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
             }
+            let _ = c.start_kill();
         }
     }
 }
@@ -132,6 +143,25 @@ impl AcpProcessClient {
         workspace_dir: &Path,
         env: &BTreeMap<String, String>,
     ) -> TaskFlowResult<Self> {
+        Self::spawn_with_sandbox(command, args, workspace_dir, env, false).await
+    }
+
+    pub async fn spawn_sandboxed(
+        command: &str,
+        args: &[String],
+        workspace_dir: &Path,
+        env: &BTreeMap<String, String>,
+    ) -> TaskFlowResult<Self> {
+        Self::spawn_with_sandbox(command, args, workspace_dir, env, true).await
+    }
+
+    async fn spawn_with_sandbox(
+        command: &str,
+        args: &[String],
+        workspace_dir: &Path,
+        env: &BTreeMap<String, String>,
+        sandboxed: bool,
+    ) -> TaskFlowResult<Self> {
         let mut cmd = Command::new(command);
         cmd.args(args)
             .current_dir(workspace_dir)
@@ -139,15 +169,54 @@ impl AcpProcessClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        for key in [
-            "TASKFLOW_DATA_DIR",
-            "TASKFLOW_DATA_REPO_URL",
-            "TASKFLOW_DATA_BRANCH",
-            "TASKFLOW_RESOURCES_FILE",
-            "TASKFLOW_SSH_CONFIG",
-        ] {
-            if !env.contains_key(key) {
-                cmd.env_remove(key);
+        if sandboxed {
+            cmd.env_clear();
+            for key in [
+                "PATH",
+                "LANG",
+                "LC_ALL",
+                "TZ",
+                "SSL_CERT_FILE",
+                "SSL_CERT_DIR",
+                "REQUESTS_CA_BUNDLE",
+                "NODE_EXTRA_CA_CERTS",
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "NO_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "no_proxy",
+                "SYSTEMROOT",
+                "PATHEXT",
+                "COMSPEC",
+            ] {
+                if let Ok(val) = std::env::var(key) {
+                    cmd.env(key, val);
+                }
+            }
+            for dir_key in [
+                "HOME",
+                "XDG_CONFIG_HOME",
+                "XDG_CACHE_HOME",
+                "TMPDIR",
+                "TEMP",
+                "TMP",
+            ] {
+                cmd.env(dir_key, workspace_dir);
+            }
+            #[cfg(unix)]
+            cmd.process_group(0);
+        } else {
+            for key in [
+                "TASKFLOW_DATA_DIR",
+                "TASKFLOW_DATA_REPO_URL",
+                "TASKFLOW_DATA_BRANCH",
+                "TASKFLOW_RESOURCES_FILE",
+                "TASKFLOW_SSH_CONFIG",
+            ] {
+                if !env.contains_key(key) {
+                    cmd.env_remove(key);
+                }
             }
         }
         for (k, v) in env {
@@ -259,10 +328,17 @@ impl AcpProcessClient {
                         let terms = reader_terms.clone();
                         let red = reader_redactor.clone();
                         tokio::spawn(async move {
-                            let reply = handle_server_request(
-                                &m_owned, &params, &ws_dir, &env_map, &b_slot, &terms, &red,
-                            )
-                            .await;
+                            let reply = if sandboxed {
+                                Err((
+                                    -32001,
+                                    "tool, filesystem, terminal and permission operations are disabled in triage sandbox".to_string(),
+                                ))
+                            } else {
+                                handle_server_request(
+                                    &m_owned, &params, &ws_dir, &env_map, &b_slot, &terms, &red,
+                                )
+                                .await
+                            };
                             let resp_json = match reply {
                                 Ok(result) => json!({
                                     "jsonrpc": "2.0",
@@ -297,6 +373,7 @@ impl AcpProcessClient {
         Ok(Self {
             command: command.to_string(),
             workspace_dir: workspace_dir.to_path_buf(),
+            sandboxed,
             writer_tx,
             next_id: AtomicU64::new(1),
             pending,
@@ -398,15 +475,26 @@ impl AcpProcessClient {
     }
 
     pub async fn initialize(&self) -> TaskFlowResult<AcpServerInitInfo> {
-        let params = json!({
-            "protocolVersion": 1,
-            "clientCapabilities": {
+        let caps = if self.sandboxed {
+            json!({
+                "fs": {
+                    "readTextFile": false,
+                    "writeTextFile": false
+                },
+                "terminal": false
+            })
+        } else {
+            json!({
                 "fs": {
                     "readTextFile": true,
                     "writeTextFile": true
                 },
                 "terminal": true
-            },
+            })
+        };
+        let params = json!({
+            "protocolVersion": 1,
+            "clientCapabilities": caps,
             "clientInfo": {
                 "name": "taskflow-agent",
                 "version": env!("CARGO_PKG_VERSION")
@@ -519,6 +607,17 @@ impl AcpProcessClient {
             let _ = tg.child.kill().await;
         }
         if let Some(mut c) = self.child.lock().await.take() {
+            #[cfg(unix)]
+            if self.sandboxed
+                && let Some(pid) = c.id()
+            {
+                let _ = Command::new("kill")
+                    .args(["-KILL", &format!("-{pid}")])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
+            }
             let _ = c.kill().await;
             let _ = tokio::time::timeout(Duration::from_secs(2), c.wait()).await;
         }

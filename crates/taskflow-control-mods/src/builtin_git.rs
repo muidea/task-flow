@@ -216,6 +216,10 @@ pub enum WorkspaceFileOp {
         content: String,
         base_sha256: Option<String>,
     },
+    UpsertBytes {
+        path: String,
+        content: Vec<u8>,
+    },
     Mkdir {
         path: String,
     },
@@ -250,6 +254,10 @@ impl BuiltinGitService {
             tokens: RwLock::new(HashMap::new()),
             default_http_port: AtomicU16::new(8080),
         })
+    }
+
+    pub fn repos_dir(&self) -> &Path {
+        &self.repos_dir
     }
 
     pub fn set_default_http_port(&self, port: u16) {
@@ -1148,6 +1156,24 @@ impl BuiltinGitService {
                         )));
                     }
                     files.insert(clean_path.clone(), content.as_bytes().to_vec());
+                    changed_paths.push(clean_path);
+                }
+                WorkspaceFileOp::UpsertBytes { path, content } => {
+                    let clean_path = normalize_and_validate_editable_workspace_path(path)?;
+                    reject_reserved_dir_as_file_path(&clean_path)?;
+                    Self::ensure_no_ancestor_file_conflict(&files, &clean_path)?;
+                    let dir_prefix = format!("{clean_path}/");
+                    if files.keys().any(|k| k.starts_with(&dir_prefix)) {
+                        return Err(TaskFlowError::Conflict(format!(
+                            "cannot overwrite existing directory '{clean_path}' with a file"
+                        )));
+                    }
+                    if content.len() > 20 * 1024 * 1024 {
+                        return Err(TaskFlowError::InvalidRequest(format!(
+                            "attachment '{clean_path}' exceeds 20 MiB single-file limit"
+                        )));
+                    }
+                    files.insert(clean_path.clone(), content.clone());
                     changed_paths.push(clean_path);
                 }
                 WorkspaceFileOp::Mkdir { path } => {

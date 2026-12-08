@@ -1,7 +1,7 @@
 use serde_json::Value;
 use std::sync::Arc;
 use taskflow_proto::{
-    ActivateWorkspaceRequest, AgentWorkspaceActionRequest, ConsoleStreamEvent,
+    ActivateWorkspaceRequest, AgentTriageRequest, AgentWorkspaceActionRequest, ConsoleStreamEvent,
     ExecuteWorkspaceItemRequest, GcWorkspaceRequest, PrefetchWorkspaceRequest, PushDataRepoRequest,
     QuiesceWorkspaceRequest, SyncWorkspaceFilesRequest, SyncWorkspaceResourcesRequest,
     TaskFlowError, TaskFlowResult, WorkspaceInputCommand,
@@ -76,6 +76,11 @@ pub struct WorkspacesSnapshotMsg;
 
 #[derive(Debug, Clone)]
 pub struct AgentProfilesSnapshotMsg;
+
+#[derive(Debug, Clone)]
+pub struct AgentTriageRunMsg {
+    pub req: AgentTriageRequest,
+}
 
 #[derive(Debug, Clone)]
 pub struct HeartbeatTriggerMsg;

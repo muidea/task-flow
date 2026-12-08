@@ -637,4 +637,182 @@ export class TaskFlowApiClient {
       body: JSON.stringify({ force }),
     });
   }
+
+  // ---- v2.3 Draft Inbox & Triage ----
+
+  async _requestRawForm(path, formData, method = 'POST') {
+    const headers = {};
+    if (this.adminToken) {
+      headers.Authorization = `Bearer ${this.adminToken}`;
+    }
+    const res = await fetch(`${this.baseUrl}${path}`, {
+      method,
+      headers,
+      body: formData,
+    });
+    if (!res.ok) {
+      if (res.status === 401 && typeof this.onAuthRequired === 'function') {
+        this.onAuthRequired();
+      }
+      let msg = `HTTP ${res.status}`;
+      try {
+        const body = await res.json();
+        if (body && body.code && body.message) msg = `[${body.code}] ${body.message}`;
+        else if (body && body.message) msg = body.message;
+      } catch (_) {}
+      const err = new Error(msg);
+      err.status = res.status;
+      throw err;
+    }
+    return res.json();
+  }
+
+  listDrafts(params = {}) {
+    const q = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') q.set(k, String(v));
+    });
+    const qs = q.toString();
+    return this._request(`/drafts${qs ? `?${qs}` : ''}`);
+  }
+
+  getDraft(draftId) {
+    return this._request(`/drafts/${encodeURIComponent(draftId)}`);
+  }
+
+  createDraftJson(payload) {
+    return this._request('/drafts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  createDraftMultipart(formData) {
+    return this._requestRawForm('/drafts', formData, 'POST');
+  }
+
+  patchDraft(draftId, payload) {
+    return this._request(`/drafts/${encodeURIComponent(draftId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  deleteDraft(draftId) {
+    return this._request(`/drafts/${encodeURIComponent(draftId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  retriageDraft(draftId, { force_overwrite = false } = {}) {
+    return this._request(`/drafts/${encodeURIComponent(draftId)}/triage`, {
+      method: 'POST',
+      body: JSON.stringify({ force_overwrite }),
+    });
+  }
+
+  uploadDraftAttachmentsMultipart(draftId, formData) {
+    return this._requestRawForm(`/drafts/${encodeURIComponent(draftId)}/attachments`, formData, 'POST');
+  }
+
+  deleteDraftAttachment(draftId, attId) {
+    return this._request(
+      `/drafts/${encodeURIComponent(draftId)}/attachments/${encodeURIComponent(attId)}`,
+      { method: 'DELETE' }
+    );
+  }
+
+  async fetchDraftAttachmentBlob(draftId, attId, { inline = false } = {}) {
+    const headers = {};
+    if (this.adminToken) {
+      headers.Authorization = `Bearer ${this.adminToken}`;
+    }
+    const qs = inline ? '?inline=true' : '';
+    const res = await fetch(
+      `${this.baseUrl}/drafts/${encodeURIComponent(draftId)}/attachments/${encodeURIComponent(attId)}${qs}`,
+      { headers }
+    );
+    if (!res.ok) {
+      if (res.status === 401 && typeof this.onAuthRequired === 'function') {
+        this.onAuthRequired();
+      }
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const blob = await res.blob();
+    return {
+      blob,
+      contentType: res.headers.get('content-type') || blob.type || 'application/octet-stream',
+      contentDisposition: res.headers.get('content-disposition') || '',
+    };
+  }
+
+  mergeDrafts(payload) {
+    return this._request('/drafts/merge', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  dispatchDraft(draftId, payload) {
+    return this._request(`/drafts/${encodeURIComponent(draftId)}/dispatch`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  getDraftTriageSettings() {
+    return this._request('/drafts/triage-settings');
+  }
+
+  updateDraftTriageSettings(payload) {
+    return this._request('/drafts/triage-settings', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  testDraftTriageSettings(payload = null) {
+    return this._request(
+      '/drafts/triage-settings/test',
+      payload
+        ? {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          }
+        : {
+            method: 'POST',
+          }
+    );
+  }
+
+  listDraftIngestTokens() {
+    return this._request('/drafts/ingest-tokens');
+  }
+
+  createDraftIngestToken(payload) {
+    return this._request('/drafts/ingest-tokens', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  patchDraftIngestToken(tokenId, payload) {
+    return this._request(`/drafts/ingest-tokens/${encodeURIComponent(tokenId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  rotateDraftIngestToken(tokenId) {
+    return this._request(`/drafts/ingest-tokens/${encodeURIComponent(tokenId)}/rotate`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }
+
+  deleteDraftIngestToken(tokenId) {
+    return this._request(`/drafts/ingest-tokens/${encodeURIComponent(tokenId)}`, {
+      method: 'DELETE',
+    });
+  }
 }

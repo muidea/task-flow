@@ -1,0 +1,832 @@
+use crate::model::TaskPriority;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DraftDomain {
+    #[default]
+    Work,
+    Life,
+    Personal,
+    Other,
+}
+
+impl DraftDomain {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Work => "WORK",
+            Self::Life => "LIFE",
+            Self::Personal => "PERSONAL",
+            Self::Other => "OTHER",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "WORK" => Some(Self::Work),
+            "LIFE" => Some(Self::Life),
+            "PERSONAL" => Some(Self::Personal),
+            "OTHER" => Some(Self::Other),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DraftKind {
+    Idea,
+    Issue,
+    Todo,
+    #[default]
+    Note,
+}
+
+impl DraftKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Idea => "IDEA",
+            Self::Issue => "ISSUE",
+            Self::Todo => "TODO",
+            Self::Note => "NOTE",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "IDEA" => Some(Self::Idea),
+            "ISSUE" => Some(Self::Issue),
+            "TODO" => Some(Self::Todo),
+            "NOTE" => Some(Self::Note),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DraftStatus {
+    #[default]
+    Captured,
+    Triaged,
+    Dispatched,
+    Kept,
+    Merged,
+    Archived,
+}
+
+impl DraftStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Captured => "CAPTURED",
+            Self::Triaged => "TRIAGED",
+            Self::Dispatched => "DISPATCHED",
+            Self::Kept => "KEPT",
+            Self::Merged => "MERGED",
+            Self::Archived => "ARCHIVED",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "CAPTURED" => Some(Self::Captured),
+            "TRIAGED" => Some(Self::Triaged),
+            "DISPATCHED" => Some(Self::Dispatched),
+            "KEPT" => Some(Self::Kept),
+            "MERGED" => Some(Self::Merged),
+            "ARCHIVED" => Some(Self::Archived),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DraftSource {
+    #[default]
+    WebQuick,
+    WebInbox,
+    Webhook,
+    Shortcut,
+    Merge,
+}
+
+impl DraftSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::WebQuick => "WEB_QUICK",
+            Self::WebInbox => "WEB_INBOX",
+            Self::Webhook => "WEBHOOK",
+            Self::Shortcut => "SHORTCUT",
+            Self::Merge => "MERGE",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "WEB_QUICK" => Some(Self::WebQuick),
+            "WEB_INBOX" => Some(Self::WebInbox),
+            "WEBHOOK" => Some(Self::Webhook),
+            "SHORTCUT" => Some(Self::Shortcut),
+            "MERGE" => Some(Self::Merge),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DraftTriageStatus {
+    #[default]
+    Pending,
+    Running,
+    Done,
+    Failed,
+}
+
+impl DraftTriageStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "PENDING",
+            Self::Running => "RUNNING",
+            Self::Done => "DONE",
+            Self::Failed => "FAILED",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "PENDING" => Some(Self::Pending),
+            "RUNNING" => Some(Self::Running),
+            "DONE" => Some(Self::Done),
+            "FAILED" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DraftTriageMode {
+    #[default]
+    RulesOnly,
+    LlmApi,
+    AcpAgent,
+}
+
+impl DraftTriageMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::RulesOnly => "RULES_ONLY",
+            Self::LlmApi => "LLM_API",
+            Self::AcpAgent => "ACP_AGENT",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "RULES_ONLY" => Some(Self::RulesOnly),
+            "LLM_API" => Some(Self::LlmApi),
+            "ACP_AGENT" => Some(Self::AcpAgent),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DraftDispatchMode {
+    #[default]
+    WorkTask,
+    AcpTurn,
+    NewWorkspacePrefill,
+    KeepNote,
+}
+
+impl DraftDispatchMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::WorkTask => "WORK_TASK",
+            Self::AcpTurn => "ACP_TURN",
+            Self::NewWorkspacePrefill => "NEW_WORKSPACE_PREFILL",
+            Self::KeepNote => "KEEP_NOTE",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "WORK_TASK" => Some(Self::WorkTask),
+            "ACP_TURN" => Some(Self::AcpTurn),
+            "NEW_WORKSPACE_PREFILL" => Some(Self::NewWorkspacePrefill),
+            "KEEP_NOTE" => Some(Self::KeepNote),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AttachmentHandoverStatus {
+    #[default]
+    ControlLocal,
+    HandedOver,
+    RetainedFallback,
+}
+
+impl AttachmentHandoverStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ControlLocal => "CONTROL_LOCAL",
+            Self::HandedOver => "HANDED_OVER",
+            Self::RetainedFallback => "RETAINED_FALLBACK",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "CONTROL_LOCAL" => Some(Self::ControlLocal),
+            "HANDED_OVER" => Some(Self::HandedOver),
+            "RETAINED_FALLBACK" => Some(Self::RetainedFallback),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DraftMatchCandidate {
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub confidence: f32,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DraftAttachment {
+    pub attachment_id: String,
+    pub draft_id: String,
+    pub original_filename: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub handover_status: AttachmentHandoverStatus,
+    #[serde(default)]
+    pub handover_workspace_id: Option<String>,
+    #[serde(default)]
+    pub handover_rel_path: Option<String>,
+    #[serde(default)]
+    pub handover_commit_sha: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DraftEntry {
+    pub draft_id: String,
+    pub raw_content: String,
+    pub source: DraftSource,
+    #[serde(default)]
+    pub source_token_id: Option<String>,
+    #[serde(default)]
+    pub external_ref: Option<String>,
+    pub status: DraftStatus,
+
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub organized_summary: Option<String>,
+    #[serde(default)]
+    pub action_items: Vec<String>,
+    #[serde(default)]
+    pub domain: Option<DraftDomain>,
+    #[serde(default)]
+    pub kind: Option<DraftKind>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub priority: Option<TaskPriority>,
+    #[serde(default)]
+    pub user_locked_fields: Vec<String>,
+
+    pub triage_status: DraftTriageStatus,
+    #[serde(default)]
+    pub triage_provider: Option<DraftTriageMode>,
+    #[serde(default)]
+    pub triage_error: Option<String>,
+    #[serde(default)]
+    pub triaged_at: Option<String>,
+
+    #[serde(default)]
+    pub matched_workspace_id: Option<String>,
+    #[serde(default)]
+    pub match_confidence: Option<f32>,
+    #[serde(default)]
+    pub match_reason: Option<String>,
+    #[serde(default)]
+    pub match_candidates: Vec<DraftMatchCandidate>,
+    #[serde(default)]
+    pub suggested_dispatch_mode: Option<DraftDispatchMode>,
+
+    #[serde(default)]
+    pub merged_from_ids: Vec<String>,
+    #[serde(default)]
+    pub merged_into_draft_id: Option<String>,
+    #[serde(default)]
+    pub dispatched_workspace_id: Option<String>,
+    #[serde(default)]
+    pub dispatched_task_id: Option<String>,
+    #[serde(default)]
+    pub dispatched_item_id: Option<String>,
+    #[serde(default)]
+    pub dispatched_session_key: Option<String>,
+    #[serde(default)]
+    pub dispatched_commit_sha: Option<String>,
+    #[serde(default)]
+    pub dispatched_at: Option<String>,
+
+    #[serde(default)]
+    pub attachments: Vec<DraftAttachment>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DraftListCounts {
+    pub pending: u64,
+    pub dispatched: u64,
+    pub kept: u64,
+    pub merged: u64,
+    pub all: u64,
+    pub with_attachments: u64,
+    pub life_personal: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DraftListResponse {
+    pub entries: Vec<DraftEntry>,
+    pub counts: DraftListCounts,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DraftListQuery {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub matched_workspace_id: Option<String>,
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub offset: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DraftTriageSettings {
+    pub mode: DraftTriageMode,
+    #[serde(default)]
+    pub llm_endpoint_resource_id: Option<String>,
+    #[serde(default)]
+    pub llm_model_override: Option<String>,
+    pub llm_timeout_secs: u64,
+    #[serde(default)]
+    pub enable_vision_for_images: bool,
+    #[serde(default)]
+    pub acp_agent_profile: Option<String>,
+    #[serde(default)]
+    pub acp_preferred_node_id: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UpdateDraftTriageSettingsRequest {
+    pub mode: DraftTriageMode,
+    #[serde(default)]
+    pub llm_endpoint_resource_id: Option<String>,
+    #[serde(default)]
+    pub llm_model_override: Option<String>,
+    #[serde(default)]
+    pub llm_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub enable_vision_for_images: Option<bool>,
+    #[serde(default)]
+    pub acp_agent_profile: Option<String>,
+    #[serde(default)]
+    pub acp_preferred_node_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestDraftTriageSettingsResponse {
+    pub ok: bool,
+    pub mode: DraftTriageMode,
+    pub detail: String,
+    pub latency_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DraftIngestTokenSummary {
+    pub token_id: String,
+    pub name: String,
+    pub masked_prefix: String,
+    pub enabled: bool,
+    pub default_source: DraftSource,
+    #[serde(default)]
+    pub default_domain: Option<DraftDomain>,
+    #[serde(default)]
+    pub default_kind: Option<DraftKind>,
+    #[serde(default)]
+    pub default_tags: Vec<String>,
+    #[serde(default)]
+    pub default_workspace_hint: Option<String>,
+    #[serde(default)]
+    pub last_used_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateDraftIngestTokenRequest {
+    pub name: String,
+    #[serde(default)]
+    pub default_source: Option<DraftSource>,
+    #[serde(default)]
+    pub default_domain: Option<DraftDomain>,
+    #[serde(default)]
+    pub default_kind: Option<DraftKind>,
+    #[serde(default)]
+    pub default_tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub default_workspace_hint: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CreateDraftIngestTokenResponse {
+    pub token: DraftIngestTokenSummary,
+    pub plaintext_token: String,
+}
+
+impl std::fmt::Debug for CreateDraftIngestTokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateDraftIngestTokenResponse")
+            .field("token", &self.token)
+            .field("plaintext_token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PatchDraftIngestTokenRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub default_source: Option<DraftSource>,
+    #[serde(default)]
+    pub default_domain: Option<DraftDomain>,
+    #[serde(default)]
+    pub clear_default_domain: Option<bool>,
+    #[serde(default)]
+    pub default_kind: Option<DraftKind>,
+    #[serde(default)]
+    pub clear_default_kind: Option<bool>,
+    #[serde(default)]
+    pub default_tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub default_workspace_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CreateDraftRequest {
+    #[serde(default)]
+    pub raw_content: String,
+    #[serde(default)]
+    pub source: Option<DraftSource>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub domain: Option<DraftDomain>,
+    #[serde(default)]
+    pub kind: Option<DraftKind>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub priority: Option<TaskPriority>,
+    #[serde(default)]
+    pub auto_triage: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PatchDraftRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub organized_summary: Option<String>,
+    #[serde(default)]
+    pub action_items: Option<Vec<String>>,
+    #[serde(default)]
+    pub domain: Option<DraftDomain>,
+    #[serde(default)]
+    pub kind: Option<DraftKind>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub priority: Option<TaskPriority>,
+    #[serde(default)]
+    pub matched_workspace_id: Option<String>,
+    #[serde(default)]
+    pub status: Option<DraftStatus>,
+    #[serde(default)]
+    pub lock_edited_fields: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RetriageDraftRequest {
+    #[serde(default)]
+    pub force_overwrite: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergeDraftsRequest {
+    pub draft_ids: Vec<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub raw_content_override: Option<String>,
+    #[serde(default)]
+    pub auto_triage: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DispatchDraftRequest {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub mode: DraftDispatchMode,
+    #[serde(default)]
+    pub existing_task_id: Option<String>,
+    #[serde(default)]
+    pub task_name: Option<String>,
+    #[serde(default)]
+    pub agent_profile: Option<String>,
+    #[serde(default)]
+    pub session_target: Option<String>,
+    #[serde(default)]
+    pub trigger_immediately: Option<bool>,
+    #[serde(default)]
+    pub handover_attachments: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DispatchDraftResponse {
+    pub draft: DraftEntry,
+    #[serde(default)]
+    pub created_task_id: Option<String>,
+    #[serde(default)]
+    pub created_item_id: Option<String>,
+    #[serde(default)]
+    pub handover_dir: Option<String>,
+    #[serde(default)]
+    pub handover_commit_sha: Option<String>,
+    pub node_sync_state: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IngestAttachmentPayload {
+    pub filename: String,
+    pub mime_type: String,
+    pub content_base64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct IngestDraftRequest {
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub domain: Option<DraftDomain>,
+    #[serde(default)]
+    pub kind: Option<DraftKind>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub workspace_hint: Option<String>,
+    #[serde(default)]
+    pub external_ref: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<IngestAttachmentPayload>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IngestDraftResponse {
+    pub draft: DraftEntry,
+    pub deduplicated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentTriageWorkspaceDigest {
+    pub workspace_id: String,
+    pub name: String,
+    pub owner_group: String,
+    pub common_goal: String,
+    pub affinity_tags: Vec<String>,
+    pub routing_keywords: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentTriageRequest {
+    pub draft_id: String,
+    pub agent_profile: String,
+    pub raw_content: String,
+    pub attachment_hints: Vec<String>,
+    pub workspace_catalog: Vec<AgentTriageWorkspaceDigest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentTriageResponse {
+    pub result_json: Value,
+    pub provider_detail: String,
+}
+
+fn take_chars_and_bytes(s: &str, max_chars: usize, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for ch in s.chars().take(max_chars) {
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn is_windows_reserved_stem(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Sanitize a user-supplied attachment filename to prevent path traversal, Windows reserved names,
+/// and invalid path characters, preserving extension and keeping length <= 120 chars / <= 200 UTF-8 bytes.
+pub fn sanitize_attachment_filename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let mut cleaned = String::with_capacity(base.len());
+    for ch in base.chars() {
+        if ch.is_control()
+            || matches!(
+                ch,
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0'
+            )
+        {
+            cleaned.push('_');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", ".");
+    }
+    let trimmed = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return "attachment.bin".to_string();
+    }
+
+    let candidate = if trimmed.chars().count() <= 120 && trimmed.len() <= 200 {
+        trimmed.to_string()
+    } else if let Some((stem, ext)) = trimmed.rsplit_once('.') {
+        let ext_clean = take_chars_and_bytes(
+            ext.trim_matches(|c: char| c == '.' || c.is_whitespace()),
+            16,
+            32,
+        );
+        if ext_clean.is_empty() {
+            take_chars_and_bytes(trimmed, 120, 200)
+        } else {
+            let max_stem_chars = 120usize
+                .saturating_sub(ext_clean.chars().count() + 1)
+                .max(1);
+            let max_stem_bytes = 200usize.saturating_sub(ext_clean.len() + 1).max(1);
+            let stem_clean = take_chars_and_bytes(stem, max_stem_chars, max_stem_bytes)
+                .trim_matches(|c: char| c == '.' || c.is_whitespace())
+                .to_string();
+            if stem_clean.is_empty() {
+                format!("att.{ext_clean}")
+            } else {
+                format!("{stem_clean}.{ext_clean}")
+            }
+        }
+    } else {
+        take_chars_and_bytes(trimmed, 120, 200)
+    };
+
+    let normalized = candidate
+        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_string();
+    if normalized.is_empty() || normalized == "." || normalized == ".." {
+        return "attachment.bin".to_string();
+    }
+    if is_windows_reserved_stem(&normalized) {
+        let prefixed = format!("_{normalized}");
+        return take_chars_and_bytes(&prefixed, 120, 200);
+    }
+    normalized
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_attachment_filename_handles_traversal_and_long_names() {
+        assert_eq!(sanitize_attachment_filename("../../etc/passwd"), "passwd");
+        assert_eq!(
+            sanitize_attachment_filename(r"C:\fakepath\..hidden..png"),
+            "hidden.png"
+        );
+        assert_eq!(sanitize_attachment_filename("..."), "attachment.bin");
+        assert_eq!(sanitize_attachment_filename(". ."), "attachment.bin");
+        assert_eq!(sanitize_attachment_filename(". .."), "attachment.bin");
+        assert_eq!(sanitize_attachment_filename(""), "attachment.bin");
+        assert_eq!(sanitize_attachment_filename("report."), "report");
+        assert_eq!(sanitize_attachment_filename("CON.png"), "_CON.png");
+        assert_eq!(sanitize_attachment_filename("nul"), "_nul");
+
+        let long_name = format!("{}.png", "a".repeat(150));
+        let sanitized = sanitize_attachment_filename(&long_name);
+        assert!(sanitized.chars().count() <= 120);
+        assert!(sanitized.len() <= 200);
+        assert!(sanitized.ends_with(".png"));
+
+        let cjk_long = format!("{}.png", "中".repeat(90));
+        let cjk_sanitized = sanitize_attachment_filename(&cjk_long);
+        assert!(cjk_sanitized.chars().count() <= 120);
+        assert!(cjk_sanitized.len() <= 200);
+        assert!(cjk_sanitized.ends_with(".png"));
+    }
+
+    #[test]
+    fn ingest_token_response_redacts_debug_plaintext() {
+        let resp = CreateDraftIngestTokenResponse {
+            token: DraftIngestTokenSummary {
+                token_id: "TOK-1".into(),
+                name: "shortcut".into(),
+                masked_prefix: "tf_in_abcd...".into(),
+                enabled: true,
+                default_source: DraftSource::Shortcut,
+                default_domain: None,
+                default_kind: None,
+                default_tags: vec![],
+                default_workspace_hint: None,
+                last_used_at: None,
+                created_at: "2026-01-01T00:00:00Z".into(),
+            },
+            plaintext_token: "tf_in_super_secret_token_value".into(),
+        };
+        let dbg = format!("{resp:?}");
+        assert!(!dbg.contains("tf_in_super_secret_token_value"));
+        assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn draft_enums_parse_and_roundtrip() {
+        assert_eq!(DraftDomain::parse("life"), Some(DraftDomain::Life));
+        assert_eq!(DraftKind::parse("issue"), Some(DraftKind::Issue));
+        assert_eq!(DraftStatus::parse("triaged"), Some(DraftStatus::Triaged));
+        assert_eq!(DraftSource::parse("shortcut"), Some(DraftSource::Shortcut));
+        assert_eq!(
+            DraftTriageMode::parse("llm_api"),
+            Some(DraftTriageMode::LlmApi)
+        );
+        assert_eq!(
+            AttachmentHandoverStatus::parse("handed_over"),
+            Some(AttachmentHandoverStatus::HandedOver)
+        );
+
+        let val = serde_json::to_string(&DraftTriageMode::AcpAgent).unwrap();
+        assert_eq!(val, "\"ACP_AGENT\"");
+    }
+}

@@ -1,0 +1,2653 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TaskFlow v2.3 — 临时草案收件箱、自动整理与附件交接交互原型</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Ccircle cx='10' cy='10' r='2.5' fill='%23fff'/%3E%3Ccircle cx='22' cy='10' r='2.5' fill='%23fff'/%3E%3Ccircle cx='16' cy='22' r='2.5' fill='%23fff'/%3E%3Cpath d='M10 10l12 0M10 10l6 12M22 10l-6 12' stroke='%23fff' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E" />
+  <style>
+    :root {
+      --bg-page: #f8fafc;
+      --surface: #ffffff;
+      --surface-soft: #f1f5f9;
+      --sidebar: #0f172a;
+      --sidebar-border: #1e293b;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text: #0f172a;
+      --text-sec: #334155;
+      --text-muted: #475569;
+      --text-soft: #64748b;
+      --text-faint: #94a3b8;
+      --blue: #2563eb;
+      --blue-soft: #eff6ff;
+      --blue-border: #bfdbfe;
+      --indigo: #4f46e5;
+      --indigo-dark: #4338ca;
+      --indigo-soft: #eef2ff;
+      --indigo-border: #c7d2fe;
+      --violet: #7c3aed;
+      --violet-soft: #f5f3ff;
+      --violet-border: #ddd6fe;
+      --cyan: #0e7490;
+      --cyan-soft: #ecfeff;
+      --cyan-border: #a5f3fc;
+      --emerald: #059669;
+      --emerald-soft: #ecfdf5;
+      --emerald-border: #a7f3d0;
+      --amber: #b45309;
+      --amber-soft: #fffbeb;
+      --amber-border: #fde68a;
+      --rose: #be123c;
+      --rose-soft: #fff1f2;
+      --rose-border: #fecdd3;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "PingFang SC", "Microsoft YaHei", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+      --shadow-md: 0 4px 12px rgba(15, 23, 42, 0.08);
+      --shadow-2xl: 0 24px 48px rgba(15, 23, 42, 0.22);
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background: var(--bg-page);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    button, input, select, textarea { font-family: inherit; font-size: inherit; color: inherit; }
+    button { cursor: pointer; }
+    .mono { font-family: var(--font-mono); }
+    .hidden { display: none !important; }
+    .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    /* Shell */
+    .app-shell { min-height: 100vh; display: flex; position: relative; }
+
+    /* Sidebar */
+    #sidebar {
+      width: 240px;
+      background: var(--sidebar);
+      color: #f1f5f9;
+      border-right: 1px solid var(--sidebar-border);
+      display: flex;
+      flex-direction: column;
+      flex-shrink: 0;
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      transition: width 180ms ease, transform 180ms ease;
+      z-index: 30;
+    }
+    #sidebar.collapsed { width: 68px; }
+    #sidebar.collapsed .sb-label { display: none; }
+    #sidebar.collapsed .nav-btn { justify-content: center; padding: 10px 8px; }
+
+    .sb-head {
+      height: 56px;
+      padding: 0 14px;
+      border-bottom: 1px solid var(--sidebar-border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .sb-brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .sb-logo {
+      width: 32px; height: 32px; border-radius: 9px; background: var(--blue);
+      display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+      box-shadow: 0 2px 6px rgba(37, 99, 235, 0.35);
+    }
+    .sb-nav { flex: 1; padding: 14px 10px; display: flex; flex-direction: column; gap: 6px; overflow-y: auto; }
+    .nav-btn {
+      width: 100%;
+      border: 0;
+      background: transparent;
+      color: #cbd5e1;
+      border-radius: 9px;
+      padding: 9px 11px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 12px;
+      font-weight: 500;
+      transition: background 140ms ease, color 140ms ease;
+      text-align: left;
+    }
+    .nav-btn:hover { background: #1e293b; color: #ffffff; }
+    .nav-btn.active { background: var(--blue); color: #ffffff; font-weight: 600; }
+    .sb-pill {
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 700;
+      background: #1e293b;
+      color: #cbd5e1;
+    }
+    .sb-pill.alert { background: #e11d48; color: #fff; }
+    .sb-pill.accent { background: #4f46e5; color: #fff; }
+    .nav-btn.active .sb-pill { background: rgba(255,255,255,0.22); color: #fff; }
+    .sb-foot {
+      padding: 10px 12px;
+      border-top: 1px solid var(--sidebar-border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .conn-badge {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 11px;
+      background: #1e293b;
+      color: #86efac;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .dot-live { width: 7px; height: 7px; border-radius: 999px; background: #22c55e; display: inline-block; }
+
+    /* Main workspace */
+    .main-col { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 25;
+      background: rgba(255,255,255,0.94);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+      padding: 11px 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .topbar-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .page-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .page-title-row h1 { margin: 0; font-size: 17px; font-weight: 700; letter-spacing: -0.01em; }
+    .page-subtitle { margin: 2px 0 0; font-size: 12px; color: var(--text-soft); }
+    .topbar-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+    main { padding: 20px 24px 36px; display: flex; flex-direction: column; gap: 18px; }
+
+    /* Common buttons & badges */
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 7px 12px; border-radius: 8px; font-size: 12px; font-weight: 600;
+      border: 1px solid var(--border); background: #fff; color: var(--text-sec);
+      transition: all 130ms ease;
+      white-space: nowrap;
+    }
+    .btn:hover { background: #f8fafc; border-color: var(--border-strong); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-sm { padding: 4px 9px; font-size: 11px; border-radius: 7px; }
+    .btn-xs { padding: 2px 7px; font-size: 10.5px; border-radius: 6px; }
+    .btn-dark { background: #0f172a; border-color: #0f172a; color: #fff; }
+    .btn-dark:hover { background: #1e293b; border-color: #1e293b; }
+    .btn-primary { background: var(--indigo); border-color: var(--indigo); color: #fff; }
+    .btn-primary:hover { background: var(--indigo-dark); border-color: var(--indigo-dark); }
+    .btn-emerald { background: #059669; border-color: #059669; color: #fff; }
+    .btn-emerald:hover { background: #047857; border-color: #047857; }
+    .btn-rose { background: #e11d48; border-color: #e11d48; color: #fff; }
+    .btn-rose:hover { background: #be123c; border-color: #be123c; }
+    .btn-soft-indigo { background: var(--indigo-soft); border-color: var(--indigo-border); color: var(--indigo-dark); }
+    .btn-soft-indigo:hover { background: #e0e7ff; }
+    .btn-soft-rose { background: var(--rose-soft); border-color: var(--rose-border); color: var(--rose); }
+    .btn-soft-amber { background: var(--amber-soft); border-color: var(--amber-border); color: var(--amber); }
+
+    .badge {
+      display: inline-flex; align-items: center; gap: 4px;
+      padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
+      border: 1px solid var(--border); background: #f8fafc; color: var(--text-muted);
+      white-space: nowrap;
+    }
+    .badge-indigo { background: var(--indigo-soft); border-color: var(--indigo-border); color: var(--indigo-dark); }
+    .badge-blue { background: var(--blue-soft); border-color: var(--blue-border); color: var(--blue); }
+    .badge-emerald { background: var(--emerald-soft); border-color: var(--emerald-border); color: var(--emerald); }
+    .badge-amber { background: var(--amber-soft); border-color: var(--amber-border); color: var(--amber); }
+    .badge-rose { background: var(--rose-soft); border-color: var(--rose-border); color: var(--rose); }
+    .badge-violet { background: var(--violet-soft); border-color: var(--violet-border); color: var(--violet); }
+    .badge-cyan { background: var(--cyan-soft); border-color: var(--cyan-border); color: var(--cyan); }
+
+    /* Cards & Grids */
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      box-shadow: var(--shadow-sm);
+    }
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+    .kpi-card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+      padding: 14px 16px; box-shadow: var(--shadow-sm); text-align: left;
+      transition: border-color 140ms ease, box-shadow 140ms ease;
+    }
+    .kpi-card:hover { border-color: var(--indigo-border); box-shadow: var(--shadow-md); }
+    .kpi-label { font-size: 11.5px; color: var(--text-soft); display: flex; justify-content: space-between; }
+    .kpi-val { font-size: 24px; font-weight: 800; margin-top: 4px; letter-spacing: -0.02em; }
+    .kpi-sub { font-size: 11px; color: var(--text-soft); margin-top: 2px; }
+
+    /* Segmented pills & filters */
+    .seg-bar { display: inline-flex; padding: 3px; border-radius: 10px; background: var(--surface-soft); border: 1px solid var(--border); gap: 2px; flex-wrap: wrap; }
+    .seg-pill {
+      border: 0; background: transparent; padding: 5px 11px; border-radius: 7px;
+      font-size: 12px; font-weight: 600; color: var(--text-muted);
+    }
+    .seg-pill.active { background: #fff; color: var(--indigo-dark); box-shadow: 0 1px 2px rgba(15,23,42,0.08); }
+
+    .input, .select, .textarea {
+      border: 1px solid var(--border-strong);
+      background: #fff;
+      border-radius: 8px;
+      padding: 7px 10px;
+      font-size: 12px;
+      outline: none;
+      transition: border-color 120ms ease, box-shadow 120ms ease;
+    }
+    .input:focus, .select:focus, .textarea:focus {
+      border-color: var(--indigo);
+      box-shadow: 0 0 0 3px rgba(79,70,229,0.12);
+    }
+
+    /* Draft cards */
+    .draft-list { display: flex; flex-direction: column; gap: 12px; }
+    .draft-card {
+      background: #fff; border: 1px solid var(--border); border-radius: 14px;
+      padding: 15px 16px; box-shadow: var(--shadow-sm);
+      transition: border-color 140ms ease, box-shadow 140ms ease;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .draft-card:hover { border-color: #c7d2fe; box-shadow: var(--shadow-md); }
+    .draft-card.selected { border-color: var(--indigo); background: #fafbff; }
+    .draft-card.organizing { border-color: #a5b4fc; background: linear-gradient(90deg, #ffffff 0%, #eef2ff 50%, #ffffff 100%); }
+
+    .draft-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+    .draft-card-left { display: flex; align-items: flex-start; gap: 10px; min-width: 0; flex: 1; }
+    .draft-title { font-size: 14px; font-weight: 700; color: var(--text); margin: 0; }
+    .draft-raw {
+      font-size: 12px; color: var(--text-muted); background: #f8fafc;
+      border: 1px solid #eef2f7; border-radius: 8px; padding: 8px 10px;
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+    }
+    .draft-summary-box {
+      font-size: 12px; color: var(--text-sec); background: #f8fafc;
+      border-left: 3px solid var(--indigo); border-radius: 6px; padding: 7px 10px;
+    }
+    .draft-match-bar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 8px 11px; border-radius: 10px; background: #f8fafc; border: 1px solid var(--border);
+    }
+
+    .att-strip { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .att-chip {
+      display: inline-flex; align-items: center; gap: 7px; padding: 4px 8px;
+      border-radius: 8px; border: 1px solid var(--border); background: #fff; font-size: 11px;
+      transition: border-color 120ms ease;
+    }
+    .att-chip:hover { border-color: var(--indigo); }
+    .att-thumb { width: 26px; height: 26px; border-radius: 5px; object-fit: cover; border: 1px solid var(--border); }
+
+    /* Batch bar */
+    .batch-bar {
+      position: sticky; top: 68px; z-index: 20;
+      background: #0f172a; color: #f8fafc; border-radius: 12px;
+      padding: 10px 14px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+      box-shadow: var(--shadow-md);
+    }
+
+    /* Modals & Drawers */
+    .overlay {
+      position: fixed; inset: 0; background: rgba(15, 23, 42, 0.52); backdrop-filter: blur(2px);
+      z-index: 50; display: flex; align-items: center; justify-content: center; padding: 16px;
+    }
+    .modal-box {
+      width: 100%; max-width: 680px; max-height: 90vh; background: #fff;
+      border-radius: 16px; border: 1px solid var(--border); box-shadow: var(--shadow-2xl);
+      display: flex; flex-direction: column; overflow: hidden;
+    }
+    .modal-box.wide { max-width: 820px; }
+    .drawer-overlay {
+      position: fixed; inset: 0; background: rgba(15, 23, 42, 0.45); z-index: 50;
+      display: flex; justify-content: flex-end;
+    }
+    .drawer-box {
+      width: 100%; max-width: 640px; height: 100%; background: #fff;
+      border-left: 1px solid var(--border); box-shadow: var(--shadow-2xl);
+      display: flex; flex-direction: column; overflow: hidden;
+    }
+    .modal-head, .drawer-head {
+      padding: 14px 18px; border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; background: #fff;
+    }
+    .modal-body, .drawer-body { padding: 16px 18px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 14px; }
+    .modal-foot, .drawer-foot {
+      padding: 12px 18px; border-top: 1px solid var(--border); background: #f8fafc;
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    }
+
+    /* Dropzone */
+    .dropzone {
+      border: 1.5px dashed var(--border-strong); border-radius: 10px; padding: 12px;
+      background: #f8fafc; text-align: center; transition: all 140ms ease;
+    }
+    .dropzone.dragover { border-color: var(--indigo); background: var(--indigo-soft); }
+
+    /* File tree & workspace views */
+    .split-2 { display: grid; grid-template-columns: 280px 1fr; gap: 14px; }
+    .ws-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 14px; }
+    .tree-item {
+      display: flex; align-items: center; gap: 6px; padding: 5px 8px; border-radius: 7px;
+      font-size: 12px; cursor: pointer;
+    }
+    .tree-item:hover { background: var(--indigo-soft); }
+    .tree-item.active { background: var(--indigo-soft); color: var(--indigo-dark); font-weight: 600; }
+
+    /* Toast */
+    #toast-host {
+      position: fixed; right: 20px; bottom: 20px; z-index: 80;
+      display: flex; flex-direction: column; gap: 8px; max-width: 420px;
+    }
+    .toast-item {
+      background: #0f172a; color: #f8fafc; border: 1px solid #334155;
+      border-radius: 10px; padding: 10px 13px; box-shadow: var(--shadow-md);
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px;
+    }
+    .toast-item.error { background: #881337; border-color: #be123c; }
+
+    .code-pre {
+      background: #0f172a; color: #e2e8f0; border-radius: 10px; padding: 12px;
+      font-family: var(--font-mono); font-size: 11px; line-height: 1.55;
+      overflow-x: auto; white-space: pre-wrap; word-break: break-word; margin: 0;
+    }
+
+    .pulse-dot { width: 8px; height: 8px; border-radius: 999px; background: var(--indigo); animation: pulse 1.2s infinite; display: inline-block; }
+    @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+
+    @media (max-width: 960px) {
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .split-2 { grid-template-columns: 1fr; }
+      #sidebar { position: fixed; left: 0; transform: translateX(-100%); }
+      #sidebar.mobile-open { transform: translateX(0); }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Sidebar -->
+    <aside id="sidebar">
+      <div class="sb-head">
+        <div class="sb-brand">
+          <span class="sb-logo">
+            <svg width="18" height="18" viewBox="0 0 32 32" fill="none">
+              <circle cx="10" cy="10" r="2.5" fill="#fff"/>
+              <circle cx="22" cy="10" r="2.5" fill="#fff"/>
+              <circle cx="16" cy="22" r="2.5" fill="#fff"/>
+              <path d="M10 10l12 0M10 10l6 12M22 10l-6 12" stroke="#fff" stroke-width="2" stroke-linecap="round"/>
+            </svg>
+          </span>
+          <div class="sb-label truncate">
+            <div style="font-weight:700;font-size:14px;color:#fff;line-height:1.2;">TaskFlow</div>
+            <div style="font-size:11px;color:#94a3b8;line-height:1.2;">控制面 · v2.3 原型</div>
+          </div>
+        </div>
+      </div>
+
+      <nav class="sb-nav">
+        <button data-tab="overview" type="button" class="nav-btn">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+          <span class="sb-label" style="flex:1;">监控总览</span>
+        </button>
+        <button data-tab="drafts" type="button" class="nav-btn active">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 4h16v12H7l-3 3V4z"/><path d="M8 9h8M8 12h5"/></svg>
+          <span class="sb-label" style="flex:1;">临时草案</span>
+          <span id="nav-drafts-badge" class="sb-label sb-pill accent">0</span>
+        </button>
+        <button data-tab="workspaces" type="button" class="nav-btn">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
+          <span class="sb-label" style="flex:1;">工作区管理</span>
+          <span id="nav-workspaces-count" class="sb-label sb-pill">0</span>
+        </button>
+        <button data-tab="topology" type="button" class="nav-btn">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="3" width="20" height="7" rx="1.5"/><rect x="2" y="14" width="20" height="7" rx="1.5"/><circle cx="6" cy="6.5" r="1"/><circle cx="6" cy="17.5" r="1"/></svg>
+          <span class="sb-label" style="flex:1;">节点与迁移</span>
+          <span id="nav-nodes-count" class="sb-label sb-pill">0</span>
+        </button>
+        <button data-tab="resources" type="button" class="nav-btn">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg>
+          <span class="sb-label" style="flex:1;">基础数据</span>
+          <span id="nav-resources-count" class="sb-label sb-pill">0</span>
+        </button>
+      </nav>
+
+      <div class="sb-foot">
+        <div class="sb-label conn-badge"><span class="dot-live"></span>交互原型本地运行</div>
+        <button id="collapse-sidebar-btn" type="button" class="btn btn-xs" style="background:#1e293b;border-color:#334155;color:#cbd5e1;" title="收起/展开侧边栏">◀</button>
+      </div>
+    </aside>
+
+    <!-- Main Column -->
+    <div class="main-col">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="mobile-menu-btn" type="button" class="btn btn-sm" style="display:none;">☰</button>
+          <div>
+            <div class="page-title-row">
+              <h1 id="page-title">临时草案收件箱</h1>
+              <span class="badge badge-indigo">v0.2.0-rc.30 · v2.3 交互原型</span>
+              <span id="header-triage-pill" class="badge badge-emerald">整理引擎：LLM API</span>
+            </div>
+            <p id="page-subtitle" class="page-subtitle">随手记录日常工作与生活想法问题，自动整理分类，匹配后按需分派并同步交接附件到目标 Workspace</p>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <button id="open-quick-capture-btn" type="button" class="btn btn-emerald">+ 随手记 <span class="mono" style="opacity:0.85;font-size:10px;">Alt+N</span></button>
+          <button id="open-create-node-btn" type="button" class="btn btn-dark">+ 接入节点</button>
+          <button id="open-create-workspace-btn" type="button" class="btn btn-primary">+ 新建工作区</button>
+        </div>
+      </header>
+
+      <main>
+        <!-- TAB: Drafts -->
+        <section id="tab-drafts" class="tab-panel" style="display:flex;flex-direction:column;gap:14px;">
+          <div class="kpi-grid" id="draft-kpi-grid"></div>
+
+          <div class="card" style="padding:12px 14px;display:flex;flex-direction:column;gap:10px;">
+            <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;">
+              <div class="seg-bar" id="draft-status-tabs"></div>
+              <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+                <button id="open-triage-settings-btn" type="button" class="btn btn-sm btn-soft-indigo">⚙ 整理引擎设置</button>
+                <button id="open-webhook-btn" type="button" class="btn btn-sm">🔗 Webhook / 快捷指令接入</button>
+              </div>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+              <select id="filter-domain" class="select">
+                <option value="ALL">全部领域（工作 / 生活 / 个人）</option>
+                <option value="WORK">工作 (WORK)</option>
+                <option value="LIFE">生活 (LIFE)</option>
+                <option value="PERSONAL">个人学习 (PERSONAL)</option>
+              </select>
+              <select id="filter-kind" class="select">
+                <option value="ALL">全部类型（想法 / 问题 / 待办 / 备忘）</option>
+                <option value="IDEA">想法 (IDEA)</option>
+                <option value="ISSUE">问题 (ISSUE)</option>
+                <option value="TODO">待办 (TODO)</option>
+                <option value="NOTE">备忘 (NOTE)</option>
+              </select>
+              <select id="filter-workspace" class="select">
+                <option value="ALL">全部匹配工作区</option>
+              </select>
+              <input id="filter-search" type="search" class="input" style="min-width:220px;flex:1;" placeholder="搜索正文、标题、标签或匹配理由..." />
+            </div>
+          </div>
+
+          <!-- Batch selection bar -->
+          <div id="draft-batch-bar" class="batch-bar hidden">
+            <div style="display:flex;align-items:center;gap:10px;">
+              <span id="batch-count-label" style="font-weight:700;">已选 0 条草案</span>
+              <span style="font-size:11px;color:#94a3b8;">支持合并多条相关记录为单一草案并统一整理分派</span>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:8px;">
+              <button id="batch-merge-btn" type="button" class="btn btn-sm btn-primary">🔗 合并选中草案</button>
+              <button id="batch-retriage-btn" type="button" class="btn btn-sm">↻ 批量重整理</button>
+              <button id="batch-keep-btn" type="button" class="btn btn-sm">★ 保留为备忘</button>
+              <button id="batch-archive-btn" type="button" class="btn btn-sm">归档</button>
+              <button id="batch-clear-btn" type="button" class="btn btn-sm" style="background:#1e293b;border-color:#334155;color:#e2e8f0;">取消选择</button>
+            </div>
+          </div>
+
+          <div id="draft-list" class="draft-list"></div>
+        </section>
+
+        <!-- TAB: Overview -->
+        <section id="tab-overview" class="tab-panel hidden"></section>
+
+        <!-- TAB: Workspaces -->
+        <section id="tab-workspaces" class="tab-panel hidden"></section>
+
+        <!-- TAB: Topology -->
+        <section id="tab-topology" class="tab-panel hidden"></section>
+
+        <!-- TAB: Resources -->
+        <section id="tab-resources" class="tab-panel hidden"></section>
+      </main>
+    </div>
+  </div>
+
+  <!-- MODAL: Global Quick Capture -->
+  <div id="quick-capture-modal" class="overlay hidden">
+    <div class="modal-box">
+      <div class="modal-head">
+        <div>
+          <div style="font-weight:700;font-size:15px;">+ 随手记 · 临时草案记录</div>
+          <div style="font-size:11px;color:var(--text-soft);">先零摩擦记录，提交后后台自动整理分类与匹配工作区；支持 Ctrl+V 粘贴截图与 Ctrl+Enter 提交</div>
+        </div>
+        <button type="button" data-close="quick-capture-modal" class="btn btn-sm">关闭</button>
+      </div>
+      <div class="modal-body">
+        <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+          <span style="font-size:11px;color:var(--text-soft);">快捷语法插入：</span>
+          <button type="button" class="btn btn-xs qc-chip" data-token="@工作 ">@工作</button>
+          <button type="button" class="btn btn-xs qc-chip" data-token="@生活 ">@生活</button>
+          <button type="button" class="btn btn-xs qc-chip" data-token="!P1 ">!P1</button>
+          <button type="button" class="btn btn-xs qc-chip" data-token="#task-flow ">#task-flow</button>
+          <button type="button" class="btn btn-xs qc-chip" data-token="#计费对账 ">#计费对账</button>
+          <button type="button" class="btn btn-xs qc-chip" data-token="+待排查 ">+待排查</button>
+        </div>
+
+        <textarea id="qc-content" class="textarea" rows="5" placeholder="记下此刻的想法、线上报错、截图说明或生活备忘...&#10;例如：@工作 !P1 控制台全屏切会话偶现未显示最新工具日志（可直接粘贴截图或拖入日志文件）"></textarea>
+
+        <div id="qc-dropzone" class="dropzone">
+          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;">
+            <span style="font-size:12px;color:var(--text-muted);">直接 <b>Ctrl+V</b> 粘贴剪贴板图片、拖拽文件到此处，或</span>
+            <label class="btn btn-xs btn-soft-indigo" style="cursor:pointer;">
+              选择本地文件
+              <input id="qc-file-input" type="file" multiple class="hidden" />
+            </label>
+            <button id="qc-sample-att-btn" type="button" class="btn btn-xs">+ 插入示例报错截图</button>
+          </div>
+          <div id="qc-att-preview" class="att-strip" style="margin-top:8px;justify-content:center;"></div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <div style="font-size:11px;color:var(--text-soft);">提交后自动使用当前引擎（<span id="qc-engine-label" class="mono">LLM_API</span>）异步整理与匹配</div>
+        <div style="display:flex;gap:8px;">
+          <button type="button" data-close="quick-capture-modal" class="btn">取消</button>
+          <button id="qc-submit-btn" type="button" class="btn btn-emerald">保存并自动整理 (Ctrl+Enter)</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: Multi-Draft Merge -->
+  <div id="merge-modal" class="overlay hidden">
+    <div class="modal-box wide">
+      <div class="modal-head">
+        <div>
+          <div style="font-weight:700;font-size:15px;">合并多条临时草案</div>
+          <div style="font-size:11px;color:var(--text-soft);">生成统一的新草案并重新自动整理；原草案将保留在「已合并」中支持溯源</div>
+        </div>
+        <button type="button" data-close="merge-modal" class="btn btn-sm">关闭</button>
+      </div>
+      <div class="modal-body" id="merge-modal-body"></div>
+      <div class="modal-foot">
+        <span style="font-size:11px;color:var(--text-soft);">所有选中草案的附件与标签将去重合并到新草案</span>
+        <div style="display:flex;gap:8px;">
+          <button type="button" data-close="merge-modal" class="btn">取消</button>
+          <button id="merge-confirm-btn" type="button" class="btn btn-primary">确认合并并重整理</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: Formal Dispatch & Attachment Handover -->
+  <div id="dispatch-modal" class="overlay hidden">
+    <div class="modal-box wide">
+      <div class="modal-head">
+        <div>
+          <div style="font-weight:700;font-size:15px;">正式分派到工作区 &amp; 附件同步交接</div>
+          <div style="font-size:11px;color:var(--text-soft);">默认创建 L2 WorkTask + L3 TaskItem，并复用 v2.1 BuiltinGit + sync-files 将正文与附件交接至工作区目录</div>
+        </div>
+        <button type="button" data-close="dispatch-modal" class="btn btn-sm">关闭</button>
+      </div>
+      <div class="modal-body" id="dispatch-modal-body"></div>
+      <div class="modal-foot">
+        <span id="dispatch-foot-hint" style="font-size:11px;color:var(--text-soft);">交接完成后，Control 临时附件将清理并由目标工作区作为单一事实源</span>
+        <div style="display:flex;gap:8px;">
+          <button type="button" data-close="dispatch-modal" class="btn">取消</button>
+          <button id="dispatch-confirm-btn" type="button" class="btn btn-primary">确认正式分派并交接</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: Attachment Preview -->
+  <div id="attachment-preview-modal" class="overlay hidden">
+    <div class="modal-box">
+      <div class="modal-head">
+        <div id="att-prev-title" class="mono" style="font-weight:700;">附件预览</div>
+        <button type="button" data-close="attachment-preview-modal" class="btn btn-sm">关闭</button>
+      </div>
+      <div class="modal-body" id="att-prev-body"></div>
+    </div>
+  </div>
+
+  <!-- DRAWER: Draft Detail -->
+  <div id="draft-detail-drawer" class="drawer-overlay hidden">
+    <div class="drawer-box">
+      <div class="drawer-head">
+        <div style="min-width:0;">
+          <div id="dd-id" class="mono" style="font-size:11px;color:var(--text-soft);">--</div>
+          <div id="dd-heading" style="font-weight:700;font-size:15px;" class="truncate">草案详情</div>
+        </div>
+        <button type="button" data-close="draft-detail-drawer" class="btn btn-sm">关闭</button>
+      </div>
+      <div class="drawer-body" id="draft-detail-body"></div>
+      <div class="drawer-foot" id="draft-detail-foot"></div>
+    </div>
+  </div>
+
+  <!-- DRAWER: Triage Settings -->
+  <div id="triage-settings-drawer" class="drawer-overlay hidden">
+    <div class="drawer-box">
+      <div class="drawer-head">
+        <div>
+          <div style="font-weight:700;font-size:15px;">自动整理引擎设置</div>
+          <div style="font-size:11px;color:var(--text-soft);">支持规则保底、共享资源 LLM API 与集群无状态 ACP Agent 随时切换</div>
+        </div>
+        <button type="button" data-close="triage-settings-drawer" class="btn btn-sm">关闭</button>
+      </div>
+      <div class="drawer-body" id="triage-settings-body"></div>
+      <div class="drawer-foot">
+        <button id="triage-test-btn" type="button" class="btn">⚡ 测试当前引擎连通性</button>
+        <div style="display:flex;gap:8px;">
+          <button type="button" data-close="triage-settings-drawer" class="btn">关闭</button>
+          <button id="triage-save-btn" type="button" class="btn btn-primary">保存设置</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- DRAWER: Webhook / Shortcuts Integration -->
+  <div id="webhook-drawer" class="drawer-overlay hidden">
+    <div class="drawer-box">
+      <div class="drawer-head">
+        <div>
+          <div style="font-weight:700;font-size:15px;">外部 Webhook / 手机快捷指令接入</div>
+          <div style="font-size:11px;color:var(--text-soft);">独立最小权限 ingest_token，仅允许投递草案与附件，支持幂等防重</div>
+        </div>
+        <button type="button" data-close="webhook-drawer" class="btn btn-sm">关闭</button>
+      </div>
+      <div class="drawer-body" id="webhook-body"></div>
+      <div class="drawer-foot">
+        <span style="font-size:11px;color:var(--text-soft);">支持 JSON+Base64 与 Multipart/form-data 双协议</span>
+        <button type="button" data-close="webhook-drawer" class="btn">完成</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- DRAWER: Workspace Detail (Tasks + File Browser showing handed-over drafts/) -->
+  <div id="workspace-detail-drawer" class="drawer-overlay hidden">
+    <div class="drawer-box" style="max-width:780px;">
+      <div class="drawer-head">
+        <div style="min-width:0;">
+          <div id="wd-id" class="mono" style="font-size:11px;color:var(--text-soft);">--</div>
+          <div id="wd-title" style="font-weight:700;font-size:15px;" class="truncate">工作区详情</div>
+        </div>
+        <button type="button" data-close="workspace-detail-drawer" class="btn btn-sm">关闭</button>
+      </div>
+      <div class="drawer-body" id="workspace-detail-body"></div>
+    </div>
+  </div>
+
+  <div id="toast-host"></div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      function esc(s) {
+        return String(s ?? '').replace(/[&<>"']/g, function (c) {
+          return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c];
+        });
+      }
+
+      function nowLabel() {
+        var d = new Date();
+        var pad = function (n) { return String(n).padStart(2, '0'); };
+        return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+      }
+
+      function makeSampleScreenshotDataUrl(titleText, subtitleText) {
+        try {
+          var c = document.createElement('canvas');
+          c.width = 520; c.height = 240;
+          var ctx = c.getContext('2d');
+          ctx.fillStyle = '#0f172a'; ctx.fillRect(0, 0, 520, 240);
+          ctx.fillStyle = '#1e293b'; ctx.fillRect(14, 14, 492, 34);
+          ctx.fillStyle = '#f8fafc'; ctx.font = 'bold 13px monospace';
+          ctx.fillText(titleText || 'TaskFlow Diagnostic Capture', 24, 36);
+          ctx.fillStyle = '#f87171'; ctx.font = '12px monospace';
+          ctx.fillText('ERROR: SSE state_changed missed TURN_COMPLETED cache invalidation', 24, 78);
+          ctx.fillStyle = '#94a3b8';
+          ctx.fillText(subtitleText || 'Session: main | Turn #14 | Workspace: ws-taskflow | Status: RUNNING(stale)', 24, 106);
+          ctx.fillStyle = '#38bdf8';
+          ctx.fillText('> trace: frontend/src/app.js -> deriveAcpExecutionStatus()', 24, 140);
+          ctx.fillStyle = '#4ade80';
+          ctx.fillText('> hint: markAcpRuntimeIdleInMemory() + drainQueuedAcpPromptIfReady()', 24, 168);
+          ctx.strokeStyle = '#334155'; ctx.strokeRect(14, 56, 492, 166);
+          return c.toDataURL('image/png');
+        } catch (_) {
+          return 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+        }
+      }
+
+      var DOMAIN_META = {
+        WORK: { label: '工作', cls: 'badge-indigo' },
+        LIFE: { label: '生活', cls: 'badge-emerald' },
+        PERSONAL: { label: '个人', cls: 'badge-cyan' },
+        OTHER: { label: '其他', cls: 'badge' }
+      };
+      var KIND_META = {
+        IDEA: { label: '想法', cls: 'badge-violet' },
+        ISSUE: { label: '问题', cls: 'badge-rose' },
+        TODO: { label: '待办', cls: 'badge-amber' },
+        NOTE: { label: '备忘', cls: 'badge' }
+      };
+      var STATUS_META = {
+        CAPTURED: { label: '待整理', cls: 'badge-amber' },
+        TRIAGED: { label: '已整理待确认', cls: 'badge-indigo' },
+        DISPATCHED: { label: '已分派推进', cls: 'badge-emerald' },
+        KEPT: { label: '备忘保留', cls: 'badge-cyan' },
+        MERGED: { label: '已合并溯源', cls: 'badge' },
+        ARCHIVED: { label: '已归档', cls: 'badge' }
+      };
+      var SOURCE_LABEL = {
+        WEB_QUICK: '快捷随手记',
+        WEB_INBOX: '收件箱录入',
+        WEBHOOK: '外部 Webhook',
+        SHORTCUT: '手机快捷指令',
+        MERGE: '多条合并'
+      };
+
+      var state = {
+        activeTab: 'drafts',
+        draftSubTab: 'PENDING', // PENDING | DISPATCHED | KEPT | MERGED | ALL
+        filters: { domain: 'ALL', kind: 'ALL', workspace: 'ALL', search: '' },
+        selectedIds: new Set(),
+        activeDraftId: null,
+        detailTab: 'organized', // organized | raw
+        detailDrawerTab: 'main',
+        editingDraftId: null,
+        dispatchDraftId: null,
+        workspaceDetailId: null,
+        workspaceDetailTab: 'tasks', // tasks | files
+        workspaceSelectedFile: null,
+        quickCaptureAttachments: [],
+        webhookExampleTab: 'curl-json',
+
+        triageSettings: {
+          mode: 'LLM_API',
+          llm_endpoint_resource_id: 'res-openai-prod',
+          llm_model_override: 'gpt-4.1-mini',
+          llm_timeout_secs: 25,
+          enable_vision_for_images: true,
+          acp_agent_profile: 'agy',
+          acp_preferred_node_id: 'node-sh-01'
+        },
+
+        resources: [
+          { id: 'res-openai-prod', name: 'OpenAI Compatible Gateway', kind: 'ENDPOINT', url: 'https://llm-gw.internal/v1/chat/completions', model: 'gpt-4.1-mini', api_style: 'openai', cred_name: 'LLM Gateway API Key' },
+          { id: 'res-claude-proxy', name: 'Claude Internal Proxy', kind: 'ENDPOINT', url: 'https://claude-gw.internal/v1/messages', model: 'claude-sonnet-4', api_style: 'anthropic', cred_name: 'Claude Internal Token' },
+          { id: 'res-pg-billing', name: '账单只读库镜像', kind: 'SERVER', url: 'pg-ro.internal:5432', model: '-', api_style: '-', cred_name: 'Billing RO Cred' }
+        ],
+
+        nodes: [
+          { node_id: 'node-sh-01', name: 'shanghai-dev-01', status: 'ONLINE', slots_used: 1, slots_total: 4, profiles: ['agy', 'claude', 'codex'] },
+          { node_id: 'node-bj-02', name: 'beijing-prod-02', status: 'ONLINE', slots_used: 2, slots_total: 4, profiles: ['agy', 'codex'] }
+        ],
+
+        workspaces: [
+          {
+            workspace_id: 'ws-taskflow',
+            name: 'task-flow 控制台与核心引擎',
+            owner_group: 'platform-core',
+            common_goal: '维护 TaskFlow 控制面、Agent 执行器与 Web 实时对话控制台',
+            routing_keywords: ['草案', '收件箱', '气泡', '控制台', 'ACP', '立即发送'],
+            affinity_tags: ['rust', 'frontend', 'acp', 'control'],
+            status: 'IDLE',
+            git_source: 'BUILTIN_MANAGED',
+            assigned_node_id: 'node-sh-01',
+            head_commit_sha: 'a81f49c',
+            node_synced_commit_sha: 'a81f49c',
+            tasks: [
+              {
+                task_id: 'WT-TF-08',
+                name: '修复控制台长静默状态刷新提示',
+                status: 'READY',
+                priority: 'P1',
+                items: [{ item_id: 'TI-TF-21', name: '对照截图核查 45s 阈值切换', status: 'READY', driver: 'ACP_AGENT' }]
+              }
+            ],
+            files: {
+              'README.md': { type: 'text', commit: 'c23d154', content: '# TaskFlow Core Workspace\n工作目录根文件。' },
+              'docs/architecture.md': { type: 'text', commit: 'c23d154', content: '# 架构设计\n控制面与节点协同说明。' },
+              'drafts/DRF-20261207-009/DRAFT.md': {
+                type: 'text',
+                commit: 'a81f49c',
+                content: '# [DRF-20261207-009] 修复控制台长静默状态刷新提示\n\n- 领域: WORK\n- 类型: ISSUE\n- 优先级: P1\n\n## 整理要点\n检查 SSE 连接正常但超过 45 秒未刷新静默文案的问题。\n\n## 原始记录\n在全屏模式下观察到 45 秒后文案偶尔需要切 tab 才刷出。\n'
+              },
+              'drafts/DRF-20261207-009/error-trace.png': {
+                type: 'image',
+                commit: 'a81f49c',
+                dataUrl: null
+              }
+            }
+          },
+          {
+            workspace_id: 'ws-billing',
+            name: '计费对账与发票平台',
+            owner_group: 'fintech-billing',
+            common_goal: '负责渠道对账、税务开票异步补偿与日终核账脚本',
+            routing_keywords: ['账单', '发票', '支付', '对账', '税率', '退款'],
+            affinity_tags: ['go', 'billing', 'mysql', 'cron'],
+            status: 'RUNNING',
+            git_source: 'BUILTIN_MANAGED',
+            assigned_node_id: 'node-bj-02',
+            head_commit_sha: '4d92b10',
+            node_synced_commit_sha: '4d92b10',
+            tasks: [
+              {
+                task_id: 'WT-BL-12',
+                name: '日终对账差异巡检',
+                status: 'RUNNING',
+                priority: 'P1',
+                items: [{ item_id: 'TI-BL-44', name: '执行昨日支付渠道流水核对', status: 'RUNNING', driver: 'ACP_AGENT' }]
+              }
+            ],
+            files: {
+              'README.md': { type: 'text', commit: '4d92b10', content: '# 计费对账工作区\n核心服务正在运行日终核对任务。' }
+            }
+          },
+          {
+            workspace_id: 'ws-mobile-sync',
+            name: 'iOS 移动端同步助手',
+            owner_group: 'mobile-exp',
+            common_goal: '维护快捷指令接入、语音笔记同步与桌面剪贴板桥接工具',
+            routing_keywords: ['快捷指令', 'iOS', '移动端', '剪贴板', '推送'],
+            affinity_tags: ['swift', 'webhook', 'shortcut'],
+            status: 'UNBOUND',
+            git_source: 'BUILTIN_MANAGED',
+            assigned_node_id: null,
+            head_commit_sha: '10e7c8a',
+            node_synced_commit_sha: null,
+            tasks: [],
+            files: {
+              'README.md': { type: 'text', commit: '10e7c8a', content: '# Mobile Sync Workspace\n当前处于 UNBOUND 待调度状态。' }
+            }
+          },
+          {
+            workspace_id: 'ws-legacy-docs',
+            name: '外部运维剧本仓',
+            owner_group: 'sre-ops',
+            common_goal: '外部 Git 托管的 Nginx / Ansible 线上运维巡检剧本',
+            routing_keywords: ['运维', 'nginx', 'ansible', '证书', '监控'],
+            affinity_tags: ['ansible', 'nginx', 'external'],
+            status: 'IDLE',
+            git_source: 'EXTERNAL',
+            assigned_node_id: 'node-sh-01',
+            head_commit_sha: 'ext-8912',
+            node_synced_commit_sha: 'ext-8912',
+            tasks: [],
+            files: {
+              'playbooks/cert-renew.yml': { type: 'text', commit: 'ext-8912', content: '- hosts: edge_nodes\n  tasks:\n    - name: renew tls' }
+            }
+          },
+          {
+            workspace_id: 'ws-migrating',
+            name: '跨区数据迁移沙箱',
+            owner_group: 'infra',
+            common_goal: '跨节点状态迁移演练工作区（当前处于 MIGRATING 锁定窗口）',
+            routing_keywords: ['迁移演练'],
+            affinity_tags: ['migration'],
+            status: 'MIGRATING',
+            git_source: 'BUILTIN_MANAGED',
+            assigned_node_id: 'node-bj-02',
+            head_commit_sha: '77c10ab',
+            node_synced_commit_sha: '77c10ab',
+            tasks: [],
+            files: {}
+          }
+        ],
+
+        ingestTokens: [
+          {
+            token_id: 'TOK-IOS-01',
+            name: 'iPhone 快捷指令（随手记）',
+            masked_prefix: 'tf_in_9a3f••••c81d',
+            enabled: true,
+            default_source: 'SHORTCUT',
+            default_domain: 'LIFE',
+            default_kind: 'TODO',
+            default_tags: ['快捷指令'],
+            default_workspace_hint: '',
+            last_used_at: '2026-12-08 09:42'
+          },
+          {
+            token_id: 'TOK-ALERT-02',
+            name: '生产监控报错 Webhook',
+            masked_prefix: 'tf_in_4e10••••77b2',
+            enabled: true,
+            default_source: 'WEBHOOK',
+            default_domain: 'WORK',
+            default_kind: 'ISSUE',
+            default_tags: ['线上告警'],
+            default_workspace_hint: '计费对账',
+            last_used_at: '2026-12-08 10:18'
+          }
+        ],
+
+        drafts: [
+          {
+            draft_id: 'DRF-20261208-001',
+            raw_content: '在全屏看 ACP 对话气泡的时候，如果连续有多个工具审批卡片，折叠后的摘要行再加个执行耗时显示会更直观，另外可以把“立即发送”按钮的禁用态提示写得更清楚些。',
+            source: 'WEB_QUICK',
+            external_ref: null,
+            status: 'TRIAGED',
+            title: '优化 ACP 工具审批折叠摘要与“立即发送”禁用提示',
+            organized_summary: '针对 Live Console 全屏视角：在多条工具调用折叠态增加耗时显示，并细化“立即发送”按钮禁用状态下的原因提示。',
+            action_items: [
+              '在 renderAcpTurnCard 工具折叠头补充 elapsed 时长展示',
+              '梳理 wc-composer-urgent-btn 禁用态 tooltip 与文案'
+            ],
+            domain: 'WORK',
+            kind: 'IDEA',
+            tags: ['ACP', '对话气泡', 'UI细节'],
+            priority: 'P2',
+            user_locked_fields: [],
+            triage_status: 'DONE',
+            triage_provider: 'LLM_API',
+            triaged_at: '2026-12-08 10:12',
+            matched_workspace_id: 'ws-taskflow',
+            match_confidence: 0.94,
+            match_reason: '命中关键词「ACP」「对话气泡」，高度匹配工作区「task-flow 控制台与核心引擎」',
+            match_candidates: [
+              { workspace_id: 'ws-taskflow', workspace_name: 'task-flow 控制台与核心引擎', confidence: 0.94, reason: '命中关键词 ACP / 气泡 / 立即发送' },
+              { workspace_id: 'ws-mobile-sync', workspace_name: 'iOS 移动端同步助手', confidence: 0.21, reason: '交互体验弱关联' }
+            ],
+            suggested_dispatch_mode: 'WORK_TASK',
+            merged_from_ids: [],
+            merged_into_draft_id: null,
+            dispatched_workspace_id: null,
+            dispatched_task_id: null,
+            dispatched_item_id: null,
+            dispatched_commit_sha: null,
+            attachments: [
+              {
+                attachment_id: 'ATT-101',
+                original_filename: 'bubble-overlap.png',
+                mime_type: 'image/png',
+                size_bytes: 184320,
+                sha256: 'e9f412bc8a71d0...',
+                handover_status: 'CONTROL_LOCAL',
+                handover_workspace_id: null,
+                handover_rel_path: null,
+                handover_commit_sha: null,
+                dataUrl: null
+              },
+              {
+                attachment_id: 'ATT-102',
+                original_filename: 'console-events.log',
+                mime_type: 'text/plain',
+                size_bytes: 14820,
+                sha256: '882a10cd0f12...',
+                handover_status: 'CONTROL_LOCAL',
+                handover_workspace_id: null,
+                handover_rel_path: null,
+                handover_commit_sha: null,
+                textContent: '[10:11:02] session_update kind=TOOL_CALL status=completed duration=1.8s\n[10:11:05] composer urgent button disabled while busy_other_item'
+              }
+            ],
+            created_at: '2026-12-08 10:11',
+            updated_at: '2026-12-08 10:12'
+          },
+          {
+            draft_id: 'DRF-20261208-002',
+            raw_content: '顺手记一条：全屏 ACP 气泡里的 Markdown 代码块在窄屏笔记本下横向滚动条太贴边了，建议和上面那条气泡优化一起修掉。',
+            source: 'WEB_QUICK',
+            external_ref: null,
+            status: 'TRIAGED',
+            title: '修复窄屏全屏模式下代码块滚动条贴边',
+            organized_summary: '调整 Live Console 代码块内边距与滚动条间距，可与同类气泡体验优化草案合并分派。',
+            action_items: ['调整 pre/code 容器内边距与横向滚动样式'],
+            domain: 'WORK',
+            kind: 'ISSUE',
+            tags: ['对话气泡', '样式微调'],
+            priority: 'P2',
+            user_locked_fields: [],
+            triage_status: 'DONE',
+            triage_provider: 'LLM_API',
+            triaged_at: '2026-12-08 10:14',
+            matched_workspace_id: 'ws-taskflow',
+            match_confidence: 0.91,
+            match_reason: '命中关键词「ACP」「气泡」，与 ws-taskflow 高度一致',
+            match_candidates: [
+              { workspace_id: 'ws-taskflow', workspace_name: 'task-flow 控制台与核心引擎', confidence: 0.91, reason: '命中关键词 ACP / 气泡' }
+            ],
+            suggested_dispatch_mode: 'WORK_TASK',
+            merged_from_ids: [],
+            merged_into_draft_id: null,
+            attachments: [],
+            created_at: '2026-12-08 10:14',
+            updated_at: '2026-12-08 10:14'
+          },
+          {
+            draft_id: 'DRF-20261208-003',
+            raw_content: '[Webhook Alert] 渠道 B 对账单昨天有 3 笔跨境手续费小数位四舍五入与发票系统差 0.01 元，需要补一轮容差核对规则并回放测试样本。',
+            source: 'WEBHOOK',
+            source_token_id: 'TOK-ALERT-02',
+            external_ref: 'alert-billing-20261208-01',
+            status: 'TRIAGED',
+            title: '排查渠道 B 跨境手续费 0.01 元四舍五入对账差异',
+            organized_summary: '外部告警上报跨境手续费尾差 0.01 元（共 3 笔），需检查发票对账容差规则并补充回归样本。',
+            action_items: [
+              '核对渠道 B 手续费精度截断 vs 四舍五入口径',
+              '补充样本流水验证差异归零'
+            ],
+            domain: 'WORK',
+            kind: 'ISSUE',
+            tags: ['线上告警', '对账', '发票'],
+            priority: 'P1',
+            user_locked_fields: [],
+            triage_status: 'DONE',
+            triage_provider: 'LLM_API',
+            triaged_at: '2026-12-08 10:18',
+            matched_workspace_id: 'ws-billing',
+            match_confidence: 0.96,
+            match_reason: 'Token 默认提示「计费对账」+ 正文命中「对账单」「发票」',
+            match_candidates: [
+              { workspace_id: 'ws-billing', workspace_name: '计费对账与发票平台', confidence: 0.96, reason: '命中路由词 账单/对账/发票' }
+            ],
+            suggested_dispatch_mode: 'WORK_TASK',
+            merged_from_ids: [],
+            merged_into_draft_id: null,
+            attachments: [
+              {
+                attachment_id: 'ATT-103',
+                original_filename: 'channel-b-diff.csv',
+                mime_type: 'text/csv',
+                size_bytes: 2840,
+                sha256: '41ab99c3e201...',
+                handover_status: 'CONTROL_LOCAL',
+                textContent: 'tx_id,channel_fee,invoice_fee,diff\nTX9011,12.345,12.34,-0.01\nTX9042,8.115,8.11,-0.01\nTX9088,5.555,5.55,-0.01'
+              }
+            ],
+            created_at: '2026-12-08 10:18',
+            updated_at: '2026-12-08 10:18'
+          },
+          {
+            draft_id: 'DRF-20261208-004',
+            raw_content: '周末记得给家里阳台净水器换二级活性炭和 RO 膜滤芯，顺便买两盒防潮干燥剂放储物柜。',
+            source: 'SHORTCUT',
+            source_token_id: 'TOK-IOS-01',
+            external_ref: 'ios-20261208-home-01',
+            status: 'TRIAGED',
+            title: '周末更换净水器滤芯并采购防潮干燥剂',
+            organized_summary: '家庭生活采购与维护事项，无工程工作区关联，建议保留为生活备忘。',
+            action_items: ['下单二级活性炭 + RO 膜滤芯', '购买储物柜防潮干燥剂'],
+            domain: 'LIFE',
+            kind: 'TODO',
+            tags: ['快捷指令', '居家采购'],
+            priority: 'P3',
+            user_locked_fields: [],
+            triage_status: 'DONE',
+            triage_provider: 'LLM_API',
+            triaged_at: '2026-12-08 09:42',
+            matched_workspace_id: null,
+            match_confidence: 0.08,
+            match_reason: '识别为个人居家生活待办，无匹配研发 Workspace，建议仅保留备忘',
+            match_candidates: [],
+            suggested_dispatch_mode: 'KEEP_NOTE',
+            merged_from_ids: [],
+            merged_into_draft_id: null,
+            attachments: [],
+            created_at: '2026-12-08 09:42',
+            updated_at: '2026-12-08 09:42'
+          },
+          {
+            draft_id: 'DRF-20261207-009',
+            raw_content: '在全屏模式下观察到 45 秒后文案偶尔需要切 tab 才刷出，附当时截图。',
+            source: 'WEB_QUICK',
+            status: 'DISPATCHED',
+            title: '修复控制台长静默状态刷新提示',
+            organized_summary: '已创建 WorkTask WT-TF-08 并同步交接截图至工作区目录 drafts/DRF-20261207-009/。',
+            action_items: ['对照截图核查 45s 阈值切换'],
+            domain: 'WORK',
+            kind: 'ISSUE',
+            tags: ['控制台', '状态栏'],
+            priority: 'P1',
+            user_locked_fields: [],
+            triage_status: 'DONE',
+            triage_provider: 'LLM_API',
+            triaged_at: '2026-12-07 19:20',
+            matched_workspace_id: 'ws-taskflow',
+            match_confidence: 0.95,
+            match_reason: '命中关键词「控制台」',
+            match_candidates: [{ workspace_id: 'ws-taskflow', workspace_name: 'task-flow 控制台与核心引擎', confidence: 0.95, reason: '命中 控制台' }],
+            dispatched_workspace_id: 'ws-taskflow',
+            dispatched_task_id: 'WT-TF-08',
+            dispatched_item_id: 'TI-TF-21',
+            dispatched_commit_sha: 'a81f49c',
+            dispatched_at: '2026-12-07 19:22',
+            merged_from_ids: [],
+            merged_into_draft_id: null,
+            attachments: [
+              {
+                attachment_id: 'ATT-090',
+                original_filename: 'error-trace.png',
+                mime_type: 'image/png',
+                size_bytes: 142100,
+                sha256: '71bc4902aa10...',
+                handover_status: 'HANDED_OVER',
+                handover_workspace_id: 'ws-taskflow',
+                handover_rel_path: 'drafts/DRF-20261207-009/error-trace.png',
+                handover_commit_sha: 'a81f49c',
+                dataUrl: null
+              }
+            ],
+            created_at: '2026-12-07 19:19',
+            updated_at: '2026-12-07 19:22'
+          }
+        ]
+      };
+
+      // Populate generated PNG previews cleanly after DOM ready
+      var imgUrlA = makeSampleScreenshotDataUrl('ACP Bubble Overlap Snapshot', 'Session: main | Turn #9 | Fullscreen mode');
+      var imgUrlB = makeSampleScreenshotDataUrl('45s Silent Indicator Trace', 'Dispatched -> drafts/DRF-20261207-009/error-trace.png');
+      state.drafts[0].attachments[0].dataUrl = imgUrlA;
+      state.drafts[4].attachments[0].dataUrl = imgUrlB;
+      state.workspaces[0].files['drafts/DRF-20261207-009/error-trace.png'].dataUrl = imgUrlB;
+
+      // ---------- Toast & Modal Helpers ----------
+      function toast(msg, isError, actionBtn) {
+        var host = document.getElementById('toast-host');
+        if (!host) return;
+        var el = document.createElement('div');
+        el.className = 'toast-item' + (isError ? ' error' : '');
+        var span = document.createElement('span');
+        span.textContent = msg;
+        el.appendChild(span);
+        if (actionBtn && typeof actionBtn.onClick === 'function') {
+          var b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'btn btn-xs btn-primary';
+          b.textContent = actionBtn.label;
+          b.onclick = function () {
+            actionBtn.onClick();
+            el.remove();
+          };
+          el.appendChild(b);
+        }
+        host.appendChild(el);
+        setTimeout(function () { if (el.parentNode) el.remove(); }, 4600);
+      }
+
+      function openEl(id) { document.getElementById(id)?.classList.remove('hidden'); }
+      function closeEl(id) { document.getElementById(id)?.classList.add('hidden'); }
+
+      // ---------- Simulated L1 + L2 Triage Engine ----------
+      function runSimulatedTriage(draft, forceOverwrite) {
+        var text = draft.raw_content || '';
+        var locked = new Set(forceOverwrite ? [] : (draft.user_locked_fields || []));
+        if (forceOverwrite) draft.user_locked_fields = [];
+
+        var inferredDomain = 'WORK';
+        if (/@生活|净水器|超市|做饭|旅游|体检|家人|买菜/.test(text)) inferredDomain = 'LIFE';
+        else if (/@个人|看书|学习|英语|健身|笔记/.test(text)) inferredDomain = 'PERSONAL';
+
+        var inferredKind = 'NOTE';
+        if (/报错|失败|bug|异常|偶现|差\s*0\.|卡住|409|128|阻塞|修复/i.test(text)) inferredKind = 'ISSUE';
+        else if (/建议|想法|能不能|是否可以|新增|优化|重构/.test(text)) inferredKind = 'IDEA';
+        else if (/记得|需要|买|安排|!P\d|TODO/i.test(text)) inferredKind = 'TODO';
+
+        var inferredPrio = 'P2';
+        var pm = text.match(/!(P[0-3])/i);
+        if (pm) inferredPrio = pm[1].toUpperCase();
+        else if (inferredKind === 'ISSUE' && /线上|阻塞|崩溃|告警/.test(text)) inferredPrio = 'P1';
+        else if (inferredDomain === 'LIFE') inferredPrio = 'P3';
+
+        var tags = new Set(draft.tags || []);
+        var plusMatches = text.match(/\+([^\s#！!@]+)/g) || [];
+        plusMatches.forEach(function (t) { tags.add(t.slice(1)); });
+        if (draft.attachments && draft.attachments.length) tags.add('含附件');
+
+        // Match workspaces
+        var candidates = [];
+        var lower = text.toLowerCase();
+        state.workspaces.forEach(function (w) {
+          var score = 0;
+          var reasons = [];
+          if (lower.includes('#' + w.workspace_id.toLowerCase()) || lower.includes('#' + w.name.toLowerCase())) {
+            score += 0.95;
+            reasons.push('显式标签命中');
+          }
+          (w.routing_keywords || []).forEach(function (kw) {
+            if (lower.includes(kw.toLowerCase())) {
+              score += 0.34;
+              reasons.push('关键词「' + kw + '」');
+            }
+          });
+          (w.affinity_tags || []).forEach(function (tg) {
+            if (lower.includes(tg.toLowerCase())) {
+              score += 0.22;
+              reasons.push('标签 ' + tg);
+            }
+          });
+          if (draft._workspaceHint && w.name.includes(draft._workspaceHint)) {
+            score += 0.55;
+            reasons.push('Token 提示「' + draft._workspaceHint + '」');
+          }
+          if (score > 0.15) {
+            candidates.push({
+              workspace_id: w.workspace_id,
+              workspace_name: w.name,
+              confidence: Math.min(0.98, Number(score.toFixed(2))),
+              reason: reasons.slice(0, 3).join(' · ')
+            });
+          }
+        });
+        candidates.sort(function (a, b) { return b.confidence - a.confidence; });
+
+        var cleanedTitle = text.replace(/@(工作|生活|个人)|!(P[0-3])|#[^\s]+|\+[^\s]+/gi, '').trim().split('\n')[0];
+        if (cleanedTitle.length > 44) cleanedTitle = cleanedTitle.slice(0, 44) + '...';
+        if (!cleanedTitle && draft.attachments?.length) cleanedTitle = '附件记录：' + draft.attachments[0].original_filename;
+
+        if (!locked.has('title')) draft.title = cleanedTitle || '未命名草案';
+        if (!locked.has('domain')) draft.domain = inferredDomain;
+        if (!locked.has('kind')) draft.kind = inferredKind;
+        if (!locked.has('priority')) draft.priority = inferredPrio;
+        if (!locked.has('tags')) draft.tags = Array.from(tags).slice(0, 6);
+
+        var modeLabel = state.triageSettings.mode;
+        draft.organized_summary =
+          '[' + modeLabel + ' 自动整理] 已按' +
+          (DOMAIN_META[draft.domain]?.label || draft.domain) + '/' +
+          (KIND_META[draft.kind]?.label || draft.kind) +
+          '归类，提取关键上下文' +
+          (draft.attachments?.length ? ('并关联 ' + draft.attachments.length + ' 份附件') : '') + '。';
+        draft.action_items = [
+          candidates.length ? ('确认分配给「' + candidates[0].workspace_name + '」推进落地') : '确认归档备忘或补充工作区线索',
+          draft.attachments?.length ? '随任务交接附件至目标工作区 drafts/' + draft.draft_id + '/' : '补充必要上下文后转为 TaskItem'
+        ];
+
+        draft.match_candidates = candidates.slice(0, 3);
+        if (!locked.has('matched_workspace_id')) {
+          draft.matched_workspace_id = candidates[0] ? candidates[0].workspace_id : null;
+          draft.match_confidence = candidates[0] ? candidates[0].confidence : 0.12;
+          draft.match_reason = candidates[0]
+            ? candidates[0].reason
+            : '未匹配到高置信度研发工作区，可保留备忘或手动选择工作区';
+        } else if (draft.matched_workspace_id) {
+          var lockedWs = state.workspaces.find(function (w) { return w.workspace_id === draft.matched_workspace_id; });
+          draft.match_reason = '人工锁定匹配工作区：' + (lockedWs ? lockedWs.name : draft.matched_workspace_id);
+        }
+
+        draft.suggested_dispatch_mode = draft.matched_workspace_id ? 'WORK_TASK' : 'KEEP_NOTE';
+        draft.triage_status = 'DONE';
+        draft.triage_provider = state.triageSettings.mode;
+        draft.triaged_at = nowLabel();
+        if (draft.status === 'CAPTURED') draft.status = 'TRIAGED';
+        draft.updated_at = nowLabel();
+      }
+
+      // ---------- Navigation ----------
+      function switchTab(tab) {
+        state.activeTab = tab;
+        document.querySelectorAll('.nav-btn').forEach(function (b) {
+          b.classList.toggle('active', b.dataset.tab === tab);
+        });
+        document.querySelectorAll('.tab-panel').forEach(function (p) {
+          p.classList.toggle('hidden', p.id !== 'tab-' + tab);
+        });
+        var titles = {
+          overview: ['监控总览', '集群运行状态、节点资源与 L0 草案积压概览'],
+          drafts: ['临时草案收件箱', '随手记录日常工作与生活想法问题，自动整理分类，匹配后按需分派并同步交接附件到目标 Workspace'],
+          workspaces: ['工作区管理', '纳管 Workspace、工作区路由关键词、WorkTask/TaskItem 计划与文件浏览（含 drafts/<id>/ 交接目录）'],
+          topology: ['节点与迁移', '计算节点资源与托管工作区分布'],
+          resources: ['基础数据与凭据', 'v2.2 共享 Endpoint / Server 资产与加密 API_TOKEN 凭据（供 LLM_API 整理引擎复用）']
+        };
+        document.getElementById('page-title').textContent = titles[tab][0];
+        document.getElementById('page-subtitle').textContent = titles[tab][1];
+        renderAll();
+      }
+
+      // ---------- Render Header & Badges ----------
+      function renderChrome() {
+        var pendingCount = state.drafts.filter(function (d) { return d.status === 'CAPTURED' || d.status === 'TRIAGED'; }).length;
+        var badge = document.getElementById('nav-drafts-badge');
+        badge.textContent = pendingCount;
+        badge.classList.toggle('hidden', pendingCount === 0);
+        document.getElementById('nav-workspaces-count').textContent = state.workspaces.length;
+        document.getElementById('nav-nodes-count').textContent = state.nodes.length;
+        document.getElementById('nav-resources-count').textContent = state.resources.length;
+
+        var modeNames = {
+          RULES_ONLY: '整理引擎：规则保底 (RULES)',
+          LLM_API: '整理引擎：LLM API + 规则回退',
+          ACP_AGENT: '整理引擎：ACP Agent 只读沙箱'
+        };
+        document.getElementById('header-triage-pill').textContent = modeNames[state.triageSettings.mode];
+        document.getElementById('qc-engine-label').textContent = state.triageSettings.mode;
+
+        var wf = document.getElementById('filter-workspace');
+        var curVal = wf.value || 'ALL';
+        wf.innerHTML = '<option value="ALL">全部匹配工作区</option>' +
+          state.workspaces.map(function (w) {
+            return '<option value="' + esc(w.workspace_id) + '">' + esc(w.name) + '</option>';
+          }).join('') +
+          '<option value="NONE">无匹配（待定/生活）</option>';
+        wf.value = curVal;
+      }
+
+      // ---------- Render Draft Inbox ----------
+      function renderDraftsTab() {
+        var all = state.drafts;
+        var counts = {
+          PENDING: all.filter(function (d) { return d.status === 'CAPTURED' || d.status === 'TRIAGED'; }).length,
+          DISPATCHED: all.filter(function (d) { return d.status === 'DISPATCHED'; }).length,
+          KEPT: all.filter(function (d) { return d.status === 'KEPT' || d.status === 'ARCHIVED'; }).length,
+          MERGED: all.filter(function (d) { return d.status === 'MERGED'; }).length,
+          ALL: all.length
+        };
+        var withAtt = all.filter(function (d) { return d.attachments && d.attachments.length > 0; }).length;
+        var lifeCount = all.filter(function (d) { return d.domain === 'LIFE' || d.domain === 'PERSONAL'; }).length;
+
+        document.getElementById('draft-kpi-grid').innerHTML =
+          '<button type="button" class="kpi-card" data-kpi-sub="PENDING">' +
+            '<div class="kpi-label"><span>待确认 / 待整理</span><span>↗</span></div>' +
+            '<div class="kpi-val" style="color:var(--indigo);">' + counts.PENDING + '</div>' +
+            '<div class="kpi-sub">等待核对并按需分派</div>' +
+          '</button>' +
+          '<button type="button" class="kpi-card" data-kpi-sub="DISPATCHED">' +
+            '<div class="kpi-label"><span>已正式分派推进</span><span>↗</span></div>' +
+            '<div class="kpi-val" style="color:var(--emerald);">' + counts.DISPATCHED + '</div>' +
+            '<div class="kpi-sub">已创建任务并交接附件</div>' +
+          '</button>' +
+          '<button type="button" class="kpi-card" data-kpi-sub="ALL">' +
+            '<div class="kpi-label"><span>含附件草案数</span><span>📎</span></div>' +
+            '<div class="kpi-val" style="color:var(--blue);">' + withAtt + '</div>' +
+            '<div class="kpi-sub">支持图片截图与日志文档</div>' +
+          '</button>' +
+          '<button type="button" class="kpi-card" data-kpi-domain="LIFE">' +
+            '<div class="kpi-label"><span>生活 / 个人备忘</span><span>★</span></div>' +
+            '<div class="kpi-val" style="color:var(--cyan);">' + lifeCount + '</div>' +
+            '<div class="kpi-sub">不强制绑定研发工作区</div>' +
+          '</button>';
+
+        var tabsDef = [
+          ['PENDING', '待处理 (' + counts.PENDING + ')'],
+          ['DISPATCHED', '已分派推进 (' + counts.DISPATCHED + ')'],
+          ['KEPT', '备忘 / 归档 (' + counts.KEPT + ')'],
+          ['MERGED', '已合并溯源 (' + counts.MERGED + ')'],
+          ['ALL', '全部 (' + counts.ALL + ')']
+        ];
+        document.getElementById('draft-status-tabs').innerHTML = tabsDef.map(function (t) {
+          return '<button type="button" class="seg-pill ' + (state.draftSubTab === t[0] ? 'active' : '') + '" data-subtab="' + t[0] + '">' + t[1] + '</button>';
+        }).join('');
+
+        var f = state.filters;
+        var filtered = all.filter(function (d) {
+          if (state.draftSubTab === 'PENDING' && d.status !== 'CAPTURED' && d.status !== 'TRIAGED') return false;
+          if (state.draftSubTab === 'DISPATCHED' && d.status !== 'DISPATCHED') return false;
+          if (state.draftSubTab === 'KEPT' && d.status !== 'KEPT' && d.status !== 'ARCHIVED') return false;
+          if (state.draftSubTab === 'MERGED' && d.status !== 'MERGED') return false;
+          if (f.domain !== 'ALL' && d.domain !== f.domain) return false;
+          if (f.kind !== 'ALL' && d.kind !== f.kind) return false;
+          if (f.workspace === 'NONE' && d.matched_workspace_id) return false;
+          if (f.workspace !== 'ALL' && f.workspace !== 'NONE' && d.matched_workspace_id !== f.workspace) return false;
+          if (f.search.trim()) {
+            var q = f.search.trim().toLowerCase();
+            var hay = [d.draft_id, d.title, d.raw_content, d.match_reason, (d.tags || []).join(' ')].join(' ').toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        });
+
+        // Batch bar
+        var selCount = state.selectedIds.size;
+        var batchBar = document.getElementById('draft-batch-bar');
+        batchBar.classList.toggle('hidden', selCount === 0);
+        document.getElementById('batch-count-label').textContent = '已选 ' + selCount + ' 条草案';
+        document.getElementById('batch-merge-btn').disabled = selCount < 2;
+
+        var listEl = document.getElementById('draft-list');
+        if (!filtered.length) {
+          listEl.innerHTML =
+            '<div class="card" style="padding:36px;text-align:center;color:var(--text-soft);">' +
+              '<div style="font-size:14px;font-weight:700;color:var(--text-sec);margin-bottom:6px;">当前筛选下暂无临时草案</div>' +
+              '<div>可点击右上角「+ 随手记 (Alt+N)」快速记录，或打开「Webhook / 快捷指令接入」模拟外部投递。</div>' +
+            '</div>';
+          return;
+        }
+
+        listEl.innerHTML = filtered.map(function (d) {
+          var isSelected = state.selectedIds.has(d.draft_id);
+          var isOrganizing = d.triage_status === 'RUNNING';
+          var dm = DOMAIN_META[d.domain] || DOMAIN_META.OTHER;
+          var km = KIND_META[d.kind] || KIND_META.NOTE;
+          var sm = STATUS_META[d.status] || STATUS_META.CAPTURED;
+          var matchedWs = d.matched_workspace_id
+            ? state.workspaces.find(function (w) { return w.workspace_id === d.matched_workspace_id; })
+            : null;
+          var dispatchedWs = d.dispatched_workspace_id
+            ? state.workspaces.find(function (w) { return w.workspace_id === d.dispatched_workspace_id; })
+            : null;
+
+          var attHtml = '';
+          if (d.attachments && d.attachments.length) {
+            attHtml = '<div class="att-strip">' + d.attachments.map(function (a) {
+              var thumb = a.dataUrl ? '<img class="att-thumb" src="' + a.dataUrl + '" alt="" />' : '<span>📄</span>';
+              var handoverTag = a.handover_status === 'HANDED_OVER'
+                ? '<span class="badge badge-emerald" style="padding:0 5px;font-size:10px;">已交接工作区</span>'
+                : (a.handover_status === 'RETAINED_FALLBACK' ? '<span class="badge badge-amber" style="padding:0 5px;font-size:10px;">外仓保留副本</span>' : '');
+              return '<button type="button" class="att-chip" data-act="preview-att" data-draft="' + esc(d.draft_id) + '" data-att="' + esc(a.attachment_id) + '">' +
+                thumb + '<span class="mono">' + esc(a.original_filename) + '</span>' + handoverTag +
+              '</button>';
+            }).join('') + '</div>';
+          }
+
+          var bottomBar = '';
+          if (d.status === 'DISPATCHED' && dispatchedWs) {
+            bottomBar =
+              '<div class="draft-match-bar" style="background:var(--emerald-soft);border-color:var(--emerald-border);">' +
+                '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">' +
+                  '<span class="badge badge-emerald">已分派 → ' + esc(dispatchedWs.name) + '</span>' +
+                  (d.dispatched_task_id ? '<span class="mono badge">' + esc(d.dispatched_task_id) + '</span>' : '') +
+                  (d.dispatched_commit_sha ? '<span class="mono badge">Commit ' + esc(d.dispatched_commit_sha) + '</span>' : '') +
+                  '<span style="font-size:11.5px;color:#065f46;">附件与草案已归档至工作区 <code class="mono">drafts/' + esc(d.draft_id) + '/</code></span>' +
+                '</div>' +
+                '<div style="display:flex;gap:6px;">' +
+                  '<button type="button" class="btn btn-xs btn-emerald" data-act="jump-ws-files" data-ws="' + esc(dispatchedWs.workspace_id) + '" data-draft="' + esc(d.draft_id) + '">查看工作区交接目录 ↗</button>' +
+                '</div>' +
+              '</div>';
+          } else if (d.status === 'MERGED' && d.merged_into_draft_id) {
+            bottomBar =
+              '<div class="draft-match-bar">' +
+                '<span style="font-size:12px;color:var(--text-muted);">已合并至新草案 <b class="mono">' + esc(d.merged_into_draft_id) + '</b>（保留原始只读记录）</span>' +
+                '<button type="button" class="btn btn-xs btn-soft-indigo" data-act="open-detail" data-draft="' + esc(d.merged_into_draft_id) + '">查看合并后草案 →</button>' +
+              '</div>';
+          } else {
+            var confPct = d.match_confidence ? Math.round(d.match_confidence * 100) + '%' : '--';
+            bottomBar =
+              '<div class="draft-match-bar">' +
+                '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0;flex:1;">' +
+                  (isOrganizing
+                    ? '<span class="pulse-dot"></span><span style="font-weight:600;color:var(--indigo-dark);">正在调用 ' + esc(state.triageSettings.mode) + ' 自动整理与匹配工作区...</span>'
+                    : (matchedWs
+                        ? '<span class="badge badge-indigo">推荐：' + esc(matchedWs.name) + ' (' + confPct + ')</span>' +
+                          '<span class="badge">' + esc(matchedWs.status) + '</span>' +
+                          '<span style="font-size:11.5px;color:var(--text-muted);">' + esc(d.match_reason || '') + '</span>'
+                        : '<span class="badge">无匹配工作区</span><span style="font-size:11.5px;color:var(--text-muted);">' + esc(d.match_reason || '可保留备忘或手动指定工作区') + '</span>')) +
+                '</div>' +
+                '<div style="display:flex;flex-wrap:wrap;gap:6px;">' +
+                  '<button type="button" class="btn btn-xs" data-act="open-detail" data-draft="' + esc(d.draft_id) + '">查看 / 编辑</button>' +
+                  '<button type="button" class="btn btn-xs" data-act="retriage" data-draft="' + esc(d.draft_id) + '">↻ 重整理</button>' +
+                  (d.status !== 'KEPT' ? '<button type="button" class="btn btn-xs" data-act="keep" data-draft="' + esc(d.draft_id) + '">★ 保留备忘</button>' : '') +
+                  '<button type="button" class="btn btn-xs btn-primary" data-act="open-dispatch" data-draft="' + esc(d.draft_id) + '">正式分派 →</button>' +
+                '</div>' +
+              '</div>';
+          }
+
+          return (
+            '<div class="draft-card ' + (isSelected ? 'selected ' : '') + (isOrganizing ? 'organizing' : '') + '">' +
+              '<div class="draft-card-head">' +
+                '<div class="draft-card-left">' +
+                  '<input type="checkbox" data-act="toggle-select" data-draft="' + esc(d.draft_id) + '" ' + (isSelected ? 'checked ' : '') + (d.status === 'MERGED' ? 'disabled ' : '') + 'style="margin-top:4px;cursor:pointer;" />' +
+                  '<div style="min-width:0;flex:1;display:flex;flex-direction:column;gap:6px;">' +
+                    '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">' +
+                      '<span class="mono" style="font-size:11px;color:var(--text-soft);">' + esc(d.draft_id) + '</span>' +
+                      '<span class="badge ' + sm.cls + '">' + sm.label + '</span>' +
+                      '<span class="badge ' + dm.cls + '">' + dm.label + '</span>' +
+                      '<span class="badge ' + km.cls + '">' + km.label + '</span>' +
+                      (d.priority ? '<span class="badge ' + (d.priority === 'P0' || d.priority === 'P1' ? 'badge-rose' : '') + '">' + esc(d.priority) + '</span>' : '') +
+                      '<span class="badge">' + esc(SOURCE_LABEL[d.source] || d.source) + '</span>' +
+                      (d.merged_from_ids && d.merged_from_ids.length ? '<span class="badge badge-violet">由 ' + d.merged_from_ids.length + ' 条合并</span>' : '') +
+                    '</div>' +
+                    '<h3 class="draft-title">' + esc(d.title || '（待整理中...）') + '</h3>' +
+                  '</div>' +
+                '</div>' +
+                '<div style="font-size:11px;color:var(--text-soft);white-space:nowrap;">' + esc(d.created_at) + '</div>' +
+              '</div>' +
+              (d.organized_summary ? '<div class="draft-summary-box">' + esc(d.organized_summary) + '</div>' : '') +
+              '<div class="draft-raw"><span style="font-weight:600;color:var(--text-soft);">原文：</span>' + esc(d.raw_content) + '</div>' +
+              ((d.tags && d.tags.length) ? '<div style="display:flex;flex-wrap:wrap;gap:5px;">' + d.tags.map(function (t) { return '<span class="badge" style="font-size:10.5px;">#' + esc(t) + '</span>'; }).join('') + '</div>' : '') +
+              attHtml +
+              bottomBar +
+            '</div>'
+          );
+        }).join('');
+      }
+
+      // ---------- Render Supporting Tabs (Overview, Workspaces, Topology, Resources) ----------
+      function renderSupportingTabs() {
+        // Overview
+        var ov = document.getElementById('tab-overview');
+        if (!ov.classList.contains('hidden')) {
+          var pending = state.drafts.filter(function (d) { return d.status === 'CAPTURED' || d.status === 'TRIAGED'; }).length;
+          ov.innerHTML =
+            '<div class="kpi-grid">' +
+              '<div class="kpi-card"><div class="kpi-label"><span>纳管工作区</span></div><div class="kpi-val">' + state.workspaces.length + '</div><div class="kpi-sub">涵盖 BuiltinGit 与 External</div></div>' +
+              '<div class="kpi-card"><div class="kpi-label"><span>在线节点</span></div><div class="kpi-val" style="color:var(--emerald);">' + state.nodes.length + ' / ' + state.nodes.length + '</div><div class="kpi-sub">总计算槽位 8</div></div>' +
+              '<button type="button" class="kpi-card" id="ov-jump-drafts"><div class="kpi-label"><span>待处理 L0 草案</span><span>↗</span></div><div class="kpi-val" style="color:var(--indigo);">' + pending + '</div><div class="kpi-sub">点击前往临时草案收件箱</div></button>' +
+              '<div class="kpi-card"><div class="kpi-label"><span>共享基础资源</span></div><div class="kpi-val" style="color:var(--blue);">' + state.resources.length + '</div><div class="kpi-sub">含 LLM API 网关凭据</div></div>' +
+            '</div>' +
+            '<div class="card" style="padding:18px;">' +
+              '<div style="font-weight:700;font-size:14px;margin-bottom:8px;">L0 临时草案到 L1-L3 工作区推进闭环</div>' +
+              '<p style="color:var(--text-muted);margin:0;">所有日常灵感、故障截图与外部 Webhook 统一先进入「临时草案」，经过两级自动整理分类后，按需正式分派给匹配的 Workspace：默认生成 L2 WorkTask 与 L3 TaskItem，并将 <code class="mono">drafts/&lt;draft_id&gt;/DRAFT.md</code> 及全部附件同步提交至工作区目录。</p>' +
+            '</div>';
+          document.getElementById('ov-jump-drafts')?.addEventListener('click', function () { switchTab('drafts'); });
+        }
+
+        // Workspaces
+        var wsEl = document.getElementById('tab-workspaces');
+        if (!wsEl.classList.contains('hidden')) {
+          wsEl.innerHTML = '<div class="ws-grid">' + state.workspaces.map(function (w) {
+            var stCls = w.status === 'IDLE' ? 'badge-emerald' : (w.status === 'RUNNING' ? 'badge-indigo' : (w.status === 'MIGRATING' ? 'badge-rose' : 'badge-amber'));
+            var fileCount = Object.keys(w.files || {}).length;
+            var taskCount = (w.tasks || []).length;
+            return (
+              '<div class="card" style="padding:15px;display:flex;flex-direction:column;gap:10px;">' +
+                '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">' +
+                  '<div><div class="mono" style="font-size:11px;color:var(--text-soft);">' + esc(w.workspace_id) + '</div>' +
+                  '<div style="font-weight:700;font-size:14px;">' + esc(w.name) + '</div></div>' +
+                  '<span class="badge ' + stCls + '">' + esc(w.status) + '</span>' +
+                '</div>' +
+                '<div style="font-size:12px;color:var(--text-muted);">' + esc(w.common_goal) + '</div>' +
+                '<div style="display:flex;flex-wrap:wrap;gap:5px;align-items:center;">' +
+                  '<span class="badge">' + esc(w.git_source) + '</span>' +
+                  '<span class="badge">节点: ' + esc(w.assigned_node_id || 'UNBOUND') + '</span>' +
+                  '<span class="badge">任务: ' + taskCount + '</span>' +
+                  '<span class="badge">文件: ' + fileCount + '</span>' +
+                '</div>' +
+                '<div><div style="font-size:11px;color:var(--text-soft);margin-bottom:4px;">草案路由关键词（routing_keywords）：</div>' +
+                '<div style="display:flex;flex-wrap:wrap;gap:4px;">' +
+                  (w.routing_keywords || []).map(function (k) { return '<span class="badge badge-indigo" style="font-size:10.5px;">' + esc(k) + '</span>'; }).join('') +
+                '</div></div>' +
+                '<div style="display:flex;justify-content:flex-end;gap:8px;padding-top:4px;border-top:1px solid var(--border);">' +
+                  '<button type="button" class="btn btn-sm btn-soft-indigo" data-act="open-ws-detail" data-ws="' + esc(w.workspace_id) + '" data-wtab="tasks">任务计划 (' + taskCount + ')</button>' +
+                  '<button type="button" class="btn btn-sm btn-dark" data-act="open-ws-detail" data-ws="' + esc(w.workspace_id) + '" data-wtab="files">工作区文件 (' + fileCount + ')</button>' +
+                '</div>' +
+              '</div>'
+            );
+          }).join('') + '</div>';
+        }
+
+        // Topology
+        var tpEl = document.getElementById('tab-topology');
+        if (!tpEl.classList.contains('hidden')) {
+          tpEl.innerHTML = '<div class="ws-grid">' + state.nodes.map(function (n) {
+            return (
+              '<div class="card" style="padding:15px;display:flex;flex-direction:column;gap:8px;">' +
+                '<div style="display:flex;justify-content:space-between;align-items:center;">' +
+                  '<div><div class="mono" style="font-size:11px;color:var(--text-soft);">' + esc(n.node_id) + '</div><div style="font-weight:700;font-size:14px;">' + esc(n.name) + '</div></div>' +
+                  '<span class="badge badge-emerald">' + esc(n.status) + '</span>' +
+                '</div>' +
+                '<div style="font-size:12px;color:var(--text-muted);">运行槽位：' + n.slots_used + ' / ' + n.slots_total + '</div>' +
+                '<div style="display:flex;gap:5px;flex-wrap:wrap;">' + n.profiles.map(function (p) { return '<span class="badge badge-violet">ACP: ' + esc(p) + '</span>'; }).join('') + '</div>' +
+              '</div>'
+            );
+          }).join('') + '</div>';
+        }
+
+        // Resources
+        var resEl = document.getElementById('tab-resources');
+        if (!resEl.classList.contains('hidden')) {
+          resEl.innerHTML =
+            '<div class="card" style="padding:16px;display:flex;flex-direction:column;gap:10px;">' +
+              '<div style="display:flex;justify-content:space-between;align-items:center;">' +
+                '<div style="font-weight:700;font-size:14px;">共享基础数据资产（v2.2 Endpoint 与加密 API_TOKEN）</div>' +
+                '<span class="badge badge-indigo">可供 L2 LLM_API 整理引擎直接复用</span>' +
+              '</div>' +
+              state.resources.map(function (r) {
+                return '<div class="draft-match-bar">' +
+                  '<div><span class="badge badge-blue">' + esc(r.kind) + '</span> <b style="margin-left:6px;">' + esc(r.name) + '</b> <span class="mono" style="font-size:11px;color:var(--text-soft);margin-left:6px;">' + esc(r.url) + '</span></div>' +
+                  '<div style="display:flex;gap:6px;"><span class="badge">模型: ' + esc(r.model) + '</span><span class="badge badge-emerald">凭据: ' + esc(r.cred_name) + '</span></div>' +
+                '</div>';
+              }).join('') +
+            '</div>';
+        }
+      }
+
+      // ---------- Draft Detail Drawer ----------
+      function openDraftDetail(draftId) {
+        var d = state.drafts.find(function (x) { return x.draft_id === draftId; });
+        if (!d) return;
+        state.activeDraftId = draftId;
+        document.getElementById('dd-id').textContent = d.draft_id + ' · 创建于 ' + d.created_at;
+        document.getElementById('dd-heading').textContent = d.title || '草案详情';
+
+        var locked = new Set(d.user_locked_fields || []);
+        var body = document.getElementById('draft-detail-body');
+        var matchedWs = state.workspaces.find(function (w) { return w.workspace_id === d.matched_workspace_id; });
+
+        var contentTabHtml = state.detailTab === 'organized'
+          ? (
+              '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">' +
+                '<div style="grid-column:span 2;">' +
+                  '<label style="display:block;font-size:11px;font-weight:600;margin-bottom:4px;">标题 ' + (locked.has('title') ? '<span class="badge badge-amber">已手动锁定</span>' : '') + '</label>' +
+                  '<input id="dd-title-inp" class="input" style="width:100%;" value="' + esc(d.title || '') + '" />' +
+                '</div>' +
+                '<div>' +
+                  '<label style="display:block;font-size:11px;font-weight:600;margin-bottom:4px;">领域 ' + (locked.has('domain') ? '<span class="badge badge-amber">锁定</span>' : '') + '</label>' +
+                  '<select id="dd-domain-sel" class="select" style="width:100%;">' +
+                    ['WORK', 'LIFE', 'PERSONAL', 'OTHER'].map(function (v) { return '<option value="' + v + '"' + (d.domain === v ? ' selected' : '') + '>' + (DOMAIN_META[v]?.label || v) + '</option>'; }).join('') +
+                  '</select>' +
+                '</div>' +
+                '<div>' +
+                  '<label style="display:block;font-size:11px;font-weight:600;margin-bottom:4px;">类型 ' + (locked.has('kind') ? '<span class="badge badge-amber">锁定</span>' : '') + '</label>' +
+                  '<select id="dd-kind-sel" class="select" style="width:100%;">' +
+                    ['IDEA', 'ISSUE', 'TODO', 'NOTE'].map(function (v) { return '<option value="' + v + '"' + (d.kind === v ? ' selected' : '') + '>' + (KIND_META[v]?.label || v) + '</option>'; }).join('') +
+                  '</select>' +
+                '</div>' +
+                '<div>' +
+                  '<label style="display:block;font-size:11px;font-weight:600;margin-bottom:4px;">优先级 ' + (locked.has('priority') ? '<span class="badge badge-amber">锁定</span>' : '') + '</label>' +
+                  '<select id="dd-prio-sel" class="select" style="width:100%;">' +
+                    ['P0', 'P1', 'P2', 'P3'].map(function (v) { return '<option value="' + v + '"' + (d.priority === v ? ' selected' : '') + '>' + v + '</option>'; }).join('') +
+                  '</select>' +
+                '</div>' +
+                '<div>' +
+                  '<label style="display:block;font-size:11px;font-weight:600;margin-bottom:4px;">标签（逗号分隔） ' + (locked.has('tags') ? '<span class="badge badge-amber">锁定</span>' : '') + '</label>' +
+                  '<input id="dd-tags-inp" class="input" style="width:100%;" value="' + esc((d.tags || []).join(', ')) + '" />' +
+                '</div>' +
+              '</div>' +
+              '<div>' +
+                '<label style="display:block;font-size:11px;font-weight:600;margin-bottom:4px;">整理摘要</label>' +
+                '<textarea id="dd-summary-inp" class="textarea" rows="3" style="width:100%;">' + esc(d.organized_summary || '') + '</textarea>' +
+              '</div>' +
+              '<div>' +
+                '<div style="font-size:11px;font-weight:600;margin-bottom:4px;">拆解行动项</div>' +
+                '<div class="card" style="padding:10px;background:#f8fafc;">' +
+                  ((d.action_items && d.action_items.length)
+                    ? d.action_items.map(function (it, i) { return '<div style="font-size:12px;">' + (i + 1) + '. ' + esc(it) + '</div>'; }).join('')
+                    : '<span style="color:var(--text-soft);">暂无行动项</span>') +
+                '</div>' +
+              '</div>' +
+              '<div style="display:flex;justify-content:space-between;align-items:center;">' +
+                '<label style="font-size:11px;color:var(--text-muted);display:flex;align-items:center;gap:6px;"><input id="dd-force-retriage" type="checkbox" /> 重整理时覆盖人工锁定字段</label>' +
+                '<div style="display:flex;gap:8px;">' +
+                  '<button id="dd-save-btn" type="button" class="btn btn-sm btn-dark">保存修改并锁定字段</button>' +
+                  '<button id="dd-retriage-btn" type="button" class="btn btn-sm btn-soft-indigo">↻ 重新整理</button>' +
+                '</div>' +
+              '</div>'
+            )
+          : (
+              '<div class="card" style="padding:12px;background:#f8fafc;">' +
+                '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">' +
+                  '<span class="badge badge-indigo">原始输入全文（只读不可篡改）</span>' +
+                  '<span class="mono" style="font-size:11px;color:var(--text-soft);">来源: ' + esc(SOURCE_LABEL[d.source] || d.source) + '</span>' +
+                '</div>' +
+                '<pre style="margin:0;white-space:pre-wrap;font-family:inherit;font-size:12.5px;color:var(--text);">' + esc(d.raw_content) + '</pre>' +
+              '</div>'
+            );
+
+        var attSection =
+          '<div class="card" style="padding:12px;display:flex;flex-direction:column;gap:8px;">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;">' +
+              '<span style="font-weight:700;font-size:12.5px;">随附图片与文件 (' + (d.attachments?.length || 0) + ')</span>' +
+              (d.status !== 'DISPATCHED'
+                ? '<label class="btn btn-xs btn-soft-indigo" style="cursor:pointer;">+ 追加附件<input id="dd-add-att-input" type="file" multiple class="hidden" /></label>'
+                : '<span class="badge badge-emerald">已同步交接至目标工作区</span>') +
+            '</div>' +
+            ((d.attachments && d.attachments.length)
+              ? d.attachments.map(function (a) {
+                  var isHandedOver = a.handover_status === 'HANDED_OVER';
+                  return '<div class="draft-match-bar">' +
+                    '<div style="display:flex;align-items:center;gap:8px;min-width:0;">' +
+                      (a.dataUrl ? '<img class="att-thumb" src="' + a.dataUrl + '" alt="" />' : '<span>📄</span>') +
+                      '<div style="min-width:0;">' +
+                        '<div class="mono truncate" style="font-weight:600;">' + esc(a.original_filename) + '</div>' +
+                        '<div style="font-size:10.5px;color:var(--text-soft);">' + Math.round((a.size_bytes || 0) / 1024) + ' KB · ' +
+                          (isHandedOver ? ('已交接: <code class="mono">' + esc(a.handover_rel_path) + '</code>') : '暂存于 Control 草案区') +
+                        '</div>' +
+                      '</div>' +
+                    '</div>' +
+                    '<div style="display:flex;gap:6px;">' +
+                      '<button type="button" class="btn btn-xs" data-act="preview-att" data-draft="' + esc(d.draft_id) + '" data-att="' + esc(a.attachment_id) + '">预览</button>' +
+                      (isHandedOver
+                        ? '<button type="button" class="btn btn-xs btn-emerald" data-act="jump-ws-files" data-ws="' + esc(a.handover_workspace_id) + '" data-draft="' + esc(d.draft_id) + '">打开工作区目录</button>'
+                        : '<button type="button" class="btn btn-xs btn-soft-rose" data-act="del-att" data-draft="' + esc(d.draft_id) + '" data-att="' + esc(a.attachment_id) + '">移除</button>') +
+                    '</div>' +
+                  '</div>';
+                }).join('')
+              : '<div style="font-size:12px;color:var(--text-soft);">暂无附件</div>') +
+          '</div>';
+
+        var matchSection =
+          '<div class="card" style="padding:12px;display:flex;flex-direction:column;gap:8px;">' +
+            '<div style="font-weight:700;font-size:12.5px;">Workspace 匹配推荐</div>' +
+            '<div style="font-size:12px;color:var(--text-muted);">' +
+              (matchedWs ? ('当前选中：<b style="color:var(--indigo-dark);">' + esc(matchedWs.name) + '</b> — ' + esc(d.match_reason || '')) : '当前无匹配推荐工作区') +
+            '</div>' +
+            ((d.match_candidates && d.match_candidates.length)
+              ? '<div style="display:flex;flex-wrap:wrap;gap:6px;">' + d.match_candidates.map(function (c) {
+                  var active = d.matched_workspace_id === c.workspace_id;
+                  return '<button type="button" class="btn btn-xs ' + (active ? 'btn-primary' : '') + '" data-act="pick-cand" data-draft="' + esc(d.draft_id) + '" data-ws="' + esc(c.workspace_id) + '">' +
+                    esc(c.workspace_name) + ' (' + Math.round(c.confidence * 100) + '%)</button>';
+                }).join('') + '</div>'
+              : '') +
+          '</div>';
+
+        body.innerHTML =
+          '<div class="seg-bar">' +
+            '<button type="button" class="seg-pill ' + (state.detailTab === 'organized' ? 'active' : '') + '" data-dtab="organized">整理结果（可编辑）</button>' +
+            '<button type="button" class="seg-pill ' + (state.detailTab === 'raw' ? 'active' : '') + '" data-dtab="raw">原始正文（不可变）</button>' +
+          '</div>' +
+          contentTabHtml +
+          attSection +
+          matchSection;
+
+        var foot = document.getElementById('draft-detail-foot');
+        foot.innerHTML =
+          '<div style="display:flex;gap:8px;">' +
+            '<button type="button" class="btn btn-sm" data-act="keep" data-draft="' + esc(d.draft_id) + '">★ 保留备忘</button>' +
+            '<button type="button" class="btn btn-sm" data-act="archive" data-draft="' + esc(d.draft_id) + '">归档</button>' +
+          '</div>' +
+          '<div style="display:flex;gap:8px;">' +
+            (d.status !== 'MERGED' && d.status !== 'DISPATCHED'
+              ? '<button type="button" class="btn btn-primary" data-act="open-dispatch" data-draft="' + esc(d.draft_id) + '">正式分派并交接附件 →</button>'
+              : (d.dispatched_workspace_id
+                  ? '<button type="button" class="btn btn-emerald" data-act="jump-ws-files" data-ws="' + esc(d.dispatched_workspace_id) + '" data-draft="' + esc(d.draft_id) + '">前往目标工作区 ↗</button>'
+                  : '')) +
+          '</div>';
+
+        openEl('draft-detail-drawer');
+      }
+
+      // ---------- Formal Dispatch & Attachment Handover Modal ----------
+      function openDispatchModal(draftId) {
+        var d = state.drafts.find(function (x) { return x.draft_id === draftId; });
+        if (!d) return;
+        state.dispatchDraftId = draftId;
+        renderDispatchModalBody();
+        openEl('dispatch-modal');
+      }
+
+      function renderDispatchModalBody() {
+        var d = state.drafts.find(function (x) { return x.draft_id === state.dispatchDraftId; });
+        if (!d) return;
+        var body = document.getElementById('dispatch-modal-body');
+        var selectedWsId = body.dataset.wsId || d.matched_workspace_id || state.workspaces[0].workspace_id;
+        var selectedMode = body.dataset.mode || 'WORK_TASK';
+        var handoverChecked = body.dataset.handover !== 'false';
+        var ws = state.workspaces.find(function (w) { return w.workspace_id === selectedWsId; }) || state.workspaces[0];
+
+        var isMigrating = ws.status === 'MIGRATING';
+        var syncNotice = '';
+        if (isMigrating) {
+          syncNotice = '<div style="padding:9px 11px;border-radius:9px;background:var(--rose-soft);border:1px solid var(--rose-border);color:var(--rose);font-weight:600;">⛔ 目标工作区正处于 MIGRATING 迁移窗口（按 v2.1 契约返回 409 拒绝分派与提交），请等待迁移完成后再试或改派其他工作区。</div>';
+        } else if (ws.git_source === 'EXTERNAL') {
+          syncNotice = '<div style="padding:9px 11px;border-radius:9px;background:var(--amber-soft);border:1px solid var(--amber-border);color:var(--amber);">外部 Git 工作区：不修改外部仓库 Commit 历史；若节点在线将同步副本到未入库临时区 <code class="mono">tmp/drafts/' + esc(d.draft_id) + '/</code>，Control 保留回退副本。</div>';
+        } else if (ws.status === 'RUNNING') {
+          syncNotice = '<div style="padding:9px 11px;border-radius:9px;background:var(--amber-soft);border:1px solid var(--amber-border);color:var(--amber);">工作区正在运行任务：Control 将原子提交至 BuiltinGit 并标记 <b>PENDING_SYNC</b>，避免热覆盖运行中环境，待当前轮空闲时自动同步到节点。</div>';
+        } else if (ws.status === 'UNBOUND') {
+          syncNotice = '<div style="padding:9px 11px;border-radius:9px;background:var(--indigo-soft);border:1px solid var(--indigo-border);color:var(--indigo-dark);">工作区当前 UNBOUND：将原子提交至 Control BuiltinGit，下次调度节点激活时自动检出包含全部交接附件的最新版本。</div>';
+        } else {
+          syncNotice = '<div style="padding:9px 11px;border-radius:9px;background:var(--emerald-soft);border:1px solid var(--emerald-border);color:var(--emerald);">工作区空闲且节点在线：提交至 BuiltinGit 后立即调用 Agent <code class="mono">sync-files</code> 原子同步至节点工作目录，并清理 Control 临时附件（单一事实源）。</div>';
+        }
+
+        var relRoot = ws.git_source === 'EXTERNAL' ? ('tmp/drafts/' + d.draft_id + '/') : ('drafts/' + d.draft_id + '/');
+        var filePreviewList = ['DRAFT.md'].concat((d.attachments || []).map(function (a) { return a.original_filename; }));
+
+        body.innerHTML =
+          '<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">' +
+            '<div>' +
+              '<label style="display:block;font-size:11.5px;font-weight:700;margin-bottom:4px;">目标 Workspace</label>' +
+              '<select id="disp-ws-sel" class="select" style="width:100%;">' +
+                state.workspaces.map(function (w) {
+                  return '<option value="' + esc(w.workspace_id) + '"' + (w.workspace_id === ws.workspace_id ? ' selected' : '') + '>' +
+                    esc(w.name) + ' [' + w.status + ' · ' + w.git_source + ']</option>';
+                }).join('') +
+              '</select>' +
+            '</div>' +
+            '<div>' +
+              '<label style="display:block;font-size:11.5px;font-weight:700;margin-bottom:4px;">落地推进方式</label>' +
+              '<select id="disp-mode-sel" class="select" style="width:100%;">' +
+                '<option value="WORK_TASK"' + (selectedMode === 'WORK_TASK' ? ' selected' : '') + '>创建 L2 WorkTask + L3 TaskItem（默认）</option>' +
+                '<option value="ACP_TURN"' + (selectedMode === 'ACP_TURN' ? ' selected' : '') + '>直接投递至 ACP 独立会话 (draft-' + esc(d.draft_id.slice(-3)) + ')</option>' +
+                '<option value="NEW_WORKSPACE_PREFILL"' + (selectedMode === 'NEW_WORKSPACE_PREFILL' ? ' selected' : '') + '>据此预填新建独立工作区</option>' +
+              '</select>' +
+            '</div>' +
+          '</div>' +
+          '<div id="disp-task-fields" class="' + (selectedMode === 'WORK_TASK' ? '' : 'hidden') + '" style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">' +
+            '<div>' +
+              '<label style="display:block;font-size:11.5px;font-weight:600;margin-bottom:4px;">WorkTask 名称</label>' +
+              '<input id="disp-task-name" class="input" style="width:100%;" value="' + esc(d.title || '') + '" />' +
+            '</div>' +
+            '<div>' +
+              '<label style="display:block;font-size:11.5px;font-weight:600;margin-bottom:4px;">归入目标任务</label>' +
+              '<select id="disp-existing-task" class="select" style="width:100%;">' +
+                '<option value="">新建 WorkTask（自动生成 TaskItem）</option>' +
+                (ws.tasks || []).map(function (t) { return '<option value="' + esc(t.task_id) + '">追加到已有任务：' + esc(t.task_id) + ' - ' + esc(t.name) + '</option>'; }).join('') +
+              '</select>' +
+            '</div>' +
+          '</div>' +
+          '<div class="card" style="padding:12px;background:#f8fafc;display:flex;flex-direction:column;gap:8px;">' +
+            '<label style="display:flex;align-items:center;gap:8px;font-weight:700;font-size:12.5px;cursor:pointer;">' +
+              '<input id="disp-handover-chk" type="checkbox" ' + (handoverChecked ? 'checked ' : '') + '/>' +
+              '正式分派同步交接草案正文与全部附件至工作区可编辑目录' +
+            '</label>' +
+            (handoverChecked
+              ? '<div style="font-size:12px;color:var(--text-sec);">目标交接路径：<code class="mono" style="background:#fff;padding:1px 6px;border-radius:4px;border:1px solid var(--border);">' + esc(relRoot) + '</code>（非受保护 <code class="mono">.taskflow/</code> 区，可在文件浏览器直接查看与随节点迁移）</div>' +
+                '<div style="display:flex;flex-wrap:wrap;gap:6px;">' +
+                  filePreviewList.map(function (fn) { return '<span class="badge badge-blue mono">' + esc(relRoot + fn) + '</span>'; }).join('') +
+                '</div>'
+              : '<div style="font-size:12px;color:var(--amber);">已取消附件交接：仅将文本摘要写入任务 Prompt，附件继续留在 Control 临时区。</div>') +
+            syncNotice +
+          '</div>';
+
+        document.getElementById('dispatch-confirm-btn').disabled = isMigrating;
+        document.getElementById('disp-ws-sel').onchange = function (e) {
+          body.dataset.wsId = e.target.value;
+          renderDispatchModalBody();
+        };
+        document.getElementById('disp-mode-sel').onchange = function (e) {
+          body.dataset.mode = e.target.value;
+          renderDispatchModalBody();
+        };
+        document.getElementById('disp-handover-chk').onchange = function (e) {
+          body.dataset.handover = e.target.checked ? 'true' : 'false';
+          renderDispatchModalBody();
+        };
+      }
+
+      function executeDispatch() {
+        var d = state.drafts.find(function (x) { return x.draft_id === state.dispatchDraftId; });
+        if (!d) return;
+        var body = document.getElementById('dispatch-modal-body');
+        var wsId = document.getElementById('disp-ws-sel').value;
+        var mode = document.getElementById('disp-mode-sel').value;
+        var handover = document.getElementById('disp-handover-chk').checked;
+        var ws = state.workspaces.find(function (w) { return w.workspace_id === wsId; });
+        if (!ws || ws.status === 'MIGRATING') return;
+
+        if (mode === 'NEW_WORKSPACE_PREFILL') {
+          closeEl('dispatch-modal');
+          toast('已按草案「' + d.title + '」预填新建工作区表单（原型演示）');
+          return;
+        }
+
+        var commitSha = Math.random().toString(16).slice(2, 9);
+        var taskName = (document.getElementById('disp-task-name')?.value || d.title || '草案分派任务').trim();
+        var existingTaskId = document.getElementById('disp-existing-task')?.value || '';
+        var taskId = existingTaskId || ('WT-' + String(Math.floor(100 + Math.random() * 900)));
+        var itemId = 'TI-' + String(Math.floor(100 + Math.random() * 900));
+
+        if (!existingTaskId) {
+          ws.tasks.push({
+            task_id: taskId,
+            name: mode === 'ACP_TURN' ? ('[ACP 会话] ' + taskName) : taskName,
+            status: 'READY',
+            priority: d.priority || 'P2',
+            items: [{ item_id: itemId, name: taskName + '（含交接附件上下文）', status: 'READY', driver: 'ACP_AGENT' }]
+          });
+        } else {
+          var tObj = ws.tasks.find(function (t) { return t.task_id === existingTaskId; });
+          if (tObj) tObj.items.push({ item_id: itemId, name: taskName, status: 'READY', driver: 'ACP_AGENT' });
+        }
+
+        if (handover) {
+          var relPrefix = ws.git_source === 'EXTERNAL' ? ('tmp/drafts/' + d.draft_id + '/') : ('drafts/' + d.draft_id + '/');
+          ws.files[relPrefix + 'DRAFT.md'] = {
+            type: 'text',
+            commit: commitSha,
+            content:
+              '# [' + d.draft_id + '] ' + (d.title || '') + '\n\n' +
+              '- 领域: ' + d.domain + ' | 类型: ' + d.kind + ' | 优先级: ' + (d.priority || 'P2') + '\n' +
+              '- 标签: ' + (d.tags || []).join(', ') + '\n\n' +
+              '## 整理要点\n' + (d.organized_summary || '') + '\n\n' +
+              '## 行动项\n' + (d.action_items || []).map(function (x) { return '- [ ] ' + x; }).join('\n') + '\n\n' +
+              '## 原始记录\n' + d.raw_content + '\n'
+          };
+          (d.attachments || []).forEach(function (a) {
+            var relPath = relPrefix + a.original_filename;
+            ws.files[relPath] = {
+              type: (a.mime_type || '').startsWith('image/') ? 'image' : 'text',
+              commit: commitSha,
+              dataUrl: a.dataUrl || null,
+              content: a.textContent || ('[Binary file ' + a.original_filename + ', ' + a.size_bytes + ' bytes]')
+            };
+            a.handover_status = ws.git_source === 'EXTERNAL' ? 'RETAINED_FALLBACK' : 'HANDED_OVER';
+            a.handover_workspace_id = ws.workspace_id;
+            a.handover_rel_path = relPath;
+            a.handover_commit_sha = commitSha;
+          });
+          if (ws.git_source === 'BUILTIN_MANAGED') {
+            ws.head_commit_sha = commitSha;
+            if (ws.status === 'IDLE' || ws.status === 'READY' || ws.status === 'PAUSED') {
+              ws.node_synced_commit_sha = commitSha;
+            }
+          }
+        }
+
+        d.status = 'DISPATCHED';
+        d.dispatched_workspace_id = ws.workspace_id;
+        d.dispatched_task_id = taskId;
+        d.dispatched_item_id = itemId;
+        d.dispatched_commit_sha = handover ? commitSha : null;
+        d.dispatched_at = nowLabel();
+        d.updated_at = nowLabel();
+
+        state.selectedIds.delete(d.draft_id);
+        delete body.dataset.wsId;
+        delete body.dataset.mode;
+        delete body.dataset.handover;
+        closeEl('dispatch-modal');
+        closeEl('draft-detail-drawer');
+        renderAll();
+
+        toast(
+          '已分派至「' + ws.name + '」并交接 ' + (1 + (d.attachments?.length || 0)) + ' 个文件到工作区',
+          false,
+          {
+            label: '查看工作区目录',
+            onClick: function () { openWorkspaceDetail(ws.workspace_id, 'files', 'drafts/' + d.draft_id + '/DRAFT.md'); }
+          }
+        );
+      }
+
+      // ---------- Merge Modal ----------
+      function openMergeModal() {
+        var ids = Array.from(state.selectedIds);
+        var items = ids.map(function (id) { return state.drafts.find(function (d) { return d.draft_id === id; }); }).filter(Boolean);
+        if (items.length < 2) {
+          toast('请至少勾选 2 条草案再合并', true);
+          return;
+        }
+        var mergedTags = Array.from(new Set(items.flatMap(function (d) { return d.tags || []; })));
+        var mergedAtts = items.flatMap(function (d) { return d.attachments || []; });
+        var combinedRaw = items.map(function (d, idx) {
+          return '--- 来源 ' + (idx + 1) + ': ' + d.draft_id + ' (' + d.created_at + ') ---\n' + d.raw_content;
+        }).join('\n\n');
+
+        document.getElementById('merge-modal-body').innerHTML =
+          '<div style="display:flex;flex-wrap:wrap;gap:6px;">' +
+            items.map(function (d) { return '<span class="badge badge-indigo mono">' + esc(d.draft_id) + ': ' + esc(d.title || '未命名') + '</span>'; }).join('') +
+          '</div>' +
+          '<div>' +
+            '<label style="display:block;font-size:11.5px;font-weight:600;margin-bottom:4px;">合并后标题（可留空交由自动整理提炼）</label>' +
+            '<input id="merge-title-inp" class="input" style="width:100%;" value="' + esc((items[0].title || '') + ' 等 ' + items.length + ' 项整合') + '" />' +
+          '</div>' +
+          '<div>' +
+            '<label style="display:block;font-size:11.5px;font-weight:600;margin-bottom:4px;">拼接后原始记录</label>' +
+            '<textarea id="merge-raw-inp" class="textarea" rows="6" style="width:100%;">' + esc(combinedRaw) + '</textarea>' +
+          '</div>' +
+          '<div style="display:flex;gap:12px;font-size:12px;color:var(--text-muted);">' +
+            '<span>合并去重标签：<b>' + mergedTags.length + '</b> 个</span>' +
+            '<span>合并携带附件：<b>' + mergedAtts.length + '</b> 份</span>' +
+          '</div>';
+        openEl('merge-modal');
+      }
+
+      function executeMerge() {
+        var ids = Array.from(state.selectedIds);
+        var items = ids.map(function (id) { return state.drafts.find(function (d) { return d.draft_id === id; }); }).filter(Boolean);
+        if (items.length < 2) return;
+
+        var newId = 'DRF-20261208-' + String(Math.floor(100 + Math.random() * 899));
+        var mergedTags = Array.from(new Set(items.flatMap(function (d) { return d.tags || []; })));
+        var mergedAtts = items.flatMap(function (d) { return d.attachments || []; }).map(function (a, i) {
+          return Object.assign({}, a, { attachment_id: 'ATT-M-' + i + '-' + Date.now(), handover_status: 'CONTROL_LOCAL' });
+        });
+        var newDraft = {
+          draft_id: newId,
+          raw_content: document.getElementById('merge-raw-inp').value,
+          source: 'MERGE',
+          status: 'CAPTURED',
+          title: document.getElementById('merge-title-inp').value.trim(),
+          tags: mergedTags,
+          user_locked_fields: document.getElementById('merge-title-inp').value.trim() ? ['title'] : [],
+          triage_status: 'RUNNING',
+          merged_from_ids: items.map(function (d) { return d.draft_id; }),
+          merged_into_draft_id: null,
+          attachments: mergedAtts,
+          created_at: nowLabel(),
+          updated_at: nowLabel()
+        };
+        items.forEach(function (src) {
+          src.status = 'MERGED';
+          src.merged_into_draft_id = newId;
+          src.updated_at = nowLabel();
+        });
+        state.drafts.unshift(newDraft);
+        state.selectedIds.clear();
+        closeEl('merge-modal');
+        renderAll();
+        toast('已合并生成新草案 ' + newId + '，正在自动整理...');
+        setTimeout(function () {
+          runSimulatedTriage(newDraft, false);
+          renderAll();
+          toast('合并草案 ' + newId + ' 整理完成');
+        }, 550);
+      }
+
+      // ---------- Triage Settings & Webhook Drawers ----------
+      function openTriageSettingsDrawer() {
+        var s = state.triageSettings;
+        var endpoints = state.resources.filter(function (r) { return r.kind === 'ENDPOINT'; });
+        document.getElementById('triage-settings-body').innerHTML =
+          '<div class="card" style="padding:12px;display:flex;flex-direction:column;gap:8px;">' +
+            '<div style="font-weight:700;font-size:13px;">选择自动整理引擎模式</div>' +
+            '<label class="draft-match-bar" style="cursor:pointer;"><span><input type="radio" name="ts-mode" value="RULES_ONLY"' + (s.mode === 'RULES_ONLY' ? ' checked' : '') + ' /> <b>仅内置规则引擎 (RULES_ONLY)</b> — 毫秒级零依赖，基于快捷语法与路由关键词打分</span></label>' +
+            '<label class="draft-match-bar" style="cursor:pointer;"><span><input type="radio" name="ts-mode" value="LLM_API"' + (s.mode === 'LLM_API' ? ' checked' : '') + ' /> <b>轻量 LLM API (LLM_API)</b> — 复用 v2.2 共享资源 Endpoint 与 API Token，不占用 Agent 槽位</span></label>' +
+            '<label class="draft-match-bar" style="cursor:pointer;"><span><input type="radio" name="ts-mode" value="ACP_AGENT"' + (s.mode === 'ACP_AGENT' ? ' checked' : '') + ' /> <b>复用集群 ACP Agent (ACP_AGENT)</b> — 免配外部 Key，由在线节点只读沙箱执行推理</span></label>' +
+          '</div>' +
+          '<div class="card" style="padding:12px;display:flex;flex-direction:column;gap:10px;">' +
+            '<div style="font-weight:700;font-size:12.5px;">LLM_API 参数（复用共享基础数据）</div>' +
+            '<select id="ts-endpoint" class="select" style="width:100%;">' +
+              endpoints.map(function (ep) { return '<option value="' + esc(ep.id) + '"' + (s.llm_endpoint_resource_id === ep.id ? ' selected' : '') + '>' + esc(ep.name) + ' (' + esc(ep.url) + ')</option>'; }).join('') +
+            '</select>' +
+            '<label style="font-size:12px;display:flex;align-items:center;gap:6px;"><input id="ts-vision" type="checkbox"' + (s.enable_vision_for_images ? ' checked' : '') + ' /> 若草案含截图附件，启用多模态图片摘要</label>' +
+          '</div>' +
+          '<div class="card" style="padding:12px;display:flex;flex-direction:column;gap:8px;">' +
+            '<div style="font-weight:700;font-size:12.5px;">ACP_AGENT 无状态沙箱参数</div>' +
+            '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">' +
+              '<select id="ts-profile" class="select">' +
+                ['agy', 'claude', 'codex'].map(function (p) { return '<option value="' + p + '"' + (s.acp_agent_profile === p ? ' selected' : '') + '>Profile: ' + p + '</option>'; }).join('') +
+              '</select>' +
+              '<select id="ts-node" class="select">' +
+                '<option value="">自动选择健康节点</option>' +
+                state.nodes.map(function (n) { return '<option value="' + esc(n.node_id) + '"' + (s.acp_preferred_node_id === n.node_id ? ' selected' : '') + '>' + esc(n.name) + '</option>'; }).join('') +
+              '</select>' +
+            '</div>' +
+            '<div style="padding:8px 10px;border-radius:8px;background:var(--cyan-soft);border:1px solid var(--cyan-border);color:var(--cyan);font-size:11.5px;">安全保障：ACP 整理接口运行在空临时目录且硬性禁用一切 <code class="mono">fs/*</code>、<code class="mono">terminal/*</code> 与权限审批请求，防范外部 Webhook Prompt 注入。</div>' +
+          '</div>';
+        openEl('triage-settings-drawer');
+      }
+
+      function openWebhookDrawer() {
+        var curlJson =
+          'curl -X POST https://control.example.com/api/v1/ingest/drafts \\\n' +
+          '  -H "Authorization: Bearer tf_in_4e10..." \\\n' +
+          '  -H "Idempotency-Key: shortcut-20261208-001" \\\n' +
+          '  -H "Content-Type: application/json" \\\n' +
+          '  -d \'{\n' +
+          '    "content": "@工作 !P1 账单定时对账发现币种汇率精度异常",\n' +
+          '    "attachments": [{ "filename": "diff.png", "mime_type": "image/png", "content_base64": "<BASE64>" }]\n' +
+          '  }\'';
+        var curlMultipart =
+          'curl -X POST https://control.example.com/api/v1/ingest/drafts \\\n' +
+          '  -H "Authorization: Bearer tf_in_4e10..." \\\n' +
+          '  -F "content=线上容器 OOM 日志快照" \\\n' +
+          '  -F "files=@/tmp/oom.log"';
+        var iosShortcut =
+          'iOS 快捷指令步骤：\n' +
+          '1. 「请求输入」（文本）或「接收分享菜单的图片/截图」\n' +
+          '2. 若有图片 -> 「Base64 编码」\n' +
+          '3. 「获取 URL 内容」-> Method: POST -> URL: https://<control>/api/v1/ingest/drafts\n' +
+          '4. Header 添加 Authorization: Bearer <ingest_token> 与 Idempotency-Key: <UUID>\n' +
+          '5. 请求体 JSON 填入 content 与 attachments';
+        var snippet = state.webhookExampleTab === 'curl-json' ? curlJson : (state.webhookExampleTab === 'curl-multi' ? curlMultipart : iosShortcut);
+
+        document.getElementById('webhook-body').innerHTML =
+          '<div class="card" style="padding:12px;display:flex;flex-direction:column;gap:8px;">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;">' +
+              '<span style="font-weight:700;font-size:13px;">已签发的接入令牌 (draft_ingest_tokens)</span>' +
+              '<button id="wh-create-tok-btn" type="button" class="btn btn-xs btn-primary">+ 新增接入令牌</button>' +
+            '</div>' +
+            state.ingestTokens.map(function (tk) {
+              return '<div class="draft-match-bar">' +
+                '<div>' +
+                  '<div style="font-weight:600;">' + esc(tk.name) + ' <span class="mono badge">' + esc(tk.masked_prefix) + '</span></div>' +
+                  '<div style="font-size:11px;color:var(--text-soft);">默认来源: ' + esc(tk.default_source) + ' · 默认分类: ' + esc(tk.default_domain || '-') + '/' + esc(tk.default_kind || '-') + (tk.default_workspace_hint ? (' · 线索: ' + esc(tk.default_workspace_hint)) : '') + '</div>' +
+                '</div>' +
+                '<div style="display:flex;gap:6px;align-items:center;">' +
+                  '<span class="badge ' + (tk.enabled ? 'badge-emerald' : 'badge-rose') + '">' + (tk.enabled ? '启用' : '已停用') + '</span>' +
+                  '<button type="button" class="btn btn-xs" data-act="toggle-tok" data-tok="' + esc(tk.token_id) + '">' + (tk.enabled ? '停用' : '启用') + '</button>' +
+                '</div>' +
+              '</div>';
+            }).join('') +
+          '</div>' +
+          '<div class="card" style="padding:12px;display:flex;flex-direction:column;gap:10px;">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">' +
+              '<div class="seg-bar">' +
+                '<button type="button" class="seg-pill ' + (state.webhookExampleTab === 'curl-json' ? 'active' : '') + '" data-whtab="curl-json">curl (JSON+Base64)</button>' +
+                '<button type="button" class="seg-pill ' + (state.webhookExampleTab === 'curl-multi' ? 'active' : '') + '" data-whtab="curl-multi">curl (Multipart)</button>' +
+                '<button type="button" class="seg-pill ' + (state.webhookExampleTab === 'ios' ? 'active' : '') + '" data-whtab="ios">iOS 快捷指令</button>' +
+              '</div>' +
+              '<button id="wh-copy-btn" type="button" class="btn btn-xs">复制示例</button>' +
+            '</div>' +
+            '<pre class="code-pre" id="wh-code-block">' + esc(snippet) + '</pre>' +
+            '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;padding-top:6px;border-top:1px solid var(--border);">' +
+              '<span style="font-size:11.5px;color:var(--text-muted);">点击右侧按钮可在本地模拟一次外部推送（支持验证幂等去重）：</span>' +
+              '<div style="display:flex;gap:6px;">' +
+                '<button id="wh-sim-btn" type="button" class="btn btn-sm btn-emerald">🚀 模拟外部 Webhook 推送</button>' +
+                '<button id="wh-sim-dup-btn" type="button" class="btn btn-sm">🔁 测试重复 Idempotency-Key</button>' +
+              '</div>' +
+            '</div>' +
+          '</div>';
+        openEl('webhook-drawer');
+      }
+
+      // ---------- Workspace Detail Drawer (Tasks & Handed-over drafts/<id>/ File Tree) ----------
+      function openWorkspaceDetail(wsId, tab, selectFile) {
+        var ws = state.workspaces.find(function (w) { return w.workspace_id === wsId; });
+        if (!ws) return;
+        state.workspaceDetailId = wsId;
+        state.workspaceDetailTab = tab || 'tasks';
+        state.workspaceSelectedFile = selectFile || Object.keys(ws.files || {})[0] || null;
+        renderWorkspaceDetail();
+        openEl('workspace-detail-drawer');
+      }
+
+      function renderWorkspaceDetail() {
+        var ws = state.workspaces.find(function (w) { return w.workspace_id === state.workspaceDetailId; });
+        if (!ws) return;
+        document.getElementById('wd-id').textContent = ws.workspace_id + ' · ' + ws.git_source + ' · head=' + ws.head_commit_sha + ' · synced=' + (ws.node_synced_commit_sha || '待调度同步');
+        document.getElementById('wd-title').textContent = ws.name;
+
+        var content = '';
+        if (state.workspaceDetailTab === 'tasks') {
+          content =
+            '<div style="display:flex;flex-direction:column;gap:10px;">' +
+              ((ws.tasks && ws.tasks.length)
+                ? ws.tasks.map(function (t) {
+                    return '<div class="card" style="padding:12px;">' +
+                      '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">' +
+                        '<div><span class="mono badge">' + esc(t.task_id) + '</span> <b style="margin-left:6px;">' + esc(t.name) + '</b></div>' +
+                        '<span class="badge badge-indigo">' + esc(t.status) + ' · ' + esc(t.priority) + '</span>' +
+                      '</div>' +
+                      t.items.map(function (it) {
+                        return '<div class="draft-match-bar" style="margin-top:6px;">' +
+                          '<span><span class="mono badge">' + esc(it.item_id) + '</span> ' + esc(it.name) + '</span>' +
+                          '<span class="badge badge-emerald">' + esc(it.status) + ' (' + esc(it.driver) + ')</span>' +
+                        '</div>';
+                      }).join('') +
+                    '</div>';
+                  }).join('')
+                : '<div style="color:var(--text-soft);">暂无任务项</div>') +
+            '</div>';
+        } else {
+          var paths = Object.keys(ws.files || {}).sort();
+          var sel = state.workspaceSelectedFile && ws.files[state.workspaceSelectedFile] ? state.workspaceSelectedFile : paths[0];
+          var fileObj = sel ? ws.files[sel] : null;
+          content =
+            '<div class="split-2">' +
+              '<div class="card" style="padding:10px;max-height:460px;overflow-y:auto;">' +
+                '<div style="font-size:11px;font-weight:700;color:var(--text-soft);margin-bottom:6px;">工作目录文件 (scope=workspace)</div>' +
+                paths.map(function (p) {
+                  var isDraftPath = p.startsWith('drafts/') || p.startsWith('tmp/drafts/');
+                  return '<div class="tree-item ' + (p === sel ? 'active' : '') + '" data-act="select-ws-file" data-path="' + esc(p) + '">' +
+                    '<span>' + (p.endsWith('.png') ? '🖼' : '📄') + '</span>' +
+                    '<span class="mono truncate" style="flex:1;' + (isDraftPath ? 'color:var(--indigo-dark);' : '') + '">' + esc(p) + '</span>' +
+                  '</div>';
+                }).join('') +
+              '</div>' +
+              '<div class="card" style="padding:12px;display:flex;flex-direction:column;gap:8px;">' +
+                (fileObj
+                  ? ('<div style="display:flex;justify-content:space-between;align-items:center;">' +
+                      '<span class="mono" style="font-weight:700;">' + esc(sel) + '</span>' +
+                      '<span class="badge mono">Commit ' + esc(fileObj.commit) + '</span>' +
+                    '</div>' +
+                    (fileObj.type === 'image' && fileObj.dataUrl
+                      ? '<img src="' + fileObj.dataUrl + '" alt="" style="max-width:100%;border-radius:8px;border:1px solid var(--border);" />'
+                      : '<pre class="code-pre">' + esc(fileObj.content || '') + '</pre>'))
+                  : '<span style="color:var(--text-soft);">目录为空</span>') +
+              '</div>' +
+            '</div>';
+        }
+
+        document.getElementById('workspace-detail-body').innerHTML =
+          '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">' +
+            '<div class="seg-bar">' +
+              '<button type="button" class="seg-pill ' + (state.workspaceDetailTab === 'tasks' ? 'active' : '') + '" data-wtab="tasks">WorkTask / TaskItem</button>' +
+              '<button type="button" class="seg-pill ' + (state.workspaceDetailTab === 'files' ? 'active' : '') + '" data-wtab="files">工作区文件浏览 (含 drafts/)</button>' +
+            '</div>' +
+            '<span class="badge">' + esc(ws.status) + '</span>' +
+          '</div>' +
+          content;
+      }
+
+      // ---------- Quick Capture Actions ----------
+      function renderQcAttachments() {
+        var box = document.getElementById('qc-att-preview');
+        box.innerHTML = state.quickCaptureAttachments.map(function (a, i) {
+          return '<div class="att-chip">' +
+            (a.dataUrl ? '<img class="att-thumb" src="' + a.dataUrl + '" alt="" />' : '<span>📄</span>') +
+            '<span class="mono">' + esc(a.original_filename) + '</span>' +
+            '<button type="button" class="btn btn-xs" data-qc-rm="' + i + '">×</button>' +
+          '</div>';
+        }).join('');
+      }
+
+      function addFilesToQuickCapture(fileList) {
+        Array.from(fileList || []).forEach(function (file) {
+          var item = {
+            attachment_id: 'ATT-' + Date.now() + '-' + Math.floor(Math.random() * 999),
+            original_filename: file.name || ('pasted-' + Date.now() + '.png'),
+            mime_type: file.type || 'application/octet-stream',
+            size_bytes: file.size || 1024,
+            sha256: 'local-' + Math.random().toString(16).slice(2, 10),
+            handover_status: 'CONTROL_LOCAL',
+            dataUrl: null,
+            textContent: null
+          };
+          var reader = new FileReader();
+          if ((file.type || '').startsWith('image/')) {
+            reader.onload = function () { item.dataUrl = reader.result; renderQcAttachments(); };
+            reader.readAsDataURL(file);
+          } else {
+            reader.onload = function () { item.textContent = String(reader.result || '').slice(0, 4000); renderQcAttachments(); };
+            reader.readAsText(file);
+          }
+          state.quickCaptureAttachments.push(item);
+        });
+        renderQcAttachments();
+      }
+
+      function submitQuickCapture() {
+        var txt = (document.getElementById('qc-content').value || '').trim();
+        if (!txt && state.quickCaptureAttachments.length === 0) {
+          toast('请先填写草案正文或添加至少一个附件', true);
+          return;
+        }
+        var newId = 'DRF-20261208-' + String(Math.floor(200 + Math.random() * 799));
+        var d = {
+          draft_id: newId,
+          raw_content: txt || '（纯附件记录）',
+          source: 'WEB_QUICK',
+          status: 'CAPTURED',
+          title: null,
+          tags: [],
+          user_locked_fields: [],
+          triage_status: 'RUNNING',
+          merged_from_ids: [],
+          attachments: state.quickCaptureAttachments.slice(),
+          created_at: nowLabel(),
+          updated_at: nowLabel()
+        };
+        state.drafts.unshift(d);
+        state.quickCaptureAttachments = [];
+        document.getElementById('qc-content').value = '';
+        renderQcAttachments();
+        closeEl('quick-capture-modal');
+        state.draftSubTab = 'PENDING';
+        switchTab('drafts');
+        toast('已采集 ' + newId + '，后台正在自动整理分类与匹配工作区...');
+        setTimeout(function () {
+          runSimulatedTriage(d, false);
+          renderAll();
+          toast('整理完成：' + (d.title || newId));
+        }, 550);
+      }
+
+      function renderAll() {
+        renderChrome();
+        renderDraftsTab();
+        renderSupportingTabs();
+      }
+
+      // ---------- Event Wiring ----------
+      document.querySelectorAll('.nav-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () { switchTab(btn.dataset.tab); });
+      });
+      document.getElementById('collapse-sidebar-btn').addEventListener('click', function () {
+        document.getElementById('sidebar').classList.toggle('collapsed');
+      });
+      document.getElementById('open-quick-capture-btn').addEventListener('click', function () {
+        openEl('quick-capture-modal');
+        setTimeout(function () { document.getElementById('qc-content').focus(); }, 40);
+      });
+      document.getElementById('open-create-node-btn').addEventListener('click', function () {
+        toast('接入节点弹窗（v2.2 既有能力，请切换至「节点与迁移」查看集群节点）');
+      });
+      document.getElementById('open-create-workspace-btn').addEventListener('click', function () {
+        toast('新建工作区弹窗已支持配置 routing_keywords 路由关键词（可在「工作区管理」查看）');
+      });
+      document.getElementById('open-triage-settings-btn').addEventListener('click', openTriageSettingsDrawer);
+      document.getElementById('open-webhook-btn').addEventListener('click', openWebhookDrawer);
+      document.getElementById('qc-submit-btn').addEventListener('click', submitQuickCapture);
+      document.getElementById('batch-merge-btn').addEventListener('click', openMergeModal);
+      document.getElementById('merge-confirm-btn').addEventListener('click', executeMerge);
+      document.getElementById('dispatch-confirm-btn').addEventListener('click', executeDispatch);
+
+      document.getElementById('batch-clear-btn').addEventListener('click', function () {
+        state.selectedIds.clear();
+        renderAll();
+      });
+      document.getElementById('batch-retriage-btn').addEventListener('click', function () {
+        state.selectedIds.forEach(function (id) {
+          var d = state.drafts.find(function (x) { return x.draft_id === id; });
+          if (d && d.status !== 'DISPATCHED') runSimulatedTriage(d, false);
+        });
+        renderAll();
+        toast('已完成批量重新整理');
+      });
+      document.getElementById('batch-keep-btn').addEventListener('click', function () {
+        state.selectedIds.forEach(function (id) {
+          var d = state.drafts.find(function (x) { return x.draft_id === id; });
+          if (d && d.status !== 'DISPATCHED') d.status = 'KEPT';
+        });
+        state.selectedIds.clear();
+        renderAll();
+        toast('已标记为备忘保留');
+      });
+      document.getElementById('batch-archive-btn').addEventListener('click', function () {
+        state.selectedIds.forEach(function (id) {
+          var d = state.drafts.find(function (x) { return x.draft_id === id; });
+          if (d && d.status !== 'DISPATCHED') d.status = 'ARCHIVED';
+        });
+        state.selectedIds.clear();
+        renderAll();
+        toast('已批量归档');
+      });
+
+      document.querySelectorAll('.qc-chip').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var inp = document.getElementById('qc-content');
+          inp.value = (inp.value ? inp.value + ' ' : '') + btn.dataset.token;
+          inp.focus();
+        });
+      });
+
+      document.getElementById('qc-file-input').addEventListener('change', function (e) {
+        addFilesToQuickCapture(e.target.files);
+        e.target.value = '';
+      });
+      document.getElementById('qc-sample-att-btn').addEventListener('click', function () {
+        state.quickCaptureAttachments.push({
+          attachment_id: 'ATT-SMP-' + Date.now(),
+          original_filename: 'screenshot-' + String(Math.floor(10 + Math.random() * 89)) + '.png',
+          mime_type: 'image/png',
+          size_bytes: 162400,
+          sha256: 'sample-' + Math.random().toString(16).slice(2, 10),
+          handover_status: 'CONTROL_LOCAL',
+          dataUrl: makeSampleScreenshotDataUrl('Captured Console Screenshot', 'Timestamp: ' + nowLabel())
+        });
+        renderQcAttachments();
+      });
+
+      var qdz = document.getElementById('qc-dropzone');
+      qdz.addEventListener('dragover', function (e) { e.preventDefault(); qdz.classList.add('dragover'); });
+      qdz.addEventListener('dragleave', function () { qdz.classList.remove('dragover'); });
+      qdz.addEventListener('drop', function (e) {
+        e.preventDefault(); qdz.classList.remove('dragover');
+        if (e.dataTransfer?.files?.length) addFilesToQuickCapture(e.dataTransfer.files);
+      });
+      document.getElementById('qc-content').addEventListener('paste', function (e) {
+        var items = e.clipboardData?.items || [];
+        var imgs = [];
+        for (var i = 0; i < items.length; i++) {
+          if (items[i].type && items[i].type.startsWith('image/')) {
+            var f = items[i].getAsFile();
+            if (f) imgs.push(f);
+          }
+        }
+        if (imgs.length) {
+          addFilesToQuickCapture(imgs);
+          toast('已从剪贴板粘贴 ' + imgs.length + ' 张截图');
+        }
+      });
+      document.getElementById('qc-content').addEventListener('keydown', function (e) {
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+          e.preventDefault();
+          submitQuickCapture();
+        }
+      });
+      document.addEventListener('keydown', function (e) {
+        if (e.altKey && (e.key === 'n' || e.key === 'N')) {
+          e.preventDefault();
+          openEl('quick-capture-modal');
+          setTimeout(function () { document.getElementById('qc-content').focus(); }, 40);
+        }
+      });
+
+      document.getElementById('filter-domain').addEventListener('change', function (e) { state.filters.domain = e.target.value; renderDraftsTab(); });
+      document.getElementById('filter-kind').addEventListener('change', function (e) { state.filters.kind = e.target.value; renderDraftsTab(); });
+      document.getElementById('filter-workspace').addEventListener('change', function (e) { state.filters.workspace = e.target.value; renderDraftsTab(); });
+      document.getElementById('filter-search').addEventListener('input', function (e) { state.filters.search = e.target.value; renderDraftsTab(); });
+
+      document.getElementById('triage-save-btn').addEventListener('click', function () {
+        var r = document.querySelector('input[name="ts-mode"]:checked');
+        if (r) state.triageSettings.mode = r.value;
+        state.triageSettings.llm_endpoint_resource_id = document.getElementById('ts-endpoint').value;
+        state.triageSettings.enable_vision_for_images = document.getElementById('ts-vision').checked;
+        state.triageSettings.acp_agent_profile = document.getElementById('ts-profile').value;
+        state.triageSettings.acp_preferred_node_id = document.getElementById('ts-node').value;
+        closeEl('triage-settings-drawer');
+        renderAll();
+        toast('整理引擎已切换为 ' + state.triageSettings.mode);
+      });
+      document.getElementById('triage-test-btn').addEventListener('click', function () {
+        var r = document.querySelector('input[name="ts-mode"]:checked');
+        var m = r ? r.value : state.triageSettings.mode;
+        toast('连通性验证通过：' + m + ' 响应耗时 320ms（只读/结构化输出就绪）');
+      });
+
+      // Global delegated click / change handlers
+      document.addEventListener('click', function (e) {
+        var closeBtn = e.target.closest('[data-close]');
+        if (closeBtn) { closeEl(closeBtn.dataset.close); return; }
+
+        var qcRm = e.target.closest('[data-qc-rm]');
+        if (qcRm) {
+          state.quickCaptureAttachments.splice(Number(qcRm.dataset.qcRm), 1);
+          renderQcAttachments();
+          return;
+        }
+
+        var subBtn = e.target.closest('[data-subtab]');
+        if (subBtn) { state.draftSubTab = subBtn.dataset.subtab; renderDraftsTab(); return; }
+
+        var kpiSub = e.target.closest('[data-kpi-sub]');
+        if (kpiSub) { state.draftSubTab = kpiSub.dataset.kpiSub; renderDraftsTab(); return; }
+        var kpiDom = e.target.closest('[data-kpi-domain]');
+        if (kpiDom) {
+          state.filters.domain = kpiDom.dataset.kpiDomain;
+          document.getElementById('filter-domain').value = state.filters.domain;
+          renderDraftsTab();
+          return;
+        }
+
+        var dtab = e.target.closest('[data-dtab]');
+        if (dtab) { state.detailTab = dtab.dataset.dtab; openDraftDetail(state.activeDraftId); return; }
+        var whtab = e.target.closest('[data-whtab]');
+        if (whtab) { state.webhookExampleTab = whtab.dataset.whtab; openWebhookDrawer(); return; }
+        var wtab = e.target.closest('[data-wtab]');
+        if (wtab) { state.workspaceDetailTab = wtab.dataset.wtab; renderWorkspaceDetail(); return; }
+
+        if (e.target.id === 'dd-save-btn') {
+          var d = state.drafts.find(function (x) { return x.draft_id === state.activeDraftId; });
+          if (!d) return;
+          var nt = document.getElementById('dd-title-inp').value.trim();
+          var nd = document.getElementById('dd-domain-sel').value;
+          var nk = document.getElementById('dd-kind-sel').value;
+          var np = document.getElementById('dd-prio-sel').value;
+          var ntags = document.getElementById('dd-tags-inp').value.split(/[,，]/).map(function (s) { return s.trim(); }).filter(Boolean);
+          var locks = new Set(d.user_locked_fields || []);
+          if (nt !== d.title) { d.title = nt; locks.add('title'); }
+          if (nd !== d.domain) { d.domain = nd; locks.add('domain'); }
+          if (nk !== d.kind) { d.kind = nk; locks.add('kind'); }
+          if (np !== d.priority) { d.priority = np; locks.add('priority'); }
+          d.tags = ntags; locks.add('tags');
+          d.organized_summary = document.getElementById('dd-summary-inp').value;
+          d.user_locked_fields = Array.from(locks);
+          d.updated_at = nowLabel();
+          renderAll();
+          openDraftDetail(d.draft_id);
+          toast('已保存草案编辑并锁定变更字段');
+          return;
+        }
+        if (e.target.id === 'dd-retriage-btn') {
+          var d2 = state.drafts.find(function (x) { return x.draft_id === state.activeDraftId; });
+          if (!d2) return;
+          var force = Boolean(document.getElementById('dd-force-retriage')?.checked);
+          runSimulatedTriage(d2, force);
+          renderAll();
+          openDraftDetail(d2.draft_id);
+          toast(force ? '已覆盖锁定字段并重新整理' : '已按当前引擎重整理（保留手动锁定字段）');
+          return;
+        }
+        if (e.target.id === 'wh-create-tok-btn') {
+          var hex = Math.random().toString(16).slice(2, 6);
+          state.ingestTokens.unshift({
+            token_id: 'TOK-' + Date.now(),
+            name: '新建接入端 #' + state.ingestTokens.length,
+            masked_prefix: 'tf_in_' + hex + '••••99a0',
+            enabled: true,
+            default_source: 'WEBHOOK',
+            default_domain: 'WORK',
+            default_kind: 'NOTE',
+            default_tags: ['外部推送'],
+            default_workspace_hint: '',
+            last_used_at: '-'
+          });
+          openWebhookDrawer();
+          toast('已生成新接入令牌（生产环境创建时明文仅展示一次）');
+          return;
+        }
+        if (e.target.id === 'wh-copy-btn') {
+          var code = document.getElementById('wh-code-block')?.textContent || '';
+          if (navigator.clipboard?.writeText) navigator.clipboard.writeText(code).catch(function () {});
+          toast('已复制接入示例到剪贴板');
+          return;
+        }
+        if (e.target.id === 'wh-sim-btn' || e.target.id === 'wh-sim-dup-btn') {
+          var extRef = 'wh-demo-20261208-alert';
+          if (e.target.id === 'wh-sim-dup-btn') {
+            var existing = state.drafts.find(function (x) { return x.external_ref === extRef; });
+            if (existing) {
+              toast('命中幂等索引 (' + extRef + ')：直接返回已存在草案 ' + existing.draft_id + '（未重复创建）');
+              return;
+            }
+          }
+          var whId = 'DRF-20261208-' + String(Math.floor(300 + Math.random() * 699));
+          var whDraft = {
+            draft_id: whId,
+            raw_content: '【外部告警 Webhook】对账任务批处理出现 2 张跨月发票税率匹配延迟，需补充税率缓存回源核对。',
+            source: 'WEBHOOK',
+            source_token_id: 'TOK-ALERT-02',
+            external_ref: e.target.id === 'wh-sim-dup-btn' ? extRef : ('wh-' + Date.now()),
+            status: 'CAPTURED',
+            tags: ['线上告警', '外部推送'],
+            user_locked_fields: [],
+            _workspaceHint: '计费对账',
+            triage_status: 'RUNNING',
+            merged_from_ids: [],
+            attachments: [{
+              attachment_id: 'ATT-WH-' + Date.now(),
+              original_filename: 'webhook-payload.json',
+              mime_type: 'application/json',
+              size_bytes: 940,
+              sha256: 'wh-' + Math.random().toString(16).slice(2, 10),
+              handover_status: 'CONTROL_LOCAL',
+              textContent: JSON.stringify({ alert: 'tax_rate_cache_miss', workspace_hint: '计费对账', count: 2 }, null, 2)
+            }],
+            created_at: nowLabel(),
+            updated_at: nowLabel()
+          };
+          state.drafts.unshift(whDraft);
+          state.draftSubTab = 'PENDING';
+          switchTab('drafts');
+          toast('收到外部 Webhook 投递 ' + whId + '，正在自动整理...');
+          setTimeout(function () {
+            runSimulatedTriage(whDraft, false);
+            renderAll();
+          }, 550);
+          return;
+        }
+
+        var actEl = e.target.closest('[data-act]');
+        if (!actEl) return;
+        var act = actEl.dataset.act;
+        var did = actEl.dataset.draft;
+        if (act === 'open-detail') openDraftDetail(did);
+        else if (act === 'open-dispatch') openDispatchModal(did);
+        else if (act === 'retriage') {
+          var dObj = state.drafts.find(function (x) { return x.draft_id === did; });
+          if (dObj) { runSimulatedTriage(dObj, false); renderAll(); toast('已完成重整理：' + dObj.draft_id); }
+        } else if (act === 'keep') {
+          var dk = state.drafts.find(function (x) { return x.draft_id === did; });
+          if (dk) { dk.status = 'KEPT'; state.selectedIds.delete(did); closeEl('draft-detail-drawer'); renderAll(); toast('已保留为生活/个人备忘'); }
+        } else if (act === 'archive') {
+          var da = state.drafts.find(function (x) { return x.draft_id === did; });
+          if (da) { da.status = 'ARCHIVED'; state.selectedIds.delete(did); closeEl('draft-detail-drawer'); renderAll(); toast('已归档草案'); }
+        } else if (act === 'pick-cand') {
+          var dp = state.drafts.find(function (x) { return x.draft_id === did; });
+          if (dp) {
+            dp.matched_workspace_id = actEl.dataset.ws;
+            dp.user_locked_fields = Array.from(new Set((dp.user_locked_fields || []).concat(['matched_workspace_id'])));
+            var cw = state.workspaces.find(function (w) { return w.workspace_id === actEl.dataset.ws; });
+            dp.match_reason = '人工选定工作区：' + (cw ? cw.name : actEl.dataset.ws);
+            renderAll();
+            openDraftDetail(did);
+          }
+        } else if (act === 'preview-att') {
+          var dAtt = state.drafts.find(function (x) { return x.draft_id === did; });
+          var att = dAtt?.attachments?.find(function (a) { return a.attachment_id === actEl.dataset.att; });
+          if (att) {
+            document.getElementById('att-prev-title').textContent = att.original_filename + ' (' + att.mime_type + ')';
+            document.getElementById('att-prev-body').innerHTML =
+              '<div style="display:flex;flex-wrap:wrap;gap:8px;">' +
+                '<span class="badge mono">SHA256: ' + esc(att.sha256) + '</span>' +
+                '<span class="badge ' + (att.handover_status === 'HANDED_OVER' ? 'badge-emerald' : '') + '">' + esc(att.handover_status) + '</span>' +
+                (att.handover_rel_path ? '<span class="badge badge-indigo mono">' + esc(att.handover_rel_path) + '</span>' : '') +
+              '</div>' +
+              (att.dataUrl
+                ? '<img src="' + att.dataUrl + '" alt="" style="max-width:100%;border-radius:10px;border:1px solid var(--border);" />'
+                : '<pre class="code-pre">' + esc(att.textContent || '（二进制文件预览占位）') + '</pre>');
+            openEl('attachment-preview-modal');
+          }
+        } else if (act === 'del-att') {
+          var dRm = state.drafts.find(function (x) { return x.draft_id === did; });
+          if (dRm) {
+            dRm.attachments = (dRm.attachments || []).filter(function (a) { return a.attachment_id !== actEl.dataset.att; });
+            renderAll();
+            openDraftDetail(did);
+            toast('已移除临时附件');
+          }
+        } else if (act === 'jump-ws-files') {
+          closeEl('draft-detail-drawer');
+          switchTab('workspaces');
+          openWorkspaceDetail(actEl.dataset.ws, 'files', 'drafts/' + did + '/DRAFT.md');
+        } else if (act === 'open-ws-detail') {
+          openWorkspaceDetail(actEl.dataset.ws, actEl.dataset.wtab || 'tasks');
+        } else if (act === 'select-ws-file') {
+          state.workspaceSelectedFile = actEl.dataset.path;
+          renderWorkspaceDetail();
+        } else if (act === 'toggle-tok') {
+          var tok = state.ingestTokens.find(function (t) { return t.token_id === actEl.dataset.tok; });
+          if (tok) { tok.enabled = !tok.enabled; openWebhookDrawer(); }
+        }
+      });
+
+      document.addEventListener('change', function (e) {
+        var chk = e.target.closest('[data-act="toggle-select"]');
+        if (chk) {
+          if (chk.checked) state.selectedIds.add(chk.dataset.draft);
+          else state.selectedIds.delete(chk.dataset.draft);
+          renderDraftsTab();
+          return;
+        }
+        if (e.target.id === 'dd-add-att-input' && e.target.files?.length) {
+          var d = state.drafts.find(function (x) { return x.draft_id === state.activeDraftId; });
+          if (d) {
+            Array.from(e.target.files).forEach(function (file) {
+              var item = {
+                attachment_id: 'ATT-' + Date.now() + '-' + Math.floor(Math.random() * 999),
+                original_filename: file.name,
+                mime_type: file.type || 'application/octet-stream',
+                size_bytes: file.size || 1024,
+                sha256: 'local-' + Math.random().toString(16).slice(2, 10),
+                handover_status: 'CONTROL_LOCAL',
+                dataUrl: null,
+                textContent: null
+              };
+              var reader = new FileReader();
+              if ((file.type || '').startsWith('image/')) {
+                reader.onload = function () { item.dataUrl = reader.result; renderAll(); openDraftDetail(d.draft_id); };
+                reader.readAsDataURL(file);
+              } else {
+                reader.onload = function () { item.textContent = String(reader.result || '').slice(0, 4000); renderAll(); openDraftDetail(d.draft_id); };
+                reader.readAsText(file);
+              }
+              d.attachments = d.attachments || [];
+              d.attachments.push(item);
+            });
+            renderAll();
+            openDraftDetail(d.draft_id);
+          }
+          e.target.value = '';
+        }
+      });
+
+      renderAll();
+    })();
+  </script>
+</body>
+</html>

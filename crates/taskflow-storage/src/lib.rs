@@ -1,11 +1,17 @@
 //! Persistent SQLite storage repository and `modorch` StorageInitiator for TaskFlow.
 
 pub mod crypto;
+pub mod drafts_repo;
 pub mod initiator;
 pub mod repo;
 pub mod resources_repo;
 
 pub use crypto::MasterKey;
+pub use drafts_repo::{
+    AttachmentHandoverUpdate, CreateDraftRecord, DraftDispatchRecord, DraftTriageUpdate,
+    MAX_DRAFT_ATTACHMENTS_COUNT, MAX_DRAFT_ATTACHMENTS_TOTAL_BYTES_U64,
+    MAX_DRAFT_RAW_CONTENT_BYTES, NewDraftAttachmentRecord, PreparedMergePlan,
+};
 pub use initiator::{StorageFactory, StorageInitiator};
 pub use repo::{
     CompletedMigrationGc, HealthTransition, HeartbeatOutcome, TaskFlowRepo,

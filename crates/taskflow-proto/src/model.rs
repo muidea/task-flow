@@ -704,6 +704,8 @@ pub struct Workspace {
     pub required_slots: u32,
     pub disk_quota_mb: u64,
     pub affinity_tags: Vec<String>,
+    #[serde(default)]
+    pub routing_keywords: Vec<String>,
     pub status: WorkspaceStatus,
     pub assigned_node_id: Option<String>,
     pub current_epoch: i64,
