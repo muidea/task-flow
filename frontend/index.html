@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>TaskFlow v2.2 — 工作区编排与跨节点迁移控制台</title>
+  <title>TaskFlow — 工作区编排与跨节点调度控制台</title>
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="icon" type="image/x-icon" href="./favicon.ico" />
   <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
@@ -31,32 +31,32 @@
       </div>
 
       <nav class="flex-1 px-2.5 py-4 space-y-1.5 overflow-y-auto">
-        <button data-tab="overview" type="button" class="nav-btn active w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition">
+        <button data-tab="overview" type="button" title="运行总览" aria-label="运行总览" class="nav-btn active w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition">
           <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
-          <span class="sb-label flex-1 text-left">监控总览</span>
-          <span id="nav-overview-badge" class="sb-label hidden px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-rose-600 text-white">0</span>
+          <span class="sb-label flex-1 text-left whitespace-nowrap truncate">运行总览</span>
+          <span id="nav-overview-badge" class="sb-label hidden shrink-0 px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-rose-600 text-white">0</span>
         </button>
-        <button data-tab="drafts" type="button" class="nav-btn w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition">
+        <button data-tab="drafts" type="button" title="草案收件箱" aria-label="草案收件箱" class="nav-btn w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition">
           <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16v12H7l-3 3V4z"/><path d="M8 9h8M8 12h5"/></svg>
-          <span class="sb-label flex-1 text-left">临时草案</span>
-          <span id="nav-drafts-badge" class="sb-label hidden px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-indigo-600 text-white">0</span>
+          <span class="sb-label flex-1 text-left whitespace-nowrap truncate">草案收件箱</span>
+          <span id="nav-drafts-badge" class="sb-label hidden shrink-0 px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-indigo-600 text-white">0</span>
         </button>
-        <button data-tab="workspaces" type="button" class="nav-btn w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition">
+        <button data-tab="workspaces" type="button" title="任务工作区" aria-label="任务工作区" class="nav-btn w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition">
           <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
-          <span class="sb-label flex-1 text-left">工作区管理</span>
-          <span id="nav-workspaces-alert" class="sb-label hidden px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-rose-600 text-white" title="存在阻塞或待响应工作区">0</span>
-          <span id="nav-workspaces-count" class="sb-label px-2 py-0.5 text-[10px] font-semibold rounded-full bg-slate-800 text-slate-300">0</span>
+          <span class="sb-label flex-1 text-left whitespace-nowrap truncate">任务工作区</span>
+          <span id="nav-workspaces-alert" class="sb-label hidden shrink-0 px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-rose-600 text-white" title="存在阻塞或待响应工作区">0</span>
+          <span id="nav-workspaces-count" class="sb-label shrink-0 px-2 py-0.5 text-[10px] font-semibold rounded-full bg-slate-800 text-slate-300">0</span>
         </button>
-        <button data-tab="topology" type="button" class="nav-btn w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition">
+        <button data-tab="topology" type="button" title="计算节点" aria-label="计算节点" class="nav-btn w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition">
           <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="7" rx="1.5"/><rect x="2" y="14" width="20" height="7" rx="1.5"/><circle cx="6" cy="6.5" r="1"/><circle cx="6" cy="17.5" r="1"/></svg>
-          <span class="sb-label flex-1 text-left">节点与迁移</span>
-          <span id="nav-nodes-warn" class="sb-label hidden px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-amber-600 text-white" title="有可用更新或待维护节点">!</span>
-          <span id="nav-nodes-count" class="sb-label px-2 py-0.5 text-[10px] font-semibold rounded-full bg-slate-800 text-slate-300">0</span>
+          <span class="sb-label flex-1 text-left whitespace-nowrap truncate">计算节点</span>
+          <span id="nav-nodes-warn" class="sb-label hidden shrink-0 px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-amber-600 text-white" title="有可用更新或待维护节点">!</span>
+          <span id="nav-nodes-count" class="sb-label shrink-0 px-2 py-0.5 text-[10px] font-semibold rounded-full bg-slate-800 text-slate-300">0</span>
         </button>
-        <button data-tab="resources" type="button" class="nav-btn w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition">
+        <button data-tab="resources" type="button" title="资产与凭据" aria-label="资产与凭据" class="nav-btn w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition">
           <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg>
-          <span class="sb-label flex-1 text-left">基础数据</span>
-          <span id="nav-resources-count" class="sb-label px-2 py-0.5 text-[10px] font-semibold rounded-full bg-slate-800 text-slate-300">0</span>
+          <span class="sb-label flex-1 text-left whitespace-nowrap truncate">资产与凭据</span>
+          <span id="nav-resources-count" class="sb-label shrink-0 px-2 py-0.5 text-[10px] font-semibold rounded-full bg-slate-800 text-slate-300">0</span>
         </button>
       </nav>
 
@@ -78,11 +78,11 @@
             </button>
             <div class="min-w-0">
               <div class="flex items-center gap-2">
-                <h1 id="page-title" class="text-base sm:text-lg font-bold tracking-tight truncate">监控总览</h1>
+                <h1 id="page-title" class="text-base sm:text-lg font-bold tracking-tight truncate">运行总览</h1>
                 <button id="header-version-badge" type="button" class="px-2 py-0.5 text-[11px] font-semibold rounded bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100" title="查看版本发布与升级记录">--</button>
                 <button id="admin-auth-btn" type="button" class="px-2 py-0.5 text-[11px] font-medium rounded border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100">免密模式</button>
               </div>
-              <p id="page-subtitle" class="text-xs text-slate-500 truncate">集群运行状态、节点资源与异常告警</p>
+              <p id="page-subtitle" class="text-xs text-slate-500 truncate">集群工作区、节点负载与运行状态总览</p>
             </div>
           </div>
 
@@ -584,7 +584,7 @@
               <div id="wc-ws-meta" class="badge-mono text-slate-500 shrink-0">--</div>
             </div>
             <div id="wc-res-pending-banner" class="hidden pt-2 border-t border-amber-200 bg-amber-50/80 -mx-3.5 -mb-3.5 px-3.5 py-2 rounded-b-2xl flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-900">
-              <div id="wc-res-pending-text" class="flex-1 min-w-0">检测到共享基础数据或凭据更新，将在下一执行项前自动同步。</div>
+              <div id="wc-res-pending-text" class="flex-1 min-w-0">检测到共享资产或凭据更新，将在下一执行项前自动同步。</div>
               <div class="flex items-center gap-1.5 shrink-0">
                 <button id="wc-res-open-bind-btn" type="button" class="px-2.5 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-50 font-semibold text-amber-900">挂载配置</button>
                 <button id="wc-res-sync-now-btn" type="button" class="px-2.5 py-1 rounded-lg bg-amber-600 text-white hover:bg-amber-700 font-semibold">立即同步到节点</button>
@@ -1017,12 +1017,12 @@
             <div class="p-3 rounded-xl border border-indigo-200 bg-indigo-50/40 space-y-2">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <span class="font-bold text-slate-800">共享基础数据与凭据挂载</span>
+                  <span class="font-bold text-slate-800">共享资产与凭据挂载</span>
                   <p class="text-[11px] text-slate-500 mt-0.5">支持按资产组 / 环境标签一键挂载，或显式绑定服务器、端点与多份独立凭据</p>
                 </div>
                 <button type="button" id="cw-open-res-bind-btn" class="px-3 py-1.5 rounded-lg bg-white border border-indigo-200 text-indigo-700 hover:bg-indigo-50 font-semibold shrink-0">配置挂载规则...</button>
               </div>
-              <div id="cw-res-summary" class="text-[11px] text-slate-600">暂未配置共享基础数据或独立凭据（可创建后再调整）</div>
+              <div id="cw-res-summary" class="text-[11px] text-slate-600">暂未配置共享资产或独立凭据（可创建后再调整）</div>
             </div>
 
             <div class="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5">
@@ -1519,7 +1519,7 @@
         <div class="p-3 rounded-xl border border-indigo-200 bg-indigo-50/40 space-y-2">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <span class="font-bold text-slate-800">共享基础数据与凭据挂载</span>
+              <span class="font-bold text-slate-800">共享资产与凭据挂载</span>
               <p class="text-[11px] text-slate-500 mt-0.5">变更绑定后，空闲/阻塞工作区自动同步，运行中工作区将在下一执行项前同步</p>
             </div>
             <button type="button" id="pm-open-res-bind-btn" class="px-3 py-1.5 rounded-lg bg-white border border-indigo-200 text-indigo-700 hover:bg-indigo-50 font-semibold shrink-0">管理挂载...</button>
@@ -1874,7 +1874,7 @@
         <input id="cr-id" type="hidden" />
         <input id="cr-kind" type="hidden" />
         <div class="px-3 py-2 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 text-[11px] leading-relaxed">
-          旧密文仅保留脱敏摘要，不会回显。轮换后：<strong>IDLE / BLOCKED</strong> 工作区立即同步，<strong>PAUSED</strong> 工作区将在恢复激活时同步，<strong>ACTIVE / AWAITING_INPUT</strong> 工作区不会被中断，而是标记「基础数据待同步」并在下一执行项前自动同步。
+          旧密文仅保留脱敏摘要，不会回显。轮换后：<strong>IDLE / BLOCKED</strong> 工作区立即同步，<strong>PAUSED</strong> 工作区将在恢复激活时同步，<strong>ACTIVE / AWAITING_INPUT</strong> 工作区不会被中断，而是标记「共享资产待同步」并在下一执行项前自动同步。
         </div>
 
         <div id="cr-sec-password" class="hidden p-3 rounded-xl border border-slate-200 bg-slate-50/70 grid grid-cols-1 sm:grid-cols-2 gap-2.5">

@@ -4406,6 +4406,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             .await
             .unwrap();
         if d.workspace.status == WorkspaceStatus::Idle
+            && d.workspace.context_revision >= 1
             && d.items
                 .iter()
                 .any(|i| i.item_id == t1.item_id && i.status == TaskItemStatus::SessionIdle)

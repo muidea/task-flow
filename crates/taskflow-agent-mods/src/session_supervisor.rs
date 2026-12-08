@@ -5170,40 +5170,25 @@ async fn launch_acp_turn(
         )
     };
 
-    // Report Running non-blockingly.
-    {
-        let report_http = http.clone();
-        let report_cfg = config.clone();
-        let report_ws = ws_id.clone();
-        let report_tok = instance_token.clone();
-        let report_tid = task.task_id.clone();
-        let report_iid = item.item_id.clone();
-        let _ = tasks.spawn(move |_cancel| async move {
-            let _ = post_workspace_status_report(
-                &report_http,
-                &report_cfg,
-                &report_ws,
-                ReportWorkspaceStatusRequest {
-                    epoch,
-                    instance_token: report_tok,
-                    status: Some(WorkspaceStatus::Active),
-                    active_task_id: Some(report_tid),
-                    active_item_id: Some(report_iid),
-                    item_status: Some(TaskItemStatus::Running),
-                    item_progress_pct: Some(0),
-                    pending_interaction: None,
-                    clear_pending_interaction: true,
-                    last_error: None,
-                    disk_quota_exceeded: false,
-                },
-            )
-            .await;
-            Ok(())
-        });
-    }
-
     tasks
         .spawn(move |app_cancel| async move {
+            // Report Running sequentially inside the turn monitor task so startup and
+            // completion status reports are strictly ordered (no cross-task race).
+            report_acp_turn_status_fast(
+                &http,
+                &config,
+                &ws_id,
+                epoch,
+                &instance_token,
+                &task.task_id,
+                &item.item_id,
+                WorkspaceStatus::Active,
+                TaskItemStatus::Running,
+                0,
+                None,
+            )
+            .await;
+
             let (sessions_dir, meta_path, jsonl_path) =
                 session_files_paths(&workspace_dir, &session_key);
             let _ = tokio::fs::create_dir_all(&sessions_dir).await;
@@ -5329,6 +5314,21 @@ async fn launch_acp_turn(
                     } else {
                         (turn_index, turn_index.saturating_sub(1))
                     };
+                    let redacted_err = ring.lock().unwrap().redactor().redact_str(&err_msg);
+                    report_acp_turn_status_fast(
+                        &http,
+                        &config,
+                        &ws_id,
+                        epoch,
+                        &instance_token,
+                        &task.task_id,
+                        &item.item_id,
+                        WorkspaceStatus::Blocked,
+                        TaskItemStatus::Failed,
+                        pct,
+                        Some(redacted_err.clone()),
+                    )
+                    .await;
                     record_turn_completed_update(
                         &ring,
                         &jsonl_path,
@@ -5339,7 +5339,7 @@ async fn launch_acp_turn(
                         effective_turn_index,
                         json!({
                             "stop_reason": "error",
-                            "error": err_msg,
+                            "error": redacted_err,
                             "turn_count": effective_turn_count,
                         }),
                         &now_str,
@@ -5361,6 +5361,7 @@ async fn launch_acp_turn(
                         pct,
                         None,
                         Some(err_msg),
+                        false,
                     )
                     .await;
                     let _ = finished_tx.send(());
@@ -5996,6 +5997,24 @@ async fn launch_acp_turn(
                 }
             };
 
+            let redacted_item_err = item_err
+                .as_deref()
+                .map(|s| ring.lock().unwrap().redactor().redact_str(s));
+            report_acp_turn_status_fast(
+                &http,
+                &config,
+                &ws_id,
+                epoch,
+                &instance_token,
+                &task.task_id,
+                &item.item_id,
+                ws_status,
+                item_status,
+                final_pct,
+                redacted_item_err.clone(),
+            )
+            .await;
+
             if stop_reason_done.is_some() || item_err.is_some() {
                 let done_payload = if let Some(ref stop_reason) = stop_reason_done {
                     json!({
@@ -6005,7 +6024,7 @@ async fn launch_acp_turn(
                 } else {
                     json!({
                         "stop_reason": "error",
-                        "error": item_err.clone().unwrap_or_default(),
+                        "error": redacted_item_err.unwrap_or_default(),
                         "turn_count": turn_count,
                     })
                 };
@@ -6053,6 +6072,7 @@ async fn launch_acp_turn(
                 final_pct,
                 outcome_val,
                 item_err,
+                false,
             )
             .await;
             rt.lock().await.apply_pending_redactor_if_idle();
@@ -6062,6 +6082,61 @@ async fn launch_acp_turn(
         .map_err(|e| TaskFlowError::Internal(format!("spawn ACP monitor failed: {e}")))?;
 
     Ok(())
+}
+
+/// Synchronously reports ACP turn completion state to Control before emitting SSE completion
+/// events or running the potentially slow Git checkpoint push, preventing clients that refresh
+/// workspace detail on `TURN_COMPLETED`/`StateChanged` from reading stale `ACTIVE`/`RUNNING` DB state.
+#[allow(clippy::too_many_arguments)]
+async fn report_acp_turn_status_fast(
+    http: &reqwest::Client,
+    config: &SessionSupervisorConfig,
+    ws_id: &str,
+    epoch: i64,
+    instance_token: &str,
+    task_id: &str,
+    item_id: &str,
+    ws_status: WorkspaceStatus,
+    item_status: TaskItemStatus,
+    final_pct: u8,
+    last_error: Option<String>,
+) {
+    let req = ReportWorkspaceStatusRequest {
+        epoch,
+        instance_token: instance_token.to_string(),
+        status: Some(ws_status),
+        active_task_id: Some(task_id.to_string()),
+        active_item_id: Some(item_id.to_string()),
+        item_status: Some(item_status),
+        item_progress_pct: Some(final_pct),
+        pending_interaction: None,
+        clear_pending_interaction: true,
+        last_error,
+        disk_quota_exceeded: false,
+    };
+    match tokio::time::timeout(
+        Duration::from_secs(3),
+        post_workspace_status_report(http, config, ws_id, req),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(
+                workspace_id = %ws_id,
+                item_id = %item_id,
+                error = %err,
+                "pre-checkpoint ACP status report failed; state-commit will reconcile"
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                workspace_id = %ws_id,
+                item_id = %item_id,
+                "pre-checkpoint ACP status report timed out; state-commit will reconcile"
+            );
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6081,23 +6156,11 @@ async fn commit_acp_turn_outcome(
     final_pct: u8,
     mut outcome_val: Option<Value>,
     mut item_err: Option<String>,
+    emit_fast_status_report: bool,
 ) {
     let workspace_dir = {
         let g = rt.lock().await;
-        let redactor = {
-            let r = g.ring.lock().unwrap();
-            r.broadcast_control_event(ConsoleStreamEvent::StateChanged {
-                workspace_id: ws_id.to_string(),
-                epoch,
-                workspace_status: ws_status,
-                active_task_id: Some(task_id.to_string()),
-                active_item_id: Some(item_id.to_string()),
-                item_status: Some(item_status),
-                progress_pct: final_pct,
-                timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-            });
-            r.redactor()
-        };
+        let redactor = g.ring.lock().unwrap().redactor();
         if let Some(ref mut ov) = outcome_val {
             redactor.redact_json_value(ov);
         }
@@ -6106,6 +6169,38 @@ async fn commit_acp_turn_outcome(
         }
         g.workspace_dir.clone()
     };
+
+    if emit_fast_status_report {
+        report_acp_turn_status_fast(
+            http,
+            config,
+            ws_id,
+            epoch,
+            instance_token,
+            task_id,
+            item_id,
+            ws_status,
+            item_status,
+            final_pct,
+            item_err.clone(),
+        )
+        .await;
+    }
+
+    {
+        let g = rt.lock().await;
+        let r = g.ring.lock().unwrap();
+        r.broadcast_control_event(ConsoleStreamEvent::StateChanged {
+            workspace_id: ws_id.to_string(),
+            epoch,
+            workspace_status: ws_status,
+            active_task_id: Some(task_id.to_string()),
+            active_item_id: Some(item_id.to_string()),
+            item_status: Some(item_status),
+            progress_pct: final_pct,
+            timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        });
+    }
 
     let completed_outcome_ref = if let Some(ref outcome_doc) = outcome_val {
         GitWorkspaceService::write_task_outcome_atomic(&workspace_dir, task_id, outcome_doc)
@@ -6409,6 +6504,7 @@ async fn handle_acp_complete_session_turn(
         100,
         Some(outcome_val),
         None,
+        true,
     )
     .await;
 
@@ -7505,5 +7601,152 @@ while True:
             )),
         );
         assert!(cancelled_single.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn acp_turn_completion_reports_idle_to_control_before_turn_completed_sse() {
+        use axum::{Json, Router, extract::State, routing::post};
+        use taskflow_proto::{ReportWorkspaceStatusRequest, SessionUpdateKind};
+
+        let reports: Arc<StdMutex<Vec<ReportWorkspaceStatusRequest>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let app_router = Router::new()
+            .route(
+                "/internal/v1/workspaces/{ws_id}/report",
+                post(
+                    |State(log): State<Arc<StdMutex<Vec<ReportWorkspaceStatusRequest>>>>,
+                     Json(body): Json<ReportWorkspaceStatusRequest>| async move {
+                        log.lock().unwrap().push(body);
+                        axum::http::StatusCode::OK
+                    },
+                ),
+            )
+            .with_state(reports.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app_router).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = tmp.path().join("ws-dir");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        std::fs::create_dir_all(ws_dir.join(".taskflow")).unwrap();
+
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let (py_bin, script_path) = write_mock_acp_script(tmp.path());
+        let profile_registry = build_mock_profile_registry(&py_bin, &script_path, &ws_dir).await;
+
+        let acp_cfg = AcpDriverConfig {
+            agent_profile: "mock-acp".to_string(),
+            session_key: Some("main".to_string()),
+            session_mode: SessionMode::MultiTurn,
+            prompt: "hello".to_string(),
+            ..Default::default()
+        };
+        let (task, item) = make_test_task_and_item("WS-REPORT-ORDER-1", acp_cfg);
+        let (rt, workspaces) = make_test_runtime(
+            "WS-REPORT-ORDER-1",
+            &ws_dir,
+            Some(task.clone()),
+            Some(item.clone()),
+            WorkspaceStatus::Idle,
+        );
+        let mut sub = rt
+            .lock()
+            .await
+            .ring
+            .lock()
+            .unwrap()
+            .subscribe_with_backfill(0);
+
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-unit".to_string(),
+            control_url: format!("http://{addr}"),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+
+        launch_acp_turn(
+            rt.clone(),
+            workspaces.clone(),
+            deps.git_handle.clone(),
+            deps.tasks.clone(),
+            http,
+            deps.hub.clone(),
+            cfg,
+            profile_registry,
+            task,
+            item.clone(),
+            "main".to_string(),
+            "mock-acp".to_string(),
+            AcpPermissionMode::AutoInWorkspace,
+            SessionMode::MultiTurn,
+            "hello".to_string(),
+        )
+        .await
+        .expect("multiturn launch should succeed");
+
+        let mut saw_turn_completed = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout_at(deadline, sub.rx.recv()).await {
+                Ok(Ok(ConsoleStreamEvent::SessionUpdate { update }))
+                    if update.kind == SessionUpdateKind::TurnCompleted =>
+                {
+                    saw_turn_completed = true;
+                    // At the exact instant TURN_COMPLETED arrives on SSE, Control must already
+                    // have received the Idle / SessionIdle status report so immediate client
+                    // detail fetches never observe stale ACTIVE / RUNNING state.
+                    let snapshot = reports.lock().unwrap().clone();
+                    assert!(
+                        snapshot.iter().any(|r| {
+                            r.status == Some(WorkspaceStatus::Idle)
+                                && r.item_status == Some(TaskItemStatus::SessionIdle)
+                                && r.clear_pending_interaction
+                                && r.active_item_id.as_deref() == Some(item.item_id.as_str())
+                        }),
+                        "expected Idle/SessionIdle status report before TURN_COMPLETED SSE, got reports={snapshot:?}"
+                    );
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => break,
+            }
+        }
+        assert!(saw_turn_completed, "expected TURN_COMPLETED SSE event");
+
+        // Ensure no late Active/Running startup report arrives after the Idle/SessionIdle report.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let final_reports = reports.lock().unwrap().clone();
+        let idle_pos = final_reports
+            .iter()
+            .position(|r| {
+                r.status == Some(WorkspaceStatus::Idle)
+                    && r.item_status == Some(TaskItemStatus::SessionIdle)
+            })
+            .expect("Idle/SessionIdle report must be present");
+        let late_active_after_idle = final_reports[idle_pos + 1..].iter().any(|r| {
+            r.status == Some(WorkspaceStatus::Active)
+                || r.item_status == Some(TaskItemStatus::Running)
+        });
+        assert!(
+            !late_active_after_idle,
+            "no late Active/Running report may arrive after Idle/SessionIdle, got reports={final_reports:?}"
+        );
+
+        server_task.abort();
+        {
+            let mut g = rt.lock().await;
+            stop_active_run(&mut g, StopReason::Fenced).await;
+        }
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
     }
 }

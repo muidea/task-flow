@@ -918,7 +918,7 @@ export function initDraftsModule(ctx) {
           </label>
           <label class="flex items-start gap-2 p-2.5 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer">
             <input type="radio" name="ts-mode" value="LLM_API" ${cfg.mode === 'LLM_API' ? 'checked' : ''} class="mt-0.5" />
-            <span><b>轻量 LLM API (LLM_API)</b><br/><span class="text-slate-500">复用基础数据中已托管的 ENDPOINT 与 API_TOKEN 凭据，异常自动降级 L1 规则</span></span>
+            <span><b>轻量 LLM API (LLM_API)</b><br/><span class="text-slate-500">复用「资产与凭据」中已托管的 ENDPOINT 与 API_TOKEN 凭据，异常自动降级 L1 规则</span></span>
           </label>
           <label class="flex items-start gap-2 p-2.5 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer">
             <input type="radio" name="ts-mode" value="ACP_AGENT" ${cfg.mode === 'ACP_AGENT' ? 'checked' : ''} class="mt-0.5" />

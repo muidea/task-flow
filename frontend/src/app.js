@@ -116,23 +116,23 @@ const UPDATE_JOB_META = {
 
 const TAB_HEADERS = {
   overview: {
-    title: '监控总览',
+    title: '运行总览',
     subtitle: '集群工作区、节点负载与运行状态总览',
   },
   drafts: {
-    title: '临时草案收件箱',
-    subtitle: '随手记录日常工作与生活想法问题，自动整理分类并按需分派到目标 Workspace',
+    title: '草案收件箱',
+    subtitle: '随手记录日常工作与生活事项，自动整理分类并按需分派到目标工作区',
   },
   workspaces: {
-    title: '工作区管理',
+    title: '任务工作区',
     subtitle: '工作区编排、任务进度、控制台与文件管理',
   },
   topology: {
-    title: '节点与迁移',
-    subtitle: '节点状态监控、工作区调度与迁移记录',
+    title: '计算节点与调度',
+    subtitle: '计算节点状态监控、在线升级、工作区调度与迁移记录',
   },
   resources: {
-    title: '基础数据与凭据管理',
+    title: '共享资产与凭据',
     subtitle: '共享服务器、服务接口、通用配置与多凭据加密托管',
   },
   'workspace-console': {
@@ -212,6 +212,8 @@ const state = {
     turnStreaming: false,
     _sendingTurn: false,
     _turnSubmittedAt: null,
+    _localTurnEndedAt: null,
+    _idleResyncTimer: null,
     _urgentInterrupting: false,
     _urgentSeq: 0,
     _statusRefreshing: false,
@@ -1929,7 +1931,17 @@ function render() {
   if (state.liveConsole?.open && state.liveConsole.wsId) {
     const curWs = state.allWorkspaces.find(w => w.workspace_id === state.liveConsole.wsId);
     if (curWs) {
-      state.liveConsole.wsStatus = curWs.status;
+      const inLocalEndGuard = Boolean(
+        state.liveConsole._localTurnEndedAt &&
+        Date.now() - state.liveConsole._localTurnEndedAt < 15000 &&
+        !state.liveConsole._sendingTurn &&
+        !state.liveConsole._turnSubmittedAt
+      );
+      if (inLocalEndGuard && curWs.status === 'ACTIVE' && state.liveConsole.wsStatus && state.liveConsole.wsStatus !== 'ACTIVE') {
+        curWs.status = state.liveConsole.wsStatus;
+      } else {
+        state.liveConsole.wsStatus = curWs.status;
+      }
       state.liveConsole.epoch = curWs.current_epoch;
       state.liveConsole.activeItemId = curWs.active_item_id || state.liveConsole.activeItemId;
       const prevBusy = deriveAcpExecutionStatus().isBusy;
@@ -2764,7 +2776,7 @@ function renderWsDetail(opts = {}) {
     ${
       wsResPending
         ? `<div class="p-3 rounded-xl border border-amber-300 bg-amber-50 text-amber-900 flex flex-wrap items-center justify-between gap-2 text-xs">
-             <div><strong>基础数据待同步</strong>：共享资产或凭据已更新，将在下一个执行项前自动同步至节点；如需立刻更新可执行同步。</div>
+             <div><strong>共享资产待同步</strong>：共享资产或凭据已更新，将在下一个执行项前自动同步至节点；如需立刻更新可执行同步。</div>
              <div class="flex items-center gap-1.5">
                <button type="button" data-action="ws-res-bind" data-ws-id="${esc(w.workspace_id)}" class="px-2.5 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 font-semibold">挂载配置</button>
                <button type="button" data-action="ws-res-sync" data-ws-id="${esc(w.workspace_id)}" class="px-2.5 py-1 rounded-lg bg-amber-600 text-white hover:bg-amber-700 font-semibold">立即同步到节点</button>
@@ -3717,6 +3729,9 @@ function ingestSessionUpdate(rec, opts = {}) {
     }
     turn.completed = false;
     turn.hasCompletionEvent = false;
+    if (!fromHistory && skey === lc.sessionKey) {
+      lc._localTurnEndedAt = null;
+    }
     if (rec.timestamp) turn.startedAt = rec.timestamp;
     const parsedPrompt = splitAcpUserPrompt(extractAcpText(payload), payload?.injected_context);
     turn.userText = parsedPrompt.userText || turn.userText;
@@ -3735,7 +3750,10 @@ function ingestSessionUpdate(rec, opts = {}) {
     }
     if (!fromHistory) {
       turn.completed = false;
-      if (skey === lc.sessionKey) lc.turnStreaming = true;
+      if (skey === lc.sessionKey) {
+        lc.turnStreaming = true;
+        lc._localTurnEndedAt = null;
+      }
     }
     turn.thoughtText += extractAcpText(payload);
   } else if (kind === 'AGENT_MESSAGE_CHUNK') {
@@ -3745,7 +3763,10 @@ function ingestSessionUpdate(rec, opts = {}) {
     }
     if (!fromHistory) {
       turn.completed = false;
-      if (skey === lc.sessionKey) lc.turnStreaming = true;
+      if (skey === lc.sessionKey) {
+        lc.turnStreaming = true;
+        lc._localTurnEndedAt = null;
+      }
     }
     turn.assistantText += extractAcpText(payload);
   } else if (kind === 'PLAN') {
@@ -3755,11 +3776,13 @@ function ingestSessionUpdate(rec, opts = {}) {
     if (!fromHistory && skey === lc.sessionKey) {
       turn.completed = false;
       lc.turnStreaming = true;
+      lc._localTurnEndedAt = null;
     }
   } else if (kind === 'TOOL_CALL' || kind === 'TOOL_CALL_UPDATE') {
     if (!fromHistory && skey === lc.sessionKey) {
       turn.completed = false;
       lc.turnStreaming = true;
+      lc._localTurnEndedAt = null;
     }
     const execId = String(payload.toolCallId || payload.id || `exec-${rec.seq || makeKey('t')}`);
     let ex = lc.executions.find(x => x.exec_id === execId);
@@ -3824,12 +3847,14 @@ function ingestSessionUpdate(rec, opts = {}) {
     }
     if (!fromHistory && skey === lc.sessionKey) {
       lc.turnStreaming = false;
+      lc._localTurnEndedAt = Date.now();
       resetAcpTurnTimingState();
-      markAcpRuntimeIdleInMemory(lc, { sessionKey: skey, itemStatus: 'SESSION_IDLE' });
-      lc.executions.forEach(ex => {
-        if (ex.session_key === skey && ex.turn === turnIdx && ex.status === 'running') {
-          ex.status = payload.error ? 'failed' : 'completed';
-        }
+      // Guard against orphaned optimistic turns when local/backend turn_index diverge.
+      closeOpenTurnsInSessionBucket(lc, skey, { failed: Boolean(payload.error) });
+      markAcpRuntimeIdleInMemory(lc, {
+        sessionKey: skey,
+        workspaceStatus: payload.error ? 'BLOCKED' : 'IDLE',
+        itemStatus: payload.error ? 'FAILED' : 'SESSION_IDLE',
       });
     }
   } else if (kind === 'SESSION_CLOSED') {
@@ -3837,7 +3862,14 @@ function ingestSessionUpdate(rec, opts = {}) {
     turn.hasCompletionEvent = true;
     if (!fromHistory && skey === lc.sessionKey) {
       lc.turnStreaming = false;
+      lc._localTurnEndedAt = Date.now();
       resetAcpTurnTimingState();
+      closeOpenTurnsInSessionBucket(lc, skey, { failed: false });
+      markAcpRuntimeIdleInMemory(lc, {
+        sessionKey: skey,
+        workspaceStatus: 'IDLE',
+        itemStatus: 'SESSION_IDLE',
+      });
     }
   }
 }
@@ -4259,12 +4291,135 @@ function deriveAcpExecutionStatus() {
   };
 }
 
+function closeOpenTurnsInSessionBucket(lc, sessionKey, opts = {}) {
+  if (!lc) return false;
+  const skey = sessionKey || lc.sessionKey || 'main';
+  const bucket = ensureSessionBucket(skey);
+  let changed = false;
+  const targetExecStatus = opts.failed ? 'failed' : 'completed';
+  bucket.turnOrder.forEach(idx => {
+    const t = bucket.turns[idx];
+    if (t && !t.completed) {
+      t.completed = true;
+      t.hasCompletionEvent = true;
+      changed = true;
+    }
+  });
+  (lc.executions || []).forEach(ex => {
+    if (ex.session_key === skey && ex.status === 'running') {
+      ex.status = targetExecStatus;
+      changed = true;
+    }
+  });
+  return changed;
+}
+
+function scheduleIdleDetailResync(wsId, delayMs = 1500) {
+  const lc = state.liveConsole;
+  if (!lc || lc.wsId !== wsId || !lc.open) return;
+  if (lc._idleResyncTimer) {
+    clearTimeout(lc._idleResyncTimer);
+  }
+  lc._idleResyncTimer = setTimeout(() => {
+    if (state.liveConsole._idleResyncTimer) {
+      state.liveConsole._idleResyncTimer = null;
+    }
+    if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
+      refreshConsoleRuntimeSnapshotAsync(wsId, { reloadHistory: false, reconnectSse: false });
+    }
+  }, delayMs);
+}
+
+function workspaceStatusToIdleItemStatus(wsStatus) {
+  if (wsStatus === 'BLOCKED') return 'FAILED';
+  if (wsStatus === 'PAUSED' || wsStatus === 'COMPLETED') return wsStatus;
+  return 'SESSION_IDLE';
+}
+
+function applyFetchedConsoleState(wsId, detail, snap) {
+  const lc = state.liveConsole;
+  if (!lc || lc.wsId !== wsId || !lc.open) return;
+
+  const snapWsStatus = snap?.workspace_status || '';
+  const snapHasRunningSession = Boolean(
+    Array.isArray(snap?.sessions) &&
+    snap.sessions.some(s => String(s.status || '').toUpperCase() === 'RUNNING')
+  );
+  const snapSaysIdle = Boolean(
+    snap &&
+    ['IDLE', 'PAUSED', 'BLOCKED', 'COMPLETED', 'UNBOUND'].includes(snapWsStatus) &&
+    !snapHasRunningSession
+  );
+  const inLocalEndGuard = Boolean(
+    lc._localTurnEndedAt &&
+    Date.now() - lc._localTurnEndedAt < 15000 &&
+    !lc._sendingTurn &&
+    !lc._turnSubmittedAt
+  );
+
+  if (detail) {
+    lc.detail = detail;
+  }
+  if (snap) {
+    lc.snapshot = snap;
+  }
+
+  const detailWsStatus = detail?.workspace?.status || '';
+  const detailHasRunningAcp = Boolean(
+    Array.isArray(detail?.items) &&
+    detail.items.some(
+      it => it.driver_mode === 'ACP_AGENT' && ['RUNNING', 'AWAITING_INPUT'].includes(it.status)
+    )
+  );
+  const detailStaleRunning =
+    (detailWsStatus === 'ACTIVE' || detailHasRunningAcp) &&
+    (snapSaysIdle || (inLocalEndGuard && !snapHasRunningSession));
+
+  if (detail?.workspace) {
+    if (!detailStaleRunning) {
+      lc.wsStatus = detail.workspace.status;
+    }
+    lc.epoch = detail.workspace.current_epoch;
+    lc.activeItemId = detail.workspace.active_item_id || lc.activeItemId;
+  }
+  if (snap) {
+    if (!(inLocalEndGuard && !snapSaysIdle && snapWsStatus === 'ACTIVE' && !snapHasRunningSession)) {
+      lc.wsStatus = snap.workspace_status || lc.wsStatus;
+    }
+    lc.epoch = snap.epoch || lc.epoch;
+    lc.activeItemId = snap.active_item_id || lc.activeItemId;
+    lc.pendingInteraction = snap.pending_interaction || null;
+  }
+
+  if (detailStaleRunning) {
+    const resolvedWsStatus =
+      (snapSaysIdle ? snapWsStatus : '') ||
+      (['IDLE', 'PAUSED', 'BLOCKED', 'COMPLETED', 'UNBOUND'].includes(lc.wsStatus) ? lc.wsStatus : 'IDLE');
+    const resolvedItemStatus = workspaceStatusToIdleItemStatus(resolvedWsStatus);
+    lc.wsStatus = resolvedWsStatus;
+    markAcpRuntimeIdleInMemory(lc, {
+      workspaceStatus: resolvedWsStatus,
+      itemStatus: resolvedItemStatus,
+    });
+    scheduleIdleDetailResync(wsId, 1500);
+  } else if (
+    ['IDLE', 'PAUSED', 'BLOCKED', 'COMPLETED', 'UNBOUND'].includes(lc.wsStatus) &&
+    !detailHasRunningAcp &&
+    !snapHasRunningSession
+  ) {
+    lc._localTurnEndedAt = null;
+    if (lc._idleResyncTimer) {
+      clearTimeout(lc._idleResyncTimer);
+      lc._idleResyncTimer = null;
+    }
+  }
+}
+
 function markAcpRuntimeIdleInMemory(lc, opts = {}) {
   if (!lc) return;
   const terminalWs = ['IDLE', 'PAUSED', 'BLOCKED', 'COMPLETED', 'UNBOUND'].includes(opts.workspaceStatus);
   const nextItemStatus =
-    opts.itemStatus ||
-    (['BLOCKED', 'PAUSED', 'COMPLETED'].includes(opts.workspaceStatus) ? opts.workspaceStatus : 'SESSION_IDLE');
+    opts.itemStatus || workspaceStatusToIdleItemStatus(opts.workspaceStatus);
   const targetSessionKey = opts.sessionKey || null;
   const targetItemId = opts.itemId || null;
 
@@ -4342,7 +4497,9 @@ function reconcileActiveAcpRuntimeState() {
     }
   } else if (!lc._sendingTurn) {
     const inSubmitGrace = Boolean(
-      lc._turnSubmittedAt && Date.now() - lc._turnSubmittedAt < 8000 && wsStatus === 'ACTIVE'
+      lc._turnSubmittedAt &&
+        Date.now() - lc._turnSubmittedAt < 8000 &&
+        (wsStatus === 'ACTIVE' || wsStatus === 'IDLE')
     );
     const hasAuthoritativeState =
       Boolean(lc.detail) ||
@@ -4479,21 +4636,9 @@ async function refreshConsoleRuntimeSnapshotAsync(wsId, opts = {}) {
       api.getWorkspaceRuntime(wsId, 200),
     ]);
     if (state.liveConsole.wsId !== wsId || !state.liveConsole.open) return;
-    if (detailRes.status === 'fulfilled' && detailRes.value) {
-      lc.detail = detailRes.value;
-      if (lc.detail.workspace) {
-        lc.wsStatus = lc.detail.workspace.status;
-        lc.epoch = lc.detail.workspace.current_epoch;
-        lc.activeItemId = lc.detail.workspace.active_item_id || lc.activeItemId;
-      }
-    }
-    if (snapRes.status === 'fulfilled' && snapRes.value) {
-      lc.snapshot = snapRes.value;
-      lc.wsStatus = snapRes.value.workspace_status || lc.wsStatus;
-      lc.epoch = snapRes.value.epoch || lc.epoch;
-      lc.activeItemId = snapRes.value.active_item_id || lc.activeItemId;
-      lc.pendingInteraction = snapRes.value.pending_interaction || null;
-    }
+    const detail = detailRes.status === 'fulfilled' ? detailRes.value : null;
+    const snap = snapRes.status === 'fulfilled' ? snapRes.value : null;
+    applyFetchedConsoleState(wsId, detail, snap);
     if (opts.reloadHistory) {
       await loadSessionHistoryIntoConsole(wsId, lc.sessionKey);
     }
@@ -5030,32 +5175,81 @@ function reconcileConsoleWorkspaceState(curWs) {
   const lc = state.liveConsole;
   const st = curWs?.status || lc.wsStatus || '';
   const prevStreaming = Boolean(lc.turnStreaming);
-  reconcileActiveAcpRuntimeState();
-  if (!['PAUSED', 'BLOCKED', 'COMPLETED', 'UNBOUND'].includes(st)) {
-    return prevStreaming !== Boolean(lc.turnStreaming);
-  }
-  let changed = prevStreaming !== Boolean(lc.turnStreaming);
-  if (lc.turnStreaming) {
-    lc.turnStreaming = false;
-    changed = true;
-  }
-  const b = ensureSessionBucket(lc.sessionKey);
-  const lastIdx = b.turnOrder.at(-1);
-  if (lastIdx && b.turns[lastIdx] && !b.turns[lastIdx].completed) {
-    const t = b.turns[lastIdx];
-    const hadNoAgentOutput =
-      !t.assistantText &&
-      !t.thoughtText &&
-      !(t.planEntries && t.planEntries.length) &&
-      !(t.execIds && t.execIds.length);
-    t.completed = true;
-    if (hadNoAgentOutput) {
-      const errTxt = String(curWs?.last_error || '').trim();
-      t.assistantText = errTxt
-        ? `**执行未启动或已中断**：\`${errTxt.replace(/`/g, "'")}\``
-        : '**工作区已暂停或中断，未能继续输出，请检查状态后重新发送指令。**';
-      t.optimisticFailed = true;
+  const inSubmitGrace = Boolean(
+    lc._sendingTurn || (lc._turnSubmittedAt && Date.now() - lc._turnSubmittedAt < 8000)
+  );
+  const isTerminalNonIdle = ['PAUSED', 'BLOCKED', 'COMPLETED', 'UNBOUND'].includes(st);
+  const isNonRunningWs = st === 'IDLE' || isTerminalNonIdle;
+
+  let changed = false;
+  // Handle terminal workspace states BEFORE reconcileActiveAcpRuntimeState() so optimistic
+  // unstarted turns still receive the failure message & retry affordance.
+  if (isTerminalNonIdle) {
+    const b = ensureSessionBucket(lc.sessionKey);
+    const lastIdx = b.turnOrder.at(-1);
+    if (lastIdx && b.turns[lastIdx] && !b.turns[lastIdx].completed) {
+      const t = b.turns[lastIdx];
+      const hadNoAgentOutput =
+        !t.assistantText &&
+        !t.thoughtText &&
+        !(t.planEntries && t.planEntries.length) &&
+        !(t.execIds && t.execIds.length);
+      t.completed = true;
+      if (hadNoAgentOutput) {
+        const errTxt = String(curWs?.last_error || '').trim();
+        t.assistantText = errTxt
+          ? `**执行未启动或已中断**：\`${errTxt.replace(/`/g, "'")}\``
+          : '**工作区已暂停或中断，未能继续输出，请检查状态后重新发送指令。**';
+        t.optimisticFailed = true;
+      }
+      changed = true;
     }
+    if (lc.turnStreaming) {
+      lc.turnStreaming = false;
+      resetAcpTurnTimingState();
+      changed = true;
+    }
+  }
+
+  if (isNonRunningWs && (isTerminalNonIdle || !inSubmitGrace)) {
+    const staleRunningItem = Array.isArray(lc.detail?.items) && lc.detail.items.some(
+      it => it.driver_mode === 'ACP_AGENT' && ['RUNNING', 'AWAITING_INPUT'].includes(it.status)
+    );
+    const staleRunningSess = Array.isArray(lc.snapshot?.sessions) && lc.snapshot.sessions.some(
+      s => String(s.status || '').toUpperCase() === 'RUNNING'
+    );
+    const b = ensureSessionBucket(lc.sessionKey);
+    const lastIdx = b.turnOrder.at(-1);
+    const hadOpenTurn = Boolean(lastIdx && b.turns[lastIdx] && !b.turns[lastIdx].completed);
+
+    if (staleRunningItem || staleRunningSess) {
+      markAcpRuntimeIdleInMemory(lc, {
+        workspaceStatus: st,
+        itemStatus: workspaceStatusToIdleItemStatus(st),
+      });
+      changed = true;
+    }
+    if (lc.turnStreaming) {
+      lc.turnStreaming = false;
+      resetAcpTurnTimingState();
+      changed = true;
+    }
+    if (st === 'IDLE') {
+      if (hadOpenTurn) {
+        closeOpenTurnsInSessionBucket(lc, lc.sessionKey, { failed: false });
+        changed = true;
+      }
+      if ((staleRunningItem || staleRunningSess || hadOpenTurn) && lc.wsId && !lc._statusRefreshing) {
+        refreshConsoleRuntimeSnapshotAsync(lc.wsId, {
+          reloadHistory: hadOpenTurn,
+          reconnectSse: false,
+        });
+      }
+    }
+  }
+
+  reconcileActiveAcpRuntimeState();
+  if (prevStreaming !== Boolean(lc.turnStreaming)) {
     changed = true;
   }
   return changed;
@@ -5213,6 +5407,10 @@ function disconnectConsoleSse() {
     clearTimeout(state.liveConsole.reconnectTimer);
     state.liveConsole.reconnectTimer = null;
   }
+  if (state.liveConsole._idleResyncTimer) {
+    clearTimeout(state.liveConsole._idleResyncTimer);
+    state.liveConsole._idleResyncTimer = null;
+  }
   if (state.liveConsole.sse) {
     try {
       state.liveConsole.sse.close();
@@ -5309,35 +5507,38 @@ async function connectConsoleSse(isRetry = false) {
           state.liveConsole.pendingInteraction = null;
           renderConsoleInteraction();
         }
+        if (data.workspace_status === 'ACTIVE' && data.item_status === 'RUNNING') {
+          state.liveConsole._localTurnEndedAt = null;
+          if (state.liveConsole._idleResyncTimer) {
+            clearTimeout(state.liveConsole._idleResyncTimer);
+            state.liveConsole._idleResyncTimer = null;
+          }
+        }
         if (
           data.item_status === 'SESSION_IDLE' ||
           data.workspace_status === 'IDLE' ||
           ['BLOCKED', 'PAUSED', 'COMPLETED'].includes(data.workspace_status) ||
           ['FAILED', 'PAUSED', 'COMPLETED', 'SKIPPED'].includes(data.item_status)
         ) {
+          const isFailureState =
+            data.workspace_status === 'BLOCKED' || data.item_status === 'FAILED';
           state.liveConsole.turnStreaming = false;
+          state.liveConsole._localTurnEndedAt = Date.now();
           resetAcpTurnTimingState();
           markAcpRuntimeIdleInMemory(state.liveConsole, {
             itemId: data.active_item_id,
             workspaceStatus: data.workspace_status,
             itemStatus: data.item_status || 'SESSION_IDLE',
           });
-          if (
-            ['BLOCKED', 'PAUSED', 'COMPLETED'].includes(data.workspace_status) ||
-            ['FAILED', 'PAUSED', 'COMPLETED', 'SKIPPED'].includes(data.item_status)
-          ) {
-            const b = ensureSessionBucket(state.liveConsole.sessionKey);
-            const lastIdx = b.turnOrder.at(-1);
-            if (lastIdx && b.turns[lastIdx] && !b.turns[lastIdx].completed) {
-              b.turns[lastIdx].completed = true;
-              if (
-                !b.turns[lastIdx].assistantText &&
-                (data.workspace_status === 'BLOCKED' || data.item_status === 'FAILED')
-              ) {
-                b.turns[lastIdx].assistantText = '**当前轮执行失败或已阻断，请查看右侧工具输出或重新发送指令。**';
-              }
-            }
+          const b = ensureSessionBucket(state.liveConsole.sessionKey);
+          const lastIdx = b.turnOrder.at(-1);
+          const lastTurn = lastIdx ? b.turns[lastIdx] : null;
+          if (lastTurn && !lastTurn.completed && !lastTurn.assistantText && isFailureState) {
+            lastTurn.assistantText = '**当前轮执行失败或已阻断，请查看右侧工具输出或重新发送指令。**';
           }
+          closeOpenTurnsInSessionBucket(state.liveConsole, state.liveConsole.sessionKey, {
+            failed: isFailureState,
+          });
           refreshConsoleDetailAsync(wsId);
         }
         reconcileActiveAcpRuntimeState();
@@ -5457,6 +5658,8 @@ async function openLiveConsole(wsId, opts = {}) {
     turnStreaming: false,
     _sendingTurn: false,
     _turnSubmittedAt: null,
+    _localTurnEndedAt: null,
+    _idleResyncTimer: null,
     _urgentInterrupting: false,
     _urgentSeq: 0,
     _statusRefreshing: false,
@@ -5617,20 +5820,28 @@ async function sendConsoleCommand(payload) {
 
 function refreshConsoleDetailAsync(wsId) {
   if (!wsId) return;
-  api.getWorkspaceDetail(wsId)
-    .then(detail => {
+  Promise.allSettled([
+    api.getWorkspaceDetail(wsId),
+    api.getWorkspaceRuntime(wsId, 200),
+  ])
+    .then(([detailRes, snapRes]) => {
       if (state.liveConsole.wsId !== wsId || !state.liveConsole.open) return;
-      state.liveConsole.detail = detail;
-      if (detail?.workspace) {
-        state.liveConsole.wsStatus = detail.workspace.status;
-        state.liveConsole.epoch = detail.workspace.current_epoch;
-        state.liveConsole.activeItemId = detail.workspace.active_item_id || state.liveConsole.activeItemId;
+      const prevBusy = deriveAcpExecutionStatus().isBusy;
+      const detail = detailRes.status === 'fulfilled' ? detailRes.value : null;
+      const snap = snapRes.status === 'fulfilled' ? snapRes.value : null;
+      if (detail || snap) {
+        applyFetchedConsoleState(wsId, detail, snap);
       }
       reconcileActiveAcpRuntimeState();
       syncLiveConsoleInteractiveState();
-      renderWorkspaceConsoleControls();
-      syncWorkspaceConsoleHeaderMeta();
-      if (!deriveAcpExecutionStatus().isBusy) {
+      const nextBusy = deriveAcpExecutionStatus().isBusy;
+      if (prevBusy !== nextBusy) {
+        renderConsoleOutput();
+      } else {
+        renderWorkspaceConsoleControls();
+        syncWorkspaceConsoleHeaderMeta();
+      }
+      if (!nextBusy) {
         drainQueuedAcpPromptIfReady();
       }
     })
@@ -5668,6 +5879,11 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
   lc.turnStreaming = true;
   lc._sendingTurn = true;
   lc._turnSubmittedAt = Date.now();
+  lc._localTurnEndedAt = null;
+  if (lc._idleResyncTimer) {
+    clearTimeout(lc._idleResyncTimer);
+    lc._idleResyncTimer = null;
+  }
   lc.activeTurnStartedAt = nowIso;
   lc.lastEventAt = nowIso;
   lc.lastEventKind = 'USER_PROMPT';
@@ -11504,7 +11720,7 @@ function renderCredentialsTable() {
 
 function summarizeBindingInputs(bindings) {
   const list = Array.isArray(bindings) ? bindings : [];
-  if (!list.length) return '暂未配置共享基础数据或独立凭据';
+  if (!list.length) return '暂未配置共享资产或独立凭据';
   let sel = 0;
   let dirRes = 0;
   let dirCred = 0;
@@ -11571,7 +11787,7 @@ function renderWorkspaceConsolePendingBanner() {
       );
   banner.classList.toggle('hidden', !isPending);
   if (isPending && txt) {
-    txt.textContent = '检测到共享基础数据或凭据更新（当前会话未被中断），将在下一执行项启动前自动同步或点击立即同步。';
+    txt.textContent = '检测到共享资产或凭据更新（当前会话未被中断），将在下一执行项启动前自动同步或点击立即同步。';
   }
 }
 
@@ -11731,7 +11947,7 @@ function renderWsDetailResourcesSection(w, view, pending) {
     <div class="rounded-xl border border-slate-200 overflow-hidden">
       <div class="px-3.5 py-2 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
         <button type="button" id="wd-res-toggle" class="flex items-center gap-2 text-left font-semibold text-slate-700">
-          <span>${state.wdResOpen ? '▾' : '▸'} 已挂载基础数据与环境变量速查（${totalMounted} 项 · ${envVars.length} 个变量）</span>
+          <span>${state.wdResOpen ? '▾' : '▸'} 已挂载共享资产与环境变量速查（${totalMounted} 项 · ${envVars.length} 个变量）</span>
           ${pending ? '<span class="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300 text-[10px] font-semibold">待同步</span>' : ''}
         </button>
         <div class="flex items-center gap-1.5 text-[11px]">
@@ -12490,7 +12706,7 @@ async function openWsResourceBindModal({ mode = 'workspace', wsId = null } = {})
   const titleEl = document.getElementById('wrb-title');
   const badgeEl = document.getElementById('wrb-mode-badge');
   if (titleEl) {
-    titleEl.textContent = mode === 'draft' ? '配置新建工作区的共享基础数据与凭据' : `配置工作区共享资产与多凭证挂载 · ${wsId}`;
+    titleEl.textContent = mode === 'draft' ? '配置新建工作区的共享资产与凭据' : `配置工作区共享资产与多凭据挂载 · ${wsId}`;
   }
   if (badgeEl) {
     badgeEl.textContent = mode === 'draft' ? '创建前预配置' : wsId;
@@ -13116,7 +13332,7 @@ document.getElementById('wrb-save-btn')?.addEventListener('click', async () => {
     state.cwResourceBindings = normalized;
     renderCwResSummary();
     closeModal('ws-resource-bind-modal');
-    toast(`已暂存工作区基础数据挂载规则（${normalized.length} 条）`);
+    toast(`已暂存工作区共享资产挂载规则（${normalized.length} 条）`);
     return;
   }
   if (!ctx.wsId) return;
