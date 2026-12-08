@@ -235,16 +235,18 @@ async fn start_agent_with_options(
     agent_profiles_toml: &str,
     git_workspace_extra_toml: &str,
 ) -> (ApplicationHandle, String) {
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
-    let endpoint = format!("http://127.0.0.1:{port}");
     let cls_line = cluster_token
         .map(|t| format!("cluster_token = \"{t}\"\n"))
         .unwrap_or_default();
 
-    let toml_text = format!(
-        r#"
+    for attempt in 0..8 {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let endpoint = format!("http://127.0.0.1:{port}");
+
+        let toml_text = format!(
+            r#"
 [application]
 name = "taskflow-agent-{node_id}"
 
@@ -294,37 +296,53 @@ publish_when_full = "reject"
 [shutdown]
 grace_period_secs = 15
 "#,
-        toml_path(workspace_root),
-        toml_path(scratch_root),
-        toml_path(workspace_root),
-    );
+            toml_path(workspace_root),
+            toml_path(scratch_root),
+            toml_path(workspace_root),
+        );
 
-    let comp = CompositionConfig::parse(&toml_text).unwrap();
-    let rpc_factory = AgentRpcFactory::default();
-    let bound = rpc_factory.bound_addr.clone();
+        let comp = CompositionConfig::parse(&toml_text).unwrap();
+        let rpc_factory = AgentRpcFactory::default();
+        let bound = rpc_factory.bound_addr.clone();
 
-    let mut builder = ApplicationBuilder::new(format!("taskflow-agent-{node_id}"));
-    builder
-        .register_initiator(GitWorkspaceFactory)
-        .unwrap()
-        .register_module(SessionSupervisorFactory)
-        .unwrap()
-        .register_module(HeartbeatReporterFactory)
-        .unwrap()
-        .register_module(rpc_factory)
-        .unwrap();
+        let mut builder = ApplicationBuilder::new(format!("taskflow-agent-{node_id}"));
+        builder
+            .register_initiator(GitWorkspaceFactory)
+            .unwrap()
+            .register_module(SessionSupervisorFactory)
+            .unwrap()
+            .register_module(HeartbeatReporterFactory)
+            .unwrap()
+            .register_module(rpc_factory)
+            .unwrap();
 
-    let handle = builder
-        .selection(comp.selection().unwrap())
-        .resolve_dependencies(DependencyResolution::RequireSelected)
-        .task_limits(256, 64)
-        .build()
-        .unwrap()
-        .start()
-        .await
-        .unwrap();
-    let addr = bound.lock().unwrap().unwrap();
-    (handle, format!("http://{addr}"))
+        match builder
+            .selection(comp.selection().unwrap())
+            .resolve_dependencies(DependencyResolution::RequireSelected)
+            .task_limits(256, 64)
+            .build()
+            .unwrap()
+            .start()
+            .await
+        {
+            Ok(handle) => {
+                let addr = bound.lock().unwrap().unwrap();
+                return (handle, format!("http://{addr}"));
+            }
+            Err(err) => {
+                let msg = format!("{err:?}");
+                let is_addr_in_use = msg.contains("Address already in use")
+                    || msg.contains("os error 98")
+                    || msg.contains("os error 10048")
+                    || msg.contains("Only one usage of each socket address");
+                if is_addr_in_use && attempt + 1 < 8 {
+                    continue;
+                }
+                panic!("start_agent_with_options({node_id}) failed on attempt {attempt}: {err:?}");
+            }
+        }
+    }
+    unreachable!("start_agent_with_options retry loop exhausted")
 }
 
 async fn wait_nodes_healthy(

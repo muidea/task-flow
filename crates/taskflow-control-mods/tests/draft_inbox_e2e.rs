@@ -190,16 +190,18 @@ async fn start_agent(
     cluster_token: Option<&str>,
     agent_profiles_toml: &str,
 ) -> (ApplicationHandle, String) {
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
-    let endpoint = format!("http://127.0.0.1:{port}");
     let cls_line = cluster_token
         .map(|t| format!("cluster_token = \"{t}\"\n"))
         .unwrap_or_default();
 
-    let toml_text = format!(
-        r#"
+    for attempt in 0..8 {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let endpoint = format!("http://127.0.0.1:{port}");
+
+        let toml_text = format!(
+            r#"
 [application]
 name = "taskflow-agent-{node_id}"
 
@@ -247,33 +249,47 @@ publish_when_full = "reject"
 [shutdown]
 grace_period_secs = 10
 "#,
-        toml_path(workspace_root),
-        toml_path(scratch_root),
-        toml_path(workspace_root),
-    );
+            toml_path(workspace_root),
+            toml_path(scratch_root),
+            toml_path(workspace_root),
+        );
 
-    let comp = CompositionConfig::parse(&toml_text).unwrap();
-    let mut builder = ApplicationBuilder::new(format!("taskflow-agent-{node_id}"));
-    builder
-        .register_initiator(GitWorkspaceFactory)
-        .unwrap()
-        .register_module(SessionSupervisorFactory)
-        .unwrap()
-        .register_module(HeartbeatReporterFactory)
-        .unwrap()
-        .register_module(AgentRpcFactory::default())
-        .unwrap();
+        let comp = CompositionConfig::parse(&toml_text).unwrap();
+        let mut builder = ApplicationBuilder::new(format!("taskflow-agent-{node_id}"));
+        builder
+            .register_initiator(GitWorkspaceFactory)
+            .unwrap()
+            .register_module(SessionSupervisorFactory)
+            .unwrap()
+            .register_module(HeartbeatReporterFactory)
+            .unwrap()
+            .register_module(AgentRpcFactory::default())
+            .unwrap();
 
-    let handle = builder
-        .selection(comp.selection().unwrap())
-        .resolve_dependencies(DependencyResolution::RequireSelected)
-        .task_limits(512, 128)
-        .build()
-        .unwrap()
-        .start()
-        .await
-        .unwrap();
-    (handle, endpoint)
+        match builder
+            .selection(comp.selection().unwrap())
+            .resolve_dependencies(DependencyResolution::RequireSelected)
+            .task_limits(512, 128)
+            .build()
+            .unwrap()
+            .start()
+            .await
+        {
+            Ok(handle) => return (handle, endpoint),
+            Err(err) => {
+                let msg = format!("{err:?}");
+                let is_addr_in_use = msg.contains("Address already in use")
+                    || msg.contains("os error 98")
+                    || msg.contains("os error 10048")
+                    || msg.contains("Only one usage of each socket address");
+                if is_addr_in_use && attempt + 1 < 8 {
+                    continue;
+                }
+                panic!("start_agent({node_id}) failed on attempt {attempt}: {err:?}");
+            }
+        }
+    }
+    unreachable!("start_agent retry loop exhausted")
 }
 
 async fn wait_for_node(client: &reqwest::Client, ctrl: &str, token: &str, node_id: &str) {
