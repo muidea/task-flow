@@ -432,6 +432,11 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn map_err(e: FrameworkError) -> TaskFlowError {
+    if matches!(e, FrameworkError::Indeterminate(_)) {
+        return TaskFlowError::Internal(format!(
+            "agent hub timeout ({e}): operation may still be running in background; check git/network speed or retry shortly"
+        ));
+    }
     TaskFlowError::Internal(format!("agent hub error: {e}"))
 }
 
@@ -474,9 +479,9 @@ async fn post_prefetch(
         )
         .map_err(map_err)?;
     let timeout = if has_pds {
-        Duration::from_secs(120)
+        Duration::from_secs(360)
     } else {
-        Duration::from_secs(45)
+        Duration::from_secs(210)
     };
     let reply = handle.wait(timeout).await.map_err(map_err)?;
     Ok(Json(decode_reply(reply)?))
@@ -508,9 +513,9 @@ async fn post_activate(
         )
         .map_err(map_err)?;
     let timeout = if has_pds {
-        Duration::from_secs(120)
+        Duration::from_secs(360)
     } else {
-        Duration::from_secs(30)
+        Duration::from_secs(210)
     };
     let reply = handle.wait(timeout).await.map_err(map_err)?;
     Ok(Json(decode_reply(reply)?))

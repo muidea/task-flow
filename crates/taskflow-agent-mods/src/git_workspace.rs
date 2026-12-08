@@ -936,6 +936,7 @@ impl GitWorkspaceService {
     ) -> TaskFlowResult<String> {
         let mut cmd = Command::new("git");
         cmd.current_dir(cwd)
+            .kill_on_drop(true)
             .stdin(std::process::Stdio::null())
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_ASKPASS", "")
@@ -951,9 +952,20 @@ impl GitWorkspaceService {
                 .map(|a| sanitize_git_url_for_display(a))
                 .collect()
         };
-        let out = cmd.output().await.map_err(|e| {
-            TaskFlowError::GitSyncFailed(format!("failed spawning git {:?}: {e}", redacted_args()))
-        })?;
+        let out = tokio::time::timeout(Duration::from_secs(180), cmd.output())
+            .await
+            .map_err(|_| {
+                TaskFlowError::GitSyncFailed(format!(
+                    "git {:?} timed out after 180s",
+                    redacted_args()
+                ))
+            })?
+            .map_err(|e| {
+                TaskFlowError::GitSyncFailed(format!(
+                    "failed spawning git {:?}: {e}",
+                    redacted_args()
+                ))
+            })?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -1613,14 +1625,16 @@ impl GitWorkspaceService {
         let dir_str = dir.to_string_lossy().to_string();
         let cache = self.cache_dir(&req.workspace_id);
 
+        let mut cloned = false;
         if cache.join("HEAD").exists() && req.mode != MigrationMode::ColdTakeover {
             let cache_str = cache.to_string_lossy().to_string();
-            let _ = self
+            match self
                 .run_git(
                     self.workspace_root(),
                     &auth,
                     &[
                         "clone",
+                        "--no-checkout",
                         "-c",
                         "core.autocrlf=false",
                         "--reference-if-able",
@@ -1630,15 +1644,34 @@ impl GitWorkspaceService {
                         &dir_str,
                     ],
                 )
-                .await;
+                .await
+            {
+                Ok(_) => cloned = dir.join(".git").exists(),
+                Err(err) => {
+                    if err.to_string().contains("timed out after") {
+                        return Err(err);
+                    }
+                    if dir.exists() {
+                        tokio::fs::remove_dir_all(&dir).await.map_err(|e| {
+                            TaskFlowError::GitSyncFailed(format!(
+                                "clean failed reference clone dir: {e}"
+                            ))
+                        })?;
+                    }
+                    tokio::fs::create_dir_all(&dir).await.map_err(|e| {
+                        TaskFlowError::GitSyncFailed(format!("recreate active dir failed: {e}"))
+                    })?;
+                }
+            }
         }
-        if !dir.join(".git").exists() {
+        if !cloned {
             let parent = dir.parent().unwrap_or(&self.workspace_root);
             self.run_git(
                 parent,
                 &auth,
                 &[
                     "clone",
+                    "--no-checkout",
                     "-c",
                     "core.autocrlf=false",
                     "--",

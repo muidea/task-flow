@@ -3099,6 +3099,11 @@ async fn post_workspace_action(
     Json(req): Json<WorkspaceActionRequest>,
 ) -> Result<Json<Workspace>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
+    let wait_timeout = if matches!(req.action, WorkspaceAction::Start | WorkspaceAction::Resume) {
+        Duration::from_secs(405)
+    } else {
+        Duration::from_secs(45)
+    };
     let handle = s
         .external
         .request::<_, Value>(
@@ -3115,10 +3120,7 @@ async fn post_workspace_action(
             },
         )
         .map_err(map_hub_err)?;
-    let reply = handle
-        .wait(Duration::from_secs(35))
-        .await
-        .map_err(map_hub_err)?;
+    let reply = handle.wait(wait_timeout).await.map_err(map_hub_err)?;
     let ws: Workspace = decode_reply(reply)?;
     Ok(Json(ws))
 }
@@ -3543,7 +3545,10 @@ pub(crate) async fn submit_workspace_turn_inner(
                     },
                 )
                 .map_err(map_hub_err)?;
-            let reply = h.wait(Duration::from_secs(35)).await.map_err(map_hub_err)?;
+            let reply = h
+                .wait(Duration::from_secs(405))
+                .await
+                .map_err(map_hub_err)?;
             let updated_ws: Workspace = decode_reply(reply)?;
             updated_ws.current_epoch
         };
@@ -3688,7 +3693,10 @@ pub(crate) async fn submit_workspace_turn_inner(
             },
         )
         .map_err(map_hub_err)?;
-    let reply = h.wait(Duration::from_secs(35)).await.map_err(map_hub_err)?;
+    let reply = h
+        .wait(Duration::from_secs(405))
+        .await
+        .map_err(map_hub_err)?;
     let _: Value = decode_reply(reply)?;
 
     Ok(SubmitWorkspaceTurnResponse {
@@ -3761,7 +3769,10 @@ async fn fallback_execute_acp_turn(
                 },
             )
             .map_err(map_hub_err)?;
-        let reply = h.wait(Duration::from_secs(35)).await.map_err(map_hub_err)?;
+        let reply = h
+            .wait(Duration::from_secs(405))
+            .await
+            .map_err(map_hub_err)?;
         let _ws_out: Workspace = decode_reply(reply)?;
         return Ok(());
     }

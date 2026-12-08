@@ -1286,7 +1286,10 @@ async fn reactivate_fenced_workspace(
     };
 
     let url = format!("{ep}/agent/v1/workspaces/activate");
-    let mut builder = http.post(&url).json(&act_req);
+    let mut builder = http
+        .post(&url)
+        .timeout(Duration::from_secs(390))
+        .json(&act_req);
     if !cluster_token.trim().is_empty() {
         builder = builder.header("X-TaskFlow-Cluster-Token", cluster_token.trim());
     }

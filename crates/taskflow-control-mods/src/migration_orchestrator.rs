@@ -113,7 +113,8 @@ impl ModuleFactory for MigrationOrchestratorFactory {
             tasks: None,
             http: reqwest::Client::builder()
                 .no_proxy()
-                .timeout(Duration::from_secs(45))
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(60))
                 .build()
                 .map_err(|e| FrameworkError::InvalidConfig(e.to_string()))?,
         }))
@@ -538,6 +539,7 @@ async fn run_migration_workflow(
                         &format!("{ep}/agent/v1/workspaces/prefetch"),
                         &req,
                         &config.cluster_token,
+                        Duration::from_secs(390),
                     )
                     .await
                     {
@@ -629,6 +631,7 @@ async fn run_migration_workflow(
                             ),
                             &q_req,
                             &config.cluster_token,
+                            Duration::from_secs(config.quiesce_timeout_secs.saturating_add(30)),
                         )
                         .await
                         {
@@ -716,6 +719,7 @@ async fn run_migration_workflow(
                             ),
                             &push_req,
                             &config.cluster_token,
+                            Duration::from_secs(150),
                         )
                         .await
                         {
@@ -1103,6 +1107,7 @@ async fn activate_on_target(
         &format!("{ep}/agent/v1/workspaces/activate"),
         &act_req,
         &config.cluster_token,
+        Duration::from_secs(390),
     )
     .await
     {
@@ -1324,6 +1329,7 @@ async fn send_source_gc(
         &format!("{ep}/agent/v1/workspaces/gc"),
         &req,
         &config.cluster_token,
+        Duration::from_secs(30),
     )
     .await?;
     Ok(())
@@ -1334,8 +1340,9 @@ async fn agent_post_json<Req: serde::Serialize, Resp: serde::de::DeserializeOwne
     url: &str,
     body: &Req,
     cluster_token: &str,
+    timeout: Duration,
 ) -> TaskFlowResult<Resp> {
-    let mut builder = http.post(url).json(body);
+    let mut builder = http.post(url).timeout(timeout).json(body);
     if !cluster_token.trim().is_empty() {
         builder = builder.header("X-TaskFlow-Cluster-Token", cluster_token.trim());
     }

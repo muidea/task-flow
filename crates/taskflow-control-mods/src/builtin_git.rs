@@ -527,10 +527,15 @@ impl BuiltinGitService {
         write_pkt_line(&mut out, format!("# service={svc}\n").as_bytes());
         out.extend_from_slice(b"0000");
 
+        let (head_symref, head_oid) = Self::select_advertised_head(&repo, &refs);
         let caps = if svc == "git-upload-pack" {
-            "side-band-64k ofs-delta symref=HEAD:refs/heads/main agent=taskflow-builtin-git/2.0"
+            if let Some(ref sym) = head_symref {
+                format!("side-band-64k ofs-delta symref=HEAD:{sym} agent=taskflow-builtin-git/2.0")
+            } else {
+                "side-band-64k ofs-delta agent=taskflow-builtin-git/2.0".to_string()
+            }
         } else {
-            "report-status delete-refs ofs-delta agent=taskflow-builtin-git/2.0"
+            "report-status delete-refs ofs-delta agent=taskflow-builtin-git/2.0".to_string()
         };
 
         if refs.is_empty() {
@@ -539,12 +544,8 @@ impl BuiltinGitService {
             write_pkt_line(&mut out, &line);
         } else {
             let mut ordered: Vec<(String, String)> = Vec::new();
-            let head_target = Self::resolve_head_ref(&repo)
-                .ok()
-                .flatten()
-                .and_then(|target| refs.get(&target).cloned());
-            if let Some(head_oid) = head_target {
-                ordered.push(("HEAD".to_string(), head_oid));
+            if let Some(oid) = head_oid {
+                ordered.push(("HEAD".to_string(), oid));
             }
             for (name, oid) in refs {
                 ordered.push((name, oid));
@@ -1687,6 +1688,59 @@ impl BuiltinGitService {
         Ok(())
     }
 
+    fn select_advertised_head(
+        repo: &Path,
+        refs: &BTreeMap<String, String>,
+    ) -> (Option<String>, Option<String>) {
+        let head_ref = Self::resolve_head_ref(repo).ok().flatten();
+        if refs.is_empty() {
+            return (
+                Some(
+                    head_ref
+                        .filter(|r| r.starts_with("refs/heads/"))
+                        .unwrap_or_else(|| "refs/heads/main".to_string()),
+                ),
+                None,
+            );
+        }
+        if let Some(ref target) = head_ref
+            && target.starts_with("refs/heads/")
+            && let Some(oid) = refs.get(target)
+        {
+            return (Some(target.clone()), Some(oid.clone()));
+        }
+        if let Some(oid) = refs.get("refs/heads/main") {
+            return (Some("refs/heads/main".to_string()), Some(oid.clone()));
+        }
+        if let Some((best_ref, best_oid, _)) = refs
+            .iter()
+            .filter_map(|(name, oid)| {
+                if !name.starts_with("refs/heads/ws/") {
+                    return None;
+                }
+                let ep = name
+                    .rsplit('/')
+                    .next()?
+                    .strip_prefix("epoch-")?
+                    .parse::<i64>()
+                    .ok()?;
+                Some((name, oid, ep))
+            })
+            .max_by(|(name_a, _, ep_a), (name_b, _, ep_b)| {
+                ep_a.cmp(ep_b).then_with(|| name_a.cmp(name_b))
+            })
+        {
+            return (Some(best_ref.clone()), Some(best_oid.clone()));
+        }
+        if let Some((branch, oid)) = refs
+            .iter()
+            .find(|(name, _)| name.starts_with("refs/heads/"))
+        {
+            return (Some(branch.clone()), Some(oid.clone()));
+        }
+        (None, None)
+    }
+
     fn resolve_head_ref(repo: &Path) -> TaskFlowResult<Option<String>> {
         let head_path = repo.join("HEAD");
         if !head_path.exists() {
@@ -1751,6 +1805,19 @@ impl BuiltinGitService {
         fs::write(&tmp_path, format!("{}\n", cmd.new_oid))
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
         fs::rename(&tmp_path, &ref_path).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        if cmd.refname.starts_with("refs/heads/") {
+            let head_dangling = match Self::resolve_head_ref(repo).ok().flatten() {
+                Some(target) => !repo.join(target).exists(),
+                None => true,
+            };
+            if head_dangling {
+                let head_path = repo.join("HEAD");
+                let tmp_head = head_path.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
+                if fs::write(&tmp_head, format!("ref: {}\n", cmd.refname)).is_ok() {
+                    let _ = fs::rename(&tmp_head, &head_path);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -3307,5 +3374,180 @@ mod tests {
             .await
             .unwrap();
         assert!(!bare_repo.join("refs/heads/ephemeral-branch").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_git_cli_clone_succeeds_when_only_epoch_branch_exists_without_main() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = Arc::new(
+            BuiltinGitService::new(BuiltinGitConfig {
+                repos_dir: tmp.path().join("repos").to_string_lossy().to_string(),
+                keep_recent_epochs: 2,
+                default_token_ttl_secs: 600,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        svc.ensure_repo("WS-NO-MAIN").await.unwrap();
+
+        let app = Router::new()
+            .route("/git/{ws_repo}/info/refs", get(info_refs_ep))
+            .route("/git/{ws_repo}/git-upload-pack", post(upload_pack_ep))
+            .route("/git/{ws_repo}/git-receive-pack", post(receive_pack_ep))
+            .with_state(Arc::clone(&svc));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let tok = svc
+            .issue_scoped_token("WS-NO-MAIN", "node-a", 1, Some(300))
+            .await;
+        let url = format!("http://{addr}/git/WS-NO-MAIN.git");
+        let auth_hdr = format!("http.extraHeader=Authorization: Bearer {tok}");
+
+        let git_no_proxy = || {
+            let mut c = Command::new("git");
+            c.stdin(std::process::Stdio::null())
+                .env_remove("http_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("https_proxy")
+                .env_remove("HTTPS_PROXY")
+                .env("NO_PROXY", "*")
+                .env("no_proxy", "*")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GCM_INTERACTIVE", "never")
+                .env("GIT_ASKPASS", "");
+            c
+        };
+
+        // Push ONLY ws/WS-NO-MAIN/epoch-1 (never push refs/heads/main).
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        for args in [
+            vec!["init"],
+            vec!["config", "user.name", "TaskFlow"],
+            vec!["config", "user.email", "tf@example.local"],
+            vec!["checkout", "-b", "ws/WS-NO-MAIN/epoch-1"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&src_dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        fs::create_dir_all(src_dir.join(".taskflow")).unwrap();
+        fs::write(
+            src_dir.join(".taskflow/context.json"),
+            r#"{"workspace_id":"WS-NO-MAIN","epoch":1}"#,
+        )
+        .unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", "-A"])
+                .current_dir(&src_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-m", "epoch 1 only"])
+                .current_dir(&src_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let expected_sha = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&src_dir)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        assert!(
+            Command::new("git")
+                .args(["remote", "add", "origin", &url])
+                .current_dir(&src_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let push_out = git_no_proxy()
+            .args(["-c", &auth_hdr, "push", "origin", "ws/WS-NO-MAIN/epoch-1"])
+            .current_dir(&src_dir)
+            .output()
+            .unwrap();
+        assert!(
+            push_out.status.success(),
+            "push failed: {}",
+            String::from_utf8_lossy(&push_out.stderr)
+        );
+
+        // Simulate legacy bare repos on disk whose HEAD dangles at refs/heads/main.
+        let bare_repo = tmp.path().join("repos").join("WS-NO-MAIN.git");
+        fs::write(bare_repo.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+
+        // Real git clone must succeed without `error: no such remote ref refs/heads/main`.
+        let clone_dir = tmp.path().join("cloned");
+        let clone_out = git_no_proxy()
+            .args([
+                "-c",
+                &auth_hdr,
+                "clone",
+                "-c",
+                "core.autocrlf=false",
+                "--",
+                &url,
+                clone_dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            clone_out.status.success(),
+            "clone failed: {}",
+            String::from_utf8_lossy(&clone_out.stderr)
+        );
+        let cloned_sha = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&clone_dir)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        assert_eq!(cloned_sha, expected_sha);
+        assert!(clone_dir.join(".taskflow/context.json").exists());
+
+        // Verify select_advertised_head ignores tag-only repos and picks highest epoch branch.
+        let mut tag_only_refs = BTreeMap::new();
+        tag_only_refs.insert("refs/tags/v1.0".to_string(), expected_sha.clone());
+        assert_eq!(
+            BuiltinGitService::select_advertised_head(&bare_repo, &tag_only_refs),
+            (None, None)
+        );
+
+        let mut multi_epoch_refs = BTreeMap::new();
+        multi_epoch_refs.insert("refs/heads/ws/WS-NO-MAIN/epoch-2".into(), "2".repeat(40));
+        multi_epoch_refs.insert("refs/heads/ws/WS-NO-MAIN/epoch-10".into(), "a".repeat(40));
+        assert_eq!(
+            BuiltinGitService::select_advertised_head(&bare_repo, &multi_epoch_refs),
+            (
+                Some("refs/heads/ws/WS-NO-MAIN/epoch-10".to_string()),
+                Some("a".repeat(40))
+            )
+        );
     }
 }
