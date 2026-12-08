@@ -7,11 +7,14 @@ use sqlx::{FromRow, QueryBuilder, Sqlite, SqliteConnection};
 use std::collections::{HashMap, HashSet};
 use taskflow_proto::{
     AttachmentHandoverStatus, CreateDraftIngestTokenRequest, CreateDraftIngestTokenResponse,
-    DraftAttachment, DraftDispatchMode, DraftDomain, DraftEntry, DraftIngestTokenSummary,
-    DraftKind, DraftListCounts, DraftListQuery, DraftListResponse, DraftMatchCandidate,
-    DraftSource, DraftStatus, DraftTriageMode, DraftTriageSettings, DraftTriageStatus,
-    MergeDraftsRequest, PatchDraftIngestTokenRequest, PatchDraftRequest, TaskFlowError,
-    TaskFlowResult, TaskPriority, UpdateDraftTriageSettingsRequest,
+    DraftAttachment, DraftCleanupPreviewResponse, DraftCleanupRequest, DraftCleanupResponse,
+    DraftCleanupSample, DraftCleanupSettings, DraftCleanupStatusBreakdown, DraftDispatchMode,
+    DraftDomain, DraftEntry, DraftExecutionSnapshot, DraftIngestTokenSummary, DraftKind,
+    DraftListCounts, DraftListQuery, DraftListResponse, DraftMatchCandidate, DraftSource,
+    DraftStatus, DraftTriageMode, DraftTriageSettings, DraftTriageStatus, MergeDraftsRequest,
+    PatchDraftIngestTokenRequest, PatchDraftRequest, TaskFlowError, TaskFlowResult, TaskItemStatus,
+    TaskPriority, TaskStatus, UpdateDraftCleanupSettingsRequest, UpdateDraftTriageSettingsRequest,
+    WorkspaceStatus,
 };
 use uuid::Uuid;
 
@@ -79,6 +82,7 @@ pub struct AttachmentHandoverUpdate {
 #[derive(Debug, Clone)]
 pub struct DraftDispatchRecord {
     pub draft_id: String,
+    pub dispatched_mode: DraftDispatchMode,
     pub workspace_id: String,
     pub task_id: Option<String>,
     pub item_id: Option<String>,
@@ -117,6 +121,7 @@ struct DraftEntryRow {
     title: Option<String>,
     organized_summary: Option<String>,
     action_items_json: String,
+    action_items_done_json: String,
     domain: Option<String>,
     kind: Option<String>,
     tags_json: String,
@@ -133,14 +138,40 @@ struct DraftEntryRow {
     suggested_dispatch_mode: Option<String>,
     merged_from_ids_json: String,
     merged_into_draft_id: Option<String>,
+    dispatched_mode: Option<String>,
     dispatched_workspace_id: Option<String>,
     dispatched_task_id: Option<String>,
     dispatched_item_id: Option<String>,
     dispatched_session_key: Option<String>,
     dispatched_commit_sha: Option<String>,
     dispatched_at: Option<String>,
+    completed_at: Option<String>,
+    completed_by: Option<String>,
+    resolution_summary: Option<String>,
+    reopen_count: i64,
     created_at: String,
     updated_at: String,
+}
+
+fn align_action_items_done(
+    old_items: &[String],
+    old_done: &[bool],
+    new_items: &[String],
+    explicit_done: Option<Vec<bool>>,
+) -> Vec<bool> {
+    if let Some(mut done) = explicit_done {
+        done.resize(new_items.len(), false);
+        return done;
+    }
+    let mut prev_map: HashMap<&str, bool> = HashMap::new();
+    for (idx, item) in old_items.iter().enumerate() {
+        let checked = old_done.get(idx).copied().unwrap_or(false);
+        prev_map.insert(item.as_str(), checked);
+    }
+    new_items
+        .iter()
+        .map(|it| prev_map.get(it.as_str()).copied().unwrap_or(false))
+        .collect()
 }
 
 fn parse_json_vec<T: DeserializeOwned>(raw: &str, col: &str) -> TaskFlowResult<Vec<T>> {
@@ -174,7 +205,11 @@ impl DraftEntryRow {
                 self.triage_status, self.draft_id
             ))
         })?;
-        let action_items = parse_json_vec(&self.action_items_json, "action_items_json")?;
+        let action_items: Vec<String> =
+            parse_json_vec(&self.action_items_json, "action_items_json")?;
+        let mut action_items_done: Vec<bool> =
+            parse_json_vec(&self.action_items_done_json, "action_items_done_json")?;
+        action_items_done.resize(action_items.len(), false);
         let tags = parse_json_vec(&self.tags_json, "tags_json")?;
         let user_locked_fields =
             parse_json_vec(&self.user_locked_fields_json, "user_locked_fields_json")?;
@@ -192,6 +227,7 @@ impl DraftEntryRow {
             title: self.title,
             organized_summary: self.organized_summary,
             action_items,
+            action_items_done,
             domain: self.domain.as_deref().and_then(DraftDomain::parse),
             kind: self.kind.as_deref().and_then(DraftKind::parse),
             tags,
@@ -214,12 +250,21 @@ impl DraftEntryRow {
                 .and_then(DraftDispatchMode::parse),
             merged_from_ids,
             merged_into_draft_id: self.merged_into_draft_id,
+            dispatched_mode: self
+                .dispatched_mode
+                .as_deref()
+                .and_then(DraftDispatchMode::parse),
             dispatched_workspace_id: self.dispatched_workspace_id,
             dispatched_task_id: self.dispatched_task_id,
             dispatched_item_id: self.dispatched_item_id,
             dispatched_session_key: self.dispatched_session_key,
             dispatched_commit_sha: self.dispatched_commit_sha,
             dispatched_at: self.dispatched_at,
+            completed_at: self.completed_at,
+            completed_by: self.completed_by,
+            resolution_summary: self.resolution_summary,
+            reopen_count: self.reopen_count.max(0) as u32,
+            execution: None,
             attachments,
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -339,14 +384,57 @@ impl DraftTriageSettingsRow {
     }
 }
 
+#[derive(FromRow)]
+struct DraftCleanupSettingsRow {
+    enabled: i64,
+    statuses_json: String,
+    retention_days: i64,
+    preserve_retained_fallback_attachments: i64,
+    last_run_at: Option<String>,
+    last_deleted_count: i64,
+    last_freed_bytes: i64,
+    updated_at: String,
+}
+
+impl DraftCleanupSettingsRow {
+    fn into_model(self) -> TaskFlowResult<DraftCleanupSettings> {
+        let raw_statuses: Vec<String> = parse_json_vec(&self.statuses_json, "statuses_json")?;
+        let mut statuses: Vec<DraftStatus> = raw_statuses
+            .iter()
+            .filter_map(|s| DraftStatus::parse(s))
+            .filter(DraftStatus::is_terminal)
+            .collect();
+        if statuses.is_empty() {
+            statuses = vec![
+                DraftStatus::Completed,
+                DraftStatus::Merged,
+                DraftStatus::Archived,
+            ];
+        }
+        Ok(DraftCleanupSettings {
+            enabled: self.enabled != 0,
+            statuses,
+            retention_days: self.retention_days.clamp(0, 3650) as u32,
+            preserve_retained_fallback_attachments: self.preserve_retained_fallback_attachments
+                != 0,
+            last_run_at: self.last_run_at,
+            last_deleted_count: self.last_deleted_count.max(0) as u64,
+            last_freed_bytes: self.last_freed_bytes.max(0) as u64,
+            updated_at: self.updated_at,
+        })
+    }
+}
+
 const DRAFT_ENTRY_SELECT: &str = r#"
     SELECT draft_id, raw_content, source, source_token_id, external_ref, status,
-           title, organized_summary, action_items_json, domain, kind, tags_json, priority,
+           title, organized_summary, action_items_json, action_items_done_json,
+           domain, kind, tags_json, priority,
            user_locked_fields_json, triage_status, triage_provider, triage_error, triaged_at,
            matched_workspace_id, match_confidence, match_reason, match_candidates_json,
            suggested_dispatch_mode, merged_from_ids_json, merged_into_draft_id,
-           dispatched_workspace_id, dispatched_task_id, dispatched_item_id,
+           dispatched_mode, dispatched_workspace_id, dispatched_task_id, dispatched_item_id,
            dispatched_session_key, dispatched_commit_sha, dispatched_at,
+           completed_at, completed_by, resolution_summary, reopen_count,
            created_at, updated_at
     FROM draft_entries
 "#;
@@ -494,6 +582,495 @@ async fn fetch_attachments_map_conn(
     Ok(out)
 }
 
+fn truncate_chars(input: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (count, ch) in input.chars().enumerate() {
+        if count >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn extract_outcome_preview(raw: Option<&str>, max_chars: usize) -> Option<String> {
+    let text = raw?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(text) {
+        for key in ["response_preview", "summary", "message", "output_preview"] {
+            if let Some(s) = val
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(truncate_chars(s, max_chars));
+            }
+        }
+        if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(truncate_chars(s, max_chars));
+        }
+    }
+    None
+}
+
+struct ExecSummaryInput<'a> {
+    workspace_deleted: bool,
+    workspace_status: Option<WorkspaceStatus>,
+    task_id: Option<&'a str>,
+    task_deleted: bool,
+    task_status: Option<TaskStatus>,
+    item_id: Option<&'a str>,
+    item_deleted: bool,
+    item_status: Option<TaskItemStatus>,
+}
+
+fn derive_execution_summary_state(inp: &ExecSummaryInput<'_>) -> String {
+    if inp.workspace_deleted
+        || (inp.task_id.is_some() && inp.task_deleted)
+        || (inp.item_id.is_some() && inp.item_deleted)
+    {
+        return "TARGET_DELETED".to_string();
+    }
+    if let Some(ist) = inp.item_status {
+        return match ist {
+            TaskItemStatus::AwaitingInput => "AWAITING_INPUT",
+            TaskItemStatus::Running => "RUNNING",
+            TaskItemStatus::SessionIdle => "AWAITING_REVIEW",
+            TaskItemStatus::Failed => "FAILED",
+            TaskItemStatus::Paused => "PAUSED",
+            TaskItemStatus::Completed | TaskItemStatus::Skipped => "COMPLETED",
+            TaskItemStatus::Pending | TaskItemStatus::Ready => {
+                if inp.workspace_status == Some(WorkspaceStatus::Paused) {
+                    "PAUSED"
+                } else {
+                    "QUEUED"
+                }
+            }
+        }
+        .to_string();
+    }
+    if let Some(tst) = inp.task_status {
+        return match tst {
+            TaskStatus::AwaitingInput => "AWAITING_INPUT",
+            TaskStatus::InProgress => "RUNNING",
+            TaskStatus::Failed => "FAILED",
+            TaskStatus::Paused => "PAUSED",
+            TaskStatus::Completed => "COMPLETED",
+            TaskStatus::Pending => {
+                if inp.workspace_status == Some(WorkspaceStatus::Paused) {
+                    "PAUSED"
+                } else {
+                    "QUEUED"
+                }
+            }
+        }
+        .to_string();
+    }
+    if let Some(wst) = inp.workspace_status {
+        return match wst {
+            WorkspaceStatus::AwaitingInput => "AWAITING_INPUT",
+            WorkspaceStatus::Active => "RUNNING",
+            WorkspaceStatus::Blocked => "FAILED",
+            WorkspaceStatus::Paused => "PAUSED",
+            WorkspaceStatus::Completed => "COMPLETED",
+            WorkspaceStatus::Unbound | WorkspaceStatus::Idle | WorkspaceStatus::Migrating => {
+                "QUEUED"
+            }
+        }
+        .to_string();
+    }
+    "QUEUED".to_string()
+}
+
+#[derive(FromRow)]
+struct ItemExecRow {
+    item_id: String,
+    status: String,
+    progress_pct: i64,
+    last_error: Option<String>,
+    structured_outcome_json: Option<String>,
+}
+
+#[derive(FromRow)]
+struct DispatchedAttentionRow {
+    dispatched_workspace_id: Option<String>,
+    dispatched_task_id: Option<String>,
+    dispatched_item_id: Option<String>,
+    ws_status: Option<String>,
+    task_status: Option<String>,
+    item_status: Option<String>,
+}
+
+#[derive(FromRow)]
+struct DispatchedSyncRow {
+    draft_id: String,
+    dispatched_mode: Option<String>,
+    ws_status: Option<String>,
+    task_status: Option<String>,
+    item_status: Option<String>,
+    structured_outcome_json: Option<String>,
+}
+
+#[derive(FromRow)]
+struct CompleteDraftLookupRow {
+    status: String,
+    completed_at: Option<String>,
+    completed_by: Option<String>,
+    resolution_summary: Option<String>,
+}
+
+#[derive(FromRow)]
+struct CleanupCandidateRow {
+    draft_id: String,
+    status: String,
+    title: Option<String>,
+    domain: Option<String>,
+    completed_at: Option<String>,
+    updated_at: String,
+}
+
+fn is_attention_summary_state(state: &str) -> bool {
+    matches!(state, "AWAITING_INPUT" | "FAILED" | "TARGET_DELETED")
+}
+
+async fn enrich_draft_executions_conn(
+    conn: &mut SqliteConnection,
+    entries: &mut [DraftEntry],
+) -> TaskFlowResult<()> {
+    let mut ws_ids: HashSet<String> = HashSet::new();
+    let mut task_ids: HashSet<String> = HashSet::new();
+    let mut item_ids: HashSet<String> = HashSet::new();
+
+    for e in entries.iter() {
+        if !matches!(e.status, DraftStatus::Dispatched | DraftStatus::Completed) {
+            continue;
+        }
+        if let Some(ws) = e
+            .dispatched_workspace_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            ws_ids.insert(ws.to_string());
+        }
+        if let Some(tid) = e.dispatched_task_id.as_deref().filter(|s| !s.is_empty()) {
+            task_ids.insert(tid.to_string());
+        }
+        if let Some(iid) = e.dispatched_item_id.as_deref().filter(|s| !s.is_empty()) {
+            item_ids.insert(iid.to_string());
+        }
+    }
+
+    if ws_ids.is_empty() {
+        return Ok(());
+    }
+
+    let mut ws_map: HashMap<String, (String, WorkspaceStatus)> = HashMap::new();
+    {
+        let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+            "SELECT workspace_id, name, status FROM workspaces WHERE workspace_id IN (",
+        );
+        {
+            let mut sep = qb.separated(", ");
+            for id in &ws_ids {
+                sep.push_bind(id);
+            }
+        }
+        qb.push(")");
+        let rows: Vec<(String, String, String)> = qb
+            .build_query_as()
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(db_err)?;
+        for (id, name, st_str) in rows {
+            if let Some(st) = WorkspaceStatus::parse(&st_str) {
+                ws_map.insert(id, (name, st));
+            }
+        }
+    }
+
+    let mut task_map: HashMap<String, (TaskStatus, u8)> = HashMap::new();
+    if !task_ids.is_empty() {
+        let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+            "SELECT task_id, status, progress_pct FROM work_tasks WHERE task_id IN (",
+        );
+        {
+            let mut sep = qb.separated(", ");
+            for id in &task_ids {
+                sep.push_bind(id);
+            }
+        }
+        qb.push(")");
+        let rows: Vec<(String, String, i64)> = qb
+            .build_query_as()
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(db_err)?;
+        for (id, st_str, pct) in rows {
+            if let Some(st) = TaskStatus::parse(&st_str) {
+                task_map.insert(id, (st, pct.clamp(0, 100) as u8));
+            }
+        }
+    }
+
+    let mut item_map: HashMap<String, (TaskItemStatus, u8, Option<String>, Option<String>)> =
+        HashMap::new();
+    if !item_ids.is_empty() {
+        let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+            "SELECT item_id, status, progress_pct, last_error, structured_outcome_json FROM task_items WHERE item_id IN (",
+        );
+        {
+            let mut sep = qb.separated(", ");
+            for id in &item_ids {
+                sep.push_bind(id);
+            }
+        }
+        qb.push(")");
+        let rows: Vec<ItemExecRow> = qb
+            .build_query_as()
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(db_err)?;
+        for r in rows {
+            if let Some(st) = TaskItemStatus::parse(&r.status) {
+                let preview = extract_outcome_preview(r.structured_outcome_json.as_deref(), 240);
+                item_map.insert(
+                    r.item_id,
+                    (
+                        st,
+                        r.progress_pct.clamp(0, 100) as u8,
+                        r.last_error,
+                        preview,
+                    ),
+                );
+            }
+        }
+    }
+
+    for e in entries.iter_mut() {
+        if !matches!(e.status, DraftStatus::Dispatched | DraftStatus::Completed) {
+            e.execution = None;
+            continue;
+        }
+        let Some(ws_id) = e
+            .dispatched_workspace_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            e.execution = None;
+            continue;
+        };
+
+        let (workspace_name, workspace_status, workspace_deleted) = match ws_map.get(&ws_id) {
+            Some((name, st)) => (Some(name.clone()), Some(*st), false),
+            None => (None, None, true),
+        };
+        let (task_status, task_progress_pct, task_deleted) = match e.dispatched_task_id.as_deref() {
+            Some(tid) if !tid.is_empty() => match task_map.get(tid) {
+                Some((st, pct)) => (Some(*st), Some(*pct), false),
+                None => (None, None, true),
+            },
+            _ => (None, None, false),
+        };
+        let (item_status, item_progress_pct, item_deleted, last_error, outcome_preview) =
+            match e.dispatched_item_id.as_deref() {
+                Some(iid) if !iid.is_empty() => match item_map.get(iid) {
+                    Some((st, pct, err, prev)) => {
+                        (Some(*st), Some(*pct), false, err.clone(), prev.clone())
+                    }
+                    None => (None, None, true, None, None),
+                },
+                _ => (None, None, false, None, None),
+            };
+
+        let summary_state = derive_execution_summary_state(&ExecSummaryInput {
+            workspace_deleted,
+            workspace_status,
+            task_id: e.dispatched_task_id.as_deref().filter(|s| !s.is_empty()),
+            task_deleted,
+            task_status,
+            item_id: e.dispatched_item_id.as_deref().filter(|s| !s.is_empty()),
+            item_deleted,
+            item_status,
+        });
+
+        e.execution = Some(DraftExecutionSnapshot {
+            workspace_id: ws_id,
+            workspace_name,
+            workspace_status,
+            workspace_deleted,
+            task_id: e.dispatched_task_id.clone(),
+            task_status,
+            task_progress_pct,
+            task_deleted,
+            item_id: e.dispatched_item_id.clone(),
+            item_status,
+            item_progress_pct,
+            item_deleted,
+            session_key: e.dispatched_session_key.clone(),
+            last_error,
+            outcome_preview,
+            summary_state,
+        });
+    }
+
+    Ok(())
+}
+
+async fn compute_dispatched_attention_conn(conn: &mut SqliteConnection) -> TaskFlowResult<u64> {
+    let rows: Vec<DispatchedAttentionRow> = sqlx::query_as(
+        r#"
+        SELECT d.dispatched_workspace_id, d.dispatched_task_id, d.dispatched_item_id,
+               w.status AS ws_status, t.status AS task_status, i.status AS item_status
+        FROM draft_entries d
+        LEFT JOIN workspaces w ON w.workspace_id = d.dispatched_workspace_id
+        LEFT JOIN work_tasks t ON t.task_id = d.dispatched_task_id
+        LEFT JOIN task_items i ON i.item_id = d.dispatched_item_id
+        WHERE d.status = 'DISPATCHED'
+        "#,
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+
+    let mut attention = 0u64;
+    for r in rows {
+        if r.dispatched_workspace_id
+            .as_deref()
+            .is_none_or(|s| s.is_empty())
+        {
+            continue;
+        }
+        let ws_status = r.ws_status.as_deref().and_then(WorkspaceStatus::parse);
+        let ws_deleted = ws_status.is_none();
+        let task_id_ref = r.dispatched_task_id.as_deref().filter(|s| !s.is_empty());
+        let task_status = r.task_status.as_deref().and_then(TaskStatus::parse);
+        let task_deleted = task_id_ref.is_some() && task_status.is_none();
+        let item_id_ref = r.dispatched_item_id.as_deref().filter(|s| !s.is_empty());
+        let item_status = r.item_status.as_deref().and_then(TaskItemStatus::parse);
+        let item_deleted = item_id_ref.is_some() && item_status.is_none();
+
+        let state = derive_execution_summary_state(&ExecSummaryInput {
+            workspace_deleted: ws_deleted,
+            workspace_status: ws_status,
+            task_id: task_id_ref,
+            task_deleted,
+            task_status,
+            item_id: item_id_ref,
+            item_deleted,
+            item_status,
+        });
+        if is_attention_summary_state(&state) {
+            attention += 1;
+        }
+    }
+    Ok(attention)
+}
+
+/// Atomically advance `DISPATCHED` drafts targeting `workspace_id` into `COMPLETED`
+/// when their linked execution target (task item / work task / workspace) reaches terminal completion.
+pub(crate) async fn sync_dispatched_drafts_tx(
+    conn: &mut SqliteConnection,
+    workspace_id: &str,
+    now: &str,
+) -> TaskFlowResult<u64> {
+    let rows: Vec<DispatchedSyncRow> = sqlx::query_as(
+        r#"
+        SELECT d.draft_id, d.dispatched_mode,
+               w.status AS ws_status, t.status AS task_status,
+               i.status AS item_status, i.structured_outcome_json
+        FROM draft_entries d
+        LEFT JOIN workspaces w ON w.workspace_id = d.dispatched_workspace_id
+        LEFT JOIN work_tasks t ON t.task_id = d.dispatched_task_id
+        LEFT JOIN task_items i ON i.item_id = d.dispatched_item_id
+        WHERE d.status = 'DISPATCHED' AND d.dispatched_workspace_id = ?
+        "#,
+    )
+    .bind(workspace_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+
+    if rows.is_empty() {
+        return Ok(0);
+    }
+
+    let mut completed_count = 0u64;
+    for r in rows {
+        let mode = r
+            .dispatched_mode
+            .as_deref()
+            .and_then(DraftDispatchMode::parse)
+            .unwrap_or(DraftDispatchMode::WorkTask);
+        let ws_status = r.ws_status.as_deref().and_then(WorkspaceStatus::parse);
+        let task_status = r.task_status.as_deref().and_then(TaskStatus::parse);
+        let item_status = r.item_status.as_deref().and_then(TaskItemStatus::parse);
+
+        let completed_by: Option<&'static str> = match mode {
+            DraftDispatchMode::AcpTurn => {
+                if item_status == Some(TaskItemStatus::Completed) {
+                    Some("AUTO_ITEM_COMPLETED")
+                } else if ws_status == Some(WorkspaceStatus::Completed) {
+                    Some("AUTO_WORKSPACE_COMPLETED")
+                } else {
+                    None
+                }
+            }
+            DraftDispatchMode::NewWorkspacePrefill => {
+                if ws_status == Some(WorkspaceStatus::Completed) {
+                    Some("AUTO_WORKSPACE_COMPLETED")
+                } else {
+                    None
+                }
+            }
+            DraftDispatchMode::WorkTask => {
+                if item_status == Some(TaskItemStatus::Completed) {
+                    Some("AUTO_ITEM_COMPLETED")
+                } else if item_status == Some(TaskItemStatus::Skipped) {
+                    Some("AUTO_ITEM_SKIPPED")
+                } else if task_status == Some(TaskStatus::Completed) {
+                    Some("AUTO_TASK_COMPLETED")
+                } else if ws_status == Some(WorkspaceStatus::Completed) {
+                    Some("AUTO_WORKSPACE_COMPLETED")
+                } else {
+                    None
+                }
+            }
+            DraftDispatchMode::KeepNote => None,
+        };
+
+        if let Some(reason) = completed_by {
+            let auto_summary = extract_outcome_preview(r.structured_outcome_json.as_deref(), 600);
+            let res = sqlx::query(
+                r#"
+                UPDATE draft_entries
+                SET status = 'COMPLETED',
+                    completed_at = COALESCE(completed_at, ?),
+                    completed_by = COALESCE(completed_by, ?),
+                    resolution_summary = COALESCE(NULLIF(TRIM(resolution_summary), ''), ?),
+                    updated_at = ?
+                WHERE draft_id = ? AND status = 'DISPATCHED'
+                "#,
+            )
+            .bind(now)
+            .bind(reason)
+            .bind(&auto_summary)
+            .bind(now)
+            .bind(&r.draft_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(db_err)?;
+            completed_count += res.rows_affected();
+        }
+    }
+
+    Ok(completed_count)
+}
+
 async fn get_draft_conn(conn: &mut SqliteConnection, draft_id: &str) -> TaskFlowResult<DraftEntry> {
     let row: Option<DraftEntryRow> =
         sqlx::query_as(&format!("{DRAFT_ENTRY_SELECT} WHERE draft_id = ?"))
@@ -505,17 +1082,21 @@ async fn get_draft_conn(conn: &mut SqliteConnection, draft_id: &str) -> TaskFlow
         row.ok_or_else(|| TaskFlowError::NotFound(format!("draft '{draft_id}' not found")))?;
     let mut att_map = fetch_attachments_map_conn(conn, std::slice::from_ref(&row.draft_id)).await?;
     let atts = att_map.remove(&row.draft_id).unwrap_or_default();
-    row.into_model(atts)
+    let mut entry = row.into_model(atts)?;
+    enrich_draft_executions_conn(conn, std::slice::from_mut(&mut entry)).await?;
+    Ok(entry)
 }
 
 async fn compute_draft_counts_conn(conn: &mut SqliteConnection) -> TaskFlowResult<DraftListCounts> {
-    let row: (i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+    let row: (i64, i64, i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(
         r#"
         SELECT
             COALESCE(SUM(CASE WHEN status IN ('CAPTURED', 'TRIAGED') THEN 1 ELSE 0 END), 0),
             COALESCE(SUM(CASE WHEN status = 'DISPATCHED' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN status IN ('KEPT', 'ARCHIVED') THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN status = 'COMPLETED' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN status = 'KEPT' THEN 1 ELSE 0 END), 0),
             COALESCE(SUM(CASE WHEN status = 'MERGED' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN status = 'ARCHIVED' THEN 1 ELSE 0 END), 0),
             COUNT(*),
             COALESCE(SUM(CASE WHEN EXISTS (
                 SELECT 1 FROM draft_attachments a WHERE a.draft_id = draft_entries.draft_id
@@ -524,17 +1105,33 @@ async fn compute_draft_counts_conn(conn: &mut SqliteConnection) -> TaskFlowResul
         FROM draft_entries
         "#,
     )
-    .fetch_one(conn)
+    .fetch_one(&mut *conn)
     .await
     .map_err(db_err)?;
+
+    let dispatched = row.1.max(0) as u64;
+    let dispatched_attention = if dispatched > 0 {
+        compute_dispatched_attention_conn(conn).await?
+    } else {
+        0
+    };
+    let completed = row.2.max(0) as u64;
+    let kept = row.3.max(0) as u64;
+    let merged = row.4.max(0) as u64;
+    let archived = row.5.max(0) as u64;
+
     Ok(DraftListCounts {
         pending: row.0.max(0) as u64,
-        dispatched: row.1.max(0) as u64,
-        kept: row.2.max(0) as u64,
-        merged: row.3.max(0) as u64,
-        all: row.4.max(0) as u64,
-        with_attachments: row.5.max(0) as u64,
-        life_personal: row.6.max(0) as u64,
+        dispatched,
+        dispatched_attention,
+        completed,
+        kept,
+        merged,
+        archived,
+        cleanable_terminal: completed + merged + archived,
+        all: row.6.max(0) as u64,
+        with_attachments: row.7.max(0) as u64,
+        life_personal: row.8.max(0) as u64,
     })
 }
 
@@ -681,8 +1278,8 @@ impl TaskFlowRepo {
                 "PENDING" => {
                     qb.push(" AND status IN ('CAPTURED', 'TRIAGED')");
                 }
-                "KEPT" => {
-                    qb.push(" AND status IN ('KEPT', 'ARCHIVED')");
+                "TERMINAL" => {
+                    qb.push(" AND status IN ('COMPLETED', 'MERGED', 'ARCHIVED')");
                 }
                 _ => {
                     let parsed = DraftStatus::parse(&up).ok_or_else(|| {
@@ -720,8 +1317,19 @@ impl TaskFlowRepo {
             if ws_raw.eq_ignore_ascii_case("NONE") {
                 qb.push(" AND (matched_workspace_id IS NULL OR matched_workspace_id = '')");
             } else {
-                qb.push(" AND matched_workspace_id = ")
-                    .push_bind(ws_raw.to_string());
+                let ws_owned = ws_raw.to_string();
+                qb.push(" AND (matched_workspace_id = ")
+                    .push_bind(ws_owned.clone())
+                    .push(" OR dispatched_workspace_id = ")
+                    .push_bind(ws_owned)
+                    .push(")");
+            }
+        }
+        if let Some(has_att) = q.has_attachments {
+            if has_att {
+                qb.push(" AND EXISTS (SELECT 1 FROM draft_attachments a WHERE a.draft_id = draft_entries.draft_id)");
+            } else {
+                qb.push(" AND NOT EXISTS (SELECT 1 FROM draft_attachments a WHERE a.draft_id = draft_entries.draft_id)");
             }
         }
         if let Some(search) = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -735,18 +1343,51 @@ impl TaskFlowRepo {
                 .push_bind(pat.clone())
                 .push(" ESCAPE '\\' OR LOWER(COALESCE(organized_summary, '')) LIKE ")
                 .push_bind(pat.clone())
+                .push(" ESCAPE '\\' OR LOWER(COALESCE(resolution_summary, '')) LIKE ")
+                .push_bind(pat.clone())
                 .push(" ESCAPE '\\' OR LOWER(tags_json) LIKE ")
                 .push_bind(pat.clone())
                 .push(" ESCAPE '\\' OR LOWER(COALESCE(match_reason, '')) LIKE ")
                 .push_bind(pat)
                 .push(" ESCAPE '\\')");
         }
-        let limit = q.limit.unwrap_or(200).clamp(1, 500) as i64;
-        let offset = q.offset.unwrap_or(0) as i64;
-        qb.push(" ORDER BY created_at DESC, draft_id DESC LIMIT ")
-            .push_bind(limit)
-            .push(" OFFSET ")
-            .push_bind(offset);
+
+        let sort_key = q
+            .sort_by
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        match sort_key.as_deref() {
+            Some("created_desc") => {
+                qb.push(" ORDER BY created_at DESC, draft_id DESC");
+            }
+            Some("priority_asc") => {
+                qb.push(
+                    " ORDER BY CASE priority WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 WHEN 'P2' THEN 2 WHEN 'P3' THEN 3 ELSE 4 END ASC, updated_at DESC, draft_id DESC",
+                );
+            }
+            _ => {
+                qb.push(" ORDER BY updated_at DESC, created_at DESC, draft_id DESC");
+            }
+        }
+
+        let exec_filter = q
+            .exec_state
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("ALL"))
+            .map(|s| s.to_ascii_uppercase());
+
+        let limit = q.limit.unwrap_or(200).clamp(1, 500) as usize;
+        let offset = q.offset.unwrap_or(0) as usize;
+
+        if exec_filter.is_none() {
+            qb.push(" LIMIT ")
+                .push_bind(limit as i64)
+                .push(" OFFSET ")
+                .push_bind(offset as i64);
+        }
 
         let mut tx = self.begin_read().await?;
         let rows: Vec<DraftEntryRow> = qb
@@ -761,6 +1402,26 @@ impl TaskFlowRepo {
             let atts = att_map.remove(&r.draft_id).unwrap_or_default();
             entries.push(r.into_model(atts)?);
         }
+        enrich_draft_executions_conn(&mut tx, &mut entries).await?;
+
+        if let Some(ref wanted_exec) = exec_filter {
+            entries.retain(|e| {
+                let Some(ref ex) = e.execution else {
+                    return false;
+                };
+                if wanted_exec == "ATTENTION" {
+                    is_attention_summary_state(&ex.summary_state)
+                } else {
+                    ex.summary_state == *wanted_exec
+                }
+            });
+            if offset >= entries.len() {
+                entries.clear();
+            } else {
+                entries = entries.into_iter().skip(offset).take(limit).collect();
+            }
+        }
+
         let counts = compute_draft_counts_conn(&mut tx).await?;
         Ok(DraftListResponse { entries, counts })
     }
@@ -899,15 +1560,14 @@ impl TaskFlowRepo {
             || req.priority.is_some()
             || req.matched_workspace_id.is_some();
 
-        if matches!(
-            existing.status,
-            DraftStatus::Merged | DraftStatus::Dispatched
-        ) {
-            if has_metadata_edits {
+        if existing.status == DraftStatus::Merged {
+            if has_metadata_edits
+                || req.action_items_done.is_some()
+                || req.resolution_summary.is_some()
+            {
                 return Err(TaskFlowError::Conflict(format!(
-                    "draft '{}' is {} and cannot be edited",
-                    draft_id,
-                    existing.status.as_str()
+                    "draft '{}' is MERGED and cannot be edited",
+                    draft_id
                 )));
             }
             if let Some(next_st) = req.status
@@ -915,9 +1575,46 @@ impl TaskFlowRepo {
                 && next_st != DraftStatus::Archived
             {
                 return Err(TaskFlowError::Conflict(format!(
-                    "cannot transition draft '{}' from {} to {}",
+                    "cannot transition draft '{}' from MERGED to {}",
                     draft_id,
-                    existing.status.as_str(),
+                    next_st.as_str()
+                )));
+            }
+        }
+
+        if existing.status == DraftStatus::Dispatched {
+            if has_metadata_edits {
+                return Err(TaskFlowError::Conflict(format!(
+                    "draft '{}' is DISPATCHED and cannot be edited",
+                    draft_id
+                )));
+            }
+            if let Some(next_st) = req.status
+                && next_st != existing.status
+                && !matches!(next_st, DraftStatus::Archived | DraftStatus::Completed)
+            {
+                return Err(TaskFlowError::Conflict(format!(
+                    "cannot transition draft '{}' from DISPATCHED to {}",
+                    draft_id,
+                    next_st.as_str()
+                )));
+            }
+        }
+
+        if existing.status == DraftStatus::Completed {
+            if has_metadata_edits {
+                return Err(TaskFlowError::Conflict(format!(
+                    "draft '{}' is COMPLETED and cannot edit metadata; reopen it first",
+                    draft_id
+                )));
+            }
+            if let Some(next_st) = req.status
+                && next_st != existing.status
+                && next_st != DraftStatus::Archived
+            {
+                return Err(TaskFlowError::Conflict(format!(
+                    "cannot transition draft '{}' from COMPLETED to {}; use reopen instead",
+                    draft_id,
                     next_st.as_str()
                 )));
             }
@@ -976,8 +1673,14 @@ impl TaskFlowRepo {
                 }
                 next
             }
-            None => existing.action_items,
+            None => existing.action_items.clone(),
         };
+        let action_items_done = align_action_items_done(
+            &existing.action_items,
+            &existing.action_items_done,
+            &action_items,
+            req.action_items_done,
+        );
         let domain = match req.domain {
             Some(d) => {
                 let next = Some(d);
@@ -1045,24 +1748,39 @@ impl TaskFlowRepo {
             None => existing.matched_workspace_id,
         };
         let status = req.status.unwrap_or(existing.status);
+        let resolution_summary = match req.resolution_summary {
+            Some(s) => normalize_opt_str(Some(s)).map(|v| truncate_chars(&v, 2000)),
+            None => existing.resolution_summary,
+        };
 
         let mut locked_vec: Vec<String> = locked.into_iter().collect();
         locked_vec.sort();
         let now = now_utc_str();
+        let (completed_at, completed_by) =
+            if status == DraftStatus::Completed && existing.status != DraftStatus::Completed {
+                (
+                    existing.completed_at.or_else(|| Some(now.clone())),
+                    existing.completed_by.or_else(|| Some("MANUAL".to_string())),
+                )
+            } else {
+                (existing.completed_at, existing.completed_by)
+            };
 
         sqlx::query(
             r#"
             UPDATE draft_entries
-            SET title = ?, organized_summary = ?, action_items_json = ?,
+            SET title = ?, organized_summary = ?, action_items_json = ?, action_items_done_json = ?,
                 domain = ?, kind = ?, tags_json = ?, priority = ?,
                 matched_workspace_id = ?, match_confidence = ?, match_reason = ?,
-                status = ?, user_locked_fields_json = ?, updated_at = ?
+                status = ?, completed_at = ?, completed_by = ?, resolution_summary = ?,
+                user_locked_fields_json = ?, updated_at = ?
             WHERE draft_id = ?
             "#,
         )
         .bind(&title)
         .bind(&organized_summary)
         .bind(serde_json::to_string(&action_items).unwrap_or_else(|_| "[]".into()))
+        .bind(serde_json::to_string(&action_items_done).unwrap_or_else(|_| "[]".into()))
         .bind(domain.map(|d| d.as_str().to_string()))
         .bind(kind.map(|k| k.as_str().to_string()))
         .bind(serde_json::to_string(&tags).unwrap_or_else(|_| "[]".into()))
@@ -1071,6 +1789,9 @@ impl TaskFlowRepo {
         .bind(match_confidence.map(|c| c as f64))
         .bind(&match_reason)
         .bind(status.as_str())
+        .bind(&completed_at)
+        .bind(&completed_by)
+        .bind(&resolution_summary)
         .bind(serde_json::to_string(&locked_vec).unwrap_or_else(|_| "[]".into()))
         .bind(&now)
         .bind(draft_id)
@@ -1101,7 +1822,10 @@ impl TaskFlowRepo {
                 "invalid draft status '{status_raw}' on '{draft_id}'"
             ))
         })?;
-        if matches!(status, DraftStatus::Dispatched | DraftStatus::Merged) {
+        if matches!(
+            status,
+            DraftStatus::Dispatched | DraftStatus::Merged | DraftStatus::Completed
+        ) {
             return Err(TaskFlowError::Conflict(format!(
                 "draft '{}' is already {} and cannot be re-triaged",
                 draft_id,
@@ -1129,7 +1853,7 @@ impl TaskFlowRepo {
         let truncated: String = error_msg.chars().take(512).collect();
         let now = now_utc_str();
         sqlx::query(
-            "UPDATE draft_entries SET triage_status = 'FAILED', triage_error = ?, updated_at = ? WHERE draft_id = ? AND status NOT IN ('DISPATCHED', 'MERGED')",
+            "UPDATE draft_entries SET triage_status = 'FAILED', triage_error = ?, updated_at = ? WHERE draft_id = ? AND status NOT IN ('DISPATCHED', 'MERGED', 'COMPLETED')",
         )
         .bind(&truncated)
         .bind(&now)
@@ -1170,7 +1894,7 @@ impl TaskFlowRepo {
 
         if matches!(
             existing.status,
-            DraftStatus::Dispatched | DraftStatus::Merged
+            DraftStatus::Dispatched | DraftStatus::Merged | DraftStatus::Completed
         ) {
             return Err(TaskFlowError::Conflict(format!(
                 "draft '{}' is already {} and cannot apply triage output",
@@ -1203,10 +1927,16 @@ impl TaskFlowRepo {
             normalize_opt_str(upd.organized_summary).or(existing.organized_summary)
         };
         let action_items = if locked.contains("action_items") {
-            existing.action_items
+            existing.action_items.clone()
         } else {
             normalize_string_list(upd.action_items)
         };
+        let action_items_done = align_action_items_done(
+            &existing.action_items,
+            &existing.action_items_done,
+            &action_items,
+            None,
+        );
         let domain = if locked.contains("domain") {
             existing.domain
         } else {
@@ -1279,6 +2009,7 @@ impl TaskFlowRepo {
             r#"
             UPDATE draft_entries
             SET status = ?, title = ?, organized_summary = ?, action_items_json = ?,
+                action_items_done_json = ?,
                 domain = ?, kind = ?, tags_json = ?, priority = ?,
                 user_locked_fields_json = ?, triage_status = ?, triage_provider = ?,
                 triage_error = ?, triaged_at = ?, matched_workspace_id = ?,
@@ -1291,6 +2022,7 @@ impl TaskFlowRepo {
         .bind(&title)
         .bind(&organized_summary)
         .bind(serde_json::to_string(&action_items).unwrap_or_else(|_| "[]".into()))
+        .bind(serde_json::to_string(&action_items_done).unwrap_or_else(|_| "[]".into()))
         .bind(domain.map(|d| d.as_str().to_string()))
         .bind(kind.map(|k| k.as_str().to_string()))
         .bind(serde_json::to_string(&tags).unwrap_or_else(|_| "[]".into()))
@@ -1320,15 +2052,20 @@ impl TaskFlowRepo {
     /// attachments whose physical files can be removed from Control disk storage.
     pub async fn delete_draft(&self, draft_id: &str) -> TaskFlowResult<Vec<String>> {
         let mut tx = self.begin_write().await?;
-        let exists: Option<(String,)> =
-            sqlx::query_as("SELECT draft_id FROM draft_entries WHERE draft_id = ?")
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT status FROM draft_entries WHERE draft_id = ?")
                 .bind(draft_id)
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(db_err)?;
-        if exists.is_none() {
+        let Some((status_raw,)) = row else {
             return Err(TaskFlowError::NotFound(format!(
                 "draft '{draft_id}' not found"
+            )));
+        };
+        if DraftStatus::parse(&status_raw) == Some(DraftStatus::Dispatched) {
+            return Err(TaskFlowError::Conflict(format!(
+                "draft '{draft_id}' is DISPATCHED and cannot be deleted; complete or reopen it first"
             )));
         }
         let paths: Vec<(Option<String>,)> = sqlx::query_as(
@@ -1392,7 +2129,10 @@ impl TaskFlowRepo {
                 status_raw, input.draft_id
             ))
         })?;
-        if matches!(status, DraftStatus::Dispatched | DraftStatus::Merged) {
+        if matches!(
+            status,
+            DraftStatus::Dispatched | DraftStatus::Merged | DraftStatus::Completed
+        ) {
             return Err(TaskFlowError::Conflict(format!(
                 "draft '{}' is {} and cannot accept new attachments",
                 input.draft_id,
@@ -1551,7 +2291,10 @@ impl TaskFlowRepo {
             let status = DraftStatus::parse(&r.status).ok_or_else(|| {
                 TaskFlowError::Internal(format!("invalid draft status '{}' on '{}'", r.status, id))
             })?;
-            if matches!(status, DraftStatus::Merged | DraftStatus::Dispatched) {
+            if matches!(
+                status,
+                DraftStatus::Merged | DraftStatus::Dispatched | DraftStatus::Completed
+            ) {
                 return Err(TaskFlowError::Conflict(format!(
                     "draft '{id}' has status {} and cannot be merged",
                     status.as_str()
@@ -1631,7 +2374,10 @@ impl TaskFlowRepo {
             let r =
                 row.ok_or_else(|| TaskFlowError::NotFound(format!("draft '{id}' not found")))?;
             let model = r.into_model(Vec::new())?;
-            if matches!(model.status, DraftStatus::Merged | DraftStatus::Dispatched) {
+            if matches!(
+                model.status,
+                DraftStatus::Merged | DraftStatus::Dispatched | DraftStatus::Completed
+            ) {
                 return Err(TaskFlowError::Conflict(format!(
                     "draft '{id}' has status {} and cannot be merged",
                     model.status.as_str()
@@ -1743,7 +2489,7 @@ impl TaskFlowRepo {
 
         for src in &sources {
             let res = sqlx::query(
-                "UPDATE draft_entries SET status = 'MERGED', merged_into_draft_id = ?, updated_at = ? WHERE draft_id = ? AND status NOT IN ('MERGED', 'DISPATCHED')",
+                "UPDATE draft_entries SET status = 'MERGED', merged_into_draft_id = ?, updated_at = ? WHERE draft_id = ? AND status NOT IN ('MERGED', 'DISPATCHED', 'COMPLETED')",
             )
             .bind(&plan.new_draft_id)
             .bind(&now)
@@ -1800,7 +2546,10 @@ impl TaskFlowRepo {
                 status_raw, input.draft_id
             ))
         })?;
-        if matches!(status, DraftStatus::Dispatched | DraftStatus::Merged) {
+        if matches!(
+            status,
+            DraftStatus::Dispatched | DraftStatus::Merged | DraftStatus::Completed
+        ) {
             return Err(TaskFlowError::Conflict(format!(
                 "draft '{}' is already {}",
                 input.draft_id,
@@ -1813,16 +2562,21 @@ impl TaskFlowRepo {
             r#"
             UPDATE draft_entries
             SET status = 'DISPATCHED',
+                dispatched_mode = ?,
                 dispatched_workspace_id = ?,
                 dispatched_task_id = ?,
                 dispatched_item_id = ?,
                 dispatched_session_key = ?,
                 dispatched_commit_sha = ?,
                 dispatched_at = ?,
+                completed_at = NULL,
+                completed_by = NULL,
+                resolution_summary = NULL,
                 updated_at = ?
-            WHERE draft_id = ? AND status NOT IN ('DISPATCHED', 'MERGED')
+            WHERE draft_id = ? AND status NOT IN ('DISPATCHED', 'MERGED', 'COMPLETED')
             "#,
         )
+        .bind(input.dispatched_mode.as_str())
         .bind(&input.workspace_id)
         .bind(&input.task_id)
         .bind(&input.item_id)
@@ -2242,4 +2996,573 @@ impl TaskFlowRepo {
         }
         Ok(())
     }
+
+    pub async fn complete_draft(
+        &self,
+        draft_id: &str,
+        resolution_summary: Option<String>,
+        completed_by: &str,
+    ) -> TaskFlowResult<DraftEntry> {
+        let mut tx = self.begin_write().await?;
+        let row: Option<CompleteDraftLookupRow> = sqlx::query_as(
+            "SELECT status, completed_at, completed_by, resolution_summary FROM draft_entries WHERE draft_id = ?",
+        )
+        .bind(draft_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some(CompleteDraftLookupRow {
+            status: status_raw,
+            completed_at: cur_completed_at,
+            completed_by: cur_completed_by,
+            resolution_summary: cur_summary,
+        }) = row
+        else {
+            return Err(TaskFlowError::NotFound(format!(
+                "draft '{draft_id}' not found"
+            )));
+        };
+        let status = DraftStatus::parse(&status_raw).ok_or_else(|| {
+            TaskFlowError::Internal(format!(
+                "invalid draft status '{status_raw}' on '{draft_id}'"
+            ))
+        })?;
+        if status == DraftStatus::Merged {
+            return Err(TaskFlowError::Conflict(format!(
+                "draft '{draft_id}' is MERGED and cannot be marked COMPLETED"
+            )));
+        }
+        let now = now_utc_str();
+        let next_summary = normalize_opt_str(resolution_summary)
+            .map(|s| truncate_chars(&s, 2000))
+            .or(cur_summary);
+        let next_completed_at = cur_completed_at.unwrap_or_else(|| now.clone());
+        let next_completed_by = cur_completed_by.unwrap_or_else(|| {
+            let trimmed = completed_by.trim();
+            if trimmed.is_empty() {
+                "MANUAL".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        });
+
+        sqlx::query(
+            r#"
+            UPDATE draft_entries
+            SET status = 'COMPLETED',
+                completed_at = ?,
+                completed_by = ?,
+                resolution_summary = ?,
+                updated_at = ?
+            WHERE draft_id = ?
+            "#,
+        )
+        .bind(&next_completed_at)
+        .bind(&next_completed_by)
+        .bind(&next_summary)
+        .bind(&now)
+        .bind(draft_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let updated = get_draft_conn(&mut tx, draft_id).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(updated)
+    }
+
+    pub async fn reopen_draft(&self, draft_id: &str) -> TaskFlowResult<DraftEntry> {
+        let mut tx = self.begin_write().await?;
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT status FROM draft_entries WHERE draft_id = ?")
+                .bind(draft_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let Some((status_raw,)) = row else {
+            return Err(TaskFlowError::NotFound(format!(
+                "draft '{draft_id}' not found"
+            )));
+        };
+        let status = DraftStatus::parse(&status_raw).ok_or_else(|| {
+            TaskFlowError::Internal(format!(
+                "invalid draft status '{status_raw}' on '{draft_id}'"
+            ))
+        })?;
+        if status == DraftStatus::Merged {
+            return Err(TaskFlowError::Conflict(format!(
+                "draft '{draft_id}' is MERGED and cannot be reopened"
+            )));
+        }
+        let now = now_utc_str();
+        let bump_reopen = if matches!(
+            status,
+            DraftStatus::Dispatched
+                | DraftStatus::Completed
+                | DraftStatus::Kept
+                | DraftStatus::Archived
+        ) {
+            1
+        } else {
+            0
+        };
+        sqlx::query(
+            r#"
+            UPDATE draft_entries
+            SET status = 'TRIAGED',
+                completed_at = NULL,
+                completed_by = NULL,
+                reopen_count = reopen_count + ?,
+                updated_at = ?
+            WHERE draft_id = ?
+            "#,
+        )
+        .bind(bump_reopen)
+        .bind(&now)
+        .bind(draft_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let updated = get_draft_conn(&mut tx, draft_id).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(updated)
+    }
+
+    pub async fn preview_cleanup_drafts(
+        &self,
+        req: &DraftCleanupRequest,
+    ) -> TaskFlowResult<DraftCleanupPreviewResponse> {
+        let mut tx = self.begin_read().await?;
+        let plan = plan_cleanup_candidates_conn(&mut tx, req).await?;
+        Ok(DraftCleanupPreviewResponse {
+            matched_count: plan.selected_ids.len() as u64,
+            by_status: plan.by_status,
+            skipped_non_terminal_count: plan.skipped_non_terminal_count,
+            skipped_protected_attachment_count: plan.skipped_protected_attachment_count,
+            local_attachments_count: plan.local_attachments_count,
+            estimated_freed_bytes: plan.estimated_freed_bytes,
+            sample_entries: plan.sample_entries,
+        })
+    }
+
+    /// Atomically delete matching terminal drafts and return
+    /// `(cleanup_response, control_local_rel_paths_to_delete)`.
+    pub async fn execute_cleanup_drafts(
+        &self,
+        req: &DraftCleanupRequest,
+    ) -> TaskFlowResult<(DraftCleanupResponse, Vec<String>)> {
+        let mut tx = self.begin_write().await?;
+        let plan = plan_cleanup_candidates_conn(&mut tx, req).await?;
+
+        if !plan.selected_ids.is_empty() {
+            for chunk in plan.selected_ids.chunks(200) {
+                let mut clear_qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+                    "UPDATE draft_entries SET merged_into_draft_id = NULL WHERE merged_into_draft_id IN (",
+                );
+                {
+                    let mut sep = clear_qb.separated(", ");
+                    for id in chunk {
+                        sep.push_bind(id);
+                    }
+                }
+                clear_qb.push(")");
+                clear_qb.build().execute(&mut *tx).await.map_err(db_err)?;
+
+                let mut del_qb: QueryBuilder<'_, Sqlite> =
+                    QueryBuilder::new("DELETE FROM draft_entries WHERE draft_id IN (");
+                {
+                    let mut sep = del_qb.separated(", ");
+                    for id in chunk {
+                        sep.push_bind(id);
+                    }
+                }
+                del_qb.push(")");
+                del_qb.build().execute(&mut *tx).await.map_err(db_err)?;
+            }
+        }
+
+        tx.commit().await.map_err(db_err)?;
+        let resp = DraftCleanupResponse {
+            deleted_count: plan.selected_ids.len() as u64,
+            deleted_ids: plan.selected_ids,
+            skipped_non_terminal_count: plan.skipped_non_terminal_count,
+            skipped_protected_attachment_count: plan.skipped_protected_attachment_count,
+            freed_attachments: plan.local_attachments_count,
+            freed_bytes: plan.estimated_freed_bytes,
+            by_status: plan.by_status,
+        };
+        Ok((resp, plan.physical_paths_to_delete))
+    }
+
+    pub async fn get_draft_cleanup_settings(&self) -> TaskFlowResult<DraftCleanupSettings> {
+        let mut tx = self.begin_read().await?;
+        let row: Option<DraftCleanupSettingsRow> = sqlx::query_as(
+            r#"
+            SELECT enabled, statuses_json, retention_days, preserve_retained_fallback_attachments,
+                   last_run_at, last_deleted_count, last_freed_bytes, updated_at
+            FROM draft_cleanup_settings
+            WHERE singleton_id = 1
+            "#,
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        match row {
+            Some(r) => r.into_model(),
+            None => Ok(DraftCleanupSettings {
+                enabled: false,
+                statuses: vec![
+                    DraftStatus::Completed,
+                    DraftStatus::Merged,
+                    DraftStatus::Archived,
+                ],
+                retention_days: 30,
+                preserve_retained_fallback_attachments: true,
+                last_run_at: None,
+                last_deleted_count: 0,
+                last_freed_bytes: 0,
+                updated_at: now_utc_str(),
+            }),
+        }
+    }
+
+    pub async fn update_draft_cleanup_settings(
+        &self,
+        req: UpdateDraftCleanupSettingsRequest,
+    ) -> TaskFlowResult<DraftCleanupSettings> {
+        let statuses = validate_cleanup_statuses(&req.statuses)?;
+        let status_strs: Vec<&str> = statuses.iter().map(DraftStatus::as_str).collect();
+        let statuses_json = serde_json::to_string(&status_strs)
+            .unwrap_or_else(|_| "[\"COMPLETED\",\"MERGED\",\"ARCHIVED\"]".into());
+
+        let mut tx = self.begin_write().await?;
+        let cur_row: Option<DraftCleanupSettingsRow> = sqlx::query_as(
+            r#"
+            SELECT enabled, statuses_json, retention_days, preserve_retained_fallback_attachments,
+                   last_run_at, last_deleted_count, last_freed_bytes, updated_at
+            FROM draft_cleanup_settings
+            WHERE singleton_id = 1
+            "#,
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let (cur_days, cur_preserve) = match cur_row {
+            Some(r) => {
+                let m = r.into_model()?;
+                (m.retention_days, m.preserve_retained_fallback_attachments)
+            }
+            None => (30, true),
+        };
+        let retention_days = req.retention_days.unwrap_or(cur_days).min(3650) as i64;
+        let preserve = req
+            .preserve_retained_fallback_attachments
+            .unwrap_or(cur_preserve);
+        let now = now_utc_str();
+
+        sqlx::query(
+            r#"
+            INSERT INTO draft_cleanup_settings (
+                singleton_id, enabled, statuses_json, retention_days,
+                preserve_retained_fallback_attachments, updated_at
+            ) VALUES (1, ?, ?, ?, ?, ?)
+            ON CONFLICT(singleton_id) DO UPDATE SET
+                enabled = excluded.enabled,
+                statuses_json = excluded.statuses_json,
+                retention_days = excluded.retention_days,
+                preserve_retained_fallback_attachments = excluded.preserve_retained_fallback_attachments,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(if req.enabled { 1 } else { 0 })
+        .bind(&statuses_json)
+        .bind(retention_days)
+        .bind(if preserve { 1 } else { 0 })
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let saved: DraftCleanupSettingsRow = sqlx::query_as(
+            r#"
+            SELECT enabled, statuses_json, retention_days, preserve_retained_fallback_attachments,
+                   last_run_at, last_deleted_count, last_freed_bytes, updated_at
+            FROM draft_cleanup_settings
+            WHERE singleton_id = 1
+            "#,
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let out = saved.into_model()?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(out)
+    }
+
+    pub async fn record_draft_cleanup_run(
+        &self,
+        deleted_count: u64,
+        freed_bytes: u64,
+    ) -> TaskFlowResult<DraftCleanupSettings> {
+        let mut tx = self.begin_write().await?;
+        let now = now_utc_str();
+        sqlx::query(
+            r#"
+            INSERT INTO draft_cleanup_settings (
+                singleton_id, enabled, last_run_at, last_deleted_count, last_freed_bytes, updated_at
+            ) VALUES (1, 0, ?, ?, ?, ?)
+            ON CONFLICT(singleton_id) DO UPDATE SET
+                last_run_at = excluded.last_run_at,
+                last_deleted_count = excluded.last_deleted_count,
+                last_freed_bytes = excluded.last_freed_bytes,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(&now)
+        .bind(deleted_count as i64)
+        .bind(freed_bytes as i64)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let saved: DraftCleanupSettingsRow = sqlx::query_as(
+            r#"
+            SELECT enabled, statuses_json, retention_days, preserve_retained_fallback_attachments,
+                   last_run_at, last_deleted_count, last_freed_bytes, updated_at
+            FROM draft_cleanup_settings
+            WHERE singleton_id = 1
+            "#,
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let out = saved.into_model()?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(out)
+    }
+}
+
+struct DraftCleanupPlan {
+    selected_ids: Vec<String>,
+    by_status: DraftCleanupStatusBreakdown,
+    skipped_non_terminal_count: u64,
+    skipped_protected_attachment_count: u64,
+    local_attachments_count: u64,
+    estimated_freed_bytes: u64,
+    sample_entries: Vec<DraftCleanupSample>,
+    physical_paths_to_delete: Vec<String>,
+}
+
+fn validate_cleanup_statuses(statuses: &[DraftStatus]) -> TaskFlowResult<Vec<DraftStatus>> {
+    if statuses.is_empty() {
+        return Err(TaskFlowError::InvalidRequest(
+            "cleanup requires at least one terminal status (COMPLETED, MERGED, ARCHIVED)".into(),
+        ));
+    }
+    let mut out = Vec::new();
+    for s in statuses {
+        if !s.is_terminal() {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "cleanup only supports terminal statuses (COMPLETED, MERGED, ARCHIVED); got {}",
+                s.as_str()
+            )));
+        }
+        if !out.contains(s) {
+            out.push(*s);
+        }
+    }
+    Ok(out)
+}
+
+async fn plan_cleanup_candidates_conn(
+    conn: &mut SqliteConnection,
+    req: &DraftCleanupRequest,
+) -> TaskFlowResult<DraftCleanupPlan> {
+    let allowed_statuses = validate_cleanup_statuses(&req.statuses)?;
+    let preserve_retained = req.preserve_retained_fallback_attachments.unwrap_or(true);
+    let cutoff: Option<String> = req.older_than_days.filter(|d| *d > 0).map(|days| {
+        (Utc::now() - chrono::Duration::days(days as i64))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    });
+
+    let mut skipped_non_terminal_count = 0u64;
+    let raw_rows: Vec<CleanupCandidateRow> = if let Some(ref ids_raw) = req.draft_ids {
+        let ids = normalize_string_list(ids_raw.clone());
+        if ids.is_empty() {
+            Vec::new()
+        } else {
+            let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+                "SELECT draft_id, status, title, domain, completed_at, updated_at FROM draft_entries WHERE draft_id IN (",
+            );
+            {
+                let mut sep = qb.separated(", ");
+                for id in &ids {
+                    sep.push_bind(id);
+                }
+            }
+            qb.push(") ORDER BY COALESCE(completed_at, updated_at) ASC, draft_id ASC");
+            qb.build_query_as()
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(db_err)?
+        }
+    } else {
+        let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+            "SELECT draft_id, status, title, domain, completed_at, updated_at FROM draft_entries WHERE status IN (",
+        );
+        {
+            let mut sep = qb.separated(", ");
+            for st in &allowed_statuses {
+                sep.push_bind(st.as_str());
+            }
+        }
+        qb.push(") ORDER BY COALESCE(completed_at, updated_at) ASC, draft_id ASC");
+        qb.build_query_as()
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(db_err)?
+    };
+
+    struct FilteredRow {
+        draft_id: String,
+        status: DraftStatus,
+        title: Option<String>,
+        domain: Option<DraftDomain>,
+        terminal_at: String,
+    }
+
+    let mut filtered = Vec::new();
+    for r in raw_rows {
+        let Some(status) = DraftStatus::parse(&r.status) else {
+            continue;
+        };
+        if !status.is_terminal() {
+            skipped_non_terminal_count += 1;
+            continue;
+        }
+        if !allowed_statuses.contains(&status) {
+            continue;
+        }
+        let domain = r.domain.as_deref().and_then(DraftDomain::parse);
+        if let Some(wanted_dom) = req.domain
+            && domain != Some(wanted_dom)
+        {
+            continue;
+        }
+        let terminal_at = r
+            .completed_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&r.updated_at)
+            .to_string();
+        if let Some(ref cutoff_ts) = cutoff
+            && terminal_at.as_str() > cutoff_ts.as_str()
+        {
+            continue;
+        }
+        filtered.push(FilteredRow {
+            draft_id: r.draft_id,
+            status,
+            title: r.title,
+            domain,
+            terminal_at,
+        });
+    }
+
+    let mut att_by_draft: HashMap<String, Vec<(String, i64, Option<String>)>> = HashMap::new();
+    if !filtered.is_empty() {
+        for chunk in filtered.chunks(200) {
+            let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+                "SELECT draft_id, handover_status, size_bytes, storage_rel_path FROM draft_attachments WHERE draft_id IN (",
+            );
+            {
+                let mut sep = qb.separated(", ");
+                for r in chunk {
+                    sep.push_bind(&r.draft_id);
+                }
+            }
+            qb.push(")");
+            let rows: Vec<(String, String, i64, Option<String>)> = qb
+                .build_query_as()
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(db_err)?;
+            for (did, h_status, size_bytes, rel_path) in rows {
+                att_by_draft
+                    .entry(did)
+                    .or_default()
+                    .push((h_status, size_bytes, rel_path));
+            }
+        }
+    }
+
+    let mut selected_ids = Vec::new();
+    let mut by_status = DraftCleanupStatusBreakdown::default();
+    let mut skipped_protected_attachment_count = 0u64;
+    let mut local_attachments_count = 0u64;
+    let mut estimated_freed_bytes = 0u64;
+    let mut sample_entries = Vec::new();
+    let mut physical_paths_to_delete = Vec::new();
+
+    for r in filtered {
+        let atts = att_by_draft.remove(&r.draft_id).unwrap_or_default();
+        let has_retained_fallback = atts
+            .iter()
+            .any(|(h, _, _)| h.eq_ignore_ascii_case("RETAINED_FALLBACK"));
+        if preserve_retained && has_retained_fallback {
+            skipped_protected_attachment_count += 1;
+            continue;
+        }
+
+        let mut draft_local_count = 0u64;
+        let mut draft_local_bytes = 0u64;
+        for (h_status, size_bytes, rel_path) in atts {
+            if !h_status.eq_ignore_ascii_case("HANDED_OVER") {
+                draft_local_count += 1;
+                draft_local_bytes = draft_local_bytes.saturating_add(size_bytes.max(0) as u64);
+                if let Some(p) = rel_path
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    physical_paths_to_delete.push(p);
+                }
+            }
+        }
+
+        match r.status {
+            DraftStatus::Completed => by_status.completed += 1,
+            DraftStatus::Merged => by_status.merged += 1,
+            DraftStatus::Archived => by_status.archived += 1,
+            _ => {}
+        }
+        local_attachments_count += draft_local_count;
+        estimated_freed_bytes = estimated_freed_bytes.saturating_add(draft_local_bytes);
+
+        if sample_entries.len() < 20 {
+            sample_entries.push(DraftCleanupSample {
+                draft_id: r.draft_id.clone(),
+                status: r.status,
+                title: r.title,
+                domain: r.domain,
+                terminal_at: r.terminal_at,
+                local_attachments_count: draft_local_count,
+                local_attachments_bytes: draft_local_bytes,
+            });
+        }
+        selected_ids.push(r.draft_id);
+    }
+
+    Ok(DraftCleanupPlan {
+        selected_ids,
+        by_status,
+        skipped_non_terminal_count,
+        skipped_protected_attachment_count,
+        local_attachments_count,
+        estimated_freed_bytes,
+        sample_entries,
+        physical_paths_to_delete,
+    })
 }

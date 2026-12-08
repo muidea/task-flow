@@ -1,4 +1,4 @@
-use crate::model::TaskPriority;
+use crate::model::{TaskItemStatus, TaskPriority, TaskStatus, WorkspaceStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -71,6 +71,7 @@ pub enum DraftStatus {
     Captured,
     Triaged,
     Dispatched,
+    Completed,
     Kept,
     Merged,
     Archived,
@@ -82,6 +83,7 @@ impl DraftStatus {
             Self::Captured => "CAPTURED",
             Self::Triaged => "TRIAGED",
             Self::Dispatched => "DISPATCHED",
+            Self::Completed => "COMPLETED",
             Self::Kept => "KEPT",
             Self::Merged => "MERGED",
             Self::Archived => "ARCHIVED",
@@ -93,11 +95,16 @@ impl DraftStatus {
             "CAPTURED" => Some(Self::Captured),
             "TRIAGED" => Some(Self::Triaged),
             "DISPATCHED" => Some(Self::Dispatched),
+            "COMPLETED" => Some(Self::Completed),
             "KEPT" => Some(Self::Kept),
             "MERGED" => Some(Self::Merged),
             "ARCHIVED" => Some(Self::Archived),
             _ => None,
         }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Completed | Self::Merged | Self::Archived)
     }
 }
 
@@ -279,6 +286,42 @@ pub struct DraftAttachment {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DraftExecutionSnapshot {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub workspace_name: Option<String>,
+    #[serde(default)]
+    pub workspace_status: Option<WorkspaceStatus>,
+    #[serde(default)]
+    pub workspace_deleted: bool,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub task_status: Option<TaskStatus>,
+    #[serde(default)]
+    pub task_progress_pct: Option<u8>,
+    #[serde(default)]
+    pub task_deleted: bool,
+    #[serde(default)]
+    pub item_id: Option<String>,
+    #[serde(default)]
+    pub item_status: Option<TaskItemStatus>,
+    #[serde(default)]
+    pub item_progress_pct: Option<u8>,
+    #[serde(default)]
+    pub item_deleted: bool,
+    #[serde(default)]
+    pub session_key: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub outcome_preview: Option<String>,
+    /// Derived execution state for UI:
+    /// `QUEUED` | `RUNNING` | `AWAITING_INPUT` | `AWAITING_REVIEW` | `FAILED` | `PAUSED` | `COMPLETED` | `TARGET_DELETED`
+    pub summary_state: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DraftEntry {
     pub draft_id: String,
@@ -296,6 +339,8 @@ pub struct DraftEntry {
     pub organized_summary: Option<String>,
     #[serde(default)]
     pub action_items: Vec<String>,
+    #[serde(default)]
+    pub action_items_done: Vec<bool>,
     #[serde(default)]
     pub domain: Option<DraftDomain>,
     #[serde(default)]
@@ -331,6 +376,8 @@ pub struct DraftEntry {
     #[serde(default)]
     pub merged_into_draft_id: Option<String>,
     #[serde(default)]
+    pub dispatched_mode: Option<DraftDispatchMode>,
+    #[serde(default)]
     pub dispatched_workspace_id: Option<String>,
     #[serde(default)]
     pub dispatched_task_id: Option<String>,
@@ -344,6 +391,17 @@ pub struct DraftEntry {
     pub dispatched_at: Option<String>,
 
     #[serde(default)]
+    pub completed_at: Option<String>,
+    #[serde(default)]
+    pub completed_by: Option<String>,
+    #[serde(default)]
+    pub resolution_summary: Option<String>,
+    #[serde(default)]
+    pub reopen_count: u32,
+    #[serde(default)]
+    pub execution: Option<DraftExecutionSnapshot>,
+
+    #[serde(default)]
     pub attachments: Vec<DraftAttachment>,
     pub created_at: String,
     pub updated_at: String,
@@ -353,8 +411,16 @@ pub struct DraftEntry {
 pub struct DraftListCounts {
     pub pending: u64,
     pub dispatched: u64,
+    #[serde(default)]
+    pub dispatched_attention: u64,
+    #[serde(default)]
+    pub completed: u64,
     pub kept: u64,
     pub merged: u64,
+    #[serde(default)]
+    pub archived: u64,
+    #[serde(default)]
+    pub cleanable_terminal: u64,
     pub all: u64,
     pub with_attachments: u64,
     pub life_personal: u64,
@@ -371,11 +437,17 @@ pub struct DraftListQuery {
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
+    pub exec_state: Option<String>,
+    #[serde(default)]
     pub domain: Option<String>,
     #[serde(default)]
     pub kind: Option<String>,
     #[serde(default)]
     pub matched_workspace_id: Option<String>,
+    #[serde(default)]
+    pub has_attachments: Option<bool>,
+    #[serde(default)]
+    pub sort_by: Option<String>,
     #[serde(default)]
     pub q: Option<String>,
     #[serde(default)]
@@ -527,6 +599,8 @@ pub struct PatchDraftRequest {
     #[serde(default)]
     pub action_items: Option<Vec<String>>,
     #[serde(default)]
+    pub action_items_done: Option<Vec<bool>>,
+    #[serde(default)]
     pub domain: Option<DraftDomain>,
     #[serde(default)]
     pub kind: Option<DraftKind>,
@@ -539,7 +613,143 @@ pub struct PatchDraftRequest {
     #[serde(default)]
     pub status: Option<DraftStatus>,
     #[serde(default)]
+    pub resolution_summary: Option<String>,
+    #[serde(default)]
     pub lock_edited_fields: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CompleteDraftRequest {
+    #[serde(default)]
+    pub resolution_summary: Option<String>,
+    #[serde(default)]
+    pub complete_acp_session: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ReopenDraftRequest {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DraftBatchAction {
+    Complete,
+    Keep,
+    Archive,
+    Reopen,
+    Delete,
+    Retriage,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchDraftActionRequest {
+    pub draft_ids: Vec<String>,
+    pub action: DraftBatchAction,
+    #[serde(default)]
+    pub resolution_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BatchDraftSkippedItem {
+    pub draft_id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BatchDraftActionResponse {
+    pub succeeded_ids: Vec<String>,
+    #[serde(default)]
+    pub skipped: Vec<BatchDraftSkippedItem>,
+    #[serde(default)]
+    pub freed_attachments: u64,
+    #[serde(default)]
+    pub freed_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DraftCleanupRequest {
+    #[serde(default)]
+    pub statuses: Vec<DraftStatus>,
+    #[serde(default)]
+    pub older_than_days: Option<u32>,
+    #[serde(default)]
+    pub domain: Option<DraftDomain>,
+    #[serde(default)]
+    pub preserve_retained_fallback_attachments: Option<bool>,
+    #[serde(default)]
+    pub draft_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct DraftCleanupStatusBreakdown {
+    pub completed: u64,
+    pub merged: u64,
+    pub archived: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DraftCleanupSample {
+    pub draft_id: String,
+    pub status: DraftStatus,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub domain: Option<DraftDomain>,
+    pub terminal_at: String,
+    pub local_attachments_count: u64,
+    pub local_attachments_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DraftCleanupPreviewResponse {
+    pub matched_count: u64,
+    pub by_status: DraftCleanupStatusBreakdown,
+    pub skipped_non_terminal_count: u64,
+    pub skipped_protected_attachment_count: u64,
+    pub local_attachments_count: u64,
+    pub estimated_freed_bytes: u64,
+    #[serde(default)]
+    pub sample_entries: Vec<DraftCleanupSample>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DraftCleanupResponse {
+    pub deleted_count: u64,
+    #[serde(default)]
+    pub deleted_ids: Vec<String>,
+    pub skipped_non_terminal_count: u64,
+    pub skipped_protected_attachment_count: u64,
+    pub freed_attachments: u64,
+    pub freed_bytes: u64,
+    pub by_status: DraftCleanupStatusBreakdown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DraftCleanupSettings {
+    pub enabled: bool,
+    pub statuses: Vec<DraftStatus>,
+    pub retention_days: u32,
+    pub preserve_retained_fallback_attachments: bool,
+    #[serde(default)]
+    pub last_run_at: Option<String>,
+    #[serde(default)]
+    pub last_deleted_count: u64,
+    #[serde(default)]
+    pub last_freed_bytes: u64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UpdateDraftCleanupSettingsRequest {
+    pub enabled: bool,
+    #[serde(default)]
+    pub statuses: Vec<DraftStatus>,
+    #[serde(default)]
+    pub retention_days: Option<u32>,
+    #[serde(default)]
+    pub preserve_retained_fallback_attachments: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

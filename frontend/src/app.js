@@ -325,6 +325,8 @@ function closeModal(id) {
     _wrbPreviewTimer = null;
     _wrbPreviewSeq++;
   } else if (id === 'create-workspace-modal') {
+    state.cwSourceDraftId = null;
+    renderCwSourceDraftBanner();
     ['cw-ext-cred', 'cw-pds-cred'].forEach(cid => {
       const inp = document.getElementById(cid);
       if (inp) {
@@ -7415,6 +7417,8 @@ document.getElementById('audit-filter-node')?.addEventListener('change', e => {
 });
 
 document.getElementById('open-create-workspace-btn')?.addEventListener('click', () => {
+  state.cwSourceDraftId = null;
+  renderCwSourceDraftBanner();
   state.cwResourceBindings = [];
   const kwEl = document.getElementById('cw-routing-keywords');
   if (kwEl) kwEl.value = '';
@@ -8806,7 +8810,16 @@ document.getElementById('new-workspace-form')?.addEventListener('submit', async 
       reqId
     );
 
+    const sourceDraftId = state.cwSourceDraftId;
+    state.cwSourceDraftId = null;
     try {
+      if (sourceDraftId) {
+        await api.dispatchDraft(sourceDraftId, {
+          workspace_id: createdWs.workspace_id,
+          mode: 'NEW_WORKSPACE_PREFILL',
+          handover_attachments: true,
+        });
+      }
       if (cmd) {
         const task = await api.createWorkTask(createdWs.workspace_id, {
           name: taskTitle,
@@ -8859,10 +8872,12 @@ document.getElementById('new-workspace-form')?.addEventListener('submit', async 
     closeModal('create-workspace-modal');
     if (followUpErr) {
       toast(`工作区 ${createdWs.workspace_id} 已创建，但后续步骤失败：${followUpErr.message}`, true);
+    } else if (sourceDraftId) {
+      toast(`已创建工作区 ${createdWs.workspace_id}，并完成草案 ${sourceDraftId} 交接与联动`);
     } else {
       toast(`已创建工作区 ${createdWs.workspace_id}`);
     }
-    await refreshData();
+    await Promise.all([refreshData(), draftsMod?.refreshDraftsBadge?.()]);
     if (cwOpenConsoleAfter) {
       await openLiveConsole(createdWs.workspace_id, {
         channel: driverMode === 'ACP_AGENT' ? 'acp' : driverMode === 'PTY_CONSOLE' ? 'pty' : undefined,
@@ -11133,6 +11148,8 @@ document.addEventListener('keydown', e => {
   }
   const modalOrder = [
     'draft-att-preview-modal',
+    'draft-cleanup-modal',
+    'draft-complete-modal',
     'draft-dispatch-modal',
     'draft-merge-modal',
     'quick-capture-modal',
@@ -13364,7 +13381,28 @@ wireCredPicker('cw-ext-cred-pick', 'cw-ext-cred');
 wireCredPicker('cw-pds-cred-pick', 'cw-pds-cred');
 wireCredPicker('pm-pds-cred-pick', 'pm-pds-cred');
 
+function renderCwSourceDraftBanner() {
+  const banner = document.getElementById('cw-source-draft-banner');
+  const idEl = document.getElementById('cw-source-draft-id');
+  if (!banner) return;
+  if (state.cwSourceDraftId) {
+    banner.classList.remove('hidden');
+    if (idEl) idEl.textContent = state.cwSourceDraftId;
+  } else {
+    banner.classList.add('hidden');
+    if (idEl) idEl.textContent = '--';
+  }
+}
+
+document.getElementById('cw-unlink-draft-btn')?.addEventListener('click', () => {
+  state.cwSourceDraftId = null;
+  renderCwSourceDraftBanner();
+  toast('已解除与来源草案的关联，本次仅创建独立工作区');
+});
+
 function openCreateWorkspacePrefill(draft) {
+  state.cwSourceDraftId = draft?.draft_id || null;
+  renderCwSourceDraftBanner();
   state.cwResourceBindings = [];
   ['cw-ext-cred', 'cw-pds-cred'].forEach(cid => {
     const inp = document.getElementById(cid);
@@ -13393,9 +13431,11 @@ draftsMod = initDraftsModule({
   toast,
   openModal,
   closeModal,
+  openConfirm,
   copyTextWithFallback,
   refreshData,
   openWorkspaceFiles: (wsId, path) => openWorkspaceFilesView(wsId, { path }),
+  openLiveConsole,
   openCreateWorkspacePrefill,
 });
 
@@ -13403,6 +13443,8 @@ draftsMod = initDraftsModule({
   'quick-capture-modal',
   'draft-merge-modal',
   'draft-dispatch-modal',
+  'draft-complete-modal',
+  'draft-cleanup-modal',
   'draft-att-preview-modal',
   'draft-detail-drawer',
   'draft-triage-settings-drawer',

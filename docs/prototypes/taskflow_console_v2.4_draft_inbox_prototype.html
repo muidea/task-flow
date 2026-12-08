@@ -1,0 +1,1769 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TaskFlow v2.4 — 草案收件箱全生命周期与终态清理高保真原型</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --card: #ffffff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
+      --sidebar: #0f172a;
+      --sidebar-border: #1e293b;
+      --indigo: #4f46e5;
+      --indigo-soft: #eef2ff;
+      --emerald: #059669;
+      --emerald-soft: #ecfdf5;
+      --amber: #d97706;
+      --amber-soft: #fffbeb;
+      --rose: #e11d48;
+      --rose-soft: #fff1f2;
+      --violet: #7c3aed;
+      --violet-soft: #f5f3ff;
+      --blue: #2563eb;
+      --cyan: #0891b2;
+      --cyan-soft: #ecfeff;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 13px;
+      line-height: 1.5;
+    }
+    code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    button, input, select, textarea { font-family: inherit; font-size: inherit; }
+    button { cursor: pointer; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .hidden { display: none !important; }
+
+    /* Layout */
+    .app { display: flex; min-height: 100vh; }
+    .sidebar {
+      width: 240px;
+      background: var(--sidebar);
+      color: #e2e8f0;
+      border-right: 1px solid var(--sidebar-border);
+      display: flex;
+      flex-direction: column;
+      flex-shrink: 0;
+      position: sticky;
+      top: 0;
+      height: 100vh;
+    }
+    .sb-head {
+      height: 56px;
+      padding: 0 16px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      border-bottom: 1px solid var(--sidebar-border);
+    }
+    .sb-logo {
+      width: 32px; height: 32px; border-radius: 8px;
+      background: linear-gradient(135deg, #3b82f6, #6366f1);
+      display: flex; align-items: center; justify-content: center;
+      color: #fff; font-weight: 800; font-size: 14px;
+    }
+    .sb-nav { flex: 1; padding: 14px 10px; display: flex; flex-direction: column; gap: 6px; }
+    .nav-btn {
+      width: 100%; border: none; background: transparent; color: #cbd5e1;
+      padding: 10px 12px; border-radius: 8px; font-size: 12.5px; font-weight: 500;
+      display: flex; align-items: center; gap: 10px; text-align: left; transition: all .15s;
+    }
+    .nav-btn:hover { background: #1e293b; color: #fff; }
+    .nav-btn.active { background: var(--blue); color: #fff; }
+    .nav-label { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .nav-badge {
+      padding: 1px 7px; border-radius: 999px; font-size: 10px; font-weight: 700;
+      background: #1e293b; color: #cbd5e1; flex-shrink: 0;
+    }
+    .nav-badge.indigo { background: #4f46e5; color: #fff; }
+    .nav-badge.rose { background: #e11d48; color: #fff; }
+    .sb-foot {
+      padding: 12px 14px; border-top: 1px solid var(--sidebar-border);
+      display: flex; align-items: center; justify-content: space-between;
+    }
+    .conn-pill {
+      padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 600;
+      background: rgba(16, 185, 129, 0.16); color: #34d399; border: 1px solid rgba(16,185,129,0.28);
+    }
+
+    /* Main */
+    .main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+    .topbar {
+      background: rgba(255,255,255,0.95); backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 28px; position: sticky; top: 0; z-index: 20;
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+    }
+    .page-title-row { display: flex; align-items: center; gap: 8px; }
+    .page-title { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: -0.01em; }
+    .page-sub { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
+    .ver-pill {
+      padding: 2px 8px; border-radius: 6px; font-size: 11px; font-weight: 600;
+      background: var(--indigo-soft); color: var(--indigo); border: 1px solid #c7d2fe;
+    }
+    .proto-pill {
+      padding: 2px 8px; border-radius: 6px; font-size: 11px; font-weight: 600;
+      background: var(--violet-soft); color: var(--violet); border: 1px solid #ddd6fe;
+    }
+    .top-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+
+    /* Buttons */
+    .btn {
+      border: 1px solid var(--border); background: #fff; color: #334155;
+      padding: 6px 12px; border-radius: 8px; font-size: 12px; font-weight: 600;
+      display: inline-flex; align-items: center; gap: 6px; transition: all .15s;
+    }
+    .btn:hover:not(:disabled) { background: #f8fafc; border-color: #cbd5e1; }
+    .btn-sm { padding: 4px 10px; font-size: 11.5px; border-radius: 7px; }
+    .btn-emerald { background: var(--emerald); border-color: var(--emerald); color: #fff; }
+    .btn-emerald:hover:not(:disabled) { background: #047857; }
+    .btn-indigo { background: var(--indigo); border-color: var(--indigo); color: #fff; }
+    .btn-indigo:hover:not(:disabled) { background: #4338ca; }
+    .btn-indigo-soft { background: var(--indigo-soft); border-color: #c7d2fe; color: #4338ca; }
+    .btn-indigo-soft:hover:not(:disabled) { background: #e0e7ff; }
+    .btn-violet { background: var(--violet); border-color: var(--violet); color: #fff; }
+    .btn-violet:hover:not(:disabled) { background: #6d28d9; }
+    .btn-dark { background: #0f172a; border-color: #0f172a; color: #fff; }
+    .btn-dark:hover:not(:disabled) { background: #1e293b; }
+    .btn-rose { background: var(--rose); border-color: var(--rose); color: #fff; }
+    .btn-rose:hover:not(:disabled) { background: #be123c; }
+    .btn-rose-soft { background: var(--rose-soft); border-color: #fecdd3; color: #be123c; }
+    .btn-rose-soft:hover:not(:disabled) { background: #ffe4e6; }
+    .btn-amber-soft { background: var(--amber-soft); border-color: #fde68a; color: #b45309; }
+    .btn-amber-soft:hover:not(:disabled) { background: #fef3c7; }
+
+    /* Content */
+    .content { padding: 20px 28px 48px; display: flex; flex-direction: column; gap: 16px; max-width: 1480px; width: 100%; }
+
+    /* Demo Banner */
+    .demo-strip {
+      background: linear-gradient(90deg, #eef2ff, #f5f3ff);
+      border: 1px solid #c7d2fe; border-radius: 14px; padding: 10px 16px;
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+      font-size: 12px; color: #3730a3;
+    }
+
+    /* KPI Grid */
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+    .kpi-card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 16px;
+      padding: 16px; text-align: left; box-shadow: 0 1px 2px rgba(15,23,42,0.04);
+      transition: all .15s; position: relative;
+    }
+    .kpi-card:hover { border-color: #a5b4fc; box-shadow: 0 4px 12px rgba(79,70,229,0.08); }
+    .kpi-card.active-kpi { border-color: var(--indigo); box-shadow: 0 0 0 2px rgba(79,70,229,0.14); }
+    .kpi-top { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--muted); }
+    .kpi-val { font-size: 26px; font-weight: 800; margin: 6px 0 4px; letter-spacing: -0.02em; }
+    .kpi-sub { font-size: 11px; color: var(--muted); }
+
+    /* Toolbar Card */
+    .panel {
+      background: var(--card); border: 1px solid var(--border); border-radius: 16px;
+      padding: 14px 16px; box-shadow: 0 1px 2px rgba(15,23,42,0.04);
+      display: flex; flex-direction: column; gap: 12px;
+    }
+    .toolbar-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+    .seg-group {
+      display: inline-flex; flex-wrap: wrap; gap: 3px; padding: 3px;
+      background: #f1f5f9; border: 1px solid var(--border); border-radius: 11px;
+    }
+    .seg-pill {
+      border: none; background: transparent; color: #475569;
+      padding: 5px 11px; border-radius: 8px; font-size: 12px; font-weight: 600;
+      display: inline-flex; align-items: center; gap: 5px; transition: all .15s;
+    }
+    .seg-pill.active { background: #fff; color: #4338ca; box-shadow: 0 1px 2px rgba(15,23,42,0.08); }
+    .alert-dot {
+      padding: 0 5px; border-radius: 999px; font-size: 10px; font-weight: 700;
+      background: var(--rose); color: #fff;
+    }
+    .filter-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .input, .select {
+      border: 1px solid var(--border); background: #fff; color: var(--text);
+      padding: 6px 10px; border-radius: 8px; font-size: 12px; outline: none;
+    }
+    .input:focus, .select:focus { border-color: var(--indigo); }
+    .search-input { flex: 1; min-width: 200px; }
+    .toggle-chip {
+      border: 1px solid var(--border); background: #fff; color: #475569;
+      padding: 6px 10px; border-radius: 8px; font-size: 12px; font-weight: 600;
+      display: inline-flex; align-items: center; gap: 5px;
+    }
+    .toggle-chip.on { background: var(--indigo-soft); border-color: #a5b4fc; color: #4338ca; }
+
+    .exec-subbar {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+      padding-top: 8px; border-top: 1px dashed var(--border); font-size: 11.5px;
+    }
+    .exec-pill {
+      border: 1px solid var(--border); background: #f8fafc; color: #475569;
+      padding: 3px 10px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    }
+    .exec-pill.active { background: #0f172a; border-color: #0f172a; color: #fff; }
+
+    /* Batch Bar */
+    .batch-bar {
+      background: #0f172a; color: #f1f5f9; border-radius: 14px;
+      padding: 10px 16px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+      box-shadow: 0 8px 20px rgba(15,23,42,0.18); position: sticky; top: 68px; z-index: 15;
+    }
+
+    /* Draft Card */
+    .draft-list { display: flex; flex-direction: column; gap: 12px; }
+    .draft-card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 16px;
+      padding: 16px; box-shadow: 0 1px 2px rgba(15,23,42,0.04);
+      display: flex; flex-direction: column; gap: 10px; transition: border-color .15s;
+    }
+    .draft-card.selected { border-color: var(--indigo); box-shadow: 0 0 0 1px #c7d2fe; }
+    .draft-card.attention { border-color: #fda4af; }
+    .card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+    .card-left { display: flex; align-items: flex-start; gap: 10px; flex: 1; min-width: 0; }
+    .badges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 4px; }
+    .badge {
+      padding: 1px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 600;
+      border: 1px solid var(--border); background: #f8fafc; color: #475569;
+      display: inline-flex; align-items: center; gap: 4px;
+    }
+    .b-indigo { background: var(--indigo-soft); border-color: #c7d2fe; color: #4338ca; }
+    .b-emerald { background: var(--emerald-soft); border-color: #a7f3d0; color: #047857; }
+    .b-amber { background: var(--amber-soft); border-color: #fde68a; color: #b45309; }
+    .b-rose { background: var(--rose-soft); border-color: #fecdd3; color: #be123c; }
+    .b-violet { background: var(--violet-soft); border-color: #ddd6fe; color: #6d28d9; }
+    .b-cyan { background: var(--cyan-soft); border-color: #a5f3fc; color: #0e7490; }
+    .b-slate { background: #f1f5f9; border-color: #cbd5e1; color: #475569; }
+    .card-title { margin: 0; font-size: 14.5px; font-weight: 700; color: var(--text); }
+    .summary-box {
+      padding: 8px 12px; border-radius: 8px; background: #f8fafc;
+      border-left: 3px solid var(--indigo); color: #334155; font-size: 12.5px;
+    }
+    .raw-box {
+      padding: 7px 12px; border-radius: 8px; background: #f8fafc;
+      border: 1px solid #f1f5f9; color: #64748b; font-size: 12px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .tags-row { display: flex; flex-wrap: wrap; gap: 6px; }
+    .tag { padding: 1px 8px; border-radius: 6px; background: #f1f5f9; color: #475569; font-size: 11px; }
+    .att-row { display: flex; flex-wrap: wrap; gap: 6px; }
+    .att-chip {
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px;
+      border-radius: 8px; border: 1px solid var(--border); background: #fff; font-size: 11px;
+    }
+    .card-foot {
+      padding: 10px 12px; border-radius: 12px; border: 1px solid var(--border); background: #f8fafc;
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    }
+    .card-foot.foot-running { background: #f0fdf4; border-color: #bbf7d0; }
+    .card-foot.foot-await { background: var(--violet-soft); border-color: #ddd6fe; }
+    .card-foot.foot-review { background: var(--indigo-soft); border-color: #c7d2fe; }
+    .card-foot.foot-failed { background: var(--rose-soft); border-color: #fecdd3; }
+    .card-foot.foot-deleted { background: var(--amber-soft); border-color: #fde68a; }
+    .card-foot.foot-done { background: var(--emerald-soft); border-color: #a7f3d0; }
+    .foot-info { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 1; min-width: 0; font-size: 12px; }
+    .foot-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .pulse {
+      width: 8px; height: 8px; border-radius: 999px; background: currentColor; display: inline-block;
+      animation: pulse 1.4s infinite;
+    }
+    @keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.35; transform: scale(0.8); } }
+    .prog-bar {
+      width: 72px; height: 6px; border-radius: 999px; background: rgba(15,23,42,0.1); overflow: hidden; display: inline-block;
+    }
+    .prog-fill { height: 100%; background: var(--emerald); border-radius: 999px; }
+
+    /* Modal & Drawer */
+    .backdrop {
+      position: fixed; inset: 0; background: rgba(15, 23, 42, 0.52); z-index: 50;
+      display: flex; align-items: center; justify-content: center; padding: 16px;
+    }
+    .backdrop.drawer-wrap { justify-content: flex-end; padding: 0; }
+    .modal {
+      background: #fff; border-radius: 18px; width: 100%; max-width: 680px;
+      max-height: 90vh; display: flex; flex-direction: column; overflow: hidden;
+      box-shadow: 0 24px 48px rgba(15,23,42,0.28);
+    }
+    .drawer {
+      background: #fff; width: 100%; max-width: 620px; height: 100vh;
+      display: flex; flex-direction: column; box-shadow: -12px 0 32px rgba(15,23,42,0.2);
+    }
+    .m-head {
+      padding: 16px 20px; border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    }
+    .m-body { padding: 18px 20px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 14px; }
+    .m-foot {
+      padding: 14px 20px; border-top: 1px solid var(--border); background: #f8fafc;
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    }
+    .stat-box-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+    .stat-box {
+      padding: 12px; border-radius: 12px; border: 1px solid var(--border); background: #f8fafc;
+    }
+    .stat-box .lbl { font-size: 11px; color: var(--muted); }
+    .stat-box .num { font-size: 20px; font-weight: 800; margin-top: 2px; }
+    .sample-list {
+      max-height: 190px; overflow-y: auto; border: 1px solid var(--border); border-radius: 10px;
+      divide-y: 1px solid var(--border);
+    }
+    .sample-row {
+      padding: 8px 12px; border-bottom: 1px solid #f1f5f9;
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px;
+    }
+    .sample-row:last-child { border-bottom: none; }
+    .notice-box {
+      padding: 10px 12px; border-radius: 10px; font-size: 11.5px; line-height: 1.5;
+      border: 1px solid #a7f3d0; background: var(--emerald-soft); color: #065f46;
+    }
+    .notice-box.warn { border-color: #fde68a; background: var(--amber-soft); color: #92400e; }
+    .notice-box.info { border-color: #c7d2fe; background: var(--indigo-soft); color: #3730a3; }
+
+    /* Action checklist */
+    .chk-row {
+      display: flex; align-items: center; gap: 8px; padding: 6px 8px;
+      border-radius: 8px; background: #fff; border: 1px solid var(--border);
+    }
+    .chk-row.done span { text-decoration: line-through; color: #94a3b8; }
+
+    /* Toast */
+    .toast-wrap {
+      position: fixed; right: 20px; bottom: 20px; z-index: 80;
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .toast {
+      background: #0f172a; color: #fff; padding: 10px 16px; border-radius: 10px;
+      font-size: 12px; font-weight: 600; box-shadow: 0 10px 24px rgba(15,23,42,0.28);
+    }
+    .toast.err { background: var(--rose); }
+
+    @media (max-width: 960px) {
+      .sidebar { display: none; }
+      .kpi-grid { grid-template-columns: repeat(2, 1fr); }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <!-- Left Sidebar (Synced with v0.2.0-rc.35 new menu names) -->
+    <aside class="sidebar">
+      <div class="sb-head">
+        <div class="sb-logo">TF</div>
+        <div>
+          <div style="font-weight:700;font-size:14px;color:#fff;line-height:1.2;">TaskFlow</div>
+          <div style="font-size:11px;color:#94a3b8;">控制台 v0.2.0-rc.35</div>
+        </div>
+      </div>
+      <nav class="sb-nav">
+        <button class="nav-btn" type="button" onclick="toast('原型聚焦演示「草案收件箱」视图')"><span class="nav-label">运行总览</span></button>
+        <button class="nav-btn active" type="button"><span class="nav-label">草案收件箱</span><span id="sb-pending" class="nav-badge indigo">0</span></button>
+        <button class="nav-btn" type="button" onclick="toast('已切至「任务工作区」视图（原型演示）')"><span class="nav-label">任务工作区</span><span class="nav-badge rose">1</span><span class="nav-badge">4</span></button>
+        <button class="nav-btn" type="button" onclick="toast('原型聚焦演示「草案收件箱」视图')"><span class="nav-label">计算节点</span><span class="nav-badge">2</span></button>
+        <button class="nav-btn" type="button" onclick="toast('原型聚焦演示「草案收件箱」视图')"><span class="nav-label">资产与凭据</span><span class="nav-badge">10</span></button>
+      </nav>
+      <div class="sb-foot">
+        <span class="conn-pill">服务已连接</span>
+        <span style="font-size:11px;color:#64748b;">v2.4 原型</span>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="main">
+      <header class="topbar">
+        <div>
+          <div class="page-title-row">
+            <h1 class="page-title">草案收件箱</h1>
+            <span class="ver-pill mono">v2.4 设计原型</span>
+            <span class="proto-pill">可交互演示</span>
+          </div>
+          <p class="page-sub">随手记录日常工作与生活事项，自动整理分类、分派跟踪执行终态并安全清理历史记录</p>
+        </div>
+        <div class="top-actions">
+          <button class="btn btn-emerald" type="button" onclick="openQuickCapture()">+ 随手记 <span class="mono" style="opacity:.85;font-size:10px;">Alt+N</span></button>
+          <button class="btn btn-dark" type="button" onclick="toast('打开「接入节点」向导（原型演示）')">+ 接入节点</button>
+          <button class="btn btn-indigo" type="button" onclick="toast('打开「新建工作区」弹窗（原型演示）')">+ 新建工作区</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- Interactive Simulation Bar -->
+        <div class="demo-strip">
+          <div>
+            <strong>交互演示控制条：</strong> 可直接点击体验终态自动联动、验收完成、退回重派、行动项勾选及「清理终态」两步试算。
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn btn-sm btn-indigo-soft" type="button" onclick="simulateAutoComplete()">⚡ 模拟关联 TaskItem 执行完成 → 自动刷新草案</button>
+            <button class="btn btn-sm" type="button" onclick="resetDemoData()">↻ 重置原型数据</button>
+          </div>
+        </div>
+
+        <!-- 4 KPI Cards -->
+        <div id="kpi-grid" class="kpi-grid"></div>
+
+        <!-- Main Filter & Toolbar Panel -->
+        <div class="panel">
+          <div class="toolbar-row">
+            <div id="status-tabs" class="seg-group"></div>
+            <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+              <span class="badge b-emerald">整理引擎：LLM API (共享资源)</span>
+              <button id="open-cleanup-btn" class="btn btn-sm btn-amber-soft" type="button" onclick="openCleanupModal('now')">🧹 清理终态 (<span id="cleanup-count-lbl">0</span>)</button>
+              <button class="btn btn-sm btn-indigo-soft" type="button" onclick="toast('打开「整理引擎设置」抽屉（现有 v2.3 能力）')">整理引擎设置</button>
+              <button class="btn btn-sm" type="button" onclick="toast('打开「Webhook / 快捷指令」抽屉（现有 v2.3 能力）')">Webhook / 快捷指令</button>
+            </div>
+          </div>
+
+          <div class="filter-row">
+            <select id="f-domain" class="select" onchange="render()">
+              <option value="ALL">全部领域</option>
+              <option value="WORK">工作 (WORK)</option>
+              <option value="LIFE">生活 (LIFE)</option>
+              <option value="PERSONAL">个人 (PERSONAL)</option>
+              <option value="OTHER">其他 (OTHER)</option>
+            </select>
+            <select id="f-kind" class="select" onchange="render()">
+              <option value="ALL">全部类型</option>
+              <option value="IDEA">想法 (IDEA)</option>
+              <option value="ISSUE">问题 (ISSUE)</option>
+              <option value="TODO">待办 (TODO)</option>
+              <option value="NOTE">备忘 (NOTE)</option>
+            </select>
+            <select id="f-ws" class="select" onchange="render()">
+              <option value="ALL">全部工作区</option>
+              <option value="WS-TF">TaskFlow 平台研发</option>
+              <option value="WS-PAY">支付对账重构</option>
+              <option value="WS-OPS">生产运维巡检</option>
+            </select>
+            <select id="f-sort" class="select" onchange="render()">
+              <option value="updated_desc">排序：最近更新</option>
+              <option value="created_desc">排序：最新创建</option>
+              <option value="priority_asc">排序：优先级 P0→P3</option>
+            </select>
+            <button id="f-att-btn" class="toggle-chip" type="button" onclick="toggleAttFilter()">📎 仅看含附件</button>
+            <input id="f-search" class="input search-input" type="search" placeholder="搜索编号、标题、正文、标签、报错或结论..." oninput="render()" />
+          </div>
+
+          <!-- Sub-filter for DISPATCHED execution states -->
+          <div id="exec-subbar" class="exec-subbar hidden">
+            <span style="color:var(--muted);font-weight:600;">执行态筛选：</span>
+            <button class="exec-pill active" data-es="ALL" onclick="setExecFilter('ALL')">全部推进中</button>
+            <button class="exec-pill" data-es="RUNNING" onclick="setExecFilter('RUNNING')">运行中</button>
+            <button class="exec-pill" data-es="AWAITING_INPUT" onclick="setExecFilter('AWAITING_INPUT')">待审批/响应</button>
+            <button class="exec-pill" data-es="AWAITING_REVIEW" onclick="setExecFilter('AWAITING_REVIEW')">ACP 已回复待验收</button>
+            <button class="exec-pill" data-es="FAILED" onclick="setExecFilter('FAILED')">执行失败 / 目标已删</button>
+            <button class="exec-pill" data-es="QUEUED" onclick="setExecFilter('QUEUED')">排队中</button>
+          </div>
+        </div>
+
+        <!-- Batch Action Bar -->
+        <div id="batch-bar" class="batch-bar hidden">
+          <div style="display:flex;align-items:center;gap:12px;">
+            <strong id="batch-count">已选 0 条草案</strong>
+            <span style="font-size:11px;color:#94a3b8;">支持批量结单、归档、合并或批量删除（自动保护推进中记录）</span>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;">
+            <button id="batch-merge-btn" class="btn btn-sm btn-indigo" type="button" onclick="batchMerge()">合并选中</button>
+            <button class="btn btn-sm btn-emerald" type="button" onclick="batchAction('COMPLETE')">批量标为完成 ✓</button>
+            <button class="btn btn-sm" style="background:#1e293b;border-color:#334155;color:#e2e8f0;" type="button" onclick="batchAction('ARCHIVE')">批量归档</button>
+            <button class="btn btn-sm btn-rose" type="button" onclick="batchAction('DELETE')">批量删除</button>
+            <button class="btn btn-sm" style="background:transparent;border:none;color:#cbd5e1;" type="button" onclick="clearSelection()">取消选择</button>
+          </div>
+        </div>
+
+        <!-- Draft Cards -->
+        <div id="draft-list" class="draft-list"></div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Cleanup Terminal Drafts Modal (Two-Tab: Immediate Dry-Run + Auto Policy) -->
+  <div id="cleanup-modal" class="backdrop hidden" onclick="if(event.target===this) closeModal('cleanup-modal')">
+    <div class="modal">
+      <div class="m-head">
+        <div>
+          <div style="font-size:15px;font-weight:800;">🧹 终态草案清理与保留策略</div>
+          <div style="font-size:11.5px;color:var(--muted);">仅作用于终态草案（已完成 / 已合并 / 已归档），绝不触碰活跃草案或工作区已交接文件</div>
+        </div>
+        <button class="btn btn-sm" type="button" onclick="closeModal('cleanup-modal')">✕</button>
+      </div>
+      <div class="m-body">
+        <div class="seg-group" style="align-self:flex-start;">
+          <button id="cm-tab-now" class="seg-pill active" type="button" onclick="switchCleanupTab('now')">立即按条件清理</button>
+          <button id="cm-tab-auto" class="seg-pill" type="button" onclick="switchCleanupTab('auto')">自动定时清理策略</button>
+        </div>
+
+        <!-- Tab 1: Immediate Cleanup -->
+        <div id="cm-pane-now" style="display:flex;flex-direction:column;gap:12px;">
+          <div style="display:flex;flex-direction:column;gap:8px;padding:12px;border:1px solid var(--border);border-radius:12px;background:#f8fafc;">
+            <div style="font-weight:700;font-size:12px;">1. 选择要清理的终态类型</div>
+            <div style="display:flex;flex-wrap:wrap;gap:12px;">
+              <label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="cl-st-completed" checked onchange="recalcCleanupPreview()" /> 已完成 (COMPLETED)</label>
+              <label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="cl-st-merged" checked onchange="recalcCleanupPreview()" /> 已合并溯源 (MERGED)</label>
+              <label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="cl-st-archived" checked onchange="recalcCleanupPreview()" /> 已归档 (ARCHIVED)</label>
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:4px;">
+              <div>
+                <div style="font-weight:700;font-size:12px;margin-bottom:4px;">2. 终态保留时长</div>
+                <select id="cl-days" class="select" style="width:100%;" onchange="recalcCleanupPreview()">
+                  <option value="0">全部终态（不限时间）</option>
+                  <option value="7">早于 7 天前</option>
+                  <option value="30" selected>早于 30 天前（推荐）</option>
+                  <option value="90">早于 90 天前</option>
+                </select>
+              </div>
+              <div>
+                <div style="font-weight:700;font-size:12px;margin-bottom:4px;">3. 领域范围</div>
+                <select id="cl-domain" class="select" style="width:100%;" onchange="recalcCleanupPreview()">
+                  <option value="ALL">全部领域</option>
+                  <option value="WORK">仅工作 (WORK)</option>
+                  <option value="LIFE">仅生活 (LIFE)</option>
+                  <option value="PERSONAL">仅个人 (PERSONAL)</option>
+                </select>
+              </div>
+            </div>
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;margin-top:4px;font-size:12px;color:#334155;">
+              <input type="checkbox" id="cl-protect-fallback" checked onchange="recalcCleanupPreview()" />
+              <span><b>保护含外部仓唯一附件 (RETAINED_FALLBACK) 的草案</b>（跳过防止唯一副本丢失）</span>
+            </label>
+          </div>
+
+          <!-- Live Dry-Run Preview -->
+          <div style="font-weight:700;font-size:12px;">试算预览结果（Dry-Run）</div>
+          <div class="stat-box-grid">
+            <div class="stat-box">
+              <div class="lbl">预计清理终态草案</div>
+              <div id="cl-prev-total" class="num" style="color:var(--rose);">0</div>
+              <div id="cl-prev-breakdown" style="font-size:10.5px;color:var(--muted);margin-top:2px;">--</div>
+            </div>
+            <div class="stat-box">
+              <div class="lbl">回收 Control 本地附件</div>
+              <div id="cl-prev-atts" class="num" style="color:var(--indigo);">0</div>
+              <div id="cl-prev-skipped" style="font-size:10.5px;color:var(--muted);margin-top:2px;">--</div>
+            </div>
+            <div class="stat-box">
+              <div class="lbl">预计释放磁盘空间</div>
+              <div id="cl-prev-bytes" class="num" style="color:var(--emerald);">0 KB</div>
+              <div style="font-size:10.5px;color:var(--muted);margin-top:2px;">仅 Control 临时区</div>
+            </div>
+          </div>
+
+          <div id="cl-safety-notice" class="notice-box">
+            <strong>安全红线保护生效：</strong> 待整理 / 待确认 / 推进中 / 备忘保留草案均不可被清理；已交接至工作区 Git 仓库的 <code>drafts/&lt;draft_id&gt;/</code> 文件完全不受影响。
+          </div>
+
+          <div>
+            <div style="font-size:11.5px;font-weight:700;color:var(--muted);margin-bottom:6px;">命中草案样本预览</div>
+            <div id="cl-sample-list" class="sample-list"></div>
+          </div>
+        </div>
+
+        <!-- Tab 2: Auto Cleanup Policy -->
+        <div id="cm-pane-auto" class="hidden" style="display:flex;flex-direction:column;gap:12px;">
+          <div style="padding:14px;border:1px solid var(--border);border-radius:12px;background:#f8fafc;display:flex;flex-direction:column;gap:12px;">
+            <label style="display:flex;align-items:center;justify-content:space-between;cursor:pointer;">
+              <div>
+                <div style="font-weight:700;font-size:13px;">启用后台自动清理终态草案</div>
+                <div style="font-size:11.5px;color:var(--muted);">Control 每 6 小时自动巡检并清理超过保留期的终态草案及本地残留附件</div>
+              </div>
+              <input type="checkbox" id="auto-enabled" style="width:18px;height:18px;" />
+            </label>
+            <div style="border-top:1px solid var(--border);padding-top:10px;">
+              <div style="font-weight:700;font-size:12px;margin-bottom:6px;">纳入自动清理的终态</div>
+              <div style="display:flex;flex-wrap:wrap;gap:12px;">
+                <label style="display:flex;align-items:center;gap:6px;"><input type="checkbox" id="auto-st-completed" checked /> 已完成</label>
+                <label style="display:flex;align-items:center;gap:6px;"><input type="checkbox" id="auto-st-merged" checked /> 已合并</label>
+                <label style="display:flex;align-items:center;gap:6px;"><input type="checkbox" id="auto-st-archived" checked /> 已归档</label>
+              </div>
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+              <div>
+                <div style="font-weight:700;font-size:12px;margin-bottom:4px;">保留天数 (1 ~ 365 天)</div>
+                <input id="auto-days" type="number" min="1" max="365" value="30" class="input" style="width:100%;" />
+              </div>
+              <div style="display:flex;align-items:flex-end;">
+                <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
+                  <input type="checkbox" id="auto-protect" checked /> 保留含外部仓唯一附件的草案
+                </label>
+              </div>
+            </div>
+          </div>
+          <div class="notice-box info">
+            <strong>最近运行状态：</strong> <span id="auto-last-run">尚未启用自动清理</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="m-foot">
+        <button class="btn" type="button" onclick="closeModal('cleanup-modal')">取消</button>
+        <div id="cm-foot-now" style="display:flex;gap:8px;align-items:center;">
+          <button id="cl-exec-btn" class="btn btn-rose" type="button" onclick="executeCleanup()">确认永久清理 0 条终态草案</button>
+        </div>
+        <div id="cm-foot-auto" class="hidden" style="display:flex;gap:8px;">
+          <button class="btn btn-indigo-soft" type="button" onclick="applyAutoPolicyToPreview()">按此策略试算预览</button>
+          <button class="btn btn-dark" type="button" onclick="saveAutoPolicy()">保存自动清理策略</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Accept / Complete Modal -->
+  <div id="complete-modal" class="backdrop hidden" onclick="if(event.target===this) closeModal('complete-modal')">
+    <div class="modal" style="max-width:520px;">
+      <div class="m-head">
+        <div>
+          <div style="font-size:15px;font-weight:800;">✓ 验收并标为已完成</div>
+          <div id="comp-sub" style="font-size:11.5px;color:var(--muted);">--</div>
+        </div>
+        <button class="btn btn-sm" type="button" onclick="closeModal('complete-modal')">✕</button>
+      </div>
+      <div class="m-body">
+        <div>
+          <label style="display:block;font-weight:700;font-size:12px;margin-bottom:4px;">结单结论 / 备注摘要（可选，留存供回溯）</label>
+          <textarea id="comp-summary" rows="3" class="input" style="width:100%;" placeholder="填写验收结果、版本号或处理结论..."></textarea>
+        </div>
+        <div id="comp-acp-opt" class="notice-box info hidden">
+          <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;">
+            <input type="checkbox" id="comp-close-session" checked style="margin-top:2px;" />
+            <span><b>同时结束关联 ACP 会话</b><br/><span style="font-size:11px;opacity:.85;">释放独立会话上下文并将关联 TaskItem 同步标为 COMPLETED（共享 main 会话默认不勾选）</span></span>
+          </label>
+        </div>
+      </div>
+      <div class="m-foot">
+        <button class="btn" type="button" onclick="closeModal('complete-modal')">取消</button>
+        <button class="btn btn-emerald" type="button" onclick="confirmCompleteDraft()">确认标为已完成 ✓</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Dispatch Modal -->
+  <div id="dispatch-modal" class="backdrop hidden" onclick="if(event.target===this) closeModal('dispatch-modal')">
+    <div class="modal" style="max-width:580px;">
+      <div class="m-head">
+        <div>
+          <div style="font-size:15px;font-weight:800;">正式分派并交接附件</div>
+          <div id="disp-sub" style="font-size:11.5px;color:var(--muted);">--</div>
+        </div>
+        <button class="btn btn-sm" type="button" onclick="closeModal('dispatch-modal')">✕</button>
+      </div>
+      <div class="m-body">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+          <div>
+            <label style="display:block;font-weight:700;font-size:12px;margin-bottom:4px;">目标工作区</label>
+            <select id="disp-ws" class="select" style="width:100%;">
+              <option value="WS-TF">TaskFlow 平台研发 [IDLE]</option>
+              <option value="WS-PAY">支付对账重构 [ACTIVE]</option>
+              <option value="WS-OPS">生产运维巡检 [IDLE]</option>
+            </select>
+          </div>
+          <div>
+            <label style="display:block;font-weight:700;font-size:12px;margin-bottom:4px;">推进方式（自动记忆上次偏好）</label>
+            <select id="disp-mode" class="select" style="width:100%;" onchange="updateDispatchHint()">
+              <option value="WORK_TASK">创建 WorkTask + TaskItem（默认）</option>
+              <option value="ACP_TURN">直接投递至 ACP 独立会话 (draft-*)</option>
+              <option value="NEW_WORKSPACE_PREFILL">据此预填新建工作区（自动回写绑定）</option>
+            </select>
+          </div>
+        </div>
+        <div id="disp-mode-hint" class="notice-box info"></div>
+        <div style="display:flex;flex-direction:column;gap:6px;font-size:12px;">
+          <label style="display:flex;align-items:center;gap:6px;"><input type="checkbox" id="disp-handover" checked /> 同步交接 DRAFT.md 与全部附件至目标工作区 <code>drafts/&lt;id&gt;/</code></label>
+          <label style="display:flex;align-items:center;gap:6px;"><input type="checkbox" id="disp-trigger" checked /> 分派后立即触发调度执行</label>
+          <label style="display:flex;align-items:center;gap:6px;"><input type="checkbox" id="disp-jump" /> 分派成功后直接打开目标工作区交互控制台</label>
+        </div>
+      </div>
+      <div class="m-foot">
+        <button class="btn" type="button" onclick="closeModal('dispatch-modal')">取消</button>
+        <button class="btn btn-indigo" type="button" onclick="confirmDispatch()">确认正式分派 →</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Detail Drawer -->
+  <div id="detail-drawer" class="backdrop drawer-wrap hidden" onclick="if(event.target===this) closeModal('detail-drawer')">
+    <div class="drawer">
+      <div class="m-head">
+        <div style="min-width:0;">
+          <div id="dd-meta" class="mono" style="font-size:11px;color:var(--muted);">--</div>
+          <div id="dd-title" style="font-size:16px;font-weight:800;margin-top:2px;">--</div>
+        </div>
+        <button class="btn btn-sm" type="button" onclick="closeModal('detail-drawer')">✕</button>
+      </div>
+      <div id="dd-body" class="m-body"></div>
+      <div id="dd-foot" class="m-foot"></div>
+    </div>
+  </div>
+
+  <!-- Quick Capture Modal -->
+  <div id="qc-modal" class="backdrop hidden" onclick="if(event.target===this) closeModal('qc-modal')">
+    <div class="modal" style="max-width:540px;">
+      <div class="m-head">
+        <div style="font-size:15px;font-weight:800;">+ 随手记 · 录入新草案</div>
+        <button class="btn btn-sm" type="button" onclick="closeModal('qc-modal')">✕</button>
+      </div>
+      <div class="m-body">
+        <textarea id="qc-text" rows="4" class="input" style="width:100%;" placeholder="输入想法、问题或待办，例如：!P1 @工作 #TaskFlow 补充终态草案清理按钮并支持 30 天自动清理"></textarea>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <select id="qc-domain" class="select">
+            <option value="WORK">工作 (WORK)</option>
+            <option value="LIFE">生活 (LIFE)</option>
+            <option value="PERSONAL">个人 (PERSONAL)</option>
+          </select>
+          <select id="qc-kind" class="select">
+            <option value="TODO">待办 (TODO)</option>
+            <option value="ISSUE">问题 (ISSUE)</option>
+            <option value="IDEA">想法 (IDEA)</option>
+            <option value="NOTE">备忘 (NOTE)</option>
+          </select>
+          <label style="font-size:12px;display:flex;align-items:center;gap:5px;margin-left:auto;"><input type="checkbox" id="qc-with-att" /> 附带模拟截图</label>
+        </div>
+      </div>
+      <div class="m-foot">
+        <button class="btn" type="button" onclick="closeModal('qc-modal')">取消</button>
+        <button class="btn btn-emerald" type="button" onclick="submitQuickCapture()">保存并自动整理</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-wrap" class="toast-wrap"></div>
+
+  <script>
+    const WS_MAP = {
+      'WS-TF': 'TaskFlow 平台研发',
+      'WS-PAY': '支付对账重构',
+      'WS-OPS': '生产运维巡检',
+    };
+    const DOMAIN_META = {
+      WORK: { label: '工作', cls: 'b-indigo' },
+      LIFE: { label: '生活', cls: 'b-emerald' },
+      PERSONAL: { label: '个人', cls: 'b-cyan' },
+      OTHER: { label: '其他', cls: 'b-slate' },
+    };
+    const KIND_META = {
+      IDEA: { label: '想法', cls: 'b-violet' },
+      ISSUE: { label: '问题', cls: 'b-rose' },
+      TODO: { label: '待办', cls: 'b-amber' },
+      NOTE: { label: '备忘', cls: 'b-slate' },
+    };
+    const STATUS_META = {
+      CAPTURED: { label: '待整理', cls: 'b-amber' },
+      TRIAGED: { label: '已整理待确认', cls: 'b-indigo' },
+      DISPATCHED: { label: '已分派推进', cls: 'b-cyan' },
+      COMPLETED: { label: '已完成', cls: 'b-emerald' },
+      KEPT: { label: '备忘保留', cls: 'b-slate' },
+      MERGED: { label: '已合并溯源', cls: 'b-slate' },
+      ARCHIVED: { label: '已归档', cls: 'b-slate' },
+    };
+    const PRIO_RANK = { P0: 0, P1: 1, P2: 2, P3: 3 };
+
+    function daysAgoIso(days) {
+      const d = new Date(Date.now() - days * 86400 * 1000);
+      return d.toISOString().slice(0, 16).replace('T', ' ');
+    }
+
+    function initialDrafts() {
+      return [
+        {
+          draft_id: 'DRF-20261208-A101',
+          status: 'TRIAGED',
+          domain: 'WORK', kind: 'ISSUE', priority: 'P1', source: '随手记',
+          title: '排查支付对账异步补偿任务偶发超时',
+          summary: '高峰期补偿队列出现 30s 超时日志，需核对连接池上限与幂等重试退避策略。',
+          raw: '!P1 #支付对账 高峰期补偿队列偶发 30s 超时，附件是告警截图',
+          tags: ['超时', '对账', '数据库'],
+          matched_ws: 'WS-PAY', match_conf: 0.92, match_reason: '命中路由关键词「支付对账」',
+          action_items: [
+            { text: '核对补偿 Worker 连接池与事务锁耗时', done: false },
+            { text: '补充指数退避重试与超时指标告警', done: false },
+          ],
+          attachments: [{ name: 'timeout-alert.png', size_kb: 420, handover: 'CONTROL_LOCAL' }],
+          created_days_ago: 0.2, updated_days_ago: 0.2,
+        },
+        {
+          draft_id: 'DRF-20261208-A102',
+          status: 'TRIAGED',
+          domain: 'WORK', kind: 'IDEA', priority: 'P2', source: '快捷指令',
+          title: '支持按工作区维度导出近 7 天审计汇总报告',
+          summary: '在计算节点迁移记录页新增按周导出 Markdown/CSV 汇总，方便周报复盘。',
+          raw: '@工作 #TaskFlow 迁移记录页想一键导出近 7 天周报摘要',
+          tags: ['审计', '导出'],
+          matched_ws: 'WS-TF', match_conf: 0.88, match_reason: '命中路由关键词「TaskFlow」',
+          action_items: [{ text: '梳理导出字段与 CSV 编码兼容性', done: false }],
+          attachments: [],
+          created_days_ago: 1, updated_days_ago: 1,
+        },
+        {
+          draft_id: 'DRF-20261208-B201',
+          status: 'DISPATCHED',
+          domain: 'WORK', kind: 'TODO', priority: 'P1', source: '随手记',
+          title: '为 ACP 对话控制台补齐结束态即时上报与防倒灌',
+          summary: 'Agent 回合结束先报 IDLE 再做 Git Push，前端防旧 DB 倒灌并支持 IDLE 自动自愈。',
+          raw: '#TaskFlow acp调用执行结束对话状态未刷新，需要核对状态机并修复',
+          tags: ['ACP', '状态机'],
+          dispatched_ws: 'WS-TF', dispatched_mode: 'WORK_TASK', dispatched_task: 'TASK-882', dispatched_item: 'ITEM-401',
+          dispatched_session: 'main', dispatched_sha: 'b822362',
+          execution: { summary_state: 'RUNNING', progress_pct: 68, detail: '正在运行 session_supervisor 单元测试与 E2E 回归...' },
+          action_items: [
+            { text: 'Agent 侧新增 report_acp_turn_status_fast', done: true },
+            { text: '前端防倒灌与 IDLE 自愈逻辑', done: true },
+            { text: '补齐 6 项回归测试', done: false },
+          ],
+          attachments: [{ name: 'console-stuck.png', size_kb: 310, handover: 'HANDED_OVER' }],
+          created_days_ago: 0.5, updated_days_ago: 0.05,
+        },
+        {
+          draft_id: 'DRF-20261208-B202',
+          status: 'DISPATCHED',
+          domain: 'WORK', kind: 'ISSUE', priority: 'P0', source: 'Webhook',
+          title: '生产巡检节点磁盘水位达到 88% 需确认清理方案',
+          summary: 'ACP 巡检已定位旧构建缓存占用 14GB，正在等待人工审批执行清理命令。',
+          raw: '[Alert] prod-node-02 disk usage 88%, check workspace cache',
+          tags: ['磁盘告警', '生产巡检'],
+          dispatched_ws: 'WS-OPS', dispatched_mode: 'ACP_TURN', dispatched_task: 'TASK-910', dispatched_item: 'ITEM-512',
+          dispatched_session: 'draft-b202', dispatched_sha: '9a41c02',
+          execution: { summary_state: 'AWAITING_INPUT', detail: '权限审批：是否允许执行 rm -rf tmp/build-cache 释放 14.2GB？' },
+          action_items: [{ text: '审批并执行安全清理命令', done: false }],
+          attachments: [{ name: 'df-output.log', size_kb: 24, handover: 'HANDED_OVER' }],
+          created_days_ago: 0.3, updated_days_ago: 0.02,
+        },
+        {
+          draft_id: 'DRF-20261208-B203',
+          status: 'DISPATCHED',
+          domain: 'WORK', kind: 'TODO', priority: 'P2', source: '随手记',
+          title: '优化 TaskFlow 控制台侧边栏导航菜单命名',
+          summary: '已完成 5 项一级菜单与页内「共享资产」术语统一，等待人工验收结果。',
+          raw: '+待排查 优化TaskFlow右侧菜单名以突出功能主体',
+          tags: ['UI优化', '菜单命名'],
+          dispatched_ws: 'WS-TF', dispatched_mode: 'ACP_TURN', dispatched_task: 'TASK-879', dispatched_item: 'ITEM-398',
+          dispatched_session: 'draft-b203', dispatched_sha: 'c069910',
+          execution: {
+            summary_state: 'AWAITING_REVIEW',
+            outcome_preview: '已统一为「运行总览 / 草案收件箱 / 任务工作区 / 计算节点 / 资产与凭据」，并发布 v0.2.0-rc.35。',
+          },
+          action_items: [
+            { text: '确定 5 项菜单命名方案', done: true },
+            { text: '同步修改并验证构建', done: true },
+          ],
+          attachments: [{ name: 'sidebar-before.png', size_kb: 512, handover: 'HANDED_OVER' }],
+          created_days_ago: 0.8, updated_days_ago: 0.1,
+        },
+        {
+          draft_id: 'DRF-20261207-B204',
+          status: 'DISPATCHED',
+          domain: 'WORK', kind: 'ISSUE', priority: 'P1', source: 'Webhook',
+          title: '外部仓库同步凭据过期导致对账测试拉取失败',
+          summary: '关联 TaskItem 执行失败，需要轮换 SSH 私钥或退回待处理重新分派。',
+          raw: 'CI nightly sync failed: permission denied (publickey)',
+          tags: ['凭据', 'Git同步'],
+          dispatched_ws: 'WS-PAY', dispatched_mode: 'WORK_TASK', dispatched_task: 'TASK-860', dispatched_item: 'ITEM-355',
+          dispatched_session: 'main', dispatched_sha: null,
+          execution: { summary_state: 'FAILED', last_error: 'git fetch failed: Permission denied (publickey), exit code 128' },
+          action_items: [{ text: '在「资产与凭据」轮换 SSH Key 后重试', done: false }],
+          attachments: [{ name: 'git-err.log', size_kb: 18, handover: 'RETAINED_FALLBACK' }],
+          created_days_ago: 1.5, updated_days_ago: 0.4,
+        },
+        {
+          draft_id: 'DRF-20261205-C301',
+          status: 'COMPLETED',
+          domain: 'WORK', kind: 'TODO', priority: 'P2', source: '随手记',
+          title: '草案整理引擎支持 DeepSeek Responses API',
+          summary: '完成 /responses 协议适配与 24,000 字首尾保留策略。',
+          raw: '#TaskFlow 适配 deepseek-flash responses 接口',
+          tags: ['LLM', '草案整理'],
+          dispatched_ws: 'WS-TF', dispatched_mode: 'WORK_TASK', dispatched_task: 'TASK-841', dispatched_item: 'ITEM-310',
+          dispatched_sha: '31ce64e',
+          completed_by: 'AUTO_ITEM_COMPLETED',
+          resolution_summary: '关联任务项 ITEM-310 执行完成，已随 v0.2.0-rc.32 发布。',
+          action_items: [{ text: '实现 resolve_llm_api_style 与单元测试', done: true }],
+          attachments: [{ name: 'api-spec.json', size_kb: 45, handover: 'HANDED_OVER' }],
+          created_days_ago: 4, updated_days_ago: 3, completed_days_ago: 3,
+        },
+        {
+          draft_id: 'DRF-20261020-C302',
+          status: 'COMPLETED',
+          domain: 'WORK', kind: 'ISSUE', priority: 'P1', source: '随手记',
+          title: '修复 Windows 节点磁盘空间探测兼容性问题',
+          summary: '直接调用 GetDiskFreeSpaceExW 替代命令行解析，已验证并发布。',
+          raw: 'Windows agent 磁盘余量上报偶发为 0',
+          tags: ['Windows', 'Agent'],
+          dispatched_ws: 'WS-TF', dispatched_mode: 'WORK_TASK', dispatched_task: 'TASK-710', dispatched_item: 'ITEM-211',
+          dispatched_sha: 'bdc3b66',
+          completed_by: 'AUTO_ITEM_COMPLETED',
+          resolution_summary: 'v0.2.0-rc.25 已合入验证，节点磁盘指标恢复正常。',
+          action_items: [{ text: '替换为 Win32 API 并补测', done: true }],
+          attachments: [{ name: 'win-debug.log', size_kb: 680, handover: 'CONTROL_LOCAL' }],
+          created_days_ago: 49, updated_days_ago: 45, completed_days_ago: 45,
+        },
+        {
+          draft_id: 'DRF-20261206-K401',
+          status: 'KEPT',
+          domain: 'LIFE', kind: 'TODO', priority: 'P2', source: '快捷指令',
+          title: '周末家庭年度体检预约与报告整理',
+          summary: '预约周六上午体检套餐，核对父母既往检查项目并整理电子报告。',
+          raw: '@生活 预约周末家庭体检，带去年的报告对比',
+          tags: ['家庭', '体检'],
+          action_items: [
+            { text: '电话确认周六上午空位', done: true },
+            { text: '整理去年电子体检报告 PDF', done: true },
+            { text: '提醒前一晚 22:00 后禁食', done: false },
+          ],
+          attachments: [{ name: '2025-report-note.txt', size_kb: 12, handover: 'CONTROL_LOCAL' }],
+          created_days_ago: 2, updated_days_ago: 1,
+        },
+        {
+          draft_id: 'DRF-20261101-M501',
+          status: 'MERGED',
+          domain: 'WORK', kind: 'NOTE', priority: 'P3', source: '随手记',
+          title: '零散记录：控制台导航收起态缺 tooltip',
+          summary: '已合并入菜单优化主草案。',
+          raw: '侧边栏收起后鼠标移上去没有名称提示',
+          tags: ['UI优化'],
+          merged_into: 'DRF-20261208-B203',
+          action_items: [],
+          attachments: [{ name: 'collapsed.png', size_kb: 240, handover: 'CONTROL_LOCAL' }],
+          created_days_ago: 38, updated_days_ago: 36,
+        },
+        {
+          draft_id: 'DRF-20261005-R601',
+          status: 'ARCHIVED',
+          domain: 'WORK', kind: 'IDEA', priority: 'P3', source: '随手记',
+          title: '旧版外部仓库离线镜像同步草稿（已放弃）',
+          summary: '已改为 BuiltinGit 托管模式，本草稿归档留存。',
+          raw: '调研外部仓库离线增量包同步方案',
+          tags: ['归档', '外部仓'],
+          action_items: [],
+          attachments: [{ name: 'legacy-design-diagram.png', size_kb: 1520, handover: 'RETAINED_FALLBACK' }],
+          created_days_ago: 64, updated_days_ago: 60,
+        },
+      ];
+    }
+
+    let drafts = initialDrafts();
+    let activeTab = 'DISPATCHED';
+    let execFilter = 'ALL';
+    let onlyWithAtt = false;
+    let selectedIds = new Set();
+    let activeDetailId = null;
+    let completingId = null;
+    let dispatchingId = null;
+    let lastDispatchMode = 'WORK_TASK';
+    let autoPolicy = { enabled: false, statuses: ['COMPLETED', 'MERGED', 'ARCHIVED'], days: 30, protectFallback: true, lastRun: '尚未启用自动清理' };
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+    }
+    function fmtSize(kb) {
+      if (kb >= 1024) return (kb / 1024).toFixed(2) + ' MB';
+      return kb + ' KB';
+    }
+    function toast(msg, isErr = false) {
+      const wrap = document.getElementById('toast-wrap');
+      const el = document.createElement('div');
+      el.className = 'toast' + (isErr ? ' err' : '');
+      el.textContent = msg;
+      wrap.appendChild(el);
+      setTimeout(() => el.remove(), 3200);
+    }
+    function openModal(id) { document.getElementById(id)?.classList.remove('hidden'); }
+    function closeModal(id) { document.getElementById(id)?.classList.add('hidden'); }
+
+    function getCounts() {
+      const c = { pending: 0, dispatched: 0, attention: 0, completed: 0, kept: 0, merged: 0, archived: 0, cleanable: 0, withAtt: 0, all: drafts.length };
+      for (const d of drafts) {
+        if (d.status === 'CAPTURED' || d.status === 'TRIAGED') c.pending++;
+        if (d.status === 'DISPATCHED') {
+          c.dispatched++;
+          if (['AWAITING_INPUT', 'FAILED', 'TARGET_DELETED'].includes(d.execution?.summary_state)) c.attention++;
+        }
+        if (d.status === 'COMPLETED') { c.completed++; c.cleanable++; }
+        if (d.status === 'KEPT') c.kept++;
+        if (d.status === 'MERGED') { c.merged++; c.cleanable++; }
+        if (d.status === 'ARCHIVED') { c.archived++; c.cleanable++; }
+        if ((d.attachments || []).length > 0) c.withAtt++;
+      }
+      return c;
+    }
+
+    function setTab(tab) {
+      activeTab = tab;
+      if (tab !== 'DISPATCHED') execFilter = 'ALL';
+      render();
+    }
+    function setExecFilter(es) {
+      execFilter = es;
+      render();
+    }
+    function toggleAttFilter() {
+      onlyWithAtt = !onlyWithAtt;
+      render();
+    }
+    function clearSelection() {
+      selectedIds.clear();
+      render();
+    }
+    function toggleSelect(id, checked) {
+      if (checked) selectedIds.add(id); else selectedIds.delete(id);
+      render();
+    }
+
+    function render() {
+      const c = getCounts();
+      document.getElementById('sb-pending').textContent = c.pending;
+      document.getElementById('cleanup-count-lbl').textContent = c.cleanable;
+      const clBtn = document.getElementById('open-cleanup-btn');
+      clBtn.className = c.cleanable > 0 ? 'btn btn-sm btn-amber-soft' : 'btn btn-sm';
+
+      // KPI Grid
+      document.getElementById('kpi-grid').innerHTML = `
+        <button class="kpi-card ${activeTab==='PENDING' && !onlyWithAtt ? 'active-kpi' : ''}" onclick="onlyWithAtt=false;setTab('PENDING')">
+          <div class="kpi-top"><span>待整理 / 待确认</span><span>↗</span></div>
+          <div class="kpi-val" style="color:var(--indigo);">${c.pending}</div>
+          <div class="kpi-sub">等待核对并按需分派</div>
+        </button>
+        <button class="kpi-card ${activeTab==='DISPATCHED' && !onlyWithAtt ? 'active-kpi' : ''}" onclick="onlyWithAtt=false;setTab('DISPATCHED')">
+          <div class="kpi-top">
+            <span>分派推进中</span>
+            ${c.attention > 0 ? `<span class="badge b-rose">${c.attention} 项需关注</span>` : '<span>↗</span>'}
+          </div>
+          <div class="kpi-val" style="color:var(--cyan);">${c.dispatched}</div>
+          <div class="kpi-sub">实时同步任务 / ACP 执行状态</div>
+        </button>
+        <button class="kpi-card ${activeTab==='COMPLETED' && !onlyWithAtt ? 'active-kpi' : ''}" onclick="onlyWithAtt=false;setTab('COMPLETED')">
+          <div class="kpi-top"><span>已完成（可清理）</span><span>✓</span></div>
+          <div class="kpi-val" style="color:var(--emerald);">${c.completed}</div>
+          <div class="kpi-sub">自动结单或人工验收闭环</div>
+        </button>
+        <button class="kpi-card ${onlyWithAtt ? 'active-kpi' : ''}" onclick="onlyWithAtt=!onlyWithAtt;render()">
+          <div class="kpi-top"><span>含附件草案数</span><span>📎</span></div>
+          <div class="kpi-val" style="color:var(--blue);">${c.withAtt}</div>
+          <div class="kpi-sub">${onlyWithAtt ? '已开启：仅展示含附件记录' : '点击一键筛选含附件草案'}</div>
+        </button>
+      `;
+
+      // Tabs
+      const tabs = [
+        ['PENDING', `待处理 (${c.pending})`, 0],
+        ['DISPATCHED', `推进中 (${c.dispatched})`, c.attention],
+        ['COMPLETED', `已完成 (${c.completed})`, 0],
+        ['KEPT', `备忘 (${c.kept})`, 0],
+        ['MERGED', `已合并 (${c.merged})`, 0],
+        ['ARCHIVED', `已归档 (${c.archived})`, 0],
+        ['ALL', `全部 (${c.all})`, 0],
+      ];
+      document.getElementById('status-tabs').innerHTML = tabs.map(([k, lbl, attn]) => `
+        <button class="seg-pill ${activeTab===k ? 'active' : ''}" onclick="setTab('${k}')">
+          <span>${lbl}</span>${attn > 0 ? `<span class="alert-dot">${attn}</span>` : ''}
+        </button>
+      `).join('');
+
+      // Subbar & Att chip
+      const attBtn = document.getElementById('f-att-btn');
+      attBtn.classList.toggle('on', onlyWithAtt);
+      const subbar = document.getElementById('exec-subbar');
+      subbar.classList.toggle('hidden', activeTab !== 'DISPATCHED');
+      subbar.querySelectorAll('.exec-pill').forEach(b => b.classList.toggle('active', b.dataset.es === execFilter));
+
+      // Filter & Sort
+      const dom = document.getElementById('f-domain').value;
+      const knd = document.getElementById('f-kind').value;
+      const ws = document.getElementById('f-ws').value;
+      const sort = document.getElementById('f-sort').value;
+      const q = document.getElementById('f-search').value.trim().toLowerCase();
+
+      let list = drafts.filter(d => {
+        if (activeTab === 'PENDING' && !(d.status === 'CAPTURED' || d.status === 'TRIAGED')) return false;
+        if (activeTab === 'DISPATCHED' && d.status !== 'DISPATCHED') return false;
+        if (activeTab === 'COMPLETED' && d.status !== 'COMPLETED') return false;
+        if (activeTab === 'KEPT' && d.status !== 'KEPT') return false;
+        if (activeTab === 'MERGED' && d.status !== 'MERGED') return false;
+        if (activeTab === 'ARCHIVED' && d.status !== 'ARCHIVED') return false;
+        if (activeTab === 'DISPATCHED' && execFilter !== 'ALL') {
+          const es = d.execution?.summary_state || 'QUEUED';
+          if (execFilter === 'FAILED') {
+            if (es !== 'FAILED' && es !== 'TARGET_DELETED') return false;
+          } else if (es !== execFilter) return false;
+        }
+        if (dom !== 'ALL' && d.domain !== dom) return false;
+        if (knd !== 'ALL' && d.kind !== knd) return false;
+        if (ws !== 'ALL' && d.matched_ws !== ws && d.dispatched_ws !== ws) return false;
+        if (onlyWithAtt && !(d.attachments && d.attachments.length)) return false;
+        if (q) {
+          const hay = [d.draft_id, d.title, d.summary, d.raw, ...(d.tags||[]), d.resolution_summary, d.execution?.last_error, d.execution?.outcome_preview].join(' ').toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      list.sort((a, b) => {
+        if (sort === 'created_desc') return a.created_days_ago - b.created_days_ago;
+        if (sort === 'priority_asc') return (PRIO_RANK[a.priority] ?? 9) - (PRIO_RANK[b.priority] ?? 9);
+        return a.updated_days_ago - b.updated_days_ago;
+      });
+
+      // Batch Bar
+      const batchBar = document.getElementById('batch-bar');
+      batchBar.classList.toggle('hidden', selectedIds.size === 0);
+      document.getElementById('batch-count').textContent = `已选 ${selectedIds.size} 条草案`;
+      const mergeableCount = [...selectedIds].filter(id => {
+        const d = drafts.find(x => x.draft_id === id);
+        return d && !['DISPATCHED', 'MERGED', 'COMPLETED'].includes(d.status);
+      }).length;
+      document.getElementById('batch-merge-btn').disabled = mergeableCount < 2;
+
+      // Render Cards
+      const listEl = document.getElementById('draft-list');
+      if (!list.length) {
+        listEl.innerHTML = `<div class="panel" style="text-align:center;padding:42px;color:var(--muted);"><strong>当前筛选下暂无草案</strong><div style="font-size:12px;margin-top:4px;">可切换其他页签、清除筛选条件，或点击顶栏「+ 随手记」新增记录。</div></div>`;
+        return;
+      }
+
+      listEl.innerHTML = list.map(d => renderCard(d)).join('');
+    }
+
+    function renderCard(d) {
+      const dm = DOMAIN_META[d.domain] || DOMAIN_META.OTHER;
+      const km = KIND_META[d.kind] || KIND_META.NOTE;
+      const sm = STATUS_META[d.status] || STATUS_META.CAPTURED;
+      const isSel = selectedIds.has(d.draft_id);
+      const es = d.execution?.summary_state || '';
+      const isAttn = d.status === 'DISPATCHED' && ['AWAITING_INPUT', 'FAILED', 'TARGET_DELETED'].includes(es);
+
+      const doneActs = (d.action_items || []).filter(x => x.done).length;
+      const totalActs = (d.action_items || []).length;
+      const actChip = totalActs > 0
+        ? `<span class="badge ${doneActs === totalActs ? 'b-emerald' : 'b-slate'}">☑ 清单 ${doneActs}/${totalActs}</span>`
+        : '';
+
+      const attsHtml = (d.attachments || []).length ? `
+        <div class="att-row">
+          ${d.attachments.map(a => `
+            <span class="att-chip">
+              <span>${a.name.endsWith('.png') ? '🖼' : '📄'}</span>
+              <span class="mono">${esc(a.name)}</span>
+              <span style="color:var(--muted);">${fmtSize(a.size_kb)}</span>
+              <span class="badge ${a.handover==='HANDED_OVER' ? 'b-emerald' : a.handover==='RETAINED_FALLBACK' ? 'b-amber' : 'b-slate'}" style="font-size:9.5px;">${a.handover==='HANDED_OVER' ? '已交接工作区' : a.handover==='RETAINED_FALLBACK' ? '外部仓唯一副本' : 'Control 本地'}</span>
+            </span>
+          `).join('')}
+        </div>
+      ` : '';
+
+      let footHtml = '';
+      if (d.status === 'DISPATCHED') {
+        const wsName = WS_MAP[d.dispatched_ws] || d.dispatched_ws;
+        if (es === 'RUNNING') {
+          footHtml = `
+            <div class="card-foot foot-running">
+              <div class="foot-info">
+                <span class="badge b-emerald"><span class="pulse"></span> 执行中 ${d.execution.progress_pct || 0}%</span>
+                <span class="prog-bar"><span class="prog-fill" style="width:${d.execution.progress_pct || 0}%"></span></span>
+                <span><strong>${esc(wsName)}</strong> · <code class="mono">${esc(d.dispatched_item)}</code></span>
+                <span style="color:#065f46;">${esc(d.execution.detail || '')}</span>
+              </div>
+              <div class="foot-actions">
+                <button class="btn btn-sm" onclick="openDetail('${d.draft_id}')">详情</button>
+                <button class="btn btn-sm btn-emerald" onclick="toast('直达 ${esc(wsName)} 交互控制台 (session: ${esc(d.dispatched_session)})')">进入控制台 ↗</button>
+              </div>
+            </div>
+          `;
+        } else if (es === 'AWAITING_INPUT') {
+          footHtml = `
+            <div class="card-foot foot-await">
+              <div class="foot-info">
+                <span class="badge b-violet"><span class="pulse"></span> 待人工审批 / 响应</span>
+                <span><strong>${esc(wsName)}</strong> · <code class="mono">${esc(d.dispatched_session)}</code></span>
+                <span style="color:#5b21b6;font-weight:600;">${esc(d.execution.detail || '')}</span>
+              </div>
+              <div class="foot-actions">
+                <button class="btn btn-sm" onclick="openDetail('${d.draft_id}')">详情</button>
+                <button class="btn btn-sm btn-violet" onclick="toast('直达 ${esc(wsName)} 控制台审批栏 (session: ${esc(d.dispatched_session)})')">立即去响应 ↗</button>
+              </div>
+            </div>
+          `;
+        } else if (es === 'AWAITING_REVIEW') {
+          footHtml = `
+            <div class="card-foot foot-review">
+              <div class="foot-info">
+                <span class="badge b-indigo">ACP 已回复 · 待验收</span>
+                <span><strong>${esc(wsName)}</strong> · <code class="mono">${esc(d.dispatched_session)}</code></span>
+                <span style="color:#3730a3;">${esc(d.execution.outcome_preview || '')}</span>
+              </div>
+              <div class="foot-actions">
+                <button class="btn btn-sm" onclick="toast('打开 ${esc(wsName)} 对话控制台继续追问 (${esc(d.dispatched_session)})')">继续对话 ↗</button>
+                <button class="btn btn-sm btn-emerald" onclick="openCompleteModal('${d.draft_id}')">验收完成 ✓</button>
+              </div>
+            </div>
+          `;
+        } else if (es === 'FAILED') {
+          footHtml = `
+            <div class="card-foot foot-failed">
+              <div class="foot-info">
+                <span class="badge b-rose">执行失败</span>
+                <span><strong>${esc(wsName)}</strong> · <code class="mono">${esc(d.dispatched_item)}</code></span>
+                <span style="color:#9f1239;">${esc(d.execution.last_error || '')}</span>
+              </div>
+              <div class="foot-actions">
+                <button class="btn btn-sm" onclick="toast('打开 ${esc(wsName)} 控制台排查错误')">查看控制台 ↗</button>
+                <button class="btn btn-sm btn-amber-soft" onclick="reopenDraft('${d.draft_id}')">退回重派 ↺</button>
+              </div>
+            </div>
+          `;
+        } else {
+          footHtml = `
+            <div class="card-foot foot-deleted">
+              <div class="foot-info">
+                <span class="badge b-amber">关联目标已删除 / 排队中</span>
+                <span><strong>${esc(wsName)}</strong></span>
+              </div>
+              <div class="foot-actions">
+                <button class="btn btn-sm btn-amber-soft" onclick="reopenDraft('${d.draft_id}')">退回待处理 ↺</button>
+                <button class="btn btn-sm btn-emerald" onclick="openCompleteModal('${d.draft_id}')">标为完成 ✓</button>
+              </div>
+            </div>
+          `;
+        }
+      } else if (d.status === 'COMPLETED') {
+        const modeLbl = d.completed_by === 'AUTO_ITEM_COMPLETED' ? '自动结单' : d.completed_by === 'MANUAL_REVIEW' ? '人工验收' : '手动完成';
+        footHtml = `
+          <div class="card-foot foot-done">
+            <div class="foot-info">
+              <span class="badge b-emerald">✓ ${modeLbl}</span>
+              ${d.dispatched_ws ? `<span>目标：<strong>${esc(WS_MAP[d.dispatched_ws] || d.dispatched_ws)}</strong></span>` : ''}
+              <span style="color:#065f46;">${esc(d.resolution_summary || '已完成')}</span>
+            </div>
+            <div class="foot-actions">
+              <button class="btn btn-sm" onclick="openDetail('${d.draft_id}')">详情</button>
+              ${d.dispatched_sha ? `<button class="btn btn-sm" onclick="toast('打开工作区交接目录 drafts/${d.draft_id}/DRAFT.md')">工作区文件 ↗</button>` : ''}
+              <button class="btn btn-sm" onclick="reopenDraft('${d.draft_id}')">重新打开 ↺</button>
+              <button class="btn btn-sm btn-rose-soft" onclick="deleteSingle('${d.draft_id}')">删除</button>
+            </div>
+          </div>
+        `;
+      } else if (d.status === 'KEPT') {
+        footHtml = `
+          <div class="card-foot">
+            <div class="foot-info">
+              <span style="color:var(--muted);">独立备忘（受终态清理保护，可勾选清单或直接标为完成）</span>
+            </div>
+            <div class="foot-actions">
+              <button class="btn btn-sm" onclick="openDetail('${d.draft_id}')">查看 / 勾选清单</button>
+              <button class="btn btn-sm btn-emerald" onclick="openCompleteModal('${d.draft_id}')">标为完成 ✓</button>
+              <button class="btn btn-sm btn-indigo-soft" onclick="openDispatchModal('${d.draft_id}')">转正式分派 →</button>
+              <button class="btn btn-sm" onclick="archiveSingle('${d.draft_id}')">归档</button>
+            </div>
+          </div>
+        `;
+      } else if (d.status === 'MERGED') {
+        footHtml = `
+          <div class="card-foot">
+            <div class="foot-info">
+              <span style="color:var(--muted);">已合并入 <code class="mono" style="color:var(--text);font-weight:700;">${esc(d.merged_into || '--')}</code>（属于可清理终态）</span>
+            </div>
+            <div class="foot-actions">
+              ${d.merged_into ? `<button class="btn btn-sm btn-indigo-soft" onclick="openDetail('${d.merged_into}')">查看合并后草案 →</button>` : ''}
+              <button class="btn btn-sm btn-rose-soft" onclick="deleteSingle('${d.draft_id}')">删除</button>
+            </div>
+          </div>
+        `;
+      } else if (d.status === 'ARCHIVED') {
+        footHtml = `
+          <div class="card-foot">
+            <div class="foot-info">
+              <span style="color:var(--muted);">已归档留存（属于可清理终态）</span>
+            </div>
+            <div class="foot-actions">
+              <button class="btn btn-sm" onclick="reopenDraft('${d.draft_id}')">撤回归档 ↺</button>
+              <button class="btn btn-sm btn-rose-soft" onclick="deleteSingle('${d.draft_id}')">删除</button>
+            </div>
+          </div>
+        `;
+      } else {
+        const wsName = WS_MAP[d.matched_ws] || '无匹配工作区';
+        footHtml = `
+          <div class="card-foot">
+            <div class="foot-info">
+              <span class="badge b-indigo">推荐：${esc(wsName)} ${d.match_conf ? `(${Math.round(d.match_conf*100)}%)` : ''}</span>
+              <span style="color:var(--muted);">${esc(d.match_reason || '')}</span>
+            </div>
+            <div class="foot-actions">
+              <button class="btn btn-sm" onclick="openDetail('${d.draft_id}')">查看 / 编辑</button>
+              <button class="btn btn-sm" onclick="openCompleteModal('${d.draft_id}')">完成 ✓</button>
+              <button class="btn btn-sm" onclick="keepSingle('${d.draft_id}')">保留备忘</button>
+              <button class="btn btn-sm btn-indigo" onclick="openDispatchModal('${d.draft_id}')">正式分派 →</button>
+            </div>
+          </div>
+        `;
+      }
+
+      return `
+        <div class="draft-card ${isSel ? 'selected' : ''} ${isAttn ? 'attention' : ''}">
+          <div class="card-head">
+            <div class="card-left">
+              <input type="checkbox" ${isSel ? 'checked' : ''} ${d.status==='DISPATCHED' ? 'title="推进中草案受保护"' : ''} onchange="toggleSelect('${d.draft_id}', this.checked)" style="margin-top:4px;" />
+              <div style="flex:1;min-width:0;">
+                <div class="badges">
+                  <code class="mono" style="font-size:11px;color:var(--muted);">${esc(d.draft_id)}</code>
+                  <span class="badge ${sm.cls}">${sm.label}</span>
+                  <span class="badge ${dm.cls}">${dm.label}</span>
+                  <span class="badge ${km.cls}">${km.label}</span>
+                  <span class="badge ${d.priority==='P0'||d.priority==='P1' ? 'b-rose' : 'b-slate'}">${esc(d.priority)}</span>
+                  <span class="badge">${esc(d.source)}</span>
+                  ${actChip}
+                </div>
+                <h4 class="card-title">${esc(d.title)}</h4>
+              </div>
+            </div>
+            <span style="font-size:11px;color:#94a3b8;flex-shrink:0;">更新于 ${daysAgoIso(d.updated_days_ago)}</span>
+          </div>
+          ${d.summary ? `<div class="summary-box">${esc(d.summary)}</div>` : ''}
+          <div class="raw-box"><strong style="color:#94a3b8;">原文：</strong>${esc(d.raw)}</div>
+          ${(d.tags||[]).length ? `<div class="tags-row">${d.tags.map(t => `<span class="tag">#${esc(t)}</span>`).join('')}</div>` : ''}
+          ${attsHtml}
+          ${footHtml}
+        </div>
+      `;
+    }
+
+    // ---------- Interactive Actions ----------
+    function simulateAutoComplete() {
+      const target = drafts.find(d => d.draft_id === 'DRF-20261208-B201' && d.status === 'DISPATCHED');
+      if (!target) {
+        toast('示例任务 ITEM-401 已完成，可点击「重置原型数据」再次体验');
+        return;
+      }
+      target.status = 'COMPLETED';
+      target.completed_by = 'AUTO_ITEM_COMPLETED';
+      target.completed_days_ago = 0;
+      target.updated_days_ago = 0;
+      target.resolution_summary = '关联 TaskItem ITEM-401 执行完成（100%），recompute_rollup_tx 自动刷新草案状态为已完成。';
+      target.action_items.forEach(a => a.done = true);
+      delete target.execution;
+      toast('⚡ ITEM-401 已完成 → 草案 DRF-20261208-B201 自动刷新为「已完成」');
+      activeTab = 'COMPLETED';
+      render();
+    }
+
+    function resetDemoData() {
+      drafts = initialDrafts();
+      selectedIds.clear();
+      activeTab = 'DISPATCHED';
+      execFilter = 'ALL';
+      onlyWithAtt = false;
+      render();
+      toast('已重置原型模拟数据');
+    }
+
+    function openCompleteModal(id) {
+      const d = drafts.find(x => x.draft_id === id);
+      if (!d) return;
+      completingId = id;
+      document.getElementById('comp-sub').textContent = `${d.draft_id} · ${d.title}`;
+      document.getElementById('comp-summary').value = d.execution?.outcome_preview || '';
+      const isAcpReview = d.status === 'DISPATCHED' && d.execution?.summary_state === 'AWAITING_REVIEW';
+      const optBox = document.getElementById('comp-acp-opt');
+      optBox.classList.toggle('hidden', !isAcpReview);
+      document.getElementById('comp-close-session').checked = isAcpReview && d.dispatched_session !== 'main';
+      openModal('complete-modal');
+    }
+
+    function confirmCompleteDraft() {
+      const d = drafts.find(x => x.draft_id === completingId);
+      if (!d) return;
+      const sum = document.getElementById('comp-summary').value.trim();
+      const closeSess = !document.getElementById('comp-acp-opt').classList.contains('hidden') && document.getElementById('comp-close-session').checked;
+      d.status = 'COMPLETED';
+      d.completed_by = d.dispatched_ws ? 'MANUAL_REVIEW' : 'MANUAL';
+      d.completed_days_ago = 0;
+      d.updated_days_ago = 0;
+      d.resolution_summary = sum || '人工确认已完成';
+      delete d.execution;
+      closeModal('complete-modal');
+      closeModal('detail-drawer');
+      toast(`已标为完成：${d.draft_id}${closeSess ? '（已同步结束关联 ACP 会话）' : ''}`);
+      render();
+    }
+
+    function reopenDraft(id) {
+      const d = drafts.find(x => x.draft_id === id);
+      if (!d) return;
+      d.status = 'TRIAGED';
+      d.updated_days_ago = 0;
+      delete d.execution;
+      delete d.completed_days_ago;
+      closeModal('detail-drawer');
+      toast(`已退回「待处理」：${d.draft_id}，可重新编辑或再次分派`);
+      render();
+    }
+
+    function keepSingle(id) {
+      const d = drafts.find(x => x.draft_id === id);
+      if (!d) return;
+      d.status = 'KEPT'; d.updated_days_ago = 0;
+      toast(`已保留为备忘：${d.draft_id}`);
+      render();
+    }
+    function archiveSingle(id) {
+      const d = drafts.find(x => x.draft_id === id);
+      if (!d) return;
+      d.status = 'ARCHIVED'; d.updated_days_ago = 0;
+      closeModal('detail-drawer');
+      toast(`已归档：${d.draft_id}（已纳入可清理终态）`);
+      render();
+    }
+    function deleteSingle(id) {
+      drafts = drafts.filter(x => x.draft_id !== id);
+      selectedIds.delete(id);
+      closeModal('detail-drawer');
+      toast(`已永久删除草案 ${id}（工作区已交接文件不受影响）`);
+      render();
+    }
+
+    function batchAction(act) {
+      const ids = [...selectedIds];
+      let done = 0, skipped = 0;
+      for (const id of ids) {
+        const d = drafts.find(x => x.draft_id === id);
+        if (!d) continue;
+        if (act === 'DELETE') {
+          if (d.status === 'DISPATCHED') { skipped++; continue; }
+          drafts = drafts.filter(x => x.draft_id !== id);
+          done++;
+        } else if (act === 'COMPLETE') {
+          if (d.status === 'MERGED') { skipped++; continue; }
+          d.status = 'COMPLETED'; d.completed_by = 'MANUAL'; d.completed_days_ago = 0; d.updated_days_ago = 0;
+          d.resolution_summary = d.resolution_summary || '批量标为已完成';
+          delete d.execution;
+          done++;
+        } else if (act === 'ARCHIVE') {
+          if (d.status === 'MERGED') { skipped++; continue; }
+          d.status = 'ARCHIVED'; d.updated_days_ago = 0;
+          delete d.execution;
+          done++;
+        }
+      }
+      selectedIds.clear();
+      toast(`批量操作完成：处理 ${done} 条${skipped ? `，跳过受保护记录 ${skipped} 条` : ''}`);
+      render();
+    }
+    function batchMerge() {
+      toast('已合并选中草案并自动触发整理（现有 v2.3 能力）');
+      selectedIds.clear();
+      render();
+    }
+
+    // ---------- Detail Drawer ----------
+    function openDetail(id) {
+      const d = drafts.find(x => x.draft_id === id);
+      if (!d) return;
+      activeDetailId = id;
+      document.getElementById('dd-meta').textContent = `${d.draft_id} · ${STATUS_META[d.status].label} · ${d.source}`;
+      document.getElementById('dd-title').textContent = d.title;
+
+      const execCard = d.status === 'DISPATCHED' ? `
+        <div class="notice-box info">
+          <div style="font-weight:700;margin-bottom:4px;">关联执行状态（实时同步）</div>
+          <div>目标工作区：<b>${esc(WS_MAP[d.dispatched_ws] || d.dispatched_ws)}</b> · 项 <code class="mono">${esc(d.dispatched_item || '--')}</code> · 会话 <code class="mono">${esc(d.dispatched_session || 'main')}</code></div>
+          <div style="margin-top:4px;">当前状态：<b>${esc(d.execution?.summary_state || '--')}</b> ${d.execution?.detail || d.execution?.outcome_preview || d.execution?.last_error || ''}</div>
+        </div>
+      ` : d.status === 'COMPLETED' ? `
+        <div class="notice-box">
+          <div style="font-weight:700;margin-bottom:4px;">已完成闭环</div>
+          <div>${esc(d.resolution_summary || '已完成')}</div>
+        </div>
+      ` : '';
+
+      const items = d.action_items || [];
+      const doneCnt = items.filter(x => x.done).length;
+      document.getElementById('dd-body').innerHTML = `
+        ${execCard}
+        <div>
+          <div style="font-weight:700;font-size:12px;margin-bottom:6px;">整理摘要</div>
+          <div class="summary-box">${esc(d.summary || '（无摘要）')}</div>
+        </div>
+        <div style="padding:12px;border:1px solid var(--border);border-radius:12px;background:#f8fafc;display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <span style="font-weight:700;font-size:12px;">可勾选行动项清单 (${doneCnt}/${items.length})</span>
+            <button class="btn btn-sm btn-indigo-soft" type="button" onclick="addActionItem('${d.draft_id}')">+ 添加行动项</button>
+          </div>
+          ${items.length ? items.map((it, i) => `
+            <label class="chk-row ${it.done ? 'done' : ''}" style="cursor:pointer;">
+              <input type="checkbox" ${it.done ? 'checked' : ''} onchange="toggleActionItem('${d.draft_id}', ${i}, this.checked)" />
+              <span style="flex:1;">${esc(it.text)}</span>
+            </label>
+          `).join('') : '<div style="color:var(--muted);font-size:12px;">暂无行动项</div>'}
+        </div>
+        <div>
+          <div style="font-weight:700;font-size:12px;margin-bottom:6px;">原始正文（只读留存）</div>
+          <div style="padding:10px 12px;border-radius:10px;background:#f8fafc;border:1px solid var(--border);white-space:pre-wrap;">${esc(d.raw)}</div>
+        </div>
+      `;
+
+      const foot = document.getElementById('dd-foot');
+      if (d.status === 'DISPATCHED') {
+        foot.innerHTML = `
+          <div style="display:flex;gap:8px;">
+            <button class="btn btn-amber-soft" onclick="reopenDraft('${d.draft_id}')">退回待处理 ↺</button>
+            <button class="btn" onclick="archiveSingle('${d.draft_id}')">归档</button>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <button class="btn" onclick="toast('直达交互控制台 (${esc(d.dispatched_session || 'main')})')">进入控制台 ↗</button>
+            <button class="btn btn-emerald" onclick="openCompleteModal('${d.draft_id}')">验收完成 ✓</button>
+          </div>
+        `;
+      } else if (d.status === 'COMPLETED') {
+        foot.innerHTML = `
+          <div style="display:flex;gap:8px;">
+            <button class="btn" onclick="reopenDraft('${d.draft_id}')">重新打开 ↺</button>
+            <button class="btn btn-rose-soft" onclick="deleteSingle('${d.draft_id}')">删除</button>
+          </div>
+          <button class="btn btn-dark" onclick="closeModal('detail-drawer')">关闭</button>
+        `;
+      } else {
+        foot.innerHTML = `
+          <div style="display:flex;gap:8px;">
+            <button class="btn" onclick="archiveSingle('${d.draft_id}')">归档</button>
+            <button class="btn btn-rose-soft" onclick="deleteSingle('${d.draft_id}')">删除</button>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <button class="btn btn-emerald" onclick="openCompleteModal('${d.draft_id}')">标为完成 ✓</button>
+            <button class="btn btn-indigo" onclick="openDispatchModal('${d.draft_id}')">正式分派 →</button>
+          </div>
+        `;
+      }
+      openModal('detail-drawer');
+    }
+
+    function toggleActionItem(draftId, idx, checked) {
+      const d = drafts.find(x => x.draft_id === draftId);
+      if (!d || !d.action_items[idx]) return;
+      d.action_items[idx].done = checked;
+      openDetail(draftId);
+      render();
+    }
+    function addActionItem(draftId) {
+      const d = drafts.find(x => x.draft_id === draftId);
+      if (!d) return;
+      const txt = prompt('输入新的行动项内容：');
+      if (!txt || !txt.trim()) return;
+      d.action_items.push({ text: txt.trim(), done: false });
+      openDetail(draftId);
+      render();
+    }
+
+    // ---------- Dispatch Modal ----------
+    function openDispatchModal(id) {
+      const d = drafts.find(x => x.draft_id === id);
+      if (!d) return;
+      dispatchingId = id;
+      document.getElementById('disp-sub').textContent = `${d.draft_id} · ${d.title}`;
+      if (d.matched_ws) document.getElementById('disp-ws').value = d.matched_ws;
+      document.getElementById('disp-mode').value = lastDispatchMode;
+      updateDispatchHint();
+      openModal('dispatch-modal');
+    }
+    function updateDispatchHint() {
+      const mode = document.getElementById('disp-mode').value;
+      const box = document.getElementById('disp-mode-hint');
+      if (mode === 'NEW_WORKSPACE_PREFILL') {
+        box.innerHTML = '<strong>v2.4 新闭环：</strong>将打开新建工作区弹窗并透传 <code>source_draft_id</code>；新工作区创建成功后自动交接 <code>DRAFT.md</code> 与全部附件，并回写本草案为「推进中」，随工作区完成自动结单。';
+      } else if (mode === 'ACP_TURN') {
+        box.innerHTML = '将投递至目标工作区独立会话 <code>draft-*</code>；单轮回复结束后显示「ACP 已回复 · 待验收」，确认验收或结束会话后自动结单。';
+      } else {
+        box.innerHTML = '在目标工作区创建 L2 WorkTask + L3 TaskItem；执行过程中实时同步进度与告警，任务项完成后自动刷新草案为「已完成」。';
+      }
+    }
+    function confirmDispatch() {
+      const d = drafts.find(x => x.draft_id === dispatchingId);
+      if (!d) return;
+      const ws = document.getElementById('disp-ws').value;
+      const mode = document.getElementById('disp-mode').value;
+      lastDispatchMode = mode;
+      d.status = 'DISPATCHED';
+      d.dispatched_ws = ws;
+      d.dispatched_mode = mode;
+      d.dispatched_task = 'TASK-' + Math.floor(920 + Math.random() * 70);
+      d.dispatched_item = 'ITEM-' + Math.floor(600 + Math.random() * 90);
+      d.dispatched_session = mode === 'ACP_TURN' ? 'draft-' + d.draft_id.slice(-4).toLowerCase() : 'main';
+      d.dispatched_sha = 'a7c91e4';
+      d.updated_days_ago = 0;
+      (d.attachments || []).forEach(a => a.handover = 'HANDED_OVER');
+      d.execution = { summary_state: 'RUNNING', progress_pct: 15, detail: '刚派发至节点，正在启动执行...' };
+      closeModal('dispatch-modal');
+      closeModal('detail-drawer');
+      activeTab = 'DISPATCHED';
+      render();
+      toast(`正式分派成功 → ${WS_MAP[ws]}（后续执行完成将自动刷新草案状态）`);
+    }
+
+    // ---------- Quick Capture ----------
+    function openQuickCapture() {
+      document.getElementById('qc-text').value = '';
+      openModal('qc-modal');
+      setTimeout(() => document.getElementById('qc-text').focus(), 40);
+    }
+    function submitQuickCapture() {
+      const raw = document.getElementById('qc-text').value.trim();
+      if (!raw) { toast('请输入正文内容', true); return; }
+      const id = 'DRF-20261208-' + Math.random().toString(36).slice(2, 6).toUpperCase();
+      drafts.unshift({
+        draft_id: id, status: 'TRIAGED',
+        domain: document.getElementById('qc-domain').value,
+        kind: document.getElementById('qc-kind').value,
+        priority: 'P2', source: '随手记',
+        title: raw.slice(0, 36), summary: raw, raw,
+        tags: ['新录入'], matched_ws: 'WS-TF', match_conf: 0.8, match_reason: '自动规则匹配',
+        action_items: [{ text: '核对草案详情并按需分派', done: false }],
+        attachments: document.getElementById('qc-with-att').checked ? [{ name: 'pasted-screenshot.png', size_kb: 280, handover: 'CONTROL_LOCAL' }] : [],
+        created_days_ago: 0, updated_days_ago: 0,
+      });
+      closeModal('qc-modal');
+      activeTab = 'PENDING';
+      render();
+      toast(`已保存并整理：${id}`);
+    }
+
+    // ---------- Cleanup Terminal Drafts Modal ----------
+    function openCleanupModal(tab = 'now') {
+      switchCleanupTab(tab);
+      recalcCleanupPreview();
+      openModal('cleanup-modal');
+    }
+    function switchCleanupTab(tab) {
+      document.getElementById('cm-tab-now').classList.toggle('active', tab === 'now');
+      document.getElementById('cm-tab-auto').classList.toggle('active', tab === 'auto');
+      document.getElementById('cm-pane-now').classList.toggle('hidden', tab !== 'now');
+      document.getElementById('cm-pane-auto').classList.toggle('hidden', tab !== 'auto');
+      document.getElementById('cm-foot-now').classList.toggle('hidden', tab !== 'now');
+      document.getElementById('cm-foot-auto').classList.toggle('hidden', tab !== 'auto');
+      document.getElementById('auto-enabled').checked = autoPolicy.enabled;
+      document.getElementById('auto-days').value = autoPolicy.days;
+      document.getElementById('auto-protect').checked = autoPolicy.protectFallback;
+      document.getElementById('auto-last-run').textContent = autoPolicy.lastRun;
+    }
+
+    function computeCleanupTargets() {
+      const statuses = new Set();
+      if (document.getElementById('cl-st-completed').checked) statuses.add('COMPLETED');
+      if (document.getElementById('cl-st-merged').checked) statuses.add('MERGED');
+      if (document.getElementById('cl-st-archived').checked) statuses.add('ARCHIVED');
+      const minDays = Number(document.getElementById('cl-days').value || 0);
+      const dom = document.getElementById('cl-domain').value;
+      const protectFallback = document.getElementById('cl-protect-fallback').checked;
+
+      const matched = [];
+      let skippedFallback = 0;
+      for (const d of drafts) {
+        if (!statuses.has(d.status)) continue;
+        if (dom !== 'ALL' && d.domain !== dom) continue;
+        const termDays = d.completed_days_ago != null ? d.completed_days_ago : d.updated_days_ago;
+        if (minDays > 0 && termDays < minDays) continue;
+        const hasFallback = (d.attachments || []).some(a => a.handover === 'RETAINED_FALLBACK');
+        if (protectFallback && hasFallback) { skippedFallback++; continue; }
+        matched.push(d);
+      }
+      return { matched, skippedFallback, protectFallback };
+    }
+
+    function recalcCleanupPreview() {
+      const { matched, skippedFallback, protectFallback } = computeCleanupTargets();
+      let cDone = 0, cMer = 0, cArc = 0, localAtts = 0, freedKb = 0;
+      for (const d of matched) {
+        if (d.status === 'COMPLETED') cDone++;
+        if (d.status === 'MERGED') cMer++;
+        if (d.status === 'ARCHIVED') cArc++;
+        for (const a of (d.attachments || [])) {
+          if (a.handover !== 'HANDED_OVER') {
+            localAtts++;
+            freedKb += a.size_kb || 0;
+          }
+        }
+      }
+      document.getElementById('cl-prev-total').textContent = matched.length;
+      document.getElementById('cl-prev-breakdown').textContent = `完成 ${cDone} · 合并 ${cMer} · 归档 ${cArc}`;
+      document.getElementById('cl-prev-atts').textContent = localAtts;
+      document.getElementById('cl-prev-skipped').textContent = skippedFallback > 0 ? `已跳过 ${skippedFallback} 条外部仓唯一附件` : '无跳过项';
+      document.getElementById('cl-prev-bytes').textContent = fmtSize(freedKb);
+
+      const notice = document.getElementById('cl-safety-notice');
+      if (!protectFallback && matched.some(d => (d.attachments||[]).some(a => a.handover==='RETAINED_FALLBACK'))) {
+        notice.className = 'notice-box warn';
+        notice.innerHTML = '<strong>⚠ 注意：</strong>已关闭外部仓唯一附件保护，本次清理将永久删除 <code>RETAINED_FALLBACK</code> 附件的唯一本地副本！工作区已交接文件仍不受影响。';
+      } else {
+        notice.className = 'notice-box';
+        notice.innerHTML = '<strong>安全红线保护生效：</strong> 待整理 / 待确认 / 推进中 / 备忘保留草案均不可被清理；已交接至工作区 Git 仓库的 <code>drafts/&lt;draft_id&gt;/</code> 文件完全不受影响。';
+      }
+
+      const listEl = document.getElementById('cl-sample-list');
+      listEl.innerHTML = matched.length ? matched.map(d => {
+        const sm = STATUS_META[d.status];
+        const kb = (d.attachments||[]).filter(a => a.handover!=='HANDED_OVER').reduce((s,a) => s + a.size_kb, 0);
+        return `
+          <div class="sample-row">
+            <div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1;">
+              <code class="mono" style="color:var(--muted);">${esc(d.draft_id)}</code>
+              <span class="badge ${sm.cls}">${sm.label}</span>
+              <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600;">${esc(d.title)}</span>
+            </div>
+            <span style="color:var(--muted);flex-shrink:0;">${Math.round(d.completed_days_ago ?? d.updated_days_ago)} 天前 · ${kb ? fmtSize(kb) : '无本地附件'}</span>
+          </div>
+        `;
+      }).join('') : '<div style="padding:18px;text-align:center;color:var(--muted);font-size:12px;">当前条件下无命中的终态草案</div>';
+
+      const btn = document.getElementById('cl-exec-btn');
+      btn.disabled = matched.length === 0;
+      btn.textContent = `确认永久清理 ${matched.length} 条终态草案`;
+    }
+
+    function executeCleanup() {
+      const { matched } = computeCleanupTargets();
+      if (!matched.length) return;
+      if (!confirm(`确认永久清理这 ${matched.length} 条终态草案吗？\n\n仅删除 Control 历史记录与本地残留附件，目标工作区已交接文件不受影响。`)) return;
+      const ids = new Set(matched.map(d => d.draft_id));
+      let freedKb = 0;
+      for (const d of matched) {
+        for (const a of (d.attachments||[])) {
+          if (a.handover !== 'HANDED_OVER') freedKb += a.size_kb || 0;
+        }
+      }
+      drafts = drafts.filter(d => !ids.has(d.draft_id));
+      matched.forEach(d => selectedIds.delete(d.draft_id));
+      closeModal('cleanup-modal');
+      render();
+      toast(`🧹 终态清理完成：共清理 ${matched.length} 条草案，释放 ${fmtSize(freedKb)} 本地空间`);
+    }
+
+    function saveAutoPolicy() {
+      autoPolicy.enabled = document.getElementById('auto-enabled').checked;
+      autoPolicy.days = Math.max(1, Math.min(365, Number(document.getElementById('auto-days').value || 30)));
+      autoPolicy.protectFallback = document.getElementById('auto-protect').checked;
+      autoPolicy.lastRun = autoPolicy.enabled ? `已启用：每 6 小时自动清理早于 ${autoPolicy.days} 天的终态草案` : '已关闭自动清理';
+      document.getElementById('auto-last-run').textContent = autoPolicy.lastRun;
+      toast('已保存自动清理策略');
+    }
+
+    function applyAutoPolicyToPreview() {
+      document.getElementById('cl-st-completed').checked = document.getElementById('auto-st-completed').checked;
+      document.getElementById('cl-st-merged').checked = document.getElementById('auto-st-merged').checked;
+      document.getElementById('cl-st-archived').checked = document.getElementById('auto-st-archived').checked;
+      document.getElementById('cl-protect-fallback').checked = document.getElementById('auto-protect').checked;
+      const d = Number(document.getElementById('auto-days').value || 30);
+      const sel = document.getElementById('cl-days');
+      sel.value = ['0','7','30','90'].includes(String(d)) ? String(d) : '30';
+      switchCleanupTab('now');
+      recalcCleanupPreview();
+    }
+
+    document.addEventListener('keydown', e => {
+      if (e.altKey && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        openQuickCapture();
+      }
+    });
+
+    render();
+  </script>
+</body>
+</html>

@@ -2048,6 +2048,8 @@ impl TaskFlowRepo {
             && matches!(action, WorkspaceAction::Start | WorkspaceAction::Resume)
         {
             self.recompute_rollup_tx(&mut tx, workspace_id).await?;
+        } else if final_target_status == WorkspaceStatus::Completed {
+            crate::drafts_repo::sync_dispatched_drafts_tx(&mut tx, workspace_id, &now).await?;
         }
 
         tx.commit().await.map_err(db_err)?;
@@ -2065,6 +2067,7 @@ impl TaskFlowRepo {
             status,
             WorkspaceStatus::Paused | WorkspaceStatus::Unbound | WorkspaceStatus::Completed
         );
+        let mut tx = self.begin_write().await?;
         let res = if reset_synced_digest {
             sqlx::query(
                 r#"
@@ -2077,7 +2080,7 @@ impl TaskFlowRepo {
             .bind(last_error)
             .bind(&now)
             .bind(workspace_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?
         } else {
@@ -2092,7 +2095,7 @@ impl TaskFlowRepo {
             .bind(last_error)
             .bind(&now)
             .bind(workspace_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?
         };
@@ -2102,6 +2105,10 @@ impl TaskFlowRepo {
                 "workspace {workspace_id} not found"
             )));
         }
+        if status == WorkspaceStatus::Completed {
+            crate::drafts_repo::sync_dispatched_drafts_tx(&mut tx, workspace_id, &now).await?;
+        }
+        tx.commit().await.map_err(db_err)?;
         self.get_workspace(workspace_id).await
     }
 
@@ -3711,6 +3718,8 @@ impl TaskFlowRepo {
                 }
             }
         }
+
+        crate::drafts_repo::sync_dispatched_drafts_tx(&mut *tx, workspace_id, &now).await?;
 
         Ok(())
     }

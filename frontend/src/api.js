@@ -760,6 +760,52 @@ export class TaskFlowApiClient {
     });
   }
 
+  completeDraft(draftId, payload = {}) {
+    return this._request(`/drafts/${encodeURIComponent(draftId)}/complete`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  reopenDraft(draftId, payload = {}) {
+    return this._request(`/drafts/${encodeURIComponent(draftId)}/reopen`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  batchDraftAction(payload) {
+    return this._request('/drafts/batch', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  previewDraftCleanup(payload) {
+    return this._request('/drafts/cleanup/preview', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  executeDraftCleanup(payload) {
+    return this._request('/drafts/cleanup', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  getDraftCleanupSettings() {
+    return this._request('/drafts/cleanup-settings');
+  }
+
+  updateDraftCleanupSettings(payload) {
+    return this._request('/drafts/cleanup-settings', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  }
+
   getDraftTriageSettings() {
     return this._request('/drafts/triage-settings');
   }

@@ -1249,3 +1249,598 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     shutdown_app(agent_h).await;
     shutdown_app(ctrl_h).await;
 }
+
+#[tokio::test]
+async fn e2e_v24_draft_lifecycle_sync_prefill_batch_and_terminal_cleanup() {
+    use taskflow_proto::{
+        BatchDraftActionRequest, BatchDraftActionResponse, CompleteDraftRequest,
+        CreateTaskItemRequest, CreateWorkTaskRequest, DraftBatchAction,
+        DraftCleanupPreviewResponse, DraftCleanupRequest, DraftCleanupResponse,
+        DraftCleanupSettings, DraftListResponse, DraftStatus, ExecutionDriverMode,
+        PatchDraftRequest, TaskItem, TaskItemAction, TaskItemActionRequest,
+        UpdateDraftCleanupSettingsRequest, WorkTask, Workspace,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ctrl_root = tmp.path().join("control");
+    let node_ws = tmp.path().join("node-ws");
+    let node_scratch = tmp.path().join("node-scratch");
+    let adm = "adm-v24";
+    let cls = "cls-v24";
+
+    let (ctrl_h, ctrl_url) = start_control(&ctrl_root, Some(adm), Some(cls)).await;
+    let (agent_h, _) = start_agent(
+        "node-v24",
+        &node_ws,
+        &node_scratch,
+        &ctrl_url,
+        Some(cls),
+        "",
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_for_node(&client, &ctrl_url, adm, "node-v24").await;
+
+    // 1. Create target workspace
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: Some("ws-v24".into()),
+            name: "v24-target".into(),
+            owner_group: "core".into(),
+            common_goal: "verify draft v2.4".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec!["v24".into()],
+            assigned_node_id: None,
+            work_dir: Some("ws-v24".into()),
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ord1: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-v24".into()),
+            mode: MigrationMode::ColdTakeover,
+            operator: "e2e".into(),
+            reason: "bind ws-v24".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord1.order_id).await;
+
+    // 2. Create Draft A with checklist -> dispatch WORK_TASK -> verify DRAFT.md checkboxes -> skip item -> auto-COMPLETED
+    let draft_a: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "@工作 v24 校验自动完成与清单同步".into(),
+            auto_triage: Some(true),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let draft_a: DraftEntry = client
+        .patch(format!("{ctrl_url}/api/v1/drafts/{}", draft_a.draft_id))
+        .bearer_auth(adm)
+        .json(&PatchDraftRequest {
+            action_items: Some(vec!["第一步已完成".into(), "第二步待办".into()]),
+            action_items_done: Some(vec![true, false]),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(draft_a.action_items_done, vec![true, false]);
+
+    let disp_a: DispatchDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/dispatch",
+            draft_a.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&DispatchDraftRequest {
+            workspace_id: ws.workspace_id.clone(),
+            mode: DraftDispatchMode::WorkTask,
+            existing_task_id: None,
+            task_name: Some("v24 自动结单验证".into()),
+            agent_profile: None,
+            session_target: None,
+            trigger_immediately: Some(false),
+            handover_attachments: Some(true),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let item_id = disp_a.created_item_id.clone().unwrap();
+    assert_eq!(
+        disp_a.draft.dispatched_mode,
+        Some(DraftDispatchMode::WorkTask)
+    );
+    let draft_md_path = node_ws
+        .join("workspaces")
+        .join(&ws.workspace_id)
+        .join("drafts")
+        .join(&draft_a.draft_id)
+        .join("DRAFT.md");
+    let draft_md_content = std::fs::read_to_string(&draft_md_path).unwrap();
+    assert!(draft_md_content.contains("- [x] 第一步已完成"));
+    assert!(draft_md_content.contains("- [ ] 第二步待办"));
+
+    // Skip the task item -> draft A auto-transitions to COMPLETED
+    client
+        .post(format!("{ctrl_url}/api/v1/items/{item_id}/actions"))
+        .bearer_auth(adm)
+        .json(&TaskItemActionRequest {
+            action: TaskItemAction::Skip,
+            reason: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let draft_a_done: DraftEntry = client
+        .get(format!("{ctrl_url}/api/v1/drafts/{}", draft_a.draft_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(draft_a_done.status, DraftStatus::Completed);
+    assert_eq!(
+        draft_a_done.completed_by.as_deref(),
+        Some("AUTO_ITEM_SKIPPED")
+    );
+
+    // 3. NEW_WORKSPACE_PREFILL dispatch handover + workspace completion auto-completes draft B
+    let draft_b: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "新建工作区闭环验证".into(),
+            auto_triage: Some(true),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws2: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: Some("ws-v24-prefill".into()),
+            name: "v24-prefill".into(),
+            owner_group: "core".into(),
+            common_goal: "prefill goal".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some("ws-v24-prefill".into()),
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ord2: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws2.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-v24".into()),
+            mode: MigrationMode::ColdTakeover,
+            operator: "e2e".into(),
+            reason: "bind ws2".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord2.order_id).await;
+    let disp_b: DispatchDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/dispatch",
+            draft_b.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&DispatchDraftRequest {
+            workspace_id: ws2.workspace_id.clone(),
+            mode: DraftDispatchMode::NewWorkspacePrefill,
+            existing_task_id: None,
+            task_name: None,
+            agent_profile: None,
+            session_target: None,
+            trigger_immediately: None,
+            handover_attachments: Some(true),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(disp_b.draft.status, DraftStatus::Dispatched);
+    assert_eq!(
+        disp_b.draft.dispatched_mode,
+        Some(DraftDispatchMode::NewWorkspacePrefill)
+    );
+    assert!(disp_b.created_task_id.is_none());
+    // Deleting a DISPATCHED draft directly must be rejected with 409 CONFLICT
+    let del_disp_resp = client
+        .delete(format!("{ctrl_url}/api/v1/drafts/{}", draft_b.draft_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_disp_resp.status(), reqwest::StatusCode::CONFLICT);
+
+    // Complete ws2 by finishing its work task -> workspace rolls up to COMPLETED -> draft_b auto-completes!
+    let wt2: WorkTask = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks",
+            ws2.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateWorkTaskRequest {
+            task_id: None,
+            seq_order: None,
+            name: "ws2 交付任务".into(),
+            goal_description: "goal".into(),
+            priority: TaskPriority::P2,
+            task_params: serde_json::json!({}),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let it2: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws2.workspace_id, wt2.task_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: None,
+            name: "step".into(),
+            depends_on: vec![],
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::StructuredIpc,
+            driver_config: None,
+            exec_command: "echo ok".into(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    client
+        .post(format!("{ctrl_url}/api/v1/items/{}/actions", it2.item_id))
+        .bearer_auth(adm)
+        .json(&TaskItemActionRequest {
+            action: TaskItemAction::Skip,
+            reason: Some("done".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let draft_b_done: DraftEntry = client
+        .get(format!("{ctrl_url}/api/v1/drafts/{}", draft_b.draft_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(draft_b_done.status, DraftStatus::Completed);
+    assert_eq!(
+        draft_b_done.completed_by.as_deref(),
+        Some("AUTO_WORKSPACE_COMPLETED")
+    );
+
+    // 4. Create KEPT draft C + ARCHIVED draft D with local attachment, test manual complete, batch, cleanup preview & execute
+    let draft_c: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "@生活 长期保留备忘".into(),
+            auto_triage: Some(true),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    client
+        .post(format!("{ctrl_url}/api/v1/drafts/batch"))
+        .bearer_auth(adm)
+        .json(&BatchDraftActionRequest {
+            draft_ids: vec![draft_c.draft_id.clone()],
+            action: DraftBatchAction::Keep,
+            resolution_summary: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // Draft D with local attachment -> manually complete -> then cleanup
+    let boundary = "----V24CleanupBoundary";
+    let mut mp_body = Vec::new();
+    mp_body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"raw_content\"\r\n\r\n带本地附件待清理草案\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"local.txt\"\r\nContent-Type: text/plain\r\n\r\nhello-local-attachment\r\n--{boundary}--\r\n"
+        )
+        .as_bytes(),
+    );
+    let draft_d: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(mp_body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let local_att_dir = ctrl_root.join("draft-attachments").join(&draft_d.draft_id);
+    assert!(local_att_dir.exists());
+
+    let draft_d_done: DraftEntry = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/complete",
+            draft_d.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&CompleteDraftRequest {
+            resolution_summary: Some("人工结单".into()),
+            complete_acp_session: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(draft_d_done.status, DraftStatus::Completed);
+
+    // Reject empty statuses and non-terminal status in cleanup preview
+    let empty_resp = client
+        .post(format!("{ctrl_url}/api/v1/drafts/cleanup/preview"))
+        .bearer_auth(adm)
+        .json(&DraftCleanupRequest {
+            statuses: vec![],
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let bad_resp = client
+        .post(format!("{ctrl_url}/api/v1/drafts/cleanup/preview"))
+        .bearer_auth(adm)
+        .json(&DraftCleanupRequest {
+            statuses: vec![DraftStatus::Kept],
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Preview & execute terminal cleanup for COMPLETED
+    let preview: DraftCleanupPreviewResponse = client
+        .post(format!("{ctrl_url}/api/v1/drafts/cleanup/preview"))
+        .bearer_auth(adm)
+        .json(&DraftCleanupRequest {
+            statuses: vec![DraftStatus::Completed],
+            older_than_days: None,
+            domain: None,
+            preserve_retained_fallback_attachments: Some(true),
+            draft_ids: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(preview.matched_count, 3);
+    assert_eq!(preview.local_attachments_count, 1);
+
+    let cleanup_res: DraftCleanupResponse = client
+        .post(format!("{ctrl_url}/api/v1/drafts/cleanup"))
+        .bearer_auth(adm)
+        .json(&DraftCleanupRequest {
+            statuses: vec![DraftStatus::Completed],
+            older_than_days: None,
+            domain: None,
+            preserve_retained_fallback_attachments: Some(true),
+            draft_ids: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cleanup_res.deleted_count, 3);
+    assert_eq!(cleanup_res.freed_attachments, 1);
+    assert!(cleanup_res.freed_bytes > 0);
+    // Physical Control-local attachment directory is cleaned up!
+    assert!(!local_att_dir.exists());
+    // Handed-over workspace Git file DRAFT.md is COMPLETELY UNTOUCHED!
+    assert!(draft_md_path.is_file());
+    // KEPT draft C is STILL ALIVE!
+    let list_all: DraftListResponse = client
+        .get(format!("{ctrl_url}/api/v1/drafts?status=ALL"))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_all.counts.kept, 1);
+    assert_eq!(list_all.counts.completed, 0);
+
+    // Cleanup settings HTTP roundtrip
+    let saved_cfg: DraftCleanupSettings = client
+        .put(format!("{ctrl_url}/api/v1/drafts/cleanup-settings"))
+        .bearer_auth(adm)
+        .json(&UpdateDraftCleanupSettingsRequest {
+            enabled: true,
+            statuses: vec![DraftStatus::Completed, DraftStatus::Archived],
+            retention_days: Some(45),
+            preserve_retained_fallback_attachments: Some(true),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(saved_cfg.enabled);
+    assert_eq!(saved_cfg.retention_days, 45);
+
+    // Batch delete KEPT draft C succeeds
+    let batch_del: BatchDraftActionResponse = client
+        .post(format!("{ctrl_url}/api/v1/drafts/batch"))
+        .bearer_auth(adm)
+        .json(&BatchDraftActionRequest {
+            draft_ids: vec![draft_c.draft_id.clone()],
+            action: DraftBatchAction::Delete,
+            resolution_summary: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(batch_del.succeeded_ids, vec![draft_c.draft_id]);
+
+    shutdown_app(agent_h).await;
+    shutdown_app(ctrl_h).await;
+}

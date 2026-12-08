@@ -225,6 +225,7 @@ impl ModuleFactory for ControlHttpFactory {
             git_handle: None,
             server_task: None,
             update_timer: None,
+            draft_cleanup_timer: None,
         }))
     }
 }
@@ -239,6 +240,7 @@ pub struct ControlHttpModule {
     git_handle: Option<ServiceHandle<BuiltinGitService>>,
     server_task: Option<TaskHandle>,
     update_timer: Option<TimerHandle>,
+    draft_cleanup_timer: Option<TimerHandle>,
 }
 
 fn io_err(e: std::io::Error) -> FrameworkError {
@@ -293,6 +295,10 @@ impl Lifecycle for ControlHttpModule {
             timer.cancel();
             timer.wait().await;
         }
+        if let Some(timer) = self.draft_cleanup_timer.take() {
+            timer.cancel();
+            timer.wait().await;
+        }
         if let Some(task) = &self.server_task {
             let _ = task.wait_finished().await;
         }
@@ -303,6 +309,7 @@ impl Lifecycle for ControlHttpModule {
         self.socket.take();
         self.server_task.take();
         self.update_timer.take();
+        self.draft_cleanup_timer.take();
         self.repo_handle.take();
         self.git_handle.take();
         Ok(())
@@ -359,6 +366,8 @@ impl Module for ControlHttpModule {
             tracing::warn!(error = %err, "failed to reset stale running draft triages on startup");
         }
 
+        let cleanup_dir = draft_attachments_dir.clone();
+        let repo_cleanup = repo_handle.clone();
         let state = HttpState {
             repo_handle: repo_handle.clone(),
             git_handle,
@@ -434,6 +443,24 @@ impl Module for ControlHttpModule {
                 }),
             )?);
         }
+        self.draft_cleanup_timer = Some(ctx.tasks.interval(
+            IntervalSpec {
+                period: Duration::from_secs(1800),
+                policy: TickPolicy::SkipIfRunning,
+            },
+            Arc::new(move |_| {
+                let repo_cleanup = repo_cleanup.clone();
+                let cleanup_dir = cleanup_dir.clone();
+                Box::pin(async move {
+                    crate::draft_http::run_scheduled_draft_cleanup_once(
+                        &repo_cleanup,
+                        &cleanup_dir,
+                    )
+                    .await;
+                    Ok(())
+                })
+            }),
+        )?);
         Ok(())
     }
 }

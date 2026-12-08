@@ -1,5 +1,6 @@
 /**
- * TaskFlow v2.3 — Draft Inbox, Automatic Triage, Merge, Dispatch Handover & Webhook UI Module.
+ * TaskFlow v2.4 — Draft Inbox, Lifecycle Sync, Interactive Checklist, Dispatch Handover,
+ * Terminal Draft Cleanup (Dry-Run + Policy) & Webhook UI Module.
  */
 
 const DOMAIN_META = {
@@ -19,10 +20,31 @@ const KIND_META = {
 const STATUS_META = {
   CAPTURED: { label: '待整理', cls: 'bg-amber-50 text-amber-700 border-amber-200' },
   TRIAGED: { label: '已整理待确认', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
-  DISPATCHED: { label: '已分派推进', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+  DISPATCHED: { label: '推进中', cls: 'bg-teal-50 text-teal-700 border-teal-200' },
+  COMPLETED: { label: '已完成', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
   KEPT: { label: '备忘保留', cls: 'bg-cyan-50 text-cyan-700 border-cyan-200' },
   MERGED: { label: '已合并溯源', cls: 'bg-slate-100 text-slate-600 border-slate-200' },
   ARCHIVED: { label: '已归档', cls: 'bg-slate-100 text-slate-500 border-slate-200' },
+};
+
+const EXEC_STATE_META = {
+  RUNNING: { label: '运行中', cls: 'bg-teal-50 text-teal-700 border-teal-200', dot: 'bg-teal-500 animate-pulse' },
+  AWAITING_INPUT: { label: '待人工审批', cls: 'bg-violet-50 text-violet-700 border-violet-300', dot: 'bg-violet-600 animate-pulse' },
+  AWAITING_REVIEW: { label: 'ACP 已回复 · 待验收', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200', dot: 'bg-indigo-500' },
+  FAILED: { label: '执行失败', cls: 'bg-rose-50 text-rose-700 border-rose-200', dot: 'bg-rose-500' },
+  PAUSED: { label: '已暂停', cls: 'bg-amber-50 text-amber-700 border-amber-200', dot: 'bg-amber-500' },
+  QUEUED: { label: '排队等待', cls: 'bg-slate-100 text-slate-700 border-slate-200', dot: 'bg-slate-400' },
+  COMPLETED: { label: '目标已完成', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200', dot: 'bg-emerald-500' },
+  TARGET_DELETED: { label: '关联目标已删除', cls: 'bg-amber-50 text-amber-800 border-amber-300', dot: 'bg-amber-500' },
+};
+
+const COMPLETED_BY_LABELS = {
+  AUTO_ITEM_COMPLETED: '自动完成 · 任务项完成',
+  AUTO_ITEM_SKIPPED: '自动完成 · 任务项跳过',
+  AUTO_TASK_COMPLETED: '自动完成 · 工作任务完成',
+  AUTO_WORKSPACE_COMPLETED: '自动完成 · 工作区完成',
+  MANUAL_REVIEW: '人工验收完成',
+  MANUAL: '手动标为完成',
 };
 
 const SOURCE_LABELS = {
@@ -33,6 +55,37 @@ const SOURCE_LABELS = {
   MERGE: '多条合并',
 };
 
+const DISPATCH_PREF_KEY = 'taskflow.draft.dispatch.prefs.v1';
+
+function readDispatchPrefs() {
+  try {
+    const raw = localStorage.getItem(DISPATCH_PREF_KEY);
+    if (!raw) return {};
+    const obj = JSON.parse(raw);
+    return obj && typeof obj === 'object' ? obj : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function writeDispatchPrefs(patch) {
+  try {
+    const cur = readDispatchPrefs();
+    localStorage.setItem(DISPATCH_PREF_KEY, JSON.stringify({ ...cur, ...patch }));
+  } catch (_) {}
+}
+
+function fmtBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function fmtShortTime(ts) {
+  return String(ts || '').replace('T', ' ').slice(0, 16);
+}
+
 export function initDraftsModule(ctx) {
   const {
     api,
@@ -41,26 +94,59 @@ export function initDraftsModule(ctx) {
     toast,
     openModal,
     closeModal,
+    openConfirm,
     copyTextWithFallback,
     refreshData,
     openWorkspaceFiles,
+    openLiveConsole,
     openCreateWorkspacePrefill,
   } = ctx;
 
   const ds = {
     subTab: 'PENDING',
+    execState: 'ALL',
     domain: 'ALL',
     kind: 'ALL',
     workspace: 'ALL',
+    sortBy: 'updated_desc',
+    hasAttachments: false,
     search: '',
+    pageLimit: 50,
+    exhausted: false,
     entries: [],
-    counts: { pending: 0, dispatched: 0, kept: 0, merged: 0, all: 0, with_attachments: 0, life_personal: 0 },
+    counts: {
+      pending: 0,
+      dispatched: 0,
+      dispatched_attention: 0,
+      completed: 0,
+      kept: 0,
+      merged: 0,
+      archived: 0,
+      cleanable_terminal: 0,
+      all: 0,
+      with_attachments: 0,
+      life_personal: 0,
+    },
     selectedIds: new Set(),
     mergeTargetIds: [],
     activeDraft: null,
     detailTab: 'organized',
     dispatchDraft: null,
     dispatchTasks: [],
+    completeDraft: null,
+    cleanupTab: 'manual',
+    cleanupForm: {
+      statuses: ['COMPLETED', 'MERGED', 'ARCHIVED'],
+      olderThanDays: 30,
+      domain: 'ALL',
+      preserveRetained: true,
+    },
+    cleanupPreview: null,
+    cleanupPreviewLoading: false,
+    cleanupArmed: false,
+    cleanupSamplesExpanded: false,
+    cleanupPreviewTimer: null,
+    cleanupSettings: null,
     triageSettings: null,
     ingestTokens: [],
     latestPlaintextToken: null,
@@ -86,13 +172,18 @@ export function initDraftsModule(ctx) {
       ds.latestPlaintextToken = null;
     } else if (id === 'draft-merge-modal') {
       ds.mergeTargetIds = [];
+    } else if (id === 'draft-complete-modal') {
+      ds.completeDraft = null;
+    } else if (id === 'draft-cleanup-modal') {
+      clearTimeout(ds.cleanupPreviewTimer);
+      ds.cleanupArmed = false;
     }
   }
 
   function pruneSelectedIds() {
     const eligible = new Set(
       (ds.entries || [])
-        .filter(d => d.status !== 'DISPATCHED' && d.status !== 'MERGED')
+        .filter(d => d.status !== 'DISPATCHED')
         .map(d => d.draft_id)
     );
     for (const id of Array.from(ds.selectedIds)) {
@@ -104,13 +195,47 @@ export function initDraftsModule(ctx) {
     return state.allWorkspaces?.length ? state.allWorkspaces : state.workspaces || [];
   }
 
+  function buildListQuery() {
+    return {
+      status: ds.subTab,
+      exec_state: ds.subTab === 'DISPATCHED' && ds.execState !== 'ALL' ? ds.execState : undefined,
+      domain: ds.domain !== 'ALL' ? ds.domain : undefined,
+      kind: ds.kind !== 'ALL' ? ds.kind : undefined,
+      matched_workspace_id: ds.workspace !== 'ALL' ? ds.workspace : undefined,
+      has_attachments: ds.hasAttachments ? 'true' : undefined,
+      sort_by: ds.sortBy || 'updated_desc',
+      q: ds.search.trim() || undefined,
+      limit: ds.pageLimit,
+    };
+  }
+
   function updateBadges() {
     const pending = Number(ds.counts?.pending || 0);
+    const attention = Number(ds.counts?.dispatched_attention || 0);
     const navBadge = document.getElementById('nav-drafts-badge');
     if (navBadge) {
-      navBadge.textContent = String(pending);
-      navBadge.classList.toggle('hidden', pending === 0);
+      const totalBadge = pending + attention;
+      navBadge.textContent = String(totalBadge);
+      navBadge.classList.toggle('hidden', totalBadge === 0);
+      navBadge.title = attention > 0 ? `待处理 ${pending}，推进中需关注 ${attention}` : `待处理 ${pending}`;
     }
+    const cleanable = Number(ds.counts?.cleanable_terminal || 0);
+    const cleanBadge = document.getElementById('draft-cleanup-badge');
+    const cleanBtn = document.getElementById('open-draft-cleanup-btn');
+    if (cleanBadge) {
+      cleanBadge.textContent = String(cleanable);
+      cleanBadge.className = `badge-mono px-1.5 py-0 rounded-full text-[10px] ${
+        cleanable > 0 ? 'bg-rose-600 text-white' : 'bg-slate-200 text-slate-600'
+      }`;
+    }
+    if (cleanBtn) {
+      cleanBtn.className = `inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border font-semibold ${
+        cleanable > 0
+          ? 'border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
+          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+      }`;
+    }
+
     const mode = ds.triageSettings?.mode || 'RULES_ONLY';
     const modeLabelMap = {
       RULES_ONLY: '规则保底 (RULES_ONLY)',
@@ -126,15 +251,7 @@ export function initDraftsModule(ctx) {
   async function refreshDraftsBadge() {
     try {
       const onDraftsTab = state.activeTab === 'drafts';
-      const query = onDraftsTab
-        ? {
-            status: ds.subTab,
-            domain: ds.domain !== 'ALL' ? ds.domain : undefined,
-            kind: ds.kind !== 'ALL' ? ds.kind : undefined,
-            matched_workspace_id: ds.workspace !== 'ALL' ? ds.workspace : undefined,
-            q: ds.search.trim() || undefined,
-          }
-        : { limit: 1 };
+      const query = onDraftsTab ? buildListQuery() : { limit: 1 };
       const [resp, cfg] = await Promise.all([
         api.listDrafts(query),
         api.getDraftTriageSettings().catch(() => ds.triageSettings),
@@ -147,19 +264,27 @@ export function initDraftsModule(ctx) {
         pruneSelectedIds();
         renderInbox();
       }
+      // Keep open detail drawer synchronized if open (skip when user is actively typing inside it)
+      const detailDrawer = document.getElementById('draft-detail-drawer');
+      if (ds.activeDraft && detailDrawer && !detailDrawer.classList.contains('hidden')) {
+        const activeEl = document.activeElement;
+        const userEditing =
+          activeEl &&
+          detailDrawer.contains(activeEl) &&
+          ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName);
+        const fresh = ds.entries.find(x => x.draft_id === ds.activeDraft.draft_id);
+        if (!userEditing && fresh && fresh.updated_at !== ds.activeDraft.updated_at) {
+          ds.activeDraft = fresh;
+          renderDraftDetail();
+        }
+      }
     } catch (_) {}
   }
 
   async function loadDraftsView() {
     try {
       const [resp, cfg] = await Promise.all([
-        api.listDrafts({
-          status: ds.subTab,
-          domain: ds.domain !== 'ALL' ? ds.domain : undefined,
-          kind: ds.kind !== 'ALL' ? ds.kind : undefined,
-          matched_workspace_id: ds.workspace !== 'ALL' ? ds.workspace : undefined,
-          q: ds.search.trim() || undefined,
-        }),
+        api.listDrafts(buildListQuery()),
         api.getDraftTriageSettings().catch(() => ds.triageSettings),
       ]);
       ds.entries = resp.entries || [];
@@ -169,8 +294,102 @@ export function initDraftsModule(ctx) {
       updateBadges();
       renderInbox();
     } catch (err) {
-      toast(`加载临时草案失败: ${err.message}`, true);
+      toast(`加载草案失败: ${err.message}`, true);
     }
+  }
+
+  function renderDispatchedFooter(d, wsList) {
+    const ex = d.execution || {};
+    const wsName =
+      ex.workspace_name ||
+      wsList.find(w => w.workspace_id === d.dispatched_workspace_id)?.name ||
+      d.dispatched_workspace_id ||
+      '--';
+    const summaryState = ex.summary_state || 'QUEUED';
+    const em = EXEC_STATE_META[summaryState] || EXEC_STATE_META.QUEUED;
+    const pct =
+      ex.item_progress_pct != null
+        ? ex.item_progress_pct
+        : ex.task_progress_pct != null
+          ? ex.task_progress_pct
+          : null;
+    const wsId = d.dispatched_workspace_id || '';
+    const sessionKey = ex.session_key || d.dispatched_session_key || '';
+    const filePath = d.dispatched_commit_sha ? `drafts/${d.draft_id}/DRAFT.md` : '';
+
+    let bgCls = 'bg-teal-50/70 border-teal-200';
+    if (summaryState === 'AWAITING_INPUT') bgCls = 'bg-violet-50/80 border-violet-300';
+    else if (summaryState === 'FAILED') bgCls = 'bg-rose-50/80 border-rose-200';
+    else if (summaryState === 'TARGET_DELETED') bgCls = 'bg-amber-50/80 border-amber-300';
+    else if (summaryState === 'AWAITING_REVIEW') bgCls = 'bg-indigo-50/70 border-indigo-200';
+
+    let detailLine = '';
+    if (summaryState === 'RUNNING' && pct != null) {
+      detailLine = `
+        <div class="w-full flex items-center gap-2 mt-1">
+          <div class="flex-1 h-1.5 rounded-full bg-teal-200/70 overflow-hidden">
+            <div class="h-full rounded-full bg-teal-600 transition-all" style="width:${Math.max(4, Math.min(100, pct))}%"></div>
+          </div>
+          <span class="badge-mono text-[10.5px] font-bold text-teal-800">${pct}%</span>
+        </div>
+      `;
+    } else if (summaryState === 'AWAITING_REVIEW' && ex.outcome_preview) {
+      detailLine = `<div class="w-full mt-1 px-2.5 py-1.5 rounded-lg bg-white/90 border border-indigo-200 text-slate-700 text-[11px] line-clamp-2"><span class="font-semibold text-indigo-700">最新回复：</span>${esc(ex.outcome_preview)}</div>`;
+    } else if (summaryState === 'FAILED' && ex.last_error) {
+      detailLine = `<div class="w-full mt-1 px-2.5 py-1.5 rounded-lg bg-white/90 border border-rose-200 text-rose-800 text-[11px] line-clamp-2"><span class="font-semibold">失败原因：</span>${esc(ex.last_error)}</div>`;
+    } else if (summaryState === 'TARGET_DELETED') {
+      detailLine = `<div class="w-full mt-1 text-[11px] text-amber-800">原关联的工作区或任务已被删除，可退回待处理重新分派，或直接归档清理。</div>`;
+    }
+
+    let actionBtns = '';
+    if (summaryState === 'AWAITING_INPUT') {
+      actionBtns = `
+        <button type="button" data-draft-act="open-detail" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-violet-200 bg-white hover:bg-violet-100 text-violet-800 font-medium">查看详情</button>
+        ${wsId ? `<button type="button" data-draft-act="jump-console" data-ws-id="${esc(wsId)}" data-session-key="${esc(sessionKey)}" class="px-3 py-1 rounded-lg bg-violet-600 hover:bg-violet-700 text-white font-semibold shadow-sm">立即去响应 ↗</button>` : ''}
+      `;
+    } else if (summaryState === 'AWAITING_REVIEW') {
+      actionBtns = `
+        <button type="button" data-draft-act="open-detail" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-white hover:bg-indigo-100 text-indigo-800 font-medium">详情</button>
+        ${wsId ? `<button type="button" data-draft-act="jump-console" data-ws-id="${esc(wsId)}" data-session-key="${esc(sessionKey)}" class="px-2.5 py-1 rounded-lg border border-indigo-300 bg-white hover:bg-indigo-50 text-indigo-700 font-semibold">继续对话 ↗</button>` : ''}
+        <button type="button" data-draft-act="open-complete" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold">验收完成 ✓</button>
+      `;
+    } else if (summaryState === 'FAILED') {
+      actionBtns = `
+        ${wsId ? `<button type="button" data-draft-act="jump-console" data-ws-id="${esc(wsId)}" data-session-key="${esc(sessionKey)}" class="px-2.5 py-1 rounded-lg border border-rose-200 bg-white hover:bg-rose-100 text-rose-800 font-semibold">查看控制台 ↗</button>` : ''}
+        <button type="button" data-draft-act="reopen" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold">退回重派 ↺</button>
+      `;
+    } else if (summaryState === 'TARGET_DELETED') {
+      actionBtns = `
+        <button type="button" data-draft-act="archive" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 font-medium">归档</button>
+        <button type="button" data-draft-act="reopen" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold">退回重派 ↺</button>
+      `;
+    } else {
+      actionBtns = `
+        <button type="button" data-draft-act="open-detail" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-teal-200 bg-white hover:bg-teal-100 text-teal-800 font-medium">详情</button>
+        ${wsId && filePath ? `<button type="button" data-draft-act="jump-ws-files" data-ws-id="${esc(wsId)}" data-draft-id="${esc(d.draft_id)}" data-file-path="${esc(filePath)}" class="px-2.5 py-1 rounded-lg border border-teal-200 bg-white hover:bg-teal-50 text-teal-800 font-medium">查看文件</button>` : ''}
+        ${wsId ? `<button type="button" data-draft-act="jump-console" data-ws-id="${esc(wsId)}" data-session-key="${esc(sessionKey)}" class="px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-semibold">进入控制台 ↗</button>` : ''}
+        <button type="button" data-draft-act="open-complete" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-semibold">验收完成 ✓</button>
+      `;
+    }
+
+    return `
+      <div class="p-2.5 rounded-xl border ${bgCls} space-y-1">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+            <span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[10.5px] font-bold ${em.cls}">
+              <span class="w-1.5 h-1.5 rounded-full ${em.dot}"></span>
+              ${esc(em.label)}${pct != null && summaryState === 'RUNNING' ? ` · ${pct}%` : ''}
+            </span>
+            <span class="px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-700 font-semibold">→ ${esc(wsName)}</span>
+            ${d.dispatched_task_id ? `<code class="badge-mono px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px]">${esc(d.dispatched_task_id)}</code>` : ''}
+            ${sessionKey ? `<code class="badge-mono px-1.5 py-0.5 rounded bg-white border border-indigo-200 text-indigo-700 text-[10px]">session:${esc(sessionKey)}</code>` : ''}
+            ${d.dispatched_mode === 'NEW_WORKSPACE_PREFILL' ? `<span class="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] text-slate-600">新建工作区联动</span>` : ''}
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">${actionBtns}</div>
+        </div>
+        ${detailLine}
+      </div>
+    `;
   }
 
   function renderInbox() {
@@ -182,65 +401,136 @@ export function initDraftsModule(ctx) {
       if (ds.wsFilterSig !== sig) {
         ds.wsFilterSig = sig;
         wsFilter.innerHTML =
-          `<option value="ALL">全部匹配工作区</option>` +
+          `<option value="ALL">全部关联工作区</option>` +
           wsList.map(w => `<option value="${esc(w.workspace_id)}">${esc(w.name)}</option>`).join('') +
           `<option value="NONE">无匹配（备忘/生活）</option>`;
       }
       wsFilter.value = cur;
     }
 
+    const attBtn = document.getElementById('draft-filter-att-btn');
+    if (attBtn) {
+      attBtn.setAttribute('aria-pressed', ds.hasAttachments ? 'true' : 'false');
+      attBtn.className = ds.hasAttachments
+        ? 'px-2.5 py-1.5 rounded-lg border border-blue-400 bg-blue-50 text-blue-700 font-semibold'
+        : 'px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium';
+    }
+
     const c = ds.counts || {};
     const kpi = document.getElementById('draft-kpi-grid');
     if (kpi) {
+      const attn = Number(c.dispatched_attention || 0);
       kpi.innerHTML = `
-        <button type="button" data-draft-kpi="PENDING" class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm text-left hover:border-indigo-300 transition">
+        <button type="button" data-draft-kpi="PENDING" class="bg-white p-4 rounded-2xl border ${ds.subTab === 'PENDING' && !ds.hasAttachments ? 'border-indigo-400 ring-1 ring-indigo-100' : 'border-slate-200'} shadow-sm text-left hover:border-indigo-300 transition">
           <div class="text-xs text-slate-500 flex justify-between"><span>待整理 / 待确认</span><span>↗</span></div>
           <div class="text-2xl font-bold text-indigo-600 mt-1">${c.pending || 0}</div>
           <div class="text-[11px] text-slate-500 mt-1">等待核对并按需分派</div>
         </button>
-        <button type="button" data-draft-kpi="DISPATCHED" class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm text-left hover:border-emerald-300 transition">
-          <div class="text-xs text-slate-500 flex justify-between"><span>已正式分派推进</span><span>↗</span></div>
-          <div class="text-2xl font-bold text-emerald-600 mt-1">${c.dispatched || 0}</div>
-          <div class="text-[11px] text-slate-500 mt-1">已落地任务并交接附件</div>
+        <button type="button" data-draft-kpi="DISPATCHED" class="bg-white p-4 rounded-2xl border ${ds.subTab === 'DISPATCHED' ? 'border-teal-400 ring-1 ring-teal-100' : 'border-slate-200'} shadow-sm text-left hover:border-teal-300 transition">
+          <div class="text-xs text-slate-500 flex items-center justify-between gap-1">
+            <span>分派推进中</span>
+            ${attn > 0 ? `<span class="px-1.5 py-0.5 rounded-full bg-rose-100 text-rose-700 text-[10px] font-bold">${attn} 项需关注</span>` : '<span>↗</span>'}
+          </div>
+          <div class="text-2xl font-bold text-teal-600 mt-1">${c.dispatched || 0}</div>
+          <div class="text-[11px] text-slate-500 mt-1">实时联动工作区任务执行态</div>
         </button>
-        <button type="button" data-draft-kpi="ALL" class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm text-left hover:border-blue-300 transition">
-          <div class="text-xs text-slate-500 flex justify-between"><span>含附件草案数</span><span>📎</span></div>
+        <button type="button" data-draft-kpi="COMPLETED" class="bg-white p-4 rounded-2xl border ${ds.subTab === 'COMPLETED' ? 'border-emerald-400 ring-1 ring-emerald-100' : 'border-slate-200'} shadow-sm text-left hover:border-emerald-300 transition">
+          <div class="text-xs text-slate-500 flex justify-between"><span>已完成（终态可清理）</span><span>✓</span></div>
+          <div class="text-2xl font-bold text-emerald-600 mt-1">${c.completed || 0}</div>
+          <div class="text-[11px] text-slate-500 mt-1">含自动完成与人工验收结单</div>
+        </button>
+        <button type="button" data-draft-kpi="WITH_ATT" class="bg-white p-4 rounded-2xl border ${ds.hasAttachments ? 'border-blue-400 ring-1 ring-blue-100' : 'border-slate-200'} shadow-sm text-left hover:border-blue-300 transition">
+          <div class="text-xs text-slate-500 flex justify-between"><span>含附件草案</span><span>📎</span></div>
           <div class="text-2xl font-bold text-blue-600 mt-1">${c.with_attachments || 0}</div>
-          <div class="text-[11px] text-slate-500 mt-1">随手截图与日志文件</div>
-        </button>
-        <button type="button" data-draft-kpi="LIFE" class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm text-left hover:border-cyan-300 transition">
-          <div class="text-xs text-slate-500 flex justify-between"><span>生活 / 个人备忘</span><span>★</span></div>
-          <div class="text-2xl font-bold text-cyan-600 mt-1">${c.life_personal || 0}</div>
-          <div class="text-[11px] text-slate-500 mt-1">独立备忘或快捷指令</div>
+          <div class="text-[11px] text-slate-500 mt-1">${ds.hasAttachments ? '已开启含附件筛选（再次点击取消）' : '点击仅看带截图或日志的草案'}</div>
         </button>
       `;
     }
 
     const tabsEl = document.getElementById('draft-status-tabs');
     if (tabsEl) {
+      const attn = Number(c.dispatched_attention || 0);
       const tabs = [
-        ['PENDING', `待处理 (${c.pending || 0})`],
-        ['DISPATCHED', `已分派推进 (${c.dispatched || 0})`],
-        ['KEPT', `备忘 / 归档 (${c.kept || 0})`],
-        ['MERGED', `已合并 (${c.merged || 0})`],
-        ['ALL', `全部 (${c.all || 0})`],
+        ['PENDING', `待处理 (${c.pending || 0})`, 0],
+        ['DISPATCHED', `推进中 (${c.dispatched || 0})`, attn],
+        ['COMPLETED', `已完成 (${c.completed || 0})`, 0],
+        ['KEPT', `备忘 (${c.kept || 0})`, 0],
+        ['MERGED', `已合并 (${c.merged || 0})`, 0],
+        ['ARCHIVED', `已归档 (${c.archived || 0})`, 0],
+        ['ALL', `全部 (${c.all || 0})`, 0],
       ];
       tabsEl.innerHTML = tabs
         .map(
-          ([k, label]) =>
-            `<button type="button" data-draft-subtab="${k}" class="seg-pill ${ds.subTab === k ? 'active' : 'text-slate-600'} px-3 py-1 rounded-lg font-semibold">${esc(label)}</button>`
+          ([k, label, badge]) =>
+            `<button type="button" data-draft-subtab="${k}" class="seg-pill ${ds.subTab === k ? 'active' : 'text-slate-600'} px-2.5 py-1 rounded-lg font-semibold inline-flex items-center gap-1">${esc(label)}${badge > 0 ? `<span class="px-1.5 py-0 rounded-full bg-rose-600 text-white text-[10px] leading-4">${badge}</span>` : ''}</button>`
         )
         .join('');
     }
 
-    const selCount = ds.selectedIds.size;
+    const execBar = document.getElementById('draft-exec-subbar');
+    if (execBar) {
+      if (ds.subTab === 'DISPATCHED') {
+        execBar.classList.remove('hidden');
+        const items = [
+          ['ALL', '全部推进中'],
+          ['ATTENTION', '需关注（审批/失败/已删）'],
+          ['RUNNING', '运行中'],
+          ['AWAITING_INPUT', '待人工审批'],
+          ['AWAITING_REVIEW', 'ACP 待验收'],
+          ['FAILED', '执行失败'],
+          ['QUEUED', '排队中'],
+          ['TARGET_DELETED', '目标已删'],
+        ];
+        execBar.innerHTML =
+          `<span class="text-[11px] font-semibold text-slate-500 mr-1">执行态筛选：</span>` +
+          items
+            .map(
+              ([val, lbl]) => `<button type="button" data-draft-exec="${val}" class="px-2.5 py-1 rounded-full border text-[11px] font-medium ${
+                ds.execState === val
+                  ? 'border-indigo-500 bg-indigo-50 text-indigo-700 font-semibold'
+                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+              }">${esc(lbl)}</button>`
+            )
+            .join('');
+      } else {
+        execBar.classList.add('hidden');
+      }
+    }
+
+    const selEntries = Array.from(ds.selectedIds)
+      .map(id => ds.entries.find(x => x.draft_id === id))
+      .filter(Boolean);
+    const selCount = selEntries.length;
+    const mergeableCount = selEntries.filter(
+      x => x.status !== 'DISPATCHED' && x.status !== 'MERGED' && x.status !== 'COMPLETED'
+    ).length;
+    const completableCount = selEntries.filter(
+      x => x.status !== 'MERGED' && x.status !== 'COMPLETED'
+    ).length;
+    const retriageableCount = selEntries.filter(
+      x => x.status !== 'DISPATCHED' && x.status !== 'MERGED' && x.status !== 'COMPLETED'
+    ).length;
+    const keepableCount = selEntries.filter(
+      x => x.status !== 'DISPATCHED' && x.status !== 'MERGED' && x.status !== 'COMPLETED' && x.status !== 'KEPT'
+    ).length;
+    const archivableCount = selEntries.filter(x => x.status !== 'ARCHIVED').length;
     const batchBar = document.getElementById('draft-batch-bar');
     if (batchBar) {
       batchBar.classList.toggle('hidden', selCount === 0);
       const cntEl = document.getElementById('draft-batch-count');
       if (cntEl) cntEl.textContent = `已选 ${selCount} 条草案`;
-      const mergeBtn = document.getElementById('draft-batch-merge-btn');
-      if (mergeBtn) mergeBtn.disabled = selCount < 2;
+      const setDis = (id, dis) => {
+        const el = document.getElementById(id);
+        if (el) {
+          el.disabled = dis;
+          el.classList.toggle('opacity-40', dis);
+        }
+      };
+      setDis('draft-batch-merge-btn', mergeableCount < 2);
+      setDis('draft-batch-complete-btn', completableCount === 0);
+      setDis('draft-batch-retriage-btn', retriageableCount === 0);
+      setDis('draft-batch-keep-btn', keepableCount === 0);
+      setDis('draft-batch-archive-btn', archivableCount === 0);
     }
 
     const listEl = document.getElementById('draft-list');
@@ -248,10 +538,11 @@ export function initDraftsModule(ctx) {
     if (!ds.entries.length) {
       listEl.innerHTML = `
         <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-10 text-center text-xs text-slate-500 space-y-2">
-          <div class="text-sm font-bold text-slate-700">当前筛选下暂无临时草案</div>
-          <p>点击顶栏「+ 随手记 (Alt+N)」随时记录想法或报错截图，或配置外部 Webhook / 快捷指令自动汇入。</p>
+          <div class="text-sm font-bold text-slate-700">当前筛选下暂无草案</div>
+          <p>点击顶栏「+ 随手记 (Alt+N)」随时记录想法或报错截图，或调整上方筛选条件查看历史记录。</p>
         </div>
       `;
+      document.getElementById('draft-pagination')?.classList.add('hidden');
       return;
     }
 
@@ -264,9 +555,13 @@ export function initDraftsModule(ctx) {
         const matchedWs = d.matched_workspace_id
           ? wsList.find(w => w.workspace_id === d.matched_workspace_id)
           : null;
-        const dispatchedWs = d.dispatched_workspace_id
-          ? wsList.find(w => w.workspace_id === d.dispatched_workspace_id)
-          : null;
+
+        const totalItems = (d.action_items || []).length;
+        const doneItems = (d.action_items_done || []).filter(Boolean).length;
+        const checklistBadge =
+          totalItems > 0
+            ? `<span class="px-2 py-0.5 rounded-full border ${doneItems === totalItems ? 'border-emerald-200 bg-emerald-50 text-emerald-700' : 'border-slate-200 bg-slate-50 text-slate-600'} text-[10px] font-semibold">清单 ${doneItems}/${totalItems}</span>`
+            : '';
 
         const attHtml = (d.attachments || []).length
           ? `<div class="flex flex-wrap gap-1.5 items-center">${d.attachments
@@ -275,6 +570,7 @@ export function initDraftsModule(ctx) {
                   <span>${String(a.mime_type || '').startsWith('image/') ? '🖼' : '📄'}</span>
                   <span class="badge-mono">${esc(a.original_filename)}</span>
                   ${a.handover_status === 'HANDED_OVER' ? '<span class="px-1.5 py-0 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px]">已交接</span>' : ''}
+                  ${a.handover_status === 'RETAINED_FALLBACK' ? '<span class="px-1.5 py-0 rounded-full bg-amber-50 text-amber-700 border border-amber-200 text-[10px]">唯一副本</span>' : ''}
                 </button>`
               )
               .join('')}</div>`
@@ -282,25 +578,63 @@ export function initDraftsModule(ctx) {
 
         let footerHtml = '';
         if (d.status === 'DISPATCHED') {
+          footerHtml = renderDispatchedFooter(d, wsList);
+        } else if (d.status === 'COMPLETED') {
+          const byLabel = COMPLETED_BY_LABELS[d.completed_by] || '已完成';
+          const wsId = d.dispatched_workspace_id || '';
+          const filePath = d.dispatched_commit_sha ? `drafts/${d.draft_id}/DRAFT.md` : '';
           footerHtml = `
-            <div class="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 flex flex-wrap items-center justify-between gap-2">
-              <div class="flex flex-wrap items-center gap-1.5">
-                <span class="px-2 py-0.5 rounded-full bg-white border border-emerald-200 text-emerald-700 font-semibold">已分派 → ${esc(dispatchedWs?.name || d.dispatched_workspace_id || '--')}</span>
-                ${d.dispatched_task_id ? `<code class="badge-mono px-1.5 py-0.5 rounded bg-white border border-emerald-200">${esc(d.dispatched_task_id)}</code>` : ''}
-                ${d.dispatched_commit_sha ? `<code class="badge-mono px-1.5 py-0.5 rounded bg-white border border-emerald-200">${esc(d.dispatched_commit_sha.slice(0, 7))}</code>` : ''}
-                ${d.dispatched_commit_sha ? `<span class="text-emerald-800 text-[11px]">交接目录 <code class="badge-mono">drafts/${esc(d.draft_id)}/</code></span>` : ''}
+            <div class="p-2.5 rounded-xl bg-emerald-50/70 border border-emerald-200 space-y-1.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="px-2 py-0.5 rounded-full bg-white border border-emerald-200 text-emerald-700 font-semibold">✓ ${esc(byLabel)}</span>
+                  ${d.completed_at ? `<span class="text-[11px] text-emerald-800">${esc(fmtShortTime(d.completed_at))}</span>` : ''}
+                  ${d.execution?.workspace_name ? `<span class="px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-600 text-[10.5px]">${esc(d.execution.workspace_name)}</span>` : ''}
+                </div>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <button type="button" data-draft-act="open-detail" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-emerald-200 bg-white hover:bg-emerald-100 text-emerald-800 font-medium">查看详情</button>
+                  ${wsId && filePath ? `<button type="button" data-draft-act="jump-ws-files" data-ws-id="${esc(wsId)}" data-draft-id="${esc(d.draft_id)}" data-file-path="${esc(filePath)}" class="px-2.5 py-1 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-50 text-emerald-700 font-medium">工作区文件 ↗</button>` : ''}
+                  <button type="button" data-draft-act="reopen" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-medium">重新打开 ↺</button>
+                  <button type="button" data-draft-act="delete" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-medium">删除</button>
+                </div>
               </div>
-              <div class="flex gap-1.5">
-                <button type="button" data-draft-act="open-detail" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-emerald-200 bg-white hover:bg-emerald-100 text-emerald-800 font-medium">查看详情</button>
-                ${d.dispatched_workspace_id ? `<button type="button" data-draft-act="jump-ws-files" data-ws-id="${esc(d.dispatched_workspace_id)}" data-draft-id="${esc(d.draft_id)}" data-file-path="${d.dispatched_commit_sha ? esc(`drafts/${d.draft_id}/DRAFT.md`) : ''}" class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold">查看工作区文件 ↗</button>` : ''}
+              ${d.resolution_summary ? `<div class="px-2.5 py-1.5 rounded-lg bg-white/90 border border-emerald-200 text-slate-700 text-[11px] line-clamp-2"><span class="font-semibold text-emerald-700">结论摘要：</span>${esc(d.resolution_summary)}</div>` : ''}
+            </div>
+          `;
+        } else if (d.status === 'MERGED') {
+          footerHtml = `
+            <div class="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <span class="text-slate-600">${d.merged_into_draft_id ? `已合并入 <code class="badge-mono font-semibold text-slate-800">${esc(d.merged_into_draft_id)}</code>` : '已合并源草案（原主草案已清理）'}</span>
+              <div class="flex items-center gap-1.5">
+                ${d.merged_into_draft_id ? `<button type="button" data-draft-act="open-detail" data-draft-id="${esc(d.merged_into_draft_id)}" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 font-semibold">查看合并后草案 →</button>` : ''}
+                <button type="button" data-draft-act="delete" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-medium">删除</button>
               </div>
             </div>
           `;
-        } else if (d.status === 'MERGED' && d.merged_into_draft_id) {
+        } else if (d.status === 'ARCHIVED') {
           footerHtml = `
             <div class="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-2">
-              <span class="text-slate-600">已合并入 <code class="badge-mono font-semibold text-slate-800">${esc(d.merged_into_draft_id)}</code></span>
-              <button type="button" data-draft-act="open-detail" data-draft-id="${esc(d.merged_into_draft_id)}" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 font-semibold">查看合并后草案 →</button>
+              <span class="text-slate-500">已归档终态记录 · 可撤回归档或永久清理</span>
+              <div class="flex items-center gap-1.5">
+                <button type="button" data-draft-act="open-detail" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 font-medium">查看详情</button>
+                <button type="button" data-draft-act="reopen" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold">撤回归档 ↺</button>
+                <button type="button" data-draft-act="delete" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-medium">删除</button>
+              </div>
+            </div>
+          `;
+        } else if (d.status === 'KEPT') {
+          footerHtml = `
+            <div class="p-2.5 rounded-xl bg-cyan-50/50 border border-cyan-200 flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="px-2 py-0.5 rounded-full bg-white border border-cyan-200 text-cyan-800 font-semibold">独立备忘 · 长期留存不受终态清理影响</span>
+                ${checklistBadge}
+              </div>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button type="button" data-draft-act="open-detail" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 font-medium">查看 / 编辑</button>
+                <button type="button" data-draft-act="open-complete" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold">标为完成 ✓</button>
+                <button type="button" data-draft-act="open-dispatch" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">正式分派 →</button>
+                <button type="button" data-draft-act="archive" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 font-medium">归档</button>
+              </div>
             </div>
           `;
         } else {
@@ -320,19 +654,20 @@ export function initDraftsModule(ctx) {
               <div class="flex flex-wrap items-center gap-1.5">
                 <button type="button" data-draft-act="open-detail" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 font-medium">查看 / 编辑</button>
                 <button type="button" data-draft-act="retriage" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 font-medium">↻ 重整理</button>
-                ${d.status !== 'KEPT' ? `<button type="button" data-draft-act="keep" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 font-medium">保留备忘</button>` : ''}
+                <button type="button" data-draft-act="open-complete" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-semibold">完成 ✓</button>
+                <button type="button" data-draft-act="keep" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 font-medium">保留备忘</button>
                 <button type="button" data-draft-act="open-dispatch" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">正式分派 →</button>
               </div>
             </div>
           `;
         }
 
-        const mergeDisabled = d.status === 'MERGED' || d.status === 'DISPATCHED';
+        const selectDisabled = d.status === 'DISPATCHED';
         return `
           <div class="bg-white rounded-2xl border ${isSel ? 'border-indigo-500 ring-1 ring-indigo-200' : 'border-slate-200'} shadow-sm p-4 space-y-2.5 text-xs">
             <div class="flex items-start justify-between gap-3">
               <div class="flex items-start gap-2.5 min-w-0 flex-1">
-                <input type="checkbox" data-draft-select="${esc(d.draft_id)}" ${isSel ? 'checked' : ''} ${mergeDisabled ? 'disabled' : ''} class="mt-1 rounded border-slate-300 cursor-pointer" />
+                <input type="checkbox" data-draft-select="${esc(d.draft_id)}" ${isSel ? 'checked' : ''} ${selectDisabled ? 'disabled title="推进中草案受保护，不可批量选择"' : ''} class="mt-1 rounded border-slate-300 cursor-pointer disabled:opacity-35" />
                 <div class="min-w-0 flex-1 space-y-1">
                   <div class="flex flex-wrap items-center gap-1.5">
                     <code class="badge-mono text-[11px] text-slate-500">${esc(d.draft_id)}</code>
@@ -341,12 +676,14 @@ export function initDraftsModule(ctx) {
                     ${d.kind ? `<span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${km.cls}">${km.label}</span>` : ''}
                     ${d.priority ? `<span class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${d.priority === 'P0' || d.priority === 'P1' ? 'bg-rose-50 text-rose-700 border-rose-200' : 'bg-slate-100 text-slate-700 border-slate-200'}">${esc(d.priority)}</span>` : ''}
                     <span class="px-2 py-0.5 rounded-full border border-slate-200 bg-slate-50 text-slate-600 text-[10px]">${esc(SOURCE_LABELS[d.source] || d.source)}</span>
+                    ${d.status !== 'KEPT' ? checklistBadge : ''}
+                    ${d.reopen_count > 0 ? `<span class="px-1.5 py-0.5 rounded-full border border-amber-200 bg-amber-50 text-amber-800 text-[10px]">重开 ×${d.reopen_count}</span>` : ''}
                     ${d.triage_error ? `<span class="px-2 py-0.5 rounded-full border border-amber-200 bg-amber-50 text-amber-800 text-[10px]" title="${esc(d.triage_error)}">已降级 L1 规则</span>` : ''}
                   </div>
                   <h4 class="text-sm font-bold text-slate-900">${esc(d.title || '（待整理草案）')}</h4>
                 </div>
               </div>
-              <span class="text-[11px] text-slate-400 shrink-0">${esc(String(d.created_at || '').replace('T', ' ').slice(0, 16))}</span>
+              <span class="text-[11px] text-slate-400 shrink-0" title="创建时间 ${esc(d.created_at || '')}">${esc(fmtShortTime(d.updated_at || d.created_at))}</span>
             </div>
             ${d.organized_summary ? `<div class="px-3 py-2 rounded-lg bg-slate-50 border-l-2 border-indigo-500 text-slate-700">${esc(d.organized_summary)}</div>` : ''}
             <div class="px-3 py-2 rounded-lg bg-slate-50/70 border border-slate-100 text-slate-600 line-clamp-2 whitespace-pre-wrap"><span class="font-semibold text-slate-400">原文：</span>${esc(d.raw_content)}</div>
@@ -357,6 +694,39 @@ export function initDraftsModule(ctx) {
         `;
       })
       .join('');
+
+    const pagEl = document.getElementById('draft-pagination');
+    if (pagEl) {
+      const noExtraFilters =
+        ds.domain === 'ALL' &&
+        ds.kind === 'ALL' &&
+        ds.workspace === 'ALL' &&
+        !ds.hasAttachments &&
+        !ds.search.trim() &&
+        (ds.subTab !== 'DISPATCHED' || ds.execState === 'ALL');
+      const tabTotalMap = {
+        PENDING: Number(c.pending || 0),
+        DISPATCHED: Number(c.dispatched || 0),
+        COMPLETED: Number(c.completed || 0),
+        KEPT: Number(c.kept || 0),
+        MERGED: Number(c.merged || 0),
+        ARCHIVED: Number(c.archived || 0),
+        ALL: Number(c.all || 0),
+      };
+      const knownTotal = noExtraFilters ? tabTotalMap[ds.subTab] : null;
+      const mayHaveMore =
+        !ds.exhausted &&
+        ds.entries.length >= ds.pageLimit &&
+        ds.pageLimit < 500 &&
+        (knownTotal == null || ds.entries.length < knownTotal);
+      if (mayHaveMore) {
+        pagEl.classList.remove('hidden');
+        pagEl.innerHTML = `<button id="draft-load-more-btn" type="button" class="px-4 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold text-xs shadow-sm">加载更多草案（当前展示 ${ds.entries.length} 条）</button>`;
+      } else {
+        pagEl.classList.add('hidden');
+        pagEl.innerHTML = '';
+      }
+    }
   }
 
   // ---------- Quick Capture Modal ----------
@@ -493,6 +863,60 @@ export function initDraftsModule(ctx) {
     }
   }
 
+  function renderDetailExecutionCard(d, wsList) {
+    if (!d.execution && d.status !== 'COMPLETED') return '';
+    const ex = d.execution;
+    const wsId = d.dispatched_workspace_id || '';
+    const wsName =
+      ex?.workspace_name ||
+      wsList.find(w => w.workspace_id === wsId)?.name ||
+      wsId ||
+      '--';
+    const sessionKey = ex?.session_key || d.dispatched_session_key || '';
+    const filePath = d.dispatched_commit_sha ? `drafts/${d.draft_id}/DRAFT.md` : '';
+
+    if (d.status === 'COMPLETED') {
+      const byLabel = COMPLETED_BY_LABELS[d.completed_by] || '已完成';
+      return `
+        <div class="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 space-y-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="px-2 py-0.5 rounded-full bg-emerald-600 text-white text-[10.5px] font-bold">✓ 已完成</span>
+              <span class="font-semibold text-emerald-900">${esc(byLabel)}</span>
+              ${d.completed_at ? `<span class="text-[11px] text-emerald-700">${esc(fmtShortTime(d.completed_at))}</span>` : ''}
+            </div>
+            ${wsId ? `<button type="button" data-draft-act="jump-console" data-ws-id="${esc(wsId)}" data-session-key="${esc(sessionKey)}" class="px-2.5 py-1 rounded-lg bg-white border border-emerald-300 text-emerald-800 font-semibold hover:bg-emerald-100">打开工作区控制台 ↗</button>` : ''}
+          </div>
+          ${d.resolution_summary ? `<div class="p-2.5 rounded-lg bg-white border border-emerald-200 text-slate-700 whitespace-pre-wrap">${esc(d.resolution_summary)}</div>` : ''}
+        </div>
+      `;
+    }
+
+    const em = EXEC_STATE_META[ex?.summary_state] || EXEC_STATE_META.QUEUED;
+    const pct = ex?.item_progress_pct ?? ex?.task_progress_pct ?? null;
+    return `
+      <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[10.5px] font-bold ${em.cls}">
+              <span class="w-1.5 h-1.5 rounded-full ${em.dot}"></span>${esc(em.label)}
+            </span>
+            <span class="font-bold text-slate-800">→ ${esc(wsName)}</span>
+            ${d.dispatched_task_id ? `<code class="badge-mono px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px]">${esc(d.dispatched_task_id)}</code>` : ''}
+            ${d.dispatched_item_id ? `<code class="badge-mono px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px]">${esc(d.dispatched_item_id)}</code>` : ''}
+          </div>
+          <div class="flex flex-wrap gap-1.5">
+            ${wsId ? `<button type="button" data-draft-act="jump-console" data-ws-id="${esc(wsId)}" data-session-key="${esc(sessionKey)}" class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">进入控制台 ↗</button>` : ''}
+            ${wsId && filePath ? `<button type="button" data-draft-act="jump-ws-files" data-ws-id="${esc(wsId)}" data-draft-id="${esc(d.draft_id)}" data-file-path="${esc(filePath)}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-medium">查看文件</button>` : ''}
+          </div>
+        </div>
+        ${pct != null ? `<div class="flex items-center gap-2"><div class="flex-1 h-1.5 rounded-full bg-slate-200 overflow-hidden"><div class="h-full rounded-full bg-teal-600" style="width:${Math.min(100, Math.max(0, pct))}%"></div></div><span class="badge-mono text-[10.5px] text-slate-600">${pct}%</span></div>` : ''}
+        ${ex?.last_error ? `<div class="p-2 rounded-lg bg-rose-50 border border-rose-200 text-rose-800">${esc(ex.last_error)}</div>` : ''}
+        ${ex?.outcome_preview ? `<div class="p-2 rounded-lg bg-white border border-indigo-200 text-slate-700"><span class="font-semibold text-indigo-700">最新回复摘要：</span>${esc(ex.outcome_preview)}</div>` : ''}
+      </div>
+    `;
+  }
+
   function renderDraftDetail() {
     const d = ds.activeDraft;
     if (!d) return;
@@ -501,14 +925,54 @@ export function initDraftsModule(ctx) {
     const matchedWs = d.matched_workspace_id
       ? wsList.find(w => w.workspace_id === d.matched_workspace_id)
       : null;
+    const isMetaReadOnly =
+      d.status === 'DISPATCHED' || d.status === 'MERGED' || d.status === 'COMPLETED';
+    const isChecklistEditable = d.status !== 'MERGED';
 
     const idEl = document.getElementById('dd-id');
     const hdEl = document.getElementById('dd-heading');
-    if (idEl) idEl.textContent = `${d.draft_id} · ${SOURCE_LABELS[d.source] || d.source} · ${d.created_at}`;
+    if (idEl) idEl.textContent = `${d.draft_id} · ${SOURCE_LABELS[d.source] || d.source} · ${fmtShortTime(d.created_at)}`;
     if (hdEl) hdEl.textContent = d.title || '草案详情';
 
     const bodyEl = document.getElementById('draft-detail-body');
     if (!bodyEl) return;
+
+    const actionItems = d.action_items || [];
+    const actionDone = d.action_items_done || [];
+    const doneCnt = actionDone.filter(Boolean).length;
+
+    const checklistBlock = `
+      <div class="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+        <div class="flex items-center justify-between gap-2">
+          <span class="font-bold text-slate-800">行动项清单</span>
+          <span class="text-[11px] font-semibold ${actionItems.length && doneCnt === actionItems.length ? 'text-emerald-700' : 'text-slate-500'}">已完成 ${doneCnt}/${actionItems.length}</span>
+        </div>
+        ${
+          actionItems.length
+            ? `<div class="space-y-1.5">${actionItems
+                .map((it, idx) => {
+                  const checked = Boolean(actionDone[idx]);
+                  return `
+                    <div class="flex items-center gap-2 p-1.5 rounded-lg bg-white border border-slate-200">
+                      <input type="checkbox" data-dd-check-item="${idx}" ${checked ? 'checked' : ''} ${!isChecklistEditable ? 'disabled' : ''} class="rounded border-slate-300 cursor-pointer" />
+                      <span class="flex-1 ${checked ? 'line-through text-slate-400' : 'text-slate-800'}">${esc(it)}</span>
+                      ${!isMetaReadOnly ? `<button type="button" data-dd-rm-item="${idx}" class="px-1.5 py-0.5 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50" title="删除此行动项">×</button>` : ''}
+                    </div>
+                  `;
+                })
+                .join('')}</div>`
+            : '<div class="text-slate-400 text-[11px]">暂无行动项，可在下方手动添加</div>'
+        }
+        ${
+          !isMetaReadOnly
+            ? `<div class="flex gap-1.5 pt-1">
+                <input id="dd-new-action-item" type="text" placeholder="添加新的行动项，回车确认..." class="flex-1 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
+                <button id="dd-add-action-item-btn" type="button" class="px-3 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold">+ 添加</button>
+              </div>`
+            : ''
+        }
+      </div>
+    `;
 
     const contentBlock =
       ds.detailTab === 'organized'
@@ -516,56 +980,61 @@ export function initDraftsModule(ctx) {
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             <div class="sm:col-span-2">
               <label class="block font-semibold text-slate-700 mb-1">标题 ${locked.has('title') ? '<span class="px-1.5 py-0 rounded bg-amber-50 text-amber-700 border border-amber-200 text-[10px]">已锁定</span>' : ''}</label>
-              <input id="dd-title-inp" value="${esc(d.title || '')}" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg bg-white" />
+              <input id="dd-title-inp" value="${esc(d.title || '')}" ${isMetaReadOnly ? 'disabled' : ''} class="w-full px-3 py-1.5 border border-slate-200 rounded-lg bg-white disabled:bg-slate-100" />
             </div>
             <div>
               <label class="block font-semibold text-slate-700 mb-1">领域 ${locked.has('domain') ? '<span class="px-1.5 py-0 rounded bg-amber-50 text-amber-700 border border-amber-200 text-[10px]">已锁定</span>' : ''}</label>
-              <select id="dd-domain-sel" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+              <select id="dd-domain-sel" ${isMetaReadOnly ? 'disabled' : ''} class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white disabled:bg-slate-100">
                 <option value="" ${!d.domain ? 'selected' : ''}>未设定</option>
                 ${['WORK', 'LIFE', 'PERSONAL', 'OTHER'].map(v => `<option value="${v}" ${d.domain === v ? 'selected' : ''}>${esc(DOMAIN_META[v]?.label || v)} (${v})</option>`).join('')}
               </select>
             </div>
             <div>
               <label class="block font-semibold text-slate-700 mb-1">类型 ${locked.has('kind') ? '<span class="px-1.5 py-0 rounded bg-amber-50 text-amber-700 border border-amber-200 text-[10px]">已锁定</span>' : ''}</label>
-              <select id="dd-kind-sel" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+              <select id="dd-kind-sel" ${isMetaReadOnly ? 'disabled' : ''} class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white disabled:bg-slate-100">
                 <option value="" ${!d.kind ? 'selected' : ''}>未设定</option>
                 ${['IDEA', 'ISSUE', 'TODO', 'NOTE'].map(v => `<option value="${v}" ${d.kind === v ? 'selected' : ''}>${esc(KIND_META[v]?.label || v)} (${v})</option>`).join('')}
               </select>
             </div>
             <div>
               <label class="block font-semibold text-slate-700 mb-1">优先级</label>
-              <select id="dd-prio-sel" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+              <select id="dd-prio-sel" ${isMetaReadOnly ? 'disabled' : ''} class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white disabled:bg-slate-100">
                 <option value="" ${!d.priority ? 'selected' : ''}>未设定</option>
                 ${['P0', 'P1', 'P2', 'P3'].map(v => `<option value="${v}" ${d.priority === v ? 'selected' : ''}>${v}</option>`).join('')}
               </select>
             </div>
             <div>
               <label class="block font-semibold text-slate-700 mb-1">标签（逗号分隔）</label>
-              <input id="dd-tags-inp" value="${esc((d.tags || []).join(', '))}" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
+              <input id="dd-tags-inp" value="${esc((d.tags || []).join(', '))}" ${isMetaReadOnly ? 'disabled' : ''} class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white disabled:bg-slate-100" />
             </div>
             <div class="sm:col-span-2">
               <label class="block font-semibold text-slate-700 mb-1">整理摘要</label>
-              <textarea id="dd-summary-inp" rows="3" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg bg-white">${esc(d.organized_summary || '')}</textarea>
+              <textarea id="dd-summary-inp" rows="3" ${isMetaReadOnly ? 'disabled' : ''} class="w-full px-3 py-1.5 border border-slate-200 rounded-lg bg-white disabled:bg-slate-100">${esc(d.organized_summary || '')}</textarea>
             </div>
           </div>
+          ${checklistBlock}
           ${
-            (d.action_items || []).length
-              ? `<div class="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
-                  <div class="font-semibold text-slate-700">拆解行动项</div>
-                  ${d.action_items.map((it, idx) => `<div class="text-slate-700">${idx + 1}. ${esc(it)}</div>`).join('')}
+            !isMetaReadOnly
+              ? `<div class="flex flex-wrap items-center justify-between gap-2">
+                  <label class="flex items-center gap-1.5 text-[11px] text-slate-600 cursor-pointer">
+                    <input id="dd-force-retriage" type="checkbox" class="rounded border-slate-300" />
+                    重整理时覆盖人工锁定字段
+                  </label>
+                  <div class="flex gap-2">
+                    <button id="dd-save-btn" type="button" class="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-semibold">保存修改</button>
+                    <button id="dd-retriage-btn" type="button" class="px-3 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold">↻ 重新整理</button>
+                  </div>
                 </div>`
-              : ''
+              : d.status === 'COMPLETED'
+                ? `<div class="p-3 rounded-xl bg-emerald-50/50 border border-emerald-200 space-y-2">
+                    <label class="block font-semibold text-emerald-900">结单备注 / 结论摘要（可补充修订）</label>
+                    <textarea id="dd-resolution-inp" rows="2" placeholder="补充结论摘要或验收说明..." class="w-full px-3 py-1.5 border border-emerald-200 rounded-lg bg-white">${esc(d.resolution_summary || '')}</textarea>
+                    <div class="flex justify-end">
+                      <button id="dd-save-resolution-btn" type="button" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold">保存结单备注</button>
+                    </div>
+                  </div>`
+                : ''
           }
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <label class="flex items-center gap-1.5 text-[11px] text-slate-600 cursor-pointer">
-              <input id="dd-force-retriage" type="checkbox" class="rounded border-slate-300" />
-              重整理时覆盖人工锁定字段
-            </label>
-            <div class="flex gap-2">
-              <button id="dd-save-btn" type="button" class="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-semibold">保存修改</button>
-              <button id="dd-retriage-btn" type="button" class="px-3 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold">↻ 重新整理</button>
-            </div>
-          </div>
         `
         : `
           <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
@@ -579,9 +1048,9 @@ export function initDraftsModule(ctx) {
         <div class="flex items-center justify-between">
           <span class="font-bold text-slate-800">附件清单 (${(d.attachments || []).length})</span>
           ${
-            d.status !== 'DISPATCHED'
+            !isMetaReadOnly && d.status !== 'COMPLETED'
               ? `<label class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 font-semibold cursor-pointer hover:bg-indigo-100">+ 上传附件<input id="dd-add-att-input" type="file" multiple class="hidden" /></label>`
-              : '<span class="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-semibold">已正式交接至工作区</span>'
+              : '<span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200 text-[10px] font-semibold">只读附件列表</span>'
           }
         </div>
         ${
@@ -593,16 +1062,18 @@ export function initDraftsModule(ctx) {
                 <div class="min-w-0">
                   <div class="badge-mono font-semibold text-slate-800 truncate">${esc(a.original_filename)}</div>
                   <div class="text-[10.5px] text-slate-500">
-                    ${Math.max(1, Math.round((a.size_bytes || 0) / 1024))} KB ·
+                    ${fmtBytes(a.size_bytes)} ·
                     ${a.handover_status === 'HANDED_OVER' ? `已交接: <code class="badge-mono">${esc(a.handover_rel_path || '')}</code>` : esc(a.handover_status)}
                   </div>
                 </div>
                 <div class="flex gap-1.5">
                   <button type="button" data-draft-act="preview-att" data-draft-id="${esc(d.draft_id)}" data-att-id="${esc(a.attachment_id)}" class="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-100">预览</button>
                   ${
-                    a.handover_status !== 'HANDED_OVER'
+                    a.handover_status !== 'HANDED_OVER' && !isMetaReadOnly
                       ? `<button type="button" data-draft-act="del-att" data-draft-id="${esc(d.draft_id)}" data-att-id="${esc(a.attachment_id)}" class="px-2 py-1 rounded border border-rose-200 bg-rose-50 text-rose-700">移除</button>`
-                      : `<button type="button" data-draft-act="jump-ws-files" data-ws-id="${esc(a.handover_workspace_id || d.dispatched_workspace_id || '')}" data-draft-id="${esc(d.draft_id)}" data-file-path="${esc(a.handover_rel_path || '')}" class="px-2 py-1 rounded bg-emerald-600 text-white">工作区查看</button>`
+                      : a.handover_status === 'HANDED_OVER'
+                        ? `<button type="button" data-draft-act="jump-ws-files" data-ws-id="${esc(a.handover_workspace_id || d.dispatched_workspace_id || '')}" data-draft-id="${esc(d.draft_id)}" data-file-path="${esc(a.handover_rel_path || '')}" class="px-2 py-1 rounded bg-emerald-600 text-white">工作区查看</button>`
+                        : ''
                   }
                 </div>
               </div>
@@ -621,10 +1092,10 @@ export function initDraftsModule(ctx) {
           ${matchedWs ? `当前选定：<b class="text-indigo-700">${esc(matchedWs.name)}</b> — ${esc(d.match_reason || '')}` : '当前未匹配工作区'}
         </div>
         ${
-          (d.match_candidates || []).length
+          (d.match_candidates || []).length && !isMetaReadOnly
             ? `<div class="flex flex-wrap gap-1.5">${d.match_candidates
                 .map(
-                  c => `<button type="button" data-draft-act="pick-cand" data-draft-id="${esc(d.draft_id)}" data-ws-id="${esc(c.workspace_id)}" class="px-2.5 py-1 rounded-lg border ${d.matched_workspace_id === c.workspace_id ? 'border-indigo-500 bg-indigo-50 text-indigo-700 font-semibold' : 'border-slate-200 bg-white text-slate-700'}">${esc(c.workspace_name)} (${Math.round(c.confidence * 100)}%)</button>`
+                  cand => `<button type="button" data-draft-act="pick-cand" data-draft-id="${esc(d.draft_id)}" data-ws-id="${esc(cand.workspace_id)}" class="px-2.5 py-1 rounded-lg border ${d.matched_workspace_id === cand.workspace_id ? 'border-indigo-500 bg-indigo-50 text-indigo-700 font-semibold' : 'border-slate-200 bg-white text-slate-700'}">${esc(cand.workspace_name)} (${Math.round(cand.confidence * 100)}%)</button>`
                 )
                 .join('')}</div>`
             : ''
@@ -633,6 +1104,7 @@ export function initDraftsModule(ctx) {
     `;
 
     bodyEl.innerHTML = `
+      ${renderDetailExecutionCard(d, wsList)}
       <div class="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5">
         <button type="button" data-dd-tab="organized" class="seg-pill ${ds.detailTab === 'organized' ? 'active' : 'text-slate-600'} px-3 py-1 rounded-md font-semibold">整理结果</button>
         <button type="button" data-dd-tab="raw" class="seg-pill ${ds.detailTab === 'raw' ? 'active' : 'text-slate-600'} px-3 py-1 rounded-md font-semibold">原始正文</button>
@@ -644,23 +1116,442 @@ export function initDraftsModule(ctx) {
 
     const footEl = document.getElementById('draft-detail-foot');
     if (footEl) {
-      footEl.innerHTML = `
-        <div class="flex gap-2">
-          <button type="button" data-draft-act="keep" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100">保留备忘</button>
-          <button type="button" data-draft-act="archive" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100">归档</button>
-          <button type="button" data-draft-act="delete" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1.5 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100">删除</button>
+      const wsId = d.dispatched_workspace_id || '';
+      const sessionKey = d.execution?.session_key || d.dispatched_session_key || '';
+      const filePath = d.dispatched_commit_sha ? `drafts/${d.draft_id}/DRAFT.md` : '';
+
+      if (d.status === 'DISPATCHED') {
+        footEl.innerHTML = `
+          <div class="flex flex-wrap gap-2">
+            <button type="button" data-draft-act="reopen" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1.5 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 font-semibold">退回待处理 ↺</button>
+            <button type="button" data-draft-act="archive" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100">归档</button>
+          </div>
+          <div class="flex flex-wrap gap-2">
+            ${wsId ? `<button type="button" data-draft-act="jump-console" data-ws-id="${esc(wsId)}" data-session-key="${esc(sessionKey)}" class="px-3.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold">打开控制台 ↗</button>` : ''}
+            <button type="button" data-draft-act="open-complete" data-draft-id="${esc(d.draft_id)}" class="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold">验收完成 ✓</button>
+          </div>
+        `;
+      } else if (d.status === 'COMPLETED') {
+        footEl.innerHTML = `
+          <div class="flex flex-wrap gap-2">
+            <button type="button" data-draft-act="reopen" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 font-medium">重新打开 ↺</button>
+            <button type="button" data-draft-act="delete" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1.5 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100">删除</button>
+          </div>
+          <div class="flex flex-wrap gap-2">
+            ${wsId && filePath ? `<button type="button" data-draft-act="jump-ws-files" data-ws-id="${esc(wsId)}" data-draft-id="${esc(d.draft_id)}" data-file-path="${esc(filePath)}" class="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold">打开目标工作区文件 ↗</button>` : ''}
+          </div>
+        `;
+      } else if (d.status === 'MERGED') {
+        footEl.innerHTML = `
+          <div class="flex flex-wrap gap-2">
+            <button type="button" data-draft-act="delete" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1.5 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100">删除</button>
+          </div>
+          <div class="flex flex-wrap gap-2">
+            ${d.merged_into_draft_id ? `<button type="button" data-draft-act="open-detail" data-draft-id="${esc(d.merged_into_draft_id)}" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">查看合并后主草案 →</button>` : ''}
+          </div>
+        `;
+      } else if (d.status === 'ARCHIVED') {
+        footEl.innerHTML = `
+          <div class="flex flex-wrap gap-2">
+            <button type="button" data-draft-act="delete" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1.5 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100">删除</button>
+          </div>
+          <div class="flex flex-wrap gap-2">
+            <button type="button" data-draft-act="reopen" data-draft-id="${esc(d.draft_id)}" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">撤回归档 ↺</button>
+          </div>
+        `;
+      } else {
+        footEl.innerHTML = `
+          <div class="flex flex-wrap gap-2">
+            ${d.status !== 'KEPT' ? `<button type="button" data-draft-act="keep" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100">保留备忘</button>` : ''}
+            <button type="button" data-draft-act="archive" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100">归档</button>
+            <button type="button" data-draft-act="delete" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1.5 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100">删除</button>
+          </div>
+          <div class="flex flex-wrap gap-2">
+            <button type="button" data-draft-act="open-complete" data-draft-id="${esc(d.draft_id)}" class="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold">标为完成 ✓</button>
+            <button type="button" data-draft-act="open-dispatch" data-draft-id="${esc(d.draft_id)}" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">正式分派并交接 →</button>
+          </div>
+        `;
+      }
+    }
+  }
+
+  // ---------- Complete / Acceptance Modal ----------
+  async function openCompleteModal(draftId) {
+    try {
+      const d = await api.getDraft(draftId);
+      ds.completeDraft = d;
+      const isSessionIdle = d.execution?.item_status === 'SESSION_IDLE';
+      const sessionKey = d.execution?.session_key || d.dispatched_session_key || '';
+      const defaultCloseAcp = isSessionIdle && sessionKey.startsWith('draft-');
+      const prefillSummary = d.resolution_summary || d.execution?.outcome_preview || '';
+
+      const subEl = document.getElementById('dc-subtitle');
+      if (subEl) {
+        subEl.textContent = `${d.draft_id} · ${d.title || '未命名草案'}`;
+      }
+      const body = document.getElementById('draft-complete-body');
+      if (!body) return;
+      body.innerHTML = `
+        <div>
+          <label class="block font-semibold text-slate-700 mb-1">结单备注 / 结论摘要（可选）</label>
+          <textarea id="dc-summary-inp" rows="4" placeholder="记录执行结论、决策要点或验收说明..." class="w-full px-3 py-2 border border-slate-200 rounded-xl bg-white focus:outline-none focus:border-emerald-500">${esc(prefillSummary)}</textarea>
         </div>
-        <div class="flex gap-2">
+        ${
+          isSessionIdle
+            ? `<label class="flex items-start gap-2.5 p-3 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-900 cursor-pointer">
+                <input id="dc-close-acp-chk" type="checkbox" ${defaultCloseAcp ? 'checked' : ''} class="mt-0.5 rounded border-indigo-300" />
+                <span>
+                  <b>同时结束关联 ACP 会话（session: ${esc(sessionKey || 'main')}）</b><br/>
+                  <span class="text-[11px] text-indigo-700">${
+                    defaultCloseAcp
+                      ? '当前为独立草案会话，建议随结单一起关闭并标记任务项 COMPLETED。'
+                      : '当前为共享会话，默认保留会话继续使用；如确认本轮任务结束可勾选关闭。'
+                  }</span>
+                </span>
+              </label>`
+            : ''
+        }
+      `;
+      openModal('draft-complete-modal');
+    } catch (err) {
+      toast(`加载草案失败: ${err.message}`, true);
+    }
+  }
+
+  async function confirmCompleteDraft() {
+    const d = ds.completeDraft;
+    if (!d) return;
+    const btn = document.getElementById('draft-complete-confirm-btn');
+    if (btn) btn.disabled = true;
+    try {
+      const resolution_summary = document.getElementById('dc-summary-inp')?.value?.trim() || null;
+      const closeAcpEl = document.getElementById('dc-close-acp-chk');
+      const complete_acp_session = closeAcpEl ? Boolean(closeAcpEl.checked) : false;
+      const updated = await api.completeDraft(d.draft_id, {
+        resolution_summary,
+        complete_acp_session,
+      });
+      ds.selectedIds.delete(d.draft_id);
+      if (ds.activeDraft?.draft_id === d.draft_id) {
+        ds.activeDraft = updated;
+        renderDraftDetail();
+      }
+      closeModal('draft-complete-modal');
+      toast(`草案 ${d.draft_id} 已标记为完成`);
+      await Promise.all([loadDraftsView(), refreshData()]);
+    } catch (err) {
+      toast(`标为完成失败: ${err.message}`, true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  // ---------- Terminal Draft Cleanup Modal ----------
+  function buildCleanupRequestPayload() {
+    return {
+      statuses: ds.cleanupForm.statuses,
+      older_than_days:
+        ds.cleanupForm.olderThanDays != null && Number(ds.cleanupForm.olderThanDays) > 0
+          ? Number(ds.cleanupForm.olderThanDays)
+          : null,
+      domain: ds.cleanupForm.domain !== 'ALL' ? ds.cleanupForm.domain : null,
+      preserve_retained_fallback_attachments: Boolean(ds.cleanupForm.preserveRetained),
+    };
+  }
+
+  async function refreshCleanupPreview() {
+    ds.cleanupArmed = false;
+    if (!ds.cleanupForm.statuses.length) {
+      ds.cleanupPreview = {
+        matched_count: 0,
+        by_status: { completed: 0, merged: 0, archived: 0 },
+        skipped_non_terminal_count: 0,
+        skipped_protected_attachment_count: 0,
+        local_attachments_count: 0,
+        estimated_freed_bytes: 0,
+        sample_entries: [],
+      };
+      renderCleanupModal();
+      return;
+    }
+    ds.cleanupPreviewLoading = true;
+    renderCleanupModal();
+    try {
+      ds.cleanupPreview = await api.previewDraftCleanup(buildCleanupRequestPayload());
+    } catch (err) {
+      toast(`清理试算失败: ${err.message}`, true);
+    } finally {
+      ds.cleanupPreviewLoading = false;
+      renderCleanupModal();
+    }
+  }
+
+  function scheduleCleanupPreview() {
+    clearTimeout(ds.cleanupPreviewTimer);
+    ds.cleanupPreviewTimer = setTimeout(() => refreshCleanupPreview(), 160);
+  }
+
+  async function openCleanupModal() {
+    ds.cleanupTab = 'manual';
+    ds.cleanupArmed = false;
+    ds.cleanupSamplesExpanded = false;
+    openModal('draft-cleanup-modal');
+    try {
+      const [settings, preview] = await Promise.all([
+        api.getDraftCleanupSettings(),
+        api.previewDraftCleanup(buildCleanupRequestPayload()),
+      ]);
+      ds.cleanupSettings = settings;
+      ds.cleanupPreview = preview;
+    } catch (err) {
+      toast(`加载终态清理信息失败: ${err.message}`, true);
+    }
+    renderCleanupModal();
+  }
+
+  function renderCleanupModal() {
+    document.querySelectorAll('#draft-cleanup-tabs [data-cleanup-tab]').forEach(btn => {
+      const active = btn.dataset.cleanupTab === ds.cleanupTab;
+      btn.classList.toggle('active', active);
+      btn.classList.toggle('text-slate-600', !active);
+    });
+
+    const body = document.getElementById('draft-cleanup-body');
+    const foot = document.getElementById('draft-cleanup-foot');
+    if (!body || !foot) return;
+
+    if (ds.cleanupTab === 'manual') {
+      const f = ds.cleanupForm;
+      const p = ds.cleanupPreview;
+      const matched = Number(p?.matched_count || 0);
+      const statusDefs = [
+        ['COMPLETED', '已完成 (COMPLETED)', ds.counts?.completed || 0],
+        ['MERGED', '已合并 (MERGED)', ds.counts?.merged || 0],
+        ['ARCHIVED', '已归档 (ARCHIVED)', ds.counts?.archived || 0],
+      ];
+      const dayPresets = [
+        [0, '全部终态'],
+        [7, '早于 7 天'],
+        [30, '早于 30 天（推荐）'],
+        [90, '早于 90 天'],
+      ];
+
+      body.innerHTML = `
+        <div class="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-3">
+          <div>
+            <div class="font-bold text-slate-800 mb-1.5">1. 选择终态清理范围</div>
+            <div class="flex flex-wrap gap-2">
+              ${statusDefs
+                .map(([st, lbl, cnt]) => {
+                  const chk = f.statuses.includes(st);
+                  return `<label class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border ${chk ? 'border-rose-300 bg-rose-50 text-rose-800 font-semibold' : 'border-slate-200 bg-white text-slate-600'} cursor-pointer">
+                    <input type="checkbox" data-cl-status="${st}" ${chk ? 'checked' : ''} class="rounded border-slate-300" />
+                    <span>${esc(lbl)}</span>
+                    <span class="badge-mono text-[10px] opacity-75">(${cnt})</span>
+                  </label>`;
+                })
+                .join('')}
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <div class="font-bold text-slate-800 mb-1.5">2. 终态保留时长</div>
+              <div class="flex flex-wrap gap-1.5 mb-2">
+                ${dayPresets
+                  .map(
+                    ([days, lbl]) => `<button type="button" data-cl-days-preset="${days}" class="px-2 py-1 rounded-lg border text-[11px] ${
+                      Number(f.olderThanDays || 0) === days
+                        ? 'border-indigo-500 bg-indigo-50 text-indigo-700 font-semibold'
+                        : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
+                    }">${esc(lbl)}</button>`
+                  )
+                  .join('')}
+              </div>
+              <div class="flex items-center gap-1.5">
+                <span class="text-slate-500">自定义：早于</span>
+                <input id="cl-days-input" type="number" min="0" max="3650" value="${Number(f.olderThanDays || 0)}" class="w-20 px-2 py-1 border border-slate-200 rounded-lg bg-white text-center badge-mono" />
+                <span class="text-slate-500">天（0 = 不限）</span>
+              </div>
+            </div>
+            <div>
+              <div class="font-bold text-slate-800 mb-1.5">3. 领域过滤</div>
+              <select id="cl-domain-sel" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
+                <option value="ALL" ${f.domain === 'ALL' ? 'selected' : ''}>全部领域</option>
+                <option value="WORK" ${f.domain === 'WORK' ? 'selected' : ''}>工作 (WORK)</option>
+                <option value="LIFE" ${f.domain === 'LIFE' ? 'selected' : ''}>生活 (LIFE)</option>
+                <option value="PERSONAL" ${f.domain === 'PERSONAL' ? 'selected' : ''}>个人 (PERSONAL)</option>
+                <option value="OTHER" ${f.domain === 'OTHER' ? 'selected' : ''}>其他 (OTHER)</option>
+              </select>
+            </div>
+          </div>
+
+          <label class="flex items-start gap-2 p-2.5 rounded-lg border ${f.preserveRetained ? 'border-slate-200 bg-white' : 'border-amber-300 bg-amber-50'} cursor-pointer">
+            <input id="cl-preserve-chk" type="checkbox" ${f.preserveRetained ? 'checked' : ''} class="mt-0.5 rounded border-slate-300" />
+            <span>
+              <b class="text-slate-800">保护含外部仓唯一附件 (RETAINED_FALLBACK) 的草案</b><br/>
+              <span class="text-[11px] ${f.preserveRetained ? 'text-slate-500' : 'text-amber-800 font-semibold'}">${
+                f.preserveRetained
+                  ? '默认开启：跳过那些因目标为外部 Git 仓而仅保存在 Control 本地的附件草案。'
+                  : '警告：关闭后将永久删除外部仓工作区在 Control 控制台留存的唯一附件副本！'
+              }</span>
+            </span>
+          </label>
+        </div>
+
+        <div class="p-3.5 rounded-xl border ${matched > 0 ? 'border-rose-200 bg-rose-50/40' : 'border-slate-200 bg-white'} space-y-3">
+          <div class="flex items-center justify-between">
+            <span class="font-bold text-slate-800">Dry-Run 试算预览</span>
+            ${ds.cleanupPreviewLoading ? '<span class="text-[11px] text-indigo-600 font-semibold">试算中...</span>' : ''}
+          </div>
+          <div class="grid grid-cols-3 gap-2.5">
+            <div class="p-2.5 rounded-lg bg-white border border-slate-200">
+              <div class="text-[11px] text-slate-500">预计清理草案</div>
+              <div class="text-xl font-bold ${matched > 0 ? 'text-rose-600' : 'text-slate-700'} mt-0.5">${matched} 条</div>
+              <div class="text-[10px] text-slate-500 mt-0.5">完成 ${p?.by_status?.completed || 0} · 合并 ${p?.by_status?.merged || 0} · 归档 ${p?.by_status?.archived || 0}</div>
+            </div>
+            <div class="p-2.5 rounded-lg bg-white border border-slate-200">
+              <div class="text-[11px] text-slate-500">回收本地附件</div>
+              <div class="text-xl font-bold text-slate-800 mt-0.5">${p?.local_attachments_count || 0} 份</div>
+              <div class="text-[10px] text-slate-500 mt-0.5">${p?.skipped_protected_attachment_count ? `已保护跳过 ${p.skipped_protected_attachment_count} 条` : '仅清理未交接本地文件'}</div>
+            </div>
+            <div class="p-2.5 rounded-lg bg-white border border-slate-200">
+              <div class="text-[11px] text-slate-500">预计释放磁盘</div>
+              <div class="text-xl font-bold text-emerald-700 mt-0.5">${esc(fmtBytes(p?.estimated_freed_bytes || 0))}</div>
+              <div class="text-[10px] text-slate-500 mt-0.5">不影响工作区 Git 仓库</div>
+            </div>
+          </div>
+
+          <div class="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900 text-[11px]">
+            安全保证：<b>待整理 / 已整理 / 推进中 / 备忘</b> 草案均受保护不会被清理；已交接至工作区 Git 仓库的 <code class="badge-mono">drafts/&lt;id&gt;/</code> 文件绝对不受影响。
+          </div>
+
           ${
-            d.status !== 'DISPATCHED' && d.status !== 'MERGED'
-              ? `<button type="button" data-draft-act="open-dispatch" data-draft-id="${esc(d.draft_id)}" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">正式分派并交接附件 →</button>`
-              : d.dispatched_workspace_id
-                ? `<button type="button" data-draft-act="jump-ws-files" data-ws-id="${esc(d.dispatched_workspace_id)}" data-draft-id="${esc(d.draft_id)}" data-file-path="${d.dispatched_commit_sha ? esc(`drafts/${d.draft_id}/DRAFT.md`) : ''}" class="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold">打开目标工作区目录 ↗</button>`
-                : ''
+            (p?.sample_entries || []).length
+              ? `<div class="space-y-1.5">
+                  <button id="cl-toggle-samples-btn" type="button" class="text-indigo-700 hover:underline font-semibold text-[11px]">
+                    ${ds.cleanupSamplesExpanded ? '▾ 收起' : '▸ 展开'}命中样本清单（前 ${p.sample_entries.length} 条${matched > p.sample_entries.length ? ` / 共 ${matched} 条` : ''}）
+                  </button>
+                  ${
+                    ds.cleanupSamplesExpanded
+                      ? `<div class="max-h-48 overflow-y-auto rounded-lg border border-slate-200 bg-white divide-y divide-slate-100">
+                          ${p.sample_entries
+                            .map(
+                              s => `<div class="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]">
+                                <div class="min-w-0 flex items-center gap-1.5">
+                                  <code class="badge-mono text-slate-500">${esc(s.draft_id)}</code>
+                                  <span class="px-1.5 py-0 rounded border text-[10px] ${(STATUS_META[s.status] || STATUS_META.ARCHIVED).cls}">${esc((STATUS_META[s.status] || {}).label || s.status)}</span>
+                                  <span class="truncate text-slate-800">${esc(s.title || '（无标题）')}</span>
+                                </div>
+                                <span class="text-slate-400 shrink-0 badge-mono">${esc(fmtShortTime(s.terminal_at))}${s.local_attachments_count ? ` · ${fmtBytes(s.local_attachments_bytes)}` : ''}</span>
+                              </div>`
+                            )
+                            .join('')}
+                        </div>`
+                      : ''
+                  }
+                </div>`
+              : ''
           }
         </div>
       `;
+
+      foot.innerHTML = `
+        <span class="text-[11px] text-slate-500">${ds.cleanupArmed ? '⚠️ 永久删除不可恢复，请再次点击右侧红色按钮确认执行' : '条件变更自动实时试算，不产生写操作'}</span>
+        <div class="flex gap-2">
+          <button type="button" data-close-modal="draft-cleanup-modal" class="px-3.5 py-1.5 rounded-lg border border-slate-200 bg-white">关闭</button>
+          <button id="cl-exec-btn" type="button" ${matched === 0 || ds.cleanupPreviewLoading ? 'disabled' : ''} class="px-4 py-1.5 rounded-lg ${
+            ds.cleanupArmed ? 'bg-rose-700 hover:bg-rose-800 ring-2 ring-rose-300' : 'bg-rose-600 hover:bg-rose-700'
+          } text-white font-semibold disabled:opacity-40">
+            ${ds.cleanupArmed ? `再次确认：永久清理 ${matched} 条终态草案` : `确认永久清理 ${matched} 条终态草案`}
+          </button>
+        </div>
+      `;
+    } else {
+      const cfg = ds.cleanupSettings || {
+        enabled: false,
+        statuses: ['COMPLETED', 'MERGED', 'ARCHIVED'],
+        retention_days: 30,
+        preserve_retained_fallback_attachments: true,
+        last_run_at: null,
+        last_deleted_count: 0,
+        last_freed_bytes: 0,
+      };
+      const statusDefs = [
+        ['COMPLETED', '已完成 (COMPLETED)'],
+        ['MERGED', '已合并 (MERGED)'],
+        ['ARCHIVED', '已归档 (ARCHIVED)'],
+      ];
+
+      body.innerHTML = `
+        <div class="p-3.5 rounded-xl border border-slate-200 space-y-3">
+          <label class="flex items-center justify-between p-2.5 rounded-lg bg-slate-50 border border-slate-200 cursor-pointer">
+            <div>
+              <div class="font-bold text-slate-900">启用定时自动清理终态草案</div>
+              <div class="text-[11px] text-slate-500">Control 后台受管任务每 6 小时检查一次并自动回收超期终态草案</div>
+            </div>
+            <input id="clp-enabled-chk" type="checkbox" ${cfg.enabled ? 'checked' : ''} class="w-4 h-4 rounded border-slate-300" />
+          </label>
+
+          <div>
+            <div class="font-bold text-slate-800 mb-1.5">自动清理纳入的终态范围</div>
+            <div class="flex flex-wrap gap-2">
+              ${statusDefs
+                .map(([st, lbl]) => {
+                  const chk = (cfg.statuses || []).includes(st);
+                  return `<label class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white cursor-pointer">
+                    <input type="checkbox" data-clp-status="${st}" ${chk ? 'checked' : ''} class="rounded border-slate-300" />
+                    <span>${esc(lbl)}</span>
+                  </label>`;
+                })
+                .join('')}
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label class="block font-bold text-slate-800 mb-1">终态保留天数</label>
+              <input id="clp-days-inp" type="number" min="1" max="3650" value="${Number(cfg.retention_days ?? 30)}" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg bg-white badge-mono" />
+              <div class="text-[10.5px] text-slate-500 mt-1">仅清理终态时间早于该天数的历史草案（推荐 30 天）</div>
+            </div>
+            <div class="p-2.5 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
+              <div class="font-bold text-slate-700">上次自动清理记录</div>
+              <div class="text-[11px] text-slate-600">运行时间：${cfg.last_run_at ? esc(fmtShortTime(cfg.last_run_at)) : '尚未运行'}</div>
+              <div class="text-[11px] text-slate-600">清理数量：<b>${cfg.last_deleted_count || 0}</b> 条 · 释放空间：<b>${esc(fmtBytes(cfg.last_freed_bytes || 0))}</b></div>
+            </div>
+          </div>
+
+          <label class="flex items-start gap-2 p-2.5 rounded-lg border border-slate-200 bg-white cursor-pointer">
+            <input id="clp-preserve-chk" type="checkbox" ${cfg.preserve_retained_fallback_attachments !== false ? 'checked' : ''} class="mt-0.5 rounded border-slate-300" />
+            <span>
+              <b class="text-slate-800">保留含外部仓唯一附件 (RETAINED_FALLBACK) 的草案</b><br/>
+              <span class="text-[11px] text-slate-500">默认开启，避免定时任务误删外部 Git 工作区未落库的本地附件副本。</span>
+            </span>
+          </label>
+        </div>
+      `;
+
+      foot.innerHTML = `
+        <button id="clp-preview-now-btn" type="button" class="px-3 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold">立即按当前策略试算 →</button>
+        <div class="flex gap-2">
+          <button type="button" data-close-modal="draft-cleanup-modal" class="px-3.5 py-1.5 rounded-lg border border-slate-200 bg-white">取消</button>
+          <button id="clp-save-btn" type="button" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">保存自动策略</button>
+        </div>
+      `;
     }
+  }
+
+  function collectCleanupPolicyForm() {
+    const statuses = Array.from(document.querySelectorAll('[data-clp-status]:checked')).map(
+      el => el.dataset.clpStatus
+    );
+    const daysRaw = Number(document.getElementById('clp-days-inp')?.value ?? 30);
+    return {
+      enabled: Boolean(document.getElementById('clp-enabled-chk')?.checked),
+      statuses,
+      retention_days: Math.max(0, Math.min(3650, Number.isFinite(daysRaw) ? Math.round(daysRaw) : 30)),
+      preserve_retained_fallback_attachments: Boolean(document.getElementById('clp-preserve-chk')?.checked),
+    };
   }
 
   // ---------- Merge Modal ----------
@@ -668,9 +1559,9 @@ export function initDraftsModule(ctx) {
     const ids = Array.from(ds.selectedIds);
     const items = ids
       .map(id => ds.entries.find(x => x.draft_id === id))
-      .filter(x => x && x.status !== 'DISPATCHED' && x.status !== 'MERGED');
+      .filter(x => x && x.status !== 'DISPATCHED' && x.status !== 'MERGED' && x.status !== 'COMPLETED');
     if (items.length < 2) {
-      toast('请至少勾选 2 条可合并的草案', true);
+      toast('请至少勾选 2 条待处理或备忘状态的草案进行合并', true);
       return;
     }
     ds.mergeTargetIds = items.map(x => x.draft_id);
@@ -691,9 +1582,10 @@ export function initDraftsModule(ctx) {
   }
 
   async function confirmMerge() {
-    const ids = Array.isArray(ds.mergeTargetIds) && ds.mergeTargetIds.length >= 2
-      ? ds.mergeTargetIds
-      : Array.from(ds.selectedIds);
+    const ids =
+      Array.isArray(ds.mergeTargetIds) && ds.mergeTargetIds.length >= 2
+        ? ds.mergeTargetIds
+        : Array.from(ds.selectedIds);
     if (ids.length < 2) return;
     const btn = document.getElementById('draft-merge-confirm-btn');
     if (btn) btn.disabled = true;
@@ -722,10 +1614,16 @@ export function initDraftsModule(ctx) {
       const d = await api.getDraft(draftId);
       ds.dispatchDraft = d;
       const wsList = allWorkspaces();
-      const initialWsId = d.matched_workspace_id && wsList.some(w => w.workspace_id === d.matched_workspace_id)
-        ? d.matched_workspace_id
-        : wsList[0]?.workspace_id || '';
-      const initialMode = wsList.length ? 'WORK_TASK' : 'NEW_WORKSPACE_PREFILL';
+      const prefs = readDispatchPrefs();
+      const initialWsId =
+        d.matched_workspace_id && wsList.some(w => w.workspace_id === d.matched_workspace_id)
+          ? d.matched_workspace_id
+          : wsList[0]?.workspace_id || '';
+      const preferredMode =
+        prefs.mode && ['WORK_TASK', 'ACP_TURN', 'NEW_WORKSPACE_PREFILL'].includes(prefs.mode)
+          ? prefs.mode
+          : 'WORK_TASK';
+      const initialMode = wsList.length ? preferredMode : 'NEW_WORKSPACE_PREFILL';
       await renderDispatchModal(initialWsId, initialMode, true);
       openModal('draft-dispatch-modal');
     } catch (err) {
@@ -737,6 +1635,7 @@ export function initDraftsModule(ctx) {
     const d = ds.dispatchDraft;
     if (!d) return;
     const wsList = allWorkspaces();
+    const prefs = readDispatchPrefs();
     const ws = wsList.find(w => w.workspace_id === selectedWsId) || wsList[0] || null;
     const effectiveMode = !wsList.length ? 'NEW_WORKSPACE_PREFILL' : selectedMode;
     let tasks = [];
@@ -757,7 +1656,7 @@ export function initDraftsModule(ctx) {
     if (!ws) {
       syncHint = `<div class="p-2.5 rounded-lg bg-indigo-50 border border-indigo-200 text-indigo-800">当前集群暂无可用工作区，可直接使用草案内容预填新建 Workspace。</div>`;
     } else if (isMigrating) {
-      syncHint = `<div class="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 font-semibold">目标工作区处于 MIGRATING 迁移窗口，按 v2.1 契约禁止分派。</div>`;
+      syncHint = `<div class="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 font-semibold">目标工作区处于 MIGRATING 迁移窗口，禁止分派。</div>`;
     } else if (isExt) {
       syncHint = `<div class="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800">外部 Git 工作区：不改动外部仓历史，附件将以 RETAINED_FALLBACK 保留在 Control 控制台。</div>`;
     } else if (ws?.status === 'ACTIVE' || ws?.status === 'AWAITING_INPUT') {
@@ -782,7 +1681,7 @@ export function initDraftsModule(ctx) {
         <div>
           <label class="block font-semibold text-slate-700 mb-1">落地推进方式</label>
           <select id="disp-mode-sel" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
-            ${wsList.length ? `<option value="WORK_TASK" ${effectiveMode === 'WORK_TASK' ? 'selected' : ''}>创建 WorkTask + TaskItem（默认）</option><option value="ACP_TURN" ${effectiveMode === 'ACP_TURN' ? 'selected' : ''}>直接投递至 ACP 独立会话 (draft-*)</option>` : ''}
+            ${wsList.length ? `<option value="WORK_TASK" ${effectiveMode === 'WORK_TASK' ? 'selected' : ''}>创建 WorkTask + TaskItem（任务完成自动结单）</option><option value="ACP_TURN" ${effectiveMode === 'ACP_TURN' ? 'selected' : ''}>直接投递至 ACP 独立会话 (draft-*)</option>` : ''}
             <option value="NEW_WORKSPACE_PREFILL" ${effectiveMode === 'NEW_WORKSPACE_PREFILL' ? 'selected' : ''}>据此预填新建 Workspace</option>
           </select>
         </div>
@@ -802,7 +1701,7 @@ export function initDraftsModule(ctx) {
       </div>
       ${
         effectiveMode === 'WORK_TASK'
-          ? `<label class="flex items-center gap-2 text-slate-700 cursor-pointer"><input id="disp-trigger-now" type="checkbox" class="rounded border-slate-300" /> 分派后立即触发调度执行（如工作区空闲则立刻开始）</label>`
+          ? `<label class="flex items-center gap-2 text-slate-700 cursor-pointer"><input id="disp-trigger-now" type="checkbox" ${prefs.triggerImmediately ? 'checked' : ''} class="rounded border-slate-300" /> 分派后立即触发调度执行（如工作区空闲则立刻开始）</label>`
           : ''
       }
       ${
@@ -815,8 +1714,13 @@ export function initDraftsModule(ctx) {
           : ''
       }
       ${
+        !isPrefill
+          ? `<label class="flex items-center gap-2 text-slate-700 cursor-pointer"><input id="disp-jump-console" type="checkbox" ${prefs.jumpConsole ? 'checked' : ''} class="rounded border-slate-300" /> 分派成功后自动进入目标工作区交互控制台</label>`
+          : ''
+      }
+      ${
         isPrefill
-          ? `<div class="p-3 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-800">将打开「新建工作区」弹窗，并自动把整理摘要与标签预填至目标与路由关键词。</div>`
+          ? `<div class="p-3 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-800">将打开「新建工作区」弹窗并预填标题、目标与路由关键词；<b>创建成功后将自动交接 DRAFT.md 与全部附件至新工作区，并将本草案置为推进中，后续随工作区完成自动结单。</b></div>`
           : `<div class="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
                <label class="flex items-center gap-2 font-bold text-slate-800 cursor-pointer">
                  <input id="disp-handover-chk" type="checkbox" ${handoverChecked ? 'checked' : ''} class="rounded border-slate-300" />
@@ -863,6 +1767,10 @@ export function initDraftsModule(ctx) {
     if (!d) return;
     const wsId = document.getElementById('disp-ws-sel')?.value || '';
     const mode = document.getElementById('disp-mode-sel')?.value || 'WORK_TASK';
+    const triggerNow = Boolean(document.getElementById('disp-trigger-now')?.checked);
+    const jumpConsole = Boolean(document.getElementById('disp-jump-console')?.checked);
+    writeDispatchPrefs({ mode, triggerImmediately: triggerNow, jumpConsole });
+
     if (mode === 'NEW_WORKSPACE_PREFILL') {
       closeModal('draft-dispatch-modal');
       closeModal('draft-detail-drawer');
@@ -881,7 +1789,7 @@ export function initDraftsModule(ctx) {
         existing_task_id: document.getElementById('disp-existing-task')?.value || null,
         task_name: document.getElementById('disp-task-name')?.value?.trim() || null,
         session_target: document.getElementById('disp-session-target')?.value || null,
-        trigger_immediately: Boolean(document.getElementById('disp-trigger-now')?.checked),
+        trigger_immediately: triggerNow,
         handover_attachments: Boolean(document.getElementById('disp-handover-chk')?.checked),
       });
       closeModal('draft-dispatch-modal');
@@ -889,6 +1797,10 @@ export function initDraftsModule(ctx) {
       ds.selectedIds.delete(d.draft_id);
       toast(`分派成功（${resp.node_sync_state}）${resp.handover_dir ? ` · 已交接至 ${resp.handover_dir}` : ''}`);
       await Promise.all([loadDraftsView(), refreshData()]);
+      if (jumpConsole && wsId && typeof openLiveConsole === 'function') {
+        const sk = resp.draft?.dispatched_session_key || undefined;
+        await openLiveConsole(wsId, sk ? { channel: 'acp', sessionKey: sk } : {});
+      }
     } catch (err) {
       toast(`正式分派失败: ${err.message}`, true);
     } finally {
@@ -1095,14 +2007,82 @@ export function initDraftsModule(ctx) {
     `;
   }
 
-  // ---------- Bind Events ----------
+  async function executeBatch(ids, action, label) {
+    try {
+      const resp = await api.batchDraftAction({ draft_ids: ids, action });
+      for (const sid of resp.succeeded_ids || []) {
+        ds.selectedIds.delete(sid);
+      }
+      await loadDraftsView();
+      const okCnt = (resp.succeeded_ids || []).length;
+      const skipCnt = (resp.skipped || []).length;
+      const extra =
+        action === 'DELETE' && resp.freed_bytes > 0
+          ? `，释放空间 ${fmtBytes(resp.freed_bytes)}`
+          : '';
+      if (skipCnt > 0) {
+        toast(`${label}完成：成功 ${okCnt} 条，跳过 ${skipCnt} 条${extra}`, okCnt === 0);
+      } else {
+        toast(`已${label} ${okCnt} 条草案${extra}`);
+      }
+    } catch (err) {
+      toast(`${label}失败: ${err.message}`, true);
+    }
+  }
+
+  async function runBatch(action, label) {
+    const ids = Array.from(ds.selectedIds);
+    if (!ids.length) return;
+    if (action === 'DELETE') {
+      if (typeof openConfirm === 'function') {
+        openConfirm({
+          title: '批量永久删除草案',
+          sub: '删除后不可恢复，但已交接至工作区 Git 的文件绝对不受影响',
+          message: `确定永久删除已选中的 ${ids.length} 条草案吗？推进中（DISPATCHED）的草案会自动受保护跳过。`,
+          target: `选中 ${ids.length} 条草案`,
+          confirmText: `确认删除 ${ids.length} 条`,
+          danger: true,
+          onConfirm: () => executeBatch(ids, action, label),
+        });
+        return;
+      }
+      if (!window.confirm(`确定永久删除已选中的 ${ids.length} 条草案吗？已交接至工作区 Git 的文件不会受影响。`)) {
+        return;
+      }
+    }
+    await executeBatch(ids, action, label);
+  }
+
+  async function addDetailActionItem() {
+    if (!ds.activeDraft) return;
+    const inp = document.getElementById('dd-new-action-item');
+    const txt = (inp?.value || '').trim();
+    if (!txt) return;
+    const items = [...(ds.activeDraft.action_items || []), txt];
+    const done = [...(ds.activeDraft.action_items_done || []), false];
+    try {
+      ds.activeDraft = await api.patchDraft(ds.activeDraft.draft_id, {
+        action_items: items,
+        action_items_done: done,
+        lock_edited_fields: true,
+      });
+      renderDraftDetail();
+      await loadDraftsView();
+    } catch (err) {
+      toast(`添加行动项失败: ${err.message}`, true);
+    }
+  }
+
+  // ---------- Bind Static Events ----------
   document.getElementById('open-quick-capture-btn')?.addEventListener('click', openQuickCapture);
+  document.getElementById('open-draft-cleanup-btn')?.addEventListener('click', openCleanupModal);
   document.getElementById('open-draft-triage-settings-btn')?.addEventListener('click', openTriageSettings);
   document.getElementById('open-draft-webhook-btn')?.addEventListener('click', openWebhookDrawer);
   document.getElementById('qc-submit-btn')?.addEventListener('click', submitQuickCapture);
   document.getElementById('draft-batch-merge-btn')?.addEventListener('click', openMergeModal);
   document.getElementById('draft-merge-confirm-btn')?.addEventListener('click', confirmMerge);
   document.getElementById('draft-dispatch-confirm-btn')?.addEventListener('click', confirmDispatch);
+  document.getElementById('draft-complete-confirm-btn')?.addEventListener('click', confirmCompleteDraft);
   document.getElementById('draft-triage-save-btn')?.addEventListener('click', saveTriageSettings);
   document.getElementById('draft-triage-test-btn')?.addEventListener('click', testTriageSettings);
 
@@ -1110,74 +2090,44 @@ export function initDraftsModule(ctx) {
     ds.selectedIds.clear();
     renderInbox();
   });
-  document.getElementById('draft-batch-retriage-btn')?.addEventListener('click', async () => {
-    const ids = Array.from(ds.selectedIds);
-    let failCount = 0;
-    for (const id of ids) {
-      try {
-        await api.retriageDraft(id);
-      } catch (_) {
-        failCount++;
-      }
-    }
-    await loadDraftsView();
-    if (failCount > 0) {
-      toast(`批量重整理完成，但有 ${failCount} 条失败`, true);
-    } else {
-      toast('已完成批量重整理');
-    }
-  });
-  document.getElementById('draft-batch-keep-btn')?.addEventListener('click', async () => {
-    const ids = Array.from(ds.selectedIds);
-    let failCount = 0;
-    for (const id of ids) {
-      try {
-        await api.patchDraft(id, { status: 'KEPT' });
-        ds.selectedIds.delete(id);
-      } catch (_) {
-        failCount++;
-      }
-    }
-    await loadDraftsView();
-    if (failCount > 0) {
-      toast(`部分保留失败（失败 ${failCount} 条）`, true);
-    } else {
-      toast('已标记为备忘保留');
-    }
-  });
-  document.getElementById('draft-batch-archive-btn')?.addEventListener('click', async () => {
-    const ids = Array.from(ds.selectedIds);
-    let failCount = 0;
-    for (const id of ids) {
-      try {
-        await api.patchDraft(id, { status: 'ARCHIVED' });
-        ds.selectedIds.delete(id);
-      } catch (_) {
-        failCount++;
-      }
-    }
-    await loadDraftsView();
-    if (failCount > 0) {
-      toast(`部分归档失败（失败 ${failCount} 条）`, true);
-    } else {
-      toast('已批量归档');
-    }
-  });
+  document.getElementById('draft-batch-complete-btn')?.addEventListener('click', () => runBatch('COMPLETE', '批量标为完成'));
+  document.getElementById('draft-batch-retriage-btn')?.addEventListener('click', () => runBatch('RETRIAGE', '批量重整理'));
+  document.getElementById('draft-batch-keep-btn')?.addEventListener('click', () => runBatch('KEEP', '保留备忘'));
+  document.getElementById('draft-batch-archive-btn')?.addEventListener('click', () => runBatch('ARCHIVE', '归档'));
+  document.getElementById('draft-batch-delete-btn')?.addEventListener('click', () => runBatch('DELETE', '永久删除'));
 
   document.getElementById('draft-filter-domain')?.addEventListener('change', e => {
     ds.domain = e.target.value;
+    ds.pageLimit = 50;
+    ds.exhausted = false;
     loadDraftsView();
   });
   document.getElementById('draft-filter-kind')?.addEventListener('change', e => {
     ds.kind = e.target.value;
+    ds.pageLimit = 50;
+    ds.exhausted = false;
     loadDraftsView();
   });
   document.getElementById('draft-filter-workspace')?.addEventListener('change', e => {
     ds.workspace = e.target.value;
+    ds.pageLimit = 50;
+    ds.exhausted = false;
+    loadDraftsView();
+  });
+  document.getElementById('draft-filter-sort')?.addEventListener('change', e => {
+    ds.sortBy = e.target.value;
+    loadDraftsView();
+  });
+  document.getElementById('draft-filter-att-btn')?.addEventListener('click', () => {
+    ds.hasAttachments = !ds.hasAttachments;
+    ds.pageLimit = 50;
+    ds.exhausted = false;
     loadDraftsView();
   });
   document.getElementById('draft-filter-search')?.addEventListener('input', e => {
     ds.search = e.target.value;
+    ds.pageLimit = 50;
+    ds.exhausted = false;
     clearTimeout(ds.searchTimer);
     ds.searchTimer = setTimeout(() => loadDraftsView(), 220);
   });
@@ -1239,6 +2189,11 @@ export function initDraftsModule(ctx) {
   });
 
   document.addEventListener('keydown', e => {
+    if (e.target?.id === 'dd-new-action-item' && e.key === 'Enter') {
+      e.preventDefault();
+      addDetailActionItem();
+      return;
+    }
     if (!e.altKey || e.isComposing || e.ctrlKey || e.metaKey || e.shiftKey) return;
     if (e.key !== 'n' && e.key !== 'N') return;
     const tgt = e.target;
@@ -1256,9 +2211,8 @@ export function initDraftsModule(ctx) {
     openQuickCapture();
   });
 
-  // Delegated listeners for drafts tab, detail drawer, preview, and webhook drawer
+  // Delegated click listeners
   document.addEventListener('click', async e => {
-
     const rmQc = e.target.closest('[data-qc-rm]');
     if (rmQc) {
       ds.qcFiles.splice(Number(rmQc.dataset.qcRm), 1);
@@ -1269,6 +2223,18 @@ export function initDraftsModule(ctx) {
     const sub = e.target.closest('[data-draft-subtab]');
     if (sub) {
       ds.subTab = sub.dataset.draftSubtab;
+      if (ds.subTab !== 'DISPATCHED') ds.execState = 'ALL';
+      ds.pageLimit = 50;
+      ds.exhausted = false;
+      await loadDraftsView();
+      return;
+    }
+
+    const execBtn = e.target.closest('[data-draft-exec]');
+    if (execBtn) {
+      ds.execState = execBtn.dataset.draftExec;
+      ds.pageLimit = 50;
+      ds.exhausted = false;
       await loadDraftsView();
       return;
     }
@@ -1276,15 +2242,112 @@ export function initDraftsModule(ctx) {
     const kpi = e.target.closest('[data-draft-kpi]');
     if (kpi) {
       const target = kpi.dataset.draftKpi;
-      if (target === 'LIFE') {
-        ds.subTab = 'ALL';
-        ds.domain = 'LIFE';
-        const sel = document.getElementById('draft-filter-domain');
-        if (sel) sel.value = 'LIFE';
+      ds.pageLimit = 50;
+      ds.exhausted = false;
+      if (target === 'WITH_ATT') {
+        ds.hasAttachments = !ds.hasAttachments;
+        if (ds.hasAttachments) ds.subTab = 'ALL';
       } else {
+        ds.hasAttachments = false;
         ds.subTab = target;
+        if (target !== 'DISPATCHED') ds.execState = 'ALL';
       }
       await loadDraftsView();
+      return;
+    }
+
+    if (e.target.id === 'draft-load-more-btn') {
+      const prevLen = ds.entries.length;
+      ds.pageLimit = Math.min(500, ds.pageLimit + 50);
+      await loadDraftsView();
+      if (ds.entries.length <= prevLen) {
+        ds.exhausted = true;
+        renderInbox();
+      }
+      return;
+    }
+
+    // Cleanup modal controls
+    const clTab = e.target.closest('[data-cleanup-tab]');
+    if (clTab) {
+      ds.cleanupTab = clTab.dataset.cleanupTab;
+      ds.cleanupArmed = false;
+      renderCleanupModal();
+      return;
+    }
+
+    const clPreset = e.target.closest('[data-cl-days-preset]');
+    if (clPreset) {
+      ds.cleanupForm.olderThanDays = Number(clPreset.dataset.clDaysPreset || 0);
+      ds.cleanupArmed = false;
+      await refreshCleanupPreview();
+      return;
+    }
+
+    if (e.target.id === 'cl-toggle-samples-btn') {
+      ds.cleanupSamplesExpanded = !ds.cleanupSamplesExpanded;
+      renderCleanupModal();
+      return;
+    }
+
+    if (e.target.id === 'cl-exec-btn') {
+      const matched = Number(ds.cleanupPreview?.matched_count || 0);
+      if (matched <= 0) return;
+      if (!ds.cleanupArmed) {
+        ds.cleanupArmed = true;
+        renderCleanupModal();
+        return;
+      }
+      const btn = e.target;
+      btn.disabled = true;
+      try {
+        const res = await api.executeDraftCleanup(buildCleanupRequestPayload());
+        ds.cleanupArmed = false;
+        closeModal('draft-cleanup-modal');
+        toast(
+          `已清理 ${res.deleted_count} 条终态草案，回收 ${res.freed_attachments} 份本地附件（释放 ${fmtBytes(res.freed_bytes)}）`
+        );
+        await loadDraftsView();
+      } catch (err) {
+        toast(`执行终态清理失败: ${err.message}`, true);
+        ds.cleanupArmed = false;
+        renderCleanupModal();
+      }
+      return;
+    }
+
+    if (e.target.id === 'clp-save-btn') {
+      const payload = collectCleanupPolicyForm();
+      if (!payload.statuses.length) {
+        toast('请至少勾选一种终态类型（已完成 / 已合并 / 已归档）', true);
+        return;
+      }
+      const btn = e.target;
+      btn.disabled = true;
+      try {
+        ds.cleanupSettings = await api.updateDraftCleanupSettings(payload);
+        toast(ds.cleanupSettings.enabled ? '已开启并保存自动清理策略' : '已保存自动清理策略（当前关闭）');
+        renderCleanupModal();
+      } catch (err) {
+        toast(`保存策略失败: ${err.message}`, true);
+      } finally {
+        btn.disabled = false;
+      }
+      return;
+    }
+
+    if (e.target.id === 'clp-preview-now-btn') {
+      const p = collectCleanupPolicyForm();
+      if (!p.statuses.length) {
+        toast('请至少勾选一种终态类型再试算', true);
+        return;
+      }
+      ds.cleanupForm.statuses = p.statuses;
+      ds.cleanupForm.olderThanDays = p.retention_days;
+      ds.cleanupForm.domain = 'ALL';
+      ds.cleanupForm.preserveRetained = p.preserve_retained_fallback_attachments;
+      ds.cleanupTab = 'manual';
+      await refreshCleanupPreview();
       return;
     }
 
@@ -1292,6 +2355,47 @@ export function initDraftsModule(ctx) {
     if (ddTab) {
       ds.detailTab = ddTab.dataset.ddTab;
       renderDraftDetail();
+      return;
+    }
+
+    if (e.target.id === 'dd-add-action-item-btn') {
+      await addDetailActionItem();
+      return;
+    }
+
+    const rmItem = e.target.closest('[data-dd-rm-item]');
+    if (rmItem && ds.activeDraft) {
+      const idx = Number(rmItem.dataset.ddRmItem);
+      const items = [...(ds.activeDraft.action_items || [])];
+      const done = [...(ds.activeDraft.action_items_done || [])];
+      items.splice(idx, 1);
+      done.splice(idx, 1);
+      try {
+        ds.activeDraft = await api.patchDraft(ds.activeDraft.draft_id, {
+          action_items: items,
+          action_items_done: done,
+          lock_edited_fields: true,
+        });
+        renderDraftDetail();
+        await loadDraftsView();
+      } catch (err) {
+        toast(`删除行动项失败: ${err.message}`, true);
+      }
+      return;
+    }
+
+    if (e.target.id === 'dd-save-resolution-btn' && ds.activeDraft) {
+      try {
+        const nextRes = (document.getElementById('dd-resolution-inp')?.value ?? '').trim();
+        ds.activeDraft = await api.patchDraft(ds.activeDraft.draft_id, {
+          resolution_summary: nextRes,
+        });
+        renderDraftDetail();
+        await loadDraftsView();
+        toast('已保存结单备注');
+      } catch (err) {
+        toast(`保存结单备注失败: ${err.message}`, true);
+      }
       return;
     }
 
@@ -1405,6 +2509,16 @@ export function initDraftsModule(ctx) {
         await openDraftDetail(did);
       } else if (act === 'open-dispatch') {
         await openDispatchModal(did);
+      } else if (act === 'open-complete') {
+        await openCompleteModal(did);
+      } else if (act === 'reopen') {
+        const updated = await api.reopenDraft(did, {});
+        if (ds.activeDraft?.draft_id === did) {
+          ds.activeDraft = updated;
+          renderDraftDetail();
+        }
+        await loadDraftsView();
+        toast(`草案 ${did} 已退回待处理`);
       } else if (act === 'retriage') {
         await api.retriageDraft(did);
         await loadDraftsView();
@@ -1422,11 +2536,31 @@ export function initDraftsModule(ctx) {
         await loadDraftsView();
         toast('已归档草案');
       } else if (act === 'delete') {
-        await api.deleteDraft(did);
-        ds.selectedIds.delete(did);
-        closeModal('draft-detail-drawer');
-        await loadDraftsView();
-        toast('已删除草案');
+        const targetDraft = ds.entries.find(x => x.draft_id === did) || ds.activeDraft;
+        const doDelete = async () => {
+          try {
+            await api.deleteDraft(did);
+            ds.selectedIds.delete(did);
+            if (ds.activeDraft?.draft_id === did) closeModal('draft-detail-drawer');
+            await loadDraftsView();
+            toast('已永久删除草案');
+          } catch (err) {
+            toast(`删除失败: ${err.message}`, true);
+          }
+        };
+        if (typeof openConfirm === 'function') {
+          openConfirm({
+            title: '永久删除草案',
+            sub: '删除后不可恢复，已交接至工作区 Git 的文件不会受影响',
+            message: '确定永久删除该草案及其未交接的本地临时附件吗？',
+            target: `${did}${targetDraft?.title ? ` · ${targetDraft.title}` : ''}`,
+            confirmText: '确认永久删除',
+            danger: true,
+            onConfirm: doDelete,
+          });
+        } else {
+          await doDelete();
+        }
       } else if (act === 'pick-cand' && ds.activeDraft) {
         ds.activeDraft = await api.patchDraft(did, {
           matched_workspace_id: actBtn.dataset.wsId,
@@ -1446,6 +2580,13 @@ export function initDraftsModule(ctx) {
         closeModal('draft-detail-drawer');
         const filePath = actBtn.dataset.filePath || undefined;
         await openWorkspaceFiles(actBtn.dataset.wsId, filePath);
+      } else if (act === 'jump-console') {
+        closeModal('draft-detail-drawer');
+        const wsId = actBtn.dataset.wsId;
+        const sk = actBtn.dataset.sessionKey || '';
+        if (wsId && typeof openLiveConsole === 'function') {
+          await openLiveConsole(wsId, sk ? { channel: 'acp', sessionKey: sk } : {});
+        }
       }
     } catch (err) {
       toast(`操作失败: ${err.message}`, true);
@@ -1485,6 +2626,46 @@ export function initDraftsModule(ctx) {
       renderInbox();
       return;
     }
+
+    const chkItem = e.target.closest?.('[data-dd-check-item]');
+    if (chkItem && ds.activeDraft) {
+      const idx = Number(chkItem.dataset.ddCheckItem);
+      const len = (ds.activeDraft.action_items || []).length;
+      const done = Array.from({ length: len }, (_, i) => Boolean(ds.activeDraft.action_items_done?.[i]));
+      done[idx] = Boolean(chkItem.checked);
+      try {
+        ds.activeDraft = await api.patchDraft(ds.activeDraft.draft_id, {
+          action_items_done: done,
+        });
+        renderDraftDetail();
+        await loadDraftsView();
+      } catch (err) {
+        toast(`更新行动项状态失败: ${err.message}`, true);
+      }
+      return;
+    }
+
+    if (e.target?.dataset?.clStatus) {
+      ds.cleanupForm.statuses = Array.from(document.querySelectorAll('[data-cl-status]:checked')).map(
+        el => el.dataset.clStatus
+      );
+      ds.cleanupArmed = false;
+      scheduleCleanupPreview();
+      return;
+    }
+    if (e.target?.id === 'cl-domain-sel') {
+      ds.cleanupForm.domain = e.target.value;
+      ds.cleanupArmed = false;
+      scheduleCleanupPreview();
+      return;
+    }
+    if (e.target?.id === 'cl-preserve-chk') {
+      ds.cleanupForm.preserveRetained = Boolean(e.target.checked);
+      ds.cleanupArmed = false;
+      scheduleCleanupPreview();
+      return;
+    }
+
     if (e.target?.id === 'dd-add-att-input' && e.target.files?.length && ds.activeDraft) {
       const fd = new FormData();
       Array.from(e.target.files).forEach(f => fd.append('files', f, f.name));
@@ -1498,6 +2679,15 @@ export function initDraftsModule(ctx) {
       } catch (err) {
         toast(`上传附件失败: ${err.message}`, true);
       }
+    }
+  });
+
+  document.addEventListener('input', e => {
+    if (e.target?.id === 'cl-days-input') {
+      const val = Number(e.target.value || 0);
+      ds.cleanupForm.olderThanDays = Number.isFinite(val) ? Math.max(0, Math.min(3650, Math.round(val))) : 0;
+      ds.cleanupArmed = false;
+      scheduleCleanupPreview();
     }
   });
 

@@ -5,6 +5,8 @@ use crate::{
         notify_task_item_created, submit_workspace_turn_inner,
     },
     draft_triage::{execute_draft_triage, test_triage_settings},
+    hosting_proxy::{HOSTING_PROXY_INPUT, ProxyInputMsg},
+    messages::decode_reply,
 };
 use axum::{
     Json, Router,
@@ -15,28 +17,37 @@ use axum::{
     routing::{get, patch, post},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use chrono::{DateTime, Utc};
+use modorch::{ComponentRef, Destination, MessageOptions, ServiceHandle};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     path::Path as FsPath,
     sync::Arc,
+    time::Duration,
 };
 use taskflow_proto::{
-    AttachmentHandoverStatus, CreateDraftIngestTokenRequest, CreateDraftIngestTokenResponse,
-    CreateDraftRequest, CreateTaskItemRequest, CreateWorkTaskRequest, DispatchDraftRequest,
-    DispatchDraftResponse, DraftAttachment, DraftDispatchMode, DraftDomain, DraftEntry, DraftKind,
-    DraftListQuery, DraftListResponse, DraftSource, DraftStatus, DraftTriageSettings,
-    ExecutionDriverMode, GitRepoSource, IngestDraftRequest, IngestDraftResponse,
-    MergeDraftsRequest, PatchDraftIngestTokenRequest, PatchDraftRequest, RetriageDraftRequest,
-    SubmitWorkspaceTurnRequest, TaskFlowError, TaskFlowResult, TaskPriority,
-    TestDraftTriageSettingsResponse, UpdateDraftTriageSettingsRequest, WorkspaceStatus,
-    build_content_disposition_attachment, sanitize_attachment_filename,
+    AttachmentHandoverStatus, BatchDraftActionRequest, BatchDraftActionResponse,
+    BatchDraftSkippedItem, CompleteDraftRequest, CreateDraftIngestTokenRequest,
+    CreateDraftIngestTokenResponse, CreateDraftRequest, CreateTaskItemRequest,
+    CreateWorkTaskRequest, DispatchDraftRequest, DispatchDraftResponse, DraftAttachment,
+    DraftBatchAction, DraftCleanupPreviewResponse, DraftCleanupRequest, DraftCleanupResponse,
+    DraftCleanupSettings, DraftDispatchMode, DraftDomain, DraftEntry, DraftKind, DraftListQuery,
+    DraftListResponse, DraftSource, DraftStatus, DraftTriageSettings, ExecutionDriverMode,
+    GitRepoSource, IngestDraftRequest, IngestDraftResponse, MergeDraftsRequest,
+    PatchDraftIngestTokenRequest, PatchDraftRequest, ReopenDraftRequest, RetriageDraftRequest,
+    SubmitWorkspaceTurnRequest, TaskFlowError, TaskFlowResult, TaskItemStatus, TaskPriority,
+    TestDraftTriageSettingsResponse, UpdateDraftCleanupSettingsRequest,
+    UpdateDraftTriageSettingsRequest, WorkspaceInputAck, WorkspaceInputCommand,
+    WorkspaceInputPayload, WorkspaceStatus, build_content_disposition_attachment,
+    sanitize_attachment_filename,
 };
 use taskflow_storage::{
     AttachmentHandoverUpdate, CreateDraftRecord, DraftDispatchRecord, MAX_DRAFT_ATTACHMENTS_COUNT,
     MAX_DRAFT_ATTACHMENTS_TOTAL_BYTES_U64, MAX_DRAFT_RAW_CONTENT_BYTES, NewDraftAttachmentRecord,
+    TaskFlowRepo,
 };
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -75,12 +86,24 @@ pub(crate) fn draft_routes() -> Router<HttpState> {
             post(rotate_ingest_token),
         )
         .route("/api/v1/drafts/merge", post(merge_drafts))
+        .route("/api/v1/drafts/batch", post(batch_draft_action))
+        .route(
+            "/api/v1/drafts/cleanup/preview",
+            post(preview_cleanup_drafts),
+        )
+        .route("/api/v1/drafts/cleanup", post(execute_cleanup_drafts))
+        .route(
+            "/api/v1/drafts/cleanup-settings",
+            get(get_cleanup_settings).put(put_cleanup_settings),
+        )
         .route(
             "/api/v1/drafts/{draft_id}",
             get(get_draft).patch(patch_draft).delete(delete_draft),
         )
         .route("/api/v1/drafts/{draft_id}/triage", post(retriage_draft))
         .route("/api/v1/drafts/{draft_id}/dispatch", post(dispatch_draft))
+        .route("/api/v1/drafts/{draft_id}/complete", post(complete_draft))
+        .route("/api/v1/drafts/{draft_id}/reopen", post(reopen_draft))
         .route(
             "/api/v1/drafts/{draft_id}/attachments",
             post(upload_draft_attachments).layer(DefaultBodyLimit::max(MAX_DRAFT_BODY_LIMIT)),
@@ -784,8 +807,13 @@ fn build_draft_handover_markdown(
     }
     if !draft.action_items.is_empty() {
         out.push_str("## 行动项\n\n");
-        for item in &draft.action_items {
-            out.push_str(&format!("- [ ] {item}\n"));
+        for (idx, item) in draft.action_items.iter().enumerate() {
+            let mark = if draft.action_items_done.get(idx).copied().unwrap_or(false) {
+                "x"
+            } else {
+                " "
+            };
+            out.push_str(&format!("- [{mark}] {item}\n"));
         }
         out.push('\n');
     }
@@ -1079,7 +1107,7 @@ async fn upload_draft_attachments(
     let existing = lease.get_draft(&draft_id).await?;
     if matches!(
         existing.status,
-        DraftStatus::Dispatched | DraftStatus::Merged
+        DraftStatus::Dispatched | DraftStatus::Merged | DraftStatus::Completed
     ) {
         return Err(TaskFlowError::Conflict(format!(
             "draft '{draft_id}' is already {} and cannot accept attachments",
@@ -1283,7 +1311,10 @@ async fn dispatch_draft(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let draft = lease.get_draft(&draft_id).await?;
-    if matches!(draft.status, DraftStatus::Dispatched | DraftStatus::Merged) {
+    if matches!(
+        draft.status,
+        DraftStatus::Dispatched | DraftStatus::Merged | DraftStatus::Completed
+    ) {
         return Err(TaskFlowError::Conflict(format!(
             "draft '{draft_id}' is already {}",
             draft.status.as_str()
@@ -1311,7 +1342,8 @@ async fn dispatch_draft(
         }));
     }
 
-    if req.mode == DraftDispatchMode::NewWorkspacePrefill {
+    let ws_id = req.workspace_id.trim();
+    if req.mode == DraftDispatchMode::NewWorkspacePrefill && ws_id.is_empty() {
         return Ok(Json(DispatchDraftResponse {
             draft,
             created_task_id: None,
@@ -1322,7 +1354,6 @@ async fn dispatch_draft(
         }));
     }
 
-    let ws_id = req.workspace_id.trim();
     if ws_id.is_empty() {
         return Err(
             TaskFlowError::InvalidRequest("workspace_id is required for dispatch".into()).into(),
@@ -1338,7 +1369,7 @@ async fn dispatch_draft(
     }
 
     // Validate optional `existing_task_id` BEFORE performing any Git commit or file handover.
-    let validated_existing_task_id = if req.mode != DraftDispatchMode::AcpTurn
+    let validated_existing_task_id = if req.mode == DraftDispatchMode::WorkTask
         && let Some(existing_tid) = req
             .existing_task_id
             .as_deref()
@@ -1481,6 +1512,9 @@ async fn dispatch_draft(
         } else {
             node_sync_state = "RETAINED_FALLBACK".to_string();
             for att in &draft.attachments {
+                if att.handover_status == AttachmentHandoverStatus::HandedOver {
+                    continue;
+                }
                 retained_filenames.push(att.original_filename.clone());
                 attachment_updates.push(AttachmentHandoverUpdate {
                     attachment_id: att.attachment_id.clone(),
@@ -1511,6 +1545,7 @@ async fn dispatch_draft(
         .to_string();
 
     let (created_task_id, created_item_id, dispatched_session_key) = match req.mode {
+        DraftDispatchMode::NewWorkspacePrefill => (None, None, None),
         DraftDispatchMode::AcpTurn => {
             let short = draft
                 .draft_id
@@ -1614,6 +1649,7 @@ async fn dispatch_draft(
     let (updated_draft, cleanup_paths) = lease
         .mark_draft_dispatched(DraftDispatchRecord {
             draft_id: draft.draft_id.clone(),
+            dispatched_mode: req.mode,
             workspace_id: ws.workspace_id.clone(),
             task_id: created_task_id.clone(),
             item_id: created_item_id.clone(),
@@ -1632,6 +1668,391 @@ async fn dispatch_draft(
         handover_commit_sha,
         node_sync_state,
     }))
+}
+
+async fn complete_draft(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(draft_id): Path<String>,
+    body: Option<Json<CompleteDraftRequest>>,
+) -> Result<Json<DraftEntry>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let draft = lease.get_draft(&draft_id).await?;
+    if draft.status == DraftStatus::Merged {
+        return Err(TaskFlowError::Conflict(format!(
+            "draft '{draft_id}' is MERGED and cannot be marked COMPLETED"
+        ))
+        .into());
+    }
+
+    // Best-effort close linked ACP session if requested and item is currently SESSION_IDLE.
+    if req.complete_acp_session.unwrap_or(false)
+        && let (Some(ws_id), Some(item_id)) = (
+            draft.dispatched_workspace_id.as_deref(),
+            draft.dispatched_item_id.as_deref(),
+        )
+    {
+        let item_is_session_idle = draft.execution.as_ref().and_then(|ex| ex.item_status)
+            == Some(TaskItemStatus::SessionIdle);
+        if item_is_session_idle
+            && let Ok(ws) = lease.get_workspace(ws_id).await
+            && ws.assigned_node_id.is_some()
+        {
+            let session_key = draft
+                .dispatched_session_key
+                .clone()
+                .filter(|k| !k.trim().is_empty())
+                .unwrap_or_else(|| "main".to_string());
+            let cmd = WorkspaceInputCommand {
+                expected_epoch: ws.current_epoch,
+                idempotency_key: format!("draft-complete-{}-{}", draft_id, Uuid::new_v4().simple()),
+                payload: WorkspaceInputPayload::CompleteSessionTurn {
+                    session_key,
+                    item_id: item_id.to_string(),
+                },
+            };
+            match s.external.request::<_, Value>(
+                HOSTING_PROXY_INPUT,
+                Destination::Component(ComponentRef::module("hosting-proxy")),
+                ProxyInputMsg {
+                    workspace_id: ws_id.to_string(),
+                    cmd,
+                },
+                MessageOptions::default(),
+            ) {
+                Ok(handle) => match handle.wait(Duration::from_secs(10)).await {
+                    Ok(reply) => {
+                        if let Err(err) = decode_reply::<WorkspaceInputAck>(reply) {
+                            tracing::warn!(
+                                draft_id = %draft_id,
+                                workspace_id = %ws_id,
+                                item_id = %item_id,
+                                error = %err,
+                                "best-effort CompleteSessionTurn rejected by node while completing draft"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            draft_id = %draft_id,
+                            workspace_id = %ws_id,
+                            item_id = %item_id,
+                            error = %err,
+                            "best-effort CompleteSessionTurn timed out or failed while completing draft"
+                        );
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!(
+                        draft_id = %draft_id,
+                        workspace_id = %ws_id,
+                        error = %err,
+                        "best-effort CompleteSessionTurn request dispatch failed"
+                    );
+                }
+            }
+        }
+    }
+
+    let completed_by = if draft.status == DraftStatus::Dispatched {
+        "MANUAL_REVIEW"
+    } else {
+        "MANUAL"
+    };
+    let updated = lease
+        .complete_draft(&draft_id, req.resolution_summary, completed_by)
+        .await?;
+    Ok(Json(updated))
+}
+
+async fn reopen_draft(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(draft_id): Path<String>,
+    body: Option<Json<ReopenDraftRequest>>,
+) -> Result<Json<DraftEntry>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let updated = lease.reopen_draft(&draft_id).await?;
+    if let Some(reason) = body
+        .and_then(|b| b.0.reason)
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+    {
+        tracing::info!(
+            draft_id = %draft_id,
+            reopen_count = updated.reopen_count,
+            reason = %reason,
+            "draft reopened"
+        );
+    }
+    Ok(Json(updated))
+}
+
+async fn batch_draft_action(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Json(req): Json<BatchDraftActionRequest>,
+) -> Result<Json<BatchDraftActionResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let mut unique_ids = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in req.draft_ids {
+        let trimmed = raw.trim().to_string();
+        if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
+            unique_ids.push(trimmed);
+        }
+    }
+    if unique_ids.is_empty() {
+        return Err(TaskFlowError::InvalidRequest("draft_ids cannot be empty".into()).into());
+    }
+    if unique_ids.len() > 200 {
+        return Err(TaskFlowError::InvalidRequest(
+            "batch action supports at most 200 drafts".into(),
+        )
+        .into());
+    }
+
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+
+    let mut resp = BatchDraftActionResponse::default();
+    for id in unique_ids {
+        match req.action {
+            DraftBatchAction::Complete => {
+                match lease
+                    .complete_draft(&id, req.resolution_summary.clone(), "MANUAL")
+                    .await
+                {
+                    Ok(_) => resp.succeeded_ids.push(id),
+                    Err(e) => resp.skipped.push(BatchDraftSkippedItem {
+                        draft_id: id,
+                        reason: e.to_string(),
+                    }),
+                }
+            }
+            DraftBatchAction::Keep => {
+                match lease
+                    .patch_draft(
+                        &id,
+                        PatchDraftRequest {
+                            status: Some(DraftStatus::Kept),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                {
+                    Ok(_) => resp.succeeded_ids.push(id),
+                    Err(e) => resp.skipped.push(BatchDraftSkippedItem {
+                        draft_id: id,
+                        reason: e.to_string(),
+                    }),
+                }
+            }
+            DraftBatchAction::Archive => {
+                match lease
+                    .patch_draft(
+                        &id,
+                        PatchDraftRequest {
+                            status: Some(DraftStatus::Archived),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                {
+                    Ok(_) => resp.succeeded_ids.push(id),
+                    Err(e) => resp.skipped.push(BatchDraftSkippedItem {
+                        draft_id: id,
+                        reason: e.to_string(),
+                    }),
+                }
+            }
+            DraftBatchAction::Reopen => match lease.reopen_draft(&id).await {
+                Ok(_) => resp.succeeded_ids.push(id),
+                Err(e) => resp.skipped.push(BatchDraftSkippedItem {
+                    draft_id: id,
+                    reason: e.to_string(),
+                }),
+            },
+            DraftBatchAction::Delete => {
+                let draft = match lease.get_draft(&id).await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        resp.skipped.push(BatchDraftSkippedItem {
+                            draft_id: id,
+                            reason: e.to_string(),
+                        });
+                        continue;
+                    }
+                };
+                if draft.status == DraftStatus::Dispatched {
+                    resp.skipped.push(BatchDraftSkippedItem {
+                        draft_id: id,
+                        reason: "推进中草案受保护，请先完成或退回后再删除".into(),
+                    });
+                    continue;
+                }
+                let local_count = draft
+                    .attachments
+                    .iter()
+                    .filter(|a| a.handover_status != AttachmentHandoverStatus::HandedOver)
+                    .count() as u64;
+                let local_bytes: u64 = draft
+                    .attachments
+                    .iter()
+                    .filter(|a| a.handover_status != AttachmentHandoverStatus::HandedOver)
+                    .map(|a| a.size_bytes)
+                    .sum();
+                match lease.delete_draft(&id).await {
+                    Ok(paths) => {
+                        remove_local_attachments(&s.draft_attachments_dir, &paths);
+                        resp.freed_attachments += local_count;
+                        resp.freed_bytes = resp.freed_bytes.saturating_add(local_bytes);
+                        resp.succeeded_ids.push(id);
+                    }
+                    Err(e) => resp.skipped.push(BatchDraftSkippedItem {
+                        draft_id: id,
+                        reason: e.to_string(),
+                    }),
+                }
+            }
+            DraftBatchAction::Retriage => {
+                match execute_draft_triage(&lease, &s.int_http, &s.cluster_token, &id, None, false)
+                    .await
+                {
+                    Ok(_) => resp.succeeded_ids.push(id),
+                    Err(e) => resp.skipped.push(BatchDraftSkippedItem {
+                        draft_id: id,
+                        reason: e.to_string(),
+                    }),
+                }
+            }
+        }
+    }
+
+    Ok(Json(resp))
+}
+
+async fn preview_cleanup_drafts(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Json(req): Json<DraftCleanupRequest>,
+) -> Result<Json<DraftCleanupPreviewResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(lease.preview_cleanup_drafts(&req).await?))
+}
+
+async fn execute_cleanup_drafts(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Json(req): Json<DraftCleanupRequest>,
+) -> Result<Json<DraftCleanupResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let (resp, cleanup_paths) = lease.execute_cleanup_drafts(&req).await?;
+    remove_local_attachments(&s.draft_attachments_dir, &cleanup_paths);
+    Ok(Json(resp))
+}
+
+async fn get_cleanup_settings(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+) -> Result<Json<DraftCleanupSettings>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(lease.get_draft_cleanup_settings().await?))
+}
+
+async fn put_cleanup_settings(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateDraftCleanupSettingsRequest>,
+) -> Result<Json<DraftCleanupSettings>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(Json(lease.update_draft_cleanup_settings(req).await?))
+}
+
+pub(crate) async fn run_scheduled_draft_cleanup_once(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    attachments_dir: &FsPath,
+) {
+    let Ok(lease) = repo_handle.acquire() else {
+        return;
+    };
+    let settings = match lease.get_draft_cleanup_settings().await {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::warn!(error = %err, "read draft cleanup settings failed");
+            return;
+        }
+    };
+    if !settings.enabled {
+        return;
+    }
+    if let Some(ref last_run) = settings.last_run_at
+        && let Ok(parsed) = DateTime::parse_from_rfc3339(last_run)
+    {
+        let elapsed = Utc::now().signed_duration_since(parsed.with_timezone(&Utc));
+        if elapsed < chrono::Duration::hours(6) {
+            return;
+        }
+    }
+
+    let req = DraftCleanupRequest {
+        statuses: settings.statuses,
+        older_than_days: Some(settings.retention_days),
+        domain: None,
+        preserve_retained_fallback_attachments: Some(
+            settings.preserve_retained_fallback_attachments,
+        ),
+        draft_ids: None,
+    };
+    match lease.execute_cleanup_drafts(&req).await {
+        Ok((resp, paths)) => {
+            remove_local_attachments(attachments_dir, &paths);
+            if let Err(err) = lease
+                .record_draft_cleanup_run(resp.deleted_count, resp.freed_bytes)
+                .await
+            {
+                tracing::warn!(error = %err, "record draft cleanup run failed");
+            }
+            if resp.deleted_count > 0 {
+                tracing::info!(
+                    deleted_count = resp.deleted_count,
+                    freed_attachments = resp.freed_attachments,
+                    freed_bytes = resp.freed_bytes,
+                    "scheduled terminal draft cleanup completed"
+                );
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "scheduled terminal draft cleanup failed");
+        }
+    }
 }
 
 async fn get_triage_settings(

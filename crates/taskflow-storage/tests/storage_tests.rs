@@ -3494,6 +3494,7 @@ async fn draft_dispatch_handover_triage_settings_and_ingest_tokens() {
     let (dispatched, cleanup_paths) = repo
         .mark_draft_dispatched(DraftDispatchRecord {
             draft_id: d_in.draft_id.clone(),
+            dispatched_mode: taskflow_proto::DraftDispatchMode::WorkTask,
             workspace_id: "ws-target".into(),
             task_id: Some("WT-1".into()),
             item_id: Some("TI-1".into()),
@@ -3697,6 +3698,7 @@ async fn draft_security_locking_atomicity_and_query_edge_cases() {
     // 5. Double dispatch & editing finalized drafts are rejected with Conflict.
     repo.mark_draft_dispatched(DraftDispatchRecord {
         draft_id: d1.draft_id.clone(),
+        dispatched_mode: taskflow_proto::DraftDispatchMode::AcpTurn,
         workspace_id: "ws-x".into(),
         task_id: None,
         item_id: None,
@@ -3710,6 +3712,7 @@ async fn draft_security_locking_atomicity_and_query_edge_cases() {
     let double_disp = repo
         .mark_draft_dispatched(DraftDispatchRecord {
             draft_id: d1.draft_id.clone(),
+            dispatched_mode: taskflow_proto::DraftDispatchMode::WorkTask,
             workspace_id: "ws-x".into(),
             task_id: None,
             item_id: None,
@@ -3745,4 +3748,577 @@ async fn draft_security_locking_atomicity_and_query_edge_cases() {
         .await
         .unwrap();
     assert_eq!(ok_archive.status, DraftStatus::Archived);
+}
+
+#[tokio::test]
+async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup() {
+    use taskflow_proto::{
+        AttachmentHandoverStatus, CommitReason, CommitWorkspaceStateRequest, CreateTaskItemRequest,
+        CreateWorkTaskRequest, DraftCleanupRequest, DraftDispatchMode, DraftDomain, DraftKind,
+        DraftListQuery, DraftSource, DraftStatus, ExecutionDriverMode, MigrateWorkspaceRequest,
+        MigrationMode, PatchDraftRequest, TaskItemAction, UpdateDraftCleanupSettingsRequest,
+    };
+    use taskflow_storage::{
+        AttachmentHandoverUpdate, CreateDraftRecord, DraftDispatchRecord, NewDraftAttachmentRecord,
+    };
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("node-1".into()),
+        name: "n1".into(),
+        endpoint: "http://127.0.0.1:19999".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec![],
+        max_slots: 4,
+        disk_total_mb: 50_000,
+        disk_used_mb: 1_000,
+        host_info: Some(HostInfo {
+            os_family: "linux".into(),
+            ..Default::default()
+        }),
+    })
+    .await
+    .unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("ws-life".into()),
+                name: "lifecycle-ws".into(),
+                owner_group: "core".into(),
+                common_goal: "test draft lifecycle".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 1. Checklist persistence & alignment
+    let d_work = repo
+        .create_draft(CreateDraftRecord {
+            draft_id: None,
+            raw_content: "修复对账精度问题".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some("对账精度修复".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Issue),
+            tags: vec!["billing".into()],
+            priority: Some(TaskPriority::P1),
+            initial_locked_fields: None,
+        })
+        .await
+        .unwrap();
+    let d_work = repo
+        .patch_draft(
+            &d_work.draft_id,
+            PatchDraftRequest {
+                action_items: Some(vec!["补充单测".into(), "更新文档".into()]),
+                action_items_done: Some(vec![true, false]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(d_work.action_items_done, vec![true, false]);
+
+    // 2. Dispatch WORK_TASK -> execution snapshot -> auto-complete on TaskItem terminal
+    let task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: None,
+                name: "对账修复".into(),
+                goal_description: "goal".into(),
+                priority: TaskPriority::P1,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: None,
+                name: "步骤1".into(),
+                depends_on: vec![],
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: None,
+                exec_command: "echo ok".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    let (disp_work, _) = repo
+        .mark_draft_dispatched(DraftDispatchRecord {
+            draft_id: d_work.draft_id.clone(),
+            dispatched_mode: DraftDispatchMode::WorkTask,
+            workspace_id: ws.workspace_id.clone(),
+            task_id: Some(task.task_id.clone()),
+            item_id: Some(item.item_id.clone()),
+            session_key: None,
+            commit_sha: Some(sha1_hex('1')),
+            attachment_updates: vec![],
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        disp_work
+            .execution
+            .as_ref()
+            .map(|e| e.summary_state.as_str()),
+        Some("QUEUED")
+    );
+
+    let order = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-1".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "test".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &order.order_id,
+            Some("node-1"),
+            WorkspaceStatus::Active,
+        )
+        .await
+        .unwrap();
+    let tok = ws.instance_token.clone().unwrap();
+
+    // Mark item FAILED -> dispatched_attention == 1
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Blocked),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item.item_id.clone()),
+            item_status: Some(TaskItemStatus::Failed),
+            item_progress_pct: Some(50),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: Some("compile failed".into()),
+            disk_quota_exceeded: false,
+        },
+    )
+    .await
+    .unwrap();
+    let list_failed = repo
+        .list_drafts(&DraftListQuery {
+            status: Some("DISPATCHED".into()),
+            exec_state: Some("FAILED".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(list_failed.entries.len(), 1);
+    assert_eq!(list_failed.counts.dispatched_attention, 1);
+
+    // Now commit authoritative state COMPLETED with structured_outcome -> draft auto-completes!
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws.current_epoch,
+            context_revision: 1,
+            instance_token: tok.clone(),
+            git_branch: "ws/ws-life/epoch-1".into(),
+            git_commit_sha: sha1_hex('a'),
+            context_digest_sha256: sha256_hex('b'),
+            trigger_task_id: Some(task.task_id.clone()),
+            trigger_item_id: Some(item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("node-1".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            structured_outcome: Some(
+                json!({"response_preview": "所有对账单测已通过并修复舍入误差"}),
+            ),
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+        },
+    )
+    .await
+    .unwrap();
+    let completed_draft = repo.get_draft(&d_work.draft_id).await.unwrap();
+    assert_eq!(completed_draft.status, DraftStatus::Completed);
+    assert_eq!(
+        completed_draft.completed_by.as_deref(),
+        Some("AUTO_ITEM_COMPLETED")
+    );
+    assert!(
+        completed_draft
+            .resolution_summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("舍入误差")
+    );
+    // COMPLETED guard: rejects metadata edit, status rollback, attachment upload, and merge; allows resolution_summary
+    let comp_meta_err = repo
+        .patch_draft(
+            &d_work.draft_id,
+            PatchDraftRequest {
+                title: Some("不允许修改".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(comp_meta_err, TaskFlowError::Conflict(_)));
+    let comp_rollback_err = repo
+        .patch_draft(
+            &d_work.draft_id,
+            PatchDraftRequest {
+                status: Some(DraftStatus::Kept),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(comp_rollback_err, TaskFlowError::Conflict(_)));
+    let comp_att_err = repo
+        .add_draft_attachment(NewDraftAttachmentRecord {
+            attachment_id: None,
+            draft_id: d_work.draft_id.clone(),
+            original_filename: "late.txt".into(),
+            mime_type: "text/plain".into(),
+            size_bytes: 16,
+            sha256: sha256_hex('l'),
+            storage_rel_path: format!("{}/late", d_work.draft_id),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(comp_att_err, TaskFlowError::Conflict(_)));
+    let comp_res_ok = repo
+        .patch_draft(
+            &d_work.draft_id,
+            PatchDraftRequest {
+                resolution_summary: Some("所有对账单测已通过并修复舍入误差（已复核）".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        comp_res_ok
+            .resolution_summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("已复核")
+    );
+
+    // 3. ACP_TURN draft entering SESSION_IDLE must NOT auto-complete; stays AWAITING_REVIEW
+    let d_acp = repo
+        .create_draft(CreateDraftRecord {
+            draft_id: None,
+            raw_content: "排查慢 SQL".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some("慢 SQL 排查".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Issue),
+            tags: vec![],
+            priority: None,
+            initial_locked_fields: None,
+        })
+        .await
+        .unwrap();
+    let item_acp = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: None,
+                name: "ACP 排查".into(),
+                depends_on: vec![],
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "agent_profile": "agy",
+                    "session_key": "draft-acp",
+                    "prompt": "排查慢 SQL",
+                })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    let _ = repo
+        .mark_draft_dispatched(DraftDispatchRecord {
+            draft_id: d_acp.draft_id.clone(),
+            dispatched_mode: DraftDispatchMode::AcpTurn,
+            workspace_id: ws.workspace_id.clone(),
+            task_id: Some(task.task_id.clone()),
+            item_id: Some(item_acp.item_id.clone()),
+            session_key: Some("draft-acp".into()),
+            commit_sha: None,
+            attachment_updates: vec![],
+        })
+        .await
+        .unwrap();
+    // Reset workspace to Active via action and commit SESSION_IDLE
+    let _ = repo
+        .apply_task_item_action(&item_acp.item_id, TaskItemAction::Retry, None)
+        .await;
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws.current_epoch,
+            context_revision: 2,
+            instance_token: tok.clone(),
+            git_branch: "ws/ws-life/epoch-1".into(),
+            git_commit_sha: sha1_hex('c'),
+            context_digest_sha256: sha256_hex('d'),
+            trigger_task_id: Some(task.task_id.clone()),
+            trigger_item_id: Some(item_acp.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("node-1".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(100),
+            structured_outcome: Some(
+                json!({"response_preview": "已定位索引缺失，建议添加联合索引"}),
+            ),
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+        },
+    )
+    .await
+    .unwrap();
+    let acp_after_idle = repo.get_draft(&d_acp.draft_id).await.unwrap();
+    assert_eq!(acp_after_idle.status, DraftStatus::Dispatched);
+    assert_eq!(
+        acp_after_idle
+            .execution
+            .as_ref()
+            .map(|e| e.summary_state.as_str()),
+        Some("AWAITING_REVIEW")
+    );
+    // DISPATCHED draft cannot be deleted directly
+    let del_disp_err = repo.delete_draft(&d_acp.draft_id).await.unwrap_err();
+    assert!(matches!(del_disp_err, TaskFlowError::Conflict(_)));
+
+    // Manual complete & reopen
+    let acp_done = repo
+        .complete_draft(&d_acp.draft_id, Some("已人工验收".into()), "MANUAL_REVIEW")
+        .await
+        .unwrap();
+    assert_eq!(acp_done.status, DraftStatus::Completed);
+    let acp_reopened = repo.reopen_draft(&d_acp.draft_id).await.unwrap();
+    assert_eq!(acp_reopened.status, DraftStatus::Triaged);
+    assert_eq!(acp_reopened.reopen_count, 1);
+    assert!(acp_reopened.completed_at.is_none());
+
+    // 4. Terminal cleanup safety boundaries
+    let d_kept = repo
+        .create_draft(CreateDraftRecord {
+            draft_id: None,
+            raw_content: "长期备忘".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some("备忘".into()),
+            domain: Some(DraftDomain::Life),
+            kind: Some(DraftKind::Note),
+            tags: vec![],
+            priority: None,
+            initial_locked_fields: None,
+        })
+        .await
+        .unwrap();
+    repo.patch_draft(
+        &d_kept.draft_id,
+        PatchDraftRequest {
+            status: Some(DraftStatus::Kept),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Empty statuses or non-terminal status in cleanup request must fail with InvalidRequest
+    let empty_cleanup = repo
+        .preview_cleanup_drafts(&DraftCleanupRequest {
+            statuses: vec![],
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(empty_cleanup, TaskFlowError::InvalidRequest(_)));
+
+    let bad_cleanup = repo
+        .preview_cleanup_drafts(&DraftCleanupRequest {
+            statuses: vec![DraftStatus::Kept],
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(bad_cleanup, TaskFlowError::InvalidRequest(_)));
+
+    // Create archived draft with RETAINED_FALLBACK attachment vs CONTROL_LOCAL attachment
+    let d_fallback = repo
+        .create_draft(CreateDraftRecord {
+            draft_id: None,
+            raw_content: "外部仓归档草案".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some("外部仓归档".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Note),
+            tags: vec![],
+            priority: None,
+            initial_locked_fields: None,
+        })
+        .await
+        .unwrap();
+    let att_fb = repo
+        .add_draft_attachment(NewDraftAttachmentRecord {
+            attachment_id: None,
+            draft_id: d_fallback.draft_id.clone(),
+            original_filename: "sole.log".into(),
+            mime_type: "text/plain".into(),
+            size_bytes: 512,
+            sha256: sha256_hex('f'),
+            storage_rel_path: format!("{}/sole", d_fallback.draft_id),
+        })
+        .await
+        .unwrap();
+    repo.mark_draft_dispatched(DraftDispatchRecord {
+        draft_id: d_fallback.draft_id.clone(),
+        dispatched_mode: DraftDispatchMode::WorkTask,
+        workspace_id: "ws-ext".into(),
+        task_id: None,
+        item_id: None,
+        session_key: None,
+        commit_sha: None,
+        attachment_updates: vec![AttachmentHandoverUpdate {
+            attachment_id: att_fb.attachment_id.clone(),
+            handover_status: AttachmentHandoverStatus::RetainedFallback,
+            handover_workspace_id: Some("ws-ext".into()),
+            handover_rel_path: None,
+            handover_commit_sha: None,
+        }],
+    })
+    .await
+    .unwrap();
+    repo.patch_draft(
+        &d_fallback.draft_id,
+        PatchDraftRequest {
+            status: Some(DraftStatus::Archived),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Preview with preserve_retained_fallback_attachments = true skips d_fallback, matches d_work
+    let prev = repo
+        .preview_cleanup_drafts(&DraftCleanupRequest {
+            statuses: vec![DraftStatus::Completed, DraftStatus::Archived],
+            older_than_days: None,
+            domain: None,
+            preserve_retained_fallback_attachments: Some(true),
+            draft_ids: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(prev.matched_count, 1);
+    assert_eq!(prev.skipped_protected_attachment_count, 1);
+    assert_eq!(prev.by_status.completed, 1);
+
+    // Execute cleanup: d_work deleted, d_fallback & d_kept preserved
+    let (res, _paths) = repo
+        .execute_cleanup_drafts(&DraftCleanupRequest {
+            statuses: vec![DraftStatus::Completed, DraftStatus::Archived],
+            older_than_days: None,
+            domain: None,
+            preserve_retained_fallback_attachments: Some(true),
+            draft_ids: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(res.deleted_count, 1);
+    assert!(repo.get_draft(&d_work.draft_id).await.is_err());
+    assert!(repo.get_draft(&d_fallback.draft_id).await.is_ok());
+    assert!(repo.get_draft(&d_kept.draft_id).await.is_ok());
+
+    // Execute cleanup with preserve_retained_fallback_attachments = false deletes d_fallback & returns its path
+    let (res2, paths2) = repo
+        .execute_cleanup_drafts(&DraftCleanupRequest {
+            statuses: vec![DraftStatus::Archived],
+            older_than_days: None,
+            domain: None,
+            preserve_retained_fallback_attachments: Some(false),
+            draft_ids: Some(vec![d_fallback.draft_id.clone(), d_kept.draft_id.clone()]),
+        })
+        .await
+        .unwrap();
+    assert_eq!(res2.deleted_count, 1);
+    assert_eq!(res2.skipped_non_terminal_count, 1);
+    assert_eq!(paths2, vec![format!("{}/sole", d_fallback.draft_id)]);
+    assert!(repo.get_draft(&d_kept.draft_id).await.is_ok());
+
+    // 5. Cleanup settings roundtrip & run recording
+    let cfg = repo
+        .update_draft_cleanup_settings(UpdateDraftCleanupSettingsRequest {
+            enabled: true,
+            statuses: vec![DraftStatus::Completed, DraftStatus::Merged],
+            retention_days: Some(14),
+            preserve_retained_fallback_attachments: Some(true),
+        })
+        .await
+        .unwrap();
+    assert!(cfg.enabled);
+    assert_eq!(cfg.retention_days, 14);
+    let recorded = repo.record_draft_cleanup_run(5, 4096).await.unwrap();
+    assert!(recorded.last_run_at.is_some());
+    assert_eq!(recorded.last_deleted_count, 5);
+    assert_eq!(recorded.last_freed_bytes, 4096);
 }
