@@ -924,6 +924,10 @@ impl GitWorkspaceService {
         envs
     }
 
+    pub fn is_git_auth_error(err: &TaskFlowError) -> bool {
+        is_git_auth_error(err)
+    }
+
     async fn run_git_raw(
         &self,
         cwd: &Path,
@@ -2100,11 +2104,17 @@ impl GitWorkspaceService {
         let mut sha = self.run_git(&dir, &[], &["rev-parse", "HEAD"]).await?;
         let branch = format!("ws/{workspace_id}/epoch-{epoch}");
         let refspec = format!("HEAD:refs/heads/{branch}");
+        if !git_repo_url.trim().is_empty() {
+            let _ = self.ensure_git_origin(&dir, git_repo_url).await;
+        }
         let auth = Self::git_auth_env(git_repo_url, scoped_git_token);
         if let Err(push_err) = self
             .run_git(&dir, &auth, &["push", "origin", &refspec])
             .await
         {
+            if is_git_auth_error(&push_err) {
+                return Err(push_err);
+            }
             // Reconcile if Control advanced the epoch branch concurrently (e.g. ManualEdit while RUNNING).
             let _ = self.ensure_git_origin(&dir, git_repo_url).await;
             let fetch_spec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
@@ -3605,6 +3615,30 @@ impl SerialHandler for GitWorkspaceHandler {
     }
 }
 
+/// Returns `true` when `err` is a `GitSyncFailed` caused by missing, expired,
+/// or rejected HTTP/Git authentication credentials.
+pub fn is_git_auth_error(err: &TaskFlowError) -> bool {
+    let TaskFlowError::GitSyncFailed(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("could not read username")
+        || lower.contains("could not read password")
+        || lower.contains("terminal prompts disabled")
+        || lower.contains("authentication failed")
+        || lower.contains("invalid username or password")
+        || lower.contains("http basic: access denied")
+        || lower.contains("returned error: 401")
+        || lower.contains("returned error: 403")
+        || lower.contains("http 401")
+        || lower.contains("http 403")
+        || lower.contains("(401)")
+        || lower.contains("(403)")
+        || lower.contains("status 401")
+        || lower.contains("status 403")
+        || lower.contains("unauthorized")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3693,5 +3727,36 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn is_git_auth_error_detects_auth_failures_and_ignores_other_errors() {
+        assert!(is_git_auth_error(&TaskFlowError::GitSyncFailed(
+            "git [\"push\", \"origin\", \"HEAD:refs/heads/ws/WS-20261207-4D618F/epoch-1\"] failed (exit status: 128): fatal: could not read Username for 'http://127.0.0.1:19080': terminal prompts disabled".to_string()
+        )));
+        assert!(is_git_auth_error(&TaskFlowError::GitSyncFailed(
+            "remote: HTTP Basic: Access denied (401)".to_string()
+        )));
+        assert!(is_git_auth_error(&TaskFlowError::GitSyncFailed(
+            "fatal: Authentication failed for 'http://127.0.0.1:19080/git/WS-1.git/'".to_string()
+        )));
+        assert!(is_git_auth_error(&TaskFlowError::GitSyncFailed(
+            "error: The requested URL returned error: 401 while accessing http://127.0.0.1:19080/git/WS-1.git".to_string()
+        )));
+        assert!(is_git_auth_error(&TaskFlowError::GitSyncFailed(
+            "error: The requested URL returned error: 403".to_string()
+        )));
+        assert!(!is_git_auth_error(&TaskFlowError::GitSyncFailed(
+            "git [\"push\", \"origin\", \"HEAD:refs/heads/ws/WS-20261208-401A2B/epoch-1\"] failed (exit status: 1): ! [rejected] abc403def -> refs/heads/ws/WS-20261208-401A2B/epoch-1 (non-fast-forward)".to_string()
+        )));
+        assert!(!is_git_auth_error(&TaskFlowError::GitSyncFailed(
+            "! [rejected] HEAD -> refs/heads/ws/WS-1/epoch-1 (non-fast-forward)".to_string()
+        )));
+        assert!(!is_git_auth_error(&TaskFlowError::GitSyncFailed(
+            "dirty files remained after commit in WS-1: M foo.txt".to_string()
+        )));
+        assert!(!is_git_auth_error(&TaskFlowError::InsufficientDisk(
+            "no space left".to_string()
+        )));
     }
 }

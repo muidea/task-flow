@@ -2849,3 +2849,274 @@ async fn pds_admission_patch_guards_and_authoritative_data_sha_persistence() {
     assert!(disabled.data_repo_branch.is_none());
     assert!(disabled.active_data_dir.is_none());
 }
+
+#[tokio::test]
+async fn blocked_workspace_recovery_restores_failed_acp_and_pty_items() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-blk".into()),
+        name: "Blocked Recovery Node".into(),
+        endpoint: "http://127.0.0.1:9022".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["acp:agy".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo {
+            os_family: "linux".into(),
+            ..Default::default()
+        }),
+    })
+    .await
+    .unwrap();
+
+    // Case 1 & 2: BLOCKED workspace with FAILED MultiTurn ACP_AGENT item under "ACP 常会话任务".
+    let (ws_acp, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: None,
+                name: "Blocked ACP Workspace".into(),
+                owner_group: "dev".into(),
+                common_goal: "Recover failed multiturn ACP item".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 500,
+                affinity_tags: vec![],
+                assigned_node_id: Some("n-blk".into()),
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let ord_acp = repo
+        .create_migration_order(
+            &ws_acp.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-blk".into()),
+                mode: MigrationMode::ColdTakeover,
+                operator: "test".into(),
+                reason: "bind-acp".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws_acp, _) = repo
+        .atomic_handover_epoch(
+            &ws_acp.workspace_id,
+            &ord_acp.order_id,
+            Some("n-blk"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+
+    let (t_acp, it_acp, reused) = repo
+        .ensure_session_turn_item(
+            &ws_acp.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "Turn 1 prompt",
+        )
+        .await
+        .unwrap();
+    assert!(!reused);
+
+    let tok_acp = ws_acp.instance_token.clone().unwrap();
+    repo.report_workspace_status(
+        &ws_acp.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws_acp.current_epoch,
+            instance_token: tok_acp.clone(),
+            status: Some(WorkspaceStatus::Blocked),
+            active_task_id: Some(t_acp.task_id.clone()),
+            active_item_id: Some(it_acp.item_id.clone()),
+            item_status: Some(TaskItemStatus::Failed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: Some("git sync failed: terminal prompts disabled".into()),
+            disk_quota_exceeded: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Case 1: Start action unblocks ACP workspace cleanly into IDLE and restores SessionIdle.
+    let recovered = repo
+        .apply_workspace_action(&ws_acp.workspace_id, WorkspaceAction::Start, None, None)
+        .await
+        .unwrap();
+    assert_eq!(recovered.status, WorkspaceStatus::Idle);
+    assert!(recovered.last_error.is_none());
+    let it_after_start = repo.get_task_item(&it_acp.item_id).await.unwrap();
+    assert_eq!(it_after_start.status, TaskItemStatus::SessionIdle);
+    assert!(it_after_start.last_error.is_none());
+    let task_after_start = repo.get_work_task(&t_acp.task_id).await.unwrap();
+    assert_ne!(task_after_start.status, TaskStatus::Failed);
+
+    // Case 2: Fail the item again, then send next turn -> ensure_session_turn_item reuses & resets it.
+    repo.report_workspace_status(
+        &ws_acp.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: recovered.current_epoch,
+            instance_token: recovered.instance_token.unwrap(),
+            status: Some(WorkspaceStatus::Blocked),
+            active_task_id: Some(t_acp.task_id.clone()),
+            active_item_id: Some(it_acp.item_id.clone()),
+            item_status: Some(TaskItemStatus::Failed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: Some("git sync failed again".into()),
+            disk_quota_exceeded: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let (_, reused_failed, reused_idle) = repo
+        .ensure_session_turn_item(
+            &ws_acp.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "Turn 2 prompt",
+        )
+        .await
+        .unwrap();
+    assert!(!reused_idle);
+    assert_eq!(reused_failed.item_id, it_acp.item_id);
+    assert_eq!(reused_failed.status, TaskItemStatus::Ready);
+    assert!(reused_failed.last_error.is_none());
+    assert_eq!(reused_failed.exec_command, "Turn 2 prompt");
+    let ws_after_reuse = repo.get_workspace(&ws_acp.workspace_id).await.unwrap();
+    assert!(ws_after_reuse.last_error.is_none());
+    assert_ne!(ws_after_reuse.status, WorkspaceStatus::Blocked);
+
+    // Case 3: BLOCKED workspace with FAILED PtyConsole item -> Start resets item to READY and workspace to ACTIVE.
+    let (ws_pty, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: None,
+                name: "Blocked PTY Workspace".into(),
+                owner_group: "dev".into(),
+                common_goal: "Recover failed PTY item".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 500,
+                affinity_tags: vec![],
+                assigned_node_id: Some("n-blk".into()),
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let ord_pty = repo
+        .create_migration_order(
+            &ws_pty.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-blk".into()),
+                mode: MigrationMode::ColdTakeover,
+                operator: "test".into(),
+                reason: "bind-pty".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws_pty, _) = repo
+        .atomic_handover_epoch(
+            &ws_pty.workspace_id,
+            &ord_pty.order_id,
+            Some("n-blk"),
+            WorkspaceStatus::Active,
+        )
+        .await
+        .unwrap();
+    let t_pty = repo
+        .create_work_task(
+            &ws_pty.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "T-PTY".into(),
+                goal_description: "Run CLI step".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let it_pty = repo
+        .create_task_item(
+            &ws_pty.workspace_id,
+            &t_pty.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "PTY Step".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: None,
+                exec_command: "echo hi".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: false,
+                cross_platform: false,
+            },
+        )
+        .await
+        .unwrap();
+    repo.report_workspace_status(
+        &ws_pty.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws_pty.current_epoch,
+            instance_token: ws_pty.instance_token.clone().unwrap(),
+            status: Some(WorkspaceStatus::Blocked),
+            active_task_id: Some(t_pty.task_id.clone()),
+            active_item_id: Some(it_pty.item_id.clone()),
+            item_status: Some(TaskItemStatus::Failed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: Some("temporary failure".into()),
+            disk_quota_exceeded: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let recovered_pty = repo
+        .apply_workspace_action(&ws_pty.workspace_id, WorkspaceAction::Start, None, None)
+        .await
+        .unwrap();
+    assert_eq!(recovered_pty.status, WorkspaceStatus::Active);
+    assert!(recovered_pty.last_error.is_none());
+    let it_pty_after = repo.get_task_item(&it_pty.item_id).await.unwrap();
+    assert_eq!(it_pty_after.status, TaskItemStatus::Ready);
+    assert!(it_pty_after.last_error.is_none());
+}

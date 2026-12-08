@@ -682,6 +682,24 @@ impl SerialHandler for StateLedgerHandler {
                                         && node_view.node.health_status
                                             != NodeHealthStatus::Unreachable
                                     {
+                                        let (repo_url, _, raw_tok) =
+                                            resolve_git_activation_source_async(
+                                                self.git_handle.as_ref(),
+                                                &ws.git_source,
+                                                &ws.workspace_id,
+                                                node_id,
+                                                ws.current_epoch,
+                                                self.config.control_advertise_url.as_deref(),
+                                                &ep,
+                                            )
+                                            .await;
+                                        let scoped_tok =
+                                            crate::resource_sync::resolve_external_git_token(
+                                                &lease,
+                                                &ws.git_source,
+                                                raw_tok,
+                                            )
+                                            .await;
                                         let rpc_req = AgentWorkspaceActionRequest {
                                             epoch: ws.current_epoch,
                                             instance_token: ws
@@ -690,8 +708,9 @@ impl SerialHandler for StateLedgerHandler {
                                                 .unwrap_or_default(),
                                             action: WorkspaceAction::Pause,
                                             retention_policy: Some(ws.retention_policy.clone()),
-                                            git_repo_url: None,
-                                            scoped_git_token: None,
+                                            git_repo_url: (!repo_url.is_empty())
+                                                .then_some(repo_url),
+                                            scoped_git_token: scoped_tok,
                                         };
                                         let http = self.http.clone();
                                         let repo_handle = self.repo_handle.clone();
@@ -905,7 +924,7 @@ async fn resolve_git_activation_source_async(
                         agent_endpoint,
                     );
                     let tok = gl
-                        .issue_scoped_token(workspace_id, node_id, epoch, Some(600))
+                        .issue_scoped_token(workspace_id, node_id, epoch, None)
                         .await;
                     return (url, base_ref.clone(), Some(tok));
                 }

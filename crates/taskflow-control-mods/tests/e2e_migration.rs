@@ -49,6 +49,15 @@ async fn start_control(
     admin_token: Option<&str>,
     cluster_token: Option<&str>,
 ) -> (ApplicationHandle, String) {
+    start_control_on_addr(root, admin_token, cluster_token, "127.0.0.1:0").await
+}
+
+async fn start_control_on_addr(
+    root: &Path,
+    admin_token: Option<&str>,
+    cluster_token: Option<&str>,
+    listen_addr: &str,
+) -> (ApplicationHandle, String) {
     let db_path = root.join("control.db");
     let git_dir = root.join("git-repos");
     let upd_cache = root.join("updates/cache");
@@ -112,7 +121,7 @@ enabled = false
 [modules.control-http]
 enabled = true
 [modules.control-http.config]
-listen_addr = "127.0.0.1:0"
+listen_addr = "{listen_addr}"
 enable_ui = false
 update_cache_dir = "{}"
 update_backup_dir = "{}"
@@ -6458,6 +6467,762 @@ async fn e2e_paused_migration_flushes_data_dir_before_handover() {
 
     let _ = agent_a.shutdown_checked(ShutdownOptions::default()).await;
     let _ = agent_b.shutdown_checked(ShutdownOptions::default()).await;
+    let _ = ctrl_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_checkpoint_and_pause_refresh_git_token_after_control_restart() {
+    let temp = TempDir::new().unwrap();
+    let ctrl_dir = temp.path().join("control");
+    let ws_a = temp.path().join("ws-a");
+    let scratch_a = temp.path().join("scratch-a");
+    let client = no_proxy_client();
+
+    let admin_tok = "adm-git-refresh";
+    let cluster_tok = "cls-git-refresh";
+
+    let (ctrl_handle, ctrl_url) =
+        start_control_on_addr(&ctrl_dir, Some(admin_tok), Some(cluster_tok), "127.0.0.1:0").await;
+    let ctrl_addr = ctrl_url.trim_start_matches("http://").to_string();
+    let (agent_a, _ep_a) =
+        start_agent("node-a", &ws_a, &scratch_a, &ctrl_url, Some(cluster_tok)).await;
+    wait_nodes_healthy(&client, &ctrl_url, Some(admin_tok), &["node-a"]).await;
+
+    // 1) Create WS1 (BuiltinManaged, no runnable items) and bind to node-a -> IDLE.
+    let ws1: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(admin_tok)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "Git Token Refresh On Item Exit".to_string(),
+            owner_group: "qa".to_string(),
+            common_goal: "Verify checkpoint_push refreshes token after control restart".to_string(),
+            retention_policy: WorkspaceRetentionPolicy::GoalDeclaredFiles {
+                allow_globs: vec!["out/**".to_string()],
+                deny_globs: vec![],
+                max_file_size_bytes: None,
+                total_max_bytes: None,
+                max_file_count: None,
+            },
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".to_string(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let task1: WorkTask = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks",
+            ws1.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&CreateWorkTaskRequest {
+            task_id: None,
+            seq_order: Some(1),
+            name: "Task 1".to_string(),
+            goal_description: "Produce output file".to_string(),
+            priority: TaskPriority::P1,
+            task_params: json!({}),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mig1: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws1.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-a".to_string()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "e2e".to_string(),
+            reason: "bind ws1 to node-a".to_string(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _ = wait_migration_succeeded(&client, &ctrl_url, Some(admin_tok), &mig1.order_id).await;
+
+    let mut ws1_idle = false;
+    for _ in 0..50 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws1.workspace_id))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.workspace.status == WorkspaceStatus::Idle {
+            ws1_idle = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(ws1_idle, "ws1 should reach IDLE");
+
+    // 2) Verify recovery-context only issues scoped_git_token to the assigned node.
+    let ctx_other: taskflow_proto::WorkspaceRecoveryContextResponse = client
+        .get(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/recovery-context?node_id=other-node",
+            ws1.workspace_id
+        ))
+        .header("X-TaskFlow-Cluster-Token", cluster_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        ctx_other.scoped_git_token.is_none(),
+        "unassigned requester must not receive a scoped_git_token"
+    );
+    let ctx_assigned: taskflow_proto::WorkspaceRecoveryContextResponse = client
+        .get(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/recovery-context?node_id=node-a",
+            ws1.workspace_id
+        ))
+        .header("X-TaskFlow-Cluster-Token", cluster_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        ctx_assigned.scoped_git_token.is_some(),
+        "assigned node-a must receive a scoped_git_token"
+    );
+
+    // 3) Restart Control on the exact same root & listen_addr, clearing all in-memory tokens.
+    let _ = ctrl_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (ctrl_handle, _) =
+        start_control_on_addr(&ctrl_dir, Some(admin_tok), Some(cluster_tok), &ctrl_addr).await;
+    wait_nodes_healthy(&client, &ctrl_url, Some(admin_tok), &["node-a"]).await;
+
+    // 4) Dispatch a runnable item onto node-a (whose cached token was invalidated by Control restart).
+    let item1: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws1.workspace_id, task1.task_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(1),
+            depends_on: vec![],
+            name: "Emit File After Control Restart".to_string(),
+            exec_type: "PROCESS".to_string(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
+            exec_command: "sh -c 'mkdir -p out && echo ok > out/after_ctrl_restart.txt'"
+                .to_string(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: false,
+            cross_platform: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mut ws1_done = None;
+    for _ in 0..80 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws1.workspace_id))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.workspace.status == WorkspaceStatus::Completed {
+            ws1_done = Some(d);
+            break;
+        }
+        assert_ne!(
+            d.workspace.status,
+            WorkspaceStatus::Blocked,
+            "ws1 became Blocked instead of refreshing git token: last_error={:?}",
+            d.workspace.last_error
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    let ws1_done = ws1_done.expect("ws1 should reach Completed after Control restart");
+    assert!(ws1_done.workspace.last_error.is_none());
+    let done_item = ws1_done
+        .items
+        .iter()
+        .find(|i| i.item_id == item1.item_id)
+        .expect("item1 present in ws1 detail");
+    assert_eq!(done_item.status, TaskItemStatus::Completed);
+
+    let git_file: WorkspaceFileContentResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/content?scope=workspace&path=out/after_ctrl_restart.txt&source=git",
+            ws1.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(git_file.content.as_deref(), Some("ok\n"));
+
+    // 5) Also verify Pause/Quiesce refreshes invalidated git token after a second Control restart.
+    let ws2: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(admin_tok)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "Git Token Refresh On Pause".to_string(),
+            owner_group: "qa".to_string(),
+            common_goal: "Verify pause quiesce refreshes token after control restart".to_string(),
+            retention_policy: WorkspaceRetentionPolicy::GoalDeclaredFiles {
+                allow_globs: vec!["out/**".to_string()],
+                deny_globs: vec![],
+                max_file_size_bytes: None,
+                total_max_bytes: None,
+                max_file_count: None,
+            },
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".to_string(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let task2: WorkTask = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks",
+            ws2.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&CreateWorkTaskRequest {
+            task_id: None,
+            seq_order: Some(1),
+            name: "Task 2".to_string(),
+            goal_description: "Long running item for pause".to_string(),
+            priority: TaskPriority::P1,
+            task_params: json!({}),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let _item2: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws2.workspace_id, task2.task_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(1),
+            depends_on: vec![],
+            name: "Sleeper".to_string(),
+            exec_type: "PROCESS".to_string(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
+            exec_command: "sh -c 'sleep 15'".to_string(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mig2: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws2.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-a".to_string()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "e2e".to_string(),
+            reason: "bind and start ws2".to_string(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _ = wait_migration_succeeded(&client, &ctrl_url, Some(admin_tok), &mig2.order_id).await;
+
+    let mut ws2_active = false;
+    for _ in 0..80 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws2.workspace_id))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.workspace.status == WorkspaceStatus::Active {
+            ws2_active = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(ws2_active, "ws2 should become Active");
+
+    let _ = ctrl_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (ctrl_handle, _) =
+        start_control_on_addr(&ctrl_dir, Some(admin_tok), Some(cluster_tok), &ctrl_addr).await;
+    wait_nodes_healthy(&client, &ctrl_url, Some(admin_tok), &["node-a"]).await;
+
+    let pause_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/actions",
+            ws2.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&WorkspaceActionRequest {
+            action: WorkspaceAction::Pause,
+            expected_version: None,
+            reason: Some("pause ws2 after control restart".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        pause_resp.status().is_success(),
+        "pause should succeed after control restart: status={}",
+        pause_resp.status()
+    );
+
+    let mut ws2_paused = None;
+    for _ in 0..80 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws2.workspace_id))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.workspace.status == WorkspaceStatus::Paused {
+            ws2_paused = Some(d.workspace);
+            break;
+        }
+        assert_ne!(
+            d.workspace.status,
+            WorkspaceStatus::Blocked,
+            "ws2 became Blocked during pause: {:?}",
+            d.workspace.last_error
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    let ws2_paused = ws2_paused.expect("ws2 should reach Paused after Control restart");
+    assert!(ws2_paused.last_error.is_none());
+
+    let _ = agent_a.shutdown_checked(ShutdownOptions::default()).await;
+    let _ = ctrl_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_acp_interrupt_and_urgent_turn_preserves_session_idle() {
+    use taskflow_proto::{
+        SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse, WorkspaceInputCommand,
+        WorkspaceInputPayload, WorkspaceSessionHistoryResponse,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let ctrl_root = tmp.path().join("control");
+    let ws_a = tmp.path().join("ws-a");
+    let scratch_a = tmp.path().join("scratch-a");
+    std::fs::create_dir_all(&ws_a).unwrap();
+    std::fs::create_dir_all(&scratch_a).unwrap();
+
+    let mock_script = tmp.path().join("mock_acp_interrupt.py");
+    std::fs::write(
+        &mock_script,
+        r#"import json, sys, threading
+
+send_lock = threading.Lock()
+def send(obj):
+    with send_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+cancel_events = {}
+sess_seq = 0
+
+for raw in iter(sys.stdin.readline, ""):
+    raw = raw.strip()
+    if not raw:
+        continue
+    req = json.loads(raw)
+    method = req.get("method")
+    rid = req.get("id")
+    params = req.get("params", {})
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "mock-acp-interrupt", "version": "1.0.0"},
+                "agentCapabilities": {
+                    "loadSession": False,
+                    "promptCapabilities": {"embeddedContext": True}
+                }
+            }
+        })
+    elif method == "session/new":
+        sess_seq += 1
+        sid = f"mock-int-{sess_seq}"
+        cancel_events[sid] = threading.Event()
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}})
+    elif method == "session/cancel":
+        sid = params.get("sessionId")
+        ev = cancel_events.get(sid)
+        if ev is not None:
+            ev.set()
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        prompt_items = params.get("prompt", [])
+        text = prompt_items[0].get("text", "") if prompt_items else ""
+        if "slow_turn" in text:
+            ev = cancel_events.setdefault(sid, threading.Event())
+            ev.clear()
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": {"type": "text", "text": "SLOW_STARTED"}
+                    }
+                }
+            })
+            def wait_cancel(cur_rid=rid, cur_ev=ev):
+                cur_ev.wait(timeout=15)
+                send({
+                    "jsonrpc": "2.0",
+                    "id": cur_rid,
+                    "error": {"code": -32800, "message": "Request cancelled"}
+                })
+            threading.Thread(target=wait_cancel, daemon=True).start()
+        elif "urgent_now" in text:
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "URGENT_HANDLED"}
+                    }
+                }
+            })
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        else:
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#,
+    )
+    .unwrap();
+
+    let script_toml_path = toml_path(&mock_script);
+    let profiles_a = format!(
+        r#"
+[[modules.session-supervisor.config.agent_profiles]]
+id = "mock-acp"
+name = "Mock ACP Interrupt"
+command = "python3"
+args = ["-u", "{script_toml_path}"]
+default_permission_mode = "AUTO_IN_WORKSPACE"
+"#
+    );
+
+    let admin_tok = "acp-int-admin";
+    let (ctrl_handle, ctrl_url) = start_control(&ctrl_root, Some(admin_tok), None).await;
+    let (agent_a, _url_a) = start_agent_with_acp(
+        "node-a",
+        &ws_a,
+        &scratch_a,
+        &ctrl_url,
+        None,
+        false,
+        &profiles_a,
+    )
+    .await;
+
+    let client = no_proxy_client();
+    wait_nodes_healthy(&client, &ctrl_url, Some(admin_tok), &["node-a"]).await;
+
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(admin_tok)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "ACP Urgent Interrupt WS".into(),
+            owner_group: "dev".into(),
+            common_goal: "Verify interrupt keeps session IDLE and urgent follow-up succeeds".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            assigned_node_id: None,
+            work_dir: Some("acp-urgent-proj".into()),
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 1) Launch slow Turn #1
+    let t1_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "slow_turn please".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("mock-acp".into()),
+            permission_mode: None,
+            target_node_id: Some("node-a".into()),
+            idempotency_key: Some("slow-turn-1".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(t1_resp.status().is_success());
+    let t1: SubmitWorkspaceTurnResponse = t1_resp.json().await.unwrap();
+
+    // Wait until slow turn emits thought chunk and workspace is Active
+    let mut slow_running = false;
+    for _ in 0..80 {
+        let hist: WorkspaceSessionHistoryResponse = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/sessions/main/history",
+                ws.workspace_id
+            ))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if hist.events.iter().any(|e| {
+            format!("{:?}", e.kind) == "AgentThoughtChunk"
+                && e.payload.to_string().contains("SLOW_STARTED")
+        }) {
+            slow_running = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(slow_running, "Turn #1 slow_turn should start cleanly");
+
+    let cur_ws: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 2) Send Interrupt while slow_turn is executing -> must cleanly transition to IDLE (NOT BLOCKED)
+    let int_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/input",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&WorkspaceInputCommand {
+            expected_epoch: cur_ws.workspace.current_epoch,
+            idempotency_key: "interrupt-slow-1".into(),
+            payload: WorkspaceInputPayload::Interrupt {
+                item_id: Some(t1.item_id.clone()),
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        int_resp.status().is_success(),
+        "interrupt input failed: {}",
+        int_resp.status()
+    );
+
+    let mut settled_idle = false;
+    for _ in 0..80 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_ne!(
+            d.workspace.status,
+            WorkspaceStatus::Blocked,
+            "cancelled MultiTurn workspace must not enter Blocked: {:?}",
+            d.workspace.last_error
+        );
+        if d.workspace.status == WorkspaceStatus::Idle
+            && d.items
+                .iter()
+                .any(|i| i.item_id == t1.item_id && i.status == TaskItemStatus::SessionIdle)
+        {
+            assert!(d.workspace.last_error.is_none());
+            settled_idle = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(settled_idle, "workspace should return to IDLE after cancel");
+
+    // 3) Immediately submit urgent Turn #2 on the kept-warm session
+    let t2_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "urgent_now handle immediately".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("mock-acp".into()),
+            permission_mode: None,
+            target_node_id: Some("node-a".into()),
+            idempotency_key: Some("urgent-turn-2".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        t2_resp.status().is_success(),
+        "urgent Turn #2 submit failed: {}",
+        t2_resp.status()
+    );
+
+    let mut urgent_done = false;
+    for _ in 0..80 {
+        let hist: WorkspaceSessionHistoryResponse = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/sessions/main/history",
+                ws.workspace_id
+            ))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if hist
+            .events
+            .iter()
+            .any(|e| e.payload.to_string().contains("URGENT_HANDLED"))
+        {
+            urgent_done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(
+        urgent_done,
+        "urgent Turn #2 response URGENT_HANDLED must appear in history"
+    );
+
+    let _ = agent_a.shutdown_checked(ShutdownOptions::default()).await;
     let _ = ctrl_handle
         .shutdown_checked(ShutdownOptions::default())
         .await;

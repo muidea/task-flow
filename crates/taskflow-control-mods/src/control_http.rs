@@ -4170,6 +4170,11 @@ async fn get_recovery_context(
         (ws, ep)
     };
 
+    let is_assigned_requester = match (q.node_id.as_deref(), ws.assigned_node_id.as_deref()) {
+        (Some(req_node), Some(assigned)) => req_node == assigned,
+        (None, Some(_)) => true,
+        (_, None) => false,
+    };
     let (git_repo_url, git_base_ref, scoped_git_token) = match &ws.git_source {
         GitRepoSource::BuiltinManaged { base_ref } => {
             if let Ok(gl) = s.git_handle.acquire() {
@@ -4179,15 +4184,20 @@ async fn get_recovery_context(
                     s.control_advertise_url.as_deref(),
                     &agent_ep,
                 );
-                let token_node = q
-                    .node_id
-                    .as_deref()
-                    .or(ws.assigned_node_id.as_deref())
-                    .unwrap_or("recovery");
-                let tok = gl
-                    .issue_scoped_token(&ws.workspace_id, token_node, ws.current_epoch, None)
-                    .await;
-                (url, base_ref.clone(), Some(tok))
+                let tok = if is_assigned_requester {
+                    let token_node = q
+                        .node_id
+                        .as_deref()
+                        .or(ws.assigned_node_id.as_deref())
+                        .unwrap_or("recovery");
+                    Some(
+                        gl.issue_scoped_token(&ws.workspace_id, token_node, ws.current_epoch, None)
+                            .await,
+                    )
+                } else {
+                    None
+                };
+                (url, base_ref.clone(), tok)
             } else {
                 (String::new(), base_ref.clone(), None)
             }
@@ -4195,8 +4205,13 @@ async fn get_recovery_context(
         GitRepoSource::External {
             repo_url, base_ref, ..
         } => {
-            let tok = if let Ok(lease) = s.repo_handle.acquire() {
-                crate::resource_sync::resolve_external_git_token(&lease, &ws.git_source, None).await
+            let tok = if is_assigned_requester {
+                if let Ok(lease) = s.repo_handle.acquire() {
+                    crate::resource_sync::resolve_external_git_token(&lease, &ws.git_source, None)
+                        .await
+                } else {
+                    None
+                }
             } else {
                 None
             };

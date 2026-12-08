@@ -206,6 +206,8 @@ const state = {
     turnStreaming: false,
     _sendingTurn: false,
     _turnSubmittedAt: null,
+    _urgentInterrupting: false,
+    _urgentSeq: 0,
     _statusRefreshing: false,
     _lastStatusSig: '',
     sseLabel: '',
@@ -3192,9 +3194,92 @@ function drainQueuedAcpPromptIfReady() {
   if (!lc?.open || lc.channel !== 'acp' || lc._sendingTurn) return;
   if (!lc.queuedPrompts || lc.queuedPrompts.length === 0) return;
   if (deriveAcpExecutionStatus().isBusy) return;
+  const wasUrgent = Boolean(lc._urgentInterrupting);
   const nextPrompt = lc.queuedPrompts.shift();
+  lc._urgentInterrupting = false;
   if (nextPrompt) {
-    setTimeout(() => submitAcpWorkspaceTurn(nextPrompt), 120);
+    setTimeout(
+      () => submitAcpWorkspaceTurn(nextPrompt, { fromQueue: true, urgent: wasUrgent }),
+      wasUrgent ? 80 : 120
+    );
+  }
+}
+
+async function sendUrgentAcpWorkspaceTurn(promptText, opts = {}) {
+  const lc = state.liveConsole;
+  const wsId = lc.wsId;
+  const txt = String(promptText || '').trim();
+  if (!wsId) return;
+  if (!txt) {
+    document.getElementById('wc-composer-input')?.focus();
+    toast('请先输入要立即发送的紧急指令', true);
+    return;
+  }
+
+  const st = deriveAcpExecutionStatus();
+  if (st.code === 'migrating') {
+    toast('工作区正在迁移中，请稍候', true);
+    return;
+  }
+  if (st.code === 'busy_other_item') {
+    toast('当前工作区正在运行非 ACP 任务项，暂不支持从对话栏直接中断', true);
+    return;
+  }
+  if (!ensureLiveConsoleInteractive()) return;
+
+  const spliceFromQueue = () => {
+    if (
+      typeof opts.fromQueueIdx === 'number' &&
+      opts.fromQueueIdx >= 0 &&
+      Array.isArray(lc.queuedPrompts) &&
+      opts.fromQueueIdx < lc.queuedPrompts.length
+    ) {
+      lc.queuedPrompts.splice(opts.fromQueueIdx, 1);
+    }
+  };
+
+  if (!st.isBusy) {
+    spliceFromQueue();
+    await submitAcpWorkspaceTurn(txt);
+    return;
+  }
+
+  lc.channel = 'acp';
+  lc.queuedPrompts = lc.queuedPrompts || [];
+  spliceFromQueue();
+  lc.queuedPrompts.unshift(txt);
+  lc._urgentInterrupting = true;
+  const seq = (lc._urgentSeq = (lc._urgentSeq || 0) + 1);
+  lc.autoFollow = true;
+  renderConsoleOutput();
+
+  try {
+    await sendConsoleCommand({ action: 'INTERRUPT', item_id: st.itemId || lc.activeItemId });
+  } catch (err) {
+    if (state.liveConsole.wsId === wsId && state.liveConsole._urgentSeq === seq) {
+      state.liveConsole._urgentInterrupting = false;
+      renderConsoleOutput();
+    }
+    toast(`中断当前轮失败（指令已保留在队首）: ${err.message}`, true);
+    return;
+  }
+
+  toast('已发送中断信号，当前轮停止后将立即发送紧急指令');
+  for (const delayMs of [700, 1800, 3500, 6000, 8500, 11000]) {
+    setTimeout(() => {
+      const cur = state.liveConsole;
+      if (
+        cur.open &&
+        cur.wsId === wsId &&
+        cur._urgentSeq === seq &&
+        cur._urgentInterrupting
+      ) {
+        refreshConsoleRuntimeSnapshotAsync(wsId, {
+          reloadHistory: false,
+          reconnectSse: false,
+        });
+      }
+    }, delayMs);
   }
 }
 
@@ -3355,6 +3440,150 @@ function resolveDefaultPtyCommand(ws) {
   return osFamily === 'windows' ? 'powershell' : 'bash -l';
 }
 
+function splitAcpUserPrompt(rawText, injectedContext) {
+  if (typeof injectedContext === 'string' && injectedContext.trim()) {
+    return {
+      userText: String(rawText || '').trim(),
+      systemContext: injectedContext.trim(),
+    };
+  }
+  const raw = String(rawText || '');
+  const trimmedStart = raw.trimStart();
+  const hasPreamble =
+    trimmedStart.startsWith('[TaskFlow Directory Layout]') ||
+    trimmedStart.startsWith('[Shared Resources & Credentials]') ||
+    trimmedStart.startsWith('[TaskFlow Migrated Session Resume Context]');
+  if (hasPreamble) {
+    const m = /\r?\n(?:\r?\n)?\[Current Instruction\]\r?\n/.exec(raw);
+    if (m) {
+      return {
+        userText: raw.slice(m.index + m[0].length).trim(),
+        systemContext: raw.slice(0, m.index).trim(),
+      };
+    }
+  }
+  return { userText: raw, systemContext: '' };
+}
+
+function summarizeInjectedContextTags(sysCtx) {
+  const txt = String(sysCtx || '');
+  const tags = [];
+  if (txt.includes('[TaskFlow Directory Layout]')) tags.push('目录布局');
+  if (txt.includes('[Shared Resources & Credentials]')) tags.push('共享资源与凭据');
+  if (txt.includes('[TaskFlow Migrated Session Resume Context]')) tags.push('迁移续接上下文');
+  return tags.length ? tags : ['运行上下文'];
+}
+
+function resolveWorkspaceFileLink(fileUrl, wsCtx) {
+  const str = String(fileUrl || '');
+  const hashIdx = str.indexOf('#');
+  const lineAnchor = hashIdx >= 0 ? str.slice(hashIdx) : '';
+  const rawPathPart = (hashIdx >= 0 ? str.slice(0, hashIdx) : str).replace(/^file:\/\//i, '');
+  let decoded = rawPathPart;
+  try {
+    decoded = decodeURIComponent(rawPathPart);
+  } catch {
+    decoded = rawPathPart;
+  }
+  decoded = decoded.replace(/\\/g, '/').replace(/^\/([A-Za-z]:\/)/, '$1');
+  const isDir = decoded.endsWith('/');
+  const cleanFull = decoded.replace(/\/+$/, '');
+
+  let scope = null;
+  let relPath = '';
+  const candidates = [];
+  if (wsCtx?.workDir) candidates.push(String(wsCtx.workDir).trim());
+  if (wsCtx?.wsId && wsCtx.wsId !== wsCtx?.workDir) candidates.push(String(wsCtx.wsId).trim());
+
+  for (const cand of candidates) {
+    if (!cand) continue;
+    const marker = `/workspaces/${cand.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}/`;
+    const pos = cleanFull.lastIndexOf(marker);
+    if (pos >= 0) {
+      scope = 'workspace';
+      relPath = cleanFull.slice(pos + marker.length).replace(/^\/+/, '');
+      break;
+    }
+  }
+
+  if (!scope && wsCtx?.activeDataDir) {
+    const dataNorm = String(wsCtx.activeDataDir).replace(/\\/g, '/').replace(/\/+$/, '');
+    if (dataNorm) {
+      const dataPrefix = `${dataNorm}/`;
+      if (cleanFull.startsWith(dataPrefix)) {
+        scope = 'data';
+        relPath = cleanFull.slice(dataPrefix.length).replace(/^\/+/, '');
+      } else if (
+        cleanFull.toLowerCase().startsWith(dataPrefix.toLowerCase()) &&
+        /^[A-Za-z]:\//.test(dataNorm)
+      ) {
+        scope = 'data';
+        relPath = cleanFull.slice(dataPrefix.length).replace(/^\/+/, '');
+      }
+    }
+  }
+
+  if (
+    relPath === '.taskflow/runtime_state.json' ||
+    relPath.startsWith('tmp/.taskflow-runtime/ssh/') ||
+    relPath.split('/').some(seg => seg === '..' || seg === '.git')
+  ) {
+    scope = null;
+  }
+
+  return { scope, relPath, isDir, lineAnchor, fullPath: cleanFull };
+}
+
+function formatAcpExecTarget(target, wsCtx) {
+  const raw = String(target || '').trim();
+  if (!raw) return '';
+  const norm = raw.replace(/\\/g, '/');
+  const candidates = [];
+  if (wsCtx?.workDir) candidates.push(String(wsCtx.workDir).trim());
+  if (wsCtx?.wsId && wsCtx.wsId !== wsCtx?.workDir) candidates.push(String(wsCtx.wsId).trim());
+  for (const cand of candidates) {
+    if (!cand) continue;
+    const marker = `/workspaces/${cand.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}/`;
+    const pos = norm.lastIndexOf(marker);
+    if (pos >= 0) {
+      const rel = norm.slice(pos + marker.length);
+      return rel || '.';
+    }
+  }
+  if (wsCtx?.activeDataDir) {
+    const dataNorm = String(wsCtx.activeDataDir).replace(/\\/g, '/').replace(/\/+$/, '');
+    if (dataNorm) {
+      const dataPrefix = `${dataNorm}/`;
+      if (norm.startsWith(dataPrefix)) {
+        return `[data] ${norm.slice(dataPrefix.length)}`;
+      }
+      if (
+        norm.toLowerCase().startsWith(dataPrefix.toLowerCase()) &&
+        /^[A-Za-z]:\//.test(dataNorm)
+      ) {
+        return `[data] ${norm.slice(dataPrefix.length)}`;
+      }
+    }
+  }
+  return raw;
+}
+
+function resolveWorkspaceFailedItemError(items, preferredItemId) {
+  const list = Array.isArray(items) ? items : [];
+  if (preferredItemId) {
+    const pref = list.find(
+      it => it.item_id === preferredItemId && it.status === 'FAILED' && it.last_error
+    );
+    if (pref) return String(pref.last_error || '').trim();
+  }
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].status === 'FAILED' && list[i].last_error) {
+      return String(list[i].last_error || '').trim();
+    }
+  }
+  return '';
+}
+
 function extractAcpText(payload) {
   if (!payload || typeof payload !== 'object') return '';
   if (typeof payload.prompt === 'string') return payload.prompt;
@@ -3472,7 +3701,11 @@ function ingestSessionUpdate(rec, opts = {}) {
     turn.completed = false;
     turn.hasCompletionEvent = false;
     if (rec.timestamp) turn.startedAt = rec.timestamp;
-    turn.userText = extractAcpText(payload) || turn.userText;
+    const parsedPrompt = splitAcpUserPrompt(extractAcpText(payload), payload?.injected_context);
+    turn.userText = parsedPrompt.userText || turn.userText;
+    if (parsedPrompt.systemContext) {
+      turn.systemContext = parsedPrompt.systemContext;
+    }
     turn.timestamp = rec.timestamp || turn.timestamp;
     if (!fromHistory && skey === lc.sessionKey && rec.seq > 0) {
       lc.turnStreaming = true;
@@ -3575,6 +3808,7 @@ function ingestSessionUpdate(rec, opts = {}) {
     if (!fromHistory && skey === lc.sessionKey) {
       lc.turnStreaming = false;
       resetAcpTurnTimingState();
+      markAcpRuntimeIdleInMemory(lc, { sessionKey: skey, itemStatus: 'SESSION_IDLE' });
       lc.executions.forEach(ex => {
         if (ex.session_key === skey && ex.turn === turnIdx && ex.status === 'running') {
           ex.status = payload.error ? 'failed' : 'completed';
@@ -3911,12 +4145,15 @@ function deriveAcpExecutionStatus() {
   }
 
   if (wsStatus === 'BLOCKED') {
+    const failedItemErr =
+      String(curAcpItem?.last_error || '').trim() ||
+      resolveWorkspaceFailedItemError(items, w?.active_item_id || lc.activeItemId);
     return {
       code: 'blocked',
       isBusy: false,
       label: '执行受阻',
       shortLabel: '已阻塞',
-      detail: String(w?.last_error || '').trim() || '任务或工作区处于阻塞状态，请检查错误详情后重试',
+      detail: String(w?.last_error || '').trim() || failedItemErr || '任务或工作区处于阻塞状态，请检查错误详情后重试',
       tone: 'rose',
       pulsing: false,
       itemId: activeItemId,
@@ -4003,6 +4240,44 @@ function deriveAcpExecutionStatus() {
     silentSec: null,
     isLongSilence: false,
   };
+}
+
+function markAcpRuntimeIdleInMemory(lc, opts = {}) {
+  if (!lc) return;
+  const terminalWs = ['IDLE', 'PAUSED', 'BLOCKED', 'COMPLETED', 'UNBOUND'].includes(opts.workspaceStatus);
+  const nextItemStatus =
+    opts.itemStatus ||
+    (['BLOCKED', 'PAUSED', 'COMPLETED'].includes(opts.workspaceStatus) ? opts.workspaceStatus : 'SESSION_IDLE');
+  const targetSessionKey = opts.sessionKey || null;
+  const targetItemId = opts.itemId || null;
+
+  const w = getConsoleWorkspace();
+  if (w && opts.workspaceStatus) {
+    w.status = opts.workspaceStatus;
+  }
+  if (Array.isArray(lc.detail?.items)) {
+    lc.detail.items.forEach(it => {
+      const itSession = it.driver_config?.session_key || 'main';
+      const matchBySession = targetSessionKey && it.driver_mode === 'ACP_AGENT' && itSession === targetSessionKey;
+      const matchByItem = targetItemId && it.item_id === targetItemId;
+      const matchAllActive = !targetSessionKey && (terminalWs || !targetItemId);
+      if ((matchBySession || matchByItem || matchAllActive) && ['RUNNING', 'AWAITING_INPUT'].includes(it.status)) {
+        it.status = nextItemStatus;
+      }
+    });
+  }
+  if (Array.isArray(lc.snapshot?.sessions)) {
+    lc.snapshot.sessions.forEach(s => {
+      const matchBySession = targetSessionKey && s.session_key === targetSessionKey;
+      const matchByItem = targetItemId && s.active_item_id === targetItemId;
+      const matchFallback =
+        !targetSessionKey &&
+        (terminalWs || !targetItemId || (targetItemId === lc.activeItemId && s.session_key === lc.sessionKey));
+      if ((matchBySession || matchByItem || matchFallback) && String(s.status || '').toUpperCase() === 'RUNNING') {
+        s.status = nextItemStatus;
+      }
+    });
+  }
 }
 
 function reconcileActiveAcpRuntimeState() {
@@ -4147,7 +4422,9 @@ function renderAcpStatusIndicators() {
           : '';
       const stopBarBtn =
         st.isBusy && st.code !== 'migrating' && lc.interactive
-          ? `<button type="button" data-action="wc-interrupt-turn" class="px-2 py-0.5 rounded-md border border-rose-200 bg-white hover:bg-rose-50 text-rose-700 font-semibold">停止当前轮</button>`
+          ? lc._urgentInterrupting
+            ? `<button type="button" disabled class="px-2 py-0.5 rounded-md border border-rose-200 bg-rose-50 text-rose-400 font-semibold cursor-not-allowed">正在中断...</button>`
+            : `<button type="button" data-action="wc-interrupt-turn" class="px-2 py-0.5 rounded-md border border-rose-200 bg-white hover:bg-rose-50 text-rose-700 font-semibold">停止当前轮</button>`
           : '';
       const refreshBtn = `<button type="button" data-action="wc-refresh-status" ${lc._statusRefreshing ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-medium">${lc._statusRefreshing ? '刷新中...' : '刷新状态'}</button>`;
 
@@ -4177,7 +4454,6 @@ function renderAcpStatusIndicators() {
 async function refreshConsoleRuntimeSnapshotAsync(wsId, opts = {}) {
   const lc = state.liveConsole;
   if (!wsId || lc.wsId !== wsId || !lc.open || lc._statusRefreshing) return;
-  const wasBusy = deriveAcpExecutionStatus().isBusy;
   lc._statusRefreshing = true;
   renderAcpStatusIndicators();
   try {
@@ -4212,7 +4488,7 @@ async function refreshConsoleRuntimeSnapshotAsync(wsId, opts = {}) {
     }
     renderConsoleOutput();
     renderConsoleInteraction();
-    if (wasBusy && !deriveAcpExecutionStatus().isBusy) {
+    if (!deriveAcpExecutionStatus().isBusy) {
       drainQueuedAcpPromptIfReady();
     }
   } finally {
@@ -4342,6 +4618,7 @@ function renderWorkspaceConsoleControls() {
   const prefixEl = document.getElementById('wc-composer-prefix');
   const inpEl = document.getElementById('wc-composer-input');
   const submitBtn = document.getElementById('wc-composer-submit');
+  const urgentBtn = document.getElementById('wc-composer-urgent-btn');
   const stopBtn = document.getElementById('wc-stop-turn-btn');
   if (lc.channel === 'pty') {
     if (prefixEl) {
@@ -4358,6 +4635,7 @@ function renderWorkspaceConsoleControls() {
       submitBtn.disabled = !lc.interactive;
       submitBtn.textContent = '发送';
     }
+    urgentBtn?.classList.add('hidden');
     stopBtn?.classList.add('hidden');
   } else {
     if (prefixEl) {
@@ -4366,19 +4644,27 @@ function renderWorkspaceConsoleControls() {
     }
     const st = deriveAcpExecutionStatus();
     const isMigrating = lc.wsStatus === 'MIGRATING';
+    const canUrgentSend = Boolean(
+      st.isBusy && !isMigrating && st.code !== 'busy_other_item' && lc.interactive
+    );
     if (inpEl) {
       inpEl.disabled = isMigrating;
       inpEl.placeholder = isMigrating
         ? '工作区正在迁移中，请稍候...'
         : st.code === 'busy_other_session'
-          ? `工作区正在会话 ${st.runningSessionKey} 执行中，当前发送将自动排队...`
+          ? `工作区正在会话 ${st.runningSessionKey} 执行中，Enter 排队发送${canUrgentSend ? '，Ctrl/Cmd+Enter 立即插队发送' : ''}...`
           : st.isBusy
-            ? `${st.label}，仍可输入下一句（自动排队）...`
+            ? `${st.label}，Enter 排队发送${canUrgentSend ? '，Ctrl/Cmd+Enter 立即插队发送' : ''}...`
             : `输入指令与 ${lc.agentProfile} 对话（会话 ${lc.sessionKey} · Enter 发送，Shift+Enter 换行）...`;
     }
     if (submitBtn) {
       submitBtn.disabled = isMigrating;
       submitBtn.textContent = st.isBusy ? '排队发送' : '发送';
+    }
+    if (urgentBtn) {
+      urgentBtn.classList.toggle('hidden', !canUrgentSend);
+      urgentBtn.disabled = Boolean(lc._sendingTurn);
+      urgentBtn.textContent = lc._urgentInterrupting ? '中断并发送中...' : '立即发送';
     }
     stopBtn?.classList.add('hidden');
   }
@@ -4468,11 +4754,34 @@ function renderToolsPane() {
 
 function renderAcpTurnCard(turn) {
   const lc = state.liveConsole;
-  const userHtml = turn.userText ? `
+  const w = getConsoleWorkspace();
+  const wsCtx = {
+    wsId: lc.wsId,
+    workDir: w?.work_dir || lc.wsId,
+    activeDataDir: w?.active_data_dir || '',
+  };
+  const { userText: cleanUserText, systemContext } = splitAcpUserPrompt(
+    turn.userText,
+    turn.systemContext
+  );
+  const sysCtxHtml = systemContext ? (() => {
+    const isSysOpen = Boolean(lc._openSysCtx?.[turn.turnIndex]);
+    const tags = summarizeInjectedContextTags(systemContext);
+    return `
+      <details data-turn-sysctx="${turn.turnIndex}" ${isSysOpen ? 'open' : ''} class="text-right">
+        <summary class="inline-flex items-center gap-1 cursor-pointer select-none text-[10px] text-slate-400 hover:text-slate-600 px-2 py-0.5 rounded-full bg-slate-100/80 border border-slate-200/80">
+          <span>已自动注入：${esc(tags.join(' · '))}</span>
+        </summary>
+        <div class="mt-1 text-left rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600 badge-mono whitespace-pre-wrap break-words leading-relaxed">${esc(systemContext)}</div>
+      </details>
+    `;
+  })() : '';
+  const userHtml = cleanUserText ? `
     <div class="flex justify-end">
       <div class="max-w-[82%] space-y-1">
         <div class="text-right text-[10px] text-slate-400 badge-mono">我 · Turn #${turn.turnIndex} · ${esc(lc.sessionKey)} ${turn.timestamp ? `· ${formatTimeHtml(turn.timestamp)}` : ''}</div>
-        <div class="px-3.5 py-2.5 rounded-2xl rounded-tr-sm bg-indigo-600 text-white shadow-sm leading-relaxed whitespace-pre-wrap">${esc(turn.userText)}</div>
+        <div class="px-3.5 py-2.5 rounded-2xl rounded-tr-sm bg-indigo-600 text-white shadow-sm leading-relaxed whitespace-pre-wrap break-words">${esc(cleanUserText)}</div>
+        ${sysCtxHtml}
       </div>
     </div>
   ` : '';
@@ -4519,29 +4828,52 @@ function renderAcpTurnCard(turn) {
          </div>
        </div>`
     : '';
-  const execHtml = execRefs.length ? `
-    <div class="flex flex-wrap gap-1.5">
-      ${execRefs.map(ex => {
-        const stBadge = ex.status === 'running'
-          ? '<span class="text-emerald-700 font-semibold">● 运行中</span>'
-          : ex.status === 'awaiting_approval'
-            ? '<span class="text-violet-700 font-semibold">待审批</span>'
-            : ex.status === 'blocked'
-              ? '<span class="text-rose-700 font-semibold">已拦截</span>'
-              : ex.status === 'failed' || ex.status === 'stopped'
-                ? '<span class="text-amber-700 font-semibold">已中止</span>'
-                : '<span class="text-emerald-700 font-semibold">已完成</span>';
-        return `
-          <button type="button" data-open-exec="${esc(ex.exec_id)}" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-indigo-50 hover:border-indigo-200 text-[11px] text-left transition">
-            <span class="badge-mono text-[10px] text-slate-500">${ex.kind === 'command' ? 'CMD' : 'TOOL'}</span>
-            <span class="badge-mono font-semibold text-slate-800 max-w-[240px] truncate">${esc(ex.name)}</span>
-            ${ex.target ? `<code class="badge-mono text-slate-500 max-w-[160px] truncate">${esc(ex.target)}</code>` : ''}
-            ${stBadge}
-          </button>
-        `;
-      }).join('')}
-    </div>
-  ` : '';
+  const execHtml = execRefs.length ? (() => {
+    const isExpanded = Boolean(lc._expandedExecTurns?.[turn.turnIndex]);
+    const MAX_COLLAPSED = 4;
+    let visibleExecs = execRefs;
+    let hiddenCount = 0;
+    if (execRefs.length > MAX_COLLAPSED && !isExpanded) {
+      const nonCompleted = execRefs.filter(e => e.status !== 'completed');
+      const completed = execRefs.filter(e => e.status === 'completed');
+      const keepIds = new Set(nonCompleted.map(e => e.exec_id));
+      const room = Math.max(0, MAX_COLLAPSED - keepIds.size);
+      if (room > 0) {
+        completed.slice(-room).forEach(e => keepIds.add(e.exec_id));
+      }
+      visibleExecs = execRefs.filter(e => keepIds.has(e.exec_id));
+      hiddenCount = execRefs.length - visibleExecs.length;
+    }
+    return `
+      <div class="flex flex-wrap gap-1.5 items-center">
+        ${visibleExecs.map(ex => {
+          const stBadge = ex.status === 'running'
+            ? '<span class="text-emerald-700 font-semibold">● 运行中</span>'
+            : ex.status === 'awaiting_approval'
+              ? '<span class="text-violet-700 font-semibold">待审批</span>'
+              : ex.status === 'blocked'
+                ? '<span class="text-rose-700 font-semibold">已拦截</span>'
+                : ex.status === 'failed' || ex.status === 'stopped'
+                  ? '<span class="text-amber-700 font-semibold">已中止</span>'
+                  : '<span class="text-emerald-700 font-semibold">已完成</span>';
+          const shortTarget = formatAcpExecTarget(ex.target, wsCtx);
+          return `
+            <button type="button" data-open-exec="${esc(ex.exec_id)}" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-indigo-50 hover:border-indigo-200 text-[11px] text-left transition">
+              <span class="badge-mono text-[10px] text-slate-500">${ex.kind === 'command' ? 'CMD' : 'TOOL'}</span>
+              <span class="badge-mono font-semibold text-slate-800 max-w-[240px] truncate">${esc(ex.name)}</span>
+              ${shortTarget ? `<code class="badge-mono text-slate-500 max-w-[160px] truncate" title="${esc(ex.target)}">${esc(shortTarget)}</code>` : ''}
+              ${stBadge}
+            </button>
+          `;
+        }).join('')}
+        ${hiddenCount > 0
+          ? `<button type="button" data-action="wc-toggle-turn-execs" data-turn="${turn.turnIndex}" class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-dashed border-slate-300 bg-white hover:bg-slate-50 text-[11px] text-slate-600 font-medium">展开其余 ${hiddenCount} 项（共 ${execRefs.length} 项）</button>`
+          : (execRefs.length > MAX_COLLAPSED && isExpanded
+              ? `<button type="button" data-action="wc-toggle-turn-execs" data-turn="${turn.turnIndex}" class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-dashed border-slate-300 bg-white hover:bg-slate-50 text-[11px] text-slate-600 font-medium">收起工具列表</button>`
+              : '')}
+      </div>
+    `;
+  })() : '';
 
   const hasAssistantBody = Boolean(turn.thoughtText || turn.planEntries?.length || execRefs.length || turn.assistantText || !turn.completed);
   const assistantHtml = hasAssistantBody ? `
@@ -4555,14 +4887,14 @@ function renderAcpTurnCard(turn) {
           </div>
           <div class="flex items-center gap-1.5">
             ${turn.assistantText ? `<button type="button" data-action="copy-text" data-copy="${esc(turn.assistantText)}" class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-600">复制回复</button>` : ''}
-            ${turn.optimisticFailed && turn.userText ? `<button type="button" data-action="wc-retry-turn" data-prompt="${esc(turn.userText)}" class="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold">重试发送</button>` : ''}
+            ${turn.optimisticFailed && cleanUserText ? `<button type="button" data-action="wc-retry-turn" data-prompt="${esc(cleanUserText)}" class="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold">重试发送</button>` : ''}
           </div>
         </div>
         <div class="p-3.5 rounded-2xl rounded-tl-sm bg-white border ${turn.optimisticFailed ? 'border-rose-200' : !turn.completed ? 'border-emerald-200' : 'border-slate-200'} shadow-sm space-y-2.5">
           ${thoughtHtml}
           ${planHtml}
           ${execHtml}
-          <div class="acp-msg-prose text-slate-800 leading-relaxed">${turn.assistantText ? feRenderMarkdownSafe(turn.assistantText) : '<span class="text-slate-400">正在等待智能体响应...</span>'}</div>
+          <div class="acp-msg-prose text-slate-800 leading-relaxed">${turn.assistantText ? feRenderMarkdownSafe(turn.assistantText, wsCtx) : '<span class="text-slate-400">正在等待智能体响应...</span>'}</div>
           ${activeFooterHtml}
         </div>
       </div>
@@ -4586,6 +4918,10 @@ function renderConsoleOutput() {
     vp.querySelectorAll('details[data-turn-thought]').forEach(d => {
       lc._openThoughts[d.getAttribute('data-turn-thought')] = d.open;
     });
+    lc._openSysCtx = lc._openSysCtx || {};
+    vp.querySelectorAll('details[data-turn-sysctx]').forEach(d => {
+      lc._openSysCtx[d.getAttribute('data-turn-sysctx')] = d.open;
+    });
     const wasNearBottom = vp.scrollHeight - vp.scrollTop - vp.clientHeight < 64;
     if (lc.channel === 'pty') {
       vp.className = 'console-screen flex-1 overflow-y-auto p-4 whitespace-pre-wrap break-words text-[12px]';
@@ -4602,18 +4938,25 @@ function renderConsoleOutput() {
       vp.className = 'flex-1 overflow-y-auto bg-slate-50/70 p-4 space-y-3 text-[12px]';
       const bucket = ensureSessionBucket(lc.sessionKey);
       const turnsHtml = bucket.turnOrder.map(idx => renderAcpTurnCard(bucket.turns[idx])).join('');
-      const queuedHtml = (lc.queuedPrompts || []).map((q, idx) => `
-        <div class="flex justify-end">
-          <div class="max-w-[80%] space-y-1">
-            <div class="flex items-center justify-end gap-2 text-[10px] text-amber-700 badge-mono">
-              <span>已排队待发 (#${idx + 1})</span>
-              <button type="button" data-action="wc-edit-queue" data-idx="${idx}" class="text-indigo-700 hover:underline">编辑</button>
-              <button type="button" data-action="wc-cancel-queue" data-idx="${idx}" class="text-rose-600 hover:underline">取消</button>
+      const acpSt = (lc.queuedPrompts || []).length > 0 ? deriveAcpExecutionStatus() : null;
+      const queuedHtml = (lc.queuedPrompts || []).map((q, idx) => {
+        const isUrgentHead = idx === 0 && Boolean(lc._urgentInterrupting);
+        const canPromoteNow =
+          !isUrgentHead && lc.interactive && acpSt?.code !== 'migrating' && acpSt?.code !== 'busy_other_item';
+        return `
+          <div class="flex justify-end">
+            <div class="max-w-[80%] space-y-1">
+              <div class="flex items-center justify-end gap-2 text-[10px] ${isUrgentHead ? 'text-rose-700 font-semibold' : 'text-amber-700'} badge-mono">
+                <span>${isUrgentHead ? '⚡ 紧急插队 · 正在中断当前轮并立即发送...' : `已排队待发 (#${idx + 1})`}</span>
+                ${canPromoteNow ? `<button type="button" data-action="wc-send-queued-now" data-idx="${idx}" class="text-rose-600 font-semibold hover:underline">立即发送</button>` : ''}
+                <button type="button" data-action="wc-edit-queue" data-idx="${idx}" class="text-indigo-700 hover:underline">编辑</button>
+                <button type="button" data-action="wc-cancel-queue" data-idx="${idx}" class="text-rose-600 hover:underline">取消</button>
+              </div>
+              <div class="px-3.5 py-2 rounded-2xl rounded-tr-sm ${isUrgentHead ? 'bg-rose-50 border border-rose-200 text-rose-950' : 'bg-indigo-50 border border-indigo-200 text-indigo-950'} whitespace-pre-wrap break-words">${esc(q)}</div>
             </div>
-            <div class="px-3.5 py-2 rounded-2xl rounded-tr-sm bg-indigo-50 border border-indigo-200 text-indigo-950 whitespace-pre-wrap">${esc(q)}</div>
           </div>
-        </div>
-      `).join('');
+        `;
+      }).join('');
       vp.innerHTML = turnsHtml + queuedHtml || `
         <div class="h-full flex items-center justify-center text-slate-400 text-xs">
           当前会话 (${esc(lc.sessionKey)}) 暂无历史记录，请在下方输入指令开始对话
@@ -4707,7 +5050,11 @@ function renderConsoleBanner() {
   if (!truncBanner) return;
   const w = getConsoleWorkspace();
   const st = w?.status || lc.wsStatus || '';
-  const wsErr = String(w?.last_error || '').trim();
+  const failedItemErr = resolveWorkspaceFailedItemError(
+    lc.detail?.items,
+    w?.active_item_id || lc.activeItemId
+  );
+  const wsErr = String(w?.last_error || '').trim() || failedItemErr;
   const baseCls = 'px-4 py-2 border-b text-[11px] shrink-0';
 
   if (wsErr && ['PAUSED', 'BLOCKED'].includes(st)) {
@@ -4929,7 +5276,7 @@ async function connectConsoleSse(isRetry = false) {
         if (upd.kind === 'TURN_COMPLETED') {
           refreshConsoleDetailAsync(wsId);
         }
-        if (wasStreaming && !state.liveConsole.turnStreaming) {
+        if ((wasStreaming || upd.kind === 'TURN_COMPLETED') && !deriveAcpExecutionStatus().isBusy) {
           drainQueuedAcpPromptIfReady();
         }
       } catch (_) {}
@@ -4938,7 +5285,6 @@ async function connectConsoleSse(isRetry = false) {
     es.addEventListener('state_changed', ev => {
       try {
         const data = JSON.parse(ev.data);
-        const wasBusy = deriveAcpExecutionStatus().isBusy;
         if (typeof data.epoch === 'number') state.liveConsole.epoch = data.epoch;
         if (data.active_item_id) state.liveConsole.activeItemId = data.active_item_id;
         if (data.workspace_status) state.liveConsole.wsStatus = data.workspace_status;
@@ -4954,6 +5300,11 @@ async function connectConsoleSse(isRetry = false) {
         ) {
           state.liveConsole.turnStreaming = false;
           resetAcpTurnTimingState();
+          markAcpRuntimeIdleInMemory(state.liveConsole, {
+            itemId: data.active_item_id,
+            workspaceStatus: data.workspace_status,
+            itemStatus: data.item_status || 'SESSION_IDLE',
+          });
           if (
             ['BLOCKED', 'PAUSED', 'COMPLETED'].includes(data.workspace_status) ||
             ['FAILED', 'PAUSED', 'COMPLETED', 'SKIPPED'].includes(data.item_status)
@@ -4978,7 +5329,7 @@ async function connectConsoleSse(isRetry = false) {
           disconnectConsoleSse();
         }
         renderConsoleOutput();
-        if (wasBusy && !deriveAcpExecutionStatus().isBusy) {
+        if (!deriveAcpExecutionStatus().isBusy) {
           drainQueuedAcpPromptIfReady();
         }
         refreshData();
@@ -5084,9 +5435,13 @@ async function openLiveConsole(wsId, opts = {}) {
     fullscreen: false,
     autoFollow: true,
     _openThoughts: {},
+    _openSysCtx: {},
+    _expandedExecTurns: {},
     turnStreaming: false,
     _sendingTurn: false,
     _turnSubmittedAt: null,
+    _urgentInterrupting: false,
+    _urgentSeq: 0,
     _statusRefreshing: false,
     _lastStatusSig: '',
     sseLabel: '',
@@ -5227,6 +5582,8 @@ function closeLiveConsole() {
   stopAcpStatusTicker();
   state.liveConsole.open = false;
   state.liveConsole.fullscreen = false;
+  state.liveConsole._urgentInterrupting = false;
+  state.liveConsole._urgentSeq = (state.liveConsole._urgentSeq || 0) + 1;
   state.liveConsole.wsId = null;
   switchTab('workspaces');
 }
@@ -5256,24 +5613,35 @@ function refreshConsoleDetailAsync(wsId) {
       syncLiveConsoleInteractiveState();
       renderWorkspaceConsoleControls();
       syncWorkspaceConsoleHeaderMeta();
+      if (!deriveAcpExecutionStatus().isBusy) {
+        drainQueuedAcpPromptIfReady();
+      }
     })
     .catch(() => {});
 }
 
-async function submitAcpWorkspaceTurn(promptText) {
+async function submitAcpWorkspaceTurn(promptText, opts = {}) {
   const lc = state.liveConsole;
   const txt = String(promptText || '').trim();
   if (!lc.wsId || !txt) return;
 
   const preStatus = deriveAcpExecutionStatus();
   if (preStatus.isBusy) {
-    lc.queuedPrompts.push(txt);
+    lc.queuedPrompts = lc.queuedPrompts || [];
+    if (opts.urgent || opts.fromQueue) {
+      lc.queuedPrompts.unshift(txt);
+      if (opts.urgent) lc._urgentInterrupting = true;
+    } else {
+      lc.queuedPrompts.push(txt);
+    }
     renderConsoleOutput();
-    toast(
-      preStatus.code === 'busy_other_session'
-        ? `当前工作区会话 ${preStatus.runningSessionKey} 正在运行，已自动加入排队队列`
-        : '当前轮仍在执行中，已自动加入对话队列'
-    );
+    if (!opts.fromQueue) {
+      toast(
+        preStatus.code === 'busy_other_session'
+          ? `当前工作区会话 ${preStatus.runningSessionKey} 正在运行，已自动加入排队队列`
+          : '当前轮仍在执行中，已自动加入对话队列'
+      );
+    }
     return;
   }
 
@@ -5373,10 +5741,27 @@ async function submitAcpWorkspaceTurn(promptText) {
       delete bucket.turns[nextLocalTurn];
       bucket.turnOrder = bucket.turnOrder.filter(n => n !== nextLocalTurn);
       lc.turnStreaming = true;
-      lc.queuedPrompts.push(txt);
+      lc.queuedPrompts = lc.queuedPrompts || [];
+      if (opts.urgent || opts.fromQueue) {
+        lc.queuedPrompts.unshift(txt);
+        if (opts.urgent) lc._urgentInterrupting = true;
+      } else {
+        lc.queuedPrompts.push(txt);
+        toast('当前工作区已有执行中的 ACP 任务，已自动加入排队队列');
+      }
       renderConsoleOutput();
-      toast('当前工作区已有执行中的 ACP 任务，已自动加入排队队列');
-      await refreshConsoleRuntimeSnapshotAsync(wsId, { reloadHistory: true, reconnectSse: true });
+      await refreshConsoleRuntimeSnapshotAsync(wsId, {
+        reloadHistory: !(opts.urgent || opts.fromQueue),
+        reconnectSse: true,
+      });
+      if ((lc.queuedPrompts || []).length > 0 && !lc._sendingTurn) {
+        setTimeout(() => {
+          const cur = state.liveConsole;
+          if (cur.open && cur.wsId === wsId && (cur.queuedPrompts || []).length > 0 && !cur._sendingTurn) {
+            refreshConsoleRuntimeSnapshotAsync(wsId, { reloadHistory: false, reconnectSse: false });
+          }
+        }, 650);
+      }
       return;
     }
     lc._turnSubmittedAt = null;
@@ -7104,6 +7489,10 @@ document.getElementById('wc-session-select')?.addEventListener('change', async e
   }
   box?.classList.add('hidden');
   resetAcpTurnTimingState();
+  state.liveConsole._openSysCtx = {};
+  state.liveConsole._expandedExecTurns = {};
+  state.liveConsole._urgentInterrupting = false;
+  state.liveConsole._urgentSeq = (state.liveConsole._urgentSeq || 0) + 1;
   state.liveConsole.sessionKey = val;
   ensureSessionBucket(val);
   if (state.liveConsole.wsId) {
@@ -7119,6 +7508,10 @@ document.getElementById('wc-new-session-ok')?.addEventListener('click', async ()
   if (inp) inp.value = '';
   document.getElementById('wc-new-session-box')?.classList.add('hidden');
   resetAcpTurnTimingState();
+  state.liveConsole._openSysCtx = {};
+  state.liveConsole._expandedExecTurns = {};
+  state.liveConsole._urgentInterrupting = false;
+  state.liveConsole._urgentSeq = (state.liveConsole._urgentSeq || 0) + 1;
   state.liveConsole.sessionKey = k;
   ensureSessionBucket(k);
   if (state.liveConsole.channel === 'idle') state.liveConsole.channel = 'acp';
@@ -7275,18 +7668,50 @@ document.getElementById('wc-pty-size')?.addEventListener('change', async e => {
 (() => {
   const inp = document.getElementById('wc-composer-input');
   const form = document.getElementById('wc-composer-form');
+  const urgentBtn = document.getElementById('wc-composer-urgent-btn');
   const resizeTa = () => {
     if (!inp) return;
     inp.style.height = 'auto';
     inp.style.height = `${Math.min(140, Math.max(38, inp.scrollHeight))}px`;
   };
+  const takeComposerPrompt = () => {
+    const txt = String(inp?.value || '');
+    if (!txt.trim()) return '';
+    if (inp) {
+      inp.value = '';
+      resizeTa();
+    }
+    state.liveConsole.autoFollow = true;
+    return txt;
+  };
   inp?.addEventListener('input', resizeTa);
   inp?.addEventListener('keydown', e => {
     if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && state.liveConsole.channel !== 'pty') {
+      e.preventDefault();
+      const txt = takeComposerPrompt();
+      if (txt) {
+        sendUrgentAcpWorkspaceTurn(txt);
+      } else {
+        inp?.focus();
+        toast('请先输入要立即发送的紧急指令', true);
+      }
+      return;
+    }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       form?.requestSubmit();
     }
+  });
+  urgentBtn?.addEventListener('click', async () => {
+    if (state.liveConsole.channel === 'pty') return;
+    const txt = takeComposerPrompt();
+    if (!txt) {
+      inp?.focus();
+      toast('请先输入要立即发送的紧急指令', true);
+      return;
+    }
+    await sendUrgentAcpWorkspaceTurn(txt);
   });
   form?.addEventListener('submit', async e => {
     e.preventDefault();
@@ -7645,11 +8070,37 @@ document.addEventListener('click', async e => {
     } else if (action === 'wc-retry-turn') {
       const prompt = btn.dataset.prompt || '';
       if (prompt) await submitAcpWorkspaceTurn(prompt);
+    } else if (action === 'wc-open-ws-file') {
+      const wsId = state.liveConsole.wsId;
+      const filePath = btn.dataset.path || '';
+      const scope = btn.dataset.scope || 'workspace';
+      if (wsId && filePath) {
+        if (state.liveConsole.fullscreen) {
+          state.liveConsole.fullscreen = false;
+          syncWorkspaceConsoleHeaderMeta();
+        }
+        await openWorkspaceFilesView(wsId, { path: filePath, scope });
+      }
+    } else if (action === 'wc-toggle-turn-execs') {
+      const turnNum = Number(btn.dataset.turn);
+      state.liveConsole._expandedExecTurns = state.liveConsole._expandedExecTurns || {};
+      state.liveConsole._expandedExecTurns[turnNum] = !state.liveConsole._expandedExecTurns[turnNum];
+      renderConsoleOutput();
+    } else if (action === 'wc-send-queued-now') {
+      const idx = Number(btn.dataset.idx);
+      const q = state.liveConsole.queuedPrompts || [];
+      if (idx >= 0 && idx < q.length) {
+        await sendUrgentAcpWorkspaceTurn(q[idx], { fromQueueIdx: idx });
+      }
     } else if (action === 'wc-edit-queue') {
       const idx = Number(btn.dataset.idx);
       const q = state.liveConsole.queuedPrompts || [];
       if (idx >= 0 && idx < q.length) {
         const [item] = q.splice(idx, 1);
+        if (idx === 0 && state.liveConsole._urgentInterrupting) {
+          state.liveConsole._urgentInterrupting = false;
+          state.liveConsole._urgentSeq = (state.liveConsole._urgentSeq || 0) + 1;
+        }
         const inp = document.getElementById('wc-composer-input');
         if (inp) {
           inp.value = item;
@@ -7662,6 +8113,10 @@ document.addEventListener('click', async e => {
       const q = state.liveConsole.queuedPrompts || [];
       if (idx >= 0 && idx < q.length) {
         q.splice(idx, 1);
+        if (idx === 0 && state.liveConsole._urgentInterrupting) {
+          state.liveConsole._urgentInterrupting = false;
+          state.liveConsole._urgentSeq = (state.liveConsole._urgentSeq || 0) + 1;
+        }
         renderConsoleOutput();
       }
     } else if (action === 'open-files') {
@@ -7693,6 +8148,10 @@ document.addEventListener('click', async e => {
     } else if (action === 'wc-switch-running-session') {
       const targetSess = btn.dataset.session || 'main';
       resetAcpTurnTimingState();
+      state.liveConsole._openSysCtx = {};
+      state.liveConsole._expandedExecTurns = {};
+      state.liveConsole._urgentInterrupting = false;
+      state.liveConsole._urgentSeq = (state.liveConsole._urgentSeq || 0) + 1;
       state.liveConsole.sessionKey = targetSess;
       ensureSessionBucket(targetSess);
       if (state.liveConsole.wsId) {
@@ -8468,7 +8927,7 @@ function feZoneBadge(zone) {
   return '<span class="px-1.5 py-0.5 rounded-full border border-slate-200 bg-slate-100 text-slate-700 text-[10px] font-semibold">工作区文件</span>';
 }
 
-function feRenderMarkdownSafe(mdText) {
+function feRenderMarkdownSafe(mdText, opts = null) {
   const lines = String(mdText || '').replace(/\r\n/g, '\n').split('\n');
   const html = [];
   let inCode = false;
@@ -8485,6 +8944,15 @@ function feRenderMarkdownSafe(mdText) {
     out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) =>
       `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`
     );
+    out = out.replace(/\[([^\]]+)\]\((file:\/\/[^\s)]+)\)/g, (_, label, escapedUrl) => {
+      const rawUrl = escapedUrl.replace(/&amp;/g, '&');
+      const resolved = resolveWorkspaceFileLink(rawUrl, opts);
+      if (resolved.scope && resolved.relPath && !resolved.isDir) {
+        const tip = `${resolved.relPath}${resolved.lineAnchor || ''}`;
+        return `<button type="button" data-action="wc-open-ws-file" data-scope="${esc(resolved.scope)}" data-path="${esc(resolved.relPath)}" title="${esc(tip)}" class="acp-file-link">📄 ${label}${resolved.lineAnchor ? `<span class="opacity-65 ml-0.5">${esc(resolved.lineAnchor)}</span>` : ''}</button>`;
+      }
+      return `<span class="acp-file-chip" title="${esc(resolved.fullPath || rawUrl)}">${resolved.isDir ? '📁' : '📄'} ${label}</span>`;
+    });
     return out;
   };
   const renderCodeBlock = codeStr =>

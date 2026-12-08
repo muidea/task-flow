@@ -1940,6 +1940,39 @@ impl TaskFlowRepo {
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
+
+                if ws.status == WorkspaceStatus::Blocked {
+                    let failed_rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+                        "SELECT item_id, driver_mode, driver_config_json FROM task_items WHERE workspace_id = ? AND status = 'FAILED'",
+                    )
+                    .bind(workspace_id)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+
+                    for (item_id, driver_mode, driver_cfg_json) in failed_rows {
+                        let is_multiturn_acp = driver_mode
+                            == ExecutionDriverMode::AcpAgent.as_str()
+                            && driver_cfg_json
+                                .as_deref()
+                                .and_then(|raw| serde_json::from_str::<AcpDriverConfig>(raw).ok())
+                                .is_some_and(|cfg| cfg.session_mode == SessionMode::MultiTurn);
+                        let restored_status = if is_multiturn_acp {
+                            TaskItemStatus::SessionIdle.as_str()
+                        } else {
+                            TaskItemStatus::Ready.as_str()
+                        };
+                        sqlx::query(
+                            "UPDATE task_items SET status = ?, last_error = NULL, completed_at = NULL, updated_at = ? WHERE item_id = ?",
+                        )
+                        .bind(restored_status)
+                        .bind(&now)
+                        .bind(&item_id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db_err)?;
+                    }
+                }
             }
         }
 
@@ -1997,6 +2030,12 @@ impl TaskFlowRepo {
             return Err(TaskFlowError::Conflict(format!(
                 "concurrent modification on workspace {workspace_id}"
             )));
+        }
+
+        if ws.status == WorkspaceStatus::Blocked
+            && matches!(action, WorkspaceAction::Start | WorkspaceAction::Resume)
+        {
+            self.recompute_rollup_tx(&mut tx, workspace_id).await?;
         }
 
         tx.commit().await.map_err(db_err)?;
@@ -3110,7 +3149,7 @@ impl TaskFlowRepo {
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(db_err)?;
-        let _ws = ws_row
+        let ws = ws_row
             .ok_or_else(|| TaskFlowError::NotFound(format!("workspace {workspace_id} not found")))?
             .into_model()?;
 
@@ -3175,8 +3214,10 @@ impl TaskFlowRepo {
                 if it_key == clean_key {
                     if it.status == TaskItemStatus::SessionIdle && session_idle_match.is_none() {
                         session_idle_match = Some(it);
-                    } else if matches!(it.status, TaskItemStatus::Pending | TaskItemStatus::Ready)
-                        && it.depends_on.is_empty()
+                    } else if matches!(
+                        it.status,
+                        TaskItemStatus::Pending | TaskItemStatus::Ready | TaskItemStatus::Failed
+                    ) && it.depends_on.is_empty()
                         && existing_session_task_id == Some(it.task_id.as_str())
                         && acp_cfg
                             .as_ref()
@@ -3223,7 +3264,16 @@ impl TaskFlowRepo {
                 TaskFlowError::Internal(format!("serialize ACP driver_config failed: {e}"))
             })?;
             sqlx::query(
-                "UPDATE task_items SET driver_config_json = ?, exec_command = ?, updated_at = ? WHERE item_id = ?",
+                r#"
+                UPDATE task_items
+                SET status = CASE WHEN status = 'FAILED' THEN 'READY' ELSE status END,
+                    last_error = CASE WHEN status = 'FAILED' THEN NULL ELSE last_error END,
+                    completed_at = CASE WHEN status = 'FAILED' THEN NULL ELSE completed_at END,
+                    driver_config_json = ?,
+                    exec_command = ?,
+                    updated_at = ?
+                WHERE item_id = ?
+                "#,
             )
             .bind(&cfg_json)
             .bind(prompt_trimmed)
@@ -3232,6 +3282,16 @@ impl TaskFlowRepo {
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+            if it.status == TaskItemStatus::Failed && ws.status == WorkspaceStatus::Blocked {
+                sqlx::query(
+                    "UPDATE workspaces SET last_error = NULL, updated_at = ? WHERE workspace_id = ?",
+                )
+                .bind(&now)
+                .bind(workspace_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            }
             self.recompute_rollup_tx(&mut tx, workspace_id).await?;
             tx.commit().await.map_err(db_err)?;
 

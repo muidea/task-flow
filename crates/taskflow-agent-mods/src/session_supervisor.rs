@@ -436,7 +436,7 @@ struct ActiveAcpTurn {
     acp_session_id: Option<String>,
     client: Option<Arc<AcpProcessClient>>,
     session_mode: SessionMode,
-    stop_tx: Option<oneshot::Sender<StopReason>>,
+    stop_tx: Option<tokio::sync::mpsc::UnboundedSender<StopReason>>,
     finished_rx: Option<oneshot::Receiver<()>>,
 }
 
@@ -1084,7 +1084,14 @@ impl SerialHandler for SessionSupervisorHandler {
             }
             AGENT_WORKSPACE_SYNC_FILES => {
                 let msg = message.payload::<WorkspaceSyncFilesMsg>()?;
-                let res = handle_sync_workspace_files(&self.workspaces, &git_lease, &msg.0).await;
+                let res = handle_sync_workspace_files(
+                    &self.workspaces,
+                    &git_lease,
+                    &self.http,
+                    &self.config,
+                    &msg.0,
+                )
+                .await;
                 reply_result(res)
             }
             AGENT_WORKSPACE_DATA_PUSH => {
@@ -1483,6 +1490,8 @@ async fn handle_sync_workspace_resources(
 async fn handle_sync_workspace_files(
     workspaces: &WorkspaceMap,
     git_lease: &GitWorkspaceService,
+    http: &reqwest::Client,
+    config: &SessionSupervisorConfig,
     req: &SyncWorkspaceFilesRequest,
 ) -> TaskFlowResult<SyncWorkspaceFilesResponse> {
     let rt = workspaces
@@ -1498,12 +1507,17 @@ async fn handle_sync_workspace_files(
         })?;
 
     let (work_dir, repo_url, tok) = {
-        let g = rt.lock().await;
+        let mut g = rt.lock().await;
         if g.epoch != req.epoch || g.instance_token != req.instance_token {
             return Err(TaskFlowError::EpochFenced(format!(
                 "workspace {} is at epoch {}, expected {}",
                 req.workspace_id, g.epoch, req.epoch
             )));
+        }
+        if let Some(ref fresh_tok) = req.scoped_git_token
+            && !fresh_tok.trim().is_empty()
+        {
+            g.scoped_git_token = Some(fresh_tok.clone());
         }
         (
             g.work_dir.clone().or_else(|| req.work_dir.clone()),
@@ -1514,6 +1528,7 @@ async fn handle_sync_workspace_files(
             },
             req.scoped_git_token
                 .clone()
+                .filter(|t| !t.trim().is_empty())
                 .or_else(|| g.scoped_git_token.clone()),
         )
     };
@@ -1523,7 +1538,34 @@ async fn handle_sync_workspace_files(
     effective_req.git_repo_url = repo_url;
     effective_req.scoped_git_token = tok;
 
-    let resp = git_lease.sync_workspace_files_live(&effective_req).await?;
+    let resp = match git_lease.sync_workspace_files_live(&effective_req).await {
+        Ok(r) => r,
+        Err(err) if crate::git_workspace::is_git_auth_error(&err) => {
+            tracing::warn!(
+                workspace_id = %req.workspace_id,
+                epoch = req.epoch,
+                error = %err,
+                "sync_workspace_files_live hit git auth error; refreshing scoped git credentials from control"
+            );
+            if let Some((fresh_url, fresh_tok)) = refresh_workspace_git_credentials(
+                &rt,
+                http,
+                config,
+                &req.workspace_id,
+                req.epoch,
+                &req.instance_token,
+            )
+            .await
+            {
+                effective_req.git_repo_url = fresh_url;
+                effective_req.scoped_git_token = fresh_tok;
+                git_lease.sync_workspace_files_live(&effective_req).await?
+            } else {
+                return Err(err);
+            }
+        }
+        Err(err) => return Err(err),
+    };
     if resp.conflict_paths.is_empty() {
         let mut g = rt.lock().await;
         if g.epoch == req.epoch {
@@ -2122,25 +2164,29 @@ async fn spawn_item_into_runtime(
             drop(g);
 
             if let Ok(git_lease) = git_handle.acquire() {
-                git_lease
-                    .checkpoint_push_with_anchor(
-                        &ws_id,
-                        &ws_dir_for_ckpt,
-                        epoch,
-                        rev,
-                        &goal,
-                        &retention,
-                        Some(&facts_snapshot),
-                        completed_outcome_ref
-                            .as_deref()
-                            .map(|p| (task.task_id.as_str(), p)),
-                        None,
-                        anchor_for_ckpt,
-                        CommitReason::TaskOutcome,
-                        &repo_url,
-                        git_tok.as_deref(),
-                    )
-                    .await
+                checkpoint_push_with_token_refresh(
+                    &rt_clone,
+                    &git_lease,
+                    &http,
+                    &config,
+                    &ws_id,
+                    &ws_dir_for_ckpt,
+                    epoch,
+                    &instance_token,
+                    rev,
+                    &goal,
+                    &retention,
+                    Some(&facts_snapshot),
+                    completed_outcome_ref
+                        .as_deref()
+                        .map(|p| (task.task_id.as_str(), p)),
+                    None,
+                    anchor_for_ckpt,
+                    CommitReason::TaskOutcome,
+                    repo_url,
+                    git_tok,
+                )
+                .await
             } else {
                 Err(TaskFlowError::Internal("git-workspace unavailable".into()))
             }
@@ -2742,8 +2788,8 @@ async fn quiesce_workspace_inner(
         next_rev,
         common_goal,
         retention,
-        mut repo_url,
-        mut git_tok,
+        repo_url,
+        git_tok,
         facts,
         active_exec,
         finished_rx,
@@ -2985,63 +3031,27 @@ async fn quiesce_workspace_inner(
         }
     }
 
-    let mut ckpt_res = if preserved_quiescent_status.is_some() && repo_url.is_empty() {
-        Err(TaskFlowError::InvalidRequest(
-            "missing git_repo_url on quiesced workspace".into(),
-        ))
-    } else {
-        git_lease
-            .checkpoint_push_with_anchor(
-                workspace_id,
-                &ws_dir_for_ckpt,
-                epoch,
-                next_rev,
-                &common_goal,
-                &retention,
-                Some(&facts),
-                None,
-                active_exec.clone(),
-                process_data_anchor.clone(),
-                reason,
-                &repo_url,
-                git_tok.as_deref(),
-            )
-            .await
-    };
-
-    if ckpt_res.is_err() && preserved_quiescent_status.is_some() {
-        if let RecoveryContextFetch::Ok(ctx_resp) =
-            fetch_recovery_context_with_retry(http, config, workspace_id).await
-        {
-            let ctx_resp = *ctx_resp;
-            if !ctx_resp.git_repo_url.is_empty() {
-                repo_url = ctx_resp.git_repo_url.clone();
-                git_tok = ctx_resp.scoped_git_token.clone();
-                {
-                    let mut g = rt.lock().await;
-                    g.git_repo_url = repo_url.clone();
-                    g.scoped_git_token = git_tok.clone();
-                }
-                ckpt_res = git_lease
-                    .checkpoint_push_with_anchor(
-                        workspace_id,
-                        &ws_dir_for_ckpt,
-                        epoch,
-                        next_rev,
-                        &common_goal,
-                        &retention,
-                        Some(&facts),
-                        None,
-                        active_exec,
-                        process_data_anchor.clone(),
-                        reason,
-                        &repo_url,
-                        git_tok.as_deref(),
-                    )
-                    .await;
-            }
-        }
-    }
+    let ckpt_res = checkpoint_push_with_token_refresh(
+        &rt,
+        git_lease,
+        http,
+        config,
+        workspace_id,
+        &ws_dir_for_ckpt,
+        epoch,
+        &token,
+        next_rev,
+        &common_goal,
+        &retention,
+        Some(&facts),
+        None,
+        active_exec,
+        process_data_anchor,
+        reason,
+        repo_url,
+        git_tok,
+    )
+    .await;
 
     let ckpt = match ckpt_res {
         Ok(c) => c,
@@ -3496,10 +3506,15 @@ async fn handle_workspace_input_inner(
             if let Some(ref run) = g.active_run {
                 run.process.interrupt().await;
             }
-            if let Some(ref mut turn) = g.active_acp_turn {
+            for (_, perm) in g.pending_acp_permissions.drain() {
+                let _ = perm.reply_tx.send(None);
+            }
+            g.pending_interaction = None;
+            if let Some(ref turn) = g.active_acp_turn {
                 if let (Some(c), Some(sid)) = (&turn.client, &turn.acp_session_id) {
                     let _ = c.session_cancel(sid);
-                } else if let Some(tx) = turn.stop_tx.take() {
+                }
+                if let Some(ref tx) = turn.stop_tx {
                     let _ = tx.send(StopReason::Cancel);
                 }
             }
@@ -3564,6 +3579,140 @@ async fn fetch_recovery_context_with_retry(
         }
     }
     RecoveryContextFetch::Unreachable
+}
+
+async fn refresh_workspace_git_credentials(
+    rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
+    http: &reqwest::Client,
+    config: &SessionSupervisorConfig,
+    workspace_id: &str,
+    expected_epoch: i64,
+    expected_instance_token: &str,
+) -> Option<(String, Option<String>)> {
+    let RecoveryContextFetch::Ok(ctx_resp) =
+        fetch_recovery_context_with_retry(http, config, workspace_id).await
+    else {
+        return None;
+    };
+    let ctx_resp = *ctx_resp;
+    if ctx_resp.current_epoch != expected_epoch
+        || (!expected_instance_token.is_empty()
+            && ctx_resp.instance_token.as_deref() != Some(expected_instance_token))
+        || ctx_resp.assigned_node_id.as_deref() != Some(config.node_id.as_str())
+    {
+        tracing::warn!(
+            workspace_id = %workspace_id,
+            expected_epoch,
+            ctrl_epoch = ctx_resp.current_epoch,
+            assigned = ?ctx_resp.assigned_node_id,
+            "skipping refreshed git credentials due to epoch/node fencing mismatch"
+        );
+        return None;
+    }
+    if ctx_resp.git_repo_url.trim().is_empty() {
+        return None;
+    }
+
+    let mut g = rt.lock().await;
+    if g.epoch != expected_epoch
+        || (!expected_instance_token.is_empty() && g.instance_token != expected_instance_token)
+    {
+        return None;
+    }
+    g.git_repo_url = ctx_resp.git_repo_url.clone();
+    g.scoped_git_token = ctx_resp.scoped_git_token.clone();
+    Some((ctx_resp.git_repo_url, ctx_resp.scoped_git_token))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn checkpoint_push_with_token_refresh(
+    rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
+    git_lease: &GitWorkspaceService,
+    http: &reqwest::Client,
+    config: &SessionSupervisorConfig,
+    workspace_id: &str,
+    workspace_dir: &Path,
+    epoch: i64,
+    instance_token: &str,
+    context_revision: i64,
+    common_goal: &str,
+    retention_policy: &WorkspaceRetentionPolicy,
+    shared_facts_patch: Option<&Value>,
+    completed_task_refs_patch: Option<(&str, &str)>,
+    active_execution: Option<ActiveExecutionContext>,
+    process_data_anchor: Option<ProcessDataAnchor>,
+    reason: CommitReason,
+    initial_repo_url: String,
+    initial_git_token: Option<String>,
+) -> TaskFlowResult<CheckpointPushOutput> {
+    let (repo_url, git_tok) = if initial_repo_url.trim().is_empty() {
+        refresh_workspace_git_credentials(rt, http, config, workspace_id, epoch, instance_token)
+            .await
+            .ok_or_else(|| {
+                TaskFlowError::InvalidRequest("missing git_repo_url on workspace".into())
+            })?
+    } else {
+        (initial_repo_url, initial_git_token)
+    };
+
+    match git_lease
+        .checkpoint_push_with_anchor(
+            workspace_id,
+            workspace_dir,
+            epoch,
+            context_revision,
+            common_goal,
+            retention_policy,
+            shared_facts_patch,
+            completed_task_refs_patch,
+            active_execution.clone(),
+            process_data_anchor.clone(),
+            reason,
+            &repo_url,
+            git_tok.as_deref(),
+        )
+        .await
+    {
+        Ok(ckpt) => Ok(ckpt),
+        Err(err) if crate::git_workspace::is_git_auth_error(&err) => {
+            tracing::warn!(
+                workspace_id = %workspace_id,
+                epoch,
+                error = %err,
+                "checkpoint_push hit git auth error; refreshing scoped git credentials from control"
+            );
+            let Some((fresh_url, fresh_tok)) = refresh_workspace_git_credentials(
+                rt,
+                http,
+                config,
+                workspace_id,
+                epoch,
+                instance_token,
+            )
+            .await
+            else {
+                return Err(err);
+            };
+            git_lease
+                .checkpoint_push_with_anchor(
+                    workspace_id,
+                    workspace_dir,
+                    epoch,
+                    context_revision,
+                    common_goal,
+                    retention_policy,
+                    shared_facts_patch,
+                    completed_task_refs_patch,
+                    active_execution,
+                    process_data_anchor,
+                    reason,
+                    &fresh_url,
+                    fresh_tok.as_deref(),
+                )
+                .await
+        }
+        Err(err) => Err(err),
+    }
 }
 
 async fn scan_persisted_session_summaries(
@@ -4275,6 +4424,27 @@ async fn append_session_jsonl(jsonl_path: &Path, value: &Value) {
     }
 }
 
+fn strip_injected_prompt_preamble(raw: &str) -> &str {
+    let trimmed = raw.trim_start();
+    let has_preamble = trimmed.starts_with("[TaskFlow Directory Layout]")
+        || trimmed.starts_with("[Shared Resources & Credentials]")
+        || trimmed.starts_with("[TaskFlow Migrated Session Resume Context]");
+    if !has_preamble {
+        return raw;
+    }
+    for marker in [
+        "\r\n\r\n[Current Instruction]\r\n",
+        "\n\n[Current Instruction]\n",
+        "\r\n[Current Instruction]\r\n",
+        "\n[Current Instruction]\n",
+    ] {
+        if let Some(pos) = raw.find(marker) {
+            return raw[pos + marker.len()..].trim();
+        }
+    }
+    raw
+}
+
 async fn load_session_bootstrap_summary(jsonl_path: &Path) -> Option<String> {
     let raw = tokio::fs::read_to_string(jsonl_path).await.ok()?;
     let mut lines_summary = Vec::new();
@@ -4292,9 +4462,10 @@ async fn load_session_bootstrap_summary(jsonl_path: &Path) -> Option<String> {
         match rec.kind {
             SessionUpdateKind::UserPrompt => {
                 if let Some(prompt) = rec.payload.get("prompt").and_then(|x| x.as_str()) {
+                    let clean_prompt = strip_injected_prompt_preamble(prompt);
                     lines_summary.push(format!(
                         "[User] {}",
-                        prompt.chars().take(400).collect::<String>()
+                        clean_prompt.chars().take(400).collect::<String>()
                     ));
                 }
             }
@@ -4904,7 +5075,7 @@ async fn launch_acp_turn(
     session_mode: SessionMode,
     prompt_text: String,
 ) -> TaskFlowResult<()> {
-    let (stop_tx, mut stop_rx) = oneshot::channel::<StopReason>();
+    let (stop_tx, mut stop_rx) = tokio::sync::mpsc::unbounded_channel::<StopReason>();
     let (finished_tx, finished_rx) = oneshot::channel::<()>();
 
     let (
@@ -5061,8 +5232,8 @@ async fn launch_acp_turn(
                     _ = app_cancel.cancelled() => {
                         AcpStartupOutcome::Stopped(StopReason::Quiesce, None)
                     }
-                    reason_res = &mut stop_rx => {
-                        let reason = reason_res.unwrap_or(StopReason::Quiesce);
+                    maybe_reason = stop_rx.recv() => {
+                        let reason = maybe_reason.unwrap_or(StopReason::Quiesce);
                         AcpStartupOutcome::Stopped(reason, None)
                     }
                     res = &mut sess_fut => {
@@ -5308,15 +5479,31 @@ async fn launch_acp_turn(
             } else {
                 None
             };
-            let effective_prompt = match (bootstrap, data_dir_hint) {
-                (Some(ctx), Some(hint)) => format!(
-                    "{hint}\n\n[TaskFlow Migrated Session Resume Context]\nPrevious session transcript summary:\n{ctx}\n\n[Current Instruction]\n{prompt_text}"
+            let raw_user_prompt = prompt_text.clone();
+            let (effective_prompt, injected_context) = match (bootstrap, data_dir_hint) {
+                (Some(ctx), Some(hint)) => {
+                    let sys = format!(
+                        "{hint}\n\n[TaskFlow Migrated Session Resume Context]\nPrevious session transcript summary:\n{ctx}"
+                    );
+                    (
+                        format!("{sys}\n\n[Current Instruction]\n{prompt_text}"),
+                        Some(sys),
+                    )
+                }
+                (Some(ctx), None) => {
+                    let sys = format!(
+                        "[TaskFlow Migrated Session Resume Context]\nPrevious session transcript summary:\n{ctx}"
+                    );
+                    (
+                        format!("{sys}\n\n[Current Instruction]\n{prompt_text}"),
+                        Some(sys),
+                    )
+                }
+                (None, Some(hint)) => (
+                    format!("{hint}\n\n[Current Instruction]\n{prompt_text}"),
+                    Some(hint),
                 ),
-                (Some(ctx), None) => format!(
-                    "[TaskFlow Migrated Session Resume Context]\nPrevious session transcript summary:\n{ctx}\n\n[Current Instruction]\n{prompt_text}"
-                ),
-                (None, Some(hint)) => format!("{hint}\n\n[Current Instruction]\n{prompt_text}"),
-                (None, None) => prompt_text,
+                (None, None) => (prompt_text, None),
             };
 
             let turn_index_opt = {
@@ -5393,7 +5580,10 @@ async fn launch_acp_turn(
                     session_key: session_key.clone(),
                     turn_index,
                     kind: SessionUpdateKind::UserPrompt,
-                    payload: json!({ "prompt": effective_prompt }),
+                    payload: match injected_context {
+                        Some(ctx) => json!({ "prompt": raw_user_prompt, "injected_context": ctx }),
+                        None => json!({ "prompt": raw_user_prompt }),
+                    },
                     timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
                 };
                 let seq = {
@@ -5423,6 +5613,9 @@ async fn launch_acp_turn(
             safepoint_tick.tick().await;
 
             let mut stopped_reason: Option<StopReason> = None;
+            let mut cancel_requested = false;
+            let mut cancel_deadline: Option<tokio::time::Instant> = None;
+            let mut stop_rx_open = true;
             let mut prompt_result: Option<TaskFlowResult<String>> = None;
             let mut assistant_chunks = String::new();
             let mut msg_redact = RedactorStreamState::default();
@@ -5437,18 +5630,49 @@ async fn launch_acp_turn(
                         client.terminate().await;
                         break;
                     }
-                    reason_res = &mut stop_rx => {
-                        let reason = reason_res.unwrap_or(StopReason::Quiesce);
+                    maybe_reason = stop_rx.recv(), if stop_rx_open => {
+                        let Some(reason) = maybe_reason else {
+                            stop_rx_open = false;
+                            continue;
+                        };
                         let _ = client.session_cancel(&acp_session_id);
                         if matches!(reason, StopReason::Fenced | StopReason::PauseAndUnbind | StopReason::Quiesce) {
                             stopped_reason = Some(reason);
                             client.terminate().await;
                             break;
                         }
-                        if reason == StopReason::Cancel {
-                            prompt_result = Some(Err(TaskFlowError::Internal("ACP turn cancelled".into())));
-                            break;
+                        if reason == StopReason::Cancel && !cancel_requested {
+                            cancel_requested = true;
+                            {
+                                let mut g = rt.lock().await;
+                                g.pending_interaction = None;
+                                for (_, perm) in g.pending_acp_permissions.drain() {
+                                    let _ = perm.reply_tx.send(None);
+                                }
+                            }
+                            cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(5));
                         }
+                    }
+                    _ = async {
+                        if let Some(dl) = cancel_deadline {
+                            tokio::time::sleep_until(dl).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    }, if cancel_deadline.is_some() => {
+                        tracing::warn!(
+                            workspace_id = %ws_id,
+                            item_id = %item.item_id,
+                            "ACP session/cancel grace window elapsed; terminating client to complete cancellation"
+                        );
+                        prompt_handle.abort();
+                        client.terminate().await;
+                        prompt_result = Some(if session_mode == SessionMode::MultiTurn {
+                            Ok("cancelled".to_string())
+                        } else {
+                            Err(TaskFlowError::Internal("ACP turn cancelled".into()))
+                        });
+                        break;
                     }
                     Some(ev) = event_rx.recv() => {
                         push_redacted_acp_event(
@@ -5644,9 +5868,13 @@ async fn launch_acp_turn(
                 return Ok(());
             }
 
-            let turn_res = prompt_result.unwrap_or_else(|| {
-                Err(TaskFlowError::Internal("ACP prompt ended without result".into()))
-            });
+            let turn_res = normalize_cancelled_acp_turn_result(
+                session_mode,
+                cancel_requested,
+                prompt_result.unwrap_or_else(|| {
+                    Err(TaskFlowError::Internal("ACP prompt ended without result".into()))
+                }),
+            );
 
             let alive = client.is_alive().await;
             let now = Utc::now();
@@ -5916,24 +6144,28 @@ async fn commit_acp_turn_outcome(
             CommitReason::TaskOutcome
         };
         if let Ok(git_lease) = git_handle.acquire() {
-            git_lease
-                .checkpoint_push_with_anchor(
-                    ws_id,
-                    &ws_dir_ckpt,
-                    epoch,
-                    rev,
-                    &goal,
-                    &retention,
-                    Some(&facts_snapshot),
-                    completed_outcome_ref.as_deref().map(|p| (task_id, p)),
-                    None,
-                    anchor_for_ckpt,
-                    reason,
-                    &repo_url,
-                    git_tok.as_deref(),
-                )
-                .await
-                .map(|ckpt| (ckpt, reason))
+            checkpoint_push_with_token_refresh(
+                rt,
+                &git_lease,
+                http,
+                config,
+                ws_id,
+                &ws_dir_ckpt,
+                epoch,
+                instance_token,
+                rev,
+                &goal,
+                &retention,
+                Some(&facts_snapshot),
+                completed_outcome_ref.as_deref().map(|p| (task_id, p)),
+                None,
+                anchor_for_ckpt,
+                reason,
+                repo_url,
+                git_tok,
+            )
+            .await
+            .map(|ckpt| (ckpt, reason))
         } else {
             Err(TaskFlowError::Internal("git-workspace unavailable".into()))
         }
@@ -6214,6 +6446,18 @@ async fn reap_idle_acp_sessions(workspaces: &WorkspaceMap, ttl_secs: u64) {
     }
     for sess in to_terminate {
         sess.client.terminate().await;
+    }
+}
+
+fn normalize_cancelled_acp_turn_result(
+    session_mode: SessionMode,
+    cancel_requested: bool,
+    turn_res: TaskFlowResult<String>,
+) -> TaskFlowResult<String> {
+    if cancel_requested && session_mode == SessionMode::MultiTurn && turn_res.is_err() {
+        Ok("cancelled".to_string())
+    } else {
+        turn_res
     }
 }
 
@@ -6891,5 +7135,59 @@ while True:
             text.contains("WIN_PTY_E2E_OK"),
             "tail missing chunk: {text:?}"
         );
+    }
+
+    #[test]
+    fn strip_injected_prompt_preamble_extracts_clean_instruction() {
+        let with_resources = "[Shared Resources & Credentials]\n- Inspect $TASKFLOW_RESOURCES_FILE.\n\n[Current Instruction]\n各应用对应的页面定义也需要包含在设计里";
+        assert_eq!(
+            super::strip_injected_prompt_preamble(with_resources),
+            "各应用对应的页面定义也需要包含在设计里"
+        );
+
+        let with_both = "[TaskFlow Directory Layout]\n- Workspace dir: /w\n\n[TaskFlow Migrated Session Resume Context]\nPrevious session transcript summary:\n[User] hi\n\n[Current Instruction]\n继续补充部署包";
+        assert_eq!(
+            super::strip_injected_prompt_preamble(with_both),
+            "继续补充部署包"
+        );
+
+        let plain = "普通指令文本\n[Current Instruction]\n内部示例";
+        assert_eq!(super::strip_injected_prompt_preamble(plain), plain);
+
+        let crlf = "[Shared Resources & Credentials]\r\n- Inspect.\r\n\r\n[Current Instruction]\r\nWindows 行尾指令";
+        assert_eq!(
+            super::strip_injected_prompt_preamble(crlf),
+            "Windows 行尾指令"
+        );
+    }
+
+    #[test]
+    fn normalize_cancelled_acp_turn_result_keeps_multiturn_idle_on_cancel_error() {
+        let cancelled_multiturn = super::normalize_cancelled_acp_turn_result(
+            SessionMode::MultiTurn,
+            true,
+            Err(taskflow_proto::TaskFlowError::Internal(
+                "Request cancelled".into(),
+            )),
+        );
+        assert_eq!(cancelled_multiturn.unwrap(), "cancelled");
+
+        let uncancelled_err = super::normalize_cancelled_acp_turn_result(
+            SessionMode::MultiTurn,
+            false,
+            Err(taskflow_proto::TaskFlowError::Internal(
+                "network crash".into(),
+            )),
+        );
+        assert!(uncancelled_err.is_err());
+
+        let cancelled_single = super::normalize_cancelled_acp_turn_result(
+            SessionMode::SingleTurn,
+            true,
+            Err(taskflow_proto::TaskFlowError::Internal(
+                "Request cancelled".into(),
+            )),
+        );
+        assert!(cancelled_single.is_err());
     }
 }
