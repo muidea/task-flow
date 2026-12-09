@@ -2127,10 +2127,27 @@ impl GitWorkspaceService {
             );
             self.run_git(&dir, &[], &["commit", "-m", &msg]).await?;
         }
-        let after_dirty = self.run_git(&dir, &[], &["status", "--porcelain"]).await?;
-        if !after_dirty.trim().is_empty() {
+        let after_dirty_raw = self
+            .run_git_raw(&dir, &[], &["status", "--porcelain", "-uall", "-z"])
+            .await?;
+        // A newly started ACP turn can concurrently append live session logs or runtime state
+        // right after `report_acp_turn_status_fast` while the prior turn's checkpoint commit is
+        // still finishing. Those live `.taskflow/` writes belong to the new turn's next checkpoint
+        // and must not fail the prior turn's commit.
+        let unexpected_after_dirty: Vec<String> =
+            Self::parse_porcelain_dirty_paths(&after_dirty_raw)
+                .into_iter()
+                .filter(|p| {
+                    p != ".taskflow/runtime_state.json"
+                        && p != ".taskflow/runtime_epoch"
+                        && !p.starts_with(".taskflow/sessions/")
+                        && !p.starts_with(".taskflow/outcomes/")
+                })
+                .collect();
+        if !unexpected_after_dirty.is_empty() {
             return Err(TaskFlowError::GitSyncFailed(format!(
-                "dirty files remained after commit in {workspace_id}: {after_dirty}"
+                "dirty files remained after commit in {workspace_id}: {}",
+                unexpected_after_dirty.join(", ")
             )));
         }
 
