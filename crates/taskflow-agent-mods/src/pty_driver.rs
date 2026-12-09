@@ -970,6 +970,9 @@ pub fn build_tokio_shell_command(
 pub async fn send_sigterm_group(pid: u32) {
     #[cfg(unix)]
     {
+        if pid <= 1 {
+            return;
+        }
         let pgid = format!("-{pid}");
         let _ = Command::new("kill")
             .args(["-s", "TERM", "--", &pgid])
@@ -988,6 +991,9 @@ pub async fn send_sigterm_group(pid: u32) {
 pub async fn send_sigkill_group(pid: u32) {
     #[cfg(unix)]
     {
+        if pid <= 1 {
+            return;
+        }
         let pgid = format!("-{pid}");
         let _ = Command::new("kill")
             .args(["-s", "KILL", "--", &pgid])

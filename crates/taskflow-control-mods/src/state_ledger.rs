@@ -1122,7 +1122,7 @@ async fn sync_pending_workspace_edits_if_needed(
         changed_paths: Vec::new(),
         force_overwrite: false,
     };
-    let url = format!("{ep}/agent/v1/workspaces/{}/files/sync", ws.workspace_id);
+    let url = format!("{ep}/agent/v1/workspaces/{}/sync-files", ws.workspace_id);
     let mut builder = http.post(&url).json(&sync_req);
     if !cluster_token.trim().is_empty() {
         builder = builder.header("X-TaskFlow-Cluster-Token", cluster_token.trim());

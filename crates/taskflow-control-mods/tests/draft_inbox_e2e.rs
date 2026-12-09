@@ -2139,9 +2139,10 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "timed out waiting for WORK_TASK draft A to auto-execute & complete (item={:?}, draft={:?})",
+            "timed out waiting for WORK_TASK draft A to auto-execute & complete (item={:?}, draft={:?}, sync_state={})",
             it_a.status,
-            d_cur.status
+            d_cur.status,
+            disp_a.node_sync_state
         );
         tokio::time::sleep(Duration::from_millis(120)).await;
     }

@@ -3405,11 +3405,20 @@ impl GitWorkspaceService {
                 .await
                 .is_err()
             {
-                let remaining_dirty = self
+                let remaining_dirty: HashSet<String> = self
                     .run_git_raw(&dir, &[], &["status", "--porcelain", "-uall", "-z"])
                     .await
                     .map(|r| Self::parse_porcelain_dirty_paths(&r))
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|p| {
+                        p != ".taskflow/context.json"
+                            && p != ".taskflow/runtime_state.json"
+                            && p != ".taskflow/runtime_epoch"
+                            && !p.starts_with(".taskflow/sessions/")
+                            && !p.starts_with(".taskflow/outcomes/")
+                    })
+                    .collect();
                 if !remaining_dirty.is_empty() {
                     return Err(TaskFlowError::Conflict(format!(
                         "node workspace '{}' has local uncommitted changes blocking sync",

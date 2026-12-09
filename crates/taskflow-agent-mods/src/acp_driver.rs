@@ -124,9 +124,11 @@ impl Drop for AcpProcessClient {
             #[cfg(unix)]
             if self.sandboxed
                 && let Some(pid) = c.id()
+                && pid > 1
             {
+                let pgid = format!("-{pid}");
                 let _ = std::process::Command::new("kill")
-                    .args(["-KILL", &format!("-{pid}")])
+                    .args(["-s", "KILL", "--", &pgid])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status();
@@ -610,9 +612,11 @@ impl AcpProcessClient {
             #[cfg(unix)]
             if self.sandboxed
                 && let Some(pid) = c.id()
+                && pid > 1
             {
+                let pgid = format!("-{pid}");
                 let _ = Command::new("kill")
-                    .args(["-KILL", &format!("-{pid}")])
+                    .args(["-s", "KILL", "--", &pgid])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status()
@@ -1583,5 +1587,37 @@ mod tests {
             .unwrap_err();
             assert_eq!(err.0, -32001, "expected -32001 for blocked path {blocked}");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sandboxed_terminate_and_drop_kill_only_child_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = BTreeMap::new();
+
+        // 1. Explicit terminate() on sandboxed child must pass `-- -<pid>` and never kill caller.
+        let client_term = AcpProcessClient::spawn_sandboxed(
+            "sh",
+            &["-c".to_string(), "sleep 30".to_string()],
+            dir.path(),
+            &env,
+        )
+        .await
+        .unwrap();
+        assert!(client_term.is_alive().await);
+        client_term.terminate().await;
+        assert!(!client_term.is_alive().await);
+
+        // 2. Drop on sandboxed child must likewise only kill the child's process group.
+        let client_drop = AcpProcessClient::spawn_sandboxed(
+            "sh",
+            &["-c".to_string(), "sleep 30".to_string()],
+            dir.path(),
+            &env,
+        )
+        .await
+        .unwrap();
+        assert!(client_drop.is_alive().await);
+        drop(client_drop);
     }
 }

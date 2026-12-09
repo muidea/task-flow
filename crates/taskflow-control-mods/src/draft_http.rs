@@ -1414,7 +1414,7 @@ async fn dispatch_draft(
     let mut attachment_updates: Vec<AttachmentHandoverUpdate> = Vec::new();
     let mut node_sync_state = "NO_HANDOVER".to_string();
     let mut node_ready_for_exec = true;
-    let mut deferred_due_to_running = false;
+    let mut has_sync_conflicts = false;
 
     if do_handover {
         if is_builtin {
@@ -1498,10 +1498,7 @@ async fn dispatch_draft(
                 "UNBOUND_QUEUED".to_string()
             } else {
                 node_ready_for_exec = false;
-                deferred_due_to_running = matches!(
-                    mut_res.workspace.status,
-                    WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput
-                );
+                has_sync_conflicts = !mut_res.conflicts.is_empty();
                 "PENDING_SYNC".to_string()
             };
 
@@ -1654,17 +1651,10 @@ async fn dispatch_draft(
                 )
                 .await?;
             if req.trigger_immediately.unwrap_or(true)
+                && !has_sync_conflicts
                 && let Ok(latest_ws) = lease.get_workspace(&ws.workspace_id).await
             {
-                let can_dispatch_or_queue = node_ready_for_exec
-                    || deferred_due_to_running
-                    || matches!(
-                        latest_ws.status,
-                        WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput
-                    );
-                if can_dispatch_or_queue {
-                    notify_task_item_created_preferring(&s, &latest_ws, Some(item.item_id.clone()));
-                }
+                notify_task_item_created_preferring(&s, &latest_ws, Some(item.item_id.clone()));
             }
             (Some(task_id), Some(item.item_id), Some(session_key))
         }
