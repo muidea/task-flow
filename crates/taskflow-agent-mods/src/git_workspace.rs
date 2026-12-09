@@ -6013,7 +6013,13 @@ mod tests {
         svc.run_git(
             data_dir.parent().unwrap(),
             &[],
-            &["clone", &bare_str, data_dir.to_string_lossy().as_ref()],
+            &[
+                "clone",
+                "-c",
+                "core.autocrlf=false",
+                &bare_str,
+                data_dir.to_string_lossy().as_ref(),
+            ],
         )
         .await
         .unwrap();
