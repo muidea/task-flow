@@ -1861,6 +1861,11 @@ async fn e2e_draft_work_task_executes_when_workspace_has_session_idle_acp_chat()
     let script_code = r#"#!/usr/bin/env python3
 import sys, json, time
 
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
@@ -2012,13 +2017,10 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .await
         .unwrap();
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
-        let items: Vec<TaskItem> = client
-            .get(format!(
-                "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
-                ws.workspace_id, main_turn.task_id
-            ))
+        let det: taskflow_proto::WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
             .bearer_auth(adm)
             .send()
             .await
@@ -2028,17 +2030,29 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             .json()
             .await
             .unwrap();
-        let main_it = items
+        let main_it = det
+            .items
             .iter()
             .find(|i| i.item_id == main_turn.item_id)
             .unwrap();
-        if main_it.status == TaskItemStatus::SessionIdle {
+        assert_ne!(
+            main_it.status,
+            TaskItemStatus::Failed,
+            "main ACP turn unexpectedly failed: ws_status={:?}, last_error={:?}, item_err={:?}",
+            det.workspace.status,
+            det.workspace.last_error,
+            main_it.last_error
+        );
+        if main_it.status == TaskItemStatus::SessionIdle && det.workspace.context_revision >= 1 {
             break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "timed out waiting for main ACP turn to reach SESSION_IDLE (status={:?})",
-            main_it.status
+            "timed out waiting for main ACP turn to reach SESSION_IDLE & commit checkpoint (item={:?}, ws={:?}, rev={}, last_error={:?})",
+            main_it.status,
+            det.workspace.status,
+            det.workspace.context_revision,
+            det.workspace.last_error
         );
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
@@ -2137,13 +2151,47 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         if it_a.status == TaskItemStatus::Completed && d_cur.status == DraftStatus::Completed {
             break;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for WORK_TASK draft A to auto-execute & complete (item={:?}, draft={:?}, sync_state={})",
-            it_a.status,
-            d_cur.status,
-            disp_a.node_sync_state
-        );
+        if tokio::time::Instant::now() >= deadline {
+            let det: taskflow_proto::WorkspaceDetailResponse = client
+                .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+                .bearer_auth(adm)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let runtime_txt = client
+                .get(format!(
+                    "{ctrl_url}/api/v1/workspaces/{}/runtime",
+                    ws.workspace_id
+                ))
+                .bearer_auth(adm)
+                .send()
+                .await
+                .ok()
+                .map(|r| r.text());
+            let runtime_body = match runtime_txt {
+                Some(f) => f.await.unwrap_or_default(),
+                None => String::new(),
+            };
+            let item_summary: Vec<String> = det
+                .items
+                .iter()
+                .map(|i| format!("{}:{:?}(err={:?})", i.item_id, i.status, i.last_error))
+                .collect();
+            panic!(
+                "timed out waiting for WORK_TASK draft A to auto-execute & complete (item={:?}, draft={:?}, sync_state={}, ws_status={:?}, ws_rev={}, ws_err={:?}, items={:?}, runtime={})",
+                it_a.status,
+                d_cur.status,
+                disp_a.node_sync_state,
+                det.workspace.status,
+                det.workspace.context_revision,
+                det.workspace.last_error,
+                item_summary,
+                runtime_body
+            );
+        }
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
 

@@ -4058,7 +4058,7 @@ pub(crate) fn notify_task_item_created_preferring(
                 WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput
             ))
     {
-        let _ = s.external.command(
+        if let Err(err) = s.external.command(
             CONTROL_WORKSPACES_DISPATCH_NEXT,
             Destination::Component(ComponentRef::module("state-ledger")),
             WorkspaceDispatchNextMsg {
@@ -4066,10 +4066,16 @@ pub(crate) fn notify_task_item_created_preferring(
                 preferred_item_id,
             },
             MessageOptions {
-                lane_key: Some(ws_id),
+                lane_key: Some(ws_id.clone()),
                 ..Default::default()
             },
-        );
+        ) {
+            tracing::warn!(
+                workspace_id = %ws_id,
+                error = %err,
+                "failed sending CONTROL_WORKSPACES_DISPATCH_NEXT command"
+            );
+        }
     }
 }
 

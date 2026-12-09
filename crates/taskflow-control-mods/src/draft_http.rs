@@ -1650,12 +1650,6 @@ async fn dispatch_draft(
                     },
                 )
                 .await?;
-            if req.trigger_immediately.unwrap_or(true)
-                && !has_sync_conflicts
-                && let Ok(latest_ws) = lease.get_workspace(&ws.workspace_id).await
-            {
-                notify_task_item_created_preferring(&s, &latest_ws, Some(item.item_id.clone()));
-            }
             (Some(task_id), Some(item.item_id), Some(session_key))
         }
     };
@@ -1673,6 +1667,17 @@ async fn dispatch_draft(
         })
         .await?;
     remove_local_attachments(&s.draft_attachments_dir, &cleanup_paths);
+
+    if !matches!(
+        req.mode,
+        DraftDispatchMode::NewWorkspacePrefill | DraftDispatchMode::AcpTurn
+    ) && req.trigger_immediately.unwrap_or(true)
+        && !has_sync_conflicts
+        && let Some(ref item_id) = created_item_id
+        && let Ok(latest_ws) = lease.get_workspace(&ws.workspace_id).await
+    {
+        notify_task_item_created_preferring(&s, &latest_ws, Some(item_id.clone()));
+    }
 
     Ok(Json(DispatchDraftResponse {
         draft: updated_draft,
