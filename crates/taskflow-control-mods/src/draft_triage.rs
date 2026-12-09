@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use taskflow_proto::{
     AgentTriageRequest, AgentTriageResponse, AgentTriageWorkspaceDigest, CredentialSecretPayload,
@@ -442,6 +443,7 @@ pub fn run_l1_rules_triage(
         match_reason,
         match_candidates: candidates,
         suggested_dispatch_mode,
+        matched_catalog_rev: None,
     }
 }
 
@@ -643,6 +645,7 @@ fn merge_l2_json_with_l1(
         match_reason,
         match_candidates,
         suggested_dispatch_mode,
+        matched_catalog_rev: None,
     })
 }
 
@@ -1294,7 +1297,13 @@ pub async fn execute_draft_triage(
     force_overwrite: bool,
 ) -> TaskFlowResult<DraftEntry> {
     let draft = repo.get_draft(draft_id).await?;
-    if matches!(draft.status, DraftStatus::Dispatched | DraftStatus::Merged) {
+    if matches!(
+        draft.status,
+        DraftStatus::Dispatched
+            | DraftStatus::Merged
+            | DraftStatus::Completed
+            | DraftStatus::Archived
+    ) {
         return Err(TaskFlowError::Conflict(format!(
             "draft '{}' is already {} and cannot be triaged",
             draft_id,
@@ -1306,9 +1315,11 @@ pub async fn execute_draft_triage(
     let run = async {
         let workspaces = repo.list_workspaces(&WorkspaceListQuery::default()).await?;
         let settings = repo.get_draft_triage_settings().await?;
+        let catalog_rev = repo.get_workspace_catalog_rev().await.unwrap_or(1);
 
-        let l1 = run_l1_rules_triage(&draft, &workspaces, workspace_hint);
-        let final_update = match settings.mode {
+        let mut l1 = run_l1_rules_triage(&draft, &workspaces, workspace_hint);
+        l1.matched_catalog_rev = Some(catalog_rev);
+        let mut final_update = match settings.mode {
             DraftTriageMode::RulesOnly => l1,
             DraftTriageMode::LlmApi => {
                 let (sys, usr) = build_llm_triage_messages(&draft, &workspaces);
@@ -1318,12 +1329,14 @@ pub async fn execute_draft_triage(
                         {
                             Ok(merged) => merged,
                             Err(e) => DraftTriageUpdate {
+                                triage_status: DraftTriageStatus::Failed,
                                 triage_error: Some(e.to_string()),
                                 ..l1
                             },
                         }
                     }
                     Err(e) => DraftTriageUpdate {
+                        triage_status: DraftTriageStatus::Failed,
                         triage_error: Some(e.to_string()),
                         ..l1
                     },
@@ -1349,18 +1362,21 @@ pub async fn execute_draft_triage(
                         ) {
                             Ok(merged) => merged,
                             Err(e) => DraftTriageUpdate {
+                                triage_status: DraftTriageStatus::Failed,
                                 triage_error: Some(e.to_string()),
                                 ..l1
                             },
                         }
                     }
                     Err(e) => DraftTriageUpdate {
+                        triage_status: DraftTriageStatus::Failed,
                         triage_error: Some(e.to_string()),
                         ..l1
                     },
                 }
             }
         };
+        final_update.matched_catalog_rev = Some(catalog_rev);
 
         let apply_force = force_overwrite && final_update.triage_error.is_none();
         repo.apply_draft_triage_result(draft_id, final_update, apply_force)
@@ -1375,6 +1391,231 @@ pub async fn execute_draft_triage(
                 .await;
             Err(err)
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingTriageReq {
+    workspace_hint: Option<String>,
+    force_overwrite: bool,
+}
+
+/// Bounded-concurrency background draft triage coordinator with per-draft coalescing,
+/// startup zombie recovery, and automatic workspace-catalog-change L2 rematching.
+#[derive(Clone)]
+pub struct DraftTriageCoordinator {
+    repo_handle: modorch::ServiceHandle<TaskFlowRepo>,
+    int_http: reqwest::Client,
+    cluster_token: String,
+    semaphore: Arc<tokio::sync::Semaphore>,
+    inflight: Arc<StdMutex<HashMap<String, Option<PendingTriageReq>>>>,
+}
+
+struct TriageInflightGuard {
+    inflight: Arc<StdMutex<HashMap<String, Option<PendingTriageReq>>>>,
+    draft_id: String,
+}
+
+impl Drop for TriageInflightGuard {
+    fn drop(&mut self) {
+        let mut g = match self.inflight.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        g.remove(&self.draft_id);
+    }
+}
+
+impl DraftTriageCoordinator {
+    pub fn new(
+        repo_handle: modorch::ServiceHandle<TaskFlowRepo>,
+        int_http: reqwest::Client,
+        cluster_token: String,
+        max_concurrency: usize,
+    ) -> Self {
+        Self {
+            repo_handle,
+            int_http,
+            cluster_token,
+            semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrency.max(1))),
+            inflight: Arc::new(StdMutex::new(HashMap::new())),
+        }
+    }
+
+    /// Enqueue a draft for asynchronous triage. If the draft is already inflight,
+    /// coalesces the follow-up request (OR-ing `force_overwrite` and preferring the latest
+    /// `workspace_hint`) so the worker re-runs once the current pass finishes.
+    /// Returns `true` when accepted (either newly spawned or coalesced for follow-up).
+    pub fn enqueue(
+        &self,
+        draft_id: String,
+        workspace_hint: Option<String>,
+        force_overwrite: bool,
+    ) -> bool {
+        {
+            let mut g = match self.inflight.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(pending_slot) = g.get_mut(&draft_id) {
+                match pending_slot {
+                    Some(prev) => {
+                        prev.force_overwrite |= force_overwrite;
+                        if workspace_hint.is_some() {
+                            prev.workspace_hint = workspace_hint;
+                        }
+                    }
+                    None => {
+                        *pending_slot = Some(PendingTriageReq {
+                            workspace_hint,
+                            force_overwrite,
+                        });
+                    }
+                }
+                return true;
+            }
+            g.insert(draft_id.clone(), None);
+        }
+        let guard = TriageInflightGuard {
+            inflight: self.inflight.clone(),
+            draft_id: draft_id.clone(),
+        };
+        let inflight = self.inflight.clone();
+        let repo_handle = self.repo_handle.clone();
+        let int_http = self.int_http.clone();
+        let cluster_token = self.cluster_token.clone();
+        let semaphore = self.semaphore.clone();
+        tokio::spawn(async move {
+            let _inflight_guard = guard;
+            let mut cur_hint = workspace_hint;
+            let mut cur_force = force_overwrite;
+            loop {
+                {
+                    let Ok(_permit) = semaphore.clone().acquire_owned().await else {
+                        return;
+                    };
+                    let lease = match repo_handle.acquire() {
+                        Ok(l) => l,
+                        Err(err) => {
+                            tracing::warn!(draft_id = %draft_id, error = %err, "async draft triage skipped: repo handle unavailable");
+                            return;
+                        }
+                    };
+                    if let Err(err) = execute_draft_triage(
+                        &lease,
+                        &int_http,
+                        &cluster_token,
+                        &draft_id,
+                        cur_hint.as_deref(),
+                        cur_force,
+                    )
+                    .await
+                    {
+                        tracing::warn!(draft_id = %draft_id, error = %err, "async draft triage failed");
+                    }
+                }
+                let next_req = {
+                    let mut g = match inflight.lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    match g.get_mut(&draft_id) {
+                        Some(slot) if slot.is_some() => slot.take(),
+                        _ => {
+                            g.remove(&draft_id);
+                            None
+                        }
+                    }
+                };
+                match next_req {
+                    Some(next) => {
+                        cur_hint = next.workspace_hint;
+                        cur_force = next.force_overwrite;
+                    }
+                    None => break,
+                }
+            }
+        });
+        true
+    }
+
+    /// Re-enqueues any drafts left in `PENDING` or `RUNNING` across Control restarts.
+    pub async fn recover_pending_on_startup(&self) -> usize {
+        let Ok(lease) = self.repo_handle.acquire() else {
+            return 0;
+        };
+        let ids = match lease.list_recoverable_triage_draft_ids().await {
+            Ok(ids) => ids,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed listing recoverable draft triages on startup");
+                return 0;
+            }
+        };
+        let mut count = 0usize;
+        for id in ids {
+            let _ = lease.set_draft_triage_pending(&id).await;
+            if self.enqueue(id, None, false) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Triggered when the workspace catalog changes (create / patch metadata / delete):
+    /// bumps `workspace_catalog_rev`, immediately refreshes L1 matches, and automatically
+    /// enqueues L2 LLM re-triage for all undispatched drafts (preserving user-locked fields).
+    pub fn notify_workspace_catalog_changed(&self, reason: &'static str) {
+        let coord = self.clone();
+        tokio::spawn(async move {
+            let Ok(lease) = coord.repo_handle.acquire() else {
+                return;
+            };
+            let new_rev = match lease.bump_workspace_catalog_rev().await {
+                Ok(r) => r,
+                Err(err) => {
+                    tracing::warn!(reason, error = %err, "failed bumping workspace_catalog_rev");
+                    return;
+                }
+            };
+            let draft_ids = match lease.list_undispatched_draft_ids(Some(new_rev)).await {
+                Ok(ids) => ids,
+                Err(err) => {
+                    tracing::warn!(reason, error = %err, "failed listing undispatched drafts for rematch");
+                    return;
+                }
+            };
+            if draft_ids.is_empty() {
+                return;
+            }
+            let workspaces = match lease.list_workspaces(&WorkspaceListQuery::default()).await {
+                Ok(ws) => ws,
+                Err(err) => {
+                    tracing::warn!(reason, error = %err, "failed listing workspaces for rematch");
+                    return;
+                }
+            };
+            let mut enqueued = 0usize;
+            for draft_id in draft_ids {
+                if let Ok(draft) = lease.get_draft(&draft_id).await {
+                    let l1 = run_l1_rules_triage(&draft, &workspaces, None);
+                    // Defer advancing `matched_catalog_rev` until `execute_draft_triage` succeeds
+                    // so failed L2 runs keep `match_stale=true` for visibility and retry.
+                    let _ = lease
+                        .apply_l1_rematch_only(&draft_id, l1, new_rev, false)
+                        .await;
+                    let _ = lease.set_draft_triage_pending(&draft_id).await;
+                    if coord.enqueue(draft_id, None, false) {
+                        enqueued += 1;
+                    }
+                }
+            }
+            tracing::info!(
+                reason,
+                catalog_rev = new_rev,
+                enqueued,
+                "workspace catalog changed; refreshed L1 matches and auto-enqueued L2 re-triage"
+            );
+        });
     }
 }
 
@@ -1862,6 +2103,8 @@ mod tests {
             match_reason: None,
             match_candidates: vec![],
             suggested_dispatch_mode: None,
+            matched_catalog_rev: 0,
+            match_stale: false,
             merged_from_ids: vec![],
             merged_into_draft_id: None,
             dispatched_mode: None,
@@ -1871,6 +2114,7 @@ mod tests {
             dispatched_session_key: None,
             dispatched_commit_sha: None,
             dispatched_at: None,
+            dispatch_history: vec![],
             completed_at: None,
             completed_by: None,
             resolution_summary: None,
@@ -2030,6 +2274,8 @@ mod tests {
             match_reason: None,
             match_candidates: vec![],
             suggested_dispatch_mode: None,
+            matched_catalog_rev: 0,
+            match_stale: false,
             merged_from_ids: vec![],
             merged_into_draft_id: None,
             dispatched_mode: None,
@@ -2039,6 +2285,7 @@ mod tests {
             dispatched_session_key: None,
             dispatched_commit_sha: None,
             dispatched_at: None,
+            dispatch_history: vec![],
             completed_at: None,
             completed_by: None,
             resolution_summary: None,

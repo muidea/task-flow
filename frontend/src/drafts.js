@@ -165,7 +165,98 @@ export function initDraftsModule(ctx) {
     previewUrls: [],
     wsFilterSig: '',
     searchTimer: null,
+    triagePollTimer: null,
+    staleMatchCount: 0,
+    workspaceCatalogRev: 1,
+    rerouteDraft: null,
+    rerouteSubmitting: false,
+    detailDirty: false,
+    detailPendingUpdate: null,
   };
+
+  const QC_DRAFT_STORAGE_KEY = 'taskflow_qc_draft_text_v1';
+
+  function saveQcDraftText(val) {
+    try {
+      if (val && val.trim()) localStorage.setItem(QC_DRAFT_STORAGE_KEY, val);
+      else localStorage.removeItem(QC_DRAFT_STORAGE_KEY);
+    } catch (_) {}
+  }
+
+  function loadQcDraftText() {
+    try {
+      return localStorage.getItem(QC_DRAFT_STORAGE_KEY) || '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function setQcError(msg) {
+    const bar = document.getElementById('qc-error-bar');
+    const txt = document.getElementById('qc-error-text');
+    if (!bar || !txt) return;
+    if (msg) {
+      txt.textContent = msg;
+      bar.classList.remove('hidden');
+    } else {
+      txt.textContent = '';
+      bar.classList.add('hidden');
+    }
+  }
+
+  function isDetailDrawerOpen() {
+    const el = document.getElementById('draft-detail-drawer');
+    return Boolean(el && !el.classList.contains('hidden'));
+  }
+
+  function hasPendingOrRunningTriage() {
+    const inList = (ds.entries || []).some(
+      d => d.triage_status === 'PENDING' || d.triage_status === 'RUNNING'
+    );
+    const inActive =
+      isDetailDrawerOpen() &&
+      ds.activeDraft &&
+      (ds.activeDraft.triage_status === 'PENDING' || ds.activeDraft.triage_status === 'RUNNING');
+    return inList || Boolean(inActive);
+  }
+
+  function stopTriagePolling() {
+    if (ds.triagePollTimer) {
+      clearInterval(ds.triagePollTimer);
+      ds.triagePollTimer = null;
+    }
+  }
+
+  function syncTriagePolling() {
+    if (state.activeTab === 'drafts' && hasPendingOrRunningTriage()) {
+      if (!ds.triagePollTimer) {
+        ds.triagePollTimer = setInterval(() => {
+          if (state.activeTab !== 'drafts' || !hasPendingOrRunningTriage()) {
+            stopTriagePolling();
+            return;
+          }
+          refreshDraftsBadge();
+        }, 2500);
+      }
+    } else {
+      stopTriagePolling();
+    }
+  }
+
+  function renderDetailStaleNotice() {
+    const slot = document.getElementById('dd-stale-notice-slot');
+    if (!slot) return;
+    if (!ds.detailPendingUpdate) {
+      slot.innerHTML = '';
+      return;
+    }
+    slot.innerHTML = `
+      <div class="px-3 py-2 rounded-xl border border-indigo-200 bg-indigo-50 text-indigo-900 text-[11px] flex flex-wrap items-center justify-between gap-2">
+        <span>✨ 后台整理已更新此草案（为保护您未保存的编辑内容，暂未自动覆盖）</span>
+        <button id="dd-apply-stale-update-btn" type="button" class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">刷新查看最新结果</button>
+      </div>
+    `;
+  }
 
   function revokePreviewUrl() {
     for (const u of ds.previewUrls) {
@@ -177,6 +268,13 @@ export function initDraftsModule(ctx) {
   function cleanupModal(id) {
     if (id === 'draft-att-preview-modal') {
       revokePreviewUrl();
+    } else if (id === 'draft-detail-drawer') {
+      ds.activeDraft = null;
+      ds.detailDirty = false;
+      ds.detailPendingUpdate = null;
+      syncTriagePolling();
+    } else if (id === 'draft-reroute-modal') {
+      ds.rerouteDraft = null;
     } else if (id === 'draft-webhook-drawer') {
       ds.latestPlaintextToken = null;
     } else if (id === 'draft-merge-modal') {
@@ -268,6 +366,8 @@ export function initDraftsModule(ctx) {
         api.getDraftTriageSettings().catch(() => ds.triageSettings),
       ]);
       ds.counts = resp.counts || ds.counts;
+      ds.staleMatchCount = Number(resp.stale_match_count || 0);
+      ds.workspaceCatalogRev = Number(resp.workspace_catalog_rev || ds.workspaceCatalogRev || 1);
       if (cfg) ds.triageSettings = cfg;
       updateBadges();
       if (onDraftsTab) {
@@ -275,20 +375,36 @@ export function initDraftsModule(ctx) {
         pruneSelectedIds();
         renderInbox();
       }
-      // Keep open detail drawer synchronized if open (skip when user is actively typing inside it)
+      // Keep open detail drawer synchronized if open (never wipe unsaved or focused user edits)
       const detailDrawer = document.getElementById('draft-detail-drawer');
       if (ds.activeDraft && detailDrawer && !detailDrawer.classList.contains('hidden')) {
         const activeEl = document.activeElement;
         const userEditing =
-          activeEl &&
-          detailDrawer.contains(activeEl) &&
-          ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName);
-        const fresh = ds.entries.find(x => x.draft_id === ds.activeDraft.draft_id);
-        if (!userEditing && fresh && fresh.updated_at !== ds.activeDraft.updated_at) {
-          ds.activeDraft = fresh;
-          renderDraftDetail();
+          ds.detailDirty ||
+          Boolean(
+            activeEl &&
+              detailDrawer.contains(activeEl) &&
+              ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName)
+          );
+        let fresh = ds.entries.find(x => x.draft_id === ds.activeDraft.draft_id);
+        if (
+          !fresh &&
+          (ds.activeDraft.triage_status === 'PENDING' || ds.activeDraft.triage_status === 'RUNNING')
+        ) {
+          fresh = await api.getDraft(ds.activeDraft.draft_id).catch(() => null);
+        }
+        if (fresh && fresh.updated_at !== ds.activeDraft.updated_at) {
+          if (userEditing) {
+            ds.detailPendingUpdate = fresh;
+            renderDetailStaleNotice();
+          } else {
+            ds.activeDraft = fresh;
+            ds.detailPendingUpdate = null;
+            renderDraftDetail();
+          }
         }
       }
+      syncTriagePolling();
     } catch (_) {}
   }
 
@@ -300,10 +416,13 @@ export function initDraftsModule(ctx) {
       ]);
       ds.entries = resp.entries || [];
       ds.counts = resp.counts || ds.counts;
+      ds.staleMatchCount = Number(resp.stale_match_count || 0);
+      ds.workspaceCatalogRev = Number(resp.workspace_catalog_rev || ds.workspaceCatalogRev || 1);
       pruneSelectedIds();
       if (cfg) ds.triageSettings = cfg;
       updateBadges();
       renderInbox();
+      syncTriagePolling();
     } catch (err) {
       toast(`加载草案失败: ${err.message}`, true);
     }
@@ -378,6 +497,7 @@ export function initDraftsModule(ctx) {
         ${wsId && filePath ? `<button type="button" data-draft-act="jump-ws-files" data-ws-id="${esc(wsId)}" data-draft-id="${esc(d.draft_id)}" data-file-path="${esc(filePath)}" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-white hover:bg-indigo-50 text-indigo-800 font-medium">查看文件</button>` : ''}
         ${wsId ? `<button type="button" data-draft-act="jump-console" data-ws-id="${esc(wsId)}" data-session-key="${esc(sessionKey)}" class="px-2.5 py-1 rounded-lg border border-indigo-300 bg-white hover:bg-indigo-50 text-indigo-700 font-semibold">${consoleLabel}</button>` : ''}
         ${canFollowup ? `<button type="button" data-draft-act="open-followup" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-800 font-semibold">补充执行 ▶</button>` : ''}
+        <button type="button" data-draft-act="open-reroute" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-semibold">⇄ 改派</button>
         <button type="button" data-draft-act="reopen" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-medium">退回重派 ↺</button>
         <button type="button" data-draft-act="open-complete" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold">验收完成 ✓</button>
       `;
@@ -386,11 +506,13 @@ export function initDraftsModule(ctx) {
         ${d.dispatched_item_id ? `<button type="button" data-draft-act="trigger-draft" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-semibold shadow-sm">重试执行 ▶</button>` : ''}
         ${wsId ? `<button type="button" data-draft-act="open-followup" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-sky-300 bg-white hover:bg-sky-50 text-sky-800 font-semibold">补充执行 ▶</button>` : ''}
         ${wsId ? `<button type="button" data-draft-act="jump-console" data-ws-id="${esc(wsId)}" data-session-key="${esc(sessionKey)}" class="px-2.5 py-1 rounded-lg border border-rose-200 bg-white hover:bg-rose-100 text-rose-800 font-semibold">查看控制台 ↗</button>` : ''}
+        <button type="button" data-draft-act="open-reroute" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-semibold">⇄ 改派</button>
         <button type="button" data-draft-act="reopen" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold">退回重派 ↺</button>
       `;
     } else if (summaryState === 'TARGET_DELETED') {
       actionBtns = `
         <button type="button" data-draft-act="archive" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 font-medium">归档</button>
+        <button type="button" data-draft-act="open-reroute" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 font-semibold">⇄ 改派新工作区</button>
         <button type="button" data-draft-act="reopen" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold">退回重派 ↺</button>
       `;
     } else {
@@ -401,6 +523,7 @@ export function initDraftsModule(ctx) {
         ${wsId && filePath ? `<button type="button" data-draft-act="jump-ws-files" data-ws-id="${esc(wsId)}" data-draft-id="${esc(d.draft_id)}" data-file-path="${esc(filePath)}" class="px-2.5 py-1 rounded-lg border border-teal-200 bg-white hover:bg-teal-50 text-teal-800 font-medium">查看文件</button>` : ''}
         ${canTrigger ? `<button type="button" data-draft-act="trigger-draft" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-semibold shadow-sm">${triggerLabel}</button>` : ''}
         ${wsId ? `<button type="button" data-draft-act="jump-console" data-ws-id="${esc(wsId)}" data-session-key="${esc(sessionKey)}" class="px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-semibold">进入控制台 ↗</button>` : ''}
+        <button type="button" data-draft-act="open-reroute" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-semibold">⇄ 改派</button>
         <button type="button" data-draft-act="open-complete" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-semibold">验收完成 ✓</button>
       `;
     }
@@ -579,8 +702,21 @@ export function initDraftsModule(ctx) {
 
     const listEl = document.getElementById('draft-list');
     if (!listEl) return;
+    const staleBannerHtml =
+      ds.staleMatchCount > 0 && ['ALL', 'PENDING', 'KEPT'].includes(ds.subTab)
+        ? `<div class="px-3.5 py-2.5 rounded-xl border border-indigo-200 bg-indigo-50/80 text-indigo-950 text-xs flex flex-wrap items-center justify-between gap-2">
+            <div><span class="font-bold">✨ 检测到工作区变更</span> · 有 <b>${ds.staleMatchCount}</b> 条待处理草案可按最新工作区目录重新匹配</div>
+            <div class="flex items-center gap-1.5">
+              <button type="button" data-draft-act="rematch-l1" class="px-2.5 py-1 rounded-lg border border-indigo-300 bg-white hover:bg-indigo-50 text-indigo-800 font-semibold">仅重算匹配 (L1)</button>
+              <button type="button" data-draft-act="rematch-full" class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">全部重新整理 (LLM)</button>
+            </div>
+          </div>`
+        : '';
+
     if (!ds.entries.length) {
-      listEl.innerHTML = `
+      listEl.innerHTML =
+        staleBannerHtml +
+        `
         <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-10 text-center text-xs text-slate-500 space-y-2">
           <div class="text-sm font-bold text-slate-700">当前筛选下暂无草案</div>
           <p>点击顶栏「+ 随手记 (Alt+N)」随时记录想法或报错截图，或调整上方筛选条件查看历史记录。</p>
@@ -590,7 +726,9 @@ export function initDraftsModule(ctx) {
       return;
     }
 
-    listEl.innerHTML = ds.entries
+    listEl.innerHTML =
+      staleBannerHtml +
+      ds.entries
       .map(d => {
         const isSel = ds.selectedIds.has(d.draft_id);
         const dm = DOMAIN_META[d.domain] || DOMAIN_META.OTHER;
@@ -706,6 +844,29 @@ export function initDraftsModule(ctx) {
           `;
         }
 
+        const triageBadgeHtml =
+          d.triage_status === 'PENDING'
+            ? `<span class="px-2 py-0.5 rounded-full border border-sky-200 bg-sky-50 text-sky-700 text-[10px] font-semibold animate-pulse">⏳ 等待后台整理…</span>`
+            : d.triage_status === 'RUNNING'
+              ? `<span class="px-2 py-0.5 rounded-full border border-indigo-200 bg-indigo-50 text-indigo-700 text-[10px] font-semibold animate-pulse">⚡ 后台整理中…</span>`
+              : d.triage_status === 'FAILED'
+                ? `<span class="px-2 py-0.5 rounded-full border border-rose-200 bg-rose-50 text-rose-700 text-[10px] font-semibold" title="${esc(d.triage_error || '')}">⚠ 整理失败</span>`
+                : d.triage_error
+                  ? `<span class="px-2 py-0.5 rounded-full border border-amber-200 bg-amber-50 text-amber-800 text-[10px]" title="${esc(d.triage_error)}">已降级 L1 规则</span>`
+                  : '';
+
+        const triageErrBanner =
+          (d.triage_status === 'FAILED' || d.triage_error) &&
+          (d.status === 'CAPTURED' || d.status === 'TRIAGED' || d.status === 'KEPT')
+            ? `<div class="px-3 py-2 rounded-lg border border-rose-200 bg-rose-50/80 text-rose-800 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <div class="min-w-0 flex-1 break-all"><span class="font-bold">自动整理异常：</span>${esc(d.triage_error || '后台整理失败')}</div>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <button type="button" data-draft-act="retriage" data-draft-id="${esc(d.draft_id)}" class="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white font-semibold">↻ 重试整理</button>
+                  <button type="button" data-draft-act="edit-raw" data-draft-id="${esc(d.draft_id)}" class="px-2 py-0.5 rounded border border-rose-300 bg-white hover:bg-rose-100 text-rose-800 font-semibold">✎ 编辑原文</button>
+                </div>
+              </div>`
+            : '';
+
         const selectDisabled = d.status === 'DISPATCHED';
         return `
           <div class="bg-white rounded-2xl border ${isSel ? 'border-indigo-500 ring-1 ring-indigo-200' : 'border-slate-200'} shadow-sm p-4 space-y-2.5 text-xs">
@@ -722,13 +883,15 @@ export function initDraftsModule(ctx) {
                     <span class="px-2 py-0.5 rounded-full border border-slate-200 bg-slate-50 text-slate-600 text-[10px]">${esc(SOURCE_LABELS[d.source] || d.source)}</span>
                     ${d.status !== 'KEPT' ? checklistBadge : ''}
                     ${d.reopen_count > 0 ? `<span class="px-1.5 py-0.5 rounded-full border border-amber-200 bg-amber-50 text-amber-800 text-[10px]">重开 ×${d.reopen_count}</span>` : ''}
-                    ${d.triage_error ? `<span class="px-2 py-0.5 rounded-full border border-amber-200 bg-amber-50 text-amber-800 text-[10px]" title="${esc(d.triage_error)}">已降级 L1 规则</span>` : ''}
+                    ${d.match_stale ? `<span class="px-2 py-0.5 rounded-full border border-indigo-200 bg-indigo-50 text-indigo-700 text-[10px] font-semibold">✨ 工作区已变更</span>` : ''}
+                    ${triageBadgeHtml}
                   </div>
-                  <h4 class="text-sm font-bold text-slate-900">${esc(d.title || '（待整理草案）')}</h4>
+                  <h4 class="text-sm font-bold text-slate-900">${esc(d.title || (d.triage_status === 'PENDING' || d.triage_status === 'RUNNING' ? '（正在后台整理…）' : '（待整理草案）'))}</h4>
                 </div>
               </div>
               <span class="text-[11px] text-slate-400 shrink-0" title="创建时间 ${esc(d.created_at || '')}">${esc(fmtShortTime(d.updated_at || d.created_at))}</span>
             </div>
+            ${triageErrBanner}
             ${d.organized_summary ? `<div class="px-3 py-2 rounded-lg bg-slate-50 border-l-2 border-indigo-500 text-slate-700">${esc(d.organized_summary)}</div>` : ''}
             <div class="px-3 py-2 rounded-lg bg-slate-50/70 border border-slate-100 text-slate-600 line-clamp-2 whitespace-pre-wrap"><span class="font-semibold text-slate-400">原文：</span>${esc(d.raw_content)}</div>
             ${(d.tags || []).length ? `<div class="flex flex-wrap gap-1">${d.tags.map(t => `<span class="px-2 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px]">#${esc(t)}</span>`).join('')}</div>` : ''}
@@ -793,6 +956,12 @@ export function initDraftsModule(ctx) {
 
   function openQuickCapture() {
     updateBadges();
+    setQcError('');
+    const inp = document.getElementById('qc-content');
+    if (inp && !inp.value.trim()) {
+      const saved = loadQcDraftText();
+      if (saved) inp.value = saved;
+    }
     openModal('quick-capture-modal');
     setTimeout(() => document.getElementById('qc-content')?.focus(), 40);
   }
@@ -801,14 +970,15 @@ export function initDraftsModule(ctx) {
     if (ds.qcSubmitting) return;
     const txt = (document.getElementById('qc-content')?.value || '').trim();
     if (!txt && ds.qcFiles.length === 0) {
-      toast('请先填写草案正文或添加至少一个附件', true);
+      setQcError('请先填写草案正文或添加至少一个附件');
       return;
     }
+    setQcError('');
     ds.qcSubmitting = true;
     const btn = document.getElementById('qc-submit-btn');
     if (btn) {
       btn.disabled = true;
-      btn.textContent = '整理中...';
+      btn.textContent = '提交保存中...';
     }
     try {
       let created = null;
@@ -817,6 +987,7 @@ export function initDraftsModule(ctx) {
         fd.append('raw_content', txt || '（附件记录）');
         fd.append('source', 'WEB_QUICK');
         fd.append('auto_triage', 'true');
+        fd.append('async_triage', 'true');
         ds.qcFiles.forEach(file => fd.append('files', file, file.name));
         created = await api.createDraftMultipart(fd);
       } else {
@@ -824,22 +995,26 @@ export function initDraftsModule(ctx) {
           raw_content: txt,
           source: 'WEB_QUICK',
           auto_triage: true,
+          async_triage: true,
         });
       }
       ds.qcFiles = [];
       renderQcAttachments();
       const inp = document.getElementById('qc-content');
       if (inp) inp.value = '';
+      saveQcDraftText('');
+      setQcError('');
       closeModal('quick-capture-modal');
-      toast(`已保存并整理：${created.title || created.draft_id}`);
+      toast(`已保存 ${created.draft_id}，正在后台自动整理…`);
       await loadDraftsView();
     } catch (err) {
+      setQcError(`保存失败：${err.message}（正文与附件已保留，可直接修改或点击重试）`);
       toast(`保存草案失败: ${err.message}`, true);
     } finally {
       ds.qcSubmitting = false;
       if (btn) {
         btn.disabled = false;
-        btn.textContent = '保存并自动整理 (Ctrl+Enter)';
+        btn.textContent = '保存并后台整理 (Ctrl+Enter)';
       }
     }
   }
@@ -975,12 +1150,25 @@ export function initDraftsModule(ctx) {
       ? wsList.find(w => w.workspace_id === d.matched_workspace_id)
       : null;
     const isMetaReadOnly =
-      d.status === 'DISPATCHED' || d.status === 'MERGED' || d.status === 'COMPLETED';
+      d.status === 'DISPATCHED' ||
+      d.status === 'MERGED' ||
+      d.status === 'COMPLETED' ||
+      d.status === 'ARCHIVED';
     const isChecklistEditable = d.status !== 'MERGED';
+    ds.detailDirty = false;
+    ds.detailPendingUpdate = null;
 
     const idEl = document.getElementById('dd-id');
     const hdEl = document.getElementById('dd-heading');
-    if (idEl) idEl.textContent = `${d.draft_id} · ${SOURCE_LABELS[d.source] || d.source} · ${fmtShortTime(d.created_at)}`;
+    const triageHint =
+      d.triage_status === 'PENDING'
+        ? ' · ⏳ 等待后台整理…'
+        : d.triage_status === 'RUNNING'
+          ? ' · ⚡ 后台整理中…'
+          : d.triage_status === 'FAILED'
+            ? ' · ⚠ 整理失败'
+            : '';
+    if (idEl) idEl.textContent = `${d.draft_id} · ${SOURCE_LABELS[d.source] || d.source} · ${fmtShortTime(d.created_at)}${triageHint}`;
     if (hdEl) hdEl.textContent = d.title || '草案详情';
 
     const bodyEl = document.getElementById('draft-detail-body');
@@ -1085,12 +1273,25 @@ export function initDraftsModule(ctx) {
                 : ''
           }
         `
-        : `
-          <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
-            <div class="text-[11px] font-semibold text-indigo-700">原始输入正文（永久不可变留存）</div>
-            <pre class="whitespace-pre-wrap break-words text-slate-800 font-sans leading-relaxed">${esc(d.raw_content)}</pre>
-          </div>
-        `;
+        : !isMetaReadOnly
+          ? `
+            <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+              <div class="flex items-center justify-between gap-2">
+                <div class="text-[11px] font-semibold text-indigo-700">原始输入正文（未分派前可重新编辑并触发后台重整理）</div>
+              </div>
+              <textarea id="dd-raw-inp" rows="8" class="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white text-slate-800 font-sans leading-relaxed focus:outline-none focus:border-indigo-500">${esc(d.raw_content)}</textarea>
+              <div class="flex flex-wrap justify-end gap-2">
+                <button id="dd-save-raw-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-semibold">仅保存原文</button>
+                <button id="dd-save-raw-retriage-btn" type="button" class="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">保存原文并后台重整理</button>
+              </div>
+            </div>
+          `
+          : `
+            <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+              <div class="text-[11px] font-semibold text-indigo-700">原始输入正文（已分派/终态只读留存）</div>
+              <pre class="whitespace-pre-wrap break-words text-slate-800 font-sans leading-relaxed">${esc(d.raw_content)}</pre>
+            </div>
+          `;
 
     const attBlock = `
       <div class="p-3 rounded-xl border border-slate-200 space-y-2">
@@ -1152,7 +1353,37 @@ export function initDraftsModule(ctx) {
       </div>
     `;
 
+    const historyBlock =
+      (d.dispatch_history || []).length
+        ? `<div class="p-3 rounded-xl border border-amber-200 bg-amber-50/50 space-y-1.5">
+            <div class="font-bold text-amber-900">改派审计历史 (${d.dispatch_history.length})</div>
+            ${d.dispatch_history
+              .map(
+                h => `<div class="text-[11px] text-amber-900/90 flex flex-wrap items-center gap-1.5">
+                  <span class="badge-mono text-slate-500">${esc(fmtShortTime(h.rerouted_at))}</span>
+                  <span class="badge-mono">${esc(h.from_workspace_id || '--')}</span>
+                  <span>→</span>
+                  <span class="badge-mono font-semibold">${esc(h.to_workspace_id)}</span>
+                  ${h.reason ? `<span class="text-slate-600">（${esc(h.reason)}）</span>` : ''}
+                </div>`
+              )
+              .join('')}
+          </div>`
+        : '';
+
+    const detailTriageNotice =
+      d.triage_status === 'PENDING' || d.triage_status === 'RUNNING'
+        ? `<div class="px-3 py-2 rounded-xl border border-indigo-200 bg-indigo-50/80 text-indigo-800 text-[11px] font-semibold animate-pulse">${d.triage_status === 'RUNNING' ? '⚡ 后台正在整理本草案，完成后将自动同步结果…' : '⏳ 已排队等待后台整理…'}</div>`
+        : (d.triage_status === 'FAILED' || d.triage_error) && !isMetaReadOnly
+          ? `<div class="px-3 py-2 rounded-xl border border-rose-200 bg-rose-50/80 text-rose-800 text-[11px] flex flex-wrap items-center justify-between gap-2">
+              <div class="min-w-0 flex-1 break-all"><span class="font-bold">自动整理异常：</span>${esc(d.triage_error || '后台整理失败')}</div>
+              <button type="button" data-draft-act="retriage" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold shrink-0">↻ 重试整理</button>
+            </div>`
+          : '';
+
     bodyEl.innerHTML = `
+      <div id="dd-stale-notice-slot"></div>
+      ${detailTriageNotice}
       ${renderDetailExecutionCard(d, wsList)}
       <div class="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5">
         <button type="button" data-dd-tab="organized" class="seg-pill ${ds.detailTab === 'organized' ? 'active' : 'text-slate-600'} px-3 py-1 rounded-md font-semibold">整理结果</button>
@@ -1161,6 +1392,7 @@ export function initDraftsModule(ctx) {
       ${contentBlock}
       ${attBlock}
       ${matchBlock}
+      ${historyBlock}
     `;
 
     const footEl = document.getElementById('draft-detail-foot');
@@ -1181,6 +1413,7 @@ export function initDraftsModule(ctx) {
             summarySt === 'FAILED');
         footEl.innerHTML = `
           <div class="flex flex-wrap gap-2">
+            <button type="button" data-draft-act="open-reroute" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-semibold">⇄ 改派</button>
             <button type="button" data-draft-act="reopen" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1.5 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 font-semibold">退回重派 ↺</button>
             <button type="button" data-draft-act="archive" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100">归档</button>
           </div>
@@ -1958,6 +2191,167 @@ export function initDraftsModule(ctx) {
     }
   }
 
+  // ---------- Reroute Dispatched Draft Modal ----------
+  function syncRerouteConfirmState() {
+    const btn = document.getElementById('draft-reroute-confirm-btn');
+    if (!btn) return;
+    if (ds.rerouteSubmitting) {
+      btn.disabled = true;
+      return;
+    }
+    const wsSel = document.getElementById('rr-ws-sel');
+    const targetWsId = wsSel?.value || '';
+    const targetWs = allWorkspaces().find(w => w.workspace_id === targetWsId);
+    const interruptChk = document.getElementById('rr-interrupt-chk');
+    const needsInterruptAck = Boolean(interruptChk && !interruptChk.checked);
+    const invalidTarget = !targetWsId || targetWs?.status === 'MIGRATING';
+    btn.disabled = invalidTarget || needsInterruptAck;
+    const sameWarn = document.getElementById('rr-same-ws-warn');
+    if (sameWarn) {
+      const isSame = Boolean(targetWsId && targetWsId === (ds.rerouteDraft?.dispatched_workspace_id || ''));
+      sameWarn.classList.toggle('hidden', !isSame);
+    }
+  }
+
+  async function openRerouteModal(draftId) {
+    try {
+      const d = await api.getDraft(draftId);
+      ds.rerouteDraft = d;
+      const wsList = allWorkspaces();
+      const oldWsId = d.dispatched_workspace_id || '';
+      const isRunning = d.execution && (d.execution.summary_state === 'RUNNING' || d.execution.summary_state === 'AWAITING_INPUT');
+      const eligible = wsList.filter(w => w.status !== 'MIGRATING');
+      const suggestedTarget =
+        (d.match_candidates || []).find(
+          c => c.workspace_id !== oldWsId && eligible.some(w => w.workspace_id === c.workspace_id)
+        )?.workspace_id ||
+        eligible.find(w => w.workspace_id !== oldWsId)?.workspace_id ||
+        eligible[0]?.workspace_id ||
+        '';
+      const body = document.getElementById('draft-reroute-body');
+      if (!body) return;
+      body.innerHTML = `
+        <div class="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
+          <div class="font-bold text-slate-900">${esc(d.title || d.draft_id)}</div>
+          <div class="text-[11px] text-slate-500">当前工作区：<code class="badge-mono text-slate-700">${esc(oldWsId || '--')}</code> · 执行态：<span class="font-semibold">${esc(d.execution?.summary_state || 'DISPATCHED')}</span></div>
+        </div>
+        <div id="rr-interrupt-slot">
+          ${
+            isRunning
+              ? `<div class="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 space-y-1.5">
+                  <div class="font-bold">⚠ 旧工作区任务正在运行 / 待人工审批</div>
+                  <label class="flex items-center gap-2 cursor-pointer">
+                    <input id="rr-interrupt-chk" type="checkbox" class="rounded border-rose-300" />
+                    <span>确认先暂停并跳过旧工作区正在执行的任务，再改派至新工作区</span>
+                  </label>
+                </div>`
+              : ''
+          }
+        </div>
+        <div class="space-y-1">
+          <label class="block font-semibold text-slate-700">目标新工作区</label>
+          <select id="rr-ws-sel" class="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white">
+            ${
+              wsList.length
+                ? wsList
+                    .map(w => {
+                      const mig = w.status === 'MIGRATING';
+                      return `<option value="${esc(w.workspace_id)}" ${w.workspace_id === suggestedTarget ? 'selected' : ''} ${mig ? 'disabled' : ''}>${esc(w.name)} (${esc(w.workspace_id)}${w.workspace_id === oldWsId ? ' · 当前' : ''}${mig ? ' · 迁移中不可选' : ''})</option>`;
+                    })
+                    .join('')
+                : '<option value="">（集群暂无可用工作区）</option>'
+            }
+          </select>
+          <div id="rr-same-ws-warn" class="hidden text-[11px] text-amber-700">提示：所选目标与当前所在工作区相同，将在同一工作区重新发起分派。</div>
+        </div>
+        <div class="space-y-1">
+          <label class="block font-semibold text-slate-700">新工作区分派模式</label>
+          <select id="rr-mode-sel" class="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white">
+            <option value="WORK_TASK" ${d.dispatched_mode !== 'ACP_TURN' ? 'selected' : ''}>创建 L2 WorkTask + L3 TaskItem 并交接 DRAFT.md</option>
+            <option value="ACP_TURN" ${d.dispatched_mode === 'ACP_TURN' ? 'selected' : ''}>直接发送到目标工作区 ACP 对话</option>
+          </select>
+        </div>
+        <div class="space-y-1">
+          <label class="block font-semibold text-slate-700">改派原因（可选，将记入审计历史）</label>
+          <input id="rr-reason-inp" type="text" placeholder="例如：新建了更专职的工作区 / 原工作区职责不匹配" class="w-full px-3 py-1.5 rounded-lg border border-slate-300 bg-white" />
+        </div>
+        <label class="flex items-center gap-2 text-slate-700 cursor-pointer">
+          <input id="rr-mark-old-chk" type="checkbox" checked class="rounded border-slate-300" />
+          <span>在旧工作区 <code class="badge-mono">drafts/${esc(d.draft_id)}/DRAFT.md</code> 顶部追加已改派标记（防止旧 Agent 误读）</span>
+        </label>
+      `;
+      document.getElementById('rr-ws-sel')?.addEventListener('change', syncRerouteConfirmState);
+      document.getElementById('rr-interrupt-chk')?.addEventListener('change', syncRerouteConfirmState);
+      syncRerouteConfirmState();
+      openModal('draft-reroute-modal');
+    } catch (err) {
+      toast(`加载改派信息失败: ${err.message}`, true);
+    }
+  }
+
+  async function confirmRerouteDraft() {
+    if (ds.rerouteSubmitting || !ds.rerouteDraft) return;
+    const d = ds.rerouteDraft;
+    const targetWsId = document.getElementById('rr-ws-sel')?.value || '';
+    if (!targetWsId) {
+      toast('请选择目标工作区', true);
+      return;
+    }
+    const interruptEl = document.getElementById('rr-interrupt-chk');
+    if (interruptEl && !interruptEl.checked) {
+      toast('请先勾选确认暂停并跳过旧工作区运行中任务', true);
+      return;
+    }
+    const mode = document.getElementById('rr-mode-sel')?.value || 'WORK_TASK';
+    const reason = document.getElementById('rr-reason-inp')?.value?.trim() || null;
+    const interruptRunning = Boolean(interruptEl?.checked);
+    const markOldHandover = Boolean(document.getElementById('rr-mark-old-chk')?.checked);
+
+    ds.rerouteSubmitting = true;
+    syncRerouteConfirmState();
+    try {
+      const resp = await api.rerouteDraft(d.draft_id, {
+        target_workspace_id: targetWsId,
+        mode,
+        trigger_immediately: true,
+        handover_attachments: true,
+        interrupt_running: interruptRunning,
+        mark_old_handover: markOldHandover,
+        reason,
+      });
+      closeModal('draft-reroute-modal');
+      closeModal('draft-detail-drawer');
+      toast(`已成功改派至工作区 ${targetWsId}`);
+      await Promise.all([loadDraftsView(), refreshData()]);
+      if (ds.activeDraft?.draft_id === d.draft_id) {
+        ds.activeDraft = resp.draft;
+      }
+    } catch (err) {
+      const msg = String(err?.message || '');
+      if (/interrupt_running/i.test(msg)) {
+        const slot = document.getElementById('rr-interrupt-slot');
+        if (slot && !document.getElementById('rr-interrupt-chk')) {
+          slot.innerHTML = `
+            <div class="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 space-y-1.5">
+              <div class="font-bold">⚠ 旧工作区任务正在运行 / 待人工审批</div>
+              <label class="flex items-center gap-2 cursor-pointer">
+                <input id="rr-interrupt-chk" type="checkbox" class="rounded border-rose-300" />
+                <span>确认先暂停并跳过旧工作区正在执行的任务，再改派至新工作区</span>
+              </label>
+            </div>
+          `;
+          document.getElementById('rr-interrupt-chk')?.addEventListener('change', syncRerouteConfirmState);
+        }
+        toast('旧工作区任务正在运行，请先勾选中断确认后再点击改派', true);
+      } else {
+        toast(`改派失败: ${msg}`, true);
+      }
+    } finally {
+      ds.rerouteSubmitting = false;
+      syncRerouteConfirmState();
+    }
+  }
+
   // ---------- Triage Settings Drawer ----------
   async function openTriageSettings() {
     try {
@@ -2250,6 +2644,12 @@ export function initDraftsModule(ctx) {
   document.getElementById('open-draft-triage-settings-btn')?.addEventListener('click', openTriageSettings);
   document.getElementById('open-draft-webhook-btn')?.addEventListener('click', openWebhookDrawer);
   document.getElementById('qc-submit-btn')?.addEventListener('click', submitQuickCapture);
+  document.getElementById('qc-retry-btn')?.addEventListener('click', submitQuickCapture);
+  document.getElementById('qc-content')?.addEventListener('input', e => {
+    saveQcDraftText(e.target.value);
+    setQcError('');
+  });
+  document.getElementById('draft-reroute-confirm-btn')?.addEventListener('click', confirmRerouteDraft);
   document.getElementById('draft-batch-merge-btn')?.addEventListener('click', openMergeModal);
   document.getElementById('draft-merge-confirm-btn')?.addEventListener('click', confirmMerge);
   document.getElementById('draft-dispatch-confirm-btn')?.addEventListener('click', confirmDispatch);
@@ -2309,12 +2709,15 @@ export function initDraftsModule(ctx) {
       const inp = document.getElementById('qc-content');
       if (!inp) return;
       inp.value = `${inp.value ? `${inp.value} ` : ''}${btn.dataset.token || ''}`;
+      saveQcDraftText(inp.value);
+      setQcError('');
       inp.focus();
     });
   });
 
   document.getElementById('qc-file-input')?.addEventListener('change', e => {
     ds.qcFiles.push(...Array.from(e.target.files || []));
+    setQcError('');
     renderQcAttachments();
     e.target.value = '';
   });
@@ -2330,6 +2733,7 @@ export function initDraftsModule(ctx) {
     qcDrop.classList.remove('dragover');
     if (e.dataTransfer?.files?.length) {
       ds.qcFiles.push(...Array.from(e.dataTransfer.files));
+      setQcError('');
       renderQcAttachments();
     }
   });
@@ -2348,6 +2752,7 @@ export function initDraftsModule(ctx) {
     }
     if (added.length) {
       ds.qcFiles.push(...added);
+      setQcError('');
       renderQcAttachments();
       toast(`已从剪贴板粘贴 ${added.length} 张截图`);
     }
@@ -2616,12 +3021,52 @@ export function initDraftsModule(ctx) {
     if (e.target.id === 'dd-retriage-btn' && ds.activeDraft) {
       try {
         const force = Boolean(document.getElementById('dd-force-retriage')?.checked);
-        ds.activeDraft = await api.retriageDraft(ds.activeDraft.draft_id, { force_overwrite: force });
+        ds.activeDraft = await api.retriageDraft(ds.activeDraft.draft_id, { force_overwrite: force, async_triage: true });
         renderDraftDetail();
         await loadDraftsView();
-        toast('已完成重整理');
+        toast('已加入后台重整理队列');
       } catch (err) {
         toast(`重整理失败: ${err.message}`, true);
+      }
+      return;
+    }
+
+    if (e.target.id === 'dd-apply-stale-update-btn' && ds.detailPendingUpdate) {
+      ds.activeDraft = ds.detailPendingUpdate;
+      ds.detailPendingUpdate = null;
+      ds.detailDirty = false;
+      renderDraftDetail();
+      return;
+    }
+
+    if ((e.target.id === 'dd-save-raw-btn' || e.target.id === 'dd-save-raw-retriage-btn') && ds.activeDraft) {
+      const saveBtn = document.getElementById('dd-save-raw-btn');
+      const retriageBtn = document.getElementById('dd-save-raw-retriage-btn');
+      const nextRaw = (document.getElementById('dd-raw-inp')?.value ?? '').trim();
+      if (!nextRaw) {
+        toast('原始正文不能为空', true);
+        return;
+      }
+      if (saveBtn) saveBtn.disabled = true;
+      if (retriageBtn) retriageBtn.disabled = true;
+      try {
+        const doRetriage = e.target.id === 'dd-save-raw-retriage-btn';
+        const updated = await api.patchDraft(ds.activeDraft.draft_id, {
+          raw_content: nextRaw,
+          retriage: doRetriage,
+          async_triage: true,
+        });
+        ds.activeDraft = updated;
+        renderDraftDetail();
+        await loadDraftsView();
+        toast(doRetriage ? '已保存原文并加入后台重整理队列' : '已保存原始正文');
+      } catch (err) {
+        toast(`保存原文失败: ${err.message}`, true);
+      } finally {
+        const sb = document.getElementById('dd-save-raw-btn');
+        const rb = document.getElementById('dd-save-raw-retriage-btn');
+        if (sb) sb.disabled = false;
+        if (rb) rb.disabled = false;
       }
       return;
     }
@@ -2679,6 +3124,29 @@ export function initDraftsModule(ctx) {
     try {
       if (act === 'open-detail') {
         await openDraftDetail(did);
+      } else if (act === 'edit-raw') {
+        ds.detailTab = 'raw';
+        await openDraftDetail(did);
+        setTimeout(() => document.getElementById('dd-raw-inp')?.focus(), 50);
+      } else if (act === 'open-reroute') {
+        await openRerouteModal(did);
+      } else if (act === 'rematch-l1' || act === 'rematch-full') {
+        const prevText = actBtn.textContent;
+        actBtn.disabled = true;
+        actBtn.textContent = act === 'rematch-l1' ? '重算中...' : '入队中...';
+        try {
+          const mode = act === 'rematch-l1' ? 'L1_ONLY' : 'FULL_RETRIAGE';
+          const res = await api.rematchDrafts({ mode, only_stale: false });
+          await loadDraftsView();
+          toast(
+            mode === 'L1_ONLY'
+              ? `已重算 ${res.affected_count} 条草案工作区匹配（更新 ${res.l1_updated_ids?.length || 0} 条）`
+              : `已将 ${res.enqueued_ids?.length || 0} 条草案加入后台重新整理队列`
+          );
+        } finally {
+          actBtn.disabled = false;
+          actBtn.textContent = prevText;
+        }
       } else if (act === 'open-dispatch') {
         await openDispatchModal(did);
       } else if (act === 'open-complete') {
@@ -2714,9 +3182,9 @@ export function initDraftsModule(ctx) {
           await doReopen();
         }
       } else if (act === 'retriage') {
-        await api.retriageDraft(did);
+        await api.retriageDraft(did, { async_triage: true });
         await loadDraftsView();
-        toast('已完成重整理');
+        toast('已加入后台重整理队列');
       } else if (act === 'keep') {
         await api.patchDraft(did, { status: 'KEPT' });
         ds.selectedIds.delete(did);
@@ -2898,6 +3366,13 @@ export function initDraftsModule(ctx) {
       return;
     }
 
+    if (
+      e.target?.closest?.('#draft-detail-drawer') &&
+      ['dd-title-inp', 'dd-domain-sel', 'dd-kind-sel', 'dd-prio-sel', 'dd-tags-inp', 'dd-summary-inp', 'dd-raw-inp', 'dd-resolution-inp'].includes(e.target.id)
+    ) {
+      ds.detailDirty = true;
+    }
+
     if (e.target?.id === 'dd-add-att-input' && e.target.files?.length && ds.activeDraft) {
       const fd = new FormData();
       Array.from(e.target.files).forEach(f => fd.append('files', f, f.name));
@@ -2915,6 +3390,12 @@ export function initDraftsModule(ctx) {
   });
 
   document.addEventListener('input', e => {
+    if (
+      e.target?.closest?.('#draft-detail-drawer') &&
+      ['dd-title-inp', 'dd-tags-inp', 'dd-summary-inp', 'dd-raw-inp', 'dd-resolution-inp'].includes(e.target.id)
+    ) {
+      ds.detailDirty = true;
+    }
     if (e.target?.id === 'cl-days-input') {
       const val = Number(e.target.value || 0);
       ds.cleanupForm.olderThanDays = Number.isFinite(val) ? Math.max(0, Math.min(3650, Math.round(val))) : 0;
@@ -2928,5 +3409,6 @@ export function initDraftsModule(ctx) {
     refreshDraftsBadge,
     openQuickCapture,
     cleanupModal,
+    stopTriagePolling,
   };
 }

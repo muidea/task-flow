@@ -3278,6 +3278,7 @@ impl TaskFlowRepo {
             prompt,
             None,
             None,
+            &[],
         )
         .await
     }
@@ -3292,11 +3293,12 @@ impl TaskFlowRepo {
         prompt: &str,
         model: Option<&str>,
         thought_level: Option<&str>,
+        attachments: &[taskflow_proto::TurnAttachmentRef],
     ) -> TaskFlowResult<(WorkTask, TaskItem, bool)> {
         let prompt_trimmed = prompt.trim();
-        if prompt_trimmed.is_empty() {
+        if prompt_trimmed.is_empty() && attachments.is_empty() {
             return Err(TaskFlowError::InvalidRequest(
-                "turn prompt cannot be empty".into(),
+                "turn prompt or attachments cannot both be empty".into(),
             ));
         }
         let clean_key = sanitize_session_key(session_key);
@@ -3424,6 +3426,7 @@ impl TaskFlowRepo {
             cfg.session_key = Some(clean_key);
             cfg.permission_mode = permission_mode;
             cfg.prompt = prompt_trimmed.to_string();
+            cfg.attachments = attachments.to_vec();
             if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
                 cfg.model = Some(m.to_string());
             }
@@ -3529,6 +3532,7 @@ impl TaskFlowRepo {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
             agent_name: None,
+            attachments: attachments.to_vec(),
         };
         let cfg_json = serde_json::to_string(&cfg).map_err(|e| {
             TaskFlowError::Internal(format!("serialize ACP driver_config failed: {e}"))

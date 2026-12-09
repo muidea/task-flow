@@ -692,16 +692,23 @@
 
             <div class="flex-1 min-h-0 flex overflow-hidden relative">
               <div class="flex-1 min-w-0 flex flex-col min-h-0 relative">
-                <div id="wc-primary-viewport" class="flex-1 overflow-y-auto min-h-0"></div>
-                <button id="wc-jump-bottom-btn" type="button" class="jump-bottom-btn hidden">↓ 回到底部</button>
+                <div class="flex-1 min-h-0 relative flex flex-col">
+                  <div id="wc-primary-viewport" class="flex-1 overflow-y-auto min-h-0"></div>
+                  <button id="wc-jump-bottom-btn" type="button" class="jump-bottom-btn hidden" title="快速跳转到最新内容">↓ 跳转到最新</button>
+                </div>
 
                 <div id="wc-acp-status-bar" class="hidden px-4 py-2 border-t border-slate-200 bg-slate-50/95 flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0"></div>
 
+                <div id="wc-prompt-queue-bar" class="hidden px-4 py-2 border-t border-indigo-200 bg-indigo-50/75 text-[11px] shrink-0 space-y-1.5"></div>
+
+                <div id="wc-composer-attachments" class="hidden px-4 py-2 border-t border-slate-200 bg-white flex flex-wrap items-center gap-2 text-[11px] shrink-0"></div>
+
                 <form id="wc-composer-form" class="px-4 py-2.5 border-t border-slate-200 bg-slate-50 flex items-end gap-2 shrink-0">
                   <span id="wc-composer-prefix" class="badge-mono text-indigo-600 font-bold shrink-0 pb-2">ACP &gt;</span>
-                  <textarea id="wc-composer-input" rows="1" autocomplete="off" placeholder="输入指令（Enter 发送，Shift+Enter 换行）" class="composer-ta flex-1 min-w-0 px-3 py-2 border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-500 text-xs"></textarea>
+                  <button id="wc-composer-attach-btn" type="button" title="添加图片或文件附件（也支持 Ctrl+V 粘贴截图或拖拽文件）" class="px-2.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-indigo-50 hover:border-indigo-300 text-slate-600 hover:text-indigo-700 shrink-0 h-9">📎</button>
+                  <input id="wc-composer-file-input" type="file" multiple class="hidden" />
+                  <textarea id="wc-composer-input" rows="1" autocomplete="off" placeholder="输入指令（Enter 发送，Shift+Enter 换行，↑/↓ 复用历史，Ctrl+V 粘贴截图或拖拽文件）" class="composer-ta flex-1 min-w-0 px-3 py-2 border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-indigo-500 text-xs"></textarea>
                   <button id="wc-stop-turn-btn" type="button" class="hidden px-3 py-2 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 font-semibold shrink-0">停止</button>
-                  <button id="wc-composer-urgent-btn" type="button" title="中断当前执行中的回合，并立即优先发送此指令（Ctrl/Cmd + Enter）" class="hidden px-3 py-2 rounded-lg bg-rose-600 text-white font-semibold hover:bg-rose-700 shrink-0 h-9">立即发送</button>
                   <button id="wc-composer-submit" type="submit" class="px-4 py-2 rounded-lg bg-slate-900 text-white font-semibold hover:bg-slate-800 shrink-0 h-9">发送</button>
                 </form>
               </div>
@@ -1066,7 +1073,7 @@
                 </div>
                 <div id="cw-allow-wrap">
                   <label class="block font-medium text-slate-600 mb-1">保留白名单（逗号分隔）</label>
-                  <input id="cw-allow-globs" name="goal_declared_files" value="docs/**,src/**,outcomes/**,*.md" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+                  <input id="cw-allow-globs" name="goal_declared_files" value="docs/**,artifacts/**,drafts/**,*.md" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
                 </div>
               </div>
               <div id="cw-ret-extra" class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -2148,6 +2155,10 @@
           <button type="button" class="qc-chip px-2 py-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-rose-50 text-slate-700" data-token="!P1 ">!P1</button>
           <button type="button" class="qc-chip px-2 py-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-indigo-50 text-slate-700" data-token="+待排查 ">+待排查</button>
         </div>
+        <div id="qc-error-bar" class="hidden px-3 py-2 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 flex items-center justify-between gap-2">
+          <span id="qc-error-text" class="break-all"></span>
+          <button id="qc-retry-btn" type="button" class="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold shrink-0">重试提交</button>
+        </div>
         <textarea id="qc-content" rows="5" placeholder="记下此刻的想法、线上报错、截图说明或生活备忘...&#10;支持 #工作区名、@工作/@生活、!P0~P3、+标签 快捷标记，可直接 Ctrl+V 粘贴截图" class="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white focus:outline-none focus:border-indigo-500"></textarea>
         <div id="qc-dropzone" class="md-dropzone p-3 text-center space-y-2">
           <div class="flex flex-wrap items-center justify-center gap-2 text-slate-600">
@@ -2164,7 +2175,7 @@
         <span class="text-[11px] text-slate-500">当前整理引擎：<code id="qc-engine-label" class="badge-mono text-slate-700">--</code></span>
         <div class="flex gap-2">
           <button type="button" data-close-modal="quick-capture-modal" class="px-3.5 py-1.5 rounded-lg border border-slate-200 bg-white">取消</button>
-          <button id="qc-submit-btn" type="button" class="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold">保存并自动整理 (Ctrl+Enter)</button>
+          <button id="qc-submit-btn" type="button" class="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold">保存并后台整理 (Ctrl+Enter)</button>
         </div>
       </div>
     </div>
@@ -2203,6 +2214,23 @@
           <button type="button" data-close-modal="draft-dispatch-modal" class="px-3.5 py-1.5 rounded-lg border border-slate-200 bg-white">取消</button>
           <button id="draft-dispatch-confirm-btn" type="button" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold disabled:opacity-45">确认正式分派并交接</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="draft-reroute-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-[56]">
+    <div class="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-xl max-h-[90vh] flex flex-col overflow-hidden text-xs">
+      <div class="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between shrink-0">
+        <div>
+          <h3 class="text-sm font-bold text-slate-900">⇄ 改派草案至新工作区 (Reroute)</h3>
+          <p class="text-[11px] text-slate-500 mt-0.5">取消旧工作区未完成任务并留存审计溯源，将草案重新交接至更合适的工作区</p>
+        </div>
+        <button type="button" data-close-modal="draft-reroute-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">关闭</button>
+      </div>
+      <div id="draft-reroute-body" class="p-5 overflow-y-auto space-y-3"></div>
+      <div class="px-5 py-3 border-t border-slate-200 bg-slate-50 flex justify-end gap-2 shrink-0">
+        <button type="button" data-close-modal="draft-reroute-modal" class="px-3.5 py-1.5 rounded-lg border border-slate-200 bg-white">取消</button>
+        <button id="draft-reroute-confirm-btn" type="button" class="px-4 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold disabled:opacity-45">确认改派工作区</button>
       </div>
     </div>
   </div>

@@ -233,6 +233,10 @@ export class TaskFlowApiClient {
     });
   }
 
+  uploadWorkspaceChatAttachments(wsId, formData) {
+    return this._requestRawForm(`/workspaces/${encodeURIComponent(wsId)}/chat-attachments`, formData, 'POST');
+  }
+
   getWorkspaceSessionHistory(wsId, sessionKey) {
     return this._request(
       `/workspaces/${encodeURIComponent(wsId)}/sessions/${encodeURIComponent(sessionKey)}/history`
@@ -462,6 +466,22 @@ export class TaskFlowApiClient {
     return this._request(`/workspaces/${encodeURIComponent(wsId)}/data-repo/push`, {
       method: 'POST',
       body: JSON.stringify(payload),
+    });
+  }
+
+  refreshWorkspaceDataRepo(wsId) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/data-repo/refresh`, {
+      method: 'POST',
+    });
+  }
+
+  getWorkspaceTmpStats(wsId) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/tmp/stats`);
+  }
+
+  cleanWorkspaceTmp(wsId) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/tmp/clean`, {
+      method: 'POST',
     });
   }
 
@@ -713,10 +733,24 @@ export class TaskFlowApiClient {
     });
   }
 
-  retriageDraft(draftId, { force_overwrite = false } = {}) {
+  retriageDraft(draftId, { force_overwrite = false, async_triage = true } = {}) {
     return this._request(`/drafts/${encodeURIComponent(draftId)}/triage`, {
       method: 'POST',
-      body: JSON.stringify({ force_overwrite }),
+      body: JSON.stringify({ force_overwrite, async_triage }),
+    });
+  }
+
+  rematchDrafts(payload = {}) {
+    return this._request('/drafts/rematch', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  rerouteDraft(draftId, payload) {
+    return this._request(`/drafts/${encodeURIComponent(draftId)}/reroute`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
     });
   }
 

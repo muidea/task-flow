@@ -25,6 +25,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use modorch::{prelude::*, *};
 use serde::Deserialize;
 use serde_json::Value;
@@ -36,28 +37,31 @@ use std::{
     time::Duration,
 };
 use taskflow_proto::{
-    ApiErrorBody, AuthoritativeWorkspaceState, BatchNodeUpdateRequest, BatchNodeUpdateResponse,
-    BatchWorkspaceFilesRequest, ClusterAgentProfileView, ClusterAgentProfilesResponse,
-    CommitReason, CommitWorkspaceStateRequest, ContextInspectorQuery, ContextInspectorResponse,
-    CreateCredentialRequest, CreateNodeRequest, CreateSharedResourceRequest, CreateTaskItemRequest,
-    CreateWorkTaskRequest, CreateWorkspaceRequest, CredentialListQuery,
-    CredentialReferencesResponse, CredentialSummary, DataRepoStatusSummary,
-    DeleteSharedResourceResponse, DeleteWorkspaceFileQuery, DispatchWorkspaceFilesRequest,
-    ExecuteWorkspaceItemRequest, GcWorkspaceRequest, GitRemoteSyncState, GitRepoScope,
-    GitRepoSource, GitStatusSource, HostedWorkspaceSnapshot, HostingMode, MigrateWorkspaceRequest,
-    MigrationMode, MigrationOrder, MkdirWorkspaceFileRequest, NodeAdminStatus, NodeHealthStatus,
-    NodeHeartbeatRequest, NodeHeartbeatResponse, PatchCredentialRequest, PatchNodeRequest,
-    PatchSharedResourceRequest, PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest,
-    PreviewWorkspaceResourcesRequest, ProcessDataStoreConfig, PushDataRepoRequest,
-    PushDataRepoResponse, PutWorkspaceFileContentRequest, PutWorkspaceResourcesRequest,
-    ReleaseManifest, RenameWorkspaceFileRequest, RepoGitStatus, ReportWorkspaceStatusRequest,
-    RotateCredentialRequest, RotateCredentialResponse, RuntimeSnapshotQuery, SessionUpdateRecord,
-    SharedResource, SharedResourceListQuery, SharedResourceMutationResponse,
-    SharedResourceReferencesResponse, StreamTicketResponse, SubmitProposalsRequest,
-    SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse, SyncWorkspaceFilesRequest,
-    SyncWorkspaceFilesResponse, SyncWorkspaceResourcesApiRequest, TaskFlowError, TaskItem,
-    TaskItemAction, TaskItemActionRequest, TaskItemStatus, TriggerControlUpdateRequest,
-    TriggerNodeUpdateRequest, UpdateCheckRequest, UpdateJob, UpdateRole, UpdateStatusResponse,
+    AgentUploadChatAttachmentItem, AgentUploadChatAttachmentsRequest, ApiErrorBody,
+    AuthoritativeWorkspaceState, BatchNodeUpdateRequest, BatchNodeUpdateResponse,
+    BatchWorkspaceFilesRequest, CleanWorkspaceTmpResponse, ClusterAgentProfileView,
+    ClusterAgentProfilesResponse, CommitReason, CommitWorkspaceStateRequest, ContextInspectorQuery,
+    ContextInspectorResponse, CreateCredentialRequest, CreateNodeRequest,
+    CreateSharedResourceRequest, CreateTaskItemRequest, CreateWorkTaskRequest,
+    CreateWorkspaceRequest, CredentialListQuery, CredentialReferencesResponse, CredentialSummary,
+    DataRepoStatusSummary, DeleteSharedResourceResponse, DeleteWorkspaceFileQuery,
+    DispatchWorkspaceFilesRequest, ExecuteWorkspaceItemRequest, GcWorkspaceRequest,
+    GitRemoteSyncState, GitRepoScope, GitRepoSource, GitStatusSource, HostedWorkspaceSnapshot,
+    HostingMode, MigrateWorkspaceRequest, MigrationMode, MigrationOrder, MkdirWorkspaceFileRequest,
+    NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest, NodeHeartbeatResponse,
+    PatchCredentialRequest, PatchNodeRequest, PatchSharedResourceRequest, PatchTaskItemRequest,
+    PatchWorkTaskRequest, PatchWorkspaceRequest, PreviewWorkspaceResourcesRequest,
+    ProcessDataStoreConfig, PushDataRepoRequest, PushDataRepoResponse,
+    PutWorkspaceFileContentRequest, PutWorkspaceResourcesRequest, RefreshDataRepoRequest,
+    RefreshDataRepoResponse, ReleaseManifest, RenameWorkspaceFileRequest, RepoGitStatus,
+    ReportWorkspaceStatusRequest, RotateCredentialRequest, RotateCredentialResponse,
+    RuntimeSnapshotQuery, SessionUpdateRecord, SharedResource, SharedResourceListQuery,
+    SharedResourceMutationResponse, SharedResourceReferencesResponse, StreamTicketResponse,
+    SubmitProposalsRequest, SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse,
+    SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, SyncWorkspaceResourcesApiRequest,
+    TaskFlowError, TaskItem, TaskItemAction, TaskItemActionRequest, TaskItemStatus,
+    TriggerControlUpdateRequest, TriggerNodeUpdateRequest, UpdateCheckRequest, UpdateJob,
+    UpdateRole, UpdateStatusResponse, UploadChatAttachmentsResponse,
     UpsertWorkspaceContextFilesRequest, WorkTask, WorkerNodeView, Workspace, WorkspaceAction,
     WorkspaceActionRequest, WorkspaceContextFile, WorkspaceDetailResponse,
     WorkspaceFileConflictResponse, WorkspaceFileContentQuery, WorkspaceFileContentResponse,
@@ -66,8 +70,9 @@ use taskflow_proto::{
     WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceFileZone, WorkspaceGitStatusQuery,
     WorkspaceGitStatusResponse, WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload,
     WorkspaceListQuery, WorkspaceRecoveryContextResponse, WorkspaceResourcesView,
-    WorkspaceSessionHistoryResponse, WorkspaceStatus, build_content_disposition_attachment,
-    classify_workspace_file_zone, decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
+    WorkspaceSessionHistoryResponse, WorkspaceStatus, WorkspaceTmpStatsResponse,
+    build_content_disposition_attachment, classify_workspace_file_zone,
+    decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
     normalize_and_validate_dir_path, normalize_and_validate_workspace_file_path,
     resolve_preview_mode_and_limit, sanitize_git_url_for_display, sanitize_session_key,
     topics::{
@@ -360,10 +365,23 @@ impl Module for ControlHttpModule {
         std::fs::create_dir_all(&draft_attachments_dir).map_err(|e| {
             FrameworkError::InvalidConfig(format!("create draft_attachments_dir failed: {e}"))
         })?;
-        if let Ok(lease) = repo_handle.acquire()
-            && let Err(err) = lease.reset_stale_running_draft_triages().await
-        {
-            tracing::warn!(error = %err, "failed to reset stale running draft triages on startup");
+        let int_http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|e| FrameworkError::InvalidConfig(e.to_string()))?;
+        let triage_coord = crate::draft_triage::DraftTriageCoordinator::new(
+            repo_handle.clone(),
+            int_http.clone(),
+            self.config.cluster_token.trim().to_string(),
+            2,
+        );
+        let recovered_triages = triage_coord.recover_pending_on_startup().await;
+        if recovered_triages > 0 {
+            tracing::info!(
+                recovered_triages,
+                "re-enqueued pending/interrupted draft triages on startup"
+            );
         }
 
         let cleanup_dir = draft_attachments_dir.clone();
@@ -381,11 +399,8 @@ impl Module for ControlHttpModule {
             draft_attachments_dir,
             dispatching_drafts: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
             ingest_inflight: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
-            int_http: reqwest::Client::builder()
-                .no_proxy()
-                .timeout(Duration::from_secs(10))
-                .build()
-                .map_err(|e| FrameworkError::InvalidConfig(e.to_string()))?,
+            triage_coord,
+            int_http,
             stream_http: reqwest::Client::builder()
                 .no_proxy()
                 .connect_timeout(Duration::from_secs(10))
@@ -495,6 +510,7 @@ pub(crate) struct HttpState {
     pub(crate) draft_attachments_dir: std::path::PathBuf,
     pub(crate) dispatching_drafts: Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
     pub(crate) ingest_inflight: Arc<tokio::sync::Mutex<std::collections::HashMap<String, usize>>>,
+    pub(crate) triage_coord: crate::draft_triage::DraftTriageCoordinator,
     pub(crate) int_http: reqwest::Client,
     stream_http: reqwest::Client,
 }
@@ -586,6 +602,18 @@ fn build_router(state: HttpState) -> Router {
             post(post_push_workspace_data_repo),
         )
         .route(
+            "/api/v1/workspaces/{ws_id}/data-repo/refresh",
+            post(post_refresh_workspace_data_repo),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/tmp/stats",
+            get(get_workspace_tmp_stats),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/tmp/clean",
+            post(post_clean_workspace_tmp),
+        )
+        .route(
             "/api/v1/workspaces/{ws_id}/git-status",
             get(get_workspace_git_status),
         )
@@ -612,6 +640,11 @@ fn build_router(state: HttpState) -> Router {
         .route(
             "/api/v1/workspaces/{ws_id}/input",
             post(post_workspace_input),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/chat-attachments",
+            post(post_upload_workspace_chat_attachments)
+                .layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
         )
         .route(
             "/api/v1/workspaces/{ws_id}/turns",
@@ -1289,6 +1322,8 @@ async fn create_workspace(
         .await
         .map_err(map_hub_err)?;
     let ws: Workspace = decode_reply(reply)?;
+    s.triage_coord
+        .notify_workspace_catalog_changed("workspace_created");
     Ok((StatusCode::CREATED, Json(ws)))
 }
 
@@ -1300,11 +1335,20 @@ async fn patch_workspace(
 ) -> Result<Json<Workspace>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
     validate_process_data_store(req.process_data_store.as_ref())?;
+    let catalog_relevant = req.name.is_some()
+        || req.common_goal.is_some()
+        || req.routing_keywords.is_some()
+        || req.affinity_tags.is_some();
     let lease = s
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    Ok(Json(lease.patch_workspace(&ws_id, req).await?))
+    let updated = lease.patch_workspace(&ws_id, req).await?;
+    if catalog_relevant {
+        s.triage_coord
+            .notify_workspace_catalog_changed("workspace_patched");
+    }
+    Ok(Json(updated))
 }
 
 async fn delete_workspace(
@@ -1361,6 +1405,8 @@ async fn delete_workspace(
         .await
         .map_err(map_hub_err)?;
     let _: Value = decode_reply(reply)?;
+    s.triage_coord
+        .notify_workspace_catalog_changed("workspace_deleted");
 
     // Stop active child process tree and clean active directory on bound Agent ONLY AFTER DB deletion succeeds.
     if let Some(ep) = bound_node_endpoint {
@@ -2765,26 +2811,32 @@ fn reject_blocked_workspace_runtime_path(
         )
         .into());
     }
-    if clean == "tmp/.taskflow-runtime.staging"
-        || clean.starts_with("tmp/.taskflow-runtime.staging/")
-    {
-        return Err(TaskFlowError::InvalidRequest(
-            "access to runtime staging directory is forbidden".into(),
-        )
-        .into());
-    }
-    if let Some(rest) = clean.strip_prefix("tmp/.taskflow-runtime/") {
-        if rest != "resources.json" && rest != "ssh/config" {
+    for base in [".taskflow/runtime", "tmp/.taskflow-runtime"] {
+        let staging = format!("{base}.staging");
+        let old = format!("{base}.old");
+        if clean == staging
+            || clean.starts_with(&format!("{staging}/"))
+            || clean == old
+            || clean.starts_with(&format!("{old}/"))
+        {
             return Err(TaskFlowError::InvalidRequest(
-                "access to runtime SSH private key or secret file is forbidden".into(),
+                "access to runtime staging/backup directory is forbidden".into(),
             )
             .into());
         }
-    } else if clean == "tmp/.taskflow-runtime" || clean == "tmp/.taskflow-runtime/ssh" {
-        return Err(TaskFlowError::InvalidRequest(
-            "path is a runtime directory, not a regular file".into(),
-        )
-        .into());
+        if let Some(rest) = clean.strip_prefix(&format!("{base}/")) {
+            if rest != "resources.json" && rest != "ssh/config" {
+                return Err(TaskFlowError::InvalidRequest(
+                    "access to runtime SSH private key or secret file is forbidden".into(),
+                )
+                .into());
+            }
+        } else if clean == base || clean == format!("{base}/ssh") {
+            return Err(TaskFlowError::InvalidRequest(
+                "path is a runtime directory, not a regular file".into(),
+            )
+            .into());
+        }
     }
     Ok(())
 }
@@ -3547,6 +3599,149 @@ async fn post_push_workspace_data_repo(
     Ok(Json(parsed))
 }
 
+async fn post_refresh_workspace_data_repo(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+) -> Result<Json<RefreshDataRepoResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
+    let Some(pds) = ws.process_data_store.clone().filter(|p| p.enabled) else {
+        return Err(TaskFlowError::InvalidRequest(
+            "process_data_store is not enabled on workspace".into(),
+        )
+        .into());
+    };
+    if !can_live {
+        return Err(TaskFlowError::Conflict(
+            "workspace is not bound to an online healthy non-migrating node".into(),
+        )
+        .into());
+    }
+    let Some(ref n) = node else {
+        return Err(TaskFlowError::Conflict("workspace node unavailable".into()).into());
+    };
+    let resolved_pds = {
+        let lease = s
+            .repo_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        crate::resource_sync::resolve_workspace_pds_for_agent(&lease, Some(&pds))
+            .await
+            .unwrap_or(pds)
+    };
+    let agent_req = RefreshDataRepoRequest {
+        workspace_id: ws.workspace_id.clone(),
+        work_dir: Some(ws.work_dir.clone()),
+        epoch: ws.current_epoch,
+        instance_token: ws.instance_token.clone().unwrap_or_default(),
+        process_data_store: resolved_pds,
+    };
+    let url_path = format!("/agent/v1/workspaces/{}/data-repo/refresh", ws.workspace_id);
+    let resp = agent_files_post_with(&s.int_http, &s.cluster_token, &n.node.endpoint, &url_path)
+        .json(&agent_req)
+        .send()
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("agent data-repo/refresh failed: {e}")))?;
+    let status = resp.status();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("read data-repo/refresh response: {e}")))?;
+    if !status.is_success() {
+        return Err(decode_agent_err(status, &bytes).await);
+    }
+    let parsed = serde_json::from_slice::<RefreshDataRepoResponse>(&bytes)
+        .map_err(|e| TaskFlowError::Internal(format!("decode data-repo/refresh response: {e}")))?;
+
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let _ = lease
+        .update_workspace_data_repo_state(
+            &ws.workspace_id,
+            None,
+            Some(&parsed.data_repo_branch),
+            (!parsed.head_commit_sha.is_empty()).then_some(parsed.head_commit_sha.as_str()),
+            parsed.dirty_count,
+            ws.data_disk_used_mb,
+        )
+        .await;
+
+    Ok(Json(parsed))
+}
+
+async fn get_workspace_tmp_stats(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+) -> Result<Json<WorkspaceTmpStatsResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
+    if !can_live {
+        return Err(TaskFlowError::Conflict(
+            "workspace is not bound to an online healthy non-migrating node".into(),
+        )
+        .into());
+    }
+    let Some(ref n) = node else {
+        return Err(TaskFlowError::Conflict("workspace node unavailable".into()).into());
+    };
+    let url_path = format!("/agent/v1/workspaces/{}/tmp/stats", ws.workspace_id);
+    let resp = agent_files_request_with(&s.int_http, &s.cluster_token, &n.node.endpoint, &url_path)
+        .query(&[("work_dir", ws.work_dir.as_str())])
+        .send()
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("agent tmp/stats failed: {e}")))?;
+    let status = resp.status();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("read tmp/stats response: {e}")))?;
+    if !status.is_success() {
+        return Err(decode_agent_err(status, &bytes).await);
+    }
+    let parsed = serde_json::from_slice::<WorkspaceTmpStatsResponse>(&bytes)
+        .map_err(|e| TaskFlowError::Internal(format!("decode tmp/stats response: {e}")))?;
+    Ok(Json(parsed))
+}
+
+async fn post_clean_workspace_tmp(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+) -> Result<Json<CleanWorkspaceTmpResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
+    if !can_live {
+        return Err(TaskFlowError::Conflict(
+            "workspace is not bound to an online healthy non-migrating node".into(),
+        )
+        .into());
+    }
+    let Some(ref n) = node else {
+        return Err(TaskFlowError::Conflict("workspace node unavailable".into()).into());
+    };
+    let url_path = format!("/agent/v1/workspaces/{}/tmp/clean", ws.workspace_id);
+    let resp = agent_files_post_with(&s.int_http, &s.cluster_token, &n.node.endpoint, &url_path)
+        .query(&[("work_dir", ws.work_dir.as_str())])
+        .send()
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("agent tmp/clean failed: {e}")))?;
+    let status = resp.status();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("read tmp/clean response: {e}")))?;
+    if !status.is_success() {
+        return Err(decode_agent_err(status, &bytes).await);
+    }
+    let parsed = serde_json::from_slice::<CleanWorkspaceTmpResponse>(&bytes)
+        .map_err(|e| TaskFlowError::Internal(format!("decode tmp/clean response: {e}")))?;
+    Ok(Json(parsed))
+}
+
 async fn post_workspace_action(
     State(s): State<HttpState>,
     headers: HeaderMap,
@@ -3830,14 +4025,110 @@ async fn post_submit_workspace_turn(
     submit_workspace_turn_inner(&s, ws_id, req).await.map(Json)
 }
 
+async fn post_upload_workspace_chat_attachments(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<UploadChatAttachmentsResponse>), AppHttpError> {
+    const MAX_FILES: usize = 5;
+    const MAX_SINGLE_BYTES: usize = 10 * 1024 * 1024;
+    const MAX_TOTAL_BYTES: usize = 20 * 1024 * 1024;
+
+    check_admin_auth(&s, &headers)?;
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !ct.to_ascii_lowercase().starts_with("multipart/form-data") {
+        return Err(TaskFlowError::InvalidRequest(
+            "chat-attachments requires multipart/form-data".into(),
+        )
+        .into());
+    }
+    let form = crate::draft_http::parse_multipart_form_data(ct, &body)?;
+    if form.files.is_empty() {
+        return Err(
+            TaskFlowError::InvalidRequest("at least one file must be uploaded".into()).into(),
+        );
+    }
+    if form.files.len() > MAX_FILES {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "too many attachments (max {MAX_FILES} files per upload)"
+        ))
+        .into());
+    }
+    let mut total_bytes = 0usize;
+    let mut items = Vec::with_capacity(form.files.len());
+    for part in form.files {
+        if part.data.len() > MAX_SINGLE_BYTES {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "file '{}' exceeds 10MB limit",
+                part.filename
+            ))
+            .into());
+        }
+        total_bytes = total_bytes.saturating_add(part.data.len());
+        if total_bytes > MAX_TOTAL_BYTES {
+            return Err(TaskFlowError::InvalidRequest(
+                "total attachments exceed 20MB limit".into(),
+            )
+            .into());
+        }
+        items.push(AgentUploadChatAttachmentItem {
+            filename: part.filename,
+            mime_type: part.content_type,
+            content_base64: BASE64.encode(&part.data),
+        });
+    }
+
+    let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
+    if !can_live {
+        return Err(TaskFlowError::Conflict(
+            "workspace must be bound to an online healthy non-migrating node before uploading chat attachments".into(),
+        )
+        .into());
+    }
+    let Some(ref n) = node else {
+        return Err(TaskFlowError::Conflict("workspace node unavailable".into()).into());
+    };
+    let agent_req = AgentUploadChatAttachmentsRequest {
+        workspace_id: ws.workspace_id.clone(),
+        work_dir: Some(ws.work_dir.clone()),
+        files: items,
+    };
+    let url_path = format!("/agent/v1/workspaces/{}/chat-attachments", ws.workspace_id);
+    let resp = agent_files_post_with(&s.int_http, &s.cluster_token, &n.node.endpoint, &url_path)
+        .timeout(Duration::from_secs(60))
+        .json(&agent_req)
+        .send()
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("agent chat-attachments failed: {e}")))?;
+    let status = resp.status();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("read chat-attachments response: {e}")))?;
+    if !status.is_success() {
+        return Err(decode_agent_err(status, &bytes).await);
+    }
+    let parsed = serde_json::from_slice::<UploadChatAttachmentsResponse>(&bytes)
+        .map_err(|e| TaskFlowError::Internal(format!("decode chat-attachments response: {e}")))?;
+    Ok((StatusCode::CREATED, Json(parsed)))
+}
+
 pub(crate) async fn submit_workspace_turn_inner(
     s: &HttpState,
     ws_id: String,
     req: SubmitWorkspaceTurnRequest,
 ) -> Result<SubmitWorkspaceTurnResponse, AppHttpError> {
     let prompt_trimmed = req.prompt.trim().to_string();
-    if prompt_trimmed.is_empty() {
-        return Err(TaskFlowError::InvalidRequest("prompt cannot be empty".into()).into());
+    let attachments = req.attachments.clone();
+    if prompt_trimmed.is_empty() && attachments.is_empty() {
+        return Err(TaskFlowError::InvalidRequest(
+            "prompt or attachments cannot both be empty".into(),
+        )
+        .into());
     }
     let session_key = sanitize_session_key(req.session_key.as_deref().unwrap_or("main"));
     let agent_profile = req
@@ -3946,6 +4237,7 @@ pub(crate) async fn submit_workspace_turn_inner(
             &prompt_trimmed,
             req_model.as_deref(),
             req_thought_level.as_deref(),
+            &attachments,
         )
         .await?;
     let ws = lease.get_workspace(&ws_id).await?;
@@ -3968,6 +4260,7 @@ pub(crate) async fn submit_workspace_turn_inner(
             cfg.session_key = Some(session_key.clone());
             cfg.permission_mode = permission_mode;
             cfg.prompt = prompt_trimmed.clone();
+            cfg.attachments = attachments.clone();
             if let Some(ref m) = req_model {
                 cfg.model = Some(m.clone());
             }
@@ -4073,6 +4366,7 @@ pub(crate) async fn submit_workspace_turn_inner(
         cfg.session_key = Some(session_key.clone());
         cfg.permission_mode = permission_mode;
         cfg.prompt = prompt_trimmed.clone();
+        cfg.attachments = attachments.clone();
         if let Some(ref m) = req_model {
             cfg.model = Some(m.clone());
         }
@@ -4128,6 +4422,7 @@ pub(crate) async fn submit_workspace_turn_inner(
                 prompt: prompt_trimmed.clone(),
                 model: req_model.clone(),
                 thought_level: req_thought_level.clone(),
+                attachments: attachments.clone(),
             },
         };
         let input_res: Result<WorkspaceInputAck, AppHttpError> =

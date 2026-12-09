@@ -2795,13 +2795,13 @@ impl TaskFlowRepo {
             .unwrap_or_else(|_| "{}".to_string())
             .replace(
                 RUNTIME_SSH_DIR_PLACEHOLDER,
-                "$TASKFLOW_TMP_DIR/.taskflow-runtime/ssh",
+                "$TASKFLOW_WORKSPACE_DIR/.taskflow/runtime/ssh",
             );
         let preview_manifest: Value =
             serde_json::from_str(&preview_manifest_str).unwrap_or_else(|_| raw_manifest.clone());
         let preview_ssh = raw_ssh_config.replace(
             RUNTIME_SSH_DIR_PLACEHOLDER,
-            "$TASKFLOW_TMP_DIR/.taskflow-runtime/ssh",
+            "$TASKFLOW_WORKSPACE_DIR/.taskflow/runtime/ssh",
         );
 
         let managed_env_keys: Vec<String> = env_registry.keys().cloned().collect();

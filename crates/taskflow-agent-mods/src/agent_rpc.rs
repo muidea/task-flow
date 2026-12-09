@@ -4,18 +4,20 @@ use crate::{
         AgentTriageRunMsg, UpgradeQuiesceMsg, WorkspaceActionMsg, WorkspaceActivateMsg,
         WorkspaceExecuteItemMsg, WorkspaceFencedEvent, WorkspaceGcMsg, WorkspaceInputMsg,
         WorkspacePrefetchMsg, WorkspacePushDataRepoMsg, WorkspaceQuiesceMsg,
-        WorkspaceRuntimeQueryMsg, WorkspaceStreamSubscribeMsg, WorkspaceStreamSubscription,
-        WorkspaceSyncFilesMsg, WorkspaceSyncResourcesMsg, WorkspacesSnapshotMsg, decode_reply,
+        WorkspaceRefreshDataRepoMsg, WorkspaceRuntimeQueryMsg, WorkspaceStreamSubscribeMsg,
+        WorkspaceStreamSubscription, WorkspaceSyncFilesMsg, WorkspaceSyncResourcesMsg,
+        WorkspacesSnapshotMsg, decode_reply,
     },
     session_supervisor::{
-        AGENT_TRIAGE_RUN, AGENT_WORKSPACE_DATA_PUSH, AGENT_WORKSPACE_INPUT,
-        AGENT_WORKSPACE_RUNTIME_QUERY, AGENT_WORKSPACE_STREAM_SUB, AGENT_WORKSPACE_SYNC_FILES,
+        AGENT_TRIAGE_RUN, AGENT_WORKSPACE_DATA_PUSH, AGENT_WORKSPACE_DATA_REFRESH,
+        AGENT_WORKSPACE_INPUT, AGENT_WORKSPACE_RUNTIME_QUERY, AGENT_WORKSPACE_STREAM_SUB,
+        AGENT_WORKSPACE_SYNC_FILES,
     },
 };
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{Path as AxumPath, Query, State},
+    extract::{DefaultBodyLimit, Path as AxumPath, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{
         IntoResponse, Response,
@@ -40,19 +42,21 @@ use std::{
 };
 use taskflow_proto::{
     ActivateWorkspaceRequest, ActivateWorkspaceResponse, AgentTriageRequest, AgentTriageResponse,
-    AgentUpgradeRequest, AgentUpgradeResponse, AgentWorkspaceActionRequest,
-    AgentWorkspaceActionResponse, AgentWorkspaceGitStatusRequest, ApiErrorBody, ConsoleStreamEvent,
-    DataRepoStatusSummary, ExecuteWorkspaceItemRequest, ExecuteWorkspaceItemResponse,
-    GcWorkspaceRequest, GcWorkspaceResponse, GitRepoScope, HostedWorkspaceReport,
-    HostedWorkspaceSnapshot, HostingMode, PrefetchWorkspaceRequest, PrefetchWorkspaceResponse,
-    PushDataRepoRequest, PushDataRepoResponse, QuiesceWorkspaceRequest, QuiesceWorkspaceResponse,
-    RuntimeSnapshotQuery, SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse,
-    SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse, TaskFlowError, TaskFlowResult,
-    UpdateRole, WorkspaceAction, WorkspaceFileContentQuery, WorkspaceFileContentResponse,
-    WorkspaceFileDownloadQuery, WorkspaceFileScope, WorkspaceFileSearchQuery,
-    WorkspaceFileSearchResponse, WorkspaceFileSource, WorkspaceFileTreeQuery,
-    WorkspaceFileTreeResponse, WorkspaceGitStatusResponse, WorkspaceInputAck,
-    WorkspaceInputCommand, WorkspaceStatus, normalize_and_validate_work_dir,
+    AgentUpgradeRequest, AgentUpgradeResponse, AgentUploadChatAttachmentsRequest,
+    AgentWorkspaceActionRequest, AgentWorkspaceActionResponse, AgentWorkspaceGitStatusRequest,
+    ApiErrorBody, CleanWorkspaceTmpResponse, ConsoleStreamEvent, DataRepoStatusSummary,
+    ExecuteWorkspaceItemRequest, ExecuteWorkspaceItemResponse, GcWorkspaceRequest,
+    GcWorkspaceResponse, GitRepoScope, HostedWorkspaceReport, HostedWorkspaceSnapshot, HostingMode,
+    PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, PushDataRepoRequest, PushDataRepoResponse,
+    QuiesceWorkspaceRequest, QuiesceWorkspaceResponse, RefreshDataRepoRequest,
+    RefreshDataRepoResponse, RuntimeSnapshotQuery, SyncWorkspaceFilesRequest,
+    SyncWorkspaceFilesResponse, SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse,
+    TaskFlowError, TaskFlowResult, UpdateRole, UploadChatAttachmentsResponse, WorkspaceAction,
+    WorkspaceFileContentQuery, WorkspaceFileContentResponse, WorkspaceFileDownloadQuery,
+    WorkspaceFileScope, WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
+    WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceGitStatusResponse,
+    WorkspaceInputAck, WorkspaceInputCommand, WorkspaceStatus, WorkspaceTmpStatsResponse,
+    normalize_and_validate_work_dir,
     topics::{
         AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE,
         AGENT_WORKSPACE_FENCED, AGENT_WORKSPACE_GC, AGENT_WORKSPACE_ITEM_EXECUTE,
@@ -305,6 +309,22 @@ impl Module for AgentRpcModule {
             .route(
                 "/agent/v1/workspaces/{ws_id}/data-repo/push",
                 post(post_push_data_repo),
+            )
+            .route(
+                "/agent/v1/workspaces/{ws_id}/data-repo/refresh",
+                post(post_refresh_data_repo),
+            )
+            .route(
+                "/agent/v1/workspaces/{ws_id}/tmp/stats",
+                get(get_workspace_tmp_stats),
+            )
+            .route(
+                "/agent/v1/workspaces/{ws_id}/tmp/clean",
+                post(post_clean_workspace_tmp),
+            )
+            .route(
+                "/agent/v1/workspaces/{ws_id}/chat-attachments",
+                post(post_upload_chat_attachments).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
             )
             .route(
                 "/agent/v1/workspaces/{ws_id}/git-status",
@@ -1195,6 +1215,104 @@ async fn post_push_data_repo(
         .await
         .map_err(map_err)?;
     Ok(Json(decode_reply(reply)?))
+}
+
+async fn post_refresh_data_repo(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath(ws_id): AxumPath<String>,
+    Json(mut req): Json<RefreshDataRepoRequest>,
+) -> Result<Json<RefreshDataRepoResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    reject_if_upgrading(&s.upgrade_in_progress)?;
+    let ws_id = validate_workspace_id_segment(&ws_id)?;
+    req.workspace_id = ws_id.clone();
+    let handle = s
+        .external
+        .request::<_, Value>(
+            AGENT_WORKSPACE_DATA_REFRESH,
+            Destination::Component(ComponentRef::module("session-supervisor")),
+            WorkspaceRefreshDataRepoMsg(req),
+            MessageOptions {
+                lane_key: Some(ws_id),
+                ..Default::default()
+            },
+        )
+        .map_err(map_err)?;
+    let reply = handle
+        .wait(Duration::from_secs(120))
+        .await
+        .map_err(map_err)?;
+    Ok(Json(decode_reply(reply)?))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TmpScopeQuery {
+    #[serde(default)]
+    work_dir: Option<String>,
+}
+
+async fn get_workspace_tmp_stats(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath(ws_id): AxumPath<String>,
+    Query(q): Query<TmpScopeQuery>,
+) -> Result<Json<WorkspaceTmpStatsResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    let ws_id = validate_workspace_id_segment(&ws_id)?;
+    let git_handle = s.git_handle.clone();
+    let resp = tokio::task::spawn_blocking(move || {
+        let git = git_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        git.inspect_workspace_tmp_stats(&ws_id, q.work_dir.as_deref())
+    })
+    .await
+    .map_err(|e| TaskFlowError::Internal(format!("tmp stats task join error: {e}")))??;
+    Ok(Json(resp))
+}
+
+async fn post_clean_workspace_tmp(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath(ws_id): AxumPath<String>,
+    Query(q): Query<TmpScopeQuery>,
+) -> Result<Json<CleanWorkspaceTmpResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    reject_if_upgrading(&s.upgrade_in_progress)?;
+    let ws_id = validate_workspace_id_segment(&ws_id)?;
+    let git_handle = s.git_handle.clone();
+    let resp = tokio::task::spawn_blocking(move || {
+        let git = git_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        git.clean_workspace_tmp(&ws_id, q.work_dir.as_deref())
+    })
+    .await
+    .map_err(|e| TaskFlowError::Internal(format!("tmp clean task join error: {e}")))??;
+    Ok(Json(resp))
+}
+
+async fn post_upload_chat_attachments(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath(ws_id): AxumPath<String>,
+    Json(mut req): Json<AgentUploadChatAttachmentsRequest>,
+) -> Result<Json<UploadChatAttachmentsResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    reject_if_upgrading(&s.upgrade_in_progress)?;
+    let ws_id = validate_workspace_id_segment(&ws_id)?;
+    req.workspace_id = ws_id;
+    let git_handle = s.git_handle.clone();
+    let resp = tokio::task::spawn_blocking(move || {
+        let git = git_handle
+            .acquire()
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        git.save_chat_attachments(&req)
+    })
+    .await
+    .map_err(|e| TaskFlowError::Internal(format!("chat attachment save task join error: {e}")))??;
+    Ok(Json(resp))
 }
 
 async fn get_workspace_file_content(

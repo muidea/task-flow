@@ -8,13 +8,13 @@ use std::collections::{HashMap, HashSet};
 use taskflow_proto::{
     AttachmentHandoverStatus, CreateDraftIngestTokenRequest, CreateDraftIngestTokenResponse,
     DraftAttachment, DraftCleanupPreviewResponse, DraftCleanupRequest, DraftCleanupResponse,
-    DraftCleanupSample, DraftCleanupSettings, DraftCleanupStatusBreakdown, DraftDispatchMode,
-    DraftDomain, DraftEntry, DraftExecutionSnapshot, DraftIngestTokenSummary, DraftKind,
-    DraftListCounts, DraftListQuery, DraftListResponse, DraftMatchCandidate, DraftSource,
-    DraftStatus, DraftTriageMode, DraftTriageSettings, DraftTriageStatus, MergeDraftsRequest,
-    PatchDraftIngestTokenRequest, PatchDraftRequest, TaskFlowError, TaskFlowResult, TaskItemStatus,
-    TaskPriority, TaskStatus, UpdateDraftCleanupSettingsRequest, UpdateDraftTriageSettingsRequest,
-    WorkspaceStatus,
+    DraftCleanupSample, DraftCleanupSettings, DraftCleanupStatusBreakdown, DraftDispatchAudit,
+    DraftDispatchMode, DraftDomain, DraftEntry, DraftExecutionSnapshot, DraftIngestTokenSummary,
+    DraftKind, DraftListCounts, DraftListQuery, DraftListResponse, DraftMatchCandidate,
+    DraftSource, DraftStatus, DraftTriageMode, DraftTriageSettings, DraftTriageStatus,
+    MergeDraftsRequest, PatchDraftIngestTokenRequest, PatchDraftRequest, TaskFlowError,
+    TaskFlowResult, TaskItemStatus, TaskPriority, TaskStatus, UpdateDraftCleanupSettingsRequest,
+    UpdateDraftTriageSettingsRequest, WorkspaceStatus,
 };
 use uuid::Uuid;
 
@@ -57,6 +57,7 @@ pub struct DraftTriageUpdate {
     pub match_reason: Option<String>,
     pub match_candidates: Vec<DraftMatchCandidate>,
     pub suggested_dispatch_mode: Option<DraftDispatchMode>,
+    pub matched_catalog_rev: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -136,6 +137,7 @@ struct DraftEntryRow {
     match_reason: Option<String>,
     match_candidates_json: String,
     suggested_dispatch_mode: Option<String>,
+    matched_catalog_rev: i64,
     merged_from_ids_json: String,
     merged_into_draft_id: Option<String>,
     dispatched_mode: Option<String>,
@@ -145,6 +147,7 @@ struct DraftEntryRow {
     dispatched_session_key: Option<String>,
     dispatched_commit_sha: Option<String>,
     dispatched_at: Option<String>,
+    dispatch_history_json: String,
     completed_at: Option<String>,
     completed_by: Option<String>,
     resolution_summary: Option<String>,
@@ -220,6 +223,8 @@ impl DraftEntryRow {
         let match_candidates =
             parse_json_vec(&self.match_candidates_json, "match_candidates_json")?;
         let merged_from_ids = parse_json_vec(&self.merged_from_ids_json, "merged_from_ids_json")?;
+        let dispatch_history: Vec<DraftDispatchAudit> =
+            parse_json_vec(&self.dispatch_history_json, "dispatch_history_json")?;
 
         Ok(DraftEntry {
             draft_id: self.draft_id,
@@ -252,6 +257,8 @@ impl DraftEntryRow {
                 .suggested_dispatch_mode
                 .as_deref()
                 .and_then(DraftDispatchMode::parse),
+            matched_catalog_rev: self.matched_catalog_rev,
+            match_stale: false,
             merged_from_ids,
             merged_into_draft_id: self.merged_into_draft_id,
             dispatched_mode: self
@@ -264,6 +271,7 @@ impl DraftEntryRow {
             dispatched_session_key: self.dispatched_session_key,
             dispatched_commit_sha: self.dispatched_commit_sha,
             dispatched_at: self.dispatched_at,
+            dispatch_history,
             completed_at: self.completed_at,
             completed_by: self.completed_by,
             resolution_summary: self.resolution_summary,
@@ -443,9 +451,9 @@ const DRAFT_ENTRY_SELECT: &str = r#"
            domain, kind, tags_json, priority,
            user_locked_fields_json, triage_status, triage_provider, triage_error, triaged_at,
            matched_workspace_id, match_confidence, match_reason, match_candidates_json,
-           suggested_dispatch_mode, merged_from_ids_json, merged_into_draft_id,
+           suggested_dispatch_mode, matched_catalog_rev, merged_from_ids_json, merged_into_draft_id,
            dispatched_mode, dispatched_workspace_id, dispatched_task_id, dispatched_item_id,
-           dispatched_session_key, dispatched_commit_sha, dispatched_at,
+           dispatched_session_key, dispatched_commit_sha, dispatched_at, dispatch_history_json,
            completed_at, completed_by, resolution_summary, reopen_count,
            followup_count, last_review_status, last_review_note, last_reviewed_at,
            created_at, updated_at
@@ -1100,6 +1108,24 @@ pub(crate) async fn sync_dispatched_drafts_tx(
     Ok(completed_count)
 }
 
+async fn get_workspace_catalog_rev_conn(conn: &mut SqliteConnection) -> TaskFlowResult<i64> {
+    let rev: Option<(i64,)> = sqlx::query_as(
+        "SELECT workspace_catalog_rev FROM draft_triage_settings WHERE singleton_id = 1",
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    Ok(rev.map(|(r,)| r).unwrap_or(1))
+}
+
+fn mark_match_stale_for_entry(entry: &mut DraftEntry, catalog_rev: i64) {
+    entry.match_stale = matches!(
+        entry.status,
+        DraftStatus::Captured | DraftStatus::Triaged | DraftStatus::Kept
+    ) && entry.matched_catalog_rev > 0
+        && entry.matched_catalog_rev < catalog_rev;
+}
+
 async fn get_draft_conn(conn: &mut SqliteConnection, draft_id: &str) -> TaskFlowResult<DraftEntry> {
     let row: Option<DraftEntryRow> =
         sqlx::query_as(&format!("{DRAFT_ENTRY_SELECT} WHERE draft_id = ?"))
@@ -1112,6 +1138,8 @@ async fn get_draft_conn(conn: &mut SqliteConnection, draft_id: &str) -> TaskFlow
     let mut att_map = fetch_attachments_map_conn(conn, std::slice::from_ref(&row.draft_id)).await?;
     let atts = att_map.remove(&row.draft_id).unwrap_or_default();
     let mut entry = row.into_model(atts)?;
+    let catalog_rev = get_workspace_catalog_rev_conn(conn).await?;
+    mark_match_stale_for_entry(&mut entry, catalog_rev);
     enrich_draft_executions_conn(conn, std::slice::from_mut(&mut entry)).await?;
     Ok(entry)
 }
@@ -1452,8 +1480,24 @@ impl TaskFlowRepo {
             }
         }
 
+        let catalog_rev = get_workspace_catalog_rev_conn(&mut tx).await?;
+        for e in &mut entries {
+            mark_match_stale_for_entry(e, catalog_rev);
+        }
+        let stale_row: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM draft_entries WHERE status IN ('CAPTURED','TRIAGED','KEPT') AND matched_catalog_rev > 0 AND matched_catalog_rev < ?",
+        )
+        .bind(catalog_rev)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
         let counts = compute_draft_counts_conn(&mut tx).await?;
-        Ok(DraftListResponse { entries, counts })
+        Ok(DraftListResponse {
+            entries,
+            counts,
+            workspace_catalog_rev: catalog_rev,
+            stale_match_count: stale_row.0.max(0) as u64,
+        })
     }
 
     pub async fn get_draft(&self, draft_id: &str) -> TaskFlowResult<DraftEntry> {
@@ -1581,7 +1625,8 @@ impl TaskFlowRepo {
                 .ok_or_else(|| TaskFlowError::NotFound(format!("draft '{draft_id}' not found")))?
                 .into_model(Vec::new())?;
 
-        let has_metadata_edits = req.title.is_some()
+        let has_metadata_edits = req.raw_content.is_some()
+            || req.title.is_some()
             || req.organized_summary.is_some()
             || req.action_items.is_some()
             || req.domain.is_some()
@@ -1662,6 +1707,24 @@ impl TaskFlowRepo {
 
         let lock_edits = req.lock_edited_fields.unwrap_or(true);
         let mut locked: HashSet<String> = existing.user_locked_fields.into_iter().collect();
+
+        let raw_content = match req.raw_content {
+            Some(rc) => {
+                if rc.trim().is_empty() {
+                    return Err(TaskFlowError::InvalidRequest(
+                        "raw_content cannot be empty".into(),
+                    ));
+                }
+                if rc.len() > MAX_DRAFT_RAW_CONTENT_BYTES {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "raw_content exceeds maximum size of {} bytes",
+                        MAX_DRAFT_RAW_CONTENT_BYTES
+                    )));
+                }
+                rc
+            }
+            None => existing.raw_content,
+        };
 
         let title = match req.title {
             Some(t) => {
@@ -1799,7 +1862,7 @@ impl TaskFlowRepo {
         sqlx::query(
             r#"
             UPDATE draft_entries
-            SET title = ?, organized_summary = ?, action_items_json = ?, action_items_done_json = ?,
+            SET raw_content = ?, title = ?, organized_summary = ?, action_items_json = ?, action_items_done_json = ?,
                 domain = ?, kind = ?, tags_json = ?, priority = ?,
                 matched_workspace_id = ?, match_confidence = ?, match_reason = ?,
                 status = ?, completed_at = ?, completed_by = ?, resolution_summary = ?,
@@ -1807,6 +1870,7 @@ impl TaskFlowRepo {
             WHERE draft_id = ?
             "#,
         )
+        .bind(&raw_content)
         .bind(&title)
         .bind(&organized_summary)
         .bind(serde_json::to_string(&action_items).unwrap_or_else(|_| "[]".into()))
@@ -1904,6 +1968,260 @@ impl TaskFlowRepo {
         .await
         .map_err(db_err)?;
         Ok(res.rows_affected())
+    }
+
+    pub async fn set_draft_triage_pending(&self, draft_id: &str) -> TaskFlowResult<DraftEntry> {
+        let mut tx = self.begin_write().await?;
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT status FROM draft_entries WHERE draft_id = ?")
+                .bind(draft_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let Some((status_raw,)) = row else {
+            return Err(TaskFlowError::NotFound(format!(
+                "draft '{draft_id}' not found"
+            )));
+        };
+        let status = DraftStatus::parse(&status_raw).ok_or_else(|| {
+            TaskFlowError::Internal(format!(
+                "invalid draft status '{status_raw}' on '{draft_id}'"
+            ))
+        })?;
+        if matches!(
+            status,
+            DraftStatus::Dispatched | DraftStatus::Merged | DraftStatus::Completed
+        ) {
+            return Err(TaskFlowError::Conflict(format!(
+                "draft '{}' is already {} and cannot be re-triaged",
+                draft_id,
+                status.as_str()
+            )));
+        }
+        let now = now_utc_str();
+        sqlx::query(
+            "UPDATE draft_entries SET triage_status = 'PENDING', triage_error = NULL, updated_at = ? WHERE draft_id = ?",
+        )
+        .bind(&now)
+        .bind(draft_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let updated = get_draft_conn(&mut tx, draft_id).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(updated)
+    }
+
+    pub async fn mark_draft_triage_idle(&self, draft_id: &str) -> TaskFlowResult<DraftEntry> {
+        let mut tx = self.begin_write().await?;
+        let now = now_utc_str();
+        sqlx::query(
+            "UPDATE draft_entries SET triage_status = 'DONE', triage_error = NULL, updated_at = ? WHERE draft_id = ? AND status = 'CAPTURED' AND triage_status = 'PENDING'",
+        )
+        .bind(&now)
+        .bind(draft_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let updated = get_draft_conn(&mut tx, draft_id).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(updated)
+    }
+
+    pub async fn list_recoverable_triage_draft_ids(&self) -> TaskFlowResult<Vec<String>> {
+        let mut tx = self.begin_read().await?;
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT draft_id FROM draft_entries WHERE triage_status IN ('PENDING', 'RUNNING') AND status IN ('CAPTURED', 'TRIAGED', 'KEPT') ORDER BY created_at ASC",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        Ok(rows.into_iter().map(|(id,)| id).collect())
+    }
+
+    pub async fn get_workspace_catalog_rev(&self) -> TaskFlowResult<i64> {
+        let mut tx = self.begin_read().await?;
+        get_workspace_catalog_rev_conn(&mut tx).await
+    }
+
+    pub async fn bump_workspace_catalog_rev(&self) -> TaskFlowResult<i64> {
+        let mut tx = self.begin_write().await?;
+        sqlx::query(
+            "UPDATE draft_triage_settings SET workspace_catalog_rev = workspace_catalog_rev + 1 WHERE singleton_id = 1",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let rev = get_workspace_catalog_rev_conn(&mut tx).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(rev)
+    }
+
+    pub async fn list_undispatched_draft_ids(
+        &self,
+        only_stale_below_rev: Option<i64>,
+    ) -> TaskFlowResult<Vec<String>> {
+        let mut tx = self.begin_read().await?;
+        let rows: Vec<(String,)> = if let Some(rev) = only_stale_below_rev {
+            sqlx::query_as(
+                "SELECT draft_id FROM draft_entries WHERE status IN ('CAPTURED', 'TRIAGED', 'KEPT') AND matched_catalog_rev < ? ORDER BY updated_at DESC",
+            )
+            .bind(rev)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?
+        } else {
+            sqlx::query_as(
+                "SELECT draft_id FROM draft_entries WHERE status IN ('CAPTURED', 'TRIAGED', 'KEPT') ORDER BY updated_at DESC",
+            )
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?
+        };
+        Ok(rows.into_iter().map(|(id,)| id).collect())
+    }
+
+    pub async fn apply_l1_rematch_only(
+        &self,
+        draft_id: &str,
+        upd: DraftTriageUpdate,
+        catalog_rev: i64,
+        update_catalog_rev: bool,
+    ) -> TaskFlowResult<bool> {
+        let mut tx = self.begin_write().await?;
+        let Some(row) =
+            sqlx::query_as::<_, DraftEntryRow>(&format!("{DRAFT_ENTRY_SELECT} WHERE draft_id = ?"))
+                .bind(draft_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?
+        else {
+            return Ok(false);
+        };
+        let existing = row.into_model(Vec::new())?;
+        if !matches!(
+            existing.status,
+            DraftStatus::Captured | DraftStatus::Triaged | DraftStatus::Kept
+        ) {
+            return Ok(false);
+        }
+        let locked: HashSet<String> = existing.user_locked_fields.iter().cloned().collect();
+        let sanitize_conf = |c: f32| -> f32 {
+            if c.is_finite() {
+                c.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        let (matched_workspace_id, match_confidence, match_reason) =
+            if locked.contains("matched_workspace_id") {
+                (
+                    existing.matched_workspace_id.clone(),
+                    existing.match_confidence,
+                    existing.match_reason.clone(),
+                )
+            } else {
+                (
+                    upd.matched_workspace_id.clone(),
+                    upd.match_confidence.map(sanitize_conf),
+                    upd.match_reason.clone(),
+                )
+            };
+        let clean_candidates: Vec<DraftMatchCandidate> = upd
+            .match_candidates
+            .into_iter()
+            .map(|mut c| {
+                c.confidence = sanitize_conf(c.confidence);
+                c
+            })
+            .collect();
+        let changed = matched_workspace_id != existing.matched_workspace_id
+            || clean_candidates.first().map(|c| c.workspace_id.as_str())
+                != existing
+                    .match_candidates
+                    .first()
+                    .map(|c| c.workspace_id.as_str());
+        let now = now_utc_str();
+        let next_catalog_rev = if update_catalog_rev {
+            catalog_rev
+        } else {
+            existing.matched_catalog_rev
+        };
+        sqlx::query(
+            r#"
+            UPDATE draft_entries
+            SET matched_workspace_id = ?, match_confidence = ?, match_reason = ?,
+                match_candidates_json = ?, matched_catalog_rev = ?, updated_at = ?
+            WHERE draft_id = ?
+            "#,
+        )
+        .bind(&matched_workspace_id)
+        .bind(match_confidence.map(|c| c as f64))
+        .bind(&match_reason)
+        .bind(serde_json::to_string(&clean_candidates).unwrap_or_else(|_| "[]".into()))
+        .bind(next_catalog_rev)
+        .bind(&now)
+        .bind(draft_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(changed)
+    }
+
+    pub async fn prepare_draft_for_reroute(
+        &self,
+        draft_id: &str,
+        audit: DraftDispatchAudit,
+    ) -> TaskFlowResult<DraftEntry> {
+        let mut tx = self.begin_write().await?;
+        let existing =
+            sqlx::query_as::<_, DraftEntryRow>(&format!("{DRAFT_ENTRY_SELECT} WHERE draft_id = ?"))
+                .bind(draft_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?
+                .ok_or_else(|| TaskFlowError::NotFound(format!("draft '{draft_id}' not found")))?
+                .into_model(Vec::new())?;
+        if existing.status != DraftStatus::Dispatched {
+            return Err(TaskFlowError::Conflict(format!(
+                "draft '{}' is {} and can only be rerouted from DISPATCHED",
+                draft_id,
+                existing.status.as_str()
+            )));
+        }
+        let mut history = existing.dispatch_history;
+        let to_ws = audit.to_workspace_id.clone();
+        history.push(audit);
+        let now = now_utc_str();
+        sqlx::query(
+            r#"
+            UPDATE draft_entries
+            SET status = 'TRIAGED',
+                matched_workspace_id = ?,
+                dispatched_mode = NULL,
+                dispatched_workspace_id = NULL,
+                dispatched_task_id = NULL,
+                dispatched_item_id = NULL,
+                dispatched_session_key = NULL,
+                dispatched_commit_sha = NULL,
+                dispatched_at = NULL,
+                dispatch_history_json = ?,
+                reopen_count = reopen_count + 1,
+                updated_at = ?
+            WHERE draft_id = ?
+            "#,
+        )
+        .bind(&to_ws)
+        .bind(serde_json::to_string(&history).unwrap_or_else(|_| "[]".into()))
+        .bind(&now)
+        .bind(draft_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let updated = get_draft_conn(&mut tx, draft_id).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(updated)
     }
 
     pub async fn apply_draft_triage_result(
@@ -2022,8 +2340,10 @@ impl TaskFlowRepo {
             .collect();
 
         let next_status = if existing.status == DraftStatus::Captured
-            && upd.triage_status == DraftTriageStatus::Done
-        {
+            && matches!(
+                upd.triage_status,
+                DraftTriageStatus::Done | DraftTriageStatus::Failed
+            ) {
             DraftStatus::Triaged
         } else {
             existing.status
@@ -2033,6 +2353,10 @@ impl TaskFlowRepo {
             Some(now.clone())
         } else {
             existing.triaged_at
+        };
+        let catalog_rev = match upd.matched_catalog_rev {
+            Some(r) => r,
+            None => get_workspace_catalog_rev_conn(&mut tx).await?,
         };
 
         sqlx::query(
@@ -2044,7 +2368,7 @@ impl TaskFlowRepo {
                 user_locked_fields_json = ?, triage_status = ?, triage_provider = ?,
                 triage_error = ?, triaged_at = ?, matched_workspace_id = ?,
                 match_confidence = ?, match_reason = ?, match_candidates_json = ?,
-                suggested_dispatch_mode = ?, updated_at = ?
+                suggested_dispatch_mode = ?, matched_catalog_rev = ?, updated_at = ?
             WHERE draft_id = ?
             "#,
         )
@@ -2067,6 +2391,7 @@ impl TaskFlowRepo {
         .bind(&match_reason)
         .bind(serde_json::to_string(&clean_candidates).unwrap_or_else(|_| "[]".into()))
         .bind(upd.suggested_dispatch_mode.map(|m| m.as_str().to_string()))
+        .bind(catalog_rev)
         .bind(&now)
         .bind(draft_id)
         .execute(&mut *tx)
@@ -2657,7 +2982,7 @@ impl TaskFlowRepo {
                     handover_rel_path = ?,
                     handover_commit_sha = ?,
                     storage_rel_path = CASE WHEN ? THEN NULL ELSE storage_rel_path END
-                WHERE draft_id = ? AND attachment_id = ? AND handover_status != 'HANDED_OVER'
+                WHERE draft_id = ? AND attachment_id = ?
                 "#,
             )
             .bind(upd.handover_status.as_str())
@@ -2671,8 +2996,8 @@ impl TaskFlowRepo {
             .await
             .map_err(db_err)?;
             if att_res.rows_affected() != 1 {
-                return Err(TaskFlowError::Conflict(format!(
-                    "attachment '{}' on draft '{}' already handed over",
+                return Err(TaskFlowError::NotFound(format!(
+                    "attachment '{}' on draft '{}' missing during handover update",
                     upd.attachment_id, input.draft_id
                 )));
             }

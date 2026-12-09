@@ -392,15 +392,31 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
   position: absolute;
   bottom: 14px;
   right: 18px;
-  z-index: 10;
-  padding: 5px 12px;
+  z-index: 20;
+  padding: 6px 13px;
   border-radius: 999px;
-  background-color: #0f172a;
+  background-color: rgba(15, 23, 42, 0.92);
   color: #ffffff;
   border: 1px solid #334155;
   font-size: 11px;
   font-weight: 600;
+  cursor: pointer;
   box-shadow: 0 6px 16px rgba(15, 23, 42, 0.25);
+  transition: background-color 140ms ease, transform 140ms ease;
+}
+
+.jump-bottom-btn:hover {
+  background-color: #1e293b;
+  transform: translateY(-1px);
+}
+
+.jump-bottom-btn.has-unread {
+  background-color: #4f46e5;
+  border-color: #6366f1;
+}
+
+.jump-bottom-btn.has-unread:hover {
+  background-color: #4338ca;
 }
 
 @keyframes highlightPulse {

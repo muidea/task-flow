@@ -2298,6 +2298,7 @@ version = "0.2.0-rc.40"
 dependencies = [
  "aho-corasick",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "futures-util",
  "globset",

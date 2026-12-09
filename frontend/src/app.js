@@ -211,6 +211,8 @@ const state = {
     fullscreen: false,
     turnStreaming: false,
     _sendingTurn: false,
+    _uploadingAttachments: false,
+    _jumpingBottomUntil: 0,
     _turnSubmittedAt: null,
     _localTurnEndedAt: null,
     _idleResyncTimer: null,
@@ -225,6 +227,11 @@ const state = {
     lastEventKind: '',
     statusTickTimer: null,
     queuedPrompts: [],
+    selectedQueueIdx: 0,
+    pendingAttachments: [],
+    hasUnreadBelow: false,
+    inputHistoryIdx: -1,
+    inputHistoryDraft: '',
     pendingInteraction: null,
     chunks: [],
     rawEvents: [],
@@ -1453,7 +1460,11 @@ function switchTab(tab, opts = {}) {
       feSyncAutoRefreshTimer();
     }
   }
+  if (normalized !== 'drafts') {
+    draftsMod?.stopTriagePolling?.();
+  }
   if (normalized !== 'workspace-console' && state.liveConsole?.open) {
+    clearConsolePendingAttachments();
     state.liveConsole.open = false;
     state.liveConsole.fullscreen = false;
     disconnectConsoleSse();
@@ -1519,6 +1530,7 @@ function updateAdminAuthBadge() {
 }
 
 api.onAuthRequired = () => {
+  draftsMod?.stopTriagePolling?.();
   state.adminAuthRequired = true;
   updateAdminAuthBadge();
   if (!state.authModalShownOnce) {
@@ -3518,6 +3530,139 @@ function resetAcpTurnTimingState() {
   lc._turnSubmittedAt = null;
 }
 
+function normalizeQueuedPromptItem(item) {
+  if (item && typeof item === 'object') {
+    return {
+      text: String(item.text || ''),
+      attachments: Array.isArray(item.attachments) ? item.attachments : [],
+    };
+  }
+  return { text: String(item || ''), attachments: [] };
+}
+
+function formatQueuedPromptSummary(item) {
+  const norm = normalizeQueuedPromptItem(item);
+  const attLabel = norm.attachments.length ? `[📎 ${norm.attachments.length} 个附件] ` : '';
+  const txt = norm.text.replace(/\s+/g, ' ').trim();
+  return `${attLabel}${txt || '(仅附件)'}`;
+}
+
+function clearConsolePendingAttachments() {
+  const lc = state.liveConsole;
+  if (Array.isArray(lc.pendingAttachments)) {
+    for (const a of lc.pendingAttachments) {
+      if (a.previewUrl) {
+        try { URL.revokeObjectURL(a.previewUrl); } catch (_) {}
+      }
+    }
+  }
+  lc.pendingAttachments = [];
+  renderConsoleComposerAttachments();
+}
+
+function getConsoleAttachCapability() {
+  const lc = state.liveConsole;
+  if (!lc?.open || lc.channel === 'pty') {
+    return { ok: false, reason: '当前终端模式不支持附件，请切回 ACP 对话模式' };
+  }
+  if (lc.wsStatus === 'MIGRATING') {
+    return { ok: false, reason: '工作区正在迁移中，暂不可上传附件' };
+  }
+  const w = getConsoleWorkspace();
+  if (!w?.assigned_node_id || w.status === 'UNBOUND') {
+    return {
+      ok: false,
+      reason: '工作区当前尚未绑定运行节点，请先发送首条文本消息或启动节点后再附带图片/文件',
+    };
+  }
+  const node = (state.nodes || []).find(n => n.node_id === w.assigned_node_id);
+  if (node && node.status !== 'ONLINE') {
+    return {
+      ok: false,
+      reason: `托管节点 ${w.assigned_node_id} 当前离线 (${node.status})，无法上传附件至节点临时目录`,
+    };
+  }
+  return { ok: true, reason: '' };
+}
+
+function addConsolePendingFiles(fileList) {
+  const lc = state.liveConsole;
+  const cap = getConsoleAttachCapability();
+  if (!cap.ok) {
+    toast(cap.reason, true);
+    return;
+  }
+  const files = Array.from(fileList || []).filter(Boolean);
+  if (!files.length) return;
+  lc.pendingAttachments = lc.pendingAttachments || [];
+  let totalBytes = lc.pendingAttachments.reduce(
+    (s, a) => s + (a.file?.size ?? a.uploadedRef?.size_bytes ?? 0),
+    0
+  );
+  for (const f of files) {
+    if (lc.pendingAttachments.length >= 5) {
+      toast('单次最多附带 5 个文件', true);
+      break;
+    }
+    if (f.size > 10 * 1024 * 1024) {
+      toast(`文件 ${f.name} 超过 10MB 限制`, true);
+      continue;
+    }
+    if (totalBytes + f.size > 20 * 1024 * 1024) {
+      toast('单次附件总大小不能超过 20MB', true);
+      break;
+    }
+    totalBytes += f.size;
+    const isImg = String(f.type || '').startsWith('image/');
+    const previewUrl = isImg ? URL.createObjectURL(f) : null;
+    lc.pendingAttachments.push({
+      id: makeKey('att'),
+      file: f,
+      uploadedRef: null,
+      isImg,
+      previewUrl,
+    });
+  }
+  renderConsoleComposerAttachments();
+}
+
+function renderConsoleComposerAttachments() {
+  const bar = document.getElementById('wc-composer-attachments');
+  if (!bar) return;
+  const lc = state.liveConsole;
+  const list = Array.isArray(lc.pendingAttachments) ? lc.pendingAttachments : [];
+  if (!lc.open || lc.channel === 'pty' || list.length === 0) {
+    bar.classList.add('hidden');
+    bar.innerHTML = '';
+    return;
+  }
+  bar.classList.remove('hidden');
+  bar.innerHTML =
+    `<span class="text-slate-500 font-semibold shrink-0">待发送附件 (${list.length}/5):</span>` +
+    list
+      .map((a, idx) => {
+        const name = a.file?.name || a.uploadedRef?.filename || 'attachment';
+        const sizeBytes = a.file?.size ?? a.uploadedRef?.size_bytes ?? 0;
+        const alreadyBadge = a.uploadedRef && !a.file
+          ? `<span class="text-[9.5px] px-1 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 shrink-0">已传</span>`
+          : '';
+        return `
+      <span class="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border border-slate-200 bg-slate-50 max-w-[240px]">
+        ${
+          a.previewUrl
+            ? `<img src="${esc(a.previewUrl)}" alt="${esc(name)}" class="w-6 h-6 rounded object-cover border border-slate-200 shrink-0" />`
+            : `<span class="shrink-0">${a.isImg ? '🖼' : '📄'}</span>`
+        }
+        <span class="truncate badge-mono text-slate-700" title="${esc(name)}">${esc(name)}</span>
+        ${alreadyBadge}
+        <span class="text-[10px] text-slate-400 shrink-0">${Math.max(1, Math.round(sizeBytes / 1024))}KB</span>
+        <button type="button" data-action="wc-remove-pending-att" data-idx="${idx}" class="text-rose-600 hover:text-rose-800 font-bold px-0.5 shrink-0" title="移除附件">×</button>
+      </span>
+    `;
+      })
+      .join('');
+}
+
 function drainQueuedAcpPromptIfReady() {
   const lc = state.liveConsole;
   if (!lc?.open || lc.channel !== 'acp' || lc._sendingTurn) return;
@@ -3525,21 +3670,25 @@ function drainQueuedAcpPromptIfReady() {
   if (deriveAcpExecutionStatus().isBusy) return;
   const wasUrgent = Boolean(lc._urgentInterrupting);
   const nextPrompt = lc.queuedPrompts.shift();
+  lc.selectedQueueIdx = Math.max(0, (lc.selectedQueueIdx || 0) - 1);
   lc._urgentInterrupting = false;
   if (nextPrompt) {
+    const norm = normalizeQueuedPromptItem(nextPrompt);
     setTimeout(
-      () => submitAcpWorkspaceTurn(nextPrompt, { fromQueue: true, urgent: wasUrgent }),
+      () => submitAcpWorkspaceTurn(norm.text, { fromQueue: true, urgent: wasUrgent, attachments: norm.attachments }),
       wasUrgent ? 80 : 120
     );
   }
 }
 
-async function sendUrgentAcpWorkspaceTurn(promptText, opts = {}) {
+async function sendUrgentAcpWorkspaceTurn(promptItem, opts = {}) {
   const lc = state.liveConsole;
   const wsId = lc.wsId;
-  const txt = String(promptText || '').trim();
+  const norm = normalizeQueuedPromptItem(promptItem);
+  const txt = norm.text.trim();
+  const atts = norm.attachments || [];
   if (!wsId) return;
-  if (!txt) {
+  if (!txt && atts.length === 0) {
     document.getElementById('wc-composer-input')?.focus();
     toast('请先输入要立即发送的紧急指令', true);
     return;
@@ -3569,14 +3718,15 @@ async function sendUrgentAcpWorkspaceTurn(promptText, opts = {}) {
 
   if (!st.isBusy) {
     spliceFromQueue();
-    await submitAcpWorkspaceTurn(txt);
+    await submitAcpWorkspaceTurn(txt, { attachments: atts });
     return;
   }
 
   lc.channel = 'acp';
   lc.queuedPrompts = lc.queuedPrompts || [];
   spliceFromQueue();
-  lc.queuedPrompts.unshift(txt);
+  lc.queuedPrompts.unshift(atts.length ? { text: txt, attachments: atts } : txt);
+  lc.selectedQueueIdx = 0;
   lc._urgentInterrupting = true;
   const seq = (lc._urgentSeq = (lc._urgentSeq || 0) + 1);
   lc.autoFollow = true;
@@ -3858,6 +4008,7 @@ function resolveWorkspaceFileLink(fileUrl, wsCtx) {
 
   if (
     relPath === '.taskflow/runtime_state.json' ||
+    relPath.startsWith('.taskflow/runtime/ssh/') ||
     relPath.startsWith('tmp/.taskflow-runtime/ssh/') ||
     relPath.split('/').some(seg => seg === '..' || seg === '.git')
   ) {
@@ -4093,6 +4244,9 @@ function ingestSessionUpdate(rec, opts = {}) {
     if (rec.timestamp) turn.startedAt = rec.timestamp;
     const parsedPrompt = splitAcpUserPrompt(extractAcpText(payload), payload?.injected_context);
     turn.userText = parsedPrompt.userText || turn.userText;
+    if (Array.isArray(payload?.attachments) && payload.attachments.length > 0) {
+      turn.attachments = payload.attachments;
+    }
     if (parsedPrompt.systemContext) {
       turn.systemContext = parsedPrompt.systemContext;
     }
@@ -5575,7 +5729,6 @@ function renderWorkspaceConsoleControls() {
   const prefixEl = document.getElementById('wc-composer-prefix');
   const inpEl = document.getElementById('wc-composer-input');
   const submitBtn = document.getElementById('wc-composer-submit');
-  const urgentBtn = document.getElementById('wc-composer-urgent-btn');
   const stopBtn = document.getElementById('wc-stop-turn-btn');
   if (lc.channel === 'pty') {
     if (prefixEl) {
@@ -5585,14 +5738,17 @@ function renderWorkspaceConsoleControls() {
     if (inpEl) {
       inpEl.disabled = !lc.interactive;
       inpEl.placeholder = lc.interactive
-        ? '输入文本按 Enter 发送至终端标准输入（Shift+Enter 换行）...'
+        ? '输入文本按 Enter 发送至终端标准输入（Shift+Enter 换行，↑/↓ 复用历史输入）...'
         : '当前无运行中的 PTY 终端，可点击上方「启动终端」或在「更多」中按需开启';
+    }
+    const attachBtn = document.getElementById('wc-composer-attach-btn');
+    if (attachBtn) {
+      attachBtn.classList.add('hidden');
     }
     if (submitBtn) {
       submitBtn.disabled = !lc.interactive;
       submitBtn.textContent = '发送';
     }
-    urgentBtn?.classList.add('hidden');
     stopBtn?.classList.add('hidden');
   } else {
     if (prefixEl) {
@@ -5601,31 +5757,38 @@ function renderWorkspaceConsoleControls() {
     }
     const st = deriveAcpExecutionStatus();
     const isMigrating = lc.wsStatus === 'MIGRATING';
-    const canUrgentSend = Boolean(
-      st.isBusy && !isMigrating && st.code !== 'busy_other_item' && lc.interactive
-    );
+    const attachCap = getConsoleAttachCapability();
+    const attachBtn = document.getElementById('wc-composer-attach-btn');
+    if (attachBtn) {
+      attachBtn.classList.remove('hidden');
+      attachBtn.disabled = !attachCap.ok || Boolean(lc._uploadingAttachments);
+      attachBtn.title = attachCap.ok
+        ? '附加图片或文件（也可直接粘贴截图或拖拽文件到输入框）'
+        : attachCap.reason;
+    }
     if (inpEl) {
       inpEl.disabled = isMigrating;
       inpEl.placeholder = isMigrating
         ? '工作区正在迁移中，请稍候...'
         : st.code === 'busy_other_session'
-          ? `工作区正在会话 ${st.runningSessionKey} 执行中，Enter 排队发送${canUrgentSend ? '，Ctrl/Cmd+Enter 立即插队发送' : ''}...`
+          ? `工作区正在会话 ${st.runningSessionKey} 执行中，Enter 加入提交队列（↑/↓ 复用历史输入）...`
           : st.isBusy
-            ? `${st.label}，Enter 排队发送${canUrgentSend ? '，Ctrl/Cmd+Enter 立即插队发送' : ''}...`
-            : `输入指令与 ${lc.agentProfile} 对话（会话 ${lc.sessionKey} · Enter 发送，Shift+Enter 换行）...`;
+            ? `${st.label}，Enter 加入提交队列，可在队列中选定项立即提交（↑/↓ 复用历史输入）...`
+            : `输入指令与 ${lc.agentProfile} 对话（会话 ${lc.sessionKey} · Enter 发送，Shift+Enter 换行，↑/↓ 复用历史输入）...`;
     }
     if (submitBtn) {
-      submitBtn.disabled = isMigrating;
-      submitBtn.textContent = st.isBusy ? '排队发送' : '发送';
-    }
-    if (urgentBtn) {
-      urgentBtn.classList.toggle('hidden', !canUrgentSend);
-      urgentBtn.disabled = Boolean(lc._sendingTurn);
-      urgentBtn.textContent = lc._urgentInterrupting ? '中断并发送中...' : '立即发送';
+      submitBtn.disabled = isMigrating || Boolean(lc._uploadingAttachments);
+      submitBtn.textContent = lc._uploadingAttachments
+        ? '上传附件中...'
+        : st.isBusy
+          ? '加入队列'
+          : '发送';
     }
     stopBtn?.classList.add('hidden');
   }
   renderAcpStatusIndicators();
+  renderConsolePromptQueueBar();
+  renderConsoleComposerAttachments();
 }
 
 function renderToolsPane() {
@@ -5733,11 +5896,24 @@ function renderAcpTurnCard(turn) {
       </details>
     `;
   })() : '';
-  const userHtml = cleanUserText ? `
+  const turnAtts = Array.isArray(turn.attachments) ? turn.attachments : [];
+  const userAttsHtml = turnAtts.length
+    ? `<div class="flex flex-wrap justify-end gap-1.5 mt-1">${turnAtts
+        .map(
+          a => `<button type="button" data-action="wc-open-turn-att" data-path="${esc(a.rel_path || '')}" class="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 text-[11px] max-w-[240px]" title="${esc(a.rel_path || a.filename || '')}">
+            <span>${String(a.mime_type || '').startsWith('image/') ? '🖼' : '📄'}</span>
+            <span class="truncate badge-mono">${esc(a.filename || '附件')}</span>
+            <span class="text-[10px] text-indigo-500 shrink-0">${Math.max(1, Math.round((a.size_bytes || 0) / 1024))}KB</span>
+          </button>`
+        )
+        .join('')}</div>`
+    : '';
+  const userHtml = cleanUserText || turnAtts.length ? `
     <div class="flex justify-end">
       <div class="max-w-[82%] space-y-1">
         <div class="text-right text-[10px] text-slate-400 badge-mono">我 · Turn #${turn.turnIndex} · ${esc(lc.sessionKey)} ${turn.timestamp ? `· ${formatTimeHtml(turn.timestamp)}` : ''}</div>
-        <div class="px-3.5 py-2.5 rounded-2xl rounded-tr-sm bg-indigo-600 text-white shadow-sm leading-relaxed whitespace-pre-wrap break-words">${esc(cleanUserText)}</div>
+        ${cleanUserText ? `<div class="px-3.5 py-2.5 rounded-2xl rounded-tr-sm bg-indigo-600 text-white shadow-sm leading-relaxed whitespace-pre-wrap break-words">${esc(cleanUserText)}</div>` : ''}
+        ${userAttsHtml}
         ${sysCtxHtml}
       </div>
     </div>
@@ -5863,6 +6039,140 @@ function renderAcpTurnCard(turn) {
   return userHtml + assistantHtml;
 }
 
+const CONSOLE_INPUT_HISTORY_STORAGE_KEY = 'taskflow_console_input_history_v1';
+const CONSOLE_INPUT_HISTORY_MAX = 100;
+
+function loadConsoleInputHistoryMap() {
+  try {
+    const raw = localStorage.getItem(CONSOLE_INPUT_HISTORY_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function getConsoleInputHistoryList(wsId) {
+  const map = loadConsoleInputHistoryMap();
+  const stored = Array.isArray(map[wsId || '_global']) ? map[wsId || '_global'].filter(s => typeof s === 'string' && s.trim()) : [];
+  if (stored.length > 0) return stored;
+  // Seed from current session's recorded user turns when local history is empty
+  const lc = state.liveConsole;
+  if (lc?.open && lc.wsId === wsId && lc.channel === 'acp') {
+    const bucket = lc.turnsBySession?.[lc.sessionKey];
+    if (bucket && Array.isArray(bucket.turnOrder)) {
+      const seeded = [];
+      for (const idx of bucket.turnOrder) {
+        const txt = String(bucket.turns?.[idx]?.userText || '').trim();
+        if (txt && seeded[seeded.length - 1] !== txt) {
+          seeded.push(txt);
+        }
+      }
+      if (seeded.length > 0) return seeded.slice(-CONSOLE_INPUT_HISTORY_MAX);
+    }
+  }
+  return [];
+}
+
+function recordConsoleInputHistory(wsId, text) {
+  const clean = String(text || '').trim();
+  if (!clean) return;
+  try {
+    const map = loadConsoleInputHistoryMap();
+    const key = wsId || '_global';
+    const list = Array.isArray(map[key]) ? map[key].filter(s => typeof s === 'string' && s.trim()) : [];
+    if (list[list.length - 1] !== clean) {
+      list.push(clean);
+    }
+    map[key] = list.slice(-CONSOLE_INPUT_HISTORY_MAX);
+    localStorage.setItem(CONSOLE_INPUT_HISTORY_STORAGE_KEY, JSON.stringify(map));
+  } catch (_) {}
+}
+
+function syncConsoleJumpBottomBtn() {
+  const lc = state.liveConsole;
+  const vp = document.getElementById('wc-primary-viewport');
+  const jumpBtn = document.getElementById('wc-jump-bottom-btn');
+  if (!vp || !jumpBtn) return;
+  if (!lc.open || lc.channel === 'idle') {
+    jumpBtn.classList.add('hidden');
+    lc.hasUnreadBelow = false;
+    return;
+  }
+  const dist = vp.scrollHeight - vp.scrollTop - vp.clientHeight;
+  const farFromBottom = dist > 64;
+  if (!farFromBottom) {
+    lc.hasUnreadBelow = false;
+  }
+  jumpBtn.classList.toggle('hidden', !farFromBottom);
+  jumpBtn.classList.toggle('has-unread', Boolean(farFromBottom && lc.hasUnreadBelow));
+  jumpBtn.textContent = lc.hasUnreadBelow ? '↓ 有新内容 · 跳转到最新' : '↓ 跳转到最新';
+}
+
+function renderConsolePromptQueueBar() {
+  const lc = state.liveConsole;
+  const bar = document.getElementById('wc-prompt-queue-bar');
+  if (!bar) return;
+  const q = Array.isArray(lc.queuedPrompts) ? lc.queuedPrompts : [];
+  if (!lc.open || lc.channel !== 'acp' || q.length === 0) {
+    bar.classList.add('hidden');
+    bar.innerHTML = '';
+    return;
+  }
+  if (typeof lc.selectedQueueIdx !== 'number' || lc.selectedQueueIdx < 0 || lc.selectedQueueIdx >= q.length) {
+    lc.selectedQueueIdx = 0;
+  }
+  const acpSt = deriveAcpExecutionStatus();
+  const canPromoteBase = Boolean(
+    lc.interactive && acpSt?.code !== 'migrating' && acpSt?.code !== 'busy_other_item'
+  );
+  const selIsUrgentHead = lc.selectedQueueIdx === 0 && Boolean(lc._urgentInterrupting);
+  const canPromoteSelected = canPromoteBase && !selIsUrgentHead && !lc._sendingTurn;
+
+  const rowsHtml = q.map((itemRaw, idx) => {
+    const isUrgentHead = idx === 0 && Boolean(lc._urgentInterrupting);
+    const isSelected = idx === lc.selectedQueueIdx;
+    const canPromoteRow = canPromoteBase && !isUrgentHead && !lc._sendingTurn;
+    const preview = formatQueuedPromptSummary(itemRaw);
+    const titleRaw = normalizeQueuedPromptItem(itemRaw).text || preview;
+    return `
+      <div data-action="wc-select-queue" data-idx="${idx}" class="flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer transition ${
+        isUrgentHead
+          ? 'border-rose-200 bg-rose-50 text-rose-900'
+          : isSelected
+            ? 'border-indigo-400 bg-white ring-1 ring-indigo-200 text-slate-900'
+            : 'border-indigo-100 bg-white/75 hover:bg-white text-slate-700'
+      }">
+        <input type="radio" name="wc-queue-sel" ${isSelected ? 'checked' : ''} tabindex="-1" class="accent-indigo-600 shrink-0 pointer-events-none" />
+        <span class="badge-mono text-[10px] font-bold shrink-0 ${isUrgentHead ? 'text-rose-700' : 'text-indigo-700'}">#${idx + 1}</span>
+        <span class="flex-1 min-w-0 truncate" title="${esc(titleRaw)}">${isUrgentHead ? '⚡ 正在中断当前轮并立即提交：' : ''}${esc(preview)}</span>
+        <div class="flex items-center gap-1.5 shrink-0">
+          ${canPromoteRow ? `<button type="button" data-action="wc-send-queued-now" data-idx="${idx}" class="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white font-semibold text-[10px]">立即提交</button>` : ''}
+          <button type="button" data-action="wc-edit-queue" data-idx="${idx}" class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-indigo-700 text-[10px]">编辑</button>
+          <button type="button" data-action="wc-cancel-queue" data-idx="${idx}" class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-rose-50 text-rose-600 text-[10px]">取消</button>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  bar.classList.remove('hidden');
+  bar.innerHTML = `
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div class="flex items-center gap-2 font-semibold text-indigo-950">
+        <span>⏳ 提交队列 (${q.length})</span>
+        <span class="text-[10px] font-normal text-indigo-700">当前轮完成后将按序自动提交，也可选中任意项立即提交</span>
+      </div>
+      <div class="flex items-center gap-1.5 shrink-0">
+        <button type="button" data-action="wc-send-selected-queue-now" ${canPromoteSelected ? '' : 'disabled'} class="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold text-[11px]">
+          ${selIsUrgentHead ? '中断并提交中...' : `⚡ 立即提交所选 (#${lc.selectedQueueIdx + 1})`}
+        </button>
+      </div>
+    </div>
+    <div class="max-h-32 overflow-y-auto space-y-1">${rowsHtml}</div>
+  `;
+}
+
 function renderConsoleOutput() {
   const lc = state.liveConsole;
   if (!lc.open) return;
@@ -5871,7 +6181,6 @@ function renderConsoleOutput() {
   renderConsoleBanner();
 
   const vp = document.getElementById('wc-primary-viewport');
-  const jumpBtn = document.getElementById('wc-jump-bottom-btn');
   if (vp) {
     lc._openThoughts = lc._openThoughts || {};
     vp.querySelectorAll('details[data-turn-thought]').forEach(d => {
@@ -5881,9 +6190,11 @@ function renderConsoleOutput() {
     vp.querySelectorAll('details[data-turn-sysctx]').forEach(d => {
       lc._openSysCtx[d.getAttribute('data-turn-sysctx')] = d.open;
     });
-    const wasNearBottom = vp.scrollHeight - vp.scrollTop - vp.clientHeight < 64;
+    const prevScrollHeight = vp.scrollHeight;
+    const prevScrollTop = vp.scrollTop;
+    const wasNearBottom = prevScrollHeight - prevScrollTop - vp.clientHeight < 64;
     if (lc.channel === 'pty') {
-      vp.className = 'console-screen flex-1 overflow-y-auto p-4 whitespace-pre-wrap break-words text-[12px]';
+      vp.className = 'console-screen flex-1 overflow-y-auto min-h-0 p-4 whitespace-pre-wrap break-words text-[12px]';
       const html = lc.chunks.map(c => {
         if (c.channel === 'SYSTEM_EVENT') return `<div class="text-amber-300 text-[11px] my-1">[系统] ${esc(c.text)}</div>`;
         if (c.channel === 'STDERR') return `<span class="text-rose-300">${renderAnsiHtml(c.text)}</span>`;
@@ -5892,26 +6203,33 @@ function renderConsoleOutput() {
       vp.innerHTML = html || '<span class="text-slate-500">等待托管终端输出...</span>';
       if (document.getElementById('wc-autoscroll')?.checked !== false && (lc.autoFollow !== false || wasNearBottom)) {
         vp.scrollTop = vp.scrollHeight;
+      } else {
+        vp.scrollTop = prevScrollTop;
+        if (vp.scrollHeight > prevScrollHeight + 4) lc.hasUnreadBelow = true;
       }
     } else if (lc.channel === 'acp') {
-      vp.className = 'flex-1 overflow-y-auto bg-slate-50/70 p-4 space-y-3 text-[12px]';
+      vp.className = 'flex-1 overflow-y-auto min-h-0 bg-slate-50/70 p-4 space-y-3 text-[12px]';
       const bucket = ensureSessionBucket(lc.sessionKey);
       const turnsHtml = bucket.turnOrder.map(idx => renderAcpTurnCard(bucket.turns[idx])).join('');
       const acpSt = (lc.queuedPrompts || []).length > 0 ? deriveAcpExecutionStatus() : null;
       const queuedHtml = (lc.queuedPrompts || []).map((q, idx) => {
         const isUrgentHead = idx === 0 && Boolean(lc._urgentInterrupting);
         const canPromoteNow =
-          !isUrgentHead && lc.interactive && acpSt?.code !== 'migrating' && acpSt?.code !== 'busy_other_item';
+          !isUrgentHead &&
+          !lc._sendingTurn &&
+          lc.interactive &&
+          acpSt?.code !== 'migrating' &&
+          acpSt?.code !== 'busy_other_item';
         return `
           <div class="flex justify-end">
             <div class="max-w-[80%] space-y-1">
               <div class="flex items-center justify-end gap-2 text-[10px] ${isUrgentHead ? 'text-rose-700 font-semibold' : 'text-amber-700'} badge-mono">
-                <span>${isUrgentHead ? '⚡ 紧急插队 · 正在中断当前轮并立即发送...' : `已排队待发 (#${idx + 1})`}</span>
-                ${canPromoteNow ? `<button type="button" data-action="wc-send-queued-now" data-idx="${idx}" class="text-rose-600 font-semibold hover:underline">立即发送</button>` : ''}
+                <span>${isUrgentHead ? '⚡ 紧急插队 · 正在中断当前轮并立即提交...' : `已进入提交队列 (#${idx + 1})`}</span>
+                ${canPromoteNow ? `<button type="button" data-action="wc-send-queued-now" data-idx="${idx}" class="text-rose-600 font-semibold hover:underline">立即提交</button>` : ''}
                 <button type="button" data-action="wc-edit-queue" data-idx="${idx}" class="text-indigo-700 hover:underline">编辑</button>
                 <button type="button" data-action="wc-cancel-queue" data-idx="${idx}" class="text-rose-600 hover:underline">取消</button>
               </div>
-              <div class="px-3.5 py-2 rounded-2xl rounded-tr-sm ${isUrgentHead ? 'bg-rose-50 border border-rose-200 text-rose-950' : 'bg-indigo-50 border border-indigo-200 text-indigo-950'} whitespace-pre-wrap break-words">${esc(q)}</div>
+              <div class="px-3.5 py-2 rounded-2xl rounded-tr-sm ${isUrgentHead ? 'bg-rose-50 border border-rose-200 text-rose-950' : 'bg-indigo-50 border border-indigo-200 text-indigo-950'} whitespace-pre-wrap break-words">${esc(formatQueuedPromptSummary(q))}</div>
             </div>
           </div>
         `;
@@ -5923,11 +6241,14 @@ function renderConsoleOutput() {
       `;
       if (lc.autoFollow !== false || wasNearBottom) {
         vp.scrollTop = vp.scrollHeight;
+      } else {
+        vp.scrollTop = prevScrollTop;
+        if (vp.scrollHeight > prevScrollHeight + 4) lc.hasUnreadBelow = true;
       }
     } else {
       const w = getConsoleWorkspace();
       const nodeId = w?.assigned_node_id || null;
-      vp.className = 'flex-1 overflow-y-auto bg-slate-50/60 p-6 flex items-center justify-center';
+      vp.className = 'flex-1 overflow-y-auto min-h-0 bg-slate-50/60 p-6 flex items-center justify-center';
       vp.innerHTML = `
         <div class="max-w-xl w-full bg-white rounded-2xl border border-slate-200 shadow-sm p-6 space-y-4 text-xs">
           <div>
@@ -5959,10 +6280,7 @@ function renderConsoleOutput() {
         </div>
       `;
     }
-    if (jumpBtn) {
-      const farFromBottom = vp.scrollHeight - vp.scrollTop - vp.clientHeight > 80;
-      jumpBtn.classList.toggle('hidden', !farFromBottom || lc.channel === 'idle');
-    }
+    syncConsoleJumpBottomBtn();
   }
 
   renderToolsPane();
@@ -6075,16 +6393,9 @@ function renderConsoleBanner() {
     truncBanner.className = `${baseCls} bg-amber-50 border-amber-200 text-amber-900`;
     truncBanner.textContent = `当前工作区状态为「${stLabel}」，暂无实时输出流；仍可直接在下方输入框发送指令重新激活。`;
     truncBanner.classList.remove('hidden');
-  } else if (lc.truncationMsg) {
-    truncBanner.className = `${baseCls} bg-amber-50 border-amber-200 text-amber-900`;
-    truncBanner.textContent = lc.truncationMsg;
-    truncBanner.classList.remove('hidden');
-  } else if (lc.oldestBufferedSeq > 1) {
-    truncBanner.className = `${baseCls} bg-amber-50 border-amber-200 text-amber-900`;
-    truncBanner.textContent = `历史日志已截断：仅保留自 seq #${lc.oldestBufferedSeq} 起的近期缓冲（2MB 环形缓冲窗口）`;
-    truncBanner.classList.remove('hidden');
   } else {
     truncBanner.className = `hidden ${baseCls} bg-amber-50 border-amber-200 text-amber-900`;
+    truncBanner.textContent = '';
   }
 }
 
@@ -6818,9 +7129,6 @@ async function connectConsoleSse(isRetry = false) {
       try {
         const data = JSON.parse(ev.data);
         if (data?.message) {
-          if (data.message.includes('truncated') || data.message.includes('截断')) {
-            state.liveConsole.truncationMsg = data.message;
-          }
           appendConsoleChunk({
             seq: data.seq || (state.liveConsole.lastSeq + 1),
             workspace_id: wsId,
@@ -6862,6 +7170,7 @@ async function loadSessionHistoryIntoConsole(wsId, sessionKey) {
 }
 
 async function openLiveConsole(wsId, opts = {}) {
+  clearConsolePendingAttachments();
   closeWsDetail();
   closeContextDrawer();
   closeHostDrawer();
@@ -6896,6 +7205,8 @@ async function openLiveConsole(wsId, opts = {}) {
     _expandedExecTurns: {},
     turnStreaming: false,
     _sendingTurn: false,
+    _uploadingAttachments: false,
+    _jumpingBottomUntil: 0,
     _turnSubmittedAt: null,
     _localTurnEndedAt: null,
     _idleResyncTimer: null,
@@ -6910,6 +7221,11 @@ async function openLiveConsole(wsId, opts = {}) {
     lastEventKind: '',
     statusTickTimer: null,
     queuedPrompts: [],
+    selectedQueueIdx: 0,
+    pendingAttachments: [],
+    hasUnreadBelow: false,
+    inputHistoryIdx: -1,
+    inputHistoryDraft: '',
     pendingInteraction: ws?.pending_interaction || null,
     chunks: [],
     rawEvents: [],
@@ -7050,6 +7366,7 @@ async function openLiveConsole(wsId, opts = {}) {
 }
 
 function closeLiveConsole() {
+  clearConsolePendingAttachments();
   disconnectConsoleSse();
   stopAcpStatusTicker();
   state.liveConsole.open = false;
@@ -7103,16 +7420,18 @@ function refreshConsoleDetailAsync(wsId) {
 async function submitAcpWorkspaceTurn(promptText, opts = {}) {
   const lc = state.liveConsole;
   const txt = String(promptText || '').trim();
-  if (!lc.wsId || !txt) return;
+  const attachments = Array.isArray(opts.attachments) ? opts.attachments : [];
+  if (!lc.wsId || (!txt && attachments.length === 0)) return;
 
+  const queueEntry = attachments.length ? { text: txt, attachments } : txt;
   const preStatus = deriveAcpExecutionStatus();
   if (preStatus.isBusy) {
     lc.queuedPrompts = lc.queuedPrompts || [];
     if (opts.urgent || opts.fromQueue) {
-      lc.queuedPrompts.unshift(txt);
+      lc.queuedPrompts.unshift(queueEntry);
       if (opts.urgent) lc._urgentInterrupting = true;
     } else {
-      lc.queuedPrompts.push(txt);
+      lc.queuedPrompts.push(queueEntry);
     }
     renderConsoleOutput();
     if (!opts.fromQueue) {
@@ -7146,6 +7465,7 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
   if (lastTurn && lastTurn.optimisticFailed) {
     nextLocalTurn = lastIdx;
     lastTurn.userText = txt;
+    lastTurn.attachments = attachments;
     lastTurn.thoughtText = '';
     lastTurn.assistantText = '';
     lastTurn.planEntries = [];
@@ -7164,6 +7484,7 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
       bucket.turns[nextLocalTurn] = {
         turnIndex: nextLocalTurn,
         userText: txt,
+        attachments,
         thoughtText: '',
         assistantText: '',
         planEntries: [],
@@ -7193,6 +7514,7 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
       model: selectedModel,
       thought_level: selectedThoughtLevel,
       idempotency_key: makeKey('turn'),
+      attachments,
     });
     lc._sendingTurn = false;
     if (state.liveConsole.wsId !== wsId) return;
@@ -7232,10 +7554,10 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
       lc.turnStreaming = true;
       lc.queuedPrompts = lc.queuedPrompts || [];
       if (opts.urgent || opts.fromQueue) {
-        lc.queuedPrompts.unshift(txt);
+        lc.queuedPrompts.unshift(queueEntry);
         if (opts.urgent) lc._urgentInterrupting = true;
       } else {
-        lc.queuedPrompts.push(txt);
+        lc.queuedPrompts.push(queueEntry);
         toast('当前工作区已有执行中的 ACP 任务，已自动加入排队队列');
       }
       renderConsoleOutput();
@@ -9379,55 +9701,128 @@ document.getElementById('wc-pty-size')?.addEventListener('change', async e => {
 (() => {
   const inp = document.getElementById('wc-composer-input');
   const form = document.getElementById('wc-composer-form');
-  const urgentBtn = document.getElementById('wc-composer-urgent-btn');
   const resizeTa = () => {
     if (!inp) return;
     inp.style.height = 'auto';
     inp.style.height = `${Math.min(140, Math.max(38, inp.scrollHeight))}px`;
   };
-  const takeComposerPrompt = () => {
-    const txt = String(inp?.value || '');
-    if (!txt.trim()) return '';
-    if (inp) {
-      inp.value = '';
-      resizeTa();
-    }
-    state.liveConsole.autoFollow = true;
-    return txt;
-  };
-  inp?.addEventListener('input', resizeTa);
+  inp?.addEventListener('input', () => {
+    state.liveConsole.inputHistoryIdx = -1;
+    resizeTa();
+  });
   inp?.addEventListener('keydown', e => {
     if (e.isComposing || e.keyCode === 229) return;
-    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && state.liveConsole.channel !== 'pty') {
-      e.preventDefault();
-      const txt = takeComposerPrompt();
-      if (txt) {
-        sendUrgentAcpWorkspaceTurn(txt);
-      } else {
-        inp?.focus();
-        toast('请先输入要立即发送的紧急指令', true);
+    if (e.key === 'ArrowUp' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const val = String(inp.value || '');
+      const selStart = inp.selectionStart ?? 0;
+      const selEnd = inp.selectionEnd ?? 0;
+      const onFirstLine = selStart === selEnd && !val.slice(0, selStart).includes('\n');
+      if (onFirstLine) {
+        const hist = getConsoleInputHistoryList(state.liveConsole.wsId);
+        if (hist.length > 0) {
+          e.preventDefault();
+          const lc = state.liveConsole;
+          if (lc.inputHistoryIdx < 0) {
+            lc.inputHistoryDraft = val;
+            lc.inputHistoryIdx = hist.length - 1;
+          } else if (lc.inputHistoryIdx > 0) {
+            lc.inputHistoryIdx -= 1;
+          }
+          inp.value = hist[lc.inputHistoryIdx] || '';
+          resizeTa();
+          inp.setSelectionRange(0, 0);
+          return;
+        }
       }
-      return;
+    }
+    if (e.key === 'ArrowDown' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const lc = state.liveConsole;
+      if (lc.inputHistoryIdx >= 0) {
+        const val = String(inp.value || '');
+        const selStart = inp.selectionStart ?? 0;
+        const selEnd = inp.selectionEnd ?? 0;
+        const onLastLine = selStart === selEnd && !val.slice(selEnd).includes('\n');
+        if (onLastLine) {
+          const hist = getConsoleInputHistoryList(lc.wsId);
+          e.preventDefault();
+          if (lc.inputHistoryIdx + 1 < hist.length) {
+            lc.inputHistoryIdx += 1;
+            inp.value = hist[lc.inputHistoryIdx] || '';
+          } else {
+            lc.inputHistoryIdx = -1;
+            inp.value = lc.inputHistoryDraft || '';
+            lc.inputHistoryDraft = '';
+          }
+          resizeTa();
+          const endPos = inp.value.length;
+          inp.setSelectionRange(endPos, endPos);
+          return;
+        }
+      }
     }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       form?.requestSubmit();
     }
   });
-  urgentBtn?.addEventListener('click', async () => {
-    if (state.liveConsole.channel === 'pty') return;
-    const txt = takeComposerPrompt();
-    if (!txt) {
-      inp?.focus();
-      toast('请先输入要立即发送的紧急指令', true);
+  const attachBtn = document.getElementById('wc-composer-attach-btn');
+  const fileInp = document.getElementById('wc-composer-file-input');
+  attachBtn?.addEventListener('click', () => {
+    const cap = getConsoleAttachCapability();
+    if (!cap.ok) {
+      toast(cap.reason, true);
       return;
     }
-    await sendUrgentAcpWorkspaceTurn(txt);
+    fileInp?.click();
+  });
+  fileInp?.addEventListener('change', e => {
+    addConsolePendingFiles(e.target.files);
+    e.target.value = '';
+  });
+  inp?.addEventListener('paste', e => {
+    if (state.liveConsole.channel === 'pty') return;
+    const items = Array.from(e.clipboardData?.items || []);
+    const pastedFiles = [];
+    for (const it of items) {
+      if (it.kind === 'file') {
+        const f = it.getAsFile();
+        if (f) pastedFiles.push(f);
+      }
+    }
+    if (pastedFiles.length > 0) {
+      e.preventDefault();
+      addConsolePendingFiles(pastedFiles);
+    }
+  });
+  form?.addEventListener('dragover', e => {
+    if (state.liveConsole.channel === 'pty') return;
+    if (Array.from(e.dataTransfer?.types || []).includes('Files')) {
+      e.preventDefault();
+      form.classList.add('ring-2', 'ring-indigo-400', 'bg-indigo-50/40');
+    }
+  });
+  form?.addEventListener('dragleave', () => {
+    form.classList.remove('ring-2', 'ring-indigo-400', 'bg-indigo-50/40');
+  });
+  form?.addEventListener('drop', e => {
+    form.classList.remove('ring-2', 'ring-indigo-400', 'bg-indigo-50/40');
+    if (state.liveConsole.channel === 'pty') return;
+    const files = Array.from(e.dataTransfer?.files || []);
+    if (files.length > 0) {
+      e.preventDefault();
+      addConsolePendingFiles(files);
+    }
   });
   form?.addEventListener('submit', async e => {
     e.preventDefault();
+    if (state.liveConsole._uploadingAttachments) return;
+    const submitWsId = state.liveConsole.wsId;
+    if (!submitWsId) return;
     const txt = inp?.value ?? '';
-    if (!txt.trim() && state.liveConsole.channel !== 'pty') return;
+    const pendingAtts = Array.isArray(state.liveConsole.pendingAttachments)
+      ? [...state.liveConsole.pendingAttachments]
+      : [];
+    if (!txt.trim() && pendingAtts.length === 0 && state.liveConsole.channel !== 'pty') return;
     if (state.liveConsole.channel === 'pty') {
       if (!ensureLiveConsoleInteractive()) return;
       if (!state.liveConsole.activeItemId) {
@@ -9442,6 +9837,11 @@ document.getElementById('wc-pty-size')?.addEventListener('change', async e => {
           append_newline: true,
           close_stdin_eof: false,
         });
+        if (txt.trim()) {
+          recordConsoleInputHistory(submitWsId, txt);
+        }
+        state.liveConsole.inputHistoryIdx = -1;
+        state.liveConsole.inputHistoryDraft = '';
         if (inp) {
           inp.value = '';
           resizeTa();
@@ -9451,12 +9851,50 @@ document.getElementById('wc-pty-size')?.addEventListener('change', async e => {
       }
       return;
     }
+    let uploadedRefs = pendingAtts.filter(a => a.uploadedRef && !a.file).map(a => a.uploadedRef);
+    const toUpload = pendingAtts.filter(a => a.file);
+    if (toUpload.length > 0) {
+      state.liveConsole._uploadingAttachments = true;
+      renderWorkspaceConsoleControls();
+      try {
+        const fd = new FormData();
+        toUpload.forEach(a => fd.append('files', a.file, a.file.name || 'attachment'));
+        const up = await api.uploadWorkspaceChatAttachments(submitWsId, fd);
+        const freshRefs = Array.isArray(up?.attachments) ? up.attachments : [];
+        uploadedRefs = [...uploadedRefs, ...freshRefs];
+      } catch (err) {
+        const msg = String(err?.message || '');
+        if (/not bound|unbound|offline|node/i.test(msg)) {
+          toast('工作区尚未绑定在线节点，请先发送首条文本指令拉起节点后再附带图片/文件', true);
+        } else {
+          toast(`上传对话附件失败: ${msg}`, true);
+        }
+        return;
+      } finally {
+        state.liveConsole._uploadingAttachments = false;
+        if (state.liveConsole.open && state.liveConsole.wsId === submitWsId) {
+          renderWorkspaceConsoleControls();
+        }
+      }
+      if (!state.liveConsole.open || state.liveConsole.wsId !== submitWsId) {
+        return;
+      }
+    }
+    if (pendingAtts.length > 0) {
+      clearConsolePendingAttachments();
+    }
+    if (txt.trim()) {
+      recordConsoleInputHistory(submitWsId, txt);
+    }
+    state.liveConsole.inputHistoryIdx = -1;
+    state.liveConsole.inputHistoryDraft = '';
     if (inp) {
       inp.value = '';
       resizeTa();
     }
     state.liveConsole.autoFollow = true;
-    await submitAcpWorkspaceTurn(txt);
+    state.liveConsole.hasUnreadBelow = false;
+    await submitAcpWorkspaceTurn(txt, { attachments: uploadedRefs });
   });
 
   const vp = document.getElementById('wc-primary-viewport');
@@ -9464,13 +9902,31 @@ document.getElementById('wc-pty-size')?.addEventListener('change', async e => {
   vp?.addEventListener('scroll', () => {
     if (!state.liveConsole.open || state.liveConsole.channel === 'idle') return;
     const dist = vp.scrollHeight - vp.scrollTop - vp.clientHeight;
-    state.liveConsole.autoFollow = dist < 48;
-    jumpBtn?.classList.toggle('hidden', dist < 80);
+    if (dist < 48) {
+      state.liveConsole.autoFollow = true;
+      state.liveConsole._jumpingBottomUntil = 0;
+    } else if (Date.now() >= (state.liveConsole._jumpingBottomUntil || 0)) {
+      state.liveConsole.autoFollow = false;
+    }
+    syncConsoleJumpBottomBtn();
   }, { passive: true });
+  if (vp && typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(() => {
+      if (state.liveConsole.open && state.liveConsole.channel !== 'idle') {
+        if (state.liveConsole.autoFollow) {
+          vp.scrollTop = vp.scrollHeight;
+        }
+        syncConsoleJumpBottomBtn();
+      }
+    });
+    ro.observe(vp);
+  }
   jumpBtn?.addEventListener('click', () => {
     state.liveConsole.autoFollow = true;
-    if (vp) vp.scrollTo({ top: vp.scrollHeight, behavior: 'smooth' });
+    state.liveConsole.hasUnreadBelow = false;
+    state.liveConsole._jumpingBottomUntil = Date.now() + 700;
     jumpBtn.classList.add('hidden');
+    if (vp) vp.scrollTo({ top: vp.scrollHeight, behavior: 'smooth' });
   });
 })();
 
@@ -9797,6 +10253,19 @@ document.addEventListener('click', async e => {
       state.liveConsole._expandedExecTurns = state.liveConsole._expandedExecTurns || {};
       state.liveConsole._expandedExecTurns[turnNum] = !state.liveConsole._expandedExecTurns[turnNum];
       renderConsoleOutput();
+    } else if (action === 'wc-select-queue') {
+      const idx = Number(btn.dataset.idx);
+      const q = state.liveConsole.queuedPrompts || [];
+      if (idx >= 0 && idx < q.length) {
+        state.liveConsole.selectedQueueIdx = idx;
+        renderConsolePromptQueueBar();
+      }
+    } else if (action === 'wc-send-selected-queue-now') {
+      const q = state.liveConsole.queuedPrompts || [];
+      const idx = Math.min(Math.max(0, Number(state.liveConsole.selectedQueueIdx || 0)), q.length - 1);
+      if (idx >= 0 && idx < q.length) {
+        await sendUrgentAcpWorkspaceTurn(q[idx], { fromQueueIdx: idx });
+      }
     } else if (action === 'wc-send-queued-now') {
       const idx = Number(btn.dataset.idx);
       const q = state.liveConsole.queuedPrompts || [];
@@ -9812,12 +10281,45 @@ document.addEventListener('click', async e => {
           state.liveConsole._urgentInterrupting = false;
           state.liveConsole._urgentSeq = (state.liveConsole._urgentSeq || 0) + 1;
         }
+        state.liveConsole.selectedQueueIdx = Math.min(state.liveConsole.selectedQueueIdx || 0, Math.max(0, q.length - 1));
         const inp = document.getElementById('wc-composer-input');
+        const normItem = normalizeQueuedPromptItem(item);
+        clearConsolePendingAttachments();
+        if (Array.isArray(normItem.attachments) && normItem.attachments.length > 0) {
+          state.liveConsole.pendingAttachments = normItem.attachments.map(ref => ({
+            id: makeKey('att'),
+            file: null,
+            uploadedRef: ref,
+            isImg: String(ref.mime_type || '').startsWith('image/'),
+            previewUrl: null,
+          }));
+        }
         if (inp) {
-          inp.value = item;
+          inp.value = normItem.text;
+          inp.dispatchEvent(new Event('input'));
           inp.focus();
         }
         renderConsoleOutput();
+      }
+    } else if (action === 'wc-remove-pending-att') {
+      const idx = Number(btn.dataset.idx);
+      const list = state.liveConsole.pendingAttachments || [];
+      if (idx >= 0 && idx < list.length) {
+        const [rm] = list.splice(idx, 1);
+        if (rm?.previewUrl) {
+          try { URL.revokeObjectURL(rm.previewUrl); } catch (_) {}
+        }
+        renderConsoleComposerAttachments();
+      }
+    } else if (action === 'wc-open-turn-att') {
+      const p = btn.dataset.path;
+      const wsId = state.liveConsole.wsId;
+      if (p && wsId) {
+        if (state.liveConsole.fullscreen) {
+          state.liveConsole.fullscreen = false;
+          syncWorkspaceConsoleHeaderMeta();
+        }
+        await openWorkspaceFilesView(wsId, { scope: 'workspace', path: p });
       }
     } else if (action === 'wc-cancel-queue') {
       const idx = Number(btn.dataset.idx);
@@ -9828,6 +10330,7 @@ document.addEventListener('click', async e => {
           state.liveConsole._urgentInterrupting = false;
           state.liveConsole._urgentSeq = (state.liveConsole._urgentSeq || 0) + 1;
         }
+        state.liveConsole.selectedQueueIdx = Math.min(state.liveConsole.selectedQueueIdx || 0, Math.max(0, q.length - 1));
         renderConsoleOutput();
       }
     } else if (action === 'open-files') {
@@ -11019,6 +11522,7 @@ function feRenderStatusBanners(w, treeResp) {
           ? `<button type="button" data-git-toggle-dirty="${esc(expKey)}" class="px-2.5 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-50 text-amber-900 font-semibold">${expanded ? '收起未提交' : `未提交清单 (${wsRepo.dirty_count})`}</button>`
           : '') +
         `<button type="button" data-git-refresh-ws="${esc(w.workspace_id)}" data-git-scope="workspace" ${!canRefreshRemote || gsLoading ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-indigo-300 bg-white hover:bg-indigo-100 text-indigo-800 font-semibold disabled:opacity-40">${gsLoading ? '核对中...' : '检查远端'}</button>` +
+        `<button type="button" id="fe-clean-tmp-btn" ${canLive ? '' : 'disabled'} title="清理节点本地 $TASKFLOW_TMP_DIR 临时文件" class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-rose-50 hover:text-rose-700 hover:border-rose-300 text-slate-700 font-semibold disabled:opacity-40">🧹 清理 tmp/</button>` +
         `</div>` +
         (expanded ? renderGitDirtySamplePanel(wsRepo) : '');
     }
@@ -11076,6 +11580,7 @@ function feRenderStatusBanners(w, treeResp) {
           ? `<button type="button" data-git-toggle-dirty="${esc(expKey)}" class="px-2.5 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-50 text-amber-900 font-semibold">${expanded ? '收起未提交' : `未提交清单 (${fallbackDataRepo.dirty_count})`}</button>`
           : '') +
         `<button type="button" data-git-refresh-ws="${esc(w.workspace_id)}" data-git-scope="data" ${!canRefreshRemote || gsLoading ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-cyan-300 bg-white hover:bg-cyan-100 text-cyan-900 font-semibold disabled:opacity-40">${gsLoading ? '核对中...' : '检查远端'}</button>` +
+        `<button type="button" id="fe-data-refresh-btn" ${canLive ? '' : 'disabled'} title="拉取远端最新提交（仅工作树干净且可 fast-forward 时自动更新）" class="px-2.5 py-1 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-50 text-emerald-800 font-semibold disabled:opacity-40 shrink-0">↓ 拉取刷新</button>` +
         `<button type="button" id="fe-data-push-btn" ${canLive ? '' : 'disabled'} class="px-3 py-1 rounded-lg bg-cyan-700 text-white font-semibold hover:bg-cyan-800 disabled:opacity-40 shrink-0">立即推送远端</button>` +
         `</div>` +
         (expanded ? renderGitDirtySamplePanel(fallbackDataRepo) : '');
@@ -12370,6 +12875,69 @@ document.addEventListener('click', async e => {
     if (feState.wsId) openMigrateDialog(feState.wsId);
     return;
   }
+  if (e.target.id === 'fe-data-refresh-btn') {
+    const wsId = feState.wsId;
+    if (!wsId) return;
+    const btn = e.target;
+    if (btn.disabled) return;
+    btn.disabled = true;
+    try {
+      const res = await api.refreshWorkspaceDataRepo(wsId);
+      const shaShort = (res.head_commit_sha || '').slice(0, 8);
+      if (res.status === 'FAST_FORWARDED') {
+        toast(`已拉取更新数据目录分支 ${res.data_repo_branch} (${shaShort})`);
+      } else if (res.status === 'ALREADY_UP_TO_DATE') {
+        toast(`数据目录分支 ${res.data_repo_branch} (${shaShort}) 已是最新`);
+      } else {
+        toast(res.message || `已跳过拉取 (${res.status})`, true);
+      }
+      await refreshData();
+      if (feState.wsId === wsId) {
+        await loadWorkspaceFilesTree({ preservePath: true });
+        await loadWorkspaceGitStatus(wsId, { refreshRemote: false, scope: 'all', silent: true });
+      }
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      btn.disabled = false;
+      if (feState.wsId === wsId) {
+        renderWorkspaceFilesView();
+      }
+    }
+    return;
+  }
+  if (e.target.id === 'fe-clean-tmp-btn') {
+    const wsId = feState.wsId;
+    if (!wsId) return;
+    const btn = e.target;
+    if (btn.disabled) return;
+    btn.disabled = true;
+    try {
+      const stats = await api.getWorkspaceTmpStats(wsId);
+      if (feState.wsId !== wsId) return;
+      const kb = (stats.total_bytes / 1024).toFixed(1);
+      if (stats.file_count === 0 && stats.dir_count === 0) {
+        toast('临时目录 tmp/ 当前为空，无需清理');
+        return;
+      }
+      if (!confirm(`确认清空工作区临时目录 tmp/？\n共 ${stats.file_count} 个文件、${stats.dir_count} 个目录，占用约 ${kb} KB。\n（不影响工作目录 Git 与数据目录）`)) {
+        return;
+      }
+      const res = await api.cleanWorkspaceTmp(wsId);
+      toast(`已清理 tmp/：删除 ${res.removed_files} 个文件、${res.removed_dirs} 个目录，释放 ${(res.freed_bytes / 1024).toFixed(1)} KB`);
+      if (feState.wsId === wsId) {
+        await loadWorkspaceFilesTree({ preservePath: true });
+      }
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      btn.disabled = false;
+      if (feState.wsId === wsId) {
+        renderWorkspaceFilesView();
+      }
+    }
+    return;
+  }
   if (e.target.id === 'fe-data-push-btn') {
     try {
       const btn = e.target;
@@ -12804,6 +13372,7 @@ document.addEventListener('keydown', e => {
   }
   const modalOrder = [
     'draft-att-preview-modal',
+    'draft-reroute-modal',
     'draft-cleanup-modal',
     'draft-followup-modal',
     'draft-complete-modal',

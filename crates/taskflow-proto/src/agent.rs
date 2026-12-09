@@ -287,6 +287,67 @@ pub struct PushDataRepoResponse {
     pub dirty_count: u32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefreshDataRepoRequest {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub work_dir: Option<String>,
+    #[serde(default)]
+    pub epoch: i64,
+    #[serde(default)]
+    pub instance_token: String,
+    pub process_data_store: ProcessDataStoreConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefreshDataRepoResponse {
+    pub workspace_id: String,
+    pub data_repo_branch: String,
+    pub head_commit_sha: String,
+    pub updated: bool,
+    /// One of: `FAST_FORWARDED`, `ALREADY_UP_TO_DATE`, `DIRTY_SKIPPED`, `DIVERGED_SKIPPED`, `REMOTE_BRANCH_MISSING`.
+    pub status: String,
+    #[serde(default)]
+    pub message: Option<String>,
+    pub dirty_count: u32,
+    #[serde(default)]
+    pub ahead_count: u32,
+    #[serde(default)]
+    pub behind_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceTmpStatsResponse {
+    pub workspace_id: String,
+    pub file_count: u64,
+    pub dir_count: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CleanWorkspaceTmpResponse {
+    pub workspace_id: String,
+    pub removed_files: u64,
+    pub removed_dirs: u64,
+    pub freed_bytes: u64,
+    pub remaining_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentUploadChatAttachmentItem {
+    pub filename: String,
+    pub mime_type: String,
+    pub content_base64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentUploadChatAttachmentsRequest {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub work_dir: Option<String>,
+    pub files: Vec<AgentUploadChatAttachmentItem>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AgentWorkspaceGitStatusRequest {
     pub workspace_id: String,

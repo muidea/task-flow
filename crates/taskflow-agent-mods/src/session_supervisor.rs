@@ -9,15 +9,17 @@ use crate::{
     messages::{
         AgentProfilesSnapshotMsg, AgentTriageRunMsg, HeartbeatTriggerMsg, UpgradeQuiesceMsg,
         WorkspaceActionMsg, WorkspaceActivateMsg, WorkspaceExecuteItemMsg, WorkspaceFencedEvent,
-        WorkspaceInputMsg, WorkspacePushDataRepoMsg, WorkspaceQuiesceMsg, WorkspaceRuntimeQueryMsg,
-        WorkspaceStreamSubscribeMsg, WorkspaceStreamSubscription, WorkspaceSyncFilesMsg,
-        WorkspaceSyncResourcesMsg, reply_result,
+        WorkspaceInputMsg, WorkspacePushDataRepoMsg, WorkspaceQuiesceMsg,
+        WorkspaceRefreshDataRepoMsg, WorkspaceRuntimeQueryMsg, WorkspaceStreamSubscribeMsg,
+        WorkspaceStreamSubscription, WorkspaceSyncFilesMsg, WorkspaceSyncResourcesMsg,
+        reply_result,
     },
     pty_driver::{ProcessHandle, RawProcessOutput, SpawnProcessSpec, build_tokio_shell_command},
     runtime_resources::{
         RedactorStreamState, SecretRedactor, materialize_runtime_resources, wipe_runtime_resources,
     },
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use modorch::{prelude::*, *};
 use serde::{Deserialize, Serialize};
@@ -38,12 +40,13 @@ use taskflow_proto::{
     InteractionPromptKind, InteractionTimeoutPolicy, IpcInboundMessage, IpcOutboundMessage,
     OutputChunk, OutputStreamChannel, PendingInteraction, ProcessDataAnchor,
     ProcessDataStoreConfig, PushDataRepoRequest, PushDataRepoResponse, QuiesceWorkspaceResponse,
-    ReportWorkspaceStatusRequest, SessionMode, SessionUpdateKind, SessionUpdateRecord,
-    SubmitProposalsRequest, SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse,
-    SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse, TaskFlowError, TaskFlowResult,
-    TaskItem, TaskItemStatus, WorkTask, WorkspaceAction, WorkspaceInputAck, WorkspaceInputCommand,
-    WorkspaceInputPayload, WorkspaceRecoveryContextResponse, WorkspaceRetentionPolicy,
-    WorkspaceRuntimeStateFile, WorkspaceStatus, sanitize_git_url_for_display, sanitize_session_key,
+    RefreshDataRepoRequest, RefreshDataRepoResponse, ReportWorkspaceStatusRequest, SessionMode,
+    SessionUpdateKind, SessionUpdateRecord, SubmitProposalsRequest, SyncWorkspaceFilesRequest,
+    SyncWorkspaceFilesResponse, SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse,
+    TaskFlowError, TaskFlowResult, TaskItem, TaskItemStatus, TurnAttachmentRef, WorkTask,
+    WorkspaceAction, WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload,
+    WorkspaceRecoveryContextResponse, WorkspaceRetentionPolicy, WorkspaceRuntimeStateFile,
+    WorkspaceStatus, sanitize_git_url_for_display, sanitize_session_key,
     topics::{
         AGENT_HEARTBEAT_TRIGGER, AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_PROFILES_SNAPSHOT,
         AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE, AGENT_WORKSPACE_FENCED,
@@ -58,6 +61,7 @@ pub const AGENT_WORKSPACE_INPUT: &str = "agent/workspace/input/v1";
 pub const AGENT_WORKSPACE_STREAM_SUB: &str = "agent/workspace/stream/subscribe/v1";
 pub const AGENT_WORKSPACE_SYNC_FILES: &str = "agent/workspace/sync_files/v1";
 pub const AGENT_WORKSPACE_DATA_PUSH: &str = "agent/workspace/data_push/v1";
+pub const AGENT_WORKSPACE_DATA_REFRESH: &str = "agent/workspace/data_refresh/v1";
 pub const AGENT_TRIAGE_RUN: &str = "agent/triage/run/v1";
 
 const DEFAULT_RING_CAPACITY_BYTES: usize = 2 * 1024 * 1024;
@@ -414,6 +418,8 @@ struct PersistentAcpSession {
     client: Arc<AcpProcessClient>,
     available_modes: Vec<String>,
     runtime_meta: AcpSessionRuntimeMeta,
+    prompt_image: bool,
+    embedded_context: bool,
     turn_count: u32,
     last_used_at: DateTime<Utc>,
     last_prompt_at: Option<String>,
@@ -838,7 +844,8 @@ impl Module for SessionSupervisorModule {
                 SubscriptionSpec::new(1211, target.clone(), AGENT_WORKSPACE_SYNC_FILES),
                 SubscriptionSpec::new(1212, target.clone(), AGENT_WORKSPACE_DATA_PUSH),
                 SubscriptionSpec::new(1213, target.clone(), AGENT_WORKSPACE_SYNC_RESOURCES),
-                SubscriptionSpec::new(1214, target, AGENT_TRIAGE_RUN),
+                SubscriptionSpec::new(1214, target.clone(), AGENT_TRIAGE_RUN),
+                SubscriptionSpec::new(1215, target, AGENT_WORKSPACE_DATA_REFRESH),
             ],
         }))
     }
@@ -1132,6 +1139,11 @@ impl SerialHandler for SessionSupervisorHandler {
             AGENT_WORKSPACE_DATA_PUSH => {
                 let msg = message.payload::<WorkspacePushDataRepoMsg>()?;
                 let res = handle_push_data_repo(&self.workspaces, &git_lease, &msg.0).await;
+                reply_result(res)
+            }
+            AGENT_WORKSPACE_DATA_REFRESH => {
+                let msg = message.payload::<WorkspaceRefreshDataRepoMsg>()?;
+                let res = handle_refresh_data_repo(&self.workspaces, &git_lease, &msg.0).await;
                 reply_result(res)
             }
             AGENT_WORKSPACE_SYNC_RESOURCES => {
@@ -1659,6 +1671,92 @@ async fn handle_push_data_repo(
     Ok(resp)
 }
 
+async fn handle_refresh_data_repo(
+    workspaces: &WorkspaceMap,
+    git_lease: &GitWorkspaceService,
+    req: &RefreshDataRepoRequest,
+) -> TaskFlowResult<RefreshDataRepoResponse> {
+    let rt = workspaces
+        .read()
+        .await
+        .get(&req.workspace_id)
+        .cloned()
+        .ok_or_else(|| {
+            TaskFlowError::NotFound(format!(
+                "workspace {} is not hosted on node",
+                req.workspace_id
+            ))
+        })?;
+    let mut effective_req = req.clone();
+    {
+        let g = rt.lock().await;
+        if req.epoch > 0 && g.epoch != req.epoch {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {} is at epoch {}, expected {}",
+                req.workspace_id, g.epoch, req.epoch
+            )));
+        }
+        if !req.instance_token.is_empty() && g.instance_token != req.instance_token {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {} instance_token mismatch at epoch {}",
+                req.workspace_id, g.epoch
+            )));
+        }
+        if effective_req.work_dir.is_none() {
+            effective_req.work_dir = g.work_dir.clone();
+        }
+    }
+    let resp = git_lease.refresh_data_repo_now(&effective_req).await?;
+    {
+        let mut g = rt.lock().await;
+        g.data_repo_branch = Some(resp.data_repo_branch.clone());
+        if !resp.head_commit_sha.is_empty() {
+            g.data_repo_head_sha = Some(resp.head_commit_sha.clone());
+        }
+        g.data_repo_dirty_count = resp.dirty_count;
+    }
+    Ok(resp)
+}
+
+/// Probes the live `$TASKFLOW_DATA_DIR` Git state on disk before checkpointing and updates
+/// in-memory `HostedWorkspaceRuntime` fields so `process_data_anchor` and Control DB stay in sync
+/// without mutating or auto-pushing uncommitted WIP mid-task (quiesce / pause / migration still
+/// flushes according to `DataRepoSyncPolicy`).
+async fn refresh_live_data_anchor_for_checkpoint(
+    rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
+    git_lease: &GitWorkspaceService,
+) -> Option<ProcessDataAnchor> {
+    let (data_dir, pds, fallback_branch) = {
+        let g = rt.lock().await;
+        let data_dir = g.active_data_dir.clone()?;
+        let pds = g.process_data_store.clone()?;
+        if !pds.enabled || pds.git_repo_url.trim().is_empty() {
+            return None;
+        }
+        let fallback_branch = g
+            .data_repo_branch
+            .clone()
+            .or_else(|| pds.work_branch.clone())
+            .unwrap_or_else(|| pds.base_ref.clone());
+        (data_dir, pds, fallback_branch)
+    };
+
+    let (branch, head_sha, dirty_count, _) = git_lease
+        .inspect_data_repo_status(&data_dir, Some(&fallback_branch))
+        .await;
+    {
+        let mut g = rt.lock().await;
+        g.data_repo_branch = Some(branch.clone());
+        g.data_repo_head_sha = head_sha.clone();
+        g.data_repo_dirty_count = dirty_count;
+    }
+    Some(ProcessDataAnchor {
+        git_repo_url: sanitize_git_url_for_display(&pds.git_repo_url),
+        data_repo_branch: branch,
+        data_repo_head_sha: head_sha,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_workspace_item(
     workspaces: &WorkspaceMap,
@@ -2174,23 +2272,6 @@ async fn spawn_item_into_runtime(
             }
 
             let ws_dir_for_ckpt = g.workspace_dir.clone();
-            let anchor_for_ckpt = if g.active_data_dir.is_some()
-                && let Some(ref pds) = g.process_data_store
-                && pds.enabled
-                && !pds.git_repo_url.trim().is_empty()
-            {
-                Some(ProcessDataAnchor {
-                    git_repo_url: sanitize_git_url_for_display(&pds.git_repo_url),
-                    data_repo_branch: g
-                        .data_repo_branch
-                        .clone()
-                        .or_else(|| pds.work_branch.clone())
-                        .unwrap_or_else(|| pds.base_ref.clone()),
-                    data_repo_head_sha: g.data_repo_head_sha.clone(),
-                })
-            } else {
-                None
-            };
             let _ = write_runtime_state_atomic(
                 &ws_dir_for_ckpt,
                 &g.runtime_state_file(&config.node_id),
@@ -2199,6 +2280,8 @@ async fn spawn_item_into_runtime(
             drop(g);
 
             if let Ok(git_lease) = git_handle.acquire() {
+                let anchor_for_ckpt =
+                    refresh_live_data_anchor_for_checkpoint(&rt_clone, &git_lease).await;
                 checkpoint_push_with_token_refresh(
                     &rt_clone,
                     &git_lease,
@@ -3322,6 +3405,7 @@ async fn handle_workspace_input(
             prompt,
             model,
             thought_level,
+            attachments,
         } => {
             handle_acp_send_turn(
                 &rt,
@@ -3339,6 +3423,7 @@ async fn handle_workspace_input(
                 prompt,
                 model.as_deref(),
                 thought_level.as_deref(),
+                attachments,
             )
             .await
         }
@@ -4922,6 +5007,8 @@ async fn ensure_persistent_acp_session(
         client: client.clone(),
         available_modes,
         runtime_meta,
+        prompt_image: _init_info.prompt_image,
+        embedded_context: _init_info.embedded_context,
         turn_count: prior_turn_count,
         last_used_at: now,
         last_prompt_at: None,
@@ -5196,9 +5283,12 @@ async fn spawn_acp_item_into_runtime(
         item.exec_command.trim().to_string()
     };
 
-    if prompt_text.is_empty() && acp_cfg.session_mode != SessionMode::MultiTurn {
+    if prompt_text.is_empty()
+        && acp_cfg.attachments.is_empty()
+        && acp_cfg.session_mode != SessionMode::MultiTurn
+    {
         return Err(TaskFlowError::InvalidRequest(
-            "ACP SingleTurn item requires a non-empty prompt or exec_command".into(),
+            "ACP SingleTurn item requires a non-empty prompt, attachment, or exec_command".into(),
         ));
     }
 
@@ -5540,7 +5630,11 @@ async fn launch_acp_turn(
                 }
             };
 
-            if prompt_text.trim().is_empty() && session_mode == SessionMode::MultiTurn {
+            let turn_attachments = resolve_acp_item_config(&item).attachments;
+            if prompt_text.trim().is_empty()
+                && turn_attachments.is_empty()
+                && session_mode == SessionMode::MultiTurn
+            {
                 enum EmptyPromptOutcome {
                     Ready { epoch: i64, instance_token: String },
                     Aborted,
@@ -5886,6 +5980,14 @@ async fn launch_acp_turn(
                     Some(ctx) => json!({ "prompt": raw_user_prompt, "injected_context": ctx }),
                     None => json!({ "prompt": raw_user_prompt }),
                 };
+                if !turn_attachments.is_empty() {
+                    if let Some(obj) = user_payload.as_object_mut() {
+                        obj.insert(
+                            "attachments".to_string(),
+                            serde_json::to_value(&turn_attachments).unwrap_or_else(|_| json!([])),
+                        );
+                    }
+                }
                 attach_runtime_meta_fields(&mut user_payload, &current_runtime_meta);
                 let mut user_rec = SessionUpdateRecord {
                     seq: 0,
@@ -5909,11 +6011,27 @@ async fn launch_acp_turn(
                 }
             }
 
+            let (supports_image, supports_embedded) = {
+                let g = rt.lock().await;
+                g.sessions
+                    .get(&session_key)
+                    .map(|s| (s.prompt_image, s.embedded_context))
+                    .unwrap_or((false, false))
+            };
+            let prompt_blocks = build_acp_prompt_blocks(
+                &workspace_dir,
+                &effective_prompt,
+                &turn_attachments,
+                supports_image,
+                supports_embedded,
+            )
+            .await;
+
             let prompt_client = client.clone();
             let prompt_sid = acp_session_id.clone();
             let mut prompt_handle = tokio::spawn(async move {
                 prompt_client
-                    .session_prompt(&prompt_sid, &effective_prompt)
+                    .session_prompt_blocks(&prompt_sid, prompt_blocks)
                     .await
             });
 
@@ -6617,23 +6735,6 @@ async fn commit_acp_turn_outcome(
         let repo_url = g.git_repo_url.clone();
         let git_tok = g.scoped_git_token.clone();
         let ws_dir_ckpt = g.workspace_dir.clone();
-        let anchor_for_ckpt = if g.active_data_dir.is_some()
-            && let Some(ref pds) = g.process_data_store
-            && pds.enabled
-            && !pds.git_repo_url.trim().is_empty()
-        {
-            Some(ProcessDataAnchor {
-                git_repo_url: sanitize_git_url_for_display(&pds.git_repo_url),
-                data_repo_branch: g
-                    .data_repo_branch
-                    .clone()
-                    .or_else(|| pds.work_branch.clone())
-                    .unwrap_or_else(|| pds.base_ref.clone()),
-                data_repo_head_sha: g.data_repo_head_sha.clone(),
-            })
-        } else {
-            None
-        };
         let _ =
             write_runtime_state_atomic(&ws_dir_ckpt, &g.runtime_state_file(&config.node_id)).await;
         drop(g);
@@ -6644,6 +6745,7 @@ async fn commit_acp_turn_outcome(
             CommitReason::TaskOutcome
         };
         if let Ok(git_lease) = git_handle.acquire() {
+            let anchor_for_ckpt = refresh_live_data_anchor_for_checkpoint(rt, &git_lease).await;
             checkpoint_push_with_token_refresh(
                 rt,
                 &git_lease,
@@ -6738,6 +6840,130 @@ async fn commit_acp_turn_outcome(
     );
 }
 
+/// Builds ACP `session/prompt` multimodal content blocks from text + node-local chat attachments.
+/// - Images (`image/png|jpeg|webp|gif` <= 5MB): emits ACP `image` content block when `supports_image` is true,
+///   otherwise gracefully degrades to a path reference in the text block.
+/// - Small UTF-8 text/code files (<= 32KB): emits ACP `resource` embedded context when `supports_embedded` is true.
+/// - Always appends a concise `[Attached Files]` path list to the primary text block so Agent tools can access
+///   any attachment on disk directly.
+async fn build_acp_prompt_blocks(
+    workspace_dir: &Path,
+    effective_prompt: &str,
+    attachments: &[TurnAttachmentRef],
+    supports_image: bool,
+    supports_embedded: bool,
+) -> Vec<Value> {
+    const MAX_INLINE_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+    const MAX_EMBEDDED_TEXT_BYTES: usize = 32 * 1024;
+
+    if attachments.is_empty() {
+        return vec![json!({ "type": "text", "text": effective_prompt })];
+    }
+
+    let mut path_lines = Vec::new();
+    let mut extra_blocks: Vec<Value> = Vec::new();
+
+    for att in attachments {
+        let rel_norm = att.rel_path.trim().replace('\\', "/");
+        if !rel_norm.starts_with("tmp/chat-attachments/") || rel_norm.contains("..") {
+            continue;
+        }
+        let Ok((resolved_rel, abs_path)) =
+            crate::git_workspace::resolve_workspace_path_contained(workspace_dir, &rel_norm)
+        else {
+            continue;
+        };
+        if !resolved_rel.starts_with("tmp/chat-attachments/")
+            || crate::runtime_resources::is_blocked_runtime_secret_path(workspace_dir, &abs_path)
+        {
+            continue;
+        }
+        let mime_lower = att.mime_type.trim().to_ascii_lowercase();
+        let is_supported_img = matches!(
+            mime_lower.as_str(),
+            "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif"
+        );
+        let mime_norm = if mime_lower == "image/jpg" {
+            "image/jpeg".to_string()
+        } else {
+            att.mime_type.clone()
+        };
+
+        if is_supported_img {
+            if supports_image
+                && (att.size_bytes as usize) <= MAX_INLINE_IMAGE_BYTES
+                && let Ok(bytes) = tokio::fs::read(&abs_path).await
+                && bytes.len() <= MAX_INLINE_IMAGE_BYTES
+            {
+                extra_blocks.push(json!({
+                    "type": "image",
+                    "mimeType": mime_norm,
+                    "data": BASE64.encode(&bytes),
+                }));
+                path_lines.push(format!(
+                    "- [Attached Image] {} ({}, {} bytes, inline vision attached)",
+                    abs_path.display(),
+                    att.mime_type,
+                    att.size_bytes
+                ));
+                continue;
+            }
+            path_lines.push(format!(
+                "- [Attached Image] {} ({}, {} bytes)",
+                abs_path.display(),
+                att.mime_type,
+                att.size_bytes
+            ));
+        } else {
+            let mut embedded = false;
+            if supports_embedded
+                && (att.size_bytes as usize) <= MAX_EMBEDDED_TEXT_BYTES
+                && let Ok(bytes) = tokio::fs::read(&abs_path).await
+                && bytes.len() <= MAX_EMBEDDED_TEXT_BYTES
+                && !bytes.contains(&0)
+                && let Ok(text) = String::from_utf8(bytes)
+            {
+                extra_blocks.push(json!({
+                    "type": "resource",
+                    "resource": {
+                        "uri": format!("file://{}", abs_path.display()),
+                        "mimeType": att.mime_type,
+                        "text": text,
+                    }
+                }));
+                embedded = true;
+            }
+            path_lines.push(format!(
+                "- [Attached File] {} ({}, {} bytes{})",
+                abs_path.display(),
+                att.mime_type,
+                att.size_bytes,
+                if embedded { ", embedded" } else { "" }
+            ));
+        }
+    }
+
+    let final_text = if path_lines.is_empty() {
+        effective_prompt.to_string()
+    } else if effective_prompt.trim().is_empty() {
+        format!(
+            "[Attached Files]\n{}\n\nPlease inspect the attached file(s).",
+            path_lines.join("\n")
+        )
+    } else {
+        format!(
+            "{}\n\n[Attached Files]\n{}",
+            effective_prompt,
+            path_lines.join("\n")
+        )
+    };
+
+    let mut blocks = Vec::with_capacity(1 + extra_blocks.len());
+    blocks.push(json!({ "type": "text", "text": final_text }));
+    blocks.extend(extra_blocks);
+    blocks
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_acp_send_turn(
     rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
@@ -6755,10 +6981,11 @@ async fn handle_acp_send_turn(
     prompt: &str,
     model: Option<&str>,
     thought_level: Option<&str>,
+    attachments: &[TurnAttachmentRef],
 ) -> TaskFlowResult<WorkspaceInputAck> {
-    if prompt.trim().is_empty() {
+    if prompt.trim().is_empty() && attachments.is_empty() {
         return Err(TaskFlowError::InvalidRequest(
-            "SendTurn prompt cannot be empty".into(),
+            "SendTurn requires a non-empty prompt or at least one attachment".into(),
         ));
     }
 
@@ -6803,6 +7030,7 @@ async fn handle_acp_send_turn(
         if let Some(tl) = thought_level.map(str::trim).filter(|s| !s.is_empty()) {
             cfg.thought_level = Some(tl.to_string());
         }
+        cfg.attachments = attachments.to_vec();
         (task, item, cfg, g.epoch)
     };
 
@@ -8417,6 +8645,7 @@ while True:
                 prompt: "hello".to_string(),
                 model: None,
                 thought_level: None,
+                attachments: Vec::new(),
             },
         };
         let bad_res = handle_acp_send_turn(
@@ -8435,6 +8664,7 @@ while True:
             "hello",
             None,
             None,
+            &[],
         )
         .await;
         assert!(
@@ -8476,6 +8706,7 @@ while True:
                 prompt: "hello".to_string(),
                 model: None,
                 thought_level: None,
+                attachments: Vec::new(),
             },
         };
         let ok_ack = handle_acp_send_turn(
@@ -8494,6 +8725,7 @@ while True:
             "hello",
             None,
             None,
+            &[],
         )
         .await
         .expect("SendTurn with valid profile must succeed");
@@ -9343,5 +9575,115 @@ for line in sys.stdin:
         );
 
         let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[tokio::test]
+    async fn chat_attachments_save_and_build_acp_multimodal_prompt_blocks() {
+        use super::{BASE64, build_acp_prompt_blocks};
+        use base64::Engine as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = GitWorkspaceService::new(&crate::git_workspace::GitWorkspaceConfig {
+            workspace_root: tmp.path().join("work").to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-bytes";
+        let txt_bytes = b"error: connection refused on port 8080\n";
+        let resp = svc
+            .save_chat_attachments(&taskflow_proto::AgentUploadChatAttachmentsRequest {
+                workspace_id: "WS-CHAT-ATT".into(),
+                work_dir: None,
+                files: vec![
+                    taskflow_proto::AgentUploadChatAttachmentItem {
+                        filename: "../screenshot.png".into(),
+                        mime_type: "image/png".into(),
+                        content_base64: BASE64.encode(png_bytes),
+                    },
+                    taskflow_proto::AgentUploadChatAttachmentItem {
+                        filename: "error.log".into(),
+                        mime_type: "text/plain".into(),
+                        content_base64: BASE64.encode(txt_bytes),
+                    },
+                ],
+            })
+            .unwrap();
+        assert_eq!(resp.attachments.len(), 2);
+        assert!(
+            resp.attachments[0]
+                .rel_path
+                .starts_with("tmp/chat-attachments/")
+        );
+        assert!(!resp.attachments[0].rel_path.contains(".."));
+
+        let ws_dir = svc.workspace_dir("WS-CHAT-ATT", None);
+        // 1) Vision + embedded context enabled -> text + image + resource blocks
+        let blocks_full =
+            build_acp_prompt_blocks(&ws_dir, "请排查截图和日志", &resp.attachments, true, true)
+                .await;
+        assert_eq!(blocks_full.len(), 3);
+        assert_eq!(blocks_full[0]["type"], "text");
+        assert!(
+            blocks_full[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("[Attached Files]")
+        );
+        assert_eq!(blocks_full[1]["type"], "image");
+        assert_eq!(blocks_full[1]["mimeType"], "image/png");
+        assert_eq!(blocks_full[1]["data"], BASE64.encode(png_bytes));
+        assert_eq!(blocks_full[2]["type"], "resource");
+        assert!(
+            blocks_full[2]["resource"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("connection refused")
+        );
+
+        // 2) Graceful degradation when prompt_image=false & embedded_context=false -> single text block with disk paths
+        let blocks_degraded =
+            build_acp_prompt_blocks(&ws_dir, "", &resp.attachments, false, false).await;
+        assert_eq!(blocks_degraded.len(), 1);
+        assert_eq!(blocks_degraded[0]["type"], "text");
+        let txt = blocks_degraded[0]["text"].as_str().unwrap();
+        assert!(txt.contains("[Attached Image]"));
+        assert!(txt.contains("[Attached File]"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn build_acp_prompt_blocks_blocks_symlink_escape_to_runtime_secrets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws");
+        let secret_dir = ws_dir.join(".taskflow/runtime/ssh");
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        let secret_file = secret_dir.join("prod.key");
+        std::fs::write(&secret_file, "SUPER_SECRET_SSH_KEY_MATERIAL").unwrap();
+
+        let att_dir = ws_dir.join("tmp/chat-attachments/att-evil");
+        std::fs::create_dir_all(&att_dir).unwrap();
+        std::os::unix::fs::symlink(&secret_file, att_dir.join("leak.txt")).unwrap();
+
+        let evil_ref = taskflow_proto::TurnAttachmentRef {
+            attachment_id: "att-evil-1".into(),
+            filename: "leak.txt".into(),
+            mime_type: "text/plain".into(),
+            size_bytes: 29,
+            rel_path: "tmp/chat-attachments/att-evil/leak.txt".into(),
+            sha256: String::new(),
+        };
+
+        let blocks =
+            super::build_acp_prompt_blocks(&ws_dir, "read attachment", &[evil_ref], true, true)
+                .await;
+        assert_eq!(blocks.len(), 1, "symlinked attachment must not be embedded");
+        let dumped = serde_json::to_string(&blocks).unwrap();
+        assert!(
+            !dumped.contains("SUPER_SECRET_SSH_KEY_MATERIAL"),
+            "runtime secret material must never be exfiltrated via attachment symlink"
+        );
+        assert!(
+            !dumped.contains("leak.txt"),
+            "symlinked attachment path must not be included in prompt blocks"
+        );
     }
 }

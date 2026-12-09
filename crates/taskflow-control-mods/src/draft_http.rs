@@ -4,9 +4,11 @@ use crate::{
         AppHttpError, HttpState, check_admin_auth, commit_and_maybe_dispatch_workspace_files,
         notify_task_item_created_preferring, submit_workspace_turn_inner,
     },
-    draft_triage::{execute_draft_triage, test_triage_settings},
+    draft_triage::{execute_draft_triage, run_l1_rules_triage, test_triage_settings},
     hosting_proxy::{HOSTING_PROXY_INPUT, ProxyInputMsg},
-    messages::{WorkspaceDispatchNextMsg, WorkspaceSchedulableEvent, decode_reply},
+    messages::{
+        TaskItemActionMsg, WorkspaceDispatchNextMsg, WorkspaceSchedulableEvent, decode_reply,
+    },
     state_ledger::CONTROL_WORKSPACES_DISPATCH_NEXT,
 };
 use axum::{
@@ -35,17 +37,19 @@ use taskflow_proto::{
     CreateDraftIngestTokenResponse, CreateDraftRequest, CreateTaskItemRequest,
     CreateWorkTaskRequest, DispatchDraftRequest, DispatchDraftResponse, DraftAttachment,
     DraftBatchAction, DraftCleanupPreviewResponse, DraftCleanupRequest, DraftCleanupResponse,
-    DraftCleanupSettings, DraftDispatchMode, DraftDomain, DraftEntry, DraftKind, DraftListQuery,
-    DraftListResponse, DraftSource, DraftStatus, DraftTriageSettings, ExecutionDriverMode,
-    FollowupDraftRequest, FollowupDraftResponse, GitRepoSource, IngestDraftRequest,
-    IngestDraftResponse, MergeDraftsRequest, NodeHealthStatus, PatchDraftIngestTokenRequest,
-    PatchDraftRequest, PatchTaskItemRequest, ReopenDraftRequest, RetriageDraftRequest, SessionMode,
-    SubmitWorkspaceTurnRequest, TaskFlowError, TaskFlowResult, TaskItemAction, TaskItemStatus,
+    DraftCleanupSettings, DraftDispatchAudit, DraftDispatchMode, DraftDomain, DraftEntry,
+    DraftKind, DraftListQuery, DraftListResponse, DraftSource, DraftStatus, DraftTriageSettings,
+    ExecutionDriverMode, FollowupDraftRequest, FollowupDraftResponse, GitRepoSource,
+    IngestDraftRequest, IngestDraftResponse, MergeDraftsRequest, NodeHealthStatus,
+    PatchDraftIngestTokenRequest, PatchDraftRequest, PatchTaskItemRequest, RematchDraftsMode,
+    RematchDraftsRequest, RematchDraftsResponse, ReopenDraftRequest, RerouteDraftRequest,
+    RerouteDraftResponse, RetriageDraftRequest, SessionMode, SubmitWorkspaceTurnRequest,
+    TaskFlowError, TaskFlowResult, TaskItemAction, TaskItemActionRequest, TaskItemStatus,
     TaskPriority, TestDraftTriageSettingsResponse, TriggerDraftResponse,
     UpdateDraftCleanupSettingsRequest, UpdateDraftTriageSettingsRequest, UpdateRole,
-    WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceStatus,
-    build_content_disposition_attachment, sanitize_attachment_filename,
-    topics::WORKSPACE_SCHEDULABLE,
+    WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceListQuery,
+    WorkspaceStatus, build_content_disposition_attachment, sanitize_attachment_filename,
+    topics::{CONTROL_ITEMS_ACTION, WORKSPACE_SCHEDULABLE},
 };
 use taskflow_storage::{
     AttachmentHandoverUpdate, CreateDraftRecord, DraftDispatchRecord, MAX_DRAFT_ATTACHMENTS_COUNT,
@@ -90,6 +94,7 @@ pub(crate) fn draft_routes() -> Router<HttpState> {
         )
         .route("/api/v1/drafts/merge", post(merge_drafts))
         .route("/api/v1/drafts/batch", post(batch_draft_action))
+        .route("/api/v1/drafts/rematch", post(rematch_drafts))
         .route(
             "/api/v1/drafts/cleanup/preview",
             post(preview_cleanup_drafts),
@@ -105,6 +110,7 @@ pub(crate) fn draft_routes() -> Router<HttpState> {
         )
         .route("/api/v1/drafts/{draft_id}/triage", post(retriage_draft))
         .route("/api/v1/drafts/{draft_id}/dispatch", post(dispatch_draft))
+        .route("/api/v1/drafts/{draft_id}/reroute", post(reroute_draft))
         .route("/api/v1/drafts/{draft_id}/trigger", post(trigger_draft))
         .route("/api/v1/drafts/{draft_id}/followup", post(followup_draft))
         .route("/api/v1/drafts/{draft_id}/complete", post(complete_draft))
@@ -215,16 +221,16 @@ impl Drop for IngestInflightGuard {
 }
 
 #[derive(Debug, Default)]
-struct ParsedMultipartForm {
-    fields: HashMap<String, String>,
-    files: Vec<MultipartFilePart>,
+pub(crate) struct ParsedMultipartForm {
+    pub(crate) fields: HashMap<String, String>,
+    pub(crate) files: Vec<MultipartFilePart>,
 }
 
 #[derive(Debug, Clone)]
-struct MultipartFilePart {
-    filename: String,
-    content_type: String,
-    data: Vec<u8>,
+pub(crate) struct MultipartFilePart {
+    pub(crate) filename: String,
+    pub(crate) content_type: String,
+    pub(crate) data: Vec<u8>,
 }
 
 fn find_subslice(hay: &[u8], needle: &[u8], start: usize) -> Option<usize> {
@@ -395,7 +401,7 @@ fn find_valid_boundary(
 }
 
 /// Pure-Rust RFC 7578 `multipart/form-data` parser requiring zero extra crate dependencies.
-fn parse_multipart_form_data(
+pub(crate) fn parse_multipart_form_data(
     content_type: &str,
     body: &[u8],
 ) -> TaskFlowResult<ParsedMultipartForm> {
@@ -912,7 +918,7 @@ async fn create_draft(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/json");
 
-    let (record, files, auto_triage, workspace_hint) = if ct
+    let (record, files, auto_triage, async_triage, workspace_hint) = if ct
         .to_ascii_lowercase()
         .starts_with("multipart/form-data")
     {
@@ -968,6 +974,12 @@ async fn create_draft(
             .map(|v| v.trim() != "false" && v.trim() != "0")
             .or(req_meta.auto_triage)
             .unwrap_or(true);
+        let async_triage = form
+            .fields
+            .get("async_triage")
+            .map(|v| v.trim() != "false" && v.trim() != "0")
+            .or(req_meta.async_triage)
+            .unwrap_or(true);
         let hint = form.fields.get("workspace_hint").cloned();
 
         if raw_content.trim().is_empty() && form.files.is_empty() {
@@ -993,7 +1005,7 @@ async fn create_draft(
             priority,
             initial_locked_fields: None,
         };
-        (rec, form.files, auto_triage, hint)
+        (rec, form.files, auto_triage, async_triage, hint)
     } else {
         let req: CreateDraftRequest = serde_json::from_slice(&body)
             .map_err(|e| TaskFlowError::InvalidRequest(format!("invalid JSON body: {e}")))?;
@@ -1013,7 +1025,13 @@ async fn create_draft(
             priority: req.priority,
             initial_locked_fields: None,
         };
-        (rec, Vec::new(), req.auto_triage.unwrap_or(true), None)
+        (
+            rec,
+            Vec::new(),
+            req.auto_triage.unwrap_or(true),
+            req.async_triage.unwrap_or(true),
+            None,
+        )
     };
 
     validate_raw_content_bounds(&record.raw_content)?;
@@ -1032,15 +1050,22 @@ async fn create_draft(
         created = lease.get_draft(&created.draft_id).await?;
     }
     if auto_triage {
-        created = execute_draft_triage(
-            &lease,
-            &s.int_http,
-            &s.cluster_token,
-            &created.draft_id,
-            workspace_hint.as_deref(),
-            false,
-        )
-        .await?;
+        if async_triage {
+            s.triage_coord
+                .enqueue(created.draft_id.clone(), workspace_hint, false);
+        } else {
+            created = execute_draft_triage(
+                &lease,
+                &s.int_http,
+                &s.cluster_token,
+                &created.draft_id,
+                workspace_hint.as_deref(),
+                false,
+            )
+            .await?;
+        }
+    } else {
+        created = lease.mark_draft_triage_idle(&created.draft_id).await?;
     }
     Ok((StatusCode::CREATED, Json(created)))
 }
@@ -1053,6 +1078,8 @@ async fn patch_draft(
 ) -> Result<Json<DraftEntry>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
     let archiving = req.status == Some(DraftStatus::Archived);
+    let trigger_retriage = req.retriage.unwrap_or(false);
+    let async_triage = req.async_triage.unwrap_or(true);
     let lease = s
         .repo_handle
         .acquire()
@@ -1062,7 +1089,7 @@ async fn patch_draft(
     } else {
         None
     };
-    let updated = lease.patch_draft(&draft_id, req).await?;
+    let mut updated = lease.patch_draft(&draft_id, req).await?;
     if archiving
         && let Some(d) = prev.as_ref()
         && d.dispatched_session_key
@@ -1070,6 +1097,27 @@ async fn patch_draft(
             .is_some_and(|sk| sk.trim().starts_with("draft-"))
     {
         reclaim_draft_subsession_best_effort(&s, &lease, d, "archive").await;
+    }
+    if trigger_retriage
+        && matches!(
+            updated.status,
+            DraftStatus::Captured | DraftStatus::Triaged | DraftStatus::Kept
+        )
+    {
+        if async_triage {
+            updated = lease.set_draft_triage_pending(&draft_id).await?;
+            s.triage_coord.enqueue(draft_id, None, false);
+        } else {
+            updated = execute_draft_triage(
+                &lease,
+                &s.int_http,
+                &s.cluster_token,
+                &draft_id,
+                None,
+                false,
+            )
+            .await?;
+        }
     }
     Ok(Json(updated))
 }
@@ -1096,20 +1144,28 @@ async fn retriage_draft(
     req_opt: Option<Json<RetriageDraftRequest>>,
 ) -> Result<Json<DraftEntry>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
-    let force_overwrite = req_opt.map(|r| r.force_overwrite).unwrap_or(false);
+    let req = req_opt.map(|r| r.0).unwrap_or_default();
+    let force_overwrite = req.force_overwrite;
+    let async_triage = req.async_triage.unwrap_or(true);
     let lease = s
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    let updated = execute_draft_triage(
-        &lease,
-        &s.int_http,
-        &s.cluster_token,
-        &draft_id,
-        None,
-        force_overwrite,
-    )
-    .await?;
+    let updated = if async_triage {
+        let pending = lease.set_draft_triage_pending(&draft_id).await?;
+        s.triage_coord.enqueue(draft_id, None, force_overwrite);
+        pending
+    } else {
+        execute_draft_triage(
+            &lease,
+            &s.int_http,
+            &s.cluster_token,
+            &draft_id,
+            None,
+            force_overwrite,
+        )
+        .await?
+    };
     Ok(Json(updated))
 }
 
@@ -1303,15 +1359,21 @@ async fn merge_drafts(
         }
     };
     if req.auto_triage.unwrap_or(true) {
-        merged = execute_draft_triage(
-            &lease,
-            &s.int_http,
-            &s.cluster_token,
-            &merged.draft_id,
-            None,
-            false,
-        )
-        .await?;
+        if req.async_triage.unwrap_or(true) {
+            s.triage_coord.enqueue(merged.draft_id.clone(), None, false);
+        } else {
+            merged = execute_draft_triage(
+                &lease,
+                &s.int_http,
+                &s.cluster_token,
+                &merged.draft_id,
+                None,
+                false,
+            )
+            .await?;
+        }
+    } else {
+        merged = lease.mark_draft_triage_idle(&merged.draft_id).await?;
     }
     Ok((StatusCode::CREATED, Json(merged)))
 }
@@ -1325,12 +1387,20 @@ async fn dispatch_draft(
     check_admin_auth(&s, &headers)?;
     let _dispatch_guard =
         DispatchDraftGuard::acquire(s.dispatching_drafts.clone(), &draft_id).await?;
+    let resp = dispatch_draft_inner(&s, &draft_id, req).await?;
+    Ok(Json(resp))
+}
 
+async fn dispatch_draft_inner(
+    s: &HttpState,
+    draft_id: &str,
+    req: DispatchDraftRequest,
+) -> Result<DispatchDraftResponse, AppHttpError> {
     let lease = s
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    let draft = lease.get_draft(&draft_id).await?;
+    let draft = lease.get_draft(draft_id).await?;
     if matches!(
         draft.status,
         DraftStatus::Dispatched | DraftStatus::Merged | DraftStatus::Completed
@@ -1345,33 +1415,33 @@ async fn dispatch_draft(
     if req.mode == DraftDispatchMode::KeepNote {
         let updated = lease
             .patch_draft(
-                &draft_id,
+                draft_id,
                 PatchDraftRequest {
                     status: Some(DraftStatus::Kept),
                     ..Default::default()
                 },
             )
             .await?;
-        return Ok(Json(DispatchDraftResponse {
+        return Ok(DispatchDraftResponse {
             draft: updated,
             created_task_id: None,
             created_item_id: None,
             handover_dir: None,
             handover_commit_sha: None,
             node_sync_state: "KEPT_NOTE".to_string(),
-        }));
+        });
     }
 
     let ws_id = req.workspace_id.trim();
     if req.mode == DraftDispatchMode::NewWorkspacePrefill && ws_id.is_empty() {
-        return Ok(Json(DispatchDraftResponse {
+        return Ok(DispatchDraftResponse {
             draft,
             created_task_id: None,
             created_item_id: None,
             handover_dir: None,
             handover_commit_sha: None,
             node_sync_state: "PREFILL_ONLY".to_string(),
-        }));
+        });
     }
 
     if ws_id.is_empty() {
@@ -1452,15 +1522,50 @@ async fn dispatch_draft(
                 let (_, maybe_rel) = lease
                     .get_draft_attachment_with_path(&draft.draft_id, &att.attachment_id)
                     .await?;
-                let Some(rel) = maybe_rel else {
+                let bytes = if let Some(rel) = maybe_rel {
+                    std::fs::read(s.draft_attachments_dir.join(&rel)).map_err(|e| {
+                        TaskFlowError::Internal(format!(
+                            "read attachment '{}' for handover failed: {e}",
+                            att.attachment_id
+                        ))
+                    })?
+                } else if att.handover_status == AttachmentHandoverStatus::HandedOver
+                    && let (Some(prev_ws_id), Some(prev_rel)) = (
+                        att.handover_workspace_id.as_deref(),
+                        att.handover_rel_path.as_deref(),
+                    )
+                {
+                    let git_lease = s
+                        .git_handle
+                        .acquire()
+                        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+                    let commit_ref = if let Some(sha) = att
+                        .handover_commit_sha
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                    {
+                        Some(sha.to_string())
+                    } else {
+                        lease
+                            .get_workspace(prev_ws_id)
+                            .await
+                            .ok()
+                            .and_then(|prev_ws| prev_ws.head_commit_sha)
+                    };
+                    let Some(commit_ref) = commit_ref else {
+                        continue;
+                    };
+                    match git_lease
+                        .read_file_at_commit(prev_ws_id, &commit_ref, prev_rel)
+                        .await?
+                    {
+                        Some(prev_bytes) => prev_bytes,
+                        None => continue,
+                    }
+                } else {
                     continue;
                 };
-                let bytes = std::fs::read(s.draft_attachments_dir.join(&rel)).map_err(|e| {
-                    TaskFlowError::Internal(format!(
-                        "read attachment '{}' for handover failed: {e}",
-                        att.attachment_id
-                    ))
-                })?;
 
                 let base_name = sanitize_attachment_filename(&att.original_filename);
                 let mut target_name = base_name.clone();
@@ -1502,7 +1607,7 @@ async fn dispatch_draft(
             }
             let msg = format!("handover draft {}", draft.draft_id);
             let mut_res = commit_and_maybe_dispatch_workspace_files(
-                &s,
+                s,
                 &ws.workspace_id,
                 ops,
                 None,
@@ -1581,7 +1686,7 @@ async fn dispatch_draft(
                 format!("draft-{short}")
             };
             let turn_resp = submit_workspace_turn_inner(
-                &s,
+                s,
                 ws.workspace_id.clone(),
                 SubmitWorkspaceTurnRequest {
                     prompt,
@@ -1591,7 +1696,11 @@ async fn dispatch_draft(
                     model: None,
                     thought_level: None,
                     target_node_id: None,
-                    idempotency_key: Some(format!("draft-dispatch-{}", draft.draft_id)),
+                    idempotency_key: Some(format!(
+                        "draft-dispatch-{}-r{}",
+                        draft.draft_id, draft.reopen_count
+                    )),
+                    attachments: Vec::new(),
                 },
             )
             .await?;
@@ -1702,16 +1811,331 @@ async fn dispatch_draft(
         && let Some(ref item_id) = created_item_id
         && let Ok(latest_ws) = lease.get_workspace(&ws.workspace_id).await
     {
-        notify_task_item_created_preferring(&s, &latest_ws, Some(item_id.clone()));
+        notify_task_item_created_preferring(s, &latest_ws, Some(item_id.clone()));
     }
 
-    Ok(Json(DispatchDraftResponse {
+    Ok(DispatchDraftResponse {
         draft: updated_draft,
         created_task_id,
         created_item_id,
         handover_dir,
         handover_commit_sha,
         node_sync_state,
+    })
+}
+
+async fn rematch_drafts(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    req_opt: Option<Json<RematchDraftsRequest>>,
+) -> Result<Json<RematchDraftsResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let req = req_opt.map(|r| r.0).unwrap_or_default();
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let catalog_rev = lease.get_workspace_catalog_rev().await?;
+    let only_stale = req.only_stale.unwrap_or(false);
+    let force_overwrite = req.force_overwrite.unwrap_or(false);
+
+    let target_ids = if let Some(ids) = req.draft_ids {
+        ids
+    } else {
+        lease
+            .list_undispatched_draft_ids(if only_stale { Some(catalog_rev) } else { None })
+            .await?
+    };
+    let workspaces = lease
+        .list_workspaces(&WorkspaceListQuery::default())
+        .await?;
+
+    let mut l1_updated_ids = Vec::new();
+    let mut enqueued_ids = Vec::new();
+    let mut affected_count = 0u64;
+
+    for draft_id in target_ids {
+        let Ok(draft) = lease.get_draft(&draft_id).await else {
+            continue;
+        };
+        if !matches!(
+            draft.status,
+            DraftStatus::Captured | DraftStatus::Triaged | DraftStatus::Kept
+        ) {
+            continue;
+        }
+        affected_count += 1;
+        let l1 = run_l1_rules_triage(&draft, &workspaces, None);
+        let update_rev_now = req.mode == RematchDraftsMode::L1Only;
+        if lease
+            .apply_l1_rematch_only(&draft_id, l1, catalog_rev, update_rev_now)
+            .await
+            .unwrap_or(false)
+        {
+            l1_updated_ids.push(draft_id.clone());
+        }
+        if req.mode == RematchDraftsMode::FullRetriage
+            && lease.set_draft_triage_pending(&draft_id).await.is_ok()
+            && s.triage_coord
+                .enqueue(draft_id.clone(), None, force_overwrite)
+        {
+            enqueued_ids.push(draft_id);
+        }
+    }
+
+    Ok(Json(RematchDraftsResponse {
+        catalog_rev,
+        affected_count,
+        enqueued_ids,
+        l1_updated_ids,
+    }))
+}
+
+async fn reroute_draft(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(draft_id): Path<String>,
+    Json(req): Json<RerouteDraftRequest>,
+) -> Result<Json<RerouteDraftResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let _dispatch_guard =
+        DispatchDraftGuard::acquire(s.dispatching_drafts.clone(), &draft_id).await?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+
+    let draft = lease.get_draft(&draft_id).await?;
+    if draft.status != DraftStatus::Dispatched {
+        return Err(TaskFlowError::Conflict(format!(
+            "draft '{draft_id}' is {}, only DISPATCHED drafts can be rerouted",
+            draft.status.as_str()
+        ))
+        .into());
+    }
+    if matches!(
+        req.mode,
+        DraftDispatchMode::KeepNote | DraftDispatchMode::NewWorkspacePrefill
+    ) {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "reroute does not support mode {:?}",
+            req.mode
+        ))
+        .into());
+    }
+    let target_ws_id = req.target_workspace_id.trim().to_string();
+    if target_ws_id.is_empty() {
+        return Err(
+            TaskFlowError::InvalidRequest("target_workspace_id cannot be empty".into()).into(),
+        );
+    }
+    let target_ws = lease.get_workspace(&target_ws_id).await?;
+    if target_ws.status == WorkspaceStatus::Migrating {
+        return Err(TaskFlowError::Conflict(format!(
+            "target workspace '{}' is currently migrating; reroute rejected",
+            target_ws.workspace_id
+        ))
+        .into());
+    }
+    if req.mode == DraftDispatchMode::WorkTask
+        && let Some(existing_tid) = req
+            .existing_task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+    {
+        let wt = lease.get_work_task(existing_tid).await?;
+        if wt.workspace_id != target_ws.workspace_id {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "existing_task_id '{existing_tid}' does not belong to target workspace '{}'",
+                target_ws.workspace_id
+            ))
+            .into());
+        }
+    }
+    let do_handover = req.handover_attachments.unwrap_or(true);
+    let target_is_builtin = matches!(target_ws.git_source, GitRepoSource::BuiltinManaged { .. });
+    if req.mode == DraftDispatchMode::AcpTurn
+        && do_handover
+        && target_is_builtin
+        && target_ws.assigned_node_id.is_some()
+        && matches!(
+            target_ws.status,
+            WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput
+        )
+    {
+        return Err(TaskFlowError::Conflict(format!(
+            "target workspace '{}' is currently executing; cannot sync handover files for immediate ACP_TURN reroute",
+            target_ws.workspace_id
+        ))
+        .into());
+    }
+    let old_ws_id = draft.dispatched_workspace_id.clone().unwrap_or_default();
+
+    // 1) Read-only safety check on previous TaskItem (reject RUNNING/AWAITING_INPUT unless interrupt_running=true).
+    let old_item_to_cancel = if let Some(ref old_item_id) = draft.dispatched_item_id
+        && let Ok(old_item) = lease.get_task_item(old_item_id).await
+    {
+        if matches!(
+            old_item.status,
+            TaskItemStatus::Running | TaskItemStatus::AwaitingInput
+        ) && !req.interrupt_running.unwrap_or(false)
+        {
+            return Err(TaskFlowError::Conflict(format!(
+                "old task item '{}' in workspace '{}' is currently {}; confirm interrupt_running=true to cancel and reroute",
+                old_item.item_id,
+                old_ws_id,
+                old_item.status.as_str()
+            ))
+            .into());
+        }
+        (!matches!(
+            old_item.status,
+            TaskItemStatus::Completed | TaskItemStatus::Skipped
+        ))
+        .then_some(old_item)
+    } else {
+        None
+    };
+
+    // 2) Transition draft back to TRIAGED with audit record BEFORE cancelling the old item so
+    //    auto-completion hooks on the old task do not prematurely mark the draft COMPLETED.
+    let now_ts = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let audit = DraftDispatchAudit {
+        from_workspace_id: old_ws_id.clone(),
+        to_workspace_id: target_ws_id.clone(),
+        from_task_id: draft.dispatched_task_id.clone(),
+        from_item_id: draft.dispatched_item_id.clone(),
+        from_session_key: draft.dispatched_session_key.clone(),
+        reason: req.reason.clone(),
+        rerouted_at: now_ts.clone(),
+    };
+    let _prepared = lease.prepare_draft_for_reroute(&draft_id, audit).await?;
+
+    // 3) Pause/skip old item best-effort.
+    let mut cancelled_old_item_id: Option<String> = None;
+    if let Some(old_item) = old_item_to_cancel {
+        let cancel_reason = req
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(|r| format!("rerouted to {target_ws_id}: {r}"))
+            .unwrap_or_else(|| format!("rerouted to {target_ws_id}"));
+        if matches!(
+            old_item.status,
+            TaskItemStatus::Running | TaskItemStatus::AwaitingInput
+        ) {
+            let pause_req = TaskItemActionRequest {
+                action: TaskItemAction::Pause,
+                reason: Some(cancel_reason.clone()),
+            };
+            if let Ok(h) = s.external.request::<_, Value>(
+                CONTROL_ITEMS_ACTION,
+                Destination::Component(ComponentRef::module("state-ledger")),
+                TaskItemActionMsg {
+                    item_id: old_item.item_id.clone(),
+                    req: pause_req,
+                },
+                MessageOptions {
+                    lane_key: Some(old_ws_id.clone()),
+                    ..Default::default()
+                },
+            ) {
+                let _ = h.wait(Duration::from_secs(10)).await;
+            }
+        }
+        let act_req = TaskItemActionRequest {
+            action: TaskItemAction::Skip,
+            reason: Some(cancel_reason),
+        };
+        if let Ok(h) = s.external.request::<_, Value>(
+            CONTROL_ITEMS_ACTION,
+            Destination::Component(ComponentRef::module("state-ledger")),
+            TaskItemActionMsg {
+                item_id: old_item.item_id.clone(),
+                req: act_req,
+            },
+            MessageOptions {
+                lane_key: Some(old_ws_id.clone()),
+                ..Default::default()
+            },
+        ) {
+            let _ = h.wait(Duration::from_secs(10)).await;
+        }
+        cancelled_old_item_id = Some(old_item.item_id.clone());
+    }
+
+    // 4) Best-effort reclaim old draft-* subsession.
+    if draft
+        .dispatched_session_key
+        .as_deref()
+        .is_some_and(|sk| sk.trim().starts_with("draft-"))
+    {
+        reclaim_draft_subsession_best_effort(&s, &lease, &draft, "reroute").await;
+    }
+
+    // 5) Best-effort mark old workspace's `drafts/<DRF-ID>/DRAFT.md` as rerouted so the old Agent doesn't act on it.
+    if req.mark_old_handover.unwrap_or(true)
+        && !old_ws_id.is_empty()
+        && old_ws_id != target_ws_id
+        && let Ok(old_ws) = lease.get_workspace(&old_ws_id).await
+        && matches!(old_ws.git_source, GitRepoSource::BuiltinManaged { .. })
+    {
+        let old_doc_path = format!("drafts/{draft_id}/DRAFT.md");
+        if let Ok(git_lease) = s.git_handle.acquire()
+            && let Some(ref head_sha) = old_ws.head_commit_sha
+            && let Ok(Some(existing_bytes)) = git_lease
+                .read_file_at_commit(&old_ws.workspace_id, head_sha, &old_doc_path)
+                .await
+        {
+            let old_text = String::from_utf8_lossy(&existing_bytes);
+            let reason_note = req
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(|r| format!("（原因：{r}）"))
+                .unwrap_or_default();
+            let banner = format!(
+                "> ⚠️ **已改派（Rerouted）**：本草案已于 `{now_ts}` 改派至工作区 `{target_ws_id}`{reason_note}。请勿继续在当前工作区执行本草案。\n\n"
+            );
+            let new_text = format!("{banner}{old_text}");
+            let _ = commit_and_maybe_dispatch_workspace_files(
+                &s,
+                &old_ws.workspace_id,
+                vec![WorkspaceFileOp::UpsertBytes {
+                    path: old_doc_path,
+                    content: new_text.into_bytes(),
+                }],
+                None,
+                &format!("draft(reroute-notice): {draft_id} -> {target_ws_id}"),
+                true,
+            )
+            .await;
+        }
+    }
+
+    // 6) Re-dispatch to target workspace using standard dispatch_draft_inner.
+    let dispatch_req = DispatchDraftRequest {
+        workspace_id: target_ws_id,
+        mode: req.mode,
+        existing_task_id: req.existing_task_id,
+        task_name: req.task_name,
+        agent_profile: req.agent_profile,
+        session_target: req.session_target,
+        trigger_immediately: req.trigger_immediately,
+        handover_attachments: req.handover_attachments,
+    };
+    let dispatched = dispatch_draft_inner(&s, &draft_id, dispatch_req).await?;
+    let created_session_key = dispatched.draft.dispatched_session_key.clone();
+    Ok(Json(RerouteDraftResponse {
+        draft: dispatched.draft,
+        cancelled_old_item_id,
+        created_task_id: dispatched.created_task_id,
+        created_item_id: dispatched.created_item_id,
+        created_session_key,
+        handover_commit_sha: dispatched.handover_commit_sha,
     }))
 }
 
@@ -2728,17 +3152,16 @@ async fn batch_draft_action(
                     }),
                 }
             }
-            DraftBatchAction::Retriage => {
-                match execute_draft_triage(&lease, &s.int_http, &s.cluster_token, &id, None, false)
-                    .await
-                {
-                    Ok(_) => resp.succeeded_ids.push(id),
-                    Err(e) => resp.skipped.push(BatchDraftSkippedItem {
-                        draft_id: id,
-                        reason: e.to_string(),
-                    }),
+            DraftBatchAction::Retriage => match lease.set_draft_triage_pending(&id).await {
+                Ok(_) => {
+                    s.triage_coord.enqueue(id.clone(), None, false);
+                    resp.succeeded_ids.push(id);
                 }
-            }
+                Err(e) => resp.skipped.push(BatchDraftSkippedItem {
+                    draft_id: id,
+                    reason: e.to_string(),
+                }),
+            },
         }
     }
 

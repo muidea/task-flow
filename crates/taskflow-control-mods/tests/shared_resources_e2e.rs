@@ -795,7 +795,7 @@ async fn t3_t4_dynamic_selector_autosync_and_cross_node_migration_without_secret
 
     let ws_a_dir = node_a_root.join("ws/workspaces/dyn-prod");
     let a_manifest =
-        std::fs::read_to_string(ws_a_dir.join("tmp/.taskflow-runtime/resources.json")).unwrap();
+        std::fs::read_to_string(ws_a_dir.join(".taskflow/runtime/resources.json")).unwrap();
     assert!(a_manifest.contains("prod_app_1"));
     assert!(!a_manifest.contains("t4privatekeycontent999888"));
 
@@ -830,7 +830,7 @@ async fn t3_t4_dynamic_selector_autosync_and_cross_node_migration_without_secret
     assert_eq!(add_srv2.dispatched_count, 1);
 
     let a_manifest_2 =
-        std::fs::read_to_string(ws_a_dir.join("tmp/.taskflow-runtime/resources.json")).unwrap();
+        std::fs::read_to_string(ws_a_dir.join(".taskflow/runtime/resources.json")).unwrap();
     assert!(a_manifest_2.contains("prod_app_1"));
     assert!(a_manifest_2.contains("prod_app_2"));
 
@@ -860,20 +860,20 @@ async fn t3_t4_dynamic_selector_autosync_and_cross_node_migration_without_secret
 
     // Wait briefly for GC on node-a or verify runtime dir already wiped on quiesce
     for _ in 0..30 {
-        if !ws_a_dir.join("tmp/.taskflow-runtime").exists() {
+        if !ws_a_dir.join(".taskflow/runtime").exists() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(!ws_a_dir.join("tmp/.taskflow-runtime").exists());
+    assert!(!ws_a_dir.join(".taskflow/runtime").exists());
 
     // Node B has full materialized runtime + ProxyJump ssh/config
     let ws_b_dir = node_b_root.join("ws/workspaces/dyn-prod");
     let b_manifest =
-        std::fs::read_to_string(ws_b_dir.join("tmp/.taskflow-runtime/resources.json")).unwrap();
+        std::fs::read_to_string(ws_b_dir.join(".taskflow/runtime/resources.json")).unwrap();
     assert!(b_manifest.contains("prod_app_1"));
     assert!(b_manifest.contains("prod_app_2"));
-    let b_ssh = std::fs::read_to_string(ws_b_dir.join("tmp/.taskflow-runtime/ssh/config")).unwrap();
+    let b_ssh = std::fs::read_to_string(ws_b_dir.join(".taskflow/runtime/ssh/config")).unwrap();
     assert!(b_ssh.contains("ProxyJump jump_hz"));
 
     // Control Context Inspector must NOT contain secrets or runtime files
@@ -1504,7 +1504,7 @@ async fn t7_sync_409_while_active_force_true_and_secret_file_guard() {
     assert!(!view.pending_sync);
 
     let key_on_disk =
-        node_root.join("ws/workspaces/sync-t7/tmp/.taskflow-runtime/ssh/srv_t7_srv_ssh.key");
+        node_root.join("ws/workspaces/sync-t7/.taskflow/runtime/ssh/srv_t7_srv_ssh.key");
     assert!(
         key_on_disk.exists(),
         "expected materialized SSH key file on disk"
@@ -1524,7 +1524,7 @@ async fn t7_sync_409_while_active_force_true_and_secret_file_guard() {
         .bearer_auth(adm)
         .query(&[
             ("scope", "workspace"),
-            ("path", "tmp/.taskflow-runtime/ssh/srv_t7_srv_ssh.key"),
+            ("path", ".taskflow/runtime/ssh/srv_t7_srv_ssh.key"),
         ])
         .send()
         .await
@@ -1555,7 +1555,7 @@ async fn t7_sync_409_while_active_force_true_and_secret_file_guard() {
         .bearer_auth(adm)
         .query(&[
             ("scope", "workspace"),
-            ("path", "tmp/.taskflow-runtime/resources.json"),
+            ("path", ".taskflow/runtime/resources.json"),
         ])
         .send()
         .await
@@ -1926,13 +1926,13 @@ async fn t8_kv_secret_endpoint_kv_config_preview_and_clear_bindings_e2e() {
     )
     .await;
 
-    let rt_manifest = node_root.join("ws/workspaces/kv-t8/tmp/.taskflow-runtime/resources.json");
+    let rt_manifest = node_root.join("ws/workspaces/kv-t8/.taskflow/runtime/resources.json");
     assert!(
         rt_manifest.exists(),
         "expected materialized resources.json on node-t8"
     );
 
-    // Clear all bindings & force-sync while active -> wipes tmp/.taskflow-runtime
+    // Clear all bindings & force-sync while active -> wipes .taskflow/runtime
     let cleared: WorkspaceResourcesView = client
         .put(format!(
             "{ctrl_url}/api/v1/workspaces/{}/resources",
@@ -1968,7 +1968,7 @@ async fn t8_kv_secret_endpoint_kv_config_preview_and_clear_bindings_e2e() {
     assert!(!sync_cleared.pending_sync);
     assert!(
         !node_root
-            .join("ws/workspaces/kv-t8/tmp/.taskflow-runtime")
+            .join("ws/workspaces/kv-t8/.taskflow/runtime")
             .exists(),
         "expected clearing bindings + force sync to wipe .taskflow-runtime"
     );

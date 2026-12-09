@@ -389,6 +389,17 @@ pub enum SessionMode {
     MultiTurn,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnAttachmentRef {
+    pub attachment_id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    /// Relative path under workspace dir, e.g. `tmp/chat-attachments/<upload_id>/<safe_name>`.
+    pub rel_path: String,
+    pub sha256: String,
+}
+
 /// Per-TaskItem configuration for `ExecutionDriverMode::AcpAgent`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpDriverConfig {
@@ -410,6 +421,8 @@ pub struct AcpDriverConfig {
     pub thought_level: Option<String>,
     #[serde(default)]
     pub agent_name: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<TurnAttachmentRef>,
 }
 
 fn default_acp_profile_id() -> String {
@@ -428,6 +441,7 @@ impl Default for AcpDriverConfig {
             model: None,
             thought_level: None,
             agent_name: None,
+            attachments: Vec::new(),
         }
     }
 }
@@ -1055,6 +1069,8 @@ pub enum WorkspaceInputPayload {
         model: Option<String>,
         #[serde(default)]
         thought_level: Option<String>,
+        #[serde(default)]
+        attachments: Vec<TurnAttachmentRef>,
     },
     CompleteSessionTurn {
         session_key: String,

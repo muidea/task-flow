@@ -3271,6 +3271,7 @@ async fn draft_crud_locked_fields_triage_and_merge_roundtrip() {
                     reason: "keyword hit".into(),
                 }],
                 suggested_dispatch_mode: Some(DraftDispatchMode::WorkTask),
+                matched_catalog_rev: None,
             },
             false,
         )
@@ -3301,6 +3302,7 @@ async fn draft_crud_locked_fields_triage_and_merge_roundtrip() {
                 match_reason: None,
                 match_candidates: vec![],
                 suggested_dispatch_mode: None,
+                matched_catalog_rev: None,
             },
             true,
         )
@@ -3334,6 +3336,7 @@ async fn draft_crud_locked_fields_triage_and_merge_roundtrip() {
             title: Some("合并测试标题".into()),
             raw_content_override: None,
             auto_triage: None,
+            async_triage: None,
         })
         .await
         .unwrap();
@@ -4866,6 +4869,7 @@ async fn test_session_config_option_sync_and_background_reclaim_status_cleanup()
             "main turn",
             Some("gemini-4-neon"),
             Some("high"),
+            &[],
         )
         .await
         .unwrap();
@@ -4989,4 +4993,88 @@ async fn test_session_config_option_sync_and_background_reclaim_status_cleanup()
         ws_after_close.active_item_id, None,
         "closing active SESSION_IDLE session must clear workspace active_item_id"
     );
+}
+
+#[tokio::test]
+async fn ensure_session_turn_item_handles_attachment_only_and_clears_stale_attachments() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("ws-att-turn".into()),
+                name: "Attachment Turn WS".into(),
+                owner_group: "core".into(),
+                common_goal: "verify attachment-only turn and stale attachment clearing".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let att = taskflow_proto::TurnAttachmentRef {
+        attachment_id: "att-1".into(),
+        filename: "shot.png".into(),
+        mime_type: "image/png".into(),
+        size_bytes: 42,
+        rel_path: "tmp/chat-attachments/att-1/shot.png".into(),
+        sha256: "abc123".into(),
+    };
+
+    // 1) Attachment-only turn (empty prompt) must succeed and store attachment on the created item.
+    let (_task, item1, reused1) = repo
+        .ensure_session_turn_item_with_options(
+            &ws.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "   ",
+            None,
+            None,
+            std::slice::from_ref(&att),
+        )
+        .await
+        .unwrap();
+    assert!(!reused1);
+    let cfg1 = item1.acp_driver_config().unwrap();
+    assert_eq!(cfg1.attachments.len(), 1);
+    assert_eq!(cfg1.attachments[0].filename, "shot.png");
+
+    // 2) Subsequent text-only turn reusing the PENDING/READY item must overwrite (clear) stale attachments.
+    let (_task2, item2, reused2) = repo
+        .ensure_session_turn_item_with_options(
+            &ws.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "follow up without files",
+            None,
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(!reused2);
+    assert_eq!(item2.item_id, item1.item_id);
+    let cfg2 = item2.acp_driver_config().unwrap();
+    assert!(
+        cfg2.attachments.is_empty(),
+        "stale attachments from previous turn must be cleared on text-only reuse"
+    );
+    assert_eq!(cfg2.prompt, "follow up without files");
 }

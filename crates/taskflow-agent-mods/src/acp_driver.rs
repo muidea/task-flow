@@ -28,6 +28,8 @@ pub struct AcpServerInitInfo {
     pub load_session: bool,
     pub resume_session: bool,
     pub embedded_context: bool,
+    pub prompt_image: bool,
+    pub prompt_audio: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -661,12 +663,24 @@ impl AcpProcessClient {
         acp_session_id: &str,
         prompt_text: &str,
     ) -> TaskFlowResult<String> {
-        let params = json!({
-            "sessionId": acp_session_id,
-            "prompt": [{
+        self.session_prompt_blocks(
+            acp_session_id,
+            vec![json!({
                 "type": "text",
                 "text": prompt_text
-            }]
+            })],
+        )
+        .await
+    }
+
+    pub async fn session_prompt_blocks(
+        &self,
+        acp_session_id: &str,
+        blocks: Vec<Value>,
+    ) -> TaskFlowResult<String> {
+        let params = json!({
+            "sessionId": acp_session_id,
+            "prompt": blocks,
         });
         let res = self
             .call("session/prompt", params, Duration::from_secs(3600))
@@ -1006,9 +1020,17 @@ fn parse_init_info(val: &Value) -> AcpServerInitInfo {
         })
         .and_then(|sc| sc.get("resume"))
         .is_some();
-    let embedded_context = caps
-        .and_then(|c| c.get("promptCapabilities"))
+    let prompt_caps = caps.and_then(|c| c.get("promptCapabilities"));
+    let embedded_context = prompt_caps
         .and_then(|pc| pc.get("embeddedContext"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let prompt_image = prompt_caps
+        .and_then(|pc| pc.get("image"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let prompt_audio = prompt_caps
+        .and_then(|pc| pc.get("audio"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
@@ -1019,6 +1041,8 @@ fn parse_init_info(val: &Value) -> AcpServerInitInfo {
         load_session,
         resume_session,
         embedded_context,
+        prompt_image,
+        prompt_audio,
     }
 }
 
@@ -1833,7 +1857,7 @@ mod tests {
 
         let err = handle_server_request(
             "fs/read_text_file",
-            &json!({ "path": "tmp/.taskflow-runtime/ssh/prod_ssh.key" }),
+            &json!({ "path": ".taskflow/runtime/ssh/prod_ssh.key" }),
             &ws_dir,
             &ws_env,
             &bridge_slot,
@@ -1846,7 +1870,7 @@ mod tests {
 
         let ok_manifest = handle_server_request(
             "fs/read_text_file",
-            &json!({ "path": "tmp/.taskflow-runtime/resources.json" }),
+            &json!({ "path": ".taskflow/runtime/resources.json" }),
             &ws_dir,
             &ws_env,
             &bridge_slot,
@@ -1859,7 +1883,7 @@ mod tests {
 
         let ok_ssh_cfg = handle_server_request(
             "fs/read_text_file",
-            &json!({ "path": "tmp/.taskflow-runtime/ssh/config" }),
+            &json!({ "path": ".taskflow/runtime/ssh/config" }),
             &ws_dir,
             &ws_env,
             &bridge_slot,

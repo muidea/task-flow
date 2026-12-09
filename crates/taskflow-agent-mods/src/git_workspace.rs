@@ -2,6 +2,7 @@ use crate::{
     messages::{WorkspaceGcMsg, WorkspacePrefetchMsg, reply_result},
     metrics::{is_path_writable, probe_path_disk_mb},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::Utc;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use modorch::{prelude::*, *};
@@ -19,19 +20,22 @@ use std::{
     time::{Duration, Instant},
 };
 use taskflow_proto::{
-    ActivateWorkspaceRequest, ActiveExecutionContext, AgentWorkspaceGitStatusRequest, CommitReason,
-    ConflictFileDetail, DataRepoSyncPolicy, DataRootConfig, DataRootInfo, GcWorkspaceResponse,
-    GitDirtyFileEntry, GitRemoteSyncState, GitRepoScope, GitStatusSource, MigrationMode,
-    PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, ProcessDataAnchor, ProcessDataStoreConfig,
-    PushDataRepoRequest, PushDataRepoResponse, RepoGitStatus, SyncWorkspaceFilesRequest,
-    SyncWorkspaceFilesResponse, TaskFlowError, TaskFlowResult, WorkspaceContextFile,
+    ActivateWorkspaceRequest, ActiveExecutionContext, AgentUploadChatAttachmentsRequest,
+    AgentWorkspaceGitStatusRequest, CleanWorkspaceTmpResponse, CommitReason, ConflictFileDetail,
+    DataRepoSyncPolicy, DataRootConfig, DataRootInfo, GcWorkspaceResponse, GitDirtyFileEntry,
+    GitRemoteSyncState, GitRepoScope, GitStatusSource, MigrationMode, PrefetchWorkspaceRequest,
+    PrefetchWorkspaceResponse, ProcessDataAnchor, ProcessDataStoreConfig, PushDataRepoRequest,
+    PushDataRepoResponse, RefreshDataRepoRequest, RefreshDataRepoResponse, RepoGitStatus,
+    SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, TaskFlowError, TaskFlowResult,
+    TurnAttachmentRef, UploadChatAttachmentsResponse, WorkspaceContextFile,
     WorkspaceFileContentResponse, WorkspaceFileEntry, WorkspaceFileScope,
     WorkspaceFileSearchResponse, WorkspaceFileSource, WorkspaceFileZone,
-    WorkspaceGitStatusResponse, WorkspaceRetentionPolicy, build_content_disposition_attachment,
-    classify_workspace_file_zone, decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
+    WorkspaceGitStatusResponse, WorkspaceRetentionPolicy, WorkspaceTmpStatsResponse,
+    build_content_disposition_attachment, classify_workspace_file_zone,
+    decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
     normalize_and_validate_dir_path, normalize_and_validate_work_dir,
     normalize_and_validate_workspace_file_path, resolve_preview_mode_and_limit,
-    sanitize_git_url_for_display,
+    sanitize_attachment_filename, sanitize_git_url_for_display,
     topics::{AGENT_WORKSPACE_GC, AGENT_WORKSPACE_PREFETCH},
     validate_process_data_store_config, validate_workspace_id_segment,
 };
@@ -220,7 +224,11 @@ impl WorkspaceSanitizer {
                 .to_string_lossy()
                 .replace('\\', "/");
 
-            if rel == ".git" || rel.starts_with(".git/") || is_transient_taskflow_tmp(&rel) {
+            if rel == ".git"
+                || rel.starts_with(".git/")
+                || is_transient_taskflow_tmp(&rel)
+                || is_taskflow_runtime_dir_path(&rel)
+            {
                 continue;
             }
 
@@ -251,6 +259,7 @@ impl WorkspaceSanitizer {
                     && rel != "tmp"
                     && !rel.starts_with("tmp/")
                     && rel != "artifacts"
+                    && rel != "drafts"
                     && fs::read_dir(&path).is_ok_and(|mut it| it.next().is_none())
                 {
                     let _ = fs::remove_dir(&path);
@@ -272,7 +281,7 @@ impl WorkspaceSanitizer {
                 continue;
             }
 
-            let is_default_artifact = rel.starts_with("artifacts/");
+            let is_default_artifact = rel.starts_with("artifacts/") || rel.starts_with("drafts/");
             let keep = if deny_set.is_match(&rel) {
                 false
             } else if is_default_artifact {
@@ -327,13 +336,30 @@ fn is_transient_taskflow_tmp(rel: &str) -> bool {
     rel.starts_with(".taskflow/") && rel.ends_with(".tmp")
 }
 
+fn is_taskflow_runtime_dir_path(rel: &str) -> bool {
+    rel == ".taskflow/runtime"
+        || rel.starts_with(".taskflow/runtime/")
+        || rel == ".taskflow/runtime.staging"
+        || rel.starts_with(".taskflow/runtime.staging/")
+        || rel == ".taskflow/runtime.old"
+        || rel.starts_with(".taskflow/runtime.old/")
+}
+
 pub(crate) fn is_internal_taskflow_runtime_path(rel: &str) -> bool {
     rel == ".taskflow/context.json"
         || rel == ".taskflow/runtime_state.json"
         || rel == ".taskflow/runtime_epoch"
         || is_transient_taskflow_tmp(rel)
+        || is_taskflow_runtime_dir_path(rel)
         || rel.starts_with(".taskflow/sessions/")
         || rel.starts_with(".taskflow/outcomes/")
+}
+
+fn resolved_pds_git_token(cfg: &ProcessDataStoreConfig) -> Option<&str> {
+    cfg.credential_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("cred:"))
 }
 
 fn redact_url_query_secrets(url: &str) -> String {
@@ -717,6 +743,7 @@ fn collect_digest_files(
             || rel == ".taskflow/runtime_state.json"
             || rel == ".taskflow/runtime_epoch"
             || is_transient_taskflow_tmp(&rel)
+            || is_taskflow_runtime_dir_path(&rel)
             || rel == "tmp"
             || rel.starts_with("tmp/")
         {
@@ -1234,8 +1261,10 @@ impl GitWorkspaceService {
                 ))
             })?;
         if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let stderr =
+                sanitize_git_error_summary(String::from_utf8_lossy(&out.stderr).trim(), 400);
+            let stdout =
+                sanitize_git_error_summary(String::from_utf8_lossy(&out.stdout).trim(), 400);
             return Err(TaskFlowError::GitSyncFailed(format!(
                 "git {:?} failed ({}): {} {}",
                 redacted_args(),
@@ -1438,7 +1467,7 @@ impl GitWorkspaceService {
         let (data_dir, root_path) = self
             .resolve_or_select_data_dir(workspace_id, work_dir, cfg, &[])
             .await?;
-        let auth = Self::git_auth_env(&cfg.git_repo_url, None);
+        let auth = Self::git_auth_env(&cfg.git_repo_url, resolved_pds_git_token(cfg));
         let branch = Self::effective_data_branch(cfg, target_branch);
         if !data_dir.join(".git").exists() {
             let parent = data_dir.parent().unwrap_or(&data_dir);
@@ -1542,7 +1571,7 @@ impl GitWorkspaceService {
         let (data_dir, _) = self
             .resolve_or_select_data_dir(workspace_id, work_dir, cfg, active_data_dirs)
             .await?;
-        let auth = Self::git_auth_env(&cfg.git_repo_url, None);
+        let auth = Self::git_auth_env(&cfg.git_repo_url, resolved_pds_git_token(cfg));
         let branch = Self::effective_data_branch(cfg, expected_branch);
 
         let parent = data_dir.parent().unwrap_or(&data_dir);
@@ -1730,7 +1759,7 @@ impl GitWorkspaceService {
             .inspect_data_repo_status_opts(data_dir, Some(&target_branch), false)
             .await;
 
-        let auth = Self::git_auth_env(&cfg.git_repo_url, None);
+        let auth = Self::git_auth_env(&cfg.git_repo_url, resolved_pds_git_token(cfg));
         match cfg.sync_policy {
             DataRepoSyncPolicy::AutoCommitPush => {
                 let mut auto_committed = false;
@@ -1889,6 +1918,467 @@ impl GitWorkspaceService {
             head_commit_sha: out.head_commit_sha.unwrap_or_default(),
             pushed_changes,
             dirty_count: out.dirty_count,
+        })
+    }
+
+    pub async fn refresh_data_repo_now(
+        &self,
+        req: &RefreshDataRepoRequest,
+    ) -> TaskFlowResult<RefreshDataRepoResponse> {
+        validate_workspace_id_segment(&req.workspace_id)?;
+        if !req.process_data_store.enabled {
+            return Err(TaskFlowError::InvalidRequest(
+                "process_data_store is not enabled on this workspace".to_string(),
+            ));
+        }
+        validate_process_data_store_config(&req.process_data_store)?;
+        let lock = self.lock_for_workspace(&req.workspace_id).await;
+        let _guard = lock.lock().await;
+        let data_dir =
+            self.resolve_existing_data_dir(&req.workspace_id, req.work_dir.as_deref())?;
+        self.ensure_git_origin(&data_dir, &req.process_data_store.git_repo_url)
+            .await?;
+        let target_branch = Self::effective_data_branch(&req.process_data_store, None);
+        let auth = Self::git_auth_env(
+            &req.process_data_store.git_repo_url,
+            resolved_pds_git_token(&req.process_data_store),
+        );
+
+        // Fetch latest remote refs (best-effort fetch of target branch first, fallback to origin fetch).
+        let fetch_refspec =
+            format!("+refs/heads/{target_branch}:refs/remotes/origin/{target_branch}");
+        if self
+            .run_git(
+                &data_dir,
+                &auth,
+                &["fetch", "--prune", "origin", &fetch_refspec],
+            )
+            .await
+            .is_err()
+        {
+            self.run_git(&data_dir, &auth, &["fetch", "--prune", "origin"])
+                .await?;
+        }
+
+        let live_symbolic_branch = self
+            .run_git(
+                &data_dir,
+                &[],
+                &["symbolic-ref", "--quiet", "--short", "HEAD"],
+            )
+            .await
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let (curr_branch, initial_head, dirty_count, _) = self
+            .inspect_data_repo_status_opts(&data_dir, Some(&target_branch), false)
+            .await;
+
+        // Guard against detached HEAD or unrelated local branch before any fast-forward merge.
+        if initial_head.is_some() {
+            match live_symbolic_branch.as_deref() {
+                None => {
+                    self.invalidate_remote_probe_cache(&req.workspace_id, Some(GitRepoScope::Data))
+                        .await;
+                    return Ok(RefreshDataRepoResponse {
+                        workspace_id: req.workspace_id.clone(),
+                        data_repo_branch: "HEAD".to_string(),
+                        head_commit_sha: initial_head.unwrap_or_default(),
+                        updated: false,
+                        status: "DETACHED_HEAD_SKIPPED".to_string(),
+                        message: Some(format!(
+                            "data repo is in detached HEAD state; checkout '{target_branch}' before pulling"
+                        )),
+                        dirty_count,
+                        ahead_count: 0,
+                        behind_count: 0,
+                    });
+                }
+                Some(b) if b != target_branch => {
+                    self.invalidate_remote_probe_cache(&req.workspace_id, Some(GitRepoScope::Data))
+                        .await;
+                    return Ok(RefreshDataRepoResponse {
+                        workspace_id: req.workspace_id.clone(),
+                        data_repo_branch: b.to_string(),
+                        head_commit_sha: initial_head.unwrap_or_default(),
+                        updated: false,
+                        status: "BRANCH_MISMATCH_SKIPPED".to_string(),
+                        message: Some(format!(
+                            "checked-out branch '{b}' differs from configured branch '{target_branch}'; skipped pull"
+                        )),
+                        dirty_count,
+                        ahead_count: 0,
+                        behind_count: 0,
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+        let remote_ref = format!("refs/remotes/origin/{target_branch}");
+        let remote_exists = self
+            .run_git(&data_dir, &[], &["rev-parse", "--verify", &remote_ref])
+            .await
+            .is_ok();
+        if !remote_exists {
+            self.invalidate_remote_probe_cache(&req.workspace_id, Some(GitRepoScope::Data))
+                .await;
+            return Ok(RefreshDataRepoResponse {
+                workspace_id: req.workspace_id.clone(),
+                data_repo_branch: curr_branch,
+                head_commit_sha: initial_head.unwrap_or_default(),
+                updated: false,
+                status: "REMOTE_BRANCH_MISSING".to_string(),
+                message: Some(format!(
+                    "remote branch origin/{target_branch} does not exist yet"
+                )),
+                dirty_count,
+                ahead_count: 0,
+                behind_count: 0,
+            });
+        }
+
+        let (ahead_count, behind_count) = if initial_head.is_some() {
+            let counts = self
+                .run_git(
+                    &data_dir,
+                    &[],
+                    &[
+                        "rev-list",
+                        "--left-right",
+                        "--count",
+                        &format!("HEAD...{remote_ref}"),
+                    ],
+                )
+                .await
+                .unwrap_or_default();
+            let mut parts = counts.split_whitespace();
+            let ahead = parts
+                .next()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0);
+            let behind = parts
+                .next()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0);
+            (ahead, behind)
+        } else {
+            (0, 1)
+        };
+
+        if dirty_count > 0 {
+            self.invalidate_remote_probe_cache(&req.workspace_id, Some(GitRepoScope::Data))
+                .await;
+            return Ok(RefreshDataRepoResponse {
+                workspace_id: req.workspace_id.clone(),
+                data_repo_branch: curr_branch,
+                head_commit_sha: initial_head.unwrap_or_default(),
+                updated: false,
+                status: "DIRTY_SKIPPED".to_string(),
+                message: Some(format!(
+                    "working tree has {dirty_count} uncommitted change(s); skipped fast-forward pull"
+                )),
+                dirty_count,
+                ahead_count,
+                behind_count,
+            });
+        }
+
+        if behind_count == 0 {
+            self.invalidate_remote_probe_cache(&req.workspace_id, Some(GitRepoScope::Data))
+                .await;
+            return Ok(RefreshDataRepoResponse {
+                workspace_id: req.workspace_id.clone(),
+                data_repo_branch: curr_branch,
+                head_commit_sha: initial_head.unwrap_or_default(),
+                updated: false,
+                status: "ALREADY_UP_TO_DATE".to_string(),
+                message: Some("data repo is already up to date with remote".to_string()),
+                dirty_count: 0,
+                ahead_count,
+                behind_count: 0,
+            });
+        }
+
+        if ahead_count > 0 {
+            self.invalidate_remote_probe_cache(&req.workspace_id, Some(GitRepoScope::Data))
+                .await;
+            return Ok(RefreshDataRepoResponse {
+                workspace_id: req.workspace_id.clone(),
+                data_repo_branch: curr_branch,
+                head_commit_sha: initial_head.unwrap_or_default(),
+                updated: false,
+                status: "DIVERGED_SKIPPED".to_string(),
+                message: Some(format!(
+                    "local branch diverged from origin/{target_branch} (ahead {ahead_count}, behind {behind_count}); manual merge/rebase required"
+                )),
+                dirty_count: 0,
+                ahead_count,
+                behind_count,
+            });
+        }
+
+        if initial_head.is_some() {
+            self.run_git(&data_dir, &[], &["merge", "--ff-only", &remote_ref])
+                .await?;
+        } else {
+            self.run_git(
+                &data_dir,
+                &[],
+                &["checkout", "-B", &target_branch, &remote_ref],
+            )
+            .await?;
+        }
+
+        let (final_branch, final_head, final_dirty, _) = self
+            .inspect_data_repo_status_opts(&data_dir, Some(&target_branch), false)
+            .await;
+        self.invalidate_remote_probe_cache(&req.workspace_id, Some(GitRepoScope::Data))
+            .await;
+        Ok(RefreshDataRepoResponse {
+            workspace_id: req.workspace_id.clone(),
+            data_repo_branch: final_branch,
+            head_commit_sha: final_head.unwrap_or_default(),
+            updated: true,
+            status: "FAST_FORWARDED".to_string(),
+            message: Some(format!(
+                "fast-forwarded {behind_count} commit(s) from origin/{target_branch}"
+            )),
+            dirty_count: final_dirty,
+            ahead_count: 0,
+            behind_count: 0,
+        })
+    }
+
+    pub fn inspect_workspace_tmp_stats(
+        &self,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+    ) -> TaskFlowResult<WorkspaceTmpStatsResponse> {
+        validate_workspace_id_segment(workspace_id)?;
+        let ws_dir = self.workspace_dir(workspace_id, work_dir);
+        let tmp_dir = ws_dir.join("tmp");
+        let mut file_count = 0u64;
+        let mut dir_count = 0u64;
+        let mut total_bytes = 0u64;
+        if let Ok(meta) = fs::symlink_metadata(&tmp_dir)
+            && !meta.file_type().is_symlink()
+            && meta.is_dir()
+        {
+            fn walk_stats(dir: &Path, files: &mut u64, dirs: &mut u64, bytes: &mut u64) {
+                let Ok(rd) = fs::read_dir(dir) else {
+                    return;
+                };
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    let Ok(m) = fs::symlink_metadata(&p) else {
+                        continue;
+                    };
+                    if m.file_type().is_symlink() {
+                        *files += 1;
+                    } else if m.is_dir() {
+                        *dirs += 1;
+                        walk_stats(&p, files, dirs, bytes);
+                    } else {
+                        *files += 1;
+                        *bytes = bytes.saturating_add(m.len());
+                    }
+                }
+            }
+            walk_stats(&tmp_dir, &mut file_count, &mut dir_count, &mut total_bytes);
+        }
+        Ok(WorkspaceTmpStatsResponse {
+            workspace_id: workspace_id.to_string(),
+            file_count,
+            dir_count,
+            total_bytes,
+        })
+    }
+
+    pub fn clean_workspace_tmp(
+        &self,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+    ) -> TaskFlowResult<CleanWorkspaceTmpResponse> {
+        validate_workspace_id_segment(workspace_id)?;
+        let ws_dir = self.workspace_dir(workspace_id, work_dir);
+        let tmp_dir = ws_dir.join("tmp");
+        let mut removed_files = 0u64;
+        let mut removed_dirs = 0u64;
+        let mut freed_bytes = 0u64;
+        if let Ok(meta) = fs::symlink_metadata(&tmp_dir)
+            && !meta.file_type().is_symlink()
+            && meta.is_dir()
+        {
+            fn purge_children(dir: &Path, files: &mut u64, dirs: &mut u64, bytes: &mut u64) {
+                let Ok(rd) = fs::read_dir(dir) else {
+                    return;
+                };
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    let Ok(m) = fs::symlink_metadata(&p) else {
+                        continue;
+                    };
+                    if m.file_type().is_symlink() {
+                        if remove_symlink_or_entry(&p).is_ok() {
+                            *files += 1;
+                        }
+                    } else if m.is_dir() {
+                        purge_children(&p, files, dirs, bytes);
+                        if fs::remove_dir(&p).is_ok() {
+                            *dirs += 1;
+                        }
+                    } else {
+                        let sz = m.len();
+                        if fs::remove_file(&p).is_ok() {
+                            *files += 1;
+                            *bytes = bytes.saturating_add(sz);
+                        }
+                    }
+                }
+            }
+            purge_children(
+                &tmp_dir,
+                &mut removed_files,
+                &mut removed_dirs,
+                &mut freed_bytes,
+            );
+        }
+        let after = self.inspect_workspace_tmp_stats(workspace_id, work_dir)?;
+        Ok(CleanWorkspaceTmpResponse {
+            workspace_id: workspace_id.to_string(),
+            removed_files,
+            removed_dirs,
+            freed_bytes,
+            remaining_bytes: after.total_bytes,
+        })
+    }
+
+    /// Saves console chat image/file attachments into node-local `$TASKFLOW_TMP_DIR/chat-attachments/<upload_id>/`.
+    pub fn save_chat_attachments(
+        &self,
+        req: &AgentUploadChatAttachmentsRequest,
+    ) -> TaskFlowResult<UploadChatAttachmentsResponse> {
+        const MAX_FILES_PER_UPLOAD: usize = 5;
+        const MAX_SINGLE_FILE_BYTES: usize = 10 * 1024 * 1024;
+        const MAX_TOTAL_BYTES: usize = 20 * 1024 * 1024;
+
+        validate_workspace_id_segment(&req.workspace_id)?;
+        if req.files.is_empty() {
+            return Err(TaskFlowError::InvalidRequest(
+                "at least one file is required".into(),
+            ));
+        }
+        if req.files.len() > MAX_FILES_PER_UPLOAD {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "too many attachments (max {MAX_FILES_PER_UPLOAD} per upload)"
+            )));
+        }
+
+        let ws_dir = self.workspace_dir(&req.workspace_id, req.work_dir.as_deref());
+        let tmp_dir = ws_dir.join("tmp");
+        if let Ok(meta) = fs::symlink_metadata(&tmp_dir)
+            && (meta.file_type().is_symlink() || !meta.is_dir())
+        {
+            return Err(TaskFlowError::InvalidRequest(
+                "workspace tmp directory cannot be a symlink or non-directory".into(),
+            ));
+        }
+        let chat_att_root = tmp_dir.join("chat-attachments");
+        if let Ok(meta) = fs::symlink_metadata(&chat_att_root)
+            && (meta.file_type().is_symlink() || !meta.is_dir())
+        {
+            return Err(TaskFlowError::InvalidRequest(
+                "workspace tmp/chat-attachments cannot be a symlink or non-directory".into(),
+            ));
+        }
+
+        // Decode and validate all payloads in memory before touching disk so a partial error
+        // never leaves orphan directories or half-written files behind.
+        let mut total_bytes: usize = 0;
+        let mut used_names: HashSet<String> = HashSet::new();
+        let mut decoded_files: Vec<(String, String, Vec<u8>)> = Vec::with_capacity(req.files.len());
+        for (idx, item) in req.files.iter().enumerate() {
+            let bytes = BASE64.decode(item.content_base64.trim()).map_err(|e| {
+                TaskFlowError::InvalidRequest(format!("invalid base64 for attachment #{idx}: {e}"))
+            })?;
+            if bytes.len() > MAX_SINGLE_FILE_BYTES {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "attachment '{}' exceeds 10MB limit",
+                    item.filename
+                )));
+            }
+            total_bytes = total_bytes.saturating_add(bytes.len());
+            if total_bytes > MAX_TOTAL_BYTES {
+                return Err(TaskFlowError::InvalidRequest(
+                    "total attachments size exceeds 20MB limit".into(),
+                ));
+            }
+            let mut safe_name = sanitize_attachment_filename(&item.filename);
+            if !used_names.insert(safe_name.to_ascii_lowercase()) {
+                safe_name = format!("{}_{}", idx + 1, safe_name);
+                used_names.insert(safe_name.to_ascii_lowercase());
+            }
+            let mime = {
+                let raw = item.mime_type.trim();
+                if raw.is_empty() || raw.eq_ignore_ascii_case("application/octet-stream") {
+                    guess_mime_type(&safe_name).to_string()
+                } else {
+                    raw.to_string()
+                }
+            };
+            decoded_files.push((safe_name, mime, bytes));
+        }
+
+        let upload_id = format!("att-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let target_dir = chat_att_root.join(&upload_id);
+        fs::create_dir_all(&target_dir).map_err(|e| {
+            TaskFlowError::Internal(format!(
+                "failed creating chat-attachments directory {}: {e}",
+                target_dir.display()
+            ))
+        })?;
+        let canon_tmp = fs::canonicalize(&tmp_dir).map_err(|e| {
+            TaskFlowError::Internal(format!(
+                "failed canonicalizing workspace tmp dir {}: {e}",
+                tmp_dir.display()
+            ))
+        })?;
+        let canon_target = fs::canonicalize(&target_dir).map_err(|e| {
+            TaskFlowError::Internal(format!(
+                "failed canonicalizing chat-attachments dir {}: {e}",
+                target_dir.display()
+            ))
+        })?;
+        if !canon_target.starts_with(&canon_tmp) {
+            return Err(TaskFlowError::InvalidRequest(
+                "chat-attachments target escapes workspace tmp directory".into(),
+            ));
+        }
+
+        let mut refs = Vec::with_capacity(decoded_files.len());
+        for (idx, (safe_name, mime, bytes)) in decoded_files.into_iter().enumerate() {
+            let abs_path = canon_target.join(&safe_name);
+            if let Err(e) = fs::write(&abs_path, &bytes) {
+                let _ = fs::remove_dir_all(&canon_target);
+                return Err(TaskFlowError::Internal(format!(
+                    "failed writing chat attachment {}: {e}",
+                    abs_path.display()
+                )));
+            }
+            let rel_path = format!("tmp/chat-attachments/{upload_id}/{safe_name}");
+            refs.push(TurnAttachmentRef {
+                attachment_id: format!("{upload_id}-{}", idx + 1),
+                filename: safe_name,
+                mime_type: mime,
+                size_bytes: bytes.len() as u64,
+                rel_path,
+                sha256: sha256_hex(&bytes),
+            });
+        }
+
+        Ok(UploadChatAttachmentsResponse {
+            workspace_id: req.workspace_id.clone(),
+            attachments: refs,
         })
     }
 
@@ -2816,6 +3306,9 @@ impl GitWorkspaceService {
         let required_lines = [
             ".taskflow/runtime_state.json",
             ".taskflow/runtime_epoch",
+            ".taskflow/runtime/",
+            ".taskflow/runtime.staging/",
+            ".taskflow/runtime.old/",
             ".taskflow/*.tmp",
             ".taskflow/**/*.tmp",
             "tmp/",
@@ -2847,6 +3340,9 @@ impl GitWorkspaceService {
         let required_lines = [
             ".taskflow/runtime_state.json",
             ".taskflow/runtime_epoch",
+            ".taskflow/runtime/",
+            ".taskflow/runtime.staging/",
+            ".taskflow/runtime.old/",
             ".taskflow/*.tmp",
             ".taskflow/**/*.tmp",
             "tmp/",
@@ -3084,6 +3580,9 @@ impl GitWorkspaceService {
                     "tmp",
                     ".taskflow/runtime_state.json",
                     ".taskflow/runtime_epoch",
+                    ".taskflow/runtime",
+                    ".taskflow/runtime.staging",
+                    ".taskflow/runtime.old",
                 ],
             )
             .await;
@@ -3112,6 +3611,7 @@ impl GitWorkspaceService {
                     p != ".taskflow/runtime_state.json"
                         && p != ".taskflow/runtime_epoch"
                         && !is_transient_taskflow_tmp(p)
+                        && !is_taskflow_runtime_dir_path(p)
                         && !p.starts_with(".taskflow/sessions/")
                         && !p.starts_with(".taskflow/outcomes/")
                 })
@@ -3160,18 +3660,7 @@ impl GitWorkspaceService {
                         .and_then(|s| serde_json::from_str::<WorkspaceContextFile>(&s).ok());
                     let remote_rev = remote_ctx.as_ref().map(|c| c.context_revision).unwrap_or(0);
                     if let Err(merge_err) = self
-                        .run_git(
-                            &dir,
-                            &[],
-                            &[
-                                "merge",
-                                "--no-commit",
-                                "--no-ff",
-                                "-X",
-                                "theirs",
-                                &remote_ref,
-                            ],
-                        )
+                        .run_git(&dir, &[], &["merge", "--no-commit", "--no-ff", &remote_ref])
                         .await
                     {
                         let unmerged_raw = self
@@ -3183,15 +3672,104 @@ impl GitWorkspaceService {
                             .map(|l| l.trim())
                             .filter(|l| !l.is_empty())
                             .collect();
+                        let short_remote: String = remote_sha.chars().take(8).collect();
                         let mut resolved = !unmerged.is_empty();
                         if resolved {
                             for p in unmerged {
-                                let spec = format!("{remote_ref}:{p}");
+                                if p.starts_with(".taskflow/") {
+                                    // Internal metadata (e.g. context.json) is recomputed below; prefer local
+                                    // or remote cleanly without creating conflict sidecars.
+                                    let exists_local = self
+                                        .run_git(
+                                            &dir,
+                                            &[],
+                                            &["cat-file", "-e", &format!("HEAD:{p}")],
+                                        )
+                                        .await
+                                        .is_ok();
+                                    let exists_remote = self
+                                        .run_git(
+                                            &dir,
+                                            &[],
+                                            &["cat-file", "-e", &format!("{remote_ref}:{p}")],
+                                        )
+                                        .await
+                                        .is_ok();
+                                    let step_ok = if exists_local {
+                                        self.run_git(&dir, &[], &["checkout", "--ours", "--", p])
+                                            .await
+                                            .is_ok()
+                                            && self
+                                                .run_git(&dir, &[], &["add", "--", p])
+                                                .await
+                                                .is_ok()
+                                    } else if exists_remote {
+                                        self.run_git(&dir, &[], &["checkout", &remote_ref, "--", p])
+                                            .await
+                                            .is_ok()
+                                            && self
+                                                .run_git(&dir, &[], &["add", "--", p])
+                                                .await
+                                                .is_ok()
+                                    } else {
+                                        self.run_git(
+                                            &dir,
+                                            &[],
+                                            &["rm", "-f", "--ignore-unmatch", "--", p],
+                                        )
+                                        .await
+                                        .is_ok()
+                                    };
+                                    if !step_ok {
+                                        resolved = false;
+                                        break;
+                                    }
+                                    continue;
+                                }
+
+                                // For user/authoritative files, never silently overwrite local changes with remote:
+                                // preserve local version in place AND save remote version as a conflict sidecar
+                                // under `artifacts/conflicts/` when both sides exist and differ.
+                                let spec_remote = format!("{remote_ref}:{p}");
                                 let exists_remote = self
-                                    .run_git(&dir, &[], &["cat-file", "-e", &spec])
+                                    .run_git(&dir, &[], &["cat-file", "-e", &spec_remote])
                                     .await
                                     .is_ok();
-                                let step_ok = if exists_remote {
+                                let exists_local = self
+                                    .run_git(&dir, &[], &["cat-file", "-e", &format!("HEAD:{p}")])
+                                    .await
+                                    .is_ok();
+                                if exists_local
+                                    && exists_remote
+                                    && let Ok(remote_bytes) = Command::new("git")
+                                        .current_dir(&dir)
+                                        .args(["show", &spec_remote])
+                                        .stdin(std::process::Stdio::null())
+                                        .output()
+                                        .await
+                                    && remote_bytes.status.success()
+                                {
+                                    let safe_rel = p.replace(['/', '\\'], "__");
+                                    let sidecar_dir = dir.join("artifacts").join("conflicts");
+                                    let _ = tokio::fs::create_dir_all(&sidecar_dir).await;
+                                    let sidecar_path = sidecar_dir
+                                        .join(format!("{safe_rel}.remote-{short_remote}"));
+                                    let _ =
+                                        tokio::fs::write(&sidecar_path, &remote_bytes.stdout).await;
+                                    tracing::warn!(
+                                        workspace_id = %workspace_id,
+                                        path = %p,
+                                        remote_sha = %short_remote,
+                                        sidecar = %sidecar_path.display(),
+                                        "checkpoint reconcile conflict: kept local file and saved remote copy"
+                                    );
+                                }
+                                let step_ok = if exists_local {
+                                    self.run_git(&dir, &[], &["checkout", "--ours", "--", p])
+                                        .await
+                                        .is_ok()
+                                        && self.run_git(&dir, &[], &["add", "--", p]).await.is_ok()
+                                } else if exists_remote {
                                     self.run_git(&dir, &[], &["checkout", &remote_ref, "--", p])
                                         .await
                                         .is_ok()
@@ -3238,7 +3816,27 @@ impl GitWorkspaceService {
                     ctx_file.updated_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
                     Self::write_context_file_atomic(&dir, &ctx_file).await?;
                     context_digest_sha256 = compute_context_digest(&dir)?;
+                    Self::ensure_git_info_exclude(&dir).await;
                     self.run_git(&dir, &[], &["add", "-A"]).await?;
+                    let _ = self
+                        .run_git(
+                            &dir,
+                            &[],
+                            &[
+                                "rm",
+                                "-r",
+                                "--cached",
+                                "--ignore-unmatch",
+                                "--",
+                                "tmp",
+                                ".taskflow/runtime_state.json",
+                                ".taskflow/runtime_epoch",
+                                ".taskflow/runtime",
+                                ".taskflow/runtime.staging",
+                                ".taskflow/runtime.old",
+                            ],
+                        )
+                        .await;
                     let reconcile_msg = format!(
                         "checkpoint(reconcile): ws={} epoch={} rev={}",
                         workspace_id, epoch, ctx_file.context_revision
@@ -5320,5 +5918,256 @@ mod tests {
         let second = svc.inspect_repo_git_status(&work, &opts).await;
         assert_eq!(second.sync_state, GitRemoteSyncState::NoTrackingRef);
         assert!(second.remote_checked_live);
+    }
+
+    #[test]
+    fn sanitizer_preserves_drafts_and_runtime_dir_under_context_only_and_tmp_clean_works() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().join("work").to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        let ws_dir = svc.workspace_dir("WS-SAN-DRAFTS", None);
+        std::fs::create_dir_all(ws_dir.join("drafts/DRF-1/attachments")).unwrap();
+        std::fs::create_dir_all(ws_dir.join("artifacts")).unwrap();
+        std::fs::create_dir_all(ws_dir.join(".taskflow/runtime/ssh")).unwrap();
+        std::fs::create_dir_all(ws_dir.join("tmp/scratch")).unwrap();
+        std::fs::write(ws_dir.join("drafts/DRF-1/DRAFT.md"), "# Draft\n").unwrap();
+        std::fs::write(ws_dir.join("drafts/DRF-1/attachments/shot.png"), b"\x89PNG").unwrap();
+        std::fs::write(ws_dir.join("artifacts/out.txt"), "ok").unwrap();
+        std::fs::write(ws_dir.join(".taskflow/runtime/resources.json"), "{}").unwrap();
+        std::fs::write(ws_dir.join(".taskflow/runtime/ssh/k.key"), "secret").unwrap();
+        std::fs::write(ws_dir.join("tmp/scratch/temp.log"), "1234567890").unwrap();
+        std::fs::write(ws_dir.join("stray.txt"), "should purge").unwrap();
+
+        let stats =
+            WorkspaceSanitizer::enforce(&ws_dir, &WorkspaceRetentionPolicy::ContextOnly).unwrap();
+        assert!(ws_dir.join("drafts/DRF-1/DRAFT.md").exists());
+        assert!(ws_dir.join("drafts/DRF-1/attachments/shot.png").exists());
+        assert!(ws_dir.join("artifacts/out.txt").exists());
+        assert!(ws_dir.join(".taskflow/runtime/resources.json").exists());
+        assert!(ws_dir.join(".taskflow/runtime/ssh/k.key").exists());
+        assert!(!ws_dir.join("stray.txt").exists());
+        assert!(
+            !stats
+                .retained_files_hashes
+                .keys()
+                .any(|k| k.starts_with(".taskflow/runtime"))
+        );
+        assert!(
+            stats
+                .retained_files_hashes
+                .contains_key("drafts/DRF-1/attachments/shot.png")
+        );
+
+        let tmp_stats = svc
+            .inspect_workspace_tmp_stats("WS-SAN-DRAFTS", None)
+            .unwrap();
+        assert_eq!(tmp_stats.file_count, 1);
+        assert_eq!(tmp_stats.dir_count, 1);
+        assert_eq!(tmp_stats.total_bytes, 10);
+
+        let cleaned = svc.clean_workspace_tmp("WS-SAN-DRAFTS", None).unwrap();
+        assert_eq!(cleaned.removed_files, 1);
+        assert_eq!(cleaned.removed_dirs, 1);
+        assert_eq!(cleaned.freed_bytes, 10);
+        assert_eq!(cleaned.remaining_bytes, 0);
+        // Cleaning tmp/ must NOT touch .taskflow/runtime!
+        assert!(ws_dir.join(".taskflow/runtime/resources.json").exists());
+    }
+
+    #[tokio::test]
+    async fn refresh_data_repo_now_fast_forwards_and_skips_dirty_or_diverged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("remote.git");
+        let peer = tmp.path().join("peer");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&peer).unwrap();
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().join("wsroot").to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        svc.run_git(&bare, &[], &["init", "--bare", "-b", "main"])
+            .await
+            .unwrap();
+        svc.run_git(&peer, &[], &["init", "-b", "main"])
+            .await
+            .unwrap();
+        svc.configure_git_repo_identity(&peer).await.unwrap();
+        let bare_str = bare.to_string_lossy().to_string();
+        svc.run_git(&peer, &[], &["remote", "add", "origin", &bare_str])
+            .await
+            .unwrap();
+        std::fs::write(peer.join("code.rs"), "fn v1() {}\n").unwrap();
+        svc.run_git(&peer, &[], &["add", "-A"]).await.unwrap();
+        svc.run_git(&peer, &[], &["commit", "-m", "v1"])
+            .await
+            .unwrap();
+        svc.run_git(&peer, &[], &["push", "-u", "origin", "main"])
+            .await
+            .unwrap();
+
+        let data_dir = svc.workspace_root().join(".workdata").join("WS-PULL");
+        std::fs::create_dir_all(data_dir.parent().unwrap()).unwrap();
+        svc.run_git(
+            data_dir.parent().unwrap(),
+            &[],
+            &["clone", &bare_str, data_dir.to_string_lossy().as_ref()],
+        )
+        .await
+        .unwrap();
+        svc.configure_git_repo_identity(&data_dir).await.unwrap();
+
+        let pds = ProcessDataStoreConfig {
+            enabled: true,
+            git_repo_url: bare_str.clone(),
+            base_ref: "main".into(),
+            work_branch: Some("main".into()),
+            sync_policy: DataRepoSyncPolicy::ManualPushOnly,
+            credential_ref: None,
+            clone_depth: None,
+            required_disk_mb: 0,
+            storage_tags: Vec::new(),
+        };
+        let req = RefreshDataRepoRequest {
+            workspace_id: "WS-PULL".into(),
+            work_dir: None,
+            epoch: 1,
+            instance_token: String::new(),
+            process_data_store: pds,
+        };
+
+        // 1) Already up to date
+        let r0 = svc.refresh_data_repo_now(&req).await.unwrap();
+        assert_eq!(r0.status, "ALREADY_UP_TO_DATE");
+        assert!(!r0.updated);
+
+        // 2) Peer pushes v2 -> dirty local skips pull
+        std::fs::write(peer.join("code.rs"), "fn v2() {}\n").unwrap();
+        svc.run_git(&peer, &[], &["add", "-A"]).await.unwrap();
+        svc.run_git(&peer, &[], &["commit", "-m", "v2"])
+            .await
+            .unwrap();
+        svc.run_git(&peer, &[], &["push", "origin", "main"])
+            .await
+            .unwrap();
+
+        std::fs::write(data_dir.join("dirty.tmp"), "wip").unwrap();
+        let r1 = svc.refresh_data_repo_now(&req).await.unwrap();
+        assert_eq!(r1.status, "DIRTY_SKIPPED");
+        assert!(!r1.updated);
+        assert_eq!(r1.behind_count, 1);
+
+        // 3) Clean local -> fast-forwards cleanly
+        std::fs::remove_file(data_dir.join("dirty.tmp")).unwrap();
+        let r2 = svc.refresh_data_repo_now(&req).await.unwrap();
+        assert_eq!(r2.status, "FAST_FORWARDED");
+        assert!(r2.updated);
+        assert_eq!(
+            std::fs::read_to_string(data_dir.join("code.rs")).unwrap(),
+            "fn v2() {}\n"
+        );
+
+        // 4) Branch mismatch skips pull
+        svc.run_git(&data_dir, &[], &["checkout", "-b", "feature/other"])
+            .await
+            .unwrap();
+        let r3 = svc.refresh_data_repo_now(&req).await.unwrap();
+        assert_eq!(r3.status, "BRANCH_MISMATCH_SKIPPED");
+        assert!(!r3.updated);
+
+        // 5) Detached HEAD skips pull
+        svc.run_git(&data_dir, &[], &["checkout", "--detach", "HEAD"])
+            .await
+            .unwrap();
+        let r4 = svc.refresh_data_repo_now(&req).await.unwrap();
+        assert_eq!(r4.status, "DETACHED_HEAD_SKIPPED");
+        assert!(!r4.updated);
+    }
+
+    #[test]
+    fn context_digest_ignores_taskflow_runtime_secrets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join("artifacts")).unwrap();
+        std::fs::write(ws.join("artifacts/report.md"), "# report\n").unwrap();
+
+        let d1 = compute_context_digest(&ws).unwrap();
+
+        std::fs::create_dir_all(ws.join(".taskflow/runtime/ssh")).unwrap();
+        std::fs::write(
+            ws.join(".taskflow/runtime/ssh/prod.key"),
+            "-----BEGIN PRIVATE KEY-----\nSECRET\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws.join(".taskflow/runtime.staging")).unwrap();
+        std::fs::write(ws.join(".taskflow/runtime.staging/tmp.env"), "TOKEN=abc\n").unwrap();
+
+        let d2 = compute_context_digest(&ws).unwrap();
+        assert_eq!(
+            d1, d2,
+            ".taskflow/runtime* secret files must not affect context digest"
+        );
+    }
+
+    #[test]
+    fn save_chat_attachments_blocks_symlink_and_avoids_orphans_on_partial_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        let ws_dir = svc.workspace_dir("WS-ATT-SAFE", None);
+        std::fs::create_dir_all(ws_dir.join("tmp")).unwrap();
+
+        // 1) Partial invalid payload (2nd file has bad base64) must fail BEFORE creating any upload directory.
+        let err = svc
+            .save_chat_attachments(&AgentUploadChatAttachmentsRequest {
+                workspace_id: "WS-ATT-SAFE".into(),
+                work_dir: None,
+                files: vec![
+                    taskflow_proto::AgentUploadChatAttachmentItem {
+                        filename: "ok.txt".into(),
+                        mime_type: "text/plain".into(),
+                        content_base64: BASE64.encode(b"valid"),
+                    },
+                    taskflow_proto::AgentUploadChatAttachmentItem {
+                        filename: "bad.txt".into(),
+                        mime_type: "text/plain".into(),
+                        content_base64: "%%%not-base64%%%".into(),
+                    },
+                ],
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid base64"));
+        assert!(
+            !ws_dir.join("tmp/chat-attachments").exists(),
+            "failed upload must not leave orphan chat-attachments directories"
+        );
+
+        // 2) Symlinked tmp/chat-attachments pointing outside workspace must be rejected.
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside-target");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, ws_dir.join("tmp/chat-attachments")).unwrap();
+            let sym_err = svc
+                .save_chat_attachments(&AgentUploadChatAttachmentsRequest {
+                    workspace_id: "WS-ATT-SAFE".into(),
+                    work_dir: None,
+                    files: vec![taskflow_proto::AgentUploadChatAttachmentItem {
+                        filename: "escape.txt".into(),
+                        mime_type: "text/plain".into(),
+                        content_base64: BASE64.encode(b"pwned"),
+                    }],
+                })
+                .unwrap_err();
+            assert!(
+                sym_err.to_string().contains("symlink"),
+                "expected symlink rejection, got: {sym_err}"
+            );
+            assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+        }
     }
 }

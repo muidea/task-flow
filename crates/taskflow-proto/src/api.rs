@@ -655,6 +655,7 @@ pub struct PatchTaskItemRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubmitWorkspaceTurnRequest {
+    #[serde(default)]
     pub prompt: String,
     #[serde(default)]
     pub session_key: Option<String>,
@@ -670,6 +671,14 @@ pub struct SubmitWorkspaceTurnRequest {
     pub target_node_id: Option<String>,
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<TurnAttachmentRef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadChatAttachmentsResponse {
+    pub workspace_id: String,
+    pub attachments: Vec<TurnAttachmentRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -370,6 +370,10 @@ pub struct DraftEntry {
     pub match_candidates: Vec<DraftMatchCandidate>,
     #[serde(default)]
     pub suggested_dispatch_mode: Option<DraftDispatchMode>,
+    #[serde(default)]
+    pub matched_catalog_rev: i64,
+    #[serde(default)]
+    pub match_stale: bool,
 
     #[serde(default)]
     pub merged_from_ids: Vec<String>,
@@ -389,6 +393,8 @@ pub struct DraftEntry {
     pub dispatched_commit_sha: Option<String>,
     #[serde(default)]
     pub dispatched_at: Option<String>,
+    #[serde(default)]
+    pub dispatch_history: Vec<DraftDispatchAudit>,
 
     #[serde(default)]
     pub completed_at: Option<String>,
@@ -440,6 +446,10 @@ pub struct DraftListCounts {
 pub struct DraftListResponse {
     pub entries: Vec<DraftEntry>,
     pub counts: DraftListCounts,
+    #[serde(default)]
+    pub workspace_catalog_rev: i64,
+    #[serde(default)]
+    pub stale_match_count: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -610,10 +620,14 @@ pub struct CreateDraftRequest {
     pub priority: Option<TaskPriority>,
     #[serde(default)]
     pub auto_triage: Option<bool>,
+    #[serde(default)]
+    pub async_triage: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PatchDraftRequest {
+    #[serde(default)]
+    pub raw_content: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
@@ -638,6 +652,10 @@ pub struct PatchDraftRequest {
     pub resolution_summary: Option<String>,
     #[serde(default)]
     pub lock_edited_fields: Option<bool>,
+    #[serde(default)]
+    pub retriage: Option<bool>,
+    #[serde(default)]
+    pub async_triage: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -778,6 +796,8 @@ pub struct UpdateDraftCleanupSettingsRequest {
 pub struct RetriageDraftRequest {
     #[serde(default)]
     pub force_overwrite: bool,
+    #[serde(default)]
+    pub async_triage: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -789,6 +809,93 @@ pub struct MergeDraftsRequest {
     pub raw_content_override: Option<String>,
     #[serde(default)]
     pub auto_triage: Option<bool>,
+    #[serde(default)]
+    pub async_triage: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DraftDispatchAudit {
+    pub from_workspace_id: String,
+    pub to_workspace_id: String,
+    #[serde(default)]
+    pub from_task_id: Option<String>,
+    #[serde(default)]
+    pub from_item_id: Option<String>,
+    #[serde(default)]
+    pub from_session_key: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    pub rerouted_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RematchDraftsMode {
+    L1Only,
+    #[default]
+    FullRetriage,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RematchDraftsRequest {
+    #[serde(default)]
+    pub draft_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub mode: RematchDraftsMode,
+    #[serde(default)]
+    pub only_stale: Option<bool>,
+    #[serde(default)]
+    pub force_overwrite: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RematchDraftsResponse {
+    pub catalog_rev: i64,
+    pub affected_count: u64,
+    #[serde(default)]
+    pub enqueued_ids: Vec<String>,
+    #[serde(default)]
+    pub l1_updated_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RerouteDraftRequest {
+    pub target_workspace_id: String,
+    #[serde(default)]
+    pub mode: DraftDispatchMode,
+    #[serde(default)]
+    pub existing_task_id: Option<String>,
+    #[serde(default)]
+    pub task_name: Option<String>,
+    #[serde(default)]
+    pub agent_profile: Option<String>,
+    #[serde(default)]
+    pub session_target: Option<String>,
+    #[serde(default)]
+    pub trigger_immediately: Option<bool>,
+    #[serde(default)]
+    pub handover_attachments: Option<bool>,
+    #[serde(default)]
+    pub interrupt_running: Option<bool>,
+    #[serde(default)]
+    pub mark_old_handover: Option<bool>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RerouteDraftResponse {
+    pub draft: DraftEntry,
+    #[serde(default)]
+    pub cancelled_old_item_id: Option<String>,
+    #[serde(default)]
+    pub created_task_id: Option<String>,
+    #[serde(default)]
+    pub created_item_id: Option<String>,
+    #[serde(default)]
+    pub created_session_key: Option<String>,
+    #[serde(default)]
+    pub handover_commit_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

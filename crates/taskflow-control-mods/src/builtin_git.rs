@@ -1374,6 +1374,11 @@ impl BuiltinGitService {
         let required_lines = [
             ".taskflow/runtime_state.json",
             ".taskflow/runtime_epoch",
+            ".taskflow/runtime/",
+            ".taskflow/runtime.staging/",
+            ".taskflow/runtime.old/",
+            ".taskflow/*.tmp",
+            ".taskflow/**/*.tmp",
             "tmp/",
         ];
         for line in required_lines {
@@ -2825,6 +2830,12 @@ fn compute_in_memory_context_digest(files: &BTreeMap<String, Vec<u8>>) -> String
             || rel.starts_with(".git/")
             || rel == ".taskflow/runtime_state.json"
             || rel == ".taskflow/runtime_epoch"
+            || rel == ".taskflow/runtime"
+            || rel.starts_with(".taskflow/runtime/")
+            || rel == ".taskflow/runtime.staging"
+            || rel.starts_with(".taskflow/runtime.staging/")
+            || rel == ".taskflow/runtime.old"
+            || rel.starts_with(".taskflow/runtime.old/")
             || rel == "tmp"
             || rel.starts_with("tmp/")
         {

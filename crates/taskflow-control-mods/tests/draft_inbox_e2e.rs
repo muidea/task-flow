@@ -354,6 +354,35 @@ async fn shutdown_app(h: ApplicationHandle) {
     let _ = h.shutdown_checked(ShutdownOptions::default()).await;
 }
 
+async fn wait_for_draft_triage_settled(
+    client: &reqwest::Client,
+    ctrl_url: &str,
+    adm: &str,
+    draft_id: &str,
+) -> DraftEntry {
+    for _ in 0..200 {
+        let d: DraftEntry = client
+            .get(format!("{ctrl_url}/api/v1/drafts/{draft_id}"))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if matches!(
+            d.triage_status,
+            taskflow_proto::DraftTriageStatus::Done | taskflow_proto::DraftTriageStatus::Failed
+        ) {
+            return d;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("draft '{draft_id}' async triage did not settle within timeout");
+}
+
 #[tokio::test]
 async fn e2e_draft_capture_triage_merge_and_dispatch_attachment_handover() {
     let dir = TempDir::new().unwrap();
@@ -452,7 +481,7 @@ async fn e2e_draft_capture_triage_merge_and_dispatch_attachment_handover() {
     mp_body.extend_from_slice(&svg_bytes);
     mp_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
-    let d1: DraftEntry = client
+    let d1_created: DraftEntry = client
         .post(format!("{ctrl_url}/api/v1/drafts"))
         .bearer_auth(adm)
         .header(
@@ -468,6 +497,7 @@ async fn e2e_draft_capture_triage_merge_and_dispatch_attachment_handover() {
         .json()
         .await
         .unwrap();
+    let d1 = wait_for_draft_triage_settled(&client, &ctrl_url, adm, &d1_created.draft_id).await;
     assert_eq!(d1.domain, Some(DraftDomain::Work));
     assert_eq!(d1.kind, Some(DraftKind::Issue));
     assert_eq!(d1.priority, Some(TaskPriority::P1));
@@ -500,6 +530,7 @@ async fn e2e_draft_capture_triage_merge_and_dispatch_attachment_handover() {
             title: Some("合并修复气泡与收件箱".into()),
             raw_content_override: None,
             auto_triage: Some(true),
+            async_triage: Some(false),
         })
         .send()
         .await
@@ -955,7 +986,7 @@ async fn e2e_webhook_ingest_idempotency_auth_isolation_and_llm_triage() {
         .unwrap();
     assert_eq!(cfg.mode, DraftTriageMode::LlmApi);
 
-    let llm_triaged: DraftEntry = client
+    let _llm_queued: DraftEntry = client
         .post(format!(
             "{ctrl_url}/api/v1/drafts/{}/triage",
             body1.draft.draft_id
@@ -970,13 +1001,15 @@ async fn e2e_webhook_ingest_idempotency_auth_isolation_and_llm_triage() {
         .json()
         .await
         .unwrap();
+    let llm_triaged =
+        wait_for_draft_triage_settled(&client, &ctrl_url, adm, &body1.draft.draft_id).await;
     assert_eq!(llm_triaged.triage_provider, Some(DraftTriageMode::LlmApi));
     assert_eq!(llm_triaged.title.as_deref(), Some("LLM 整理滤芯清单"));
     assert!(llm_triaged.triage_error.is_none());
 
-    // Malformed LLM output gracefully falls back to L1 rules.
+    // Malformed LLM output gracefully falls back to L1 rules and records triage_status=FAILED for retry visibility.
     fail_json.store(true, Ordering::SeqCst);
-    let fallback: DraftEntry = client
+    let _fallback_queued: DraftEntry = client
         .post(format!(
             "{ctrl_url}/api/v1/drafts/{}/triage",
             body1.draft.draft_id
@@ -991,6 +1024,12 @@ async fn e2e_webhook_ingest_idempotency_auth_isolation_and_llm_triage() {
         .json()
         .await
         .unwrap();
+    let fallback =
+        wait_for_draft_triage_settled(&client, &ctrl_url, adm, &body1.draft.draft_id).await;
+    assert_eq!(
+        fallback.triage_status,
+        taskflow_proto::DraftTriageStatus::Failed
+    );
     assert_eq!(fallback.triage_provider, Some(DraftTriageMode::RulesOnly));
     assert!(fallback.triage_error.is_some());
 
@@ -1237,7 +1276,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .error_for_status()
         .unwrap();
 
-    let created: DraftEntry = client
+    let created_queued: DraftEntry = client
         .post(format!("{ctrl_url}/api/v1/drafts"))
         .bearer_auth(adm)
         .json(&CreateDraftRequest {
@@ -1253,6 +1292,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .json()
         .await
         .unwrap();
+    let created =
+        wait_for_draft_triage_settled(&client, &ctrl_url, adm, &created_queued.draft_id).await;
 
     assert!(
         !sentinel_path.exists(),
@@ -2052,6 +2093,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             thought_level: None,
             target_node_id: None,
             idempotency_key: Some("turn-main-1".into()),
+            attachments: Vec::new(),
         })
         .send()
         .await
@@ -2262,6 +2304,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             thought_level: None,
             target_node_id: None,
             idempotency_key: Some("turn-main-2".into()),
+            attachments: Vec::new(),
         })
         .send()
         .await
@@ -2657,6 +2700,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             thought_level: None,
             target_node_id: None,
             idempotency_key: Some("turn-trig-main-1".into()),
+            attachments: Vec::new(),
         })
         .send()
         .await
@@ -3114,6 +3158,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             thought_level: None,
             target_node_id: None,
             idempotency_key: Some("turn-trig-main-slow-1".into()),
+            attachments: Vec::new(),
         })
         .send()
         .await
@@ -3254,6 +3299,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             thought_level: None,
             target_node_id: None,
             idempotency_key: Some("turn-trig-main-slow-2".into()),
+            attachments: Vec::new(),
         })
         .send()
         .await
@@ -3609,6 +3655,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             tags: None,
             priority: Some(TaskPriority::P1),
             auto_triage: Some(false),
+            async_triage: Some(false),
         })
         .send()
         .await
@@ -3867,6 +3914,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             tags: None,
             priority: Some(TaskPriority::P1),
             auto_triage: Some(false),
+            async_triage: Some(false),
         })
         .send()
         .await
@@ -4012,6 +4060,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             tags: None,
             priority: Some(TaskPriority::P2),
             auto_triage: Some(false),
+            async_triage: Some(false),
         })
         .send()
         .await
@@ -4199,6 +4248,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             tags: None,
             priority: Some(TaskPriority::P1),
             auto_triage: Some(false),
+            async_triage: Some(false),
         })
         .send()
         .await
@@ -4348,6 +4398,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             tags: None,
             priority: Some(TaskPriority::P2),
             auto_triage: Some(false),
+            async_triage: Some(false),
         })
         .send()
         .await
@@ -4493,5 +4544,346 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     );
 
     shutdown_app(agent_h).await;
+    shutdown_app(ctrl_h).await;
+}
+
+#[tokio::test]
+async fn e2e_async_draft_reedit_workspace_auto_rematch_and_reroute() {
+    use taskflow_proto::{
+        DraftStatus, DraftTriageStatus, PatchDraftRequest, RerouteDraftRequest,
+        RerouteDraftResponse, Workspace,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let adm = "adm-async-rematch";
+    let cls = "cls-async-rematch";
+    let (ctrl_h, ctrl_url) = start_control(tmp.path(), Some(adm), Some(cls)).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Create initial workspace ws-alpha
+    let _ws_a: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: Some("ws-alpha".into()),
+            name: "Alpha Generic".into(),
+            owner_group: "core".into(),
+            common_goal: "general backend".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec!["backend".into()],
+            routing_keywords: vec!["后端".into()],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 2. Create draft asynchronously (default async_triage=true) -> returns immediately with PENDING
+    let queued: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "后端支付对账发票税率计算误差排查".into(),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(queued.triage_status, DraftTriageStatus::Pending);
+
+    let triaged = wait_for_draft_triage_settled(&client, &ctrl_url, adm, &queued.draft_id).await;
+    assert_eq!(triaged.triage_status, DraftTriageStatus::Done);
+    assert_eq!(triaged.matched_workspace_id.as_deref(), Some("ws-alpha"));
+    let rev_before = triaged.matched_catalog_rev;
+
+    // 3. Edit raw_content and lock title, trigger async retriage -> title lock preserved, raw_content updated
+    let patched: DraftEntry = client
+        .patch(format!("{ctrl_url}/api/v1/drafts/{}", triaged.draft_id))
+        .bearer_auth(adm)
+        .json(&PatchDraftRequest {
+            title: Some("锁定：发票税率核对".into()),
+            raw_content: Some("后端支付对账发票税率与增值税开票误差紧急排查".into()),
+            retriage: Some(true),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        patched.raw_content,
+        "后端支付对账发票税率与增值税开票误差紧急排查"
+    );
+    let retriaged = wait_for_draft_triage_settled(&client, &ctrl_url, adm, &triaged.draft_id).await;
+    assert_eq!(retriaged.title.as_deref(), Some("锁定：发票税率核对"));
+
+    // 4. Create a more specialized workspace ws-billing -> catalog rev bumps and auto-rematches draft!
+    let _ws_b: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: Some("ws-billing".into()),
+            name: "Billing & Invoices".into(),
+            owner_group: "finance".into(),
+            common_goal: "payment invoice tax".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec!["finance".into()],
+            routing_keywords: vec!["支付".into(), "发票".into(), "税率".into(), "增值税".into()],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Poll until auto-rematch updates matched_workspace_id to ws-billing while preserving locked title
+    let mut rematched = retriaged.clone();
+    for _ in 0..100 {
+        let d: DraftEntry = client
+            .get(format!("{ctrl_url}/api/v1/drafts/{}", triaged.draft_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.matched_catalog_rev > rev_before
+            && d.triage_status == DraftTriageStatus::Done
+            && d.matched_workspace_id.as_deref() == Some("ws-billing")
+        {
+            rematched = d;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        rematched.matched_workspace_id.as_deref(),
+        Some("ws-billing")
+    );
+    assert_eq!(rematched.title.as_deref(), Some("锁定：发票税率核对"));
+    assert!(rematched.matched_catalog_rev > rev_before);
+
+    // 5. Upload an attachment before dispatching to ws-alpha, verify invalid reroute pre-validation,
+    //    then reroute to ws-billing and confirm attachment is re-handed over from ws-alpha's BuiltinGit.
+    let boundary = "----TaskFlowRerouteAttBoundary99";
+    let mut mp_body = Vec::new();
+    mp_body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"invoice.txt\"\r\nContent-Type: text/plain\r\n\r\ninvoice-id=INV-2026-99\ntax_rate=0.06\n\r\n--{boundary}--\r\n"
+        )
+        .as_bytes(),
+    );
+    let _att_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/attachments",
+            triaged.draft_id
+        ))
+        .bearer_auth(adm)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(mp_body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let disp: DispatchDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/dispatch",
+            triaged.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&DispatchDraftRequest {
+            workspace_id: "ws-alpha".into(),
+            mode: DraftDispatchMode::WorkTask,
+            existing_task_id: None,
+            task_name: None,
+            agent_profile: None,
+            session_target: None,
+            trigger_immediately: Some(false),
+            handover_attachments: Some(true),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(disp.draft.status, DraftStatus::Dispatched);
+    assert_eq!(
+        disp.draft.dispatched_workspace_id.as_deref(),
+        Some("ws-alpha")
+    );
+    assert_eq!(disp.draft.attachments.len(), 1);
+    assert_eq!(
+        disp.draft.attachments[0].handover_workspace_id.as_deref(),
+        Some("ws-alpha")
+    );
+
+    // Invalid reroute mode must be rejected BEFORE mutating the dispatched draft or cancelling old task.
+    let bad_reroute = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/reroute",
+            triaged.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&RerouteDraftRequest {
+            target_workspace_id: "ws-billing".into(),
+            mode: DraftDispatchMode::KeepNote,
+            existing_task_id: None,
+            task_name: None,
+            agent_profile: None,
+            session_target: None,
+            trigger_immediately: Some(false),
+            handover_attachments: Some(true),
+            interrupt_running: Some(false),
+            mark_old_handover: Some(true),
+            reason: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_reroute.status(), reqwest::StatusCode::BAD_REQUEST);
+    let intact: DraftEntry = client
+        .get(format!("{ctrl_url}/api/v1/drafts/{}", triaged.draft_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(intact.status, DraftStatus::Dispatched);
+    assert_eq!(intact.dispatched_workspace_id.as_deref(), Some("ws-alpha"));
+    assert!(intact.dispatch_history.is_empty());
+
+    let rerouted: RerouteDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/reroute",
+            triaged.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&RerouteDraftRequest {
+            target_workspace_id: "ws-billing".into(),
+            mode: DraftDispatchMode::WorkTask,
+            existing_task_id: None,
+            task_name: None,
+            agent_profile: None,
+            session_target: None,
+            trigger_immediately: Some(false),
+            handover_attachments: Some(true),
+            interrupt_running: Some(false),
+            mark_old_handover: Some(true),
+            reason: Some("新建了更专职的计费工作区".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rerouted.draft.status, DraftStatus::Dispatched);
+    assert_eq!(
+        rerouted.draft.dispatched_workspace_id.as_deref(),
+        Some("ws-billing")
+    );
+    assert_eq!(rerouted.draft.dispatch_history.len(), 1);
+    assert_eq!(
+        rerouted.draft.dispatch_history[0].from_workspace_id,
+        "ws-alpha"
+    );
+    assert_eq!(
+        rerouted.draft.dispatch_history[0].to_workspace_id,
+        "ws-billing"
+    );
+    assert!(rerouted.cancelled_old_item_id.is_some());
+    assert_eq!(rerouted.draft.attachments.len(), 1);
+    assert_eq!(
+        rerouted.draft.attachments[0]
+            .handover_workspace_id
+            .as_deref(),
+        Some("ws-billing"),
+        "rerouted draft must re-hand over previously handed-over attachments to target workspace"
+    );
+    let expected_att_path = rerouted.draft.attachments[0]
+        .handover_rel_path
+        .as_deref()
+        .expect("re-handed-over attachment rel_path");
+    let ws_b_file: serde_json::Value = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/ws-billing/files/content"
+        ))
+        .bearer_auth(adm)
+        .query(&[("path", expected_att_path)])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        ws_b_file["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("INV-2026-99"),
+        "target workspace must contain exact re-handed-over attachment content: {ws_b_file:?}"
+    );
+
     shutdown_app(ctrl_h).await;
 }

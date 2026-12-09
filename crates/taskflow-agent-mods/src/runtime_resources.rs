@@ -9,10 +9,13 @@ use taskflow_proto::{
     ResolvedSecretEntry, ResolvedWorkspaceResourcesPayload, TaskFlowError, TaskFlowResult,
 };
 
-pub const RUNTIME_DIR_REL: &str = "tmp/.taskflow-runtime";
-pub const RUNTIME_STAGING_DIR_REL: &str = "tmp/.taskflow-runtime.staging";
-pub const RUNTIME_OLD_DIR_REL: &str = "tmp/.taskflow-runtime.old";
-pub const RUNTIME_SSH_DIR_REL: &str = "tmp/.taskflow-runtime/ssh";
+pub const RUNTIME_DIR_REL: &str = ".taskflow/runtime";
+pub const RUNTIME_STAGING_DIR_REL: &str = ".taskflow/runtime.staging";
+pub const RUNTIME_OLD_DIR_REL: &str = ".taskflow/runtime.old";
+pub const RUNTIME_SSH_DIR_REL: &str = ".taskflow/runtime/ssh";
+pub const LEGACY_RUNTIME_DIR_REL: &str = "tmp/.taskflow-runtime";
+pub const LEGACY_RUNTIME_STAGING_DIR_REL: &str = "tmp/.taskflow-runtime.staging";
+pub const LEGACY_RUNTIME_OLD_DIR_REL: &str = "tmp/.taskflow-runtime.old";
 pub const SSH_DIR_PLACEHOLDER: &str = "__TASKFLOW_RUNTIME_SSH_DIR__";
 const MIN_REDACT_LEN: usize = 4;
 
@@ -340,18 +343,27 @@ fn safe_wipe_tree(root: &Path) {
     }
 }
 
-/// Overwrites runtime files with zeros without following symlinks and removes `tmp/.taskflow-runtime/`.
+/// Overwrites runtime files with zeros without following symlinks and removes `.taskflow/runtime/`
+/// as well as any legacy `tmp/.taskflow-runtime/` leftovers.
 pub fn wipe_runtime_resources(ws_dir: &Path) {
-    let tmp_dir = ws_dir.join("tmp");
-    let Ok(tmp_meta) = std::fs::symlink_metadata(&tmp_dir) else {
-        return;
-    };
-    if tmp_meta.file_type().is_symlink() || !tmp_meta.file_type().is_dir() {
-        return;
+    let tf_dir = ws_dir.join(".taskflow");
+    if let Ok(tf_meta) = std::fs::symlink_metadata(&tf_dir)
+        && !tf_meta.file_type().is_symlink()
+        && tf_meta.file_type().is_dir()
+    {
+        safe_wipe_tree(&ws_dir.join(RUNTIME_STAGING_DIR_REL));
+        safe_wipe_tree(&ws_dir.join(RUNTIME_OLD_DIR_REL));
+        safe_wipe_tree(&ws_dir.join(RUNTIME_DIR_REL));
     }
-    safe_wipe_tree(&ws_dir.join(RUNTIME_STAGING_DIR_REL));
-    safe_wipe_tree(&ws_dir.join(RUNTIME_OLD_DIR_REL));
-    safe_wipe_tree(&ws_dir.join(RUNTIME_DIR_REL));
+    let tmp_dir = ws_dir.join("tmp");
+    if let Ok(tmp_meta) = std::fs::symlink_metadata(&tmp_dir)
+        && !tmp_meta.file_type().is_symlink()
+        && tmp_meta.file_type().is_dir()
+    {
+        safe_wipe_tree(&ws_dir.join(LEGACY_RUNTIME_STAGING_DIR_REL));
+        safe_wipe_tree(&ws_dir.join(LEGACY_RUNTIME_OLD_DIR_REL));
+        safe_wipe_tree(&ws_dir.join(LEGACY_RUNTIME_DIR_REL));
+    }
 }
 
 fn validate_safe_key_filename(name: &str) -> TaskFlowResult<&str> {
@@ -484,28 +496,28 @@ pub fn materialize_runtime_resources(
         });
     }
 
-    let tmp_dir = ws_dir.join("tmp");
-    if let Ok(meta) = std::fs::symlink_metadata(&tmp_dir) {
+    let tf_dir = ws_dir.join(".taskflow");
+    if let Ok(meta) = std::fs::symlink_metadata(&tf_dir) {
         if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
             return Err(TaskFlowError::InvalidRequest(
-                "workspace 'tmp' directory cannot be a symlink or non-directory".into(),
+                "workspace '.taskflow' directory cannot be a symlink or non-directory".into(),
             ));
         }
     } else {
-        std::fs::create_dir_all(&tmp_dir).map_err(|e| {
+        std::fs::create_dir_all(&tf_dir).map_err(|e| {
             TaskFlowError::Internal(format!(
-                "failed creating workspace tmp dir {}: {e}",
-                tmp_dir.display()
+                "failed creating workspace .taskflow dir {}: {e}",
+                tf_dir.display()
             ))
         })?;
     }
 
-    let canon_tmp = std::fs::canonicalize(&tmp_dir).unwrap_or_else(|_| tmp_dir.clone());
-    let final_runtime_dir = canon_tmp.join(".taskflow-runtime");
+    let canon_tf = std::fs::canonicalize(&tf_dir).unwrap_or_else(|_| tf_dir.clone());
+    let final_runtime_dir = canon_tf.join("runtime");
     let final_ssh_dir = final_runtime_dir.join("ssh");
     let ssh_dir_str = format_openssh_path(&final_ssh_dir);
 
-    let staging_dir = tmp_dir.join(".taskflow-runtime.staging");
+    let staging_dir = tf_dir.join("runtime.staging");
     let staging_ssh_dir = staging_dir.join("ssh");
     safe_wipe_tree(&staging_dir);
     std::fs::create_dir_all(&staging_ssh_dir).map_err(|e| {
@@ -599,8 +611,8 @@ pub fn materialize_runtime_resources(
         }
     };
 
-    let final_dir = tmp_dir.join(".taskflow-runtime");
-    let old_dir = tmp_dir.join(".taskflow-runtime.old");
+    let final_dir = tf_dir.join("runtime");
+    let old_dir = tf_dir.join("runtime.old");
     safe_wipe_tree(&old_dir);
     let moved_old = match std::fs::symlink_metadata(&final_dir) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -630,6 +642,16 @@ pub fn materialize_runtime_resources(
     if moved_old {
         safe_wipe_tree(&old_dir);
     }
+    // Clean up any legacy `tmp/.taskflow-runtime*` left over from earlier versions.
+    let legacy_tmp = ws_dir.join("tmp");
+    if let Ok(tmp_meta) = std::fs::symlink_metadata(&legacy_tmp)
+        && !tmp_meta.file_type().is_symlink()
+        && tmp_meta.file_type().is_dir()
+    {
+        safe_wipe_tree(&ws_dir.join(LEGACY_RUNTIME_STAGING_DIR_REL));
+        safe_wipe_tree(&ws_dir.join(LEGACY_RUNTIME_OLD_DIR_REL));
+        safe_wipe_tree(&ws_dir.join(LEGACY_RUNTIME_DIR_REL));
+    }
 
     Ok(MaterializedRuntimeResources {
         synced_digest: payload.bundle_digest.clone(),
@@ -639,21 +661,32 @@ pub fn materialize_runtime_resources(
     })
 }
 
-/// Returns `true` when `rel_path` falls under `tmp/.taskflow-runtime/` and is not an allowed
-/// directory or non-secret descriptor (`resources.json` / `ssh/config`).
+/// Returns `true` when `rel_path` falls under `.taskflow/runtime/` (or legacy `tmp/.taskflow-runtime/`)
+/// and is not an allowed directory or non-secret descriptor (`resources.json` / `ssh/config`).
 pub fn is_blocked_runtime_rel_path(rel_path: &str) -> bool {
     let trimmed = rel_path.trim().replace('\\', "/");
     let lower = trimmed
         .trim_start_matches("./")
         .trim_end_matches('/')
         .to_ascii_lowercase();
-    if lower == "tmp/.taskflow-runtime" || lower == "tmp/.taskflow-runtime/ssh" {
-        return false;
+    for base in [".taskflow/runtime", "tmp/.taskflow-runtime"] {
+        if lower == base || lower == format!("{base}/ssh") {
+            return false;
+        }
+        if let Some(rest) = lower.strip_prefix(&format!("{base}/")) {
+            return rest != "resources.json" && rest != "ssh/config";
+        }
+        let staging = format!("{base}.staging");
+        let old = format!("{base}.old");
+        if lower == staging
+            || lower.starts_with(&format!("{staging}/"))
+            || lower == old
+            || lower.starts_with(&format!("{old}/"))
+        {
+            return true;
+        }
     }
-    if let Some(rest) = lower.strip_prefix("tmp/.taskflow-runtime/") {
-        return rest != "resources.json" && rest != "ssh/config";
-    }
-    lower == "tmp/.taskflow-runtime.staging" || lower.starts_with("tmp/.taskflow-runtime.staging/")
+    false
 }
 
 /// Returns `true` for control runtime metadata files (`.taskflow/runtime_state.json`).
@@ -686,14 +719,19 @@ fn resolve_rel_path_under_ws(ws_dir: &Path, candidate: &Path) -> Option<String> 
     None
 }
 
-/// Blocks file-read/download tools from reading private keys or secret bundles under `tmp/.taskflow-runtime/`.
-/// Strict allowlist inside `tmp/.taskflow-runtime/`: only `resources.json` and `ssh/config` remain readable.
+/// Blocks file-read/download tools from reading private keys or secret bundles under `.taskflow/runtime/`
+/// (or legacy `tmp/.taskflow-runtime/`).
+/// Strict allowlist inside runtime dir: only `resources.json` and `ssh/config` remain readable.
 pub fn is_blocked_runtime_secret_path(ws_dir: &Path, candidate: &Path) -> bool {
     let Some(rel_fwd) = resolve_rel_path_under_ws(ws_dir, candidate) else {
         return false;
     };
     let lower = rel_fwd.to_ascii_lowercase();
-    if lower == "tmp/.taskflow-runtime" || lower == "tmp/.taskflow-runtime/ssh" {
+    if lower == ".taskflow/runtime"
+        || lower == ".taskflow/runtime/ssh"
+        || lower == "tmp/.taskflow-runtime"
+        || lower == "tmp/.taskflow-runtime/ssh"
+    {
         return true;
     }
     is_blocked_runtime_rel_path(&rel_fwd)
