@@ -760,6 +760,12 @@ export class TaskFlowApiClient {
     });
   }
 
+  triggerDraft(draftId) {
+    return this._request(`/drafts/${encodeURIComponent(draftId)}/trigger`, {
+      method: 'POST',
+    });
+  }
+
   completeDraft(draftId, payload = {}) {
     return this._request(`/drafts/${encodeURIComponent(draftId)}/complete`, {
       method: 'POST',

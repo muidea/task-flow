@@ -704,7 +704,7 @@ impl SerialHandler for StateLedgerHandler {
 
                 if matches!(
                     msg.req.action,
-                    TaskItemAction::Resume | TaskItemAction::Retry
+                    TaskItemAction::Start | TaskItemAction::Resume | TaskItemAction::Retry
                 ) {
                     if let Some(ref node_id) =
                         ws_before.as_ref().and_then(|w| w.assigned_node_id.as_ref())
@@ -813,38 +813,115 @@ impl SerialHandler for StateLedgerHandler {
                                     }
                                 }
                             }
-                        } else if ws.status == WorkspaceStatus::Active
-                            || ws.status == WorkspaceStatus::Idle
-                        {
-                            let repo_handle = self.repo_handle.clone();
-                            let git_handle = self.git_handle.clone();
-                            let http = self.http.clone();
-                            let cluster_token = self.config.cluster_token.clone();
-                            let advertise_url = self.config.control_advertise_url.clone();
-                            let ws_id = ws.workspace_id.clone();
-                            let _ = self.tasks.spawn(move |_cancel| async move {
-                                let _ = dispatch_next_runnable_item(
-                                    &repo_handle,
-                                    git_handle.as_ref(),
-                                    &http,
-                                    &cluster_token,
-                                    advertise_url.as_deref(),
-                                    &ws_id,
-                                    None,
-                                )
-                                .await;
-                                Ok(())
-                            });
-                        } else if ws.status == WorkspaceStatus::Unbound {
-                            let _ = ctx.event_hub.publish(
-                                WORKSPACE_SCHEDULABLE,
-                                Destination::Broadcast,
-                                WorkspaceSchedulableEvent {
-                                    workspace_id: ws.workspace_id,
-                                },
-                                MessageOptions::default(),
-                                PublishPolicy::DropNewest,
-                            );
+                        } else if matches!(
+                            msg.req.action,
+                            TaskItemAction::Start | TaskItemAction::Resume | TaskItemAction::Retry
+                        ) {
+                            if matches!(
+                                ws.status,
+                                WorkspaceStatus::Active
+                                    | WorkspaceStatus::AwaitingInput
+                                    | WorkspaceStatus::Idle
+                            ) {
+                                let busy_now = ws.status == WorkspaceStatus::AwaitingInput
+                                    || lease
+                                        .list_workspace_items(&ws.workspace_id)
+                                        .await
+                                        .map(|items| {
+                                            items.into_iter().any(|it| {
+                                                matches!(
+                                                    it.status,
+                                                    taskflow_proto::TaskItemStatus::Running
+                                                        | taskflow_proto::TaskItemStatus::AwaitingInput
+                                                )
+                                            })
+                                        })
+                                        .unwrap_or(false);
+                                if busy_now {
+                                    self.enqueue_deferred_dispatch(
+                                        &ws.workspace_id,
+                                        item.item_id.clone(),
+                                    );
+                                } else {
+                                    let repo_handle = self.repo_handle.clone();
+                                    let git_handle = self.git_handle.clone();
+                                    let deferred_dispatches = self.deferred_dispatches.clone();
+                                    let http = self.http.clone();
+                                    let cluster_token = self.config.cluster_token.clone();
+                                    let advertise_url = self.config.control_advertise_url.clone();
+                                    let ws_id = ws.workspace_id.clone();
+                                    let pref_id = item.item_id.clone();
+                                    let _ = self.tasks.spawn(move |_cancel| async move {
+                                        let res = dispatch_next_runnable_item_inner(
+                                            &repo_handle,
+                                            git_handle.as_ref(),
+                                            &http,
+                                            &cluster_token,
+                                            advertise_url.as_deref(),
+                                            &ws_id,
+                                            Some(pref_id.as_str()),
+                                            false,
+                                        )
+                                        .await;
+                                        if matches!(
+                                            res,
+                                            Ok(DispatchAttempt::Busy)
+                                                | Err(TaskFlowError::Conflict(_))
+                                        ) {
+                                            enqueue_deferred_dispatch_map(
+                                                &deferred_dispatches,
+                                                &ws_id,
+                                                pref_id,
+                                                false,
+                                            );
+                                        }
+                                        Ok(())
+                                    });
+                                }
+                            } else if ws.status == WorkspaceStatus::Unbound {
+                                let _ = ctx.event_hub.publish(
+                                    WORKSPACE_SCHEDULABLE,
+                                    Destination::Broadcast,
+                                    WorkspaceSchedulableEvent {
+                                        workspace_id: ws.workspace_id,
+                                    },
+                                    MessageOptions::default(),
+                                    PublishPolicy::DropNewest,
+                                );
+                            }
+                        } else if msg.req.action == TaskItemAction::Skip {
+                            if matches!(ws.status, WorkspaceStatus::Active | WorkspaceStatus::Idle)
+                            {
+                                let repo_handle = self.repo_handle.clone();
+                                let git_handle = self.git_handle.clone();
+                                let http = self.http.clone();
+                                let cluster_token = self.config.cluster_token.clone();
+                                let advertise_url = self.config.control_advertise_url.clone();
+                                let ws_id = ws.workspace_id.clone();
+                                let _ = self.tasks.spawn(move |_cancel| async move {
+                                    let _ = dispatch_next_runnable_item(
+                                        &repo_handle,
+                                        git_handle.as_ref(),
+                                        &http,
+                                        &cluster_token,
+                                        advertise_url.as_deref(),
+                                        &ws_id,
+                                        None,
+                                    )
+                                    .await;
+                                    Ok(())
+                                });
+                            } else if ws.status == WorkspaceStatus::Unbound {
+                                let _ = ctx.event_hub.publish(
+                                    WORKSPACE_SCHEDULABLE,
+                                    Destination::Broadcast,
+                                    WorkspaceSchedulableEvent {
+                                        workspace_id: ws.workspace_id,
+                                    },
+                                    MessageOptions::default(),
+                                    PublishPolicy::DropNewest,
+                                );
+                            }
                         }
                     }
                 }
@@ -976,19 +1053,24 @@ impl SerialHandler for StateLedgerHandler {
             CONTROL_WORKSPACES_DISPATCH_NEXT => {
                 let msg = extract_payload::<WorkspaceDispatchNextMsg>(&message)?;
                 if let Some(ref pref_id) = msg.preferred_item_id {
-                    let busy_now = lease
-                        .list_workspace_items(&msg.workspace_id)
+                    let ws_awaiting_input = lease
+                        .get_workspace(&msg.workspace_id)
                         .await
-                        .map(|items| {
-                            items.into_iter().any(|it| {
-                                matches!(
-                                    it.status,
-                                    taskflow_proto::TaskItemStatus::Running
-                                        | taskflow_proto::TaskItemStatus::AwaitingInput
-                                )
+                        .is_ok_and(|ws| ws.status == WorkspaceStatus::AwaitingInput);
+                    let busy_now = ws_awaiting_input
+                        || lease
+                            .list_workspace_items(&msg.workspace_id)
+                            .await
+                            .map(|items| {
+                                items.into_iter().any(|it| {
+                                    matches!(
+                                        it.status,
+                                        taskflow_proto::TaskItemStatus::Running
+                                            | taskflow_proto::TaskItemStatus::AwaitingInput
+                                    )
+                                })
                             })
-                        })
-                        .unwrap_or(false);
+                            .unwrap_or(false);
                     if busy_now {
                         self.enqueue_deferred_dispatch(&msg.workspace_id, pref_id.clone());
                         return reply_result(Ok(serde_json::json!({

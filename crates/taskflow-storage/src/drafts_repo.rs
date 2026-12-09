@@ -2649,6 +2649,58 @@ impl TaskFlowRepo {
         Ok((draft, cleanup_paths))
     }
 
+    pub async fn update_draft_dispatched_session_key(
+        &self,
+        draft_id: &str,
+        session_key: &str,
+    ) -> TaskFlowResult<()> {
+        let mut tx = self.begin_write().await?;
+        let now = now_utc_str();
+        let res = sqlx::query(
+            r#"
+            UPDATE draft_entries
+            SET dispatched_session_key = ?, updated_at = ?
+            WHERE draft_id = ?
+            "#,
+        )
+        .bind(session_key)
+        .bind(&now)
+        .bind(draft_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(TaskFlowError::NotFound(format!(
+                "draft '{draft_id}' not found"
+            )));
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn list_dispatched_drafts_by_item(
+        &self,
+        workspace_id: &str,
+    ) -> TaskFlowResult<std::collections::BTreeMap<String, String>> {
+        let mut tx = self.begin_read().await?;
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            r#"
+            SELECT dispatched_item_id, draft_id
+            FROM draft_entries
+            WHERE dispatched_workspace_id = ?
+              AND status = 'DISPATCHED'
+              AND dispatched_item_id IS NOT NULL
+              AND TRIM(dispatched_item_id) != ''
+            ORDER BY updated_at ASC, draft_id ASC
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        Ok(rows.into_iter().collect())
+    }
+
     pub async fn get_draft_triage_settings(&self) -> TaskFlowResult<DraftTriageSettings> {
         let mut tx = self.begin_read().await?;
         let row: Option<DraftTriageSettingsRow> = sqlx::query_as(

@@ -6,7 +6,8 @@ use crate::{
     },
     draft_triage::{execute_draft_triage, test_triage_settings},
     hosting_proxy::{HOSTING_PROXY_INPUT, ProxyInputMsg},
-    messages::decode_reply,
+    messages::{WorkspaceDispatchNextMsg, WorkspaceSchedulableEvent, decode_reply},
+    state_ledger::CONTROL_WORKSPACES_DISPATCH_NEXT,
 };
 use axum::{
     Json, Router,
@@ -18,7 +19,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::{DateTime, Utc};
-use modorch::{ComponentRef, Destination, MessageOptions, ServiceHandle};
+use modorch::{ComponentRef, Destination, MessageOptions, PublishPolicy, ServiceHandle};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -36,13 +37,14 @@ use taskflow_proto::{
     DraftBatchAction, DraftCleanupPreviewResponse, DraftCleanupRequest, DraftCleanupResponse,
     DraftCleanupSettings, DraftDispatchMode, DraftDomain, DraftEntry, DraftKind, DraftListQuery,
     DraftListResponse, DraftSource, DraftStatus, DraftTriageSettings, ExecutionDriverMode,
-    GitRepoSource, IngestDraftRequest, IngestDraftResponse, MergeDraftsRequest,
-    PatchDraftIngestTokenRequest, PatchDraftRequest, ReopenDraftRequest, RetriageDraftRequest,
-    SubmitWorkspaceTurnRequest, TaskFlowError, TaskFlowResult, TaskItemStatus, TaskPriority,
-    TestDraftTriageSettingsResponse, UpdateDraftCleanupSettingsRequest,
-    UpdateDraftTriageSettingsRequest, WorkspaceInputAck, WorkspaceInputCommand,
-    WorkspaceInputPayload, WorkspaceStatus, build_content_disposition_attachment,
-    sanitize_attachment_filename,
+    GitRepoSource, IngestDraftRequest, IngestDraftResponse, MergeDraftsRequest, NodeHealthStatus,
+    PatchDraftIngestTokenRequest, PatchDraftRequest, PatchTaskItemRequest, ReopenDraftRequest,
+    RetriageDraftRequest, SessionMode, SubmitWorkspaceTurnRequest, TaskFlowError, TaskFlowResult,
+    TaskItemAction, TaskItemStatus, TaskPriority, TestDraftTriageSettingsResponse,
+    TriggerDraftResponse, UpdateDraftCleanupSettingsRequest, UpdateDraftTriageSettingsRequest,
+    UpdateRole, WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceStatus,
+    build_content_disposition_attachment, sanitize_attachment_filename,
+    topics::WORKSPACE_SCHEDULABLE,
 };
 use taskflow_storage::{
     AttachmentHandoverUpdate, CreateDraftRecord, DraftDispatchRecord, MAX_DRAFT_ATTACHMENTS_COUNT,
@@ -102,6 +104,7 @@ pub(crate) fn draft_routes() -> Router<HttpState> {
         )
         .route("/api/v1/drafts/{draft_id}/triage", post(retriage_draft))
         .route("/api/v1/drafts/{draft_id}/dispatch", post(dispatch_draft))
+        .route("/api/v1/drafts/{draft_id}/trigger", post(trigger_draft))
         .route("/api/v1/drafts/{draft_id}/complete", post(complete_draft))
         .route("/api/v1/drafts/{draft_id}/reopen", post(reopen_draft))
         .route(
@@ -1686,6 +1689,284 @@ async fn dispatch_draft(
         handover_dir,
         handover_commit_sha,
         node_sync_state,
+    }))
+}
+
+async fn trigger_draft(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(draft_id): Path<String>,
+) -> Result<Json<TriggerDraftResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let _guard = DispatchDraftGuard::acquire(s.dispatching_drafts.clone(), &draft_id).await?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let draft = lease.get_draft(&draft_id).await?;
+    if draft.status != DraftStatus::Dispatched {
+        return Err(TaskFlowError::Conflict(format!(
+            "draft '{draft_id}' is {}, only DISPATCHED drafts can be triggered",
+            draft.status.as_str()
+        ))
+        .into());
+    }
+    let Some(ws_id) = draft
+        .dispatched_workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+    else {
+        return Err(
+            TaskFlowError::Conflict(format!("draft '{draft_id}' has no target workspace")).into(),
+        );
+    };
+    let Some(item_id) = draft
+        .dispatched_item_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+    else {
+        return Err(TaskFlowError::Conflict(format!(
+            "draft '{draft_id}' has no linked task item to trigger"
+        ))
+        .into());
+    };
+
+    let ws = lease.get_workspace(&ws_id).await?;
+    let item = lease.get_task_item(&item_id).await?;
+    match item.status {
+        TaskItemStatus::Pending
+        | TaskItemStatus::Ready
+        | TaskItemStatus::Paused
+        | TaskItemStatus::Failed => {}
+        other => {
+            return Err(TaskFlowError::Conflict(format!(
+                "linked task item '{}' is already {:?} and cannot be triggered",
+                item.item_id, other
+            ))
+            .into());
+        }
+    }
+
+    if matches!(
+        ws.status,
+        WorkspaceStatus::Migrating | WorkspaceStatus::Paused | WorkspaceStatus::Completed
+    ) {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace '{}' is {} and cannot trigger draft '{}'",
+            ws.workspace_id,
+            ws.status.as_str(),
+            draft_id
+        ))
+        .into());
+    }
+    if ws.status == WorkspaceStatus::Blocked {
+        if item.status != TaskItemStatus::Failed {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{}' is BLOCKED and cannot execute item '{}' until failed items are resolved",
+                ws.workspace_id, item.item_id
+            ))
+            .into());
+        }
+        let all_items = lease.list_workspace_items(&ws_id).await?;
+        let has_other_failed = all_items
+            .iter()
+            .any(|it| it.item_id != item.item_id && it.status == TaskItemStatus::Failed);
+        if has_other_failed {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{}' has other failed items keeping it BLOCKED; resolve them before triggering draft '{}'",
+                ws.workspace_id, draft_id
+            ))
+            .into());
+        }
+    }
+    if ws.status != WorkspaceStatus::Unbound {
+        let Some(ref node_id) = ws.assigned_node_id else {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{}' has no assigned node and cannot execute item '{}'",
+                ws.workspace_id, item.item_id
+            ))
+            .into());
+        };
+        if lease
+            .get_active_update_job(UpdateRole::Agent, node_id)
+            .await?
+            .is_some()
+        {
+            return Err(TaskFlowError::NodeBusy(format!(
+                "node {node_id} is upgrading; please retry shortly"
+            ))
+            .into());
+        }
+        let node_view = lease.get_node(node_id).await?;
+        if node_view.node.health_status != NodeHealthStatus::Healthy {
+            return Err(TaskFlowError::Conflict(format!(
+                "bound node '{node_id}' is {:?} and cannot execute item '{}'",
+                node_view.node.health_status, item.item_id
+            ))
+            .into());
+        }
+    }
+
+    if !item.depends_on.is_empty() {
+        let all_items = lease.list_workspace_items(&ws_id).await?;
+        let status_map: HashMap<&str, TaskItemStatus> = all_items
+            .iter()
+            .map(|it| (it.item_id.as_str(), it.status))
+            .collect();
+        let unmet: Vec<&str> = item
+            .depends_on
+            .iter()
+            .filter(|dep| {
+                !status_map
+                    .get(dep.as_str())
+                    .is_some_and(|st| st.is_satisfied_dependency())
+            })
+            .map(String::as_str)
+            .collect();
+        if !unmet.is_empty() {
+            return Err(TaskFlowError::Conflict(format!(
+                "linked task item '{}' is waiting on dependencies: {}",
+                item.item_id,
+                unmet.join(", ")
+            ))
+            .into());
+        }
+    }
+
+    // Legacy rc.36 migration: WORK_TASK / APPEND_TASK items dispatched before rc.37 had
+    // dispatched_session_key = NULL and driver_config.session_key = "main". Migrate them to an
+    // isolated `draft-<short>` SINGLE_TURN session so they never collide with the interactive main chat.
+    let mut migrated_session_key = false;
+    let mut effective_session_key = draft
+        .dispatched_session_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+
+    if item.driver_mode == ExecutionDriverMode::AcpAgent && effective_session_key.is_none() {
+        let mut cfg = item.acp_driver_config().unwrap_or_default();
+        let current_sk = cfg.session_key.as_deref().map(str::trim).unwrap_or("main");
+        if current_sk.is_empty() || current_sk == "main" {
+            let short = draft
+                .draft_id
+                .rsplit('-')
+                .next()
+                .unwrap_or("draft")
+                .to_ascii_lowercase();
+            let isolated = format!("draft-{short}");
+            cfg.session_key = Some(isolated.clone());
+            cfg.session_mode = SessionMode::SingleTurn;
+            lease
+                .patch_task_item(
+                    &item.item_id,
+                    PatchTaskItemRequest {
+                        driver_config: serde_json::to_value(&cfg).ok(),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            lease
+                .update_draft_dispatched_session_key(&draft.draft_id, &isolated)
+                .await?;
+            effective_session_key = Some(isolated);
+            migrated_session_key = true;
+        } else {
+            let existing = current_sk.to_string();
+            lease
+                .update_draft_dispatched_session_key(&draft.draft_id, &existing)
+                .await?;
+            effective_session_key = Some(existing);
+        }
+    }
+
+    if item.status == TaskItemStatus::Paused {
+        lease
+            .apply_task_item_action(
+                &item.item_id,
+                TaskItemAction::Resume,
+                Some("triggered from draft inbox"),
+            )
+            .await?;
+    } else if item.status == TaskItemStatus::Failed {
+        lease
+            .apply_task_item_action(
+                &item.item_id,
+                TaskItemAction::Retry,
+                Some("triggered from draft inbox"),
+            )
+            .await?;
+    }
+
+    let latest_ws = lease.get_workspace(&ws_id).await?;
+    let dispatch_state = if latest_ws.status == WorkspaceStatus::Unbound {
+        let _ = s.external.publish(
+            WORKSPACE_SCHEDULABLE,
+            Destination::Broadcast,
+            WorkspaceSchedulableEvent {
+                workspace_id: ws_id.clone(),
+            },
+            MessageOptions::default(),
+            PublishPolicy::DropNewest,
+        );
+        "SCHEDULING".to_string()
+    } else if matches!(
+        latest_ws.status,
+        WorkspaceStatus::Idle | WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput
+    ) {
+        let handle = s
+            .external
+            .request::<_, Value>(
+                CONTROL_WORKSPACES_DISPATCH_NEXT,
+                Destination::Component(ComponentRef::module("state-ledger")),
+                WorkspaceDispatchNextMsg {
+                    workspace_id: ws_id.clone(),
+                    preferred_item_id: Some(item.item_id.clone()),
+                },
+                MessageOptions {
+                    lane_key: Some(ws_id.clone()),
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let reply = handle
+            .wait(Duration::from_secs(15))
+            .await
+            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let reply_val = decode_reply::<Value>(reply)?;
+        if reply_val.get("deferred").and_then(Value::as_bool) == Some(true) {
+            "QUEUED_FOR_NEXT_IDLE".to_string()
+        } else if reply_val.get("dispatched").and_then(Value::as_bool) == Some(true) {
+            "DISPATCHED".to_string()
+        } else {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{}' could not dispatch item '{}' immediately (bound node may be offline, upgrading, or busy)",
+                ws_id, item.item_id
+            ))
+            .into());
+        }
+    } else {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace '{}' is {} and cannot execute item '{}'",
+            latest_ws.workspace_id,
+            latest_ws.status.as_str(),
+            item.item_id
+        ))
+        .into());
+    };
+
+    let updated_draft = lease.get_draft(&draft_id).await?;
+    Ok(Json(TriggerDraftResponse {
+        draft: updated_draft,
+        workspace_id: ws_id,
+        item_id: item.item_id,
+        session_key: effective_session_key,
+        dispatch_state,
+        migrated_session_key,
     }))
 }
 

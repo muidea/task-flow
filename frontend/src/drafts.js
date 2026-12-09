@@ -355,6 +355,7 @@ export function initDraftsModule(ctx) {
       `;
     } else if (summaryState === 'FAILED') {
       actionBtns = `
+        ${d.dispatched_item_id ? `<button type="button" data-draft-act="trigger-draft" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-semibold shadow-sm">重试执行 ▶</button>` : ''}
         ${wsId ? `<button type="button" data-draft-act="jump-console" data-ws-id="${esc(wsId)}" data-session-key="${esc(sessionKey)}" class="px-2.5 py-1 rounded-lg border border-rose-200 bg-white hover:bg-rose-100 text-rose-800 font-semibold">查看控制台 ↗</button>` : ''}
         <button type="button" data-draft-act="reopen" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold">退回重派 ↺</button>
       `;
@@ -364,9 +365,12 @@ export function initDraftsModule(ctx) {
         <button type="button" data-draft-act="reopen" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold">退回重派 ↺</button>
       `;
     } else {
+      const canTrigger = (summaryState === 'QUEUED' || summaryState === 'PAUSED') && Boolean(d.dispatched_item_id);
+      const triggerLabel = summaryState === 'PAUSED' ? '恢复执行 ▶' : '立即执行 ▶';
       actionBtns = `
         <button type="button" data-draft-act="open-detail" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-teal-200 bg-white hover:bg-teal-100 text-teal-800 font-medium">详情</button>
         ${wsId && filePath ? `<button type="button" data-draft-act="jump-ws-files" data-ws-id="${esc(wsId)}" data-draft-id="${esc(d.draft_id)}" data-file-path="${esc(filePath)}" class="px-2.5 py-1 rounded-lg border border-teal-200 bg-white hover:bg-teal-50 text-teal-800 font-medium">查看文件</button>` : ''}
+        ${canTrigger ? `<button type="button" data-draft-act="trigger-draft" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-semibold shadow-sm">${triggerLabel}</button>` : ''}
         ${wsId ? `<button type="button" data-draft-act="jump-console" data-ws-id="${esc(wsId)}" data-session-key="${esc(sessionKey)}" class="px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-semibold">进入控制台 ↗</button>` : ''}
         <button type="button" data-draft-act="open-complete" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-semibold">验收完成 ✓</button>
       `;
@@ -906,6 +910,7 @@ export function initDraftsModule(ctx) {
             ${d.dispatched_item_id ? `<code class="badge-mono px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px]">${esc(d.dispatched_item_id)}</code>` : ''}
           </div>
           <div class="flex flex-wrap gap-1.5">
+            ${['QUEUED', 'PAUSED', 'FAILED'].includes(ex?.summary_state) && d.dispatched_item_id ? `<button type="button" data-draft-act="trigger-draft" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-semibold">${ex?.summary_state === 'FAILED' ? '重试执行 ▶' : ex?.summary_state === 'PAUSED' ? '恢复执行 ▶' : '立即执行 ▶'}</button>` : ''}
             ${wsId ? `<button type="button" data-draft-act="jump-console" data-ws-id="${esc(wsId)}" data-session-key="${esc(sessionKey)}" class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">进入控制台 ↗</button>` : ''}
             ${wsId && filePath ? `<button type="button" data-draft-act="jump-ws-files" data-ws-id="${esc(wsId)}" data-draft-id="${esc(d.draft_id)}" data-file-path="${esc(filePath)}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-medium">查看文件</button>` : ''}
           </div>
@@ -2582,6 +2587,44 @@ export function initDraftsModule(ctx) {
         renderDraftDetail();
         await loadDraftsView();
         toast('已移除附件');
+      } else if (act === 'trigger-draft') {
+        const prevText = actBtn.textContent;
+        actBtn.disabled = true;
+        actBtn.textContent = '触发中...';
+        try {
+          const resp = await api.triggerDraft(did);
+          const migNote =
+            resp?.migrated_session_key && resp?.session_key
+              ? `（已自动隔离至会话 ${resp.session_key}）`
+              : '';
+          if (resp?.dispatch_state === 'QUEUED_FOR_NEXT_IDLE') {
+            toast(`当前工作区执行中，已排入队尾待本轮结束后自动开始${migNote}`);
+          } else if (resp?.dispatch_state === 'SCHEDULING') {
+            toast(`已触发工作区调度并准备执行${migNote}`);
+          } else {
+            toast(`已触发立即执行${migNote}`);
+          }
+          if (ds.activeDraft?.draft_id === did && resp?.draft) {
+            ds.activeDraft = resp.draft;
+            renderDraftDetail();
+          }
+          await loadDraftsView();
+          if (typeof refreshData === 'function') await refreshData();
+          if (resp?.dispatch_state === 'DISPATCHED') {
+            setTimeout(async () => {
+              try {
+                if (ds.activeDraft?.draft_id === did) {
+                  ds.activeDraft = await api.getDraft(did);
+                  renderDraftDetail();
+                }
+                await loadDraftsView();
+              } catch (_) {}
+            }, 1000);
+          }
+        } finally {
+          actBtn.disabled = false;
+          actBtn.textContent = prevText;
+        }
       } else if (act === 'jump-ws-files') {
         closeModal('draft-detail-drawer');
         const filePath = actBtn.dataset.filePath || undefined;

@@ -803,6 +803,19 @@ pub struct DispatchDraftResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TriggerDraftResponse {
+    pub draft: DraftEntry,
+    pub workspace_id: String,
+    pub item_id: String,
+    #[serde(default)]
+    pub session_key: Option<String>,
+    /// One of `"DISPATCHED"`, `"QUEUED_FOR_NEXT_IDLE"`, `"SCHEDULING"`.
+    pub dispatch_state: String,
+    #[serde(default)]
+    pub migrated_session_key: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IngestAttachmentPayload {
     pub filename: String,
     pub mime_type: String,

@@ -1236,12 +1236,14 @@ async fn get_workspace(
     let items = lease.list_workspace_items(&ws_id).await?;
     let states = lease.list_workspace_states(&ws_id).await?;
     let migrations = lease.list_workspace_migrations(&ws_id, 50).await?;
+    let dispatched_drafts_by_item = lease.list_dispatched_drafts_by_item(&ws_id).await?;
     Ok(Json(WorkspaceDetailResponse {
         workspace,
         tasks,
         items,
         states,
         migrations,
+        dispatched_drafts_by_item,
     }))
 }
 

@@ -2371,3 +2371,777 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     shutdown_app(agent_h).await;
     shutdown_app(ctrl_h).await;
 }
+
+#[tokio::test]
+async fn e2e_draft_trigger_legacy_migration_and_item_action_deferred_queue() {
+    use taskflow_proto::{
+        CreateTaskItemRequest, CreateWorkTaskRequest, DraftStatus, ExecutionDriverMode,
+        SessionMode, SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse, TaskItem,
+        TaskItemAction, TaskItemActionRequest, TaskItemStatus, TriggerDraftResponse, WorkTask,
+        Workspace,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ctrl_root = tmp.path().join("control");
+    let node_ws = tmp.path().join("node-ws");
+    let node_scratch = tmp.path().join("node-scratch");
+    let mock_script = tmp.path().join("mock_trigger_acp.py");
+
+    let script_code = r#"#!/usr/bin/env python3
+import sys, json, time
+
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+sid_counter = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method == "session/new":
+        sid_counter += 1
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": f"mock-sid-{sid_counter}"}})
+    elif method == "session/load":
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        blocks = params.get("prompt") or []
+        text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        if "SLOW_TURN_3000MS" in text:
+            time.sleep(3.0)
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"ACK: {text[:80]}"}
+                }
+            }
+        })
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#;
+    std::fs::write(&mock_script, script_code).unwrap();
+
+    let profiles_toml = format!(
+        r#"
+[[modules.session-supervisor.config.agent_profiles]]
+id = "mock-acp"
+name = "Mock ACP"
+command = "python3"
+args = ["-u", "{}"]
+default_permission_mode = "AUTO_IN_WORKSPACE"
+"#,
+        toml_path(&mock_script)
+    );
+
+    let adm = "adm-trigger-e2e";
+    let cls = "cls-trigger-e2e";
+    let (ctrl_h, ctrl_url) = start_control(&ctrl_root, Some(adm), Some(cls)).await;
+    let (agent_h, _) = start_agent(
+        "node-trigger-e2e",
+        &node_ws,
+        &node_scratch,
+        &ctrl_url,
+        Some(cls),
+        &profiles_toml,
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_for_node(&client, &ctrl_url, adm, "node-trigger-e2e").await;
+
+    // 1. Create workspace, bind it, and settle an interactive "main" ACP session into SESSION_IDLE.
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "ws-trigger-and-queue".into(),
+            owner_group: "core".into(),
+            common_goal: "verify draft trigger migration and item action deferred queue".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ord: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-trigger-e2e".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "tester".into(),
+            reason: "bind".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord.order_id).await;
+
+    let main_turn: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "hello main session".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("mock-acp".into()),
+            permission_mode: None,
+            target_node_id: None,
+            idempotency_key: Some("turn-trig-main-1".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let det: taskflow_proto::WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let main_it = det
+            .items
+            .iter()
+            .find(|i| i.item_id == main_turn.item_id)
+            .unwrap();
+        if main_it.status == TaskItemStatus::SessionIdle && det.workspace.context_revision >= 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for main ACP turn to settle"
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+
+    // 2. Scenario 1: Legacy rc.36 dispatched draft (session_key="main", dispatched_session_key empty).
+    //    POST /api/v1/drafts/{id}/trigger must auto-migrate it to `draft-<short>` (SINGLE_TURN),
+    //    backfill dispatched_session_key, dispatch immediately, and complete without disturbing "main".
+    let draft_legacy: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "Legacy rc.36 dispatched draft needing isolation & trigger".into(),
+            title: Some("Legacy draft".into()),
+            auto_triage: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let disp_legacy: DispatchDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/dispatch",
+            draft_legacy.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&DispatchDraftRequest {
+            workspace_id: ws.workspace_id.clone(),
+            mode: DraftDispatchMode::WorkTask,
+            existing_task_id: None,
+            task_name: Some("Legacy draft task".into()),
+            agent_profile: Some("mock-acp".into()),
+            session_target: Some("main".into()),
+            trigger_immediately: Some(false),
+            handover_attachments: Some(true),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let legacy_task_id = disp_legacy.created_task_id.clone().unwrap();
+    let legacy_item_id = disp_legacy.created_item_id.clone().unwrap();
+
+    // WorkspaceDetailResponse must expose exact 1:1 dispatched item -> draft mapping.
+    let det_before_trigger: taskflow_proto::WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        det_before_trigger
+            .dispatched_drafts_by_item
+            .get(&legacy_item_id)
+            .map(String::as_str),
+        Some(draft_legacy.draft_id.as_str())
+    );
+    assert!(
+        !det_before_trigger
+            .dispatched_drafts_by_item
+            .contains_key(&main_turn.item_id)
+    );
+
+    // Simulate pre-rc.37 state where dispatched_session_key was not recorded on draft_entries.
+    let db_url = format!("sqlite://{}", toml_path(&ctrl_root.join("control.db")));
+    let direct_repo = taskflow_storage::TaskFlowRepo::connect(&db_url)
+        .await
+        .unwrap();
+    direct_repo
+        .update_draft_dispatched_session_key(&draft_legacy.draft_id, "")
+        .await
+        .unwrap();
+    drop(direct_repo);
+
+    let trig_legacy: TriggerDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/trigger",
+            draft_legacy.draft_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert!(
+        trig_legacy.migrated_session_key,
+        "legacy rc.36 draft should auto-migrate session_key"
+    );
+    assert_eq!(trig_legacy.dispatch_state, "DISPATCHED");
+    let migrated_sk = trig_legacy
+        .session_key
+        .as_deref()
+        .expect("migrated session_key present");
+    assert!(
+        migrated_sk.starts_with("draft-"),
+        "expected draft-* isolated session, got {migrated_sk}"
+    );
+    assert_eq!(
+        trig_legacy.draft.dispatched_session_key.as_deref(),
+        Some(migrated_sk)
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let items: Vec<TaskItem> = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/tasks/{legacy_task_id}/items",
+                ws.workspace_id
+            ))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let it = items.iter().find(|i| i.item_id == legacy_item_id).unwrap();
+        let d_cur: DraftEntry = client
+            .get(format!(
+                "{ctrl_url}/api/v1/drafts/{}",
+                draft_legacy.draft_id
+            ))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if it.status == TaskItemStatus::Completed && d_cur.status == DraftStatus::Completed {
+            let cfg = it.acp_driver_config().unwrap();
+            assert_eq!(cfg.session_key.as_deref(), Some(migrated_sk));
+            assert_eq!(cfg.session_mode, SessionMode::SingleTurn);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for triggered legacy draft to complete (item={:?}, draft={:?})",
+            it.status,
+            d_cur.status
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+
+    // Triggering an already-completed draft must return 409 Conflict.
+    let retrigger_st = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/trigger",
+            draft_legacy.draft_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(retrigger_st, reqwest::StatusCode::CONFLICT);
+
+    // Completed draft must no longer appear in dispatched_drafts_by_item.
+    let det_after_complete: taskflow_proto::WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !det_after_complete
+            .dispatched_drafts_by_item
+            .contains_key(&legacy_item_id)
+    );
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // 3. Scenario 2: Trigger a queued draft while "main" is ACTIVE -> returns QUEUED_FOR_NEXT_IDLE
+    //    and auto-executes as soon as "main" yields back to SESSION_IDLE.
+    let draft_q: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "Queued draft triggered while main is busy".into(),
+            title: Some("Queued trigger draft".into()),
+            auto_triage: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let disp_q: DispatchDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/dispatch",
+            draft_q.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&DispatchDraftRequest {
+            workspace_id: ws.workspace_id.clone(),
+            mode: DraftDispatchMode::WorkTask,
+            existing_task_id: None,
+            task_name: Some("Queued trigger task".into()),
+            agent_profile: Some("mock-acp".into()),
+            session_target: None,
+            trigger_immediately: Some(false),
+            handover_attachments: Some(true),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let q_task_id = disp_q.created_task_id.clone().unwrap();
+    let q_item_id = disp_q.created_item_id.clone().unwrap();
+
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "SLOW_TURN_3000MS busy while triggering draft".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("mock-acp".into()),
+            permission_mode: None,
+            target_node_id: None,
+            idempotency_key: Some("turn-trig-main-slow-1".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let det: taskflow_proto::WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let main_it = det
+            .items
+            .iter()
+            .find(|i| i.item_id == main_turn.item_id)
+            .unwrap();
+        if main_it.status == TaskItemStatus::Running {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for slow main turn to enter RUNNING"
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+
+    let trig_q: TriggerDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/trigger",
+            draft_q.draft_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!trig_q.migrated_session_key);
+    assert_eq!(trig_q.dispatch_state, "QUEUED_FOR_NEXT_IDLE");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+    loop {
+        let items: Vec<TaskItem> = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/tasks/{q_task_id}/items",
+                ws.workspace_id
+            ))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let it = items.iter().find(|i| i.item_id == q_item_id).unwrap();
+        let d_cur: DraftEntry = client
+            .get(format!("{ctrl_url}/api/v1/drafts/{}", draft_q.draft_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if it.status == TaskItemStatus::Completed && d_cur.status == DraftStatus::Completed {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for deferred trigger draft to complete (item={:?}, draft={:?})",
+            it.status,
+            d_cur.status
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // 4. Scenario 3: Direct POST /api/v1/items/{item_id}/action (START) while workspace is ACTIVE
+    //    must enqueue that specific preferred item and execute it once "main" yields to SESSION_IDLE.
+    let manual_task: WorkTask = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateWorkTaskRequest {
+            task_id: None,
+            seq_order: None,
+            name: "Manual deferred start task".into(),
+            goal_description: "verify preferred item action queueing".into(),
+            priority: TaskPriority::P2,
+            task_params: json!({}),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "SLOW_TURN_3000MS busy while testing item action START".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("mock-acp".into()),
+            permission_mode: None,
+            target_node_id: None,
+            idempotency_key: Some("turn-trig-main-slow-2".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let det: taskflow_proto::WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let main_it = det
+            .items
+            .iter()
+            .find(|i| i.item_id == main_turn.item_id)
+            .unwrap();
+        if main_it.status == TaskItemStatus::Running {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+
+    let item_decoy: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws.workspace_id, manual_task.task_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(1),
+            name: "Decoy item".into(),
+            depends_on: vec![],
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(json!({
+                "agent_profile": "mock-acp",
+                "session_key": "manual-decoy",
+                "session_mode": "SINGLE_TURN",
+                "prompt": "decoy item",
+            })),
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let item_target: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws.workspace_id, manual_task.task_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(2),
+            name: "Target preferred item".into(),
+            depends_on: vec![],
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(json!({
+                "agent_profile": "mock-acp",
+                "session_key": "manual-target",
+                "session_mode": "SINGLE_TURN",
+                "prompt": "preferred target item",
+            })),
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Pause decoy (verifying PAUSE does not disrupt active turn) and explicitly START item_target.
+    let _: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/items/{}/actions",
+            item_decoy.item_id
+        ))
+        .bearer_auth(adm)
+        .json(&TaskItemActionRequest {
+            action: TaskItemAction::Pause,
+            reason: Some("hold decoy".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let _: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/items/{}/actions",
+            item_target.item_id
+        ))
+        .bearer_auth(adm)
+        .json(&TaskItemActionRequest {
+            action: TaskItemAction::Start,
+            reason: Some("queue target while active".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+    loop {
+        let items: Vec<TaskItem> = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+                ws.workspace_id, manual_task.task_id
+            ))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let target = items
+            .iter()
+            .find(|i| i.item_id == item_target.item_id)
+            .unwrap();
+        let decoy = items
+            .iter()
+            .find(|i| i.item_id == item_decoy.item_id)
+            .unwrap();
+        if target.status == TaskItemStatus::Completed {
+            assert_eq!(decoy.status, TaskItemStatus::Paused);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for START-queued item_target to complete (target={:?}, decoy={:?})",
+            target.status,
+            decoy.status
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+
+    shutdown_app(agent_h).await;
+    shutdown_app(ctrl_h).await;
+}

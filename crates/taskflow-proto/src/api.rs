@@ -528,6 +528,10 @@ pub struct WorkspaceDetailResponse {
     pub items: Vec<TaskItem>,
     pub states: Vec<AuthoritativeWorkspaceState>,
     pub migrations: Vec<MigrationOrder>,
+    /// Exact 1:1 mapping (`item_id -> draft_id`) for currently `DISPATCHED` drafts linked to
+    /// items in this workspace.
+    #[serde(default)]
+    pub dispatched_drafts_by_item: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

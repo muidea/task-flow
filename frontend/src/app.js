@@ -5311,6 +5311,88 @@ function syncLiveConsoleInteractiveState() {
   }
   renderWorkspaceConsoleControls();
   renderConsoleBanner();
+  renderConsoleQueuedItemsBar();
+}
+
+function renderConsoleQueuedItemsBar() {
+  const bar = document.getElementById('wc-queued-items-bar');
+  if (!bar) return;
+  const lc = state.liveConsole;
+  if (!lc.open || !lc.wsId || !lc.detail) {
+    bar.classList.add('hidden');
+    bar.innerHTML = '';
+    return;
+  }
+  const ws = getConsoleWorkspace();
+  const wsStatus = ws?.status || lc.wsStatus || '';
+  if (['MIGRATING', 'COMPLETED'].includes(wsStatus)) {
+    bar.classList.add('hidden');
+    bar.innerHTML = '';
+    return;
+  }
+
+  const items = Array.isArray(lc.detail.items) ? lc.detail.items : [];
+  const queuedItems = items.filter(it => ['READY', 'PENDING', 'PAUSED'].includes(it.status));
+  if (!queuedItems.length) {
+    bar.classList.add('hidden');
+    bar.innerHTML = '';
+    return;
+  }
+
+  const draftByItem = lc.detail.dispatched_drafts_by_item || {};
+  const statusById = new Map(items.map(it => [it.item_id, it.status]));
+  const wsPaused = wsStatus === 'PAUSED';
+  const wsBlocked = wsStatus === 'BLOCKED';
+
+  const chipsHtml = queuedItems
+    .map(it => {
+      const draftId = String(draftByItem[it.item_id] || '').trim();
+      const unmetDeps = (Array.isArray(it.depends_on) ? it.depends_on : []).filter(
+        dep => !['COMPLETED', 'SKIPPED'].includes(statusById.get(dep))
+      );
+      const statusText =
+        unmetDeps.length > 0
+          ? '等待前置依赖'
+          : it.status === 'PAUSED'
+            ? '已暂停'
+            : it.status === 'PENDING'
+              ? '待就绪'
+              : '就绪';
+      const statusCls =
+        unmetDeps.length > 0
+          ? 'bg-slate-100 text-slate-600 border-slate-200'
+          : it.status === 'PAUSED'
+            ? 'bg-amber-50 text-amber-800 border-amber-200'
+            : 'bg-sky-100/80 text-sky-800 border-sky-200';
+      const canStart = !wsPaused && !wsBlocked && unmetDeps.length === 0;
+      const btnLabel = it.status === 'PAUSED' ? '恢复执行 ▶' : '启动执行 ▶';
+      return `
+        <div class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-sky-200 shadow-xs max-w-full">
+          ${draftId ? `<span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 font-semibold text-[10px] shrink-0" title="来源草案 ${esc(draftId)}">草案</span>` : ''}
+          <span class="font-semibold text-slate-800 truncate max-w-[200px]" title="${esc(it.name || it.item_id)}">${esc(it.name || it.item_id)}</span>
+          <code class="badge-mono text-[10px] text-slate-500 shrink-0">${esc(it.item_id)}</code>
+          <span class="px-1.5 py-0.5 rounded-full border text-[10px] font-medium shrink-0 ${statusCls}">${statusText}</span>
+          ${
+            canStart
+              ? `<button type="button" data-action="wc-start-queued-item" data-item-id="${esc(it.item_id)}" data-draft-id="${esc(draftId)}" data-item-status="${esc(it.status)}" class="px-2 py-0.5 rounded-md bg-sky-600 hover:bg-sky-700 text-white font-semibold shrink-0">${btnLabel}</button>`
+              : ''
+          }
+        </div>
+      `;
+    })
+    .join('');
+
+  bar.classList.remove('hidden');
+  bar.innerHTML = `
+    <div class="flex flex-wrap items-center gap-2">
+      <div class="inline-flex items-center gap-1.5 font-bold text-sky-900 shrink-0">
+        <span>📋 待执行队列 (${queuedItems.length})</span>
+        ${wsPaused ? '<span class="font-normal text-amber-800">（工作区已暂停，请先恢复工作区）</span>' : ''}
+        ${wsBlocked ? '<span class="font-normal text-rose-700">（工作区已阻塞，请先处理失败项或恢复工作区）</span>' : ''}
+      </div>
+      <div class="flex flex-wrap items-center gap-1.5 min-w-0">${chipsHtml}</div>
+    </div>
+  `;
 }
 
 function renderConsoleInteraction() {
@@ -5701,6 +5783,7 @@ async function openLiveConsole(wsId, opts = {}) {
   setSseBadge('加载工作区状态...', 'border-amber-200 bg-amber-50 text-amber-700');
   renderConsoleOutput();
   renderConsoleInteraction();
+  renderConsoleQueuedItemsBar();
   window.scrollTo({ top: 0, behavior: 'smooth' });
 
   const [detailRes, snapRes, wsResRes] = await Promise.allSettled([
@@ -8473,10 +8556,67 @@ document.addEventListener('click', async e => {
           }
         },
       });
+    } else if (action === 'wc-start-queued-item') {
+      const itemId = btn.dataset.itemId;
+      const draftId = btn.dataset.draftId || '';
+      const itemStatus = btn.dataset.itemStatus || '';
+      const wsId = state.liveConsole.wsId;
+      const prevText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '触发中...';
+      try {
+        if (draftId) {
+          const resp = await api.triggerDraft(draftId);
+          const migNote =
+            resp?.migrated_session_key && resp?.session_key
+              ? `（已自动隔离至会话 ${resp.session_key}）`
+              : '';
+          if (resp?.dispatch_state === 'QUEUED_FOR_NEXT_IDLE') {
+            toast(`当前工作区执行中，已排入队尾待本轮结束后自动开始${migNote}`);
+          } else if (resp?.dispatch_state === 'SCHEDULING') {
+            toast(`已触发工作区调度并准备执行${migNote}`);
+          } else {
+            toast(`已触发立即执行${migNote}`);
+            if (resp?.session_key && wsId) {
+              ensureSessionBucket(resp.session_key);
+            }
+          }
+        } else {
+          const actName = itemStatus === 'PAUSED' ? 'RESUME' : 'START';
+          await api.postTaskItemAction(itemId, { action: actName });
+          const busy =
+            deriveAcpExecutionStatus().isBusy ||
+            ['ACTIVE', 'AWAITING_INPUT'].includes(state.liveConsole.wsStatus);
+          toast(
+            busy
+              ? `当前工作区执行中，已将 ${itemId} 排入队尾待本轮结束后自动开始`
+              : `已触发 ${itemId} 开始执行`
+          );
+        }
+        if (wsId) {
+          await refreshConsoleRuntimeSnapshotAsync(wsId, { reconnectSse: true });
+        }
+        await refreshData();
+      } finally {
+        btn.disabled = false;
+        btn.textContent = prevText;
+      }
     } else if (action === 'item-act') {
-      await api.postTaskItemAction(btn.dataset.id, { action: btn.dataset.act });
-      toast('执行项操作已提交');
+      const actName = btn.dataset.act;
+      await api.postTaskItemAction(btn.dataset.id, { action: actName });
+      const wsStatus = state.wsDetail?.workspace?.status || '';
+      if (
+        ['START', 'RESUME', 'RETRY'].includes(actName) &&
+        ['ACTIVE', 'AWAITING_INPUT'].includes(wsStatus)
+      ) {
+        toast('工作区执行中，已排入待执行队列，将在当前回合结束后自动开始');
+      } else {
+        toast('执行项操作已提交');
+      }
       if (state.openWsId) await openWsDetail(state.openWsId);
+      if (state.liveConsole.open && state.liveConsole.wsId) {
+        await refreshConsoleRuntimeSnapshotAsync(state.liveConsole.wsId, { reconnectSse: true });
+      }
       await refreshData();
     } else if (action === 'del-item') {
       const itemId = btn.dataset.id;
