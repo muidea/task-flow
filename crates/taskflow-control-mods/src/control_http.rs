@@ -43,33 +43,33 @@ use taskflow_proto::{
     CreateWorkTaskRequest, CreateWorkspaceRequest, CredentialListQuery,
     CredentialReferencesResponse, CredentialSummary, DataRepoStatusSummary,
     DeleteSharedResourceResponse, DeleteWorkspaceFileQuery, DispatchWorkspaceFilesRequest,
-    ExecuteWorkspaceItemRequest, GcWorkspaceRequest, GitRepoSource, HostedWorkspaceSnapshot,
-    HostingMode, MigrateWorkspaceRequest, MigrationMode, MigrationOrder, MkdirWorkspaceFileRequest,
-    NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest, NodeHeartbeatResponse,
-    PatchCredentialRequest, PatchNodeRequest, PatchSharedResourceRequest, PatchTaskItemRequest,
-    PatchWorkTaskRequest, PatchWorkspaceRequest, PreviewWorkspaceResourcesRequest,
-    ProcessDataStoreConfig, PushDataRepoRequest, PushDataRepoResponse,
-    PutWorkspaceFileContentRequest, PutWorkspaceResourcesRequest, ReleaseManifest,
-    RenameWorkspaceFileRequest, ReportWorkspaceStatusRequest, RotateCredentialRequest,
-    RotateCredentialResponse, RuntimeSnapshotQuery, SessionUpdateRecord, SharedResource,
-    SharedResourceListQuery, SharedResourceMutationResponse, SharedResourceReferencesResponse,
-    StreamTicketResponse, SubmitProposalsRequest, SubmitWorkspaceTurnRequest,
-    SubmitWorkspaceTurnResponse, SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse,
-    SyncWorkspaceResourcesApiRequest, TaskFlowError, TaskItem, TaskItemAction,
-    TaskItemActionRequest, TaskItemStatus, TriggerControlUpdateRequest, TriggerNodeUpdateRequest,
-    UpdateCheckRequest, UpdateJob, UpdateRole, UpdateStatusResponse,
+    ExecuteWorkspaceItemRequest, GcWorkspaceRequest, GitRemoteSyncState, GitRepoScope,
+    GitRepoSource, GitStatusSource, HostedWorkspaceSnapshot, HostingMode, MigrateWorkspaceRequest,
+    MigrationMode, MigrationOrder, MkdirWorkspaceFileRequest, NodeAdminStatus, NodeHealthStatus,
+    NodeHeartbeatRequest, NodeHeartbeatResponse, PatchCredentialRequest, PatchNodeRequest,
+    PatchSharedResourceRequest, PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest,
+    PreviewWorkspaceResourcesRequest, ProcessDataStoreConfig, PushDataRepoRequest,
+    PushDataRepoResponse, PutWorkspaceFileContentRequest, PutWorkspaceResourcesRequest,
+    ReleaseManifest, RenameWorkspaceFileRequest, RepoGitStatus, ReportWorkspaceStatusRequest,
+    RotateCredentialRequest, RotateCredentialResponse, RuntimeSnapshotQuery, SessionUpdateRecord,
+    SharedResource, SharedResourceListQuery, SharedResourceMutationResponse,
+    SharedResourceReferencesResponse, StreamTicketResponse, SubmitProposalsRequest,
+    SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse, SyncWorkspaceFilesRequest,
+    SyncWorkspaceFilesResponse, SyncWorkspaceResourcesApiRequest, TaskFlowError, TaskItem,
+    TaskItemAction, TaskItemActionRequest, TaskItemStatus, TriggerControlUpdateRequest,
+    TriggerNodeUpdateRequest, UpdateCheckRequest, UpdateJob, UpdateRole, UpdateStatusResponse,
     UpsertWorkspaceContextFilesRequest, WorkTask, WorkerNodeView, Workspace, WorkspaceAction,
     WorkspaceActionRequest, WorkspaceContextFile, WorkspaceDetailResponse,
     WorkspaceFileConflictResponse, WorkspaceFileContentQuery, WorkspaceFileContentResponse,
     WorkspaceFileDownloadQuery, WorkspaceFileEntry, WorkspaceFileMutationResponse,
     WorkspaceFileScope, WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
-    WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceFileZone, WorkspaceInputAck,
-    WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceListQuery,
-    WorkspaceRecoveryContextResponse, WorkspaceResourcesView, WorkspaceSessionHistoryResponse,
-    WorkspaceStatus, build_content_disposition_attachment, classify_workspace_file_zone,
-    decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
+    WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceFileZone, WorkspaceGitStatusQuery,
+    WorkspaceGitStatusResponse, WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload,
+    WorkspaceListQuery, WorkspaceRecoveryContextResponse, WorkspaceResourcesView,
+    WorkspaceSessionHistoryResponse, WorkspaceStatus, build_content_disposition_attachment,
+    classify_workspace_file_zone, decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
     normalize_and_validate_dir_path, normalize_and_validate_workspace_file_path,
-    resolve_preview_mode_and_limit, sanitize_session_key,
+    resolve_preview_mode_and_limit, sanitize_git_url_for_display, sanitize_session_key,
     topics::{
         CONTROL_ITEMS_ACTION, CONTROL_NODES_HEARTBEAT, CONTROL_NODES_PATCH, CONTROL_NODES_REGISTER,
         CONTROL_PROPOSALS_SUBMIT, CONTROL_WORKSPACES_ACTION, CONTROL_WORKSPACES_REPORT,
@@ -584,6 +584,10 @@ fn build_router(state: HttpState) -> Router {
         .route(
             "/api/v1/workspaces/{ws_id}/data-repo/push",
             post(post_push_workspace_data_repo),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/git-status",
+            get(get_workspace_git_status),
         )
         .route(
             "/api/v1/workspaces/{ws_id}/actions",
@@ -1694,6 +1698,12 @@ fn build_db_data_repo_summary(ws: &Workspace) -> Option<DataRepoStatusSummary> {
         active_data_dir: ws.active_data_dir.clone(),
         sync_policy: pds.sync_policy,
         required_disk_mb: pds.required_disk_mb,
+        has_remote: Some(!pds.git_repo_url.trim().is_empty()),
+        remote_ref: None,
+        remote_sha: None,
+        sync_state: Some(GitRemoteSyncState::Unknown),
+        ahead_count: None,
+        behind_count: None,
     })
 }
 
@@ -1709,6 +1719,377 @@ fn enrich_data_repo_summary(live: &mut Option<DataRepoStatusSummary>, ws: &Works
         summary.required_disk_mb = pds.required_disk_mb;
     } else {
         *live = build_db_data_repo_summary(ws);
+    }
+}
+
+fn build_control_cache_workspace_git_status(
+    ws: &Workspace,
+    error: Option<String>,
+) -> RepoGitStatus {
+    let (branch, remote_url) = match &ws.git_source {
+        GitRepoSource::BuiltinManaged { base_ref } => {
+            let br = if ws.current_epoch > 0 {
+                format!("ws/{}/epoch-{}", ws.workspace_id, ws.current_epoch)
+            } else {
+                base_ref.clone()
+            };
+            (Some(br), Some("builtin-git".to_string()))
+        }
+        GitRepoSource::External {
+            repo_url, base_ref, ..
+        } => (
+            Some(base_ref.clone()),
+            Some(sanitize_git_url_for_display(repo_url)),
+        ),
+    };
+    RepoGitStatus {
+        scope: GitRepoScope::Workspace,
+        enabled: true,
+        is_git_repo: true,
+        source: GitStatusSource::ControlCache,
+        local_path: None,
+        branch,
+        detached_head: false,
+        head_sha: ws
+            .node_synced_commit_sha
+            .clone()
+            .or_else(|| ws.head_commit_sha.clone()),
+        has_uncommitted_changes: false,
+        dirty_count: 0,
+        staged_count: 0,
+        unstaged_count: 0,
+        untracked_count: 0,
+        conflicted_count: 0,
+        filtered_runtime_count: 0,
+        dirty_sample: Vec::new(),
+        has_remote: true,
+        remote_name: Some("origin".to_string()),
+        remote_url,
+        remote_ref: None,
+        remote_sha: ws.head_commit_sha.clone(),
+        sync_state: GitRemoteSyncState::Unknown,
+        ahead_count: None,
+        behind_count: None,
+        remote_checked_live: false,
+        remote_checked_at: None,
+        error,
+    }
+}
+
+fn build_control_cache_data_git_status(ws: &Workspace, error: Option<String>) -> RepoGitStatus {
+    let Some(pds) = ws.process_data_store.as_ref().filter(|p| p.enabled) else {
+        return RepoGitStatus::disabled(GitRepoScope::Data);
+    };
+    let branch = ws
+        .data_repo_branch
+        .clone()
+        .or_else(|| pds.work_branch.clone())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| Some(pds.base_ref.clone()));
+    let has_remote = !pds.git_repo_url.trim().is_empty();
+    RepoGitStatus {
+        scope: GitRepoScope::Data,
+        enabled: true,
+        is_git_repo: ws.data_repo_head_sha.is_some() || ws.active_data_dir.is_some(),
+        source: GitStatusSource::ControlCache,
+        local_path: ws.active_data_dir.clone(),
+        branch,
+        detached_head: false,
+        head_sha: ws.data_repo_head_sha.clone(),
+        has_uncommitted_changes: ws.data_repo_dirty_count > 0,
+        dirty_count: ws.data_repo_dirty_count,
+        staged_count: 0,
+        unstaged_count: 0,
+        untracked_count: 0,
+        conflicted_count: 0,
+        filtered_runtime_count: 0,
+        dirty_sample: Vec::new(),
+        has_remote,
+        remote_name: has_remote.then(|| "origin".to_string()),
+        remote_url: has_remote.then(|| sanitize_git_url_for_display(&pds.git_repo_url)),
+        remote_ref: None,
+        remote_sha: None,
+        sync_state: GitRemoteSyncState::Unknown,
+        ahead_count: None,
+        behind_count: None,
+        remote_checked_live: false,
+        remote_checked_at: None,
+        error,
+    }
+}
+
+fn cross_check_builtin_workspace_git_status(
+    s: &HttpState,
+    ws: &Workspace,
+    repo: &mut RepoGitStatus,
+) {
+    let GitRepoSource::BuiltinManaged { base_ref } = &ws.git_source else {
+        return;
+    };
+    if repo.source != GitStatusSource::AgentLive || !repo.is_git_repo || repo.remote_checked_live {
+        return;
+    }
+    let expected_branch = if ws.current_epoch > 0 {
+        format!("ws/{}/epoch-{}", ws.workspace_id, ws.current_epoch)
+    } else {
+        base_ref.clone()
+    };
+    if repo.branch.as_deref() != Some(expected_branch.as_str()) {
+        return;
+    }
+    let Some(ctrl_sha) = ws
+        .head_commit_sha
+        .as_deref()
+        .filter(|sha| !sha.trim().is_empty())
+    else {
+        return;
+    };
+    let compare_base = match repo.sync_state {
+        GitRemoteSyncState::InSync => repo.head_sha.as_deref(),
+        GitRemoteSyncState::Ahead => repo.remote_sha.as_deref(),
+        _ => return,
+    };
+    let Some(base_sha) = compare_base.filter(|sha| !sha.trim().is_empty()) else {
+        return;
+    };
+    if base_sha == ctrl_sha {
+        return;
+    }
+
+    // Prefer exact commit ancestry check against local builtin_git bare repo.
+    let exact_behind = s
+        .git_handle
+        .acquire()
+        .ok()
+        .and_then(|gl| gl.count_commits_ahead(&ws.workspace_id, base_sha, ctrl_sha));
+
+    let behind = match exact_behind {
+        // Control SHA is equal to or an ancestor of node's SHA (DB slightly lagging behind a fresh push).
+        Some(0) => return,
+        Some(n) => Some(n),
+        // Fallback only when Control explicitly knows it has an undispatched commit.
+        None if ws.head_commit_sha != ws.node_synced_commit_sha => {
+            repo.behind_count.filter(|&c| c > 0)
+        }
+        None => return,
+    };
+
+    repo.remote_sha = Some(ctrl_sha.to_string());
+    repo.behind_count = behind;
+    match repo.sync_state {
+        GitRemoteSyncState::InSync => {
+            repo.sync_state = GitRemoteSyncState::Behind;
+        }
+        GitRemoteSyncState::Ahead => {
+            repo.sync_state = GitRemoteSyncState::Diverged;
+        }
+        _ => {}
+    }
+}
+
+async fn get_workspace_git_status(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Query(q): Query<WorkspaceGitStatusQuery>,
+) -> Result<Json<WorkspaceGitStatusResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
+    let checked_at = chrono::Utc::now().to_rfc3339();
+
+    if !can_live || node.is_none() {
+        let notice = if ws.status == WorkspaceStatus::Migrating {
+            "工作区正在迁移中，暂不执行实时 Git 检测".to_string()
+        } else if ws.assigned_node_id.is_none() {
+            "工作区尚未绑定节点，当前展示控制面缓存".to_string()
+        } else {
+            "承载节点离线或不可用，当前展示控制面缓存".to_string()
+        };
+        return Ok(Json(WorkspaceGitStatusResponse {
+            workspace_id: ws.workspace_id.clone(),
+            node_id: ws.assigned_node_id.clone(),
+            checked_at,
+            workspace_repo: build_control_cache_workspace_git_status(&ws, Some(notice.clone())),
+            data_repo: build_control_cache_data_git_status(&ws, Some(notice)),
+        }));
+    }
+
+    let n = node.expect("checked Some");
+    let (
+        workspace_git_repo_url,
+        workspace_base_ref,
+        workspace_expected_branch,
+        workspace_scoped_git_token,
+    ) = match &ws.git_source {
+        GitRepoSource::BuiltinManaged { base_ref } => {
+            let expected_branch = if ws.current_epoch > 0 {
+                format!("ws/{}/epoch-{}", ws.workspace_id, ws.current_epoch)
+            } else {
+                base_ref.clone()
+            };
+            let (url, tok) = if q.scope.includes_workspace() && q.refresh_remote {
+                if let Ok(gl) = s.git_handle.acquire() {
+                    let _ = gl.ensure_repo(&ws.workspace_id).await;
+                    let u = gl.resolve_git_repo_url(
+                        &ws.workspace_id,
+                        s.control_advertise_url.as_deref(),
+                        &n.node.endpoint,
+                    );
+                    let t = gl
+                        .issue_scoped_token(
+                            &ws.workspace_id,
+                            &n.node.node_id,
+                            ws.current_epoch,
+                            None,
+                        )
+                        .await;
+                    (Some(u), Some(t))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            };
+            (url, Some(base_ref.clone()), Some(expected_branch), tok)
+        }
+        GitRepoSource::External {
+            repo_url, base_ref, ..
+        } => {
+            let tok = if q.scope.includes_workspace() && q.refresh_remote {
+                if let Ok(lease) = s.repo_handle.acquire() {
+                    crate::resource_sync::resolve_external_git_token(&lease, &ws.git_source, None)
+                        .await
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            (
+                Some(repo_url.clone()),
+                Some(base_ref.clone()),
+                Some(base_ref.clone()),
+                tok,
+            )
+        }
+    };
+
+    let data_expected_branch = ws
+        .data_repo_branch
+        .clone()
+        .or_else(|| {
+            ws.process_data_store
+                .as_ref()
+                .and_then(|p| p.work_branch.clone())
+        })
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| ws.process_data_store.as_ref().map(|p| p.base_ref.clone()));
+
+    let resolved_pds = if q.scope.includes_data() && q.refresh_remote {
+        if let Ok(lease) = s.repo_handle.acquire() {
+            crate::resource_sync::resolve_workspace_pds_for_agent(
+                &lease,
+                ws.process_data_store.as_ref(),
+            )
+            .await
+        } else {
+            ws.process_data_store.clone().map(|mut p| {
+                p.credential_ref = None;
+                p
+            })
+        }
+    } else {
+        ws.process_data_store.clone().map(|mut p| {
+            p.credential_ref = None;
+            p
+        })
+    };
+
+    let agent_req = taskflow_proto::AgentWorkspaceGitStatusRequest {
+        workspace_id: ws.workspace_id.clone(),
+        work_dir: Some(ws.work_dir.clone()),
+        scope: q.scope,
+        refresh_remote: q.refresh_remote,
+        force: q.force,
+        workspace_git_repo_url,
+        workspace_base_ref,
+        workspace_expected_branch,
+        workspace_scoped_git_token,
+        process_data_store: resolved_pds,
+        data_expected_branch,
+    };
+
+    let url_path = format!("/agent/v1/workspaces/{}/git-status", ws.workspace_id);
+    let rpc_res = agent_files_post_with(
+        &s.stream_http,
+        &s.cluster_token,
+        &n.node.endpoint,
+        &url_path,
+    )
+    .timeout(Duration::from_secs(25))
+    .json(&agent_req)
+    .send()
+    .await;
+
+    match rpc_res {
+        Ok(resp) if resp.status().is_success() => {
+            match resp.json::<WorkspaceGitStatusResponse>().await {
+                Ok(mut live) => {
+                    live.node_id = Some(n.node.node_id.clone());
+                    if !q.scope.includes_workspace() {
+                        live.workspace_repo = build_control_cache_workspace_git_status(&ws, None);
+                    } else {
+                        cross_check_builtin_workspace_git_status(&s, &ws, &mut live.workspace_repo);
+                    }
+                    if !q.scope.includes_data() {
+                        live.data_repo = build_control_cache_data_git_status(&ws, None);
+                    }
+                    Ok(Json(live))
+                }
+                Err(e) => {
+                    let msg = format!("解析节点 Git 状态响应失败，已回退为控制面缓存: {e}");
+                    Ok(Json(WorkspaceGitStatusResponse {
+                        workspace_id: ws.workspace_id.clone(),
+                        node_id: ws.assigned_node_id.clone(),
+                        checked_at,
+                        workspace_repo: build_control_cache_workspace_git_status(
+                            &ws,
+                            Some(msg.clone()),
+                        ),
+                        data_repo: build_control_cache_data_git_status(&ws, Some(msg)),
+                    }))
+                }
+            }
+        }
+        Ok(resp) => {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            let msg = format!(
+                "节点 Git 状态接口返回 {status}，已回退为控制面缓存{}",
+                if body.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", body.chars().take(120).collect::<String>())
+                }
+            );
+            Ok(Json(WorkspaceGitStatusResponse {
+                workspace_id: ws.workspace_id.clone(),
+                node_id: ws.assigned_node_id.clone(),
+                checked_at,
+                workspace_repo: build_control_cache_workspace_git_status(&ws, Some(msg.clone())),
+                data_repo: build_control_cache_data_git_status(&ws, Some(msg)),
+            }))
+        }
+        Err(e) => {
+            let msg = format!("节点暂不可达，已回退为控制面缓存: {e}");
+            Ok(Json(WorkspaceGitStatusResponse {
+                workspace_id: ws.workspace_id.clone(),
+                node_id: ws.assigned_node_id.clone(),
+                checked_at,
+                workspace_repo: build_control_cache_workspace_git_status(&ws, Some(msg.clone())),
+                data_repo: build_control_cache_data_git_status(&ws, Some(msg)),
+            }))
+        }
     }
 }
 

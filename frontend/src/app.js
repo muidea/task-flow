@@ -252,6 +252,11 @@ const state = {
   resFilters: { kind: 'all', group: 'all', tag: '', q: '' },
   credFilters: { kind: 'all', group: 'all', q: '' },
   wsResourcesById: {},
+  wsGitStatusById: {},
+  wsGitStatusLoading: {},
+  wsGitStatusSeq: {},
+  wsGitStatusInflight: {},
+  wsGitDirtyExpanded: {},
   wsResPreviewTab: 'cheat',
   cwResourceBindings: [],
   bindModalCtx: {
@@ -2550,6 +2555,7 @@ async function openWsDetail(wsId) {
   if (body && (!state.wsDetail || state.wsDetail.workspace?.workspace_id !== wsId)) {
     body.innerHTML = '<div class="text-slate-400 text-center py-8">正在加载工作区编排详情...</div>';
   }
+  loadWorkspaceGitStatus(wsId, { refreshRemote: false, scope: 'all', silent: true });
   try {
     const [detail, ctx, wsRes] = await Promise.all([
       api.getWorkspaceDetail(wsId),
@@ -2562,6 +2568,296 @@ async function openWsDetail(wsId) {
     renderWsDetail();
   } catch (err) {
     toast(err.message, true);
+  }
+}
+
+async function loadWorkspaceGitStatus(
+  wsId,
+  { refreshRemote = false, scope = 'all', force = false, silent = true } = {}
+) {
+  if (!wsId) return null;
+  const reqSeq = (state.wsGitStatusSeq[wsId] || 0) + 1;
+  state.wsGitStatusSeq[wsId] = reqSeq;
+  state.wsGitStatusInflight[wsId] = (state.wsGitStatusInflight[wsId] || 0) + 1;
+  state.wsGitStatusLoading[wsId] = true;
+  if (feState.open && feState.wsId === wsId) {
+    feRenderStatusBanners(feCurrentWorkspace(), feState.treeData);
+  }
+  if (state.openWsId === wsId && state.wsDetail?.workspace?.workspace_id === wsId) {
+    renderWsDetail({ preserveForm: true });
+  }
+  try {
+    const resp = await api.getWorkspaceGitStatus(wsId, { refreshRemote, scope, force });
+    if (state.wsGitStatusSeq[wsId] !== reqSeq) {
+      return resp;
+    }
+    const prev = state.wsGitStatusById[wsId];
+    if (prev && scope === 'workspace' && resp.data_repo?.source === 'CONTROL_CACHE' && prev.data_repo?.source === 'AGENT_LIVE') {
+      resp.data_repo = prev.data_repo;
+    }
+    if (prev && scope === 'data' && resp.workspace_repo?.source === 'CONTROL_CACHE' && prev.workspace_repo?.source === 'AGENT_LIVE') {
+      resp.workspace_repo = prev.workspace_repo;
+    }
+    state.wsGitStatusById[wsId] = resp;
+    if (!silent) {
+      const checkedRepos = [];
+      if (scope === 'all' || scope === 'workspace') checkedRepos.push(resp.workspace_repo);
+      if ((scope === 'all' || scope === 'data') && resp.data_repo?.enabled) checkedRepos.push(resp.data_repo);
+      const unreachable = checkedRepos.find(r => r?.sync_state === 'REMOTE_UNREACHABLE');
+      const fallbackCache = checkedRepos.find(r => r?.source === 'CONTROL_CACHE');
+      if (unreachable) {
+        toast(`远端 Git 核对失败：${unreachable.error || '远端不可达'}`, true);
+      } else if (fallbackCache) {
+        toast(fallbackCache.error || '节点暂不可用，已回退为控制面缓存', true);
+      } else {
+        toast(refreshRemote ? '已完成远端 Git 状态核对' : '已刷新 Git 状态');
+      }
+    }
+    return resp;
+  } catch (err) {
+    if (!silent && state.wsGitStatusSeq[wsId] === reqSeq) {
+      toast(`获取 Git 状态失败：${err.message}`, true);
+    }
+    return null;
+  } finally {
+    const remaining = Math.max(0, (state.wsGitStatusInflight[wsId] || 1) - 1);
+    state.wsGitStatusInflight[wsId] = remaining;
+    state.wsGitStatusLoading[wsId] = remaining > 0;
+    if (feState.open && feState.wsId === wsId) {
+      feRenderStatusBanners(feCurrentWorkspace(), feState.treeData);
+    }
+    if (state.openWsId === wsId && state.wsDetail?.workspace?.workspace_id === wsId) {
+      renderWsDetail({ preserveForm: true });
+    }
+    if (state.liveConsole?.open && state.liveConsole.wsId === wsId) {
+      renderWorkspaceConsoleGitPill();
+    }
+  }
+}
+
+function renderGitLocalBadge(repo) {
+  if (!repo) {
+    return '<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 border border-slate-200 font-medium">检测中...</span>';
+  }
+  if (!repo.enabled || repo.source === 'DISABLED') {
+    return '<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 border border-slate-200">未启用</span>';
+  }
+  if (repo.source === 'CONTROL_CACHE') {
+    if (repo.scope === 'DATA' && (repo.dirty_count || 0) > 0) {
+      return `<span class="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-medium" title="来自控制面离线缓存，节点上线后可实时核对分类明细">离线缓存 · ${repo.dirty_count} 项未提交</span>`;
+    }
+    return '<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200" title="节点未在线，当前为控制面缓存，无法实时扫描本地工作树">离线缓存</span>';
+  }
+  if (!repo.is_git_repo) {
+    return `<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200" title="${esc(repo.error || '当前目录不是独立 Git 仓库')}">非 Git 仓库</span>`;
+  }
+  if ((repo.conflicted_count || 0) > 0) {
+    const tip = `存在 ${repo.conflicted_count} 项合并冲突（共 ${repo.dirty_count} 项未提交）`;
+    return `<span class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-300 font-semibold" title="${esc(tip)}">存在 ${repo.conflicted_count} 项合并冲突</span>`;
+  }
+  if ((repo.dirty_count || 0) > 0) {
+    const tip = `暂存 ${repo.staged_count || 0} · 未暂存 ${repo.unstaged_count || 0} · 未跟踪 ${repo.untracked_count || 0} · 冲突 ${repo.conflicted_count || 0}`;
+    return `<span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 font-semibold" title="${esc(tip)}">本地 ${repo.dirty_count} 项未提交</span>`;
+  }
+  const rtHint =
+    (repo.filtered_runtime_count || 0) > 0
+      ? `本地无未提交改动（已自动过滤 ${repo.filtered_runtime_count} 项 TaskFlow 运行态文件）`
+      : '本地工作树无未提交改动';
+  return `<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200 font-semibold" title="${esc(rtHint)}">本地干净</span>`;
+}
+
+function renderGitRemoteBadge(repo) {
+  if (!repo) {
+    return '<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 border border-slate-200">远端检测中...</span>';
+  }
+  if (!repo.enabled || repo.source === 'DISABLED') {
+    return '';
+  }
+  if (!repo.is_git_repo && repo.source === 'AGENT_LIVE') {
+    return '';
+  }
+  const st = repo.sync_state || 'UNKNOWN';
+  const refLabel = repo.remote_ref ? ` (${repo.remote_ref})` : '';
+  const liveTip = repo.remote_checked_live
+    ? `已直连远端核对${repo.remote_checked_at ? ` · ${repo.remote_checked_at}` : ''}`
+    : '基于本地跟踪引用，点击「检查远端」直连核对';
+
+  switch (st) {
+    case 'IN_SYNC':
+      return `<span class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold" title="${esc(`与远端${refLabel}一致 · ${liveTip}`)}">与远端一致${repo.remote_checked_live ? ' ✓' : ''}</span>`;
+    case 'AHEAD':
+      return `<span class="px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 border border-sky-300 font-semibold" title="${esc(`领先远端${refLabel} ${repo.ahead_count ?? '?'} 个提交 · ${liveTip}`)}">领先远端 ${repo.ahead_count ?? '?'} 个提交（待推送）</span>`;
+    case 'BEHIND':
+      return `<span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 font-semibold" title="${esc(`落后远端${refLabel} ${repo.behind_count ?? '?'} 个提交 · ${liveTip}`)}">落后远端 ${repo.behind_count ?? '?'} 个提交</span>`;
+    case 'DIVERGED':
+      return `<span class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-300 font-semibold" title="${esc(`与远端${refLabel}分叉 · ${liveTip}`)}">与远端分叉（↑${repo.ahead_count ?? '?'} / ↓${repo.behind_count ?? '?'}）</span>`;
+    case 'NO_REMOTE':
+      return '<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200 font-medium">仅本地仓库（无远端）</span>';
+    case 'NO_TRACKING_REF': {
+      const aheadTxt = repo.ahead_count ? `（本地 ${repo.ahead_count} 提交）` : '';
+      return `<span class="px-1.5 py-0.5 rounded bg-cyan-100 text-cyan-800 border border-cyan-300 font-semibold" title="${esc(`远端尚无对应跟踪分支${refLabel} · ${liveTip}`)}">分支尚未推送远端${aheadTxt}</span>`;
+    }
+    case 'DETACHED_HEAD':
+      return '<span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 font-semibold">游离 HEAD</span>';
+    case 'UNBORN_BRANCH':
+      return '<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200 font-medium">空仓库（无提交）</span>';
+    case 'REMOTE_UNREACHABLE':
+      return `<span class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-300 font-semibold" title="${esc(repo.error || '远端探测失败')}">远端校验失败</span>`;
+    default: {
+      const suffix = repo.source === 'CONTROL_CACHE' ? '（离线缓存）' : '';
+      return `<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200" title="${esc(repo.error || '暂无法实时判断远端一致性')}">远端状态未知${suffix}</span>`;
+    }
+  }
+}
+
+function renderGitDirtySamplePanel(repo) {
+  if (!repo || !repo.dirty_count) return '';
+  const sample = Array.isArray(repo.dirty_sample) ? repo.dirty_sample : [];
+  const breakdown = `暂存 ${repo.staged_count || 0} · 未暂存 ${repo.unstaged_count || 0} · 未跟踪 ${repo.untracked_count || 0} · 冲突 ${repo.conflicted_count || 0}`;
+  const moreHint =
+    repo.dirty_count > sample.length
+      ? `<div class="text-[10px] text-slate-500 mt-1">共 ${repo.dirty_count} 项未提交修改（展示前 ${sample.length} 项）</div>`
+      : '';
+  const rows = sample
+    .map(
+      entry =>
+        `<div class="flex items-center gap-2 py-0.5 font-mono text-[11px]"><span class="px-1 rounded bg-slate-200/80 text-slate-800 font-bold shrink-0">${esc(entry.code)}</span><span class="truncate text-slate-800" title="${esc(entry.path)}">${esc(entry.path)}</span></div>`
+    )
+    .join('');
+  return `
+    <div class="w-full mt-1.5 p-2 rounded-lg bg-white/90 border border-slate-200 text-[11px] text-slate-700">
+      <div class="text-[10px] text-slate-500 mb-1">${esc(breakdown)}</div>
+      ${rows || '<div class="text-slate-400">（来自离线缓存，暂无文件样本）</div>'}
+      ${moreHint}
+    </div>
+  `;
+}
+
+function renderWsDetailGitStatusSection(w) {
+  const wsId = w.workspace_id;
+  const gs = state.wsGitStatusById[wsId] || null;
+  const loading = Boolean(state.wsGitStatusLoading[wsId]);
+  const wsRepo = gs?.workspace_repo || null;
+  const dataRepo = gs?.data_repo || null;
+  const pdsEnabled = Boolean(w.process_data_store?.enabled || dataRepo?.enabled);
+  const canRefreshRemote = Boolean(w.assigned_node_id && w.status !== 'MIGRATING');
+  const sourceLabel = !gs
+    ? '检测中...'
+    : wsRepo?.source === 'AGENT_LIVE'
+      ? `节点实时 (${gs.node_id || w.assigned_node_id || ''})`
+      : '控制面缓存';
+
+  const renderRow = (label, scopeKey, repo, fallbackBranch, fallbackSha, enabledFlag) => {
+    if (!enabledFlag) {
+      return `
+        <div class="px-2.5 py-2 rounded-lg bg-white border border-slate-200 flex items-center justify-between gap-2 text-[11px]">
+          <span class="font-semibold text-slate-700">${esc(label)}</span>
+          <span class="text-slate-400">未启用</span>
+        </div>
+      `;
+    }
+    const branchTxt = repo?.detached_head
+      ? '游离 HEAD'
+      : repo?.branch || fallbackBranch || '--';
+    const shaShort = (repo?.head_sha || fallbackSha || '--').slice(0, 8);
+    const expKey = `${wsId}:${scopeKey}`;
+    const expanded = Boolean(state.wsGitDirtyExpanded[expKey]);
+    const showDirtyBtn = Boolean(repo && repo.dirty_count > 0);
+    return `
+      <div class="px-2.5 py-2 rounded-lg bg-white border border-slate-200 space-y-1 text-[11px]">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+            <span class="font-semibold text-slate-800">${esc(label)}</span>
+            <span class="badge-mono text-slate-600">${esc(branchTxt)} @ ${esc(shaShort)}</span>
+            ${renderGitLocalBadge(repo)}
+            ${renderGitRemoteBadge(repo)}
+          </div>
+          <div class="flex items-center gap-1.5 shrink-0">
+            ${
+              showDirtyBtn
+                ? `<button type="button" data-git-toggle-dirty="${esc(expKey)}" class="px-2 py-0.5 rounded border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-medium">${expanded ? '收起未提交' : `查看未提交 (${repo.dirty_count})`}</button>`
+                : ''
+            }
+            <button type="button" data-git-open-files="${esc(wsId)}" data-git-scope="${esc(scopeKey)}" class="px-2 py-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 font-medium">浏览目录</button>
+          </div>
+        </div>
+        ${repo?.error ? `<div class="text-[10px] ${repo.sync_state === 'REMOTE_UNREACHABLE' ? 'text-rose-700' : 'text-slate-500'} break-all">${esc(repo.error)}</div>` : ''}
+        ${expanded ? renderGitDirtySamplePanel(repo) : ''}
+      </div>
+    `;
+  };
+
+  const wsFallbackBranch =
+    (w.git_source?.source || 'BUILTIN_MANAGED') === 'BUILTIN_MANAGED' && w.current_epoch > 0
+      ? `ws/${w.workspace_id}/epoch-${w.current_epoch}`
+      : w.git_source?.base_ref || 'main';
+  const dataFallbackBranch =
+    w.data_repo_branch || w.process_data_store?.work_branch || w.process_data_store?.base_ref || 'main';
+
+  return `
+    <div class="p-3 rounded-xl border border-slate-200 bg-slate-50/80 space-y-2">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2">
+          <span class="font-bold text-slate-800">Git 状态（工作目录 / 中间数据目录）</span>
+          <span class="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] text-slate-600">${esc(sourceLabel)}</span>
+        </div>
+        <button type="button" data-git-refresh-ws="${esc(wsId)}" data-git-scope="all" ${!canRefreshRemote || loading ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-white hover:bg-indigo-50 text-indigo-700 font-semibold text-[11px] disabled:opacity-40">${loading ? '核对中...' : '检查远端'}</button>
+      </div>
+      <div class="space-y-1.5">
+        ${renderRow('工作目录', 'workspace', wsRepo, wsFallbackBranch, w.head_commit_sha, true)}
+        ${renderRow('中间数据目录', 'data', dataRepo, dataFallbackBranch, w.data_repo_head_sha, pdsEnabled)}
+      </div>
+    </div>
+  `;
+}
+
+function renderWorkspaceConsoleGitPill() {
+  const pill = document.getElementById('wc-git-pill');
+  if (!pill) return;
+  const wsId = state.liveConsole?.wsId;
+  if (!wsId) {
+    pill.classList.add('hidden');
+    pill.innerHTML = '';
+    return;
+  }
+  const gs = state.wsGitStatusById[wsId];
+  if (!gs) {
+    pill.classList.add('hidden');
+    pill.innerHTML = '';
+    return;
+  }
+  const alertStates = new Set(['AHEAD', 'BEHIND', 'DIVERGED', 'REMOTE_UNREACHABLE', 'DETACHED_HEAD']);
+  const chips = [];
+  const collect = (repo, label, scopeKey) => {
+    if (!repo || !repo.enabled || repo.source !== 'AGENT_LIVE' || !repo.is_git_repo) return;
+    const parts = [];
+    if (repo.conflicted_count > 0) parts.push(`${repo.conflicted_count} 冲突`);
+    else if (repo.dirty_count > 0) parts.push(`${repo.dirty_count} 未提交`);
+    if (alertStates.has(repo.sync_state)) {
+      if (repo.sync_state === 'AHEAD') parts.push(`↑${repo.ahead_count ?? '?'}`);
+      else if (repo.sync_state === 'BEHIND') parts.push(`↓${repo.behind_count ?? '?'}`);
+      else if (repo.sync_state === 'DIVERGED') parts.push(`分叉 ↑${repo.ahead_count ?? '?'}/↓${repo.behind_count ?? '?'}`);
+      else if (repo.sync_state === 'REMOTE_UNREACHABLE') parts.push('远端失败');
+      else if (repo.sync_state === 'DETACHED_HEAD') parts.push('游离HEAD');
+    }
+    if (parts.length) {
+      const urgent = repo.conflicted_count > 0 || repo.sync_state === 'DIVERGED' || repo.sync_state === 'REMOTE_UNREACHABLE';
+      const cls = urgent
+        ? 'border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
+        : 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100';
+      chips.push(
+        `<button type="button" data-git-open-files="${esc(wsId)}" data-git-scope="${esc(scopeKey)}" class="px-2 py-0.5 rounded-full border text-[11px] font-semibold ${cls}" title="点击前往文件浏览器查看 Git 状态">${esc(label)}: ${esc(parts.join(' · '))}</button>`
+      );
+    }
+  };
+  collect(gs.workspace_repo, '工作目录', 'workspace');
+  collect(gs.data_repo, '数据目录', 'data');
+  if (!chips.length) {
+    pill.classList.add('hidden');
+    pill.innerHTML = '';
+  } else {
+    pill.classList.remove('hidden');
+    pill.innerHTML = chips.join('');
   }
 }
 
@@ -2798,6 +3094,8 @@ function renderWsDetail(opts = {}) {
       </div>
       ${w.last_error ? `<div class="col-span-full text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5">${esc(w.last_error)}</div>` : ''}
     </div>
+
+    ${renderWsDetailGitStatusSection(w)}
 
     <!-- Supplemental Context Docs Accordion -->
     <div class="rounded-xl border border-slate-200 overflow-hidden">
@@ -4000,6 +4298,7 @@ function syncWorkspaceConsoleHeaderMeta() {
     fsTitle.textContent = isFs ? `${lc.wsId} · ${wsName}` : '';
   }
   renderWorkspaceConsolePendingBanner();
+  renderWorkspaceConsoleGitPill();
   syncFullscreenBodyLock();
 }
 
@@ -6076,6 +6375,7 @@ async function openLiveConsole(wsId, opts = {}) {
   renderConsoleInteraction();
   renderConsoleQueuedItemsBar();
   window.scrollTo({ top: 0, behavior: 'smooth' });
+  loadWorkspaceGitStatus(wsId, { refreshRemote: false, scope: 'all', silent: true });
 
   const [detailRes, snapRes, wsResRes] = await Promise.allSettled([
     api.getWorkspaceDetail(wsId),
@@ -9900,28 +10200,99 @@ function feRenderStatusBanners(w, treeResp) {
     }
   }
 
+  const wsGitBar = document.getElementById('fe-ws-git-bar');
+  const gs = state.wsGitStatusById[w.workspace_id] || null;
+  const gsLoading = Boolean(state.wsGitStatusLoading[w.workspace_id]);
+  const canRefreshRemote = Boolean(w.assigned_node_id && w.status !== 'MIGRATING');
+
+  if (wsGitBar) {
+    wsGitBar.classList.toggle('hidden', isDataScope);
+    if (!isDataScope) {
+      const wsRepo = gs?.workspace_repo || null;
+      const wsFallbackBranch =
+        (w.git_source?.source || 'BUILTIN_MANAGED') === 'BUILTIN_MANAGED' && w.current_epoch > 0
+          ? `ws/${w.workspace_id}/epoch-${w.current_epoch}`
+          : w.git_source?.base_ref || 'main';
+      const branchTxt = wsRepo?.detached_head ? '游离 HEAD' : wsRepo?.branch || wsFallbackBranch;
+      const shaShort = (wsRepo?.head_sha || w.head_commit_sha || '--').slice(0, 8);
+      const expKey = `${w.workspace_id}:workspace`;
+      const expanded = Boolean(state.wsGitDirtyExpanded[expKey]);
+      const showDirtyBtn = Boolean(wsRepo && wsRepo.dirty_count > 0);
+      wsGitBar.innerHTML =
+        `<div class="flex flex-wrap items-center gap-2 min-w-0">` +
+        `<span class="px-2 py-0.5 rounded-full bg-indigo-100 border border-indigo-300 text-indigo-900 font-bold">工作目录 Git</span>` +
+        `<span class="badge-mono">分支 <b>${esc(branchTxt)}</b> @ <b>${esc(shaShort)}</b></span>` +
+        renderGitLocalBadge(wsRepo) +
+        renderGitRemoteBadge(wsRepo) +
+        (wsRepo?.error && wsRepo.sync_state === 'REMOTE_UNREACHABLE'
+          ? `<span class="text-rose-700 truncate max-w-xs" title="${esc(wsRepo.error)}">${esc(wsRepo.error)}</span>`
+          : '') +
+        `</div>` +
+        `<div class="flex items-center gap-1.5 shrink-0">` +
+        (showDirtyBtn
+          ? `<button type="button" data-git-toggle-dirty="${esc(expKey)}" class="px-2.5 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-50 text-amber-900 font-semibold">${expanded ? '收起未提交' : `未提交清单 (${wsRepo.dirty_count})`}</button>`
+          : '') +
+        `<button type="button" data-git-refresh-ws="${esc(w.workspace_id)}" data-git-scope="workspace" ${!canRefreshRemote || gsLoading ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-indigo-300 bg-white hover:bg-indigo-100 text-indigo-800 font-semibold disabled:opacity-40">${gsLoading ? '核对中...' : '检查远端'}</button>` +
+        `</div>` +
+        (expanded ? renderGitDirtySamplePanel(wsRepo) : '');
+    }
+  }
+
   const dataGitBar = document.getElementById('fe-data-git-bar');
   if (dataGitBar) {
     const ds = treeResp?.data_repo_summary;
-    const pdsEnabled = Boolean(w.process_data_store?.enabled || ds?.enabled);
+    const liveDataRepo = gs?.data_repo || null;
+    const pdsEnabled = Boolean(w.process_data_store?.enabled || ds?.enabled || liveDataRepo?.enabled);
     dataGitBar.classList.toggle('hidden', !isDataScope || !pdsEnabled);
     if (isDataScope && pdsEnabled) {
-      const repoUrl = ds?.git_repo_url || w.process_data_store?.git_repo_url || '--';
-      const branch = ds?.branch || w.data_repo_branch || w.process_data_store?.work_branch || w.process_data_store?.base_ref || 'main';
-      const shaShort = (ds?.head_sha || w.data_repo_head_sha || '--').slice(0, 8);
-      const dirtyCnt = ds?.dirty_count ?? w.data_repo_dirty_count ?? 0;
+      const fallbackDataRepo = liveDataRepo || {
+        scope: 'DATA',
+        enabled: true,
+        is_git_repo: Boolean(ds || w.data_repo_head_sha),
+        source: canLive ? 'AGENT_LIVE' : 'CONTROL_CACHE',
+        branch: ds?.branch || w.data_repo_branch || w.process_data_store?.work_branch || w.process_data_store?.base_ref || 'main',
+        detached_head: false,
+        head_sha: ds?.head_sha || w.data_repo_head_sha || null,
+        dirty_count: ds?.dirty_count ?? w.data_repo_dirty_count ?? 0,
+        has_uncommitted_changes: (ds?.dirty_count ?? w.data_repo_dirty_count ?? 0) > 0,
+        has_remote: ds?.has_remote ?? Boolean(w.process_data_store?.git_repo_url),
+        remote_ref: ds?.remote_ref || null,
+        remote_sha: ds?.remote_sha || null,
+        sync_state: ds?.sync_state || 'UNKNOWN',
+        ahead_count: ds?.ahead_count ?? null,
+        behind_count: ds?.behind_count ?? null,
+        remote_checked_live: false,
+        dirty_sample: [],
+      };
+      const repoUrl = liveDataRepo?.remote_url || ds?.git_repo_url || w.process_data_store?.git_repo_url || '--';
+      const branch = fallbackDataRepo.detached_head ? '游离 HEAD' : fallbackDataRepo.branch || 'main';
+      const shaShort = (fallbackDataRepo.head_sha || '--').slice(0, 8);
       const diskMb = ds?.disk_used_mb ?? w.data_disk_used_mb ?? 0;
       const polLabel = DATA_POLICY_LABELS[ds?.sync_policy || w.process_data_store?.sync_policy] || '自动提交并推送';
+      const expKey = `${w.workspace_id}:data`;
+      const expanded = Boolean(state.wsGitDirtyExpanded[expKey]);
+      const showDirtyBtn = Boolean(fallbackDataRepo.dirty_count > 0);
       dataGitBar.innerHTML =
-        `<div class="flex flex-wrap items-center gap-2.5 min-w-0">` +
+        `<div class="flex flex-wrap items-center gap-2 min-w-0">` +
         `<span class="px-2 py-0.5 rounded-full bg-cyan-100 border border-cyan-300 text-cyan-900 font-bold">过程数据 Git 仓库</span>` +
         `<span class="badge-mono truncate max-w-xs" title="${esc(repoUrl)}">${esc(repoUrl)}</span>` +
         `<span class="badge-mono">分支 <b>${esc(branch)}</b> @ <b>${esc(shaShort)}</b></span>` +
-        `<span class="px-1.5 py-0.5 rounded ${dirtyCnt > 0 ? 'bg-amber-100 text-amber-900 border border-amber-300' : 'bg-emerald-100 text-emerald-800 border border-emerald-200'} font-semibold">${dirtyCnt > 0 ? `${dirtyCnt} 项未推送` : '工作区干净'}</span>` +
+        renderGitLocalBadge(fallbackDataRepo) +
+        renderGitRemoteBadge(fallbackDataRepo) +
         `<span class="badge-mono">占用 ${esc(formatDiskMb(diskMb))}</span>` +
         `<span class="text-slate-600">${esc(polLabel)}</span>` +
+        (fallbackDataRepo.error && fallbackDataRepo.sync_state === 'REMOTE_UNREACHABLE'
+          ? `<span class="text-rose-700 truncate max-w-xs" title="${esc(fallbackDataRepo.error)}">${esc(fallbackDataRepo.error)}</span>`
+          : '') +
         `</div>` +
-        `<button type="button" id="fe-data-push-btn" ${canLive ? '' : 'disabled'} class="px-3 py-1 rounded-lg bg-cyan-700 text-white font-semibold hover:bg-cyan-800 disabled:opacity-40 shrink-0">立即推送远端</button>`;
+        `<div class="flex items-center gap-1.5 shrink-0">` +
+        (showDirtyBtn
+          ? `<button type="button" data-git-toggle-dirty="${esc(expKey)}" class="px-2.5 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-50 text-amber-900 font-semibold">${expanded ? '收起未提交' : `未提交清单 (${fallbackDataRepo.dirty_count})`}</button>`
+          : '') +
+        `<button type="button" data-git-refresh-ws="${esc(w.workspace_id)}" data-git-scope="data" ${!canRefreshRemote || gsLoading ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg border border-cyan-300 bg-white hover:bg-cyan-100 text-cyan-900 font-semibold disabled:opacity-40">${gsLoading ? '核对中...' : '检查远端'}</button>` +
+        `<button type="button" id="fe-data-push-btn" ${canLive ? '' : 'disabled'} class="px-3 py-1 rounded-lg bg-cyan-700 text-white font-semibold hover:bg-cyan-800 disabled:opacity-40 shrink-0">立即推送远端</button>` +
+        `</div>` +
+        (expanded ? renderGitDirtySamplePanel(fallbackDataRepo) : '');
     }
   }
 }
@@ -9990,6 +10361,7 @@ async function openWorkspaceFilesView(wsId, opts = {}) {
   }
 
   syncWorkspaceFilesHeaderMeta();
+  loadWorkspaceGitStatus(wsId, { refreshRemote: false, scope: 'all', silent: true });
   await loadWorkspaceFilesTree({ preservePath: Boolean(feState.selectedPath) });
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
@@ -10293,6 +10665,7 @@ async function feSaveEditedFile({ autoDispatch = true } = {}) {
     }
     await refreshData();
     await loadWorkspaceFilesTree({ preservePath: true });
+    await loadWorkspaceGitStatus(feState.wsId, { refreshRemote: false, scope: 'all', silent: true });
   } catch (err) {
     feState.editSaving = false;
     renderWorkspaceFilesView();
@@ -10369,6 +10742,7 @@ async function feDispatchToNode({ forceOverwrite = false } = {}) {
     toast(resp.message || '已同步至工作节点');
     await refreshData();
     await loadWorkspaceFilesTree({ preservePath: true });
+    loadWorkspaceGitStatus(feState.wsId, { refreshRemote: false, scope: 'all', silent: true });
   } catch (err) {
     if (err.status === 409 && err.body?.conflicts) {
       feOpenConflictModal(err.body);
@@ -11060,6 +11434,7 @@ document.getElementById('fe-file-op-form')?.addEventListener('submit', async e =
       }
       await refreshData();
       await loadWorkspaceFilesTree({ preservePath: false });
+      await loadWorkspaceGitStatus(feState.wsId, { refreshRemote: false, scope: 'all', silent: true });
       await feSelectPath(target, false, true);
       feStartInlineEditor();
       return;
@@ -11087,6 +11462,7 @@ document.getElementById('fe-file-op-form')?.addEventListener('submit', async e =
       delete feState.dirCache[''];
       await refreshData();
       await loadWorkspaceFilesTree({ preservePath: true });
+      await loadWorkspaceGitStatus(feState.wsId, { refreshRemote: false, scope: 'all', silent: true });
       await feSelectPath(dirClean, true, true);
       return;
     } else if (feState.fileOpMode === 'rename') {
@@ -11125,6 +11501,7 @@ document.getElementById('fe-file-op-form')?.addEventListener('submit', async e =
       delete feState.dirCache[''];
       await refreshData();
       await loadWorkspaceFilesTree({ preservePath: true });
+      await loadWorkspaceGitStatus(feState.wsId, { refreshRemote: false, scope: 'all', silent: true });
       await feSelectPath(target, false, true);
     }
   } catch (err) {
@@ -11157,6 +11534,7 @@ document.addEventListener('click', async e => {
         const searchEl = document.getElementById('fe-tree-search');
         if (searchEl) searchEl.value = '';
         if (!state._applyingRoute) syncHash();
+        loadWorkspaceGitStatus(feState.wsId, { refreshRemote: false, scope: 'all', silent: true });
         await loadWorkspaceFilesTree({ preservePath: false });
       });
     }
@@ -11218,6 +11596,7 @@ document.addEventListener('click', async e => {
       }
       await refreshData();
       await loadWorkspaceFilesTree({ preservePath: true });
+      await loadWorkspaceGitStatus(feState.wsId, { refreshRemote: false, scope: 'all', silent: true });
     } catch (err) {
       toast(err.message, true);
     } finally {
@@ -11286,6 +11665,7 @@ document.addEventListener('click', async e => {
           delete feState.dirCache[''];
           await refreshData();
           await loadWorkspaceFilesTree({ preservePath: true });
+          await loadWorkspaceGitStatus(feState.wsId, { refreshRemote: false, scope: 'all', silent: true });
         } catch (err) {
           toast(err.message, true);
         }
@@ -11430,7 +11810,10 @@ document.addEventListener('click', async e => {
     return;
   }
   if (e.target.id === 'fe-refresh-btn') {
-    await loadWorkspaceFilesTree({ preservePath: true });
+    await Promise.all([
+      loadWorkspaceFilesTree({ preservePath: true }),
+      loadWorkspaceGitStatus(feState.wsId, { refreshRemote: false, scope: 'all', silent: true }),
+    ]);
     toast(feState.scope === 'data' ? '已刷新中间数据目录' : '已刷新工作目录');
     return;
   }
@@ -11442,6 +11825,50 @@ document.addEventListener('click', async e => {
   if (e.target.id === 'fe-collapse-all') {
     feState.expanded = new Set(['']);
     renderWorkspaceFilesView();
+    return;
+  }
+});
+
+document.addEventListener('click', async e => {
+  const refreshGitBtn = e.target.closest('[data-git-refresh-ws]');
+  if (refreshGitBtn) {
+    const wsId = refreshGitBtn.getAttribute('data-git-refresh-ws');
+    const scope = refreshGitBtn.getAttribute('data-git-scope') || 'all';
+    if (wsId) {
+      await loadWorkspaceGitStatus(wsId, {
+        refreshRemote: true,
+        scope,
+        force: true,
+        silent: false,
+      });
+    }
+    return;
+  }
+  const toggleDirtyBtn = e.target.closest('[data-git-toggle-dirty]');
+  if (toggleDirtyBtn) {
+    const key = toggleDirtyBtn.getAttribute('data-git-toggle-dirty');
+    if (key) {
+      state.wsGitDirtyExpanded[key] = !state.wsGitDirtyExpanded[key];
+      if (feState.open && feState.wsId && key.startsWith(`${feState.wsId}:`)) {
+        feRenderStatusBanners(feCurrentWorkspace(), feState.treeData);
+      }
+      if (state.openWsId && key.startsWith(`${state.openWsId}:`)) {
+        renderWsDetail({ preserveForm: true });
+      }
+    }
+    return;
+  }
+  const openFilesBtn = e.target.closest('[data-git-open-files]');
+  if (openFilesBtn) {
+    const wsId = openFilesBtn.getAttribute('data-git-open-files');
+    const scope = openFilesBtn.getAttribute('data-git-scope') || 'workspace';
+    if (wsId) {
+      if (state.liveConsole?.fullscreen) {
+        state.liveConsole.fullscreen = false;
+        syncWorkspaceConsoleHeaderMeta();
+      }
+      await openWorkspaceFilesView(wsId, { scope });
+    }
     return;
   }
 });
@@ -11524,6 +11951,7 @@ document.addEventListener('change', async e => {
       delete feState.dirCache[targetDir];
       await refreshData();
       await loadWorkspaceFilesTree({ preservePath: true });
+      await loadWorkspaceGitStatus(feState.wsId, { refreshRemote: false, scope: 'all', silent: true });
     } catch (err) {
       toast(err.message, true);
     }

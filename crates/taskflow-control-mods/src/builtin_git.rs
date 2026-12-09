@@ -1543,6 +1543,95 @@ impl BuiltinGitService {
         Ok(())
     }
 
+    /// Counts commits reachable from `tip_oid` that are not reachable from `base_oid`
+    /// (equivalent to `git rev-list --count <base_oid>..<tip_oid>`).
+    /// Returns `Some(0)` if `tip_oid` is equal to or an ancestor of `base_oid`,
+    /// or `None` if either commit cannot be inspected within the scan limit.
+    pub fn count_commits_ahead(
+        &self,
+        workspace_id: &str,
+        base_oid: &str,
+        tip_oid: &str,
+    ) -> Option<u32> {
+        const MAX_SCAN: usize = 1024;
+        let base = base_oid.trim();
+        let tip = tip_oid.trim();
+        if base.is_empty() || tip.is_empty() {
+            return None;
+        }
+        if base == tip {
+            return Some(0);
+        }
+        let repo = self.repo_path(workspace_id).ok()?;
+        let read_parents = |oid: &str| -> Option<Vec<String>> {
+            let (kind, data) = Self::read_loose_object(&repo, oid).ok()?;
+            if kind != GitObjKind::Commit {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&data);
+            let mut parents = Vec::new();
+            for line in text.lines() {
+                if let Some(p) = line.strip_prefix("parent ") {
+                    let trimmed = p.trim();
+                    if !trimmed.is_empty() {
+                        parents.push(trimmed.to_string());
+                    }
+                } else if line.is_empty() {
+                    break;
+                }
+            }
+            Some(parents)
+        };
+
+        let mut base_ancestors = HashSet::new();
+        let mut q = VecDeque::new();
+        q.push_back(base.to_string());
+        while let Some(oid) = q.pop_front() {
+            if !base_ancestors.insert(oid.clone()) {
+                continue;
+            }
+            if oid == tip {
+                return Some(0);
+            }
+            if base_ancestors.len() >= MAX_SCAN {
+                break;
+            }
+            let Some(parents) = read_parents(&oid) else {
+                // `base` may be a local-only commit not pushed to builtin_git; bail out safely.
+                if oid == base {
+                    return None;
+                }
+                continue;
+            };
+            for p in parents {
+                if !base_ancestors.contains(&p) {
+                    q.push_back(p);
+                }
+            }
+        }
+
+        let mut tip_seen = HashSet::new();
+        let mut tq = VecDeque::new();
+        tq.push_back(tip.to_string());
+        let mut count: u32 = 0;
+        while let Some(oid) = tq.pop_front() {
+            if base_ancestors.contains(&oid) || !tip_seen.insert(oid.clone()) {
+                continue;
+            }
+            let parents = read_parents(&oid)?;
+            count = count.saturating_add(1);
+            if tip_seen.len() >= MAX_SCAN {
+                break;
+            }
+            for p in parents {
+                if !base_ancestors.contains(&p) && !tip_seen.contains(&p) {
+                    tq.push_back(p);
+                }
+            }
+        }
+        Some(count)
+    }
+
     fn collect_tree_blobs(
         repo: &Path,
         tree_oid: &str,

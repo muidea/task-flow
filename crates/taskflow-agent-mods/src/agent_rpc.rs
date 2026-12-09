@@ -1,5 +1,5 @@
 use crate::{
-    git_workspace::GitWorkspaceService,
+    git_workspace::{GitWorkspaceService, InspectRepoGitStatusOpts},
     messages::{
         AgentTriageRunMsg, UpgradeQuiesceMsg, WorkspaceActionMsg, WorkspaceActivateMsg,
         WorkspaceExecuteItemMsg, WorkspaceFencedEvent, WorkspaceGcMsg, WorkspaceInputMsg,
@@ -41,17 +41,18 @@ use std::{
 use taskflow_proto::{
     ActivateWorkspaceRequest, ActivateWorkspaceResponse, AgentTriageRequest, AgentTriageResponse,
     AgentUpgradeRequest, AgentUpgradeResponse, AgentWorkspaceActionRequest,
-    AgentWorkspaceActionResponse, ApiErrorBody, ConsoleStreamEvent, DataRepoStatusSummary,
-    ExecuteWorkspaceItemRequest, ExecuteWorkspaceItemResponse, GcWorkspaceRequest,
-    GcWorkspaceResponse, HostedWorkspaceReport, HostedWorkspaceSnapshot, HostingMode,
-    PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, PushDataRepoRequest, PushDataRepoResponse,
-    QuiesceWorkspaceRequest, QuiesceWorkspaceResponse, RuntimeSnapshotQuery,
-    SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, SyncWorkspaceResourcesRequest,
-    SyncWorkspaceResourcesResponse, TaskFlowError, TaskFlowResult, UpdateRole, WorkspaceAction,
-    WorkspaceFileContentQuery, WorkspaceFileContentResponse, WorkspaceFileDownloadQuery,
-    WorkspaceFileScope, WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
-    WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceInputAck, WorkspaceInputCommand,
-    WorkspaceStatus, normalize_and_validate_work_dir,
+    AgentWorkspaceActionResponse, AgentWorkspaceGitStatusRequest, ApiErrorBody, ConsoleStreamEvent,
+    DataRepoStatusSummary, ExecuteWorkspaceItemRequest, ExecuteWorkspaceItemResponse,
+    GcWorkspaceRequest, GcWorkspaceResponse, GitRepoScope, HostedWorkspaceReport,
+    HostedWorkspaceSnapshot, HostingMode, PrefetchWorkspaceRequest, PrefetchWorkspaceResponse,
+    PushDataRepoRequest, PushDataRepoResponse, QuiesceWorkspaceRequest, QuiesceWorkspaceResponse,
+    RuntimeSnapshotQuery, SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse,
+    SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse, TaskFlowError, TaskFlowResult,
+    UpdateRole, WorkspaceAction, WorkspaceFileContentQuery, WorkspaceFileContentResponse,
+    WorkspaceFileDownloadQuery, WorkspaceFileScope, WorkspaceFileSearchQuery,
+    WorkspaceFileSearchResponse, WorkspaceFileSource, WorkspaceFileTreeQuery,
+    WorkspaceFileTreeResponse, WorkspaceGitStatusResponse, WorkspaceInputAck,
+    WorkspaceInputCommand, WorkspaceStatus, normalize_and_validate_work_dir,
     topics::{
         AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE,
         AGENT_WORKSPACE_FENCED, AGENT_WORKSPACE_GC, AGENT_WORKSPACE_ITEM_EXECUTE,
@@ -304,6 +305,10 @@ impl Module for AgentRpcModule {
             .route(
                 "/agent/v1/workspaces/{ws_id}/data-repo/push",
                 post(post_push_data_repo),
+            )
+            .route(
+                "/agent/v1/workspaces/{ws_id}/git-status",
+                post(post_workspace_git_status),
             )
             .route("/agent/v1/triage/run", post(post_triage_run))
             .route("/agent/v1/upgrade", post(post_upgrade))
@@ -1018,18 +1023,33 @@ async fn get_workspace_files_tree(
         if scope == WorkspaceFileScope::Data && listing.dir.is_empty() && offset == 0 {
             if let Ok(git) = s.git_handle.acquire() {
                 let root = listing.root_display_path.clone();
-                let (branch, head_sha, dirty_count, disk_used_mb) =
-                    git.inspect_data_repo_status(&root, None).await;
+                let opts = InspectRepoGitStatusOpts {
+                    workspace_id: ws_id.clone(),
+                    scope: GitRepoScope::Data,
+                    refresh_remote: false,
+                    force_refresh: false,
+                    expected_branch: None,
+                    fallback_base_ref: None,
+                    git_repo_url_for_auth: None,
+                    scoped_git_token: None,
+                };
+                let st = git.inspect_repo_git_status(&root, &opts).await;
                 Some(DataRepoStatusSummary {
                     enabled: true,
-                    git_repo_url: String::new(),
-                    branch,
-                    head_sha,
-                    dirty_count,
-                    disk_used_mb,
+                    git_repo_url: st.remote_url.unwrap_or_default(),
+                    branch: st.branch.unwrap_or_else(|| "HEAD".to_string()),
+                    head_sha: st.head_sha,
+                    dirty_count: st.dirty_count,
+                    disk_used_mb: 0,
                     active_data_dir: Some(root.to_string_lossy().to_string()),
                     sync_policy: Default::default(),
                     required_disk_mb: 0,
+                    has_remote: Some(st.has_remote),
+                    remote_ref: st.remote_ref,
+                    remote_sha: st.remote_sha,
+                    sync_state: Some(st.sync_state),
+                    ahead_count: st.ahead_count,
+                    behind_count: st.behind_count,
                 })
             } else {
                 None
@@ -1201,6 +1221,23 @@ async fn get_workspace_file_content(
     })
     .await
     .map_err(|e| TaskFlowError::Internal(format!("read preview task join error: {e}")))??;
+    Ok(Json(resp))
+}
+
+async fn post_workspace_git_status(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath(ws_id): AxumPath<String>,
+    Json(mut req): Json<AgentWorkspaceGitStatusRequest>,
+) -> Result<Json<WorkspaceGitStatusResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    let ws_id = validate_workspace_id_segment(&ws_id)?;
+    req.workspace_id = ws_id;
+    let git = s
+        .git_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let resp = git.inspect_workspace_git_status(&req).await?;
     Ok(Json(resp))
 }
 

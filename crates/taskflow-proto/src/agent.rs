@@ -286,3 +286,61 @@ pub struct PushDataRepoResponse {
     pub pushed_changes: bool,
     pub dirty_count: u32,
 }
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AgentWorkspaceGitStatusRequest {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub work_dir: Option<String>,
+    #[serde(default)]
+    pub scope: crate::api::GitStatusScopeFilter,
+    #[serde(default)]
+    pub refresh_remote: bool,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub workspace_git_repo_url: Option<String>,
+    #[serde(default)]
+    pub workspace_base_ref: Option<String>,
+    #[serde(default)]
+    pub workspace_expected_branch: Option<String>,
+    #[serde(default)]
+    pub workspace_scoped_git_token: Option<String>,
+    #[serde(default)]
+    pub process_data_store: Option<ProcessDataStoreConfig>,
+    #[serde(default)]
+    pub data_expected_branch: Option<String>,
+}
+
+impl std::fmt::Debug for AgentWorkspaceGitStatusRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentWorkspaceGitStatusRequest")
+            .field("workspace_id", &self.workspace_id)
+            .field("work_dir", &self.work_dir)
+            .field("scope", &self.scope)
+            .field("refresh_remote", &self.refresh_remote)
+            .field("force", &self.force)
+            .field(
+                "workspace_git_repo_url",
+                &self
+                    .workspace_git_repo_url
+                    .as_deref()
+                    .map(crate::api::sanitize_git_url_for_display),
+            )
+            .field("workspace_base_ref", &self.workspace_base_ref)
+            .field("workspace_expected_branch", &self.workspace_expected_branch)
+            .field(
+                "workspace_scoped_git_token",
+                &self
+                    .workspace_scoped_git_token
+                    .as_ref()
+                    .map(|_| "<redacted>"),
+            )
+            .field(
+                "process_data_store_enabled",
+                &self.process_data_store.as_ref().map(|p| p.enabled),
+            )
+            .field("data_expected_branch", &self.data_expected_branch)
+            .finish()
+    }
+}

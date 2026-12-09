@@ -362,6 +362,15 @@ export class TaskFlowApiClient {
     return this._request(`/workspaces/${encodeURIComponent(wsId)}/files/tree?${qs.toString()}`);
   }
 
+  getWorkspaceGitStatus(wsId, { refreshRemote = false, scope = 'all', force = false } = {}) {
+    const qs = new URLSearchParams();
+    if (refreshRemote) qs.set('refresh_remote', 'true');
+    if (scope) qs.set('scope', scope);
+    if (force) qs.set('force', 'true');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/git-status${suffix}`);
+  }
+
   searchWorkspaceFiles(
     wsId,
     {

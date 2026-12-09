@@ -872,6 +872,170 @@ pub enum WorkspaceFileZone {
     ProcessData,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum GitRepoScope {
+    Workspace,
+    Data,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitStatusScopeFilter {
+    #[default]
+    All,
+    Workspace,
+    Data,
+}
+
+impl GitStatusScopeFilter {
+    pub fn includes_workspace(self) -> bool {
+        matches!(self, Self::All | Self::Workspace)
+    }
+
+    pub fn includes_data(self) -> bool {
+        matches!(self, Self::All | Self::Data)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum GitStatusSource {
+    AgentLive,
+    ControlCache,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum GitRemoteSyncState {
+    InSync,
+    Ahead,
+    Behind,
+    Diverged,
+    NoRemote,
+    NoTrackingRef,
+    DetachedHead,
+    UnbornBranch,
+    RemoteUnreachable,
+    #[default]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitDirtyFileEntry {
+    pub code: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoGitStatus {
+    pub scope: GitRepoScope,
+    pub enabled: bool,
+    pub is_git_repo: bool,
+    pub source: GitStatusSource,
+    #[serde(default)]
+    pub local_path: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub detached_head: bool,
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    #[serde(default)]
+    pub has_uncommitted_changes: bool,
+    #[serde(default)]
+    pub dirty_count: u32,
+    #[serde(default)]
+    pub staged_count: u32,
+    #[serde(default)]
+    pub unstaged_count: u32,
+    #[serde(default)]
+    pub untracked_count: u32,
+    #[serde(default)]
+    pub conflicted_count: u32,
+    #[serde(default)]
+    pub filtered_runtime_count: u32,
+    #[serde(default)]
+    pub dirty_sample: Vec<GitDirtyFileEntry>,
+    #[serde(default)]
+    pub has_remote: bool,
+    #[serde(default)]
+    pub remote_name: Option<String>,
+    #[serde(default)]
+    pub remote_url: Option<String>,
+    #[serde(default)]
+    pub remote_ref: Option<String>,
+    #[serde(default)]
+    pub remote_sha: Option<String>,
+    #[serde(default)]
+    pub sync_state: GitRemoteSyncState,
+    #[serde(default)]
+    pub ahead_count: Option<u32>,
+    #[serde(default)]
+    pub behind_count: Option<u32>,
+    #[serde(default)]
+    pub remote_checked_live: bool,
+    #[serde(default)]
+    pub remote_checked_at: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl RepoGitStatus {
+    pub fn disabled(scope: GitRepoScope) -> Self {
+        Self {
+            scope,
+            enabled: false,
+            is_git_repo: false,
+            source: GitStatusSource::Disabled,
+            local_path: None,
+            branch: None,
+            detached_head: false,
+            head_sha: None,
+            has_uncommitted_changes: false,
+            dirty_count: 0,
+            staged_count: 0,
+            unstaged_count: 0,
+            untracked_count: 0,
+            conflicted_count: 0,
+            filtered_runtime_count: 0,
+            dirty_sample: Vec::new(),
+            has_remote: false,
+            remote_name: None,
+            remote_url: None,
+            remote_ref: None,
+            remote_sha: None,
+            sync_state: GitRemoteSyncState::Unknown,
+            ahead_count: None,
+            behind_count: None,
+            remote_checked_live: false,
+            remote_checked_at: None,
+            error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkspaceGitStatusQuery {
+    #[serde(default)]
+    pub refresh_remote: bool,
+    #[serde(default)]
+    pub scope: GitStatusScopeFilter,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceGitStatusResponse {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    pub checked_at: String,
+    pub workspace_repo: RepoGitStatus,
+    pub data_repo: RepoGitStatus,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DataRepoStatusSummary {
     pub enabled: bool,
@@ -888,6 +1052,18 @@ pub struct DataRepoStatusSummary {
     pub sync_policy: DataRepoSyncPolicy,
     #[serde(default)]
     pub required_disk_mb: u64,
+    #[serde(default)]
+    pub has_remote: Option<bool>,
+    #[serde(default)]
+    pub remote_ref: Option<String>,
+    #[serde(default)]
+    pub remote_sha: Option<String>,
+    #[serde(default)]
+    pub sync_state: Option<GitRemoteSyncState>,
+    #[serde(default)]
+    pub ahead_count: Option<u32>,
+    #[serde(default)]
+    pub behind_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

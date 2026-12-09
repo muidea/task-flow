@@ -19,15 +19,16 @@ use std::{
     time::{Duration, Instant},
 };
 use taskflow_proto::{
-    ActivateWorkspaceRequest, ActiveExecutionContext, CommitReason, ConflictFileDetail,
-    DataRepoSyncPolicy, DataRootConfig, DataRootInfo, GcWorkspaceResponse, MigrationMode,
+    ActivateWorkspaceRequest, ActiveExecutionContext, AgentWorkspaceGitStatusRequest, CommitReason,
+    ConflictFileDetail, DataRepoSyncPolicy, DataRootConfig, DataRootInfo, GcWorkspaceResponse,
+    GitDirtyFileEntry, GitRemoteSyncState, GitRepoScope, GitStatusSource, MigrationMode,
     PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, ProcessDataAnchor, ProcessDataStoreConfig,
-    PushDataRepoRequest, PushDataRepoResponse, SyncWorkspaceFilesRequest,
+    PushDataRepoRequest, PushDataRepoResponse, RepoGitStatus, SyncWorkspaceFilesRequest,
     SyncWorkspaceFilesResponse, TaskFlowError, TaskFlowResult, WorkspaceContextFile,
     WorkspaceFileContentResponse, WorkspaceFileEntry, WorkspaceFileScope,
-    WorkspaceFileSearchResponse, WorkspaceFileSource, WorkspaceFileZone, WorkspaceRetentionPolicy,
-    build_content_disposition_attachment, classify_workspace_file_zone,
-    decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
+    WorkspaceFileSearchResponse, WorkspaceFileSource, WorkspaceFileZone,
+    WorkspaceGitStatusResponse, WorkspaceRetentionPolicy, build_content_disposition_attachment,
+    classify_workspace_file_zone, decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
     normalize_and_validate_dir_path, normalize_and_validate_work_dir,
     normalize_and_validate_workspace_file_path, resolve_preview_mode_and_limit,
     sanitize_git_url_for_display,
@@ -70,6 +71,26 @@ impl Default for GitWorkspaceConfig {
             git_user_email: default_git_user_email(),
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct InspectRepoGitStatusOpts {
+    pub workspace_id: String,
+    pub scope: GitRepoScope,
+    pub refresh_remote: bool,
+    pub force_refresh: bool,
+    pub expected_branch: Option<String>,
+    pub fallback_base_ref: Option<String>,
+    pub git_repo_url_for_auth: Option<String>,
+    pub scoped_git_token: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct RemoteProbeCacheEntry {
+    probed_at: Instant,
+    checked_at_rfc3339: String,
+    remote_ref_missing: bool,
+    error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -306,6 +327,204 @@ fn is_transient_taskflow_tmp(rel: &str) -> bool {
     rel.starts_with(".taskflow/") && rel.ends_with(".tmp")
 }
 
+pub(crate) fn is_internal_taskflow_runtime_path(rel: &str) -> bool {
+    rel == ".taskflow/context.json"
+        || rel == ".taskflow/runtime_state.json"
+        || rel == ".taskflow/runtime_epoch"
+        || is_transient_taskflow_tmp(rel)
+        || rel.starts_with(".taskflow/sessions/")
+        || rel.starts_with(".taskflow/outcomes/")
+}
+
+fn redact_url_query_secrets(url: &str) -> String {
+    let Some(q_idx) = url.find('?') else {
+        return url.to_string();
+    };
+    let (base, query_and_frag) = url.split_at(q_idx + 1);
+    let (query, frag) = match query_and_frag.find('#') {
+        Some(f_idx) => query_and_frag.split_at(f_idx),
+        None => (query_and_frag, ""),
+    };
+    let mut changed = false;
+    let parts: Vec<String> = query
+        .split('&')
+        .map(|pair| {
+            if let Some((k, _)) = pair.split_once('=') {
+                let kl = k.to_ascii_lowercase();
+                if kl.contains("token")
+                    || kl.contains("secret")
+                    || kl.contains("password")
+                    || kl.contains("passwd")
+                    || kl.contains("apikey")
+                    || kl.contains("api_key")
+                    || kl == "auth"
+                    || kl == "key"
+                {
+                    changed = true;
+                    return format!("{k}=***");
+                }
+            }
+            pair.to_string()
+        })
+        .collect();
+    if changed {
+        format!("{base}{}{frag}", parts.join("&"))
+    } else {
+        url.to_string()
+    }
+}
+
+fn extract_http_origin(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    let scheme_end = trimmed.find("://")?;
+    let scheme = trimmed[..scheme_end].to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let after = &trimmed[scheme_end + 3..];
+    let authority = match after.find(['/', '?', '#']) {
+        Some(idx) => &after[..idx],
+        None => after,
+    };
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority)
+        .to_ascii_lowercase();
+    if host_port.is_empty() {
+        return None;
+    }
+    Some((scheme, host_port))
+}
+
+pub(crate) fn should_attach_scoped_token(
+    chosen_remote: &str,
+    raw_remote_url: Option<&str>,
+    expected_auth_url: Option<&str>,
+) -> bool {
+    if chosen_remote != "origin" {
+        return false;
+    }
+    match (
+        raw_remote_url.map(str::trim).filter(|s| !s.is_empty()),
+        expected_auth_url.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(actual), Some(expected)) => {
+            match (extract_http_origin(actual), extract_http_origin(expected)) {
+                (Some(a), Some(e)) => a == e,
+                _ => false,
+            }
+        }
+        (Some(actual), None) => extract_http_origin(actual).is_some(),
+        _ => false,
+    }
+}
+
+pub(crate) fn sanitize_git_error_summary(raw: &str, max_chars: usize) -> String {
+    sanitize_git_error_summary_with_secrets(raw, max_chars, &[])
+}
+
+pub(crate) fn sanitize_git_error_summary_with_secrets(
+    raw: &str,
+    max_chars: usize,
+    secrets: &[&str],
+) -> String {
+    let mut pre_redacted = raw.to_string();
+    for secret in secrets {
+        let trimmed = secret.trim();
+        if trimmed.len() >= 4 {
+            pre_redacted = pre_redacted.replace(trimmed, "***");
+        }
+        if let Some(hdr) = trimmed.strip_prefix("__HDR__:") {
+            let hdr_trimmed = hdr.trim();
+            if hdr_trimmed.len() >= 4 {
+                pre_redacted = pre_redacted.replace(hdr_trimmed, "***");
+            }
+            for seg in hdr_trimmed.split_whitespace() {
+                let low = seg.to_ascii_lowercase();
+                if seg.len() >= 4
+                    && !matches!(
+                        low.as_str(),
+                        "authorization:" | "bearer" | "basic" | "token"
+                    )
+                {
+                    pre_redacted = pre_redacted.replace(seg, "***");
+                }
+            }
+        }
+    }
+
+    let mut cleaned_tokens: Vec<String> = Vec::new();
+    let mut redact_next = false;
+    for tok in pre_redacted.split_whitespace() {
+        let lower = tok.to_ascii_lowercase();
+        let trimmed_lower = lower.trim_matches(['\'', '"', ',', ';', ')', ']', '(', '[']);
+        if redact_next {
+            if matches!(trimmed_lower, "bearer" | "basic" | "token" | "digest") {
+                cleaned_tokens.push(tok.to_string());
+                // Keep `redact_next = true` so the actual credential following the scheme is redacted.
+                continue;
+            }
+            cleaned_tokens.push("***".to_string());
+            redact_next = false;
+            continue;
+        }
+        if matches!(trimmed_lower, "bearer" | "basic") {
+            cleaned_tokens.push(tok.to_string());
+            redact_next = true;
+            continue;
+        }
+        if let Some(colon_idx) = lower.find("authorization:") {
+            let value_part = &tok[colon_idx + "authorization:".len()..];
+            let val_lower = value_part
+                .trim_matches(['\'', '"', ',', ';', ')', ']'])
+                .to_ascii_lowercase();
+            if val_lower.is_empty() || matches!(val_lower.as_str(), "bearer" | "basic" | "token") {
+                cleaned_tokens.push(tok.to_string());
+                redact_next = true;
+            } else {
+                let header_prefix = &tok[..colon_idx + "authorization:".len()];
+                cleaned_tokens.push(format!("{header_prefix}***"));
+            }
+            continue;
+        }
+        if tok.contains("://") {
+            let trimmed_prefix = tok.trim_start_matches(['\'', '"', '(', '[']);
+            let prefix_len = tok.len() - trimmed_prefix.len();
+            let trimmed_core =
+                trimmed_prefix.trim_end_matches(['\'', '"', ')', ']', ',', ';', '.']);
+            let suffix_start = prefix_len + trimmed_core.len();
+            let prefix = &tok[..prefix_len];
+            let suffix = &tok[suffix_start..];
+            let sanitized = redact_url_query_secrets(&sanitize_git_url_for_display(trimmed_core));
+            cleaned_tokens.push(format!("{prefix}{sanitized}{suffix}"));
+        } else if let Some((k, v)) = tok.split_once('=')
+            && !v.is_empty()
+            && {
+                let kl = k.to_ascii_lowercase();
+                kl.contains("token")
+                    || kl.contains("password")
+                    || kl.contains("passwd")
+                    || kl.contains("secret")
+                    || kl.contains("apikey")
+                    || kl.contains("api_key")
+            }
+        {
+            cleaned_tokens.push(format!("{k}=***"));
+        } else {
+            cleaned_tokens.push(tok.to_string());
+        }
+    }
+    let joined = cleaned_tokens.join(" ");
+    if joined.chars().count() <= max_chars {
+        joined
+    } else {
+        let mut truncated: String = joined.chars().take(max_chars.saturating_sub(3)).collect();
+        truncated.push_str("...");
+        truncated
+    }
+}
+
 fn is_allowed_taskflow_file(rel: &str) -> bool {
     rel == ".taskflow/context.json"
         || rel == ".taskflow/runtime_state.json"
@@ -537,8 +756,10 @@ pub struct GitWorkspaceService {
     data_roots: Vec<DataRootConfig>,
     git_user_name: String,
     git_user_email: String,
+    remote_status_cooldown: Duration,
     workspace_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     writability_cache: Mutex<HashMap<String, (bool, Instant)>>,
+    remote_probe_cache: Mutex<HashMap<(String, GitRepoScope), RemoteProbeCacheEntry>>,
 }
 
 fn normalize_workspace_path(path: PathBuf) -> PathBuf {
@@ -581,9 +802,16 @@ impl GitWorkspaceService {
             data_roots: cfg.data_roots.clone(),
             git_user_name: cfg.git_user_name.clone(),
             git_user_email: cfg.git_user_email.clone(),
+            remote_status_cooldown: Duration::from_secs(15),
             workspace_locks: Mutex::new(HashMap::new()),
             writability_cache: Mutex::new(HashMap::new()),
+            remote_probe_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn with_remote_status_cooldown(mut self, cooldown: Duration) -> Self {
+        self.remote_status_cooldown = cooldown;
+        self
     }
 
     pub fn workspace_root(&self) -> &Path {
@@ -930,15 +1158,47 @@ impl GitWorkspaceService {
         envs
     }
 
+    fn git_remote_probe_auth_env(
+        git_repo_url: &str,
+        token: Option<&str>,
+    ) -> Vec<(&'static str, String)> {
+        let mut envs = Self::git_auth_env(git_repo_url, token);
+        if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+            envs.push((
+                "GIT_SSH_COMMAND",
+                "ssh -o BatchMode=yes -o ConnectTimeout=5".to_string(),
+            ));
+        }
+        envs
+    }
+
+    pub async fn invalidate_remote_probe_cache(
+        &self,
+        workspace_id: &str,
+        scope: Option<GitRepoScope>,
+    ) {
+        let mut cache = self.remote_probe_cache.lock().await;
+        match scope {
+            Some(sc) => {
+                cache.remove(&(workspace_id.to_string(), sc));
+            }
+            None => {
+                cache.remove(&(workspace_id.to_string(), GitRepoScope::Workspace));
+                cache.remove(&(workspace_id.to_string(), GitRepoScope::Data));
+            }
+        }
+    }
+
     pub fn is_git_auth_error(err: &TaskFlowError) -> bool {
         is_git_auth_error(err)
     }
 
-    async fn run_git_raw(
+    async fn run_git_raw_with_timeout(
         &self,
         cwd: &Path,
         extra_env: &[(&str, String)],
         args: &[&str],
+        timeout: Duration,
     ) -> TaskFlowResult<String> {
         let mut cmd = Command::new("git");
         cmd.current_dir(cwd)
@@ -958,12 +1218,13 @@ impl GitWorkspaceService {
                 .map(|a| sanitize_git_url_for_display(a))
                 .collect()
         };
-        let out = tokio::time::timeout(Duration::from_secs(180), cmd.output())
+        let out = tokio::time::timeout(timeout, cmd.output())
             .await
             .map_err(|_| {
                 TaskFlowError::GitSyncFailed(format!(
-                    "git {:?} timed out after 180s",
-                    redacted_args()
+                    "git {:?} timed out after {}s",
+                    redacted_args(),
+                    timeout.as_secs()
                 ))
             })?
             .map_err(|e| {
@@ -986,17 +1247,38 @@ impl GitWorkspaceService {
         Ok(String::from_utf8_lossy(&out.stdout).to_string())
     }
 
+    async fn run_git_with_timeout(
+        &self,
+        cwd: &Path,
+        extra_env: &[(&str, String)],
+        args: &[&str],
+        timeout: Duration,
+    ) -> TaskFlowResult<String> {
+        Ok(self
+            .run_git_raw_with_timeout(cwd, extra_env, args, timeout)
+            .await?
+            .trim()
+            .to_string())
+    }
+
+    async fn run_git_raw(
+        &self,
+        cwd: &Path,
+        extra_env: &[(&str, String)],
+        args: &[&str],
+    ) -> TaskFlowResult<String> {
+        self.run_git_raw_with_timeout(cwd, extra_env, args, Duration::from_secs(180))
+            .await
+    }
+
     async fn run_git(
         &self,
         cwd: &Path,
         extra_env: &[(&str, String)],
         args: &[&str],
     ) -> TaskFlowResult<String> {
-        Ok(self
-            .run_git_raw(cwd, extra_env, args)
-            .await?
-            .trim()
-            .to_string())
+        self.run_git_with_timeout(cwd, extra_env, args, Duration::from_secs(180))
+            .await
     }
 
     pub async fn prefetch(
@@ -1599,12 +1881,688 @@ impl GitWorkspaceService {
         let (out, pushed_changes) = self
             .commit_and_push_data_dir(&data_dir, &req.process_data_store, &msg, false)
             .await?;
+        self.invalidate_remote_probe_cache(&req.workspace_id, Some(GitRepoScope::Data))
+            .await;
         Ok(PushDataRepoResponse {
             workspace_id: req.workspace_id.clone(),
             data_repo_branch: out.data_repo_branch,
             head_commit_sha: out.head_commit_sha.unwrap_or_default(),
             pushed_changes,
             dirty_count: out.dirty_count,
+        })
+    }
+
+    pub async fn inspect_repo_git_status(
+        &self,
+        dir: &Path,
+        opts: &InspectRepoGitStatusOpts,
+    ) -> RepoGitStatus {
+        const LOCAL_GIT_TIMEOUT: Duration = Duration::from_secs(5);
+        const REMOTE_GIT_TIMEOUT: Duration = Duration::from_secs(8);
+        const DIRTY_SAMPLE_LIMIT: usize = 20;
+
+        let local_path = Some(
+            normalize_workspace_path(dir.to_path_buf())
+                .to_string_lossy()
+                .to_string(),
+        );
+        let mut status = RepoGitStatus {
+            scope: opts.scope,
+            enabled: true,
+            is_git_repo: false,
+            source: GitStatusSource::AgentLive,
+            local_path,
+            branch: None,
+            detached_head: false,
+            head_sha: None,
+            has_uncommitted_changes: false,
+            dirty_count: 0,
+            staged_count: 0,
+            unstaged_count: 0,
+            untracked_count: 0,
+            conflicted_count: 0,
+            filtered_runtime_count: 0,
+            dirty_sample: Vec::new(),
+            has_remote: false,
+            remote_name: None,
+            remote_url: None,
+            remote_ref: None,
+            remote_sha: None,
+            sync_state: GitRemoteSyncState::Unknown,
+            ahead_count: None,
+            behind_count: None,
+            remote_checked_live: false,
+            remote_checked_at: None,
+            error: None,
+        };
+
+        if !dir.is_dir() {
+            status.error = Some("目录尚未在节点初始化".to_string());
+            return status;
+        }
+
+        // Strict Git repo validation: prevent escaping to a parent directory's .git.
+        let toplevel = match self
+            .run_git_with_timeout(
+                dir,
+                &[],
+                &["rev-parse", "--show-toplevel"],
+                LOCAL_GIT_TIMEOUT,
+            )
+            .await
+        {
+            Ok(tl) if !tl.is_empty() => tl,
+            _ => {
+                status.sync_state = GitRemoteSyncState::NoRemote;
+                return status;
+            }
+        };
+        let canon_dir = fs::canonicalize(dir)
+            .map(|p| normalize_path_for_prefix_cmp(&p))
+            .unwrap_or_else(|_| normalize_path_for_prefix_cmp(dir));
+        let canon_top = fs::canonicalize(Path::new(&toplevel))
+            .map(|p| normalize_path_for_prefix_cmp(&p))
+            .unwrap_or_else(|_| normalize_path_for_prefix_cmp(Path::new(&toplevel)));
+        if canon_dir != canon_top {
+            status.sync_state = GitRemoteSyncState::NoRemote;
+            return status;
+        }
+        status.is_git_repo = true;
+
+        // Checkpoint 1: Local uncommitted modifications (porcelain v1 -uall -z, no optional locks).
+        match self
+            .run_git_raw_with_timeout(
+                dir,
+                &[],
+                &[
+                    "--no-optional-locks",
+                    "status",
+                    "--porcelain=v1",
+                    "-uall",
+                    "-z",
+                ],
+                LOCAL_GIT_TIMEOUT,
+            )
+            .await
+        {
+            Ok(raw_porcelain) => {
+                let mut dirty_entries: BTreeMap<String, String> = BTreeMap::new();
+                let mut iter = raw_porcelain.split('\0');
+                while let Some(rec) = iter.next() {
+                    if rec.len() < 4
+                        || !rec.is_char_boundary(2)
+                        || !rec.is_char_boundary(3)
+                        || rec.as_bytes()[2] != b' '
+                    {
+                        continue;
+                    }
+                    let status_xy = &rec[..2];
+                    let raw_path = &rec[3..];
+                    if status_xy.starts_with('R') || status_xy.starts_with('C') {
+                        let _ = iter.next();
+                    }
+                    let normalized = raw_path.trim_end_matches('/').replace('\\', "/");
+                    if normalized.is_empty() {
+                        continue;
+                    }
+                    if opts.scope == GitRepoScope::Workspace
+                        && is_internal_taskflow_runtime_path(&normalized)
+                    {
+                        status.filtered_runtime_count =
+                            status.filtered_runtime_count.saturating_add(1);
+                        continue;
+                    }
+                    let bytes = status_xy.as_bytes();
+                    let x = bytes[0] as char;
+                    let y = bytes[1] as char;
+                    let is_conflict =
+                        x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D');
+                    if is_conflict {
+                        status.conflicted_count = status.conflicted_count.saturating_add(1);
+                    } else if x == '?' && y == '?' {
+                        status.untracked_count = status.untracked_count.saturating_add(1);
+                    } else {
+                        if x != ' ' && x != '?' {
+                            status.staged_count = status.staged_count.saturating_add(1);
+                        }
+                        if y != ' ' && y != '?' {
+                            status.unstaged_count = status.unstaged_count.saturating_add(1);
+                        }
+                    }
+                    dirty_entries
+                        .entry(normalized)
+                        .or_insert_with(|| status_xy.to_string());
+                }
+                status.dirty_count = dirty_entries.len() as u32;
+                status.has_uncommitted_changes = status.dirty_count > 0;
+                status.dirty_sample = dirty_entries
+                    .into_iter()
+                    .take(DIRTY_SAMPLE_LIMIT)
+                    .map(|(path, code)| GitDirtyFileEntry { code, path })
+                    .collect();
+            }
+            Err(e) => {
+                status.error = Some(sanitize_git_error_summary(&e.to_string(), 240));
+            }
+        }
+
+        // Branch / HEAD state.
+        let head_sha = self.read_head_sha(dir).await;
+        status.head_sha = head_sha.clone();
+        let symbolic_branch = self
+            .run_git_with_timeout(
+                dir,
+                &[],
+                &["symbolic-ref", "--short", "HEAD"],
+                LOCAL_GIT_TIMEOUT,
+            )
+            .await
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        // Remote discovery.
+        let remotes: Vec<String> = self
+            .run_git_with_timeout(dir, &[], &["remote"], LOCAL_GIT_TIMEOUT)
+            .await
+            .ok()
+            .map(|out| {
+                out.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        status.has_remote = !remotes.is_empty();
+
+        let mut resolved_remote_target: Option<(String, String)> = None;
+        let mut raw_remote_url: Option<String> = None;
+
+        if status.has_remote {
+            let upstream = if symbolic_branch.is_some() {
+                self.run_git_with_timeout(
+                    dir,
+                    &[],
+                    &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+                    LOCAL_GIT_TIMEOUT,
+                )
+                .await
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+
+            if let Some(up) = upstream {
+                let mut best_match: Option<(&str, &str)> = None;
+                for r in &remotes {
+                    let prefix = format!("{r}/");
+                    if let Some(rem_branch) = up.strip_prefix(&prefix)
+                        && !rem_branch.is_empty()
+                        && best_match.is_none_or(|(prev_r, _)| r.len() > prev_r.len())
+                    {
+                        best_match = Some((r.as_str(), rem_branch));
+                    }
+                }
+                if let Some((r, b)) = best_match {
+                    resolved_remote_target = Some((r.to_string(), b.to_string()));
+                }
+            }
+
+            let chosen_remote = resolved_remote_target
+                .as_ref()
+                .map(|(r, _)| r.clone())
+                .unwrap_or_else(|| {
+                    if remotes.iter().any(|r| r == "origin") {
+                        "origin".to_string()
+                    } else {
+                        remotes[0].clone()
+                    }
+                });
+
+            if resolved_remote_target.is_none()
+                && let Some(target_branch) = symbolic_branch
+                    .clone()
+                    .or_else(|| {
+                        opts.expected_branch
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                    })
+                    .or_else(|| {
+                        opts.fallback_base_ref
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                    })
+            {
+                resolved_remote_target = Some((chosen_remote.clone(), target_branch));
+            }
+
+            status.remote_name = Some(chosen_remote.clone());
+            raw_remote_url = self
+                .run_git_with_timeout(
+                    dir,
+                    &[],
+                    &["remote", "get-url", "--", &chosen_remote],
+                    LOCAL_GIT_TIMEOUT,
+                )
+                .await
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            status.remote_url = raw_remote_url
+                .as_deref()
+                .map(|u| redact_url_query_secrets(&sanitize_git_url_for_display(u)));
+        }
+
+        if head_sha.is_none() {
+            status.branch = symbolic_branch;
+            status.detached_head = false;
+            status.sync_state = GitRemoteSyncState::UnbornBranch;
+            return status;
+        }
+        let Some(cur_branch) = symbolic_branch else {
+            status.branch = None;
+            status.detached_head = true;
+            status.sync_state = GitRemoteSyncState::DetachedHead;
+            return status;
+        };
+        status.branch = Some(cur_branch);
+        status.detached_head = false;
+
+        if !status.has_remote {
+            status.sync_state = GitRemoteSyncState::NoRemote;
+            return status;
+        }
+        let Some((remote_name, remote_branch)) = resolved_remote_target else {
+            status.sync_state = GitRemoteSyncState::NoTrackingRef;
+            return status;
+        };
+
+        let tracking_ref = format!("refs/remotes/{remote_name}/{remote_branch}");
+        status.remote_ref = Some(format!("{remote_name}/{remote_branch}"));
+        let mut local_tracking_sha = self
+            .run_git_with_timeout(
+                dir,
+                &[],
+                &["rev-parse", "--verify", &tracking_ref],
+                LOCAL_GIT_TIMEOUT,
+            )
+            .await
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let cache_key = (opts.workspace_id.clone(), opts.scope);
+        let cached_probe = {
+            let guard = self.remote_probe_cache.lock().await;
+            guard.get(&cache_key).cloned()
+        };
+
+        if opts.refresh_remote {
+            let within_cooldown = !opts.force_refresh
+                && !self.remote_status_cooldown.is_zero()
+                && cached_probe
+                    .as_ref()
+                    .is_some_and(|c| c.probed_at.elapsed() < self.remote_status_cooldown);
+
+            if within_cooldown && let Some(cached) = cached_probe {
+                status.remote_checked_live = true;
+                status.remote_checked_at = Some(cached.checked_at_rfc3339);
+                if let Some(err_msg) = cached.error {
+                    status.sync_state = GitRemoteSyncState::RemoteUnreachable;
+                    status.remote_sha = local_tracking_sha;
+                    status.error = Some(err_msg);
+                    return status;
+                }
+                if cached.remote_ref_missing {
+                    status.sync_state = GitRemoteSyncState::NoTrackingRef;
+                    status.remote_sha = None;
+                    status.ahead_count = self
+                        .run_git_with_timeout(
+                            dir,
+                            &[],
+                            &["rev-list", "--count", "HEAD"],
+                            LOCAL_GIT_TIMEOUT,
+                        )
+                        .await
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u32>().ok());
+                    status.behind_count = Some(0);
+                    return status;
+                }
+            } else {
+                let auth_url = raw_remote_url
+                    .as_deref()
+                    .or(opts.git_repo_url_for_auth.as_deref())
+                    .unwrap_or("");
+                let effective_token = if should_attach_scoped_token(
+                    &remote_name,
+                    raw_remote_url.as_deref(),
+                    opts.git_repo_url_for_auth.as_deref(),
+                ) {
+                    opts.scoped_git_token.as_deref()
+                } else {
+                    None
+                };
+                let secrets: Vec<&str> = effective_token.into_iter().collect();
+                let auth_env = Self::git_remote_probe_auth_env(auth_url, effective_token);
+                let remote_head_ref = format!("refs/heads/{remote_branch}");
+                let now_rfc3339 = Utc::now().to_rfc3339();
+
+                match self
+                    .run_git_with_timeout(
+                        dir,
+                        &auth_env,
+                        &["ls-remote", "--", &remote_name, &remote_head_ref],
+                        REMOTE_GIT_TIMEOUT,
+                    )
+                    .await
+                {
+                    Err(e) => {
+                        let summary =
+                            sanitize_git_error_summary_with_secrets(&e.to_string(), 240, &secrets);
+                        {
+                            let mut guard = self.remote_probe_cache.lock().await;
+                            guard.insert(
+                                cache_key,
+                                RemoteProbeCacheEntry {
+                                    probed_at: Instant::now(),
+                                    checked_at_rfc3339: now_rfc3339.clone(),
+                                    remote_ref_missing: false,
+                                    error: Some(summary.clone()),
+                                },
+                            );
+                        }
+                        status.sync_state = GitRemoteSyncState::RemoteUnreachable;
+                        status.remote_sha = local_tracking_sha;
+                        status.remote_checked_live = true;
+                        status.remote_checked_at = Some(now_rfc3339);
+                        status.error = Some(summary);
+                        return status;
+                    }
+                    Ok(ls_out) => {
+                        let ls_sha = ls_out.lines().find_map(|line| {
+                            let mut cols = line.split_whitespace();
+                            let sha = cols.next()?.trim();
+                            let ref_name = cols.next()?.trim();
+                            if !sha.is_empty() && ref_name == remote_head_ref {
+                                Some(sha)
+                            } else {
+                                None
+                            }
+                        });
+
+                        let Some(remote_head_sha) = ls_sha else {
+                            if local_tracking_sha.is_some() {
+                                let ws_lock = self.lock_for_workspace(&opts.workspace_id).await;
+                                let _ws_guard = ws_lock.lock().await;
+                                let _ = self
+                                    .run_git_with_timeout(
+                                        dir,
+                                        &[],
+                                        &["update-ref", "-d", &tracking_ref],
+                                        LOCAL_GIT_TIMEOUT,
+                                    )
+                                    .await;
+                            }
+                            {
+                                let mut guard = self.remote_probe_cache.lock().await;
+                                guard.insert(
+                                    cache_key,
+                                    RemoteProbeCacheEntry {
+                                        probed_at: Instant::now(),
+                                        checked_at_rfc3339: now_rfc3339.clone(),
+                                        remote_ref_missing: true,
+                                        error: None,
+                                    },
+                                );
+                            }
+                            status.sync_state = GitRemoteSyncState::NoTrackingRef;
+                            status.remote_sha = None;
+                            status.ahead_count = self
+                                .run_git_with_timeout(
+                                    dir,
+                                    &[],
+                                    &["rev-list", "--count", "HEAD"],
+                                    LOCAL_GIT_TIMEOUT,
+                                )
+                                .await
+                                .ok()
+                                .and_then(|s| s.trim().parse::<u32>().ok());
+                            status.behind_count = Some(0);
+                            status.remote_checked_live = true;
+                            status.remote_checked_at = Some(now_rfc3339);
+                            return status;
+                        };
+
+                        if local_tracking_sha.as_deref() != Some(remote_head_sha) {
+                            let fetch_refspec = format!("+{remote_head_ref}:{tracking_ref}");
+                            let ws_lock = self.lock_for_workspace(&opts.workspace_id).await;
+                            let _ws_guard = ws_lock.lock().await;
+                            if let Err(fe) = self
+                                .run_git_with_timeout(
+                                    dir,
+                                    &auth_env,
+                                    &[
+                                        "fetch",
+                                        "--no-tags",
+                                        "--quiet",
+                                        "--",
+                                        &remote_name,
+                                        &fetch_refspec,
+                                    ],
+                                    REMOTE_GIT_TIMEOUT,
+                                )
+                                .await
+                            {
+                                let summary = sanitize_git_error_summary_with_secrets(
+                                    &fe.to_string(),
+                                    240,
+                                    &secrets,
+                                );
+                                {
+                                    let mut guard = self.remote_probe_cache.lock().await;
+                                    guard.insert(
+                                        cache_key,
+                                        RemoteProbeCacheEntry {
+                                            probed_at: Instant::now(),
+                                            checked_at_rfc3339: now_rfc3339.clone(),
+                                            remote_ref_missing: false,
+                                            error: Some(summary.clone()),
+                                        },
+                                    );
+                                }
+                                status.sync_state = GitRemoteSyncState::RemoteUnreachable;
+                                status.remote_sha = local_tracking_sha;
+                                status.remote_checked_live = true;
+                                status.remote_checked_at = Some(now_rfc3339);
+                                status.error = Some(summary);
+                                return status;
+                            }
+                            local_tracking_sha = self
+                                .run_git_with_timeout(
+                                    dir,
+                                    &[],
+                                    &["rev-parse", "--verify", &tracking_ref],
+                                    LOCAL_GIT_TIMEOUT,
+                                )
+                                .await
+                                .ok()
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                        }
+                        {
+                            let mut guard = self.remote_probe_cache.lock().await;
+                            guard.insert(
+                                cache_key,
+                                RemoteProbeCacheEntry {
+                                    probed_at: Instant::now(),
+                                    checked_at_rfc3339: now_rfc3339.clone(),
+                                    remote_ref_missing: false,
+                                    error: None,
+                                },
+                            );
+                        }
+                        status.remote_checked_live = true;
+                        status.remote_checked_at = Some(now_rfc3339);
+                    }
+                }
+            }
+        } else {
+            status.remote_checked_live = false;
+            status.remote_checked_at = cached_probe.map(|c| c.checked_at_rfc3339);
+        }
+
+        if let Some(ref rsha) = local_tracking_sha {
+            status.remote_sha = Some(rsha.clone());
+            let range = format!("{tracking_ref}...HEAD");
+            if let Ok(lr) = self
+                .run_git_with_timeout(
+                    dir,
+                    &[],
+                    &["rev-list", "--left-right", "--count", &range],
+                    LOCAL_GIT_TIMEOUT,
+                )
+                .await
+            {
+                let mut parts = lr.split_whitespace();
+                if let (Some(b_str), Some(a_str)) = (parts.next(), parts.next())
+                    && let (Ok(behind), Ok(ahead)) = (b_str.parse::<u32>(), a_str.parse::<u32>())
+                {
+                    status.ahead_count = Some(ahead);
+                    status.behind_count = Some(behind);
+                    status.sync_state = match (ahead, behind) {
+                        (0, 0) => GitRemoteSyncState::InSync,
+                        (a, 0) if a > 0 => GitRemoteSyncState::Ahead,
+                        (0, b) if b > 0 => GitRemoteSyncState::Behind,
+                        _ => GitRemoteSyncState::Diverged,
+                    };
+                    return status;
+                }
+            }
+            if status.head_sha.as_deref() == Some(rsha.as_str()) {
+                status.ahead_count = Some(0);
+                status.behind_count = Some(0);
+                status.sync_state = GitRemoteSyncState::InSync;
+            } else {
+                status.sync_state = GitRemoteSyncState::Diverged;
+            }
+        } else {
+            status.sync_state = GitRemoteSyncState::NoTrackingRef;
+            status.ahead_count = self
+                .run_git_with_timeout(
+                    dir,
+                    &[],
+                    &["rev-list", "--count", "HEAD"],
+                    LOCAL_GIT_TIMEOUT,
+                )
+                .await
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok());
+            status.behind_count = Some(0);
+        }
+
+        status
+    }
+
+    pub async fn inspect_workspace_git_status(
+        &self,
+        req: &AgentWorkspaceGitStatusRequest,
+    ) -> TaskFlowResult<WorkspaceGitStatusResponse> {
+        let safe_ws_id = validate_workspace_id_segment(&req.workspace_id)?;
+
+        let workspace_repo = if req.scope.includes_workspace() {
+            let ws_dir = self
+                .resolve_existing_workspace_dir(&safe_ws_id, req.work_dir.as_deref())
+                .unwrap_or_else(|_| self.workspace_dir(&safe_ws_id, req.work_dir.as_deref()));
+            let opts = InspectRepoGitStatusOpts {
+                workspace_id: safe_ws_id.clone(),
+                scope: GitRepoScope::Workspace,
+                refresh_remote: req.refresh_remote,
+                force_refresh: req.force,
+                expected_branch: req.workspace_expected_branch.clone(),
+                fallback_base_ref: req.workspace_base_ref.clone(),
+                git_repo_url_for_auth: req.workspace_git_repo_url.clone(),
+                scoped_git_token: req.workspace_scoped_git_token.clone(),
+            };
+            self.inspect_repo_git_status(&ws_dir, &opts).await
+        } else {
+            RepoGitStatus::disabled(GitRepoScope::Workspace)
+        };
+
+        let data_enabled = req.process_data_store.as_ref().is_some_and(|p| p.enabled);
+        let data_repo = if !data_enabled || !req.scope.includes_data() {
+            RepoGitStatus::disabled(GitRepoScope::Data)
+        } else {
+            let pds = req.process_data_store.as_ref().expect("checked enabled");
+            match self.resolve_existing_data_dir(&safe_ws_id, req.work_dir.as_deref()) {
+                Ok(data_dir) => {
+                    let expected_branch = req
+                        .data_expected_branch
+                        .clone()
+                        .or_else(|| pds.work_branch.clone())
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| Some(pds.base_ref.clone()));
+                    let opts = InspectRepoGitStatusOpts {
+                        workspace_id: safe_ws_id.clone(),
+                        scope: GitRepoScope::Data,
+                        refresh_remote: req.refresh_remote,
+                        force_refresh: req.force,
+                        expected_branch,
+                        fallback_base_ref: Some(pds.base_ref.clone()),
+                        git_repo_url_for_auth: Some(pds.git_repo_url.clone()),
+                        scoped_git_token: pds.credential_ref.clone(),
+                    };
+                    self.inspect_repo_git_status(&data_dir, &opts).await
+                }
+                Err(_) => RepoGitStatus {
+                    scope: GitRepoScope::Data,
+                    enabled: true,
+                    is_git_repo: false,
+                    source: GitStatusSource::AgentLive,
+                    local_path: None,
+                    branch: req
+                        .data_expected_branch
+                        .clone()
+                        .or_else(|| pds.work_branch.clone())
+                        .or_else(|| Some(pds.base_ref.clone())),
+                    detached_head: false,
+                    head_sha: None,
+                    has_uncommitted_changes: false,
+                    dirty_count: 0,
+                    staged_count: 0,
+                    unstaged_count: 0,
+                    untracked_count: 0,
+                    conflicted_count: 0,
+                    filtered_runtime_count: 0,
+                    dirty_sample: Vec::new(),
+                    has_remote: !pds.git_repo_url.trim().is_empty(),
+                    remote_name: None,
+                    remote_url: Some(sanitize_git_url_for_display(&pds.git_repo_url)),
+                    remote_ref: None,
+                    remote_sha: None,
+                    sync_state: GitRemoteSyncState::Unknown,
+                    ahead_count: None,
+                    behind_count: None,
+                    remote_checked_live: false,
+                    remote_checked_at: None,
+                    error: Some("中间数据目录尚未在节点检出".to_string()),
+                },
+            }
+        };
+
+        Ok(WorkspaceGitStatusResponse {
+            workspace_id: safe_ws_id,
+            node_id: None,
+            checked_at: Utc::now().to_rfc3339(),
+            workspace_repo,
+            data_repo,
         })
     }
 
@@ -1830,6 +2788,9 @@ impl GitWorkspaceService {
             // the committed tree digest so legacy commits remain compatible during reactivation.
             Self::ensure_workspace_layout(&dir).await?;
         }
+
+        self.invalidate_remote_probe_cache(&req.workspace_id, None)
+            .await;
 
         Ok(CheckoutWorkspaceOutput {
             workspace_dir: dir,
@@ -2295,6 +3256,9 @@ impl GitWorkspaceService {
             }
         }
 
+        self.invalidate_remote_probe_cache(workspace_id, Some(GitRepoScope::Workspace))
+            .await;
+
         let workspace_stats = json!({
             "retained_file_count": sanitize_stats.retained_files_hashes.len(),
             "retained_total_bytes": sanitize_stats.retained_total_bytes,
@@ -2373,6 +3337,7 @@ impl GitWorkspaceService {
         {
             let _ = tokio::fs::remove_file(&binding_meta).await;
         }
+        self.invalidate_remote_probe_cache(workspace_id, None).await;
         Ok(GcWorkspaceResponse {
             scheduled: true,
             workspace_id: workspace_id.to_string(),
@@ -3439,14 +4404,7 @@ impl GitWorkspaceService {
                     .map(|r| Self::parse_porcelain_dirty_paths(&r))
                     .unwrap_or_default()
                     .into_iter()
-                    .filter(|p| {
-                        p != ".taskflow/context.json"
-                            && p != ".taskflow/runtime_state.json"
-                            && p != ".taskflow/runtime_epoch"
-                            && !is_transient_taskflow_tmp(p)
-                            && !p.starts_with(".taskflow/sessions/")
-                            && !p.starts_with(".taskflow/outcomes/")
-                    })
+                    .filter(|p| !is_internal_taskflow_runtime_path(p))
                     .collect();
                 if !remaining_dirty.is_empty() {
                     return Err(TaskFlowError::Conflict(format!(
@@ -3470,6 +4428,9 @@ impl GitWorkspaceService {
             .await
             .unwrap_or_else(|| req.target_commit_sha.clone());
         let digest = compute_context_digest(&dir)?;
+
+        self.invalidate_remote_probe_cache(&req.workspace_id, Some(GitRepoScope::Workspace))
+            .await;
 
         Ok(SyncWorkspaceFilesResponse {
             workspace_id: req.workspace_id.clone(),
@@ -3879,5 +4840,485 @@ mod tests {
             !staged.contains(".tmp"),
             "staged files must exclude .tmp: {staged}"
         );
+    }
+
+    #[tokio::test]
+    async fn inspect_repo_git_status_covers_local_dirty_classification_and_runtime_filtering() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .with_remote_status_cooldown(Duration::ZERO);
+
+        // 1. Plain non-git directory -> is_git_repo = false.
+        let plain_dir = tmp.path().join("plain");
+        std::fs::create_dir_all(&plain_dir).unwrap();
+        let st_plain = svc
+            .inspect_repo_git_status(
+                &plain_dir,
+                &InspectRepoGitStatusOpts {
+                    workspace_id: "WS-PLAIN".to_string(),
+                    scope: GitRepoScope::Workspace,
+                    refresh_remote: false,
+                    force_refresh: false,
+                    expected_branch: None,
+                    fallback_base_ref: None,
+                    git_repo_url_for_auth: None,
+                    scoped_git_token: None,
+                },
+            )
+            .await;
+        assert!(!st_plain.is_git_repo);
+        assert_eq!(st_plain.sync_state, GitRemoteSyncState::NoRemote);
+
+        // 2. Empty repo (unborn branch) + parent escape guard on nested subdir.
+        let repo_dir = tmp.path().join("ws-repo");
+        std::fs::create_dir_all(repo_dir.join("nested")).unwrap();
+        svc.run_git(&repo_dir, &[], &["init"]).await.unwrap();
+        svc.configure_git_repo_identity(&repo_dir).await.unwrap();
+        std::fs::write(repo_dir.join("untracked_init.txt"), "hello").unwrap();
+
+        let st_nested = svc
+            .inspect_repo_git_status(
+                &repo_dir.join("nested"),
+                &InspectRepoGitStatusOpts {
+                    workspace_id: "WS-NESTED".to_string(),
+                    scope: GitRepoScope::Data,
+                    refresh_remote: false,
+                    force_refresh: false,
+                    expected_branch: None,
+                    fallback_base_ref: None,
+                    git_repo_url_for_auth: None,
+                    scoped_git_token: None,
+                },
+            )
+            .await;
+        assert!(
+            !st_nested.is_git_repo,
+            "nested subdir must not inherit parent .git"
+        );
+
+        let st_unborn = svc
+            .inspect_repo_git_status(
+                &repo_dir,
+                &InspectRepoGitStatusOpts {
+                    workspace_id: "WS-UNBORN".to_string(),
+                    scope: GitRepoScope::Workspace,
+                    refresh_remote: false,
+                    force_refresh: false,
+                    expected_branch: None,
+                    fallback_base_ref: None,
+                    git_repo_url_for_auth: None,
+                    scoped_git_token: None,
+                },
+            )
+            .await;
+        assert!(st_unborn.is_git_repo);
+        assert!(st_unborn.head_sha.is_none());
+        assert_eq!(st_unborn.sync_state, GitRemoteSyncState::UnbornBranch);
+        assert_eq!(st_unborn.untracked_count, 1);
+        assert_eq!(st_unborn.dirty_count, 1);
+        assert!(st_unborn.has_uncommitted_changes);
+
+        // 3. Initial commit, then test TaskFlow runtime filtering in Workspace scope.
+        svc.run_git(&repo_dir, &[], &["add", "-A"]).await.unwrap();
+        svc.run_git(&repo_dir, &[], &["commit", "-m", "init"])
+            .await
+            .unwrap();
+        std::fs::create_dir_all(repo_dir.join(".taskflow/sessions")).unwrap();
+        std::fs::create_dir_all(repo_dir.join(".taskflow/outcomes")).unwrap();
+        std::fs::write(repo_dir.join(".taskflow/context.json"), "{}").unwrap();
+        std::fs::write(repo_dir.join(".taskflow/runtime_state.json"), "{}").unwrap();
+        std::fs::write(repo_dir.join(".taskflow/runtime_epoch"), "1").unwrap();
+        std::fs::write(repo_dir.join(".taskflow/sessions/main.json"), "{}").unwrap();
+        std::fs::write(repo_dir.join(".taskflow/outcomes/TSK-1.json"), "{}").unwrap();
+
+        let st_filtered = svc
+            .inspect_repo_git_status(
+                &repo_dir,
+                &InspectRepoGitStatusOpts {
+                    workspace_id: "WS-RT".to_string(),
+                    scope: GitRepoScope::Workspace,
+                    refresh_remote: false,
+                    force_refresh: false,
+                    expected_branch: None,
+                    fallback_base_ref: None,
+                    git_repo_url_for_auth: None,
+                    scoped_git_token: None,
+                },
+            )
+            .await;
+        assert!(!st_filtered.has_uncommitted_changes);
+        assert_eq!(st_filtered.dirty_count, 0);
+        assert!(st_filtered.filtered_runtime_count >= 5);
+        assert_eq!(st_filtered.sync_state, GitRemoteSyncState::NoRemote);
+
+        // 4. Staged, unstaged, untracked, and >20 sample cap.
+        std::fs::write(repo_dir.join("staged.txt"), "s").unwrap();
+        svc.run_git(&repo_dir, &[], &["add", "staged.txt"])
+            .await
+            .unwrap();
+        std::fs::write(repo_dir.join("untracked_init.txt"), "modified").unwrap();
+        std::fs::create_dir_all(repo_dir.join("artifacts")).unwrap();
+        for i in 0..22 {
+            std::fs::write(repo_dir.join(format!("artifacts/file_{i:02}.txt")), "x").unwrap();
+        }
+        let st_dirty = svc
+            .inspect_repo_git_status(
+                &repo_dir,
+                &InspectRepoGitStatusOpts {
+                    workspace_id: "WS-RT".to_string(),
+                    scope: GitRepoScope::Workspace,
+                    refresh_remote: false,
+                    force_refresh: false,
+                    expected_branch: None,
+                    fallback_base_ref: None,
+                    git_repo_url_for_auth: None,
+                    scoped_git_token: None,
+                },
+            )
+            .await;
+        assert!(st_dirty.has_uncommitted_changes);
+        assert_eq!(st_dirty.staged_count, 1);
+        assert_eq!(st_dirty.unstaged_count, 1);
+        assert_eq!(st_dirty.untracked_count, 22);
+        assert_eq!(st_dirty.dirty_count, 24);
+        assert_eq!(st_dirty.dirty_sample.len(), 20);
+
+        // 5. Merge conflict detection.
+        svc.run_git(&repo_dir, &[], &["reset", "--hard", "HEAD"])
+            .await
+            .unwrap();
+        svc.run_git(&repo_dir, &[], &["clean", "-fd"])
+            .await
+            .unwrap();
+        svc.run_git(&repo_dir, &[], &["checkout", "-b", "branch-a"])
+            .await
+            .unwrap();
+        std::fs::write(repo_dir.join("untracked_init.txt"), "from-a\n").unwrap();
+        svc.run_git(&repo_dir, &[], &["commit", "-am", "a"])
+            .await
+            .unwrap();
+        svc.run_git(&repo_dir, &[], &["checkout", "-"])
+            .await
+            .unwrap();
+        std::fs::write(repo_dir.join("untracked_init.txt"), "from-main\n").unwrap();
+        svc.run_git(&repo_dir, &[], &["commit", "-am", "main-change"])
+            .await
+            .unwrap();
+        let _ = svc.run_git(&repo_dir, &[], &["merge", "branch-a"]).await;
+
+        let st_conflict = svc
+            .inspect_repo_git_status(
+                &repo_dir,
+                &InspectRepoGitStatusOpts {
+                    workspace_id: "WS-RT".to_string(),
+                    scope: GitRepoScope::Workspace,
+                    refresh_remote: false,
+                    force_refresh: false,
+                    expected_branch: None,
+                    fallback_base_ref: None,
+                    git_repo_url_for_auth: None,
+                    scoped_git_token: None,
+                },
+            )
+            .await;
+        assert_eq!(st_conflict.conflicted_count, 1);
+        assert!(st_conflict.has_uncommitted_changes);
+    }
+
+    #[tokio::test]
+    async fn inspect_repo_git_status_covers_remote_sync_states_and_redacted_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .with_remote_status_cooldown(Duration::ZERO);
+
+        let bare = tmp.path().join("remote.git");
+        let clone1 = tmp.path().join("clone1");
+        let clone2 = tmp.path().join("clone2");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&clone1).unwrap();
+        svc.run_git(&bare, &[], &["init", "--bare", "-b", "main"])
+            .await
+            .unwrap();
+
+        // Initialize clone1 with remote origin, commit locally before push -> NO_TRACKING_REF.
+        svc.run_git(&clone1, &[], &["init", "-b", "main"])
+            .await
+            .unwrap();
+        svc.configure_git_repo_identity(&clone1).await.unwrap();
+        let bare_str = bare.to_string_lossy().to_string();
+        svc.run_git(&clone1, &[], &["remote", "add", "origin", &bare_str])
+            .await
+            .unwrap();
+        std::fs::write(clone1.join("a.txt"), "v1\n").unwrap();
+        svc.run_git(&clone1, &[], &["add", "-A"]).await.unwrap();
+        svc.run_git(&clone1, &[], &["commit", "-m", "c1"])
+            .await
+            .unwrap();
+
+        let mk_opts = |refresh: bool| InspectRepoGitStatusOpts {
+            workspace_id: "WS-SYNC".to_string(),
+            scope: GitRepoScope::Data,
+            refresh_remote: refresh,
+            force_refresh: refresh,
+            expected_branch: Some("main".to_string()),
+            fallback_base_ref: Some("main".to_string()),
+            git_repo_url_for_auth: None,
+            scoped_git_token: None,
+        };
+
+        let st_unpushed_branch = svc.inspect_repo_git_status(&clone1, &mk_opts(true)).await;
+        assert!(st_unpushed_branch.has_remote);
+        assert_eq!(
+            st_unpushed_branch.sync_state,
+            GitRemoteSyncState::NoTrackingRef
+        );
+        assert_eq!(st_unpushed_branch.ahead_count, Some(1));
+        assert_eq!(st_unpushed_branch.behind_count, Some(0));
+        assert!(st_unpushed_branch.remote_checked_live);
+
+        // Push -> IN_SYNC.
+        svc.run_git(&clone1, &[], &["push", "-u", "origin", "main"])
+            .await
+            .unwrap();
+        let st_insync = svc.inspect_repo_git_status(&clone1, &mk_opts(false)).await;
+        assert_eq!(st_insync.sync_state, GitRemoteSyncState::InSync);
+        assert_eq!(st_insync.ahead_count, Some(0));
+        assert_eq!(st_insync.behind_count, Some(0));
+
+        // Clone2 clones remote for peer pushes.
+        let clone2_str = clone2.to_string_lossy().to_string();
+        svc.run_git(tmp.path(), &[], &["clone", &bare_str, &clone2_str])
+            .await
+            .unwrap();
+        svc.configure_git_repo_identity(&clone2).await.unwrap();
+
+        // Local commit in clone1 without push -> AHEAD (dirty_count == 0, ahead == 1).
+        std::fs::write(clone1.join("a.txt"), "v2-local\n").unwrap();
+        svc.run_git(&clone1, &[], &["commit", "-am", "c2-local"])
+            .await
+            .unwrap();
+        let st_ahead = svc.inspect_repo_git_status(&clone1, &mk_opts(false)).await;
+        assert_eq!(st_ahead.dirty_count, 0);
+        assert_eq!(st_ahead.sync_state, GitRemoteSyncState::Ahead);
+        assert_eq!(st_ahead.ahead_count, Some(1));
+        assert_eq!(st_ahead.behind_count, Some(0));
+
+        // Peer pushes to remote -> clone1 is now DIVERGED on live remote check.
+        std::fs::write(clone2.join("b.txt"), "from-peer\n").unwrap();
+        svc.run_git(&clone2, &[], &["add", "-A"]).await.unwrap();
+        svc.run_git(&clone2, &[], &["commit", "-m", "c2-peer"])
+            .await
+            .unwrap();
+        svc.run_git(&clone2, &[], &["push", "origin", "main"])
+            .await
+            .unwrap();
+
+        let st_diverged = svc.inspect_repo_git_status(&clone1, &mk_opts(true)).await;
+        assert_eq!(st_diverged.sync_state, GitRemoteSyncState::Diverged);
+        assert_eq!(st_diverged.ahead_count, Some(1));
+        assert_eq!(st_diverged.behind_count, Some(1));
+        assert!(st_diverged.remote_checked_live);
+
+        // Reset clone1 back to c1 -> BEHIND (0 ahead, 1 behind).
+        svc.run_git(&clone1, &[], &["reset", "--hard", "HEAD~1"])
+            .await
+            .unwrap();
+        let st_behind = svc.inspect_repo_git_status(&clone1, &mk_opts(false)).await;
+        assert_eq!(st_behind.sync_state, GitRemoteSyncState::Behind);
+        assert_eq!(st_behind.ahead_count, Some(0));
+        assert_eq!(st_behind.behind_count, Some(1));
+
+        // Detached HEAD -> DETACHED_HEAD.
+        svc.run_git(&clone1, &[], &["checkout", "--detach", "HEAD"])
+            .await
+            .unwrap();
+        let st_detached = svc.inspect_repo_git_status(&clone1, &mk_opts(false)).await;
+        assert!(st_detached.detached_head);
+        assert!(st_detached.branch.is_none());
+        assert_eq!(st_detached.sync_state, GitRemoteSyncState::DetachedHead);
+
+        // Remote unreachable with embedded secret credentials -> REMOTE_UNREACHABLE, local dirty preserved, secret redacted!
+        svc.run_git(&clone1, &[], &["checkout", "main"])
+            .await
+            .unwrap();
+        std::fs::write(clone1.join("local_dirty.txt"), "unsaved").unwrap();
+        svc.run_git(
+            &clone1,
+            &[],
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "http://alice:topsecretpass@127.0.0.1:1/unreachable.git",
+            ],
+        )
+        .await
+        .unwrap();
+        let st_err = svc.inspect_repo_git_status(&clone1, &mk_opts(true)).await;
+        assert_eq!(st_err.sync_state, GitRemoteSyncState::RemoteUnreachable);
+        assert_eq!(st_err.dirty_count, 1);
+        assert!(st_err.has_uncommitted_changes);
+        assert!(
+            !st_err
+                .remote_url
+                .as_deref()
+                .unwrap_or("")
+                .contains("topsecretpass"),
+            "remote_url must redact secret"
+        );
+        assert!(
+            !st_err
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("topsecretpass"),
+            "error must redact secret"
+        );
+    }
+
+    #[test]
+    fn sanitize_git_error_summary_redacts_auth_headers_query_and_explicit_secrets() {
+        let out_bearer = sanitize_git_error_summary(
+            "failed request header Authorization: Bearer super-secret-jwt-999 on host",
+            240,
+        );
+        assert!(
+            !out_bearer.contains("super-secret-jwt-999"),
+            "Bearer token must be redacted: {out_bearer}"
+        );
+        assert!(out_bearer.contains("Authorization: Bearer ***"));
+
+        let out_basic = sanitize_git_error_summary("Authorization: Basic dXNlcjpwYXNzMTIz", 240);
+        assert!(
+            !out_basic.contains("dXNlcjpwYXNzMTIz"),
+            "Basic credential must be redacted: {out_basic}"
+        );
+        assert!(out_basic.contains("Authorization: Basic ***"));
+
+        let out_compact =
+            sanitize_git_error_summary("Authorization:Bearer compact-secret-456", 240);
+        assert!(
+            !out_compact.contains("compact-secret-456"),
+            "compact Authorization:Bearer must be redacted: {out_compact}"
+        );
+
+        let out_url = sanitize_git_error_summary(
+            "unable to access 'https://u:pw@example.com/repo.git?access_token=tok987&ref=main'",
+            240,
+        );
+        assert!(
+            !out_url.contains("pw"),
+            "userinfo must be redacted: {out_url}"
+        );
+        assert!(
+            !out_url.contains("tok987"),
+            "query token must be redacted: {out_url}"
+        );
+
+        let out_explicit = sanitize_git_error_summary_with_secrets(
+            "remote rejected raw-secret-token-xyz",
+            240,
+            &["__HDR__:Authorization: Basic raw-secret-token-xyz"],
+        );
+        assert!(
+            !out_explicit.contains("raw-secret-token-xyz"),
+            "explicit secret must be redacted: {out_explicit}"
+        );
+    }
+
+    #[test]
+    fn should_attach_scoped_token_blocks_non_origin_and_cross_origin_remotes() {
+        assert!(should_attach_scoped_token(
+            "origin",
+            Some("http://127.0.0.1:8080/git/ws-1.git"),
+            Some("http://127.0.0.1:8080/git/ws-1.git"),
+        ));
+        assert!(should_attach_scoped_token(
+            "origin",
+            Some("https://user:pw@git.example.com/org/repo.git"),
+            Some("https://git.example.com/org/other.git"),
+        ));
+        assert!(!should_attach_scoped_token(
+            "upstream",
+            Some("http://127.0.0.1:8080/git/ws-1.git"),
+            Some("http://127.0.0.1:8080/git/ws-1.git"),
+        ));
+        assert!(!should_attach_scoped_token(
+            "origin",
+            Some("https://evil.example.com/repo.git"),
+            Some("https://git.example.com/repo.git"),
+        ));
+        assert!(!should_attach_scoped_token(
+            "origin",
+            Some("http://git.example.com/repo.git"),
+            Some("https://git.example.com/repo.git"),
+        ));
+    }
+
+    #[tokio::test]
+    async fn inspect_repo_git_status_deleted_remote_branch_remains_consistent_within_cooldown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .with_remote_status_cooldown(Duration::from_secs(60));
+
+        let bare = tmp.path().join("remote.git");
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        svc.run_git(&bare, &[], &["init", "--bare", "-b", "main"])
+            .await
+            .unwrap();
+        svc.run_git(&work, &[], &["init", "-b", "main"])
+            .await
+            .unwrap();
+        svc.configure_git_repo_identity(&work).await.unwrap();
+        let bare_str = bare.to_string_lossy().to_string();
+        svc.run_git(&work, &[], &["remote", "add", "origin", &bare_str])
+            .await
+            .unwrap();
+        std::fs::write(work.join("a.txt"), "v1\n").unwrap();
+        svc.run_git(&work, &[], &["add", "-A"]).await.unwrap();
+        svc.run_git(&work, &[], &["commit", "-m", "c1"])
+            .await
+            .unwrap();
+        svc.run_git(&work, &[], &["push", "-u", "origin", "main"])
+            .await
+            .unwrap();
+
+        // Delete remote branch directly on bare repo while local still has stale refs/remotes/origin/main.
+        svc.run_git(&bare, &[], &["symbolic-ref", "HEAD", "refs/heads/other"])
+            .await
+            .unwrap();
+        svc.run_git(&bare, &[], &["branch", "-D", "main"])
+            .await
+            .unwrap();
+
+        let opts = InspectRepoGitStatusOpts {
+            workspace_id: "WS-DEL-BRANCH".to_string(),
+            scope: GitRepoScope::Data,
+            refresh_remote: true,
+            force_refresh: false,
+            expected_branch: Some("main".to_string()),
+            fallback_base_ref: Some("main".to_string()),
+            git_repo_url_for_auth: None,
+            scoped_git_token: None,
+        };
+        let first = svc.inspect_repo_git_status(&work, &opts).await;
+        assert_eq!(first.sync_state, GitRemoteSyncState::NoTrackingRef);
+        assert!(first.remote_checked_live);
+
+        // Second call within 60s cooldown must stay NoTrackingRef (never regress to InSync).
+        let second = svc.inspect_repo_git_status(&work, &opts).await;
+        assert_eq!(second.sync_state, GitRemoteSyncState::NoTrackingRef);
+        assert!(second.remote_checked_live);
     }
 }
