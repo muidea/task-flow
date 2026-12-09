@@ -2655,91 +2655,134 @@ pub(crate) async fn commit_and_maybe_dispatch_workspace_files(
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    let ws = lease.get_workspace(ws_id).await?;
-    let base_ref = match &ws.git_source {
-        GitRepoSource::BuiltinManaged { base_ref } => base_ref.clone(),
-        GitRepoSource::External { .. } => {
-            return Err(TaskFlowError::InvalidRequest(
-                "online file editing is only supported for BUILTIN_MANAGED workspaces".into(),
-            )
-            .into());
-        }
-    };
-    if ws.status == WorkspaceStatus::Migrating {
-        return Err(TaskFlowError::Conflict(format!(
-            "workspace '{}' is currently migrating; try again after migration finishes",
-            ws.workspace_id
-        ))
-        .into());
-    }
-    if let Some(expected_base) = base_commit_sha.map(str::trim).filter(|s| !s.is_empty())
-        && ws.head_commit_sha.as_deref() != Some(expected_base)
-    {
-        return Err(TaskFlowError::Conflict(format!(
-            "workspace '{}' changed concurrently on control plane (expected commit {}, current {:?})",
-            ws.workspace_id, expected_base, ws.head_commit_sha
-        ))
-        .into());
-    }
-
-    let branch = if ws.current_epoch > 0 {
-        format!("ws/{}/epoch-{}", ws.workspace_id, ws.current_epoch)
-    } else {
-        lease
-            .list_workspace_states(&ws.workspace_id)
-            .await
-            .ok()
-            .and_then(|states| states.into_iter().next())
-            .map(|st| st.git_branch)
-            .filter(|b| !b.is_empty())
-            .unwrap_or(base_ref)
-    };
-    let new_rev = ws.context_revision + 1;
-    let prev_oid = ws.head_commit_sha.clone();
     let gl = s
         .git_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    let (out, changed_paths) = gl
-        .mutate_workspace_files_extended(
-            &ws.workspace_id,
-            &branch,
-            prev_oid.as_deref(),
-            ws.current_epoch,
-            new_rev,
-            &ws.common_goal,
-            &ws.retention_policy,
-            &ops,
-            commit_message,
-        )
-        .await?;
-
-    let mut updated_ws = match lease
-        .record_workspace_file_commit(
-            &ws.workspace_id,
-            ws.current_epoch,
-            prev_oid.as_deref(),
-            out.context_revision,
-            &out.git_branch,
-            &out.commit_sha,
-            &out.context_digest_sha256,
-            CommitReason::ManualEdit,
-        )
-        .await
-    {
-        Ok(w) => w,
-        Err(db_err) => {
-            let _ = gl
-                .rollback_branch_ref_if_matches(
-                    &ws.workspace_id,
-                    &out.git_branch,
-                    &out.commit_sha,
-                    prev_oid.as_deref(),
+    let expected_base = base_commit_sha
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    // When callers omit `base_commit_sha` (e.g. draft handover into a unique `drafts/<id>/` dir),
+    // retry bounded CAS conflicts caused by a concurrent post-turn Agent checkpoint push/commit.
+    let max_attempts = if expected_base.is_none() { 6 } else { 1 };
+    let mut commit_result = None;
+    for attempt in 0..max_attempts {
+        let ws = lease.get_workspace(ws_id).await?;
+        let base_ref = match &ws.git_source {
+            GitRepoSource::BuiltinManaged { base_ref } => base_ref.clone(),
+            GitRepoSource::External { .. } => {
+                return Err(TaskFlowError::InvalidRequest(
+                    "online file editing is only supported for BUILTIN_MANAGED workspaces".into(),
                 )
-                .await;
-            return Err(db_err.into());
+                .into());
+            }
+        };
+        if ws.status == WorkspaceStatus::Migrating {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{}' is currently migrating; try again after migration finishes",
+                ws.workspace_id
+            ))
+            .into());
         }
-    };
+        if let Some(ref exp) = expected_base
+            && ws.head_commit_sha.as_deref() != Some(exp.as_str())
+        {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{}' changed concurrently on control plane (expected commit {}, current {:?})",
+                ws.workspace_id, exp, ws.head_commit_sha
+            ))
+            .into());
+        }
+
+        let branch = if ws.current_epoch > 0 {
+            format!("ws/{}/epoch-{}", ws.workspace_id, ws.current_epoch)
+        } else {
+            lease
+                .list_workspace_states(&ws.workspace_id)
+                .await
+                .ok()
+                .and_then(|states| states.into_iter().next())
+                .map(|st| st.git_branch)
+                .filter(|b| !b.is_empty())
+                .unwrap_or(base_ref)
+        };
+        let new_rev = ws.context_revision + 1;
+        let prev_oid = ws.head_commit_sha.clone();
+        let (out, changed_paths) = match gl
+            .mutate_workspace_files_extended(
+                &ws.workspace_id,
+                &branch,
+                prev_oid.as_deref(),
+                ws.current_epoch,
+                new_rev,
+                &ws.common_goal,
+                &ws.retention_policy,
+                &ops,
+                commit_message,
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(TaskFlowError::Conflict(msg)) if attempt + 1 < max_attempts => {
+                tracing::debug!(
+                    workspace_id = %ws.workspace_id,
+                    attempt = attempt + 1,
+                    error = %msg,
+                    "retrying workspace file mutation after concurrent checkpoint ref advance"
+                );
+                tokio::time::sleep(Duration::from_millis(50 * (attempt as u64 + 1))).await;
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        match lease
+            .record_workspace_file_commit(
+                &ws.workspace_id,
+                ws.current_epoch,
+                prev_oid.as_deref(),
+                out.context_revision,
+                &out.git_branch,
+                &out.commit_sha,
+                &out.context_digest_sha256,
+                CommitReason::ManualEdit,
+            )
+            .await
+        {
+            Ok(w) => {
+                commit_result = Some((w, out, changed_paths));
+                break;
+            }
+            Err(db_err) => {
+                let _ = gl
+                    .rollback_branch_ref_if_matches(
+                        &ws.workspace_id,
+                        &out.git_branch,
+                        &out.commit_sha,
+                        prev_oid.as_deref(),
+                    )
+                    .await;
+                if matches!(db_err, TaskFlowError::Conflict(_)) && attempt + 1 < max_attempts {
+                    tracing::debug!(
+                        workspace_id = %ws.workspace_id,
+                        attempt = attempt + 1,
+                        error = %db_err,
+                        "retrying workspace file commit after concurrent state commit"
+                    );
+                    tokio::time::sleep(Duration::from_millis(50 * (attempt as u64 + 1))).await;
+                    continue;
+                }
+                return Err(db_err.into());
+            }
+        }
+    }
+    let (mut updated_ws, out, changed_paths) = commit_result.ok_or_else(|| {
+        TaskFlowError::Conflict(format!(
+            "workspace '{}' changed concurrently on control plane; retry shortly",
+            ws_id
+        ))
+    })?;
 
     if updated_ws.assigned_node_id.is_none() {
         return Ok(WorkspaceFileMutationResponse {
