@@ -4572,6 +4572,24 @@ fn session_files_paths(workspace_dir: &Path, session_key: &str) -> (PathBuf, Pat
     (sessions_dir, meta_path, jsonl_path)
 }
 
+async fn write_session_meta_atomic(meta_path: &Path, meta: &PersistedSessionMeta) {
+    static META_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let Ok(meta_bytes) = serde_json::to_vec_pretty(meta) else {
+        return;
+    };
+    let seq = META_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let fname = meta_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("session.meta.json");
+    let meta_tmp = meta_path.with_file_name(format!("{fname}.{}.{seq}.tmp", std::process::id()));
+    if tokio::fs::write(&meta_tmp, &meta_bytes).await.is_ok()
+        && tokio::fs::rename(&meta_tmp, meta_path).await.is_err()
+    {
+        let _ = tokio::fs::remove_file(&meta_tmp).await;
+    }
+}
+
 async fn append_session_jsonl(jsonl_path: &Path, value: &Value) {
     if let Ok(mut line) = serde_json::to_string(value) {
         line.push('\n');
@@ -6501,6 +6519,27 @@ async fn launch_acp_turn(
             )
             .await;
 
+            // Persist session metadata BEFORE emitting `TurnCompleted` / `SessionClosed` SSE so
+            // any caller reacting immediately to `TurnCompleted` (e.g. CloseSession, CompleteSessionTurn,
+            // or the idle reaper) never races with a stale `closed: false` overwrite.
+            let persisted_closed =
+                close_single_turn_session || !rt.lock().await.sessions.contains_key(&session_key);
+            let meta = PersistedSessionMeta {
+                session_key: session_key.clone(),
+                acp_session_id: acp_session_id.clone(),
+                agent_profile: agent_profile.clone(),
+                turn_count,
+                updated_at: now_str.clone(),
+                current_model: current_runtime_meta.model_id.clone(),
+                current_model_name: current_runtime_meta.model_name.clone(),
+                current_thought_level: current_runtime_meta.thought_level.clone(),
+                current_thought_level_name: current_runtime_meta.thought_level_name.clone(),
+                available_models: current_runtime_meta.available_models.clone(),
+                available_thought_levels: current_runtime_meta.available_thought_levels.clone(),
+                closed: persisted_closed,
+            };
+            write_session_meta_atomic(&meta_path, &meta).await;
+
             if stop_reason_done.is_some() || item_err.is_some() {
                 let done_payload = if let Some(ref stop_reason) = stop_reason_done {
                     json!({
@@ -6547,27 +6586,6 @@ async fn launch_acp_turn(
                 closed_rec.seq = seq;
                 if let Ok(val) = serde_json::to_value(&closed_rec) {
                     append_session_jsonl(&jsonl_path, &val).await;
-                }
-            }
-
-            let meta = PersistedSessionMeta {
-                session_key: session_key.clone(),
-                acp_session_id: acp_session_id.clone(),
-                agent_profile: agent_profile.clone(),
-                turn_count,
-                updated_at: now_str,
-                current_model: current_runtime_meta.model_id.clone(),
-                current_model_name: current_runtime_meta.model_name.clone(),
-                current_thought_level: current_runtime_meta.thought_level.clone(),
-                current_thought_level_name: current_runtime_meta.thought_level_name.clone(),
-                available_models: current_runtime_meta.available_models.clone(),
-                available_thought_levels: current_runtime_meta.available_thought_levels.clone(),
-                closed: close_single_turn_session,
-            };
-            if let Ok(meta_bytes) = serde_json::to_vec_pretty(&meta) {
-                let meta_tmp = meta_path.with_extension("json.tmp");
-                if tokio::fs::write(&meta_tmp, &meta_bytes).await.is_ok() {
-                    let _ = tokio::fs::rename(&meta_tmp, &meta_path).await;
                 }
             }
 
@@ -7179,23 +7197,13 @@ async fn handle_acp_complete_session_turn(
                 available_thought_levels: sess.runtime_meta.available_thought_levels,
                 closed: true,
             };
-            if let Ok(meta_bytes) = serde_json::to_vec_pretty(&meta) {
-                let meta_tmp = meta_path.with_extension("json.tmp");
-                if tokio::fs::write(&meta_tmp, &meta_bytes).await.is_ok() {
-                    let _ = tokio::fs::rename(&meta_tmp, &meta_path).await;
-                }
-            }
+            write_session_meta_atomic(&meta_path, &meta).await;
         } else if let Ok(raw) = tokio::fs::read(&meta_path).await
             && let Ok(mut meta) = serde_json::from_slice::<PersistedSessionMeta>(&raw)
         {
             meta.closed = true;
             meta.updated_at = now_str.clone();
-            if let Ok(meta_bytes) = serde_json::to_vec_pretty(&meta) {
-                let meta_tmp = meta_path.with_extension("json.tmp");
-                if tokio::fs::write(&meta_tmp, &meta_bytes).await.is_ok() {
-                    let _ = tokio::fs::rename(&meta_tmp, &meta_path).await;
-                }
-            }
+            write_session_meta_atomic(&meta_path, &meta).await;
         }
 
         let mut closed_rec = SessionUpdateRecord {
@@ -7388,12 +7396,7 @@ async fn handle_acp_set_session_config_option(
         available_thought_levels: runtime_meta.available_thought_levels.clone(),
         closed: false,
     };
-    if let Ok(meta_bytes) = serde_json::to_vec_pretty(&meta) {
-        let meta_tmp = meta_path.with_extension("json.tmp");
-        if tokio::fs::write(&meta_tmp, &meta_bytes).await.is_ok() {
-            let _ = tokio::fs::rename(&meta_tmp, &meta_path).await;
-        }
-    }
+    write_session_meta_atomic(&meta_path, &meta).await;
 
     attach_runtime_meta_fields(&mut res_payload, &runtime_meta);
     let mut cfg_rec = SessionUpdateRecord {
@@ -7458,12 +7461,7 @@ async fn finalize_reclaimed_acp_session(
             available_thought_levels: sess.runtime_meta.available_thought_levels,
             closed: true,
         };
-        if let Ok(meta_bytes) = serde_json::to_vec_pretty(&meta) {
-            let meta_tmp = meta_path.with_extension("json.tmp");
-            if tokio::fs::write(&meta_tmp, &meta_bytes).await.is_ok() {
-                let _ = tokio::fs::rename(&meta_tmp, &meta_path).await;
-            }
-        }
+        write_session_meta_atomic(&meta_path, &meta).await;
     } else if let Ok(raw) = tokio::fs::read(&meta_path).await
         && let Ok(mut meta) = serde_json::from_slice::<PersistedSessionMeta>(&raw)
     {
@@ -7472,12 +7470,7 @@ async fn finalize_reclaimed_acp_session(
             state_transitioned = true;
             meta.closed = true;
             meta.updated_at = now_str.clone();
-            if let Ok(meta_bytes) = serde_json::to_vec_pretty(&meta) {
-                let meta_tmp = meta_path.with_extension("json.tmp");
-                if tokio::fs::write(&meta_tmp, &meta_bytes).await.is_ok() {
-                    let _ = tokio::fs::rename(&meta_tmp, &meta_path).await;
-                }
-            }
+            write_session_meta_atomic(&meta_path, &meta).await;
         }
     }
 
