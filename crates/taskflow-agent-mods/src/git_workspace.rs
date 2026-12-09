@@ -193,18 +193,18 @@ impl WorkspaceSanitizer {
         for entry in entries {
             let entry = entry.map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
             let path = entry.path();
-            let meta = fs::symlink_metadata(&path)
-                .map_err(|e| TaskFlowError::GitSyncFailed(format!("stat {:?}: {e}", path)))?;
-
             let rel = path
                 .strip_prefix(root)
                 .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?
                 .to_string_lossy()
                 .replace('\\', "/");
 
-            if rel == ".git" || rel.starts_with(".git/") {
+            if rel == ".git" || rel.starts_with(".git/") || is_transient_taskflow_tmp(&rel) {
                 continue;
             }
+
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| TaskFlowError::GitSyncFailed(format!("stat {:?}: {e}", path)))?;
 
             // Never permit symlinks inside Workspace (security boundary against host leakage).
             if meta.file_type().is_symlink() {
@@ -302,10 +302,15 @@ impl WorkspaceSanitizer {
     }
 }
 
+fn is_transient_taskflow_tmp(rel: &str) -> bool {
+    rel.starts_with(".taskflow/") && rel.ends_with(".tmp")
+}
+
 fn is_allowed_taskflow_file(rel: &str) -> bool {
     rel == ".taskflow/context.json"
         || rel == ".taskflow/runtime_state.json"
         || rel == ".taskflow/runtime_epoch"
+        || is_transient_taskflow_tmp(rel)
         || (rel.starts_with(".taskflow/outcomes/") && rel.ends_with(".json"))
         || (rel.starts_with(".taskflow/sessions/")
             && (rel.ends_with(".json") || rel.ends_with(".jsonl")))
@@ -483,11 +488,6 @@ fn collect_digest_files(
     for entry in rd {
         let entry = entry.map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
         let path = entry.path();
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|e| TaskFlowError::GitSyncFailed(format!("stat {:?}: {e}", path)))?;
-        if meta.file_type().is_symlink() {
-            continue;
-        }
         let rel = path
             .strip_prefix(root)
             .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?
@@ -497,9 +497,15 @@ fn collect_digest_files(
             || rel.starts_with(".git/")
             || rel == ".taskflow/runtime_state.json"
             || rel == ".taskflow/runtime_epoch"
+            || is_transient_taskflow_tmp(&rel)
             || rel == "tmp"
             || rel.starts_with("tmp/")
         {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| TaskFlowError::GitSyncFailed(format!("stat {:?}: {e}", path)))?;
+        if meta.file_type().is_symlink() {
             continue;
         }
         if meta.is_dir() {
@@ -1849,6 +1855,8 @@ impl GitWorkspaceService {
         let required_lines = [
             ".taskflow/runtime_state.json",
             ".taskflow/runtime_epoch",
+            ".taskflow/*.tmp",
+            ".taskflow/**/*.tmp",
             "tmp/",
         ];
         let mut existing = tokio::fs::read_to_string(&gitignore_path)
@@ -1878,6 +1886,8 @@ impl GitWorkspaceService {
         let required_lines = [
             ".taskflow/runtime_state.json",
             ".taskflow/runtime_epoch",
+            ".taskflow/*.tmp",
+            ".taskflow/**/*.tmp",
             "tmp/",
         ];
         let git_info_dir = dir.join(".git").join("info");
@@ -2140,6 +2150,7 @@ impl GitWorkspaceService {
                 .filter(|p| {
                     p != ".taskflow/runtime_state.json"
                         && p != ".taskflow/runtime_epoch"
+                        && !is_transient_taskflow_tmp(p)
                         && !p.starts_with(".taskflow/sessions/")
                         && !p.starts_with(".taskflow/outcomes/")
                 })
@@ -3432,6 +3443,7 @@ impl GitWorkspaceService {
                         p != ".taskflow/context.json"
                             && p != ".taskflow/runtime_state.json"
                             && p != ".taskflow/runtime_epoch"
+                            && !is_transient_taskflow_tmp(p)
                             && !p.starts_with(".taskflow/sessions/")
                             && !p.starts_with(".taskflow/outcomes/")
                     })
@@ -3817,5 +3829,55 @@ mod tests {
         assert!(!is_git_auth_error(&TaskFlowError::InsufficientDisk(
             "no space left".to_string()
         )));
+    }
+
+    #[tokio::test]
+    async fn transient_taskflow_tmp_files_are_ignored_by_sanitizer_digest_and_git_add() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws-tmp-ignore");
+        std::fs::create_dir_all(ws.join(".taskflow/sessions")).unwrap();
+        std::fs::create_dir_all(ws.join(".taskflow/outcomes")).unwrap();
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        svc.run_git(&ws, &[], &["init"]).await.unwrap();
+        GitWorkspaceService::ensure_workspace_layout(&ws)
+            .await
+            .unwrap();
+
+        std::fs::write(ws.join(".taskflow/context.json"), "{}\n").unwrap();
+        let digest_before = compute_context_digest(&ws).unwrap();
+
+        let rt_tmp = ws.join(".taskflow/runtime_state.json.tmp");
+        let sess_tmp = ws.join(".taskflow/sessions/main.json.tmp");
+        let out_tmp = ws.join(".taskflow/outcomes/TSK-1.json.tmp");
+        std::fs::write(&rt_tmp, "{\"tmp\":1}").unwrap();
+        std::fs::write(&sess_tmp, "{\"tmp\":2}").unwrap();
+        std::fs::write(&out_tmp, "{\"tmp\":3}").unwrap();
+
+        // Sanitizer must not delete active atomic-write .tmp files.
+        let stats =
+            WorkspaceSanitizer::enforce(&ws, &WorkspaceRetentionPolicy::ContextOnly).unwrap();
+        assert_eq!(stats.purged_ephemeral_count, 0);
+        assert!(rt_tmp.exists());
+        assert!(sess_tmp.exists());
+        assert!(out_tmp.exists());
+
+        // Digest must ignore transient .taskflow/*.tmp files.
+        let digest_with_tmp = compute_context_digest(&ws).unwrap();
+        assert_eq!(digest_before, digest_with_tmp);
+
+        // `git add -A` must completely ignore all transient .taskflow/**/*.tmp files.
+        svc.run_git(&ws, &[], &["add", "-A"]).await.unwrap();
+        let staged = svc
+            .run_git(&ws, &[], &["diff", "--cached", "--name-only"])
+            .await
+            .unwrap();
+        assert!(
+            !staged.contains(".tmp"),
+            "staged files must exclude .tmp: {staged}"
+        );
     }
 }
