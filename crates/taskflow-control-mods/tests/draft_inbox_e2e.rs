@@ -53,6 +53,15 @@ async fn start_control(
     admin_token: Option<&str>,
     cluster_token: Option<&str>,
 ) -> (ApplicationHandle, String) {
+    start_control_with_scheduler(root, admin_token, cluster_token, false).await
+}
+
+async fn start_control_with_scheduler(
+    root: &Path,
+    admin_token: Option<&str>,
+    cluster_token: Option<&str>,
+    enable_auto_scheduler: bool,
+) -> (ApplicationHandle, String) {
     let db_path = root.join("control.db");
     let git_dir = root.join("git-repos");
     let draft_att_dir = root.join("draft-attachments");
@@ -71,6 +80,12 @@ async fn start_control(
     let cls_line = cluster_token
         .map(|t| format!("cluster_token = \"{t}\"\n"))
         .unwrap_or_default();
+
+    let scheduler_section = if enable_auto_scheduler {
+        "[modules.auto-scheduler]\nenabled = true\n[modules.auto-scheduler.config]\nscan_interval_secs = 2\n"
+    } else {
+        "[modules.auto-scheduler]\nenabled = false\n"
+    };
 
     let toml_text = format!(
         r#"
@@ -112,8 +127,7 @@ gc_retain_secs = 0
 wait_for_heartbeat = true
 {cls_line}
 
-[modules.auto-scheduler]
-enabled = false
+{scheduler_section}
 
 [modules.control-http]
 enabled = true
@@ -929,6 +943,7 @@ async fn e2e_webhook_ingest_idempotency_auth_isolation_and_llm_triage() {
             enable_vision_for_images: Some(false),
             acp_agent_profile: None,
             acp_preferred_node_id: None,
+            ..Default::default()
         })
         .send()
         .await
@@ -991,6 +1006,7 @@ async fn e2e_webhook_ingest_idempotency_auth_isolation_and_llm_triage() {
             enable_vision_for_images: Some(false),
             acp_agent_profile: None,
             acp_preferred_node_id: None,
+            ..Default::default()
         })
         .send()
         .await
@@ -1213,6 +1229,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             enable_vision_for_images: Some(false),
             acp_agent_profile: Some("mock-triage-acp".into()),
             acp_preferred_node_id: Some("node-acp".into()),
+            ..Default::default()
         })
         .send()
         .await
@@ -2174,7 +2191,10 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             .json()
             .await
             .unwrap();
-        if it_a.status == TaskItemStatus::Completed && d_cur.status == DraftStatus::Completed {
+        if it_a.status == TaskItemStatus::Completed
+            && d_cur.status == DraftStatus::Dispatched
+            && d_cur.execution.as_ref().map(|e| e.summary_state.as_str()) == Some("AWAITING_REVIEW")
+        {
             break;
         }
         if tokio::time::Instant::now() >= deadline {
@@ -2347,7 +2367,10 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             .json()
             .await
             .unwrap();
-        if it_b.status == TaskItemStatus::Completed && d_cur.status == DraftStatus::Completed {
+        if it_b.status == TaskItemStatus::Completed
+            && d_cur.status == DraftStatus::Dispatched
+            && d_cur.execution.as_ref().map(|e| e.summary_state.as_str()) == Some("AWAITING_REVIEW")
+        {
             break;
         }
         if tokio::time::Instant::now() >= deadline {
@@ -2898,7 +2921,10 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             .json()
             .await
             .unwrap();
-        if it.status == TaskItemStatus::Completed && d_cur.status == DraftStatus::Completed {
+        if it.status == TaskItemStatus::Completed
+            && d_cur.status == DraftStatus::Dispatched
+            && d_cur.execution.as_ref().map(|e| e.summary_state.as_str()) == Some("AWAITING_REVIEW")
+        {
             let cfg = it.acp_driver_config().unwrap();
             assert_eq!(cfg.session_key.as_deref(), Some(migrated_sk));
             assert_eq!(cfg.session_mode, SessionMode::SingleTurn);
@@ -2906,14 +2932,15 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "timed out waiting for triggered legacy draft to complete (item={:?}, draft={:?})",
+            "timed out waiting for triggered legacy draft to reach AWAITING_REVIEW (item={:?}, draft={:?}, exec={:?})",
             it.status,
-            d_cur.status
+            d_cur.status,
+            d_cur.execution.as_ref().map(|e| e.summary_state.as_str())
         );
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
 
-    // Triggering an already-completed draft must return 409 Conflict.
+    // Triggering a draft whose linked item has already executed (AWAITING_REVIEW) must return 409.
     let retrigger_st = client
         .post(format!(
             "{ctrl_url}/api/v1/drafts/{}/trigger",
@@ -2926,7 +2953,27 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .status();
     assert_eq!(retrigger_st, reqwest::StatusCode::CONFLICT);
 
-    // Completed draft must no longer appear in dispatched_drafts_by_item.
+    // Manually accepting the reviewed draft transitions it to COMPLETED and removes it from dispatched_drafts_by_item.
+    let manually_completed: DraftEntry = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/complete",
+            draft_legacy.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&taskflow_proto::CompleteDraftRequest {
+            resolution_summary: Some("已人工核对并确认收口".into()),
+            complete_acp_session: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(manually_completed.status, DraftStatus::Completed);
+
     let det_after_complete: taskflow_proto::WorkspaceDetailResponse = client
         .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
         .bearer_auth(adm)
@@ -3142,7 +3189,10 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             .json()
             .await
             .unwrap();
-        if it.status == TaskItemStatus::Completed && d_cur.status == DraftStatus::Completed {
+        if it.status == TaskItemStatus::Completed
+            && d_cur.status == DraftStatus::Dispatched
+            && d_cur.execution.as_ref().map(|e| e.summary_state.as_str()) == Some("AWAITING_REVIEW")
+        {
             break;
         }
         assert!(
@@ -3372,6 +3422,978 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         );
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
+
+    shutdown_app(agent_h).await;
+    shutdown_app(ctrl_h).await;
+}
+
+#[tokio::test]
+async fn e2e_draft_followup_auto_review_and_idle_recovery() {
+    use taskflow_proto::{
+        BatchDraftActionRequest, BatchDraftActionResponse, CreateTaskItemRequest,
+        CreateWorkTaskRequest, DraftBatchAction, DraftListResponse, DraftSource, DraftStatus,
+        ExecutionDriverMode, PatchDraftRequest, TaskItem, TaskItemStatus, WorkTask, Workspace,
+        WorkspaceAction, WorkspaceActionRequest,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let ctrl_root = tmp.path().join("ctrl");
+    let node_ws = tmp.path().join("node-ws");
+    let node_scratch = tmp.path().join("node-scratch");
+    std::fs::create_dir_all(&ctrl_root).unwrap();
+    std::fs::create_dir_all(&node_ws).unwrap();
+    std::fs::create_dir_all(&node_scratch).unwrap();
+
+    let mock_script = tmp.path().join("mock_followup_acp.py");
+    let script_code = r#"#!/usr/bin/env python3
+import sys, json
+
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+sid_counter = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method == "session/new":
+        sid_counter += 1
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": f"mock-sid-{sid_counter}"}})
+    elif method == "session/load" or method == "session/resume":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": params.get("sessionId") or "mock-sid-1"}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId", "mock-sid-1")
+        prompt_parts = params.get("prompt") or []
+        text = " ".join(p.get("text", "") for p in prompt_parts if isinstance(p, dict))
+        if "FAIL_FIRST_PASS" in text and "第 1 轮补充执行" not in text:
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "simulated first-pass failure"}})
+            continue
+        if "INCOMPLETE_FIRST_PASS" in text and "第 1 轮补充执行" not in text:
+            reply = "仅完成设计，待后续补充实现"
+        elif "第 1 轮补充执行" in text:
+            reply = "已补齐全部实现与单元测试验证，全部通过"
+        else:
+            reply = f"已完成本轮执行输出：{text[:60]}"
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": reply}
+                }
+            }
+        })
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#;
+    std::fs::write(&mock_script, script_code).unwrap();
+
+    let profiles_toml = format!(
+        r#"
+[[modules.session-supervisor.config.agent_profiles]]
+id = "mock-acp"
+name = "Mock ACP"
+command = "python3"
+args = ["-u", "{}"]
+default_permission_mode = "AUTO_IN_WORKSPACE"
+"#,
+        toml_path(&mock_script)
+    );
+
+    let adm = "adm-followup-e2e";
+    let cls = "cls-followup-e2e";
+    let (ctrl_h, ctrl_url) =
+        start_control_with_scheduler(&ctrl_root, Some(adm), Some(cls), true).await;
+    let (agent_h, _) = start_agent(
+        "node-followup-e2e",
+        &node_ws,
+        &node_scratch,
+        &ctrl_url,
+        Some(cls),
+        &profiles_toml,
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_for_node(&client, &ctrl_url, adm, "node-followup-e2e").await;
+
+    // 1. Single-task workspace (no open "main" chat): WORK_TASK completion must stay DISPATCHED +
+    //    AWAITING_REVIEW (P1-1), then support in-place manual follow-up and batch completion (P2-1).
+    let ws1: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "ws-sole-task-review".into(),
+            owner_group: "core".into(),
+            common_goal: "verify sole-task AWAITING_REVIEW and manual followup".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ord1: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws1.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-followup-e2e".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "tester".into(),
+            reason: "bind ws1".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord1.order_id).await;
+
+    let draft_manual: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "实现单任务工作区的草案待验收与原位补充执行".into(),
+            source: Some(DraftSource::WebQuick),
+            title: Some("单任务草案验收".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Todo),
+            tags: None,
+            priority: Some(TaskPriority::P1),
+            auto_triage: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _: DraftEntry = client
+        .patch(format!(
+            "{ctrl_url}/api/v1/drafts/{}",
+            draft_manual.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&PatchDraftRequest {
+            action_items: Some(vec!["补充单元测试".into(), "核对边界日志".into()]),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let disp1: DispatchDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/dispatch",
+            draft_manual.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&DispatchDraftRequest {
+            workspace_id: ws1.workspace_id.clone(),
+            mode: DraftDispatchMode::WorkTask,
+            existing_task_id: None,
+            task_name: Some("单任务初始执行".into()),
+            agent_profile: Some("mock-acp".into()),
+            session_target: None,
+            trigger_immediately: Some(true),
+            handover_attachments: Some(true),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let item1_id = disp1.created_item_id.clone().unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+    loop {
+        let d_cur: DraftEntry = client
+            .get(format!(
+                "{ctrl_url}/api/v1/drafts/{}",
+                draft_manual.draft_id
+            ))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d_cur.execution.as_ref().and_then(|e| e.item_status) == Some(TaskItemStatus::Completed) {
+            assert_eq!(
+                d_cur.status,
+                DraftStatus::Dispatched,
+                "P1-1: sole-task workspace completion must NOT auto-complete WORK_TASK draft"
+            );
+            assert_eq!(
+                d_cur.execution.as_ref().map(|e| e.summary_state.as_str()),
+                Some("AWAITING_REVIEW")
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for sole-task draft to reach AWAITING_REVIEW (status={:?}, exec={:?})",
+            d_cur.status,
+            d_cur.execution
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+
+    // P1-2: counts.dispatched_awaiting_review reflects awaiting-review drafts.
+    let list_review: DraftListResponse = client
+        .get(format!("{ctrl_url}/api/v1/drafts?status=DISPATCHED"))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_review.counts.dispatched_awaiting_review, 1);
+
+    // Trigger in-place manual follow-up even though ws1 rolled up to COMPLETED.
+    let fu_resp: taskflow_proto::FollowupDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/followup",
+            draft_manual.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&taskflow_proto::FollowupDraftRequest {
+            instruction: Some("请补齐所有遗漏验证".into()),
+            include_unchecked_action_items: Some(true),
+            agent_profile: None,
+            trigger_immediately: Some(true),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fu_resp.followup_round, 1);
+    assert_ne!(fu_resp.created_item_id, item1_id);
+    assert!(fu_resp.session_key.ends_with("-r1"));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+    loop {
+        let d_cur: DraftEntry = client
+            .get(format!(
+                "{ctrl_url}/api/v1/drafts/{}",
+                draft_manual.draft_id
+            ))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d_cur.dispatched_item_id.as_deref() == Some(fu_resp.created_item_id.as_str())
+            && d_cur.execution.as_ref().and_then(|e| e.item_status)
+                == Some(TaskItemStatus::Completed)
+        {
+            assert_eq!(d_cur.status, DraftStatus::Dispatched);
+            assert_eq!(d_cur.followup_count, 1);
+            assert_eq!(
+                d_cur.execution.as_ref().map(|e| e.summary_state.as_str()),
+                Some("AWAITING_REVIEW")
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for manual follow-up round 1 to finish (draft={:?})",
+            d_cur.execution
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+
+    // P2-1: batch Complete on DISPATCHED draft without resolution_summary records MANUAL_REVIEW
+    // and auto-populates outcome_preview.
+    let batch_res: BatchDraftActionResponse = client
+        .post(format!("{ctrl_url}/api/v1/drafts/batch"))
+        .bearer_auth(adm)
+        .json(&BatchDraftActionRequest {
+            draft_ids: vec![draft_manual.draft_id.clone()],
+            action: DraftBatchAction::Complete,
+            resolution_summary: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(batch_res.succeeded_ids, vec![draft_manual.draft_id.clone()]);
+    let done_manual: DraftEntry = client
+        .get(format!(
+            "{ctrl_url}/api/v1/drafts/{}",
+            draft_manual.draft_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(done_manual.status, DraftStatus::Completed);
+    assert_eq!(done_manual.completed_by.as_deref(), Some("MANUAL_REVIEW"));
+    assert!(
+        done_manual
+            .resolution_summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("已补齐全部实现")
+    );
+
+    // 2. Enable auto_review_enabled = true (max 1 auto follow-up):
+    //    First pass returns incomplete marker -> auto-review triggers round 1 follow-up ->
+    //    Round 1 returns complete output -> auto-review marks PASSED & stays AWAITING_REVIEW.
+    let cfg: DraftTriageSettings = client
+        .put(format!("{ctrl_url}/api/v1/drafts/triage-settings"))
+        .bearer_auth(adm)
+        .json(&UpdateDraftTriageSettingsRequest {
+            mode: DraftTriageMode::RulesOnly,
+            auto_review_enabled: Some(true),
+            auto_review_max_followups: Some(1),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cfg.auto_review_enabled);
+    assert_eq!(cfg.auto_review_max_followups, 1);
+
+    let draft_auto: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "INCOMPLETE_FIRST_PASS 自动遗漏核验与补充执行闭环验证".into(),
+            source: Some(DraftSource::WebQuick),
+            title: Some("自动补充执行验证".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Todo),
+            tags: None,
+            priority: Some(TaskPriority::P1),
+            auto_triage: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let disp_auto: DispatchDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/dispatch",
+            draft_auto.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&DispatchDraftRequest {
+            workspace_id: ws1.workspace_id.clone(),
+            mode: DraftDispatchMode::WorkTask,
+            existing_task_id: None,
+            task_name: Some("自动核验首轮".into()),
+            agent_profile: Some("mock-acp".into()),
+            session_target: None,
+            trigger_immediately: Some(true),
+            handover_attachments: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let initial_auto_item = disp_auto.created_item_id.clone().unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let d_cur: DraftEntry = client
+            .get(format!("{ctrl_url}/api/v1/drafts/{}", draft_auto.draft_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d_cur.followup_count == 1
+            && d_cur.dispatched_item_id.as_deref() != Some(initial_auto_item.as_str())
+            && d_cur.last_review_status.as_deref() == Some("PASSED")
+            && d_cur.execution.as_ref().and_then(|e| e.item_status)
+                == Some(TaskItemStatus::Completed)
+        {
+            assert_eq!(d_cur.status, DraftStatus::Dispatched);
+            assert_eq!(
+                d_cur.execution.as_ref().map(|e| e.summary_state.as_str()),
+                Some("AWAITING_REVIEW")
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for auto-review follow-up & PASSED verdict (followup={}, review={:?}, exec={:?})",
+            d_cur.followup_count,
+            d_cur.last_review_status,
+            d_cur.execution
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    // 3. IDLE workspace missed-execution auto-recovery by auto_scheduler:
+    //    - Create a deferred draft with trigger_immediately = false (auto_dispatch = false) -> must STAY Ready.
+    //    - Pause ws2, add a missed READY item (auto_dispatch defaults to true), then Resume to IDLE ->
+    //      auto_scheduler scan must automatically pick up missed_item while leaving hold_item Ready.
+    let ws2: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "ws-idle-recovery".into(),
+            owner_group: "core".into(),
+            common_goal: "verify IDLE auto-dispatch recovery".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ord2: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws2.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-followup-e2e".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "tester".into(),
+            reason: "bind ws2".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord2.order_id).await;
+
+    let draft_hold: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "暂缓入队不应被自动扫描误触发".into(),
+            source: Some(DraftSource::WebQuick),
+            title: Some("暂缓入队草案".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Todo),
+            tags: None,
+            priority: Some(TaskPriority::P2),
+            auto_triage: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let disp_hold: DispatchDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/dispatch",
+            draft_hold.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&DispatchDraftRequest {
+            workspace_id: ws2.workspace_id.clone(),
+            mode: DraftDispatchMode::WorkTask,
+            existing_task_id: None,
+            task_name: Some("暂缓项".into()),
+            agent_profile: Some("mock-acp".into()),
+            session_target: None,
+            trigger_immediately: Some(false),
+            handover_attachments: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let hold_item_id = disp_hold.created_item_id.clone().unwrap();
+
+    let recovery_task: WorkTask = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks",
+            ws2.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateWorkTaskRequest {
+            task_id: None,
+            seq_order: None,
+            name: "IDLE 遗漏自动补调任务".into(),
+            goal_description: "auto recovery test".into(),
+            priority: TaskPriority::P2,
+            task_params: json!({}),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let _: Workspace = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/actions",
+            ws2.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&WorkspaceActionRequest {
+            action: WorkspaceAction::Pause,
+            reason: Some("simulate pause before item arrival".into()),
+            expected_version: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let missed_item: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws2.workspace_id, recovery_task.task_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: None,
+            name: "遗漏待恢复项".into(),
+            depends_on: vec![],
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(json!({
+                "agent_profile": "mock-acp",
+                "session_key": "draft-recover-1",
+                "session_mode": "SINGLE_TURN",
+                "prompt": "recover missed execution"
+            })),
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let _: Workspace = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/actions",
+            ws2.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&WorkspaceActionRequest {
+            action: WorkspaceAction::Resume,
+            reason: Some("back to IDLE".into()),
+            expected_version: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+    loop {
+        let det: taskflow_proto::WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws2.workspace_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let rec = det
+            .items
+            .iter()
+            .find(|i| i.item_id == missed_item.item_id)
+            .unwrap();
+        let hold = det
+            .items
+            .iter()
+            .find(|i| i.item_id == hold_item_id)
+            .unwrap();
+        if rec.status == TaskItemStatus::Completed {
+            assert_eq!(
+                hold.status,
+                TaskItemStatus::Ready,
+                "trigger_immediately=false draft item must NOT be auto-dispatched"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for auto_scheduler to recover missed IDLE item (rec={:?}, hold={:?}, ws={:?})",
+            rec.status,
+            hold.status,
+            det.workspace.status
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    // 4. FAILED draft on BLOCKED workspace: calling /followup automatically skips the superseded
+    //    FAILED item, unblocks the workspace, and executes round 1 to AWAITING_REVIEW (P1-2).
+    let draft_fail: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "FAIL_FIRST_PASS 失败后原位补充执行解除阻塞".into(),
+            source: Some(DraftSource::WebQuick),
+            title: Some("失败态补充执行".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Issue),
+            tags: None,
+            priority: Some(TaskPriority::P1),
+            auto_triage: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let disp_fail: DispatchDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/dispatch",
+            draft_fail.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&DispatchDraftRequest {
+            workspace_id: ws1.workspace_id.clone(),
+            mode: DraftDispatchMode::WorkTask,
+            existing_task_id: None,
+            task_name: Some("必败首轮".into()),
+            agent_profile: Some("mock-acp".into()),
+            session_target: None,
+            trigger_immediately: Some(true),
+            handover_attachments: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let failed_item_id = disp_fail.created_item_id.clone().unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+    loop {
+        let d_cur: DraftEntry = client
+            .get(format!("{ctrl_url}/api/v1/drafts/{}", draft_fail.draft_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d_cur.execution.as_ref().and_then(|e| e.item_status) == Some(TaskItemStatus::Failed) {
+            assert_eq!(
+                d_cur.execution.as_ref().and_then(|e| e.workspace_status),
+                Some(taskflow_proto::WorkspaceStatus::Blocked)
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for FAIL_FIRST_PASS draft to fail (exec={:?})",
+            d_cur.execution
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+
+    let fu_fail: taskflow_proto::FollowupDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/followup",
+            draft_fail.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&taskflow_proto::FollowupDraftRequest {
+            instruction: Some("修正失败原因并补齐验证".into()),
+            include_unchecked_action_items: Some(false),
+            agent_profile: None,
+            trigger_immediately: Some(true),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fu_fail.followup_round, 1);
+    assert_ne!(fu_fail.created_item_id, failed_item_id);
+    assert_ne!(fu_fail.dispatch_state, "QUEUED");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+    loop {
+        let d_cur: DraftEntry = client
+            .get(format!("{ctrl_url}/api/v1/drafts/{}", draft_fail.draft_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d_cur.dispatched_item_id.as_deref() == Some(fu_fail.created_item_id.as_str())
+            && d_cur.execution.as_ref().and_then(|e| e.item_status)
+                == Some(TaskItemStatus::Completed)
+        {
+            assert_eq!(d_cur.status, DraftStatus::Dispatched);
+            let det: taskflow_proto::WorkspaceDetailResponse = client
+                .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws1.workspace_id))
+                .bearer_auth(adm)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let old_it = det
+                .items
+                .iter()
+                .find(|i| i.item_id == failed_item_id)
+                .unwrap();
+            assert_eq!(old_it.status, TaskItemStatus::Skipped);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for FAILED-recovery follow-up to complete (exec={:?})",
+            d_cur.execution
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+
+    // 5. ACP_TURN draft in SESSION_IDLE must reject /followup with 409 Conflict (P2-1).
+    let draft_acp: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "常驻会话草案不应允许创建独立 SingleTurn follow-up".into(),
+            source: Some(DraftSource::WebQuick),
+            title: Some("常驻会话边界校验".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Idea),
+            tags: None,
+            priority: Some(TaskPriority::P2),
+            auto_triage: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _: DispatchDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/dispatch",
+            draft_acp.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&DispatchDraftRequest {
+            workspace_id: ws1.workspace_id.clone(),
+            mode: DraftDispatchMode::AcpTurn,
+            existing_task_id: None,
+            task_name: None,
+            agent_profile: Some("mock-acp".into()),
+            session_target: Some("isolated".into()),
+            trigger_immediately: Some(true),
+            handover_attachments: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let d_cur: DraftEntry = client
+            .get(format!("{ctrl_url}/api/v1/drafts/{}", draft_acp.draft_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d_cur.execution.as_ref().and_then(|e| e.item_status) == Some(TaskItemStatus::SessionIdle)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for ACP_TURN draft to reach SESSION_IDLE (exec={:?})",
+            d_cur.execution
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    let acp_fu_st = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/followup",
+            draft_acp.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&taskflow_proto::FollowupDraftRequest {
+            instruction: Some("尝试对常驻会话发起补充执行".into()),
+            include_unchecked_action_items: Some(false),
+            agent_profile: None,
+            trigger_immediately: Some(true),
+        })
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(acp_fu_st, reqwest::StatusCode::CONFLICT);
 
     shutdown_app(agent_h).await;
     shutdown_app(ctrl_h).await;

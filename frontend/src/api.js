@@ -766,6 +766,13 @@ export class TaskFlowApiClient {
     });
   }
 
+  followupDraft(draftId, payload = {}) {
+    return this._request(`/drafts/${encodeURIComponent(draftId)}/followup`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
   completeDraft(draftId, payload = {}) {
     return this._request(`/drafts/${encodeURIComponent(draftId)}/complete`, {
       method: 'POST',

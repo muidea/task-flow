@@ -37,12 +37,13 @@ use taskflow_proto::{
     DraftBatchAction, DraftCleanupPreviewResponse, DraftCleanupRequest, DraftCleanupResponse,
     DraftCleanupSettings, DraftDispatchMode, DraftDomain, DraftEntry, DraftKind, DraftListQuery,
     DraftListResponse, DraftSource, DraftStatus, DraftTriageSettings, ExecutionDriverMode,
-    GitRepoSource, IngestDraftRequest, IngestDraftResponse, MergeDraftsRequest, NodeHealthStatus,
-    PatchDraftIngestTokenRequest, PatchDraftRequest, PatchTaskItemRequest, ReopenDraftRequest,
-    RetriageDraftRequest, SessionMode, SubmitWorkspaceTurnRequest, TaskFlowError, TaskFlowResult,
-    TaskItemAction, TaskItemStatus, TaskPriority, TestDraftTriageSettingsResponse,
-    TriggerDraftResponse, UpdateDraftCleanupSettingsRequest, UpdateDraftTriageSettingsRequest,
-    UpdateRole, WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceStatus,
+    FollowupDraftRequest, FollowupDraftResponse, GitRepoSource, IngestDraftRequest,
+    IngestDraftResponse, MergeDraftsRequest, NodeHealthStatus, PatchDraftIngestTokenRequest,
+    PatchDraftRequest, PatchTaskItemRequest, ReopenDraftRequest, RetriageDraftRequest, SessionMode,
+    SubmitWorkspaceTurnRequest, TaskFlowError, TaskFlowResult, TaskItemAction, TaskItemStatus,
+    TaskPriority, TestDraftTriageSettingsResponse, TriggerDraftResponse,
+    UpdateDraftCleanupSettingsRequest, UpdateDraftTriageSettingsRequest, UpdateRole,
+    WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceStatus,
     build_content_disposition_attachment, sanitize_attachment_filename,
     topics::WORKSPACE_SCHEDULABLE,
 };
@@ -105,6 +106,7 @@ pub(crate) fn draft_routes() -> Router<HttpState> {
         .route("/api/v1/drafts/{draft_id}/triage", post(retriage_draft))
         .route("/api/v1/drafts/{draft_id}/dispatch", post(dispatch_draft))
         .route("/api/v1/drafts/{draft_id}/trigger", post(trigger_draft))
+        .route("/api/v1/drafts/{draft_id}/followup", post(followup_draft))
         .route("/api/v1/drafts/{draft_id}/complete", post(complete_draft))
         .route("/api/v1/drafts/{draft_id}/reopen", post(reopen_draft))
         .route(
@@ -1627,12 +1629,16 @@ async fn dispatch_draft(
             } else {
                 format!("draft-{short}")
             };
-            let driver_cfg = json!({
+            let trigger_now = req.trigger_immediately.unwrap_or(true);
+            let mut driver_cfg = json!({
                 "agent_profile": agent_profile,
                 "session_key": session_key,
                 "session_mode": "SINGLE_TURN",
                 "prompt": prompt,
             });
+            if !trigger_now && let Some(map) = driver_cfg.as_object_mut() {
+                map.insert("auto_dispatch".to_string(), Value::Bool(false));
+            }
             let item = lease
                 .create_task_item(
                     &ws.workspace_id,
@@ -1884,6 +1890,8 @@ async fn trigger_draft(
         }
     }
 
+    lease.enable_task_item_auto_dispatch(&item.item_id).await?;
+
     if item.status == TaskItemStatus::Paused {
         lease
             .apply_task_item_action(
@@ -1967,6 +1975,433 @@ async fn trigger_draft(
         session_key: effective_session_key,
         dispatch_state,
         migrated_session_key,
+    }))
+}
+
+pub(crate) struct CreatedDraftFollowup {
+    pub(crate) workspace_id: String,
+    pub(crate) task_id: String,
+    pub(crate) item_id: String,
+    pub(crate) session_key: String,
+    pub(crate) followup_round: u32,
+}
+
+pub(crate) struct DraftFollowupParams<'a> {
+    pub(crate) draft_id: &'a str,
+    pub(crate) expected_item_id: Option<&'a str>,
+    pub(crate) instruction: Option<&'a str>,
+    pub(crate) include_unchecked_action_items: bool,
+    pub(crate) agent_profile_override: Option<&'a str>,
+    pub(crate) trigger_immediately: bool,
+    pub(crate) review_status: Option<&'a str>,
+    pub(crate) review_note: Option<&'a str>,
+}
+
+fn build_followup_prompt(
+    draft: &DraftEntry,
+    round: u32,
+    instruction: Option<&str>,
+    unchecked_actions: &[String],
+    previous_outcome_preview: Option<&str>,
+) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "【来自 L0 临时草案 {} 的第 {} 轮补充执行】",
+        draft.draft_id, round
+    ));
+    if let Some(ref title) = draft.title {
+        lines.push(format!("标题：{title}"));
+    }
+    if let Some(ref summary) = draft.organized_summary {
+        lines.push(format!("整理摘要：{summary}"));
+    }
+    if let Some(inst) = instruction.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(format!("本轮补充要求 / 遗漏修复重点：\n{inst}"));
+    }
+    if !unchecked_actions.is_empty() {
+        lines.push("尚未勾选完成的行动项（请逐项核对并补齐）：".to_string());
+        for (idx, it) in unchecked_actions.iter().enumerate() {
+            lines.push(format!("{}. {}", idx + 1, it));
+        }
+    }
+    if let Some(prev) = previous_outcome_preview
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(format!("上一轮执行摘要：\n{prev}"));
+    }
+    if draft.dispatched_commit_sha.is_some() {
+        lines.push(format!(
+            "草案归档说明文件路径：drafts/{}/DRAFT.md",
+            draft.draft_id
+        ));
+    }
+    lines.push("原始需求全文参考：".to_string());
+    lines.push(draft.raw_content.clone());
+    lines.push(
+        "请在保留已有有效改动的基础上，完整补齐上述遗漏内容并执行对应验证，完成后清晰汇报改动与验证结果。"
+            .to_string(),
+    );
+    lines.join("\n")
+}
+
+pub(crate) async fn create_draft_followup_item(
+    repo: &TaskFlowRepo,
+    params: DraftFollowupParams<'_>,
+) -> TaskFlowResult<CreatedDraftFollowup> {
+    let DraftFollowupParams {
+        draft_id,
+        expected_item_id,
+        instruction,
+        include_unchecked_action_items,
+        agent_profile_override,
+        trigger_immediately,
+        review_status,
+        review_note,
+    } = params;
+    let draft = repo.get_draft(draft_id).await?;
+    if draft.status != DraftStatus::Dispatched {
+        return Err(TaskFlowError::Conflict(format!(
+            "draft '{draft_id}' is {}, only DISPATCHED drafts can run follow-up execution",
+            draft.status.as_str()
+        )));
+    }
+    if let Some(exp) = expected_item_id.map(str::trim).filter(|s| !s.is_empty())
+        && draft.dispatched_item_id.as_deref() != Some(exp)
+    {
+        return Err(TaskFlowError::Conflict(format!(
+            "draft '{draft_id}' linked item changed concurrently before follow-up"
+        )));
+    }
+    let ws_id = draft
+        .dispatched_workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            TaskFlowError::Conflict(format!("draft '{draft_id}' has no target workspace"))
+        })?;
+    let ws = repo.get_workspace(&ws_id).await?;
+    if matches!(
+        ws.status,
+        WorkspaceStatus::Migrating | WorkspaceStatus::Paused
+    ) {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace '{}' is {} and cannot run follow-up for draft '{}'",
+            ws.workspace_id,
+            ws.status.as_str(),
+            draft_id
+        )));
+    }
+
+    let prev_item = if let Some(ref iid) = draft.dispatched_item_id
+        && !iid.trim().is_empty()
+    {
+        repo.get_task_item(iid).await.ok()
+    } else {
+        None
+    };
+    if let Some(ref pi) = prev_item {
+        if matches!(
+            pi.status,
+            TaskItemStatus::Running | TaskItemStatus::AwaitingInput
+        ) {
+            return Err(TaskFlowError::Conflict(format!(
+                "linked task item '{}' is currently {:?}; wait for it to finish before starting a follow-up",
+                pi.item_id, pi.status
+            )));
+        }
+        if pi.status == TaskItemStatus::SessionIdle {
+            return Err(TaskFlowError::Conflict(format!(
+                "linked ACP session item '{}' is currently SESSION_IDLE; continue the conversation in the workspace console instead of creating a separate follow-up item",
+                pi.item_id
+            )));
+        }
+    }
+
+    if ws.status == WorkspaceStatus::Blocked {
+        let all_items = repo.list_workspace_items(&ws_id).await?;
+        let prev_id = prev_item.as_ref().map(|pi| pi.item_id.as_str());
+        let has_other_failed = all_items
+            .iter()
+            .any(|it| it.status == TaskItemStatus::Failed && Some(it.item_id.as_str()) != prev_id);
+        if has_other_failed {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{}' is BLOCKED by other failed items; resolve them before starting a follow-up for draft '{}'",
+                ws.workspace_id, draft_id
+            )));
+        }
+    }
+
+    let unchecked_actions: Vec<String> = if include_unchecked_action_items {
+        draft
+            .action_items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, text)| {
+                let done = draft.action_items_done.get(idx).copied().unwrap_or(false);
+                if !done && !text.trim().is_empty() {
+                    Some(text.trim().to_string())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    } else {
+        vec![]
+    };
+    let clean_instruction = instruction.map(str::trim).filter(|s| !s.is_empty());
+    if clean_instruction.is_none() && unchecked_actions.is_empty() {
+        return Err(TaskFlowError::InvalidRequest(
+            "请填写补充执行说明，或确保存在未勾选完成的行动项".into(),
+        ));
+    }
+
+    let next_round = draft.followup_count.saturating_add(1);
+    let base_title = draft
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("草案任务 {}", draft.draft_id));
+    let task_id = if let Some(ref tid) = draft.dispatched_task_id
+        && !tid.trim().is_empty()
+        && repo.get_work_task(tid).await.is_ok()
+    {
+        tid.clone()
+    } else {
+        let wt = repo
+            .create_work_task(
+                &ws_id,
+                CreateWorkTaskRequest {
+                    task_id: None,
+                    seq_order: None,
+                    name: base_title.clone(),
+                    goal_description: draft
+                        .organized_summary
+                        .clone()
+                        .unwrap_or_else(|| draft.raw_content.chars().take(240).collect()),
+                    priority: draft.priority.unwrap_or(TaskPriority::P2),
+                    task_params: json!({
+                        "source_draft_id": draft.draft_id,
+                    }),
+                },
+            )
+            .await?;
+        wt.task_id
+    };
+
+    let agent_profile = agent_profile_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            prev_item
+                .as_ref()
+                .and_then(|pi| pi.acp_driver_config().map(|c| c.agent_profile))
+        })
+        .unwrap_or_else(|| "agy".to_string());
+
+    let short = draft
+        .draft_id
+        .rsplit('-')
+        .next()
+        .unwrap_or("draft")
+        .to_ascii_lowercase();
+    let session_key = format!("draft-{short}-r{next_round}");
+    let prev_preview = draft
+        .execution
+        .as_ref()
+        .and_then(|e| e.outcome_preview.as_deref());
+    let prompt = build_followup_prompt(
+        &draft,
+        next_round,
+        clean_instruction,
+        &unchecked_actions,
+        prev_preview,
+    );
+
+    let mut driver_cfg = json!({
+        "agent_profile": agent_profile,
+        "session_key": session_key,
+        "session_mode": "SINGLE_TURN",
+        "prompt": prompt,
+    });
+    if !trigger_immediately && let Some(map) = driver_cfg.as_object_mut() {
+        map.insert("auto_dispatch".to_string(), Value::Bool(false));
+    }
+
+    let item = repo
+        .create_task_item(
+            &ws_id,
+            &task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: None,
+                name: format!("{base_title}（补充第 {next_round} 轮）"),
+                depends_on: vec![],
+                exec_type: "PROCESS".to_string(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(driver_cfg),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await?;
+
+    let cas_expected_item = expected_item_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(draft.dispatched_item_id.as_deref());
+    if let Err(err) = repo
+        .record_draft_followup(
+            &draft.draft_id,
+            cas_expected_item,
+            &task_id,
+            &item.item_id,
+            &session_key,
+            review_status,
+            review_note,
+        )
+        .await
+    {
+        // Roll back the newly inserted follow-up item so a concurrent acceptance / reopen /
+        // follow-up never leaves an orphaned READY item behind in the workspace.
+        let _ = repo.delete_task_item(&item.item_id).await;
+        return Err(err);
+    }
+
+    // If the superseded previous item had FAILED (locking the workspace in BLOCKED), skip it
+    // after the draft atomically switched to the new follow-up item so the workspace unblocks
+    // and can immediately dispatch the follow-up.
+    if let Some(ref pi) = prev_item
+        && pi.status == TaskItemStatus::Failed
+        && let Err(err) = repo
+            .apply_task_item_action(
+                &pi.item_id,
+                TaskItemAction::Skip,
+                Some("superseded by draft follow-up"),
+            )
+            .await
+    {
+        tracing::warn!(
+            draft_id = %draft.draft_id,
+            superseded_item_id = %pi.item_id,
+            error = %err,
+            "failed to skip superseded FAILED item during draft follow-up"
+        );
+    }
+
+    Ok(CreatedDraftFollowup {
+        workspace_id: ws_id,
+        task_id,
+        item_id: item.item_id,
+        session_key,
+        followup_round: next_round,
+    })
+}
+
+async fn followup_draft(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(draft_id): Path<String>,
+    body: Option<Json<FollowupDraftRequest>>,
+) -> Result<Json<FollowupDraftResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let _guard = DispatchDraftGuard::acquire(s.dispatching_drafts.clone(), &draft_id).await?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+
+    let trigger_now = req.trigger_immediately.unwrap_or(true);
+    let manual_note = req
+        .instruction
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("人工发起补充执行（带入未勾选行动项）");
+    let created = create_draft_followup_item(
+        &lease,
+        DraftFollowupParams {
+            draft_id: &draft_id,
+            expected_item_id: None,
+            instruction: req.instruction.as_deref(),
+            include_unchecked_action_items: req.include_unchecked_action_items.unwrap_or(true),
+            agent_profile_override: req.agent_profile.as_deref(),
+            trigger_immediately: trigger_now,
+            review_status: Some("MANUAL_FOLLOWUP"),
+            review_note: Some(manual_note),
+        },
+    )
+    .await?;
+
+    let dispatch_state = if !trigger_now {
+        "QUEUED".to_string()
+    } else {
+        let latest_ws = lease.get_workspace(&created.workspace_id).await?;
+        if latest_ws.status == WorkspaceStatus::Unbound {
+            let _ = s.external.publish(
+                WORKSPACE_SCHEDULABLE,
+                Destination::Broadcast,
+                WorkspaceSchedulableEvent {
+                    workspace_id: created.workspace_id.clone(),
+                },
+                MessageOptions::default(),
+                PublishPolicy::DropNewest,
+            );
+            "SCHEDULING".to_string()
+        } else if matches!(
+            latest_ws.status,
+            WorkspaceStatus::Idle | WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput
+        ) {
+            let handle = s
+                .external
+                .request::<_, Value>(
+                    CONTROL_WORKSPACES_DISPATCH_NEXT,
+                    Destination::Component(ComponentRef::module("state-ledger")),
+                    WorkspaceDispatchNextMsg {
+                        workspace_id: created.workspace_id.clone(),
+                        preferred_item_id: Some(created.item_id.clone()),
+                    },
+                    MessageOptions {
+                        lane_key: Some(created.workspace_id.clone()),
+                        ..Default::default()
+                    },
+                )
+                .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+            match handle.wait(Duration::from_secs(15)).await {
+                Ok(reply) => match decode_reply::<Value>(reply) {
+                    Ok(v) if v.get("deferred").and_then(Value::as_bool) == Some(true) => {
+                        "QUEUED_FOR_NEXT_IDLE".to_string()
+                    }
+                    Ok(v) if v.get("dispatched").and_then(Value::as_bool) == Some(true) => {
+                        "DISPATCHED".to_string()
+                    }
+                    _ => "QUEUED".to_string(),
+                },
+                Err(_) => "QUEUED".to_string(),
+            }
+        } else {
+            "QUEUED".to_string()
+        }
+    };
+
+    let updated_draft = lease.get_draft(&draft_id).await?;
+    Ok(Json(FollowupDraftResponse {
+        draft: updated_draft,
+        workspace_id: created.workspace_id,
+        task_id: created.task_id,
+        created_item_id: created.item_id,
+        session_key: created.session_key,
+        followup_round: created.followup_round,
+        dispatch_state,
     }))
 }
 

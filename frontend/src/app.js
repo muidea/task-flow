@@ -11591,6 +11591,7 @@ document.addEventListener('keydown', e => {
   const modalOrder = [
     'draft-att-preview-modal',
     'draft-cleanup-modal',
+    'draft-followup-modal',
     'draft-complete-modal',
     'draft-dispatch-modal',
     'draft-merge-modal',
@@ -13886,6 +13887,7 @@ draftsMod = initDraftsModule({
   'draft-merge-modal',
   'draft-dispatch-modal',
   'draft-complete-modal',
+  'draft-followup-modal',
   'draft-cleanup-modal',
   'draft-att-preview-modal',
   'draft-detail-drawer',

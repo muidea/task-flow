@@ -1,5 +1,9 @@
-use crate::messages::{
-    MigrationExecuteMsg, NodeHealthChangedEvent, WorkspaceSchedulableEvent, extract_payload,
+use crate::{
+    messages::{
+        MigrationExecuteMsg, NodeHealthChangedEvent, WorkspaceDispatchNextMsg,
+        WorkspaceSchedulableEvent, extract_payload,
+    },
+    state_ledger::CONTROL_WORKSPACES_DISPATCH_NEXT,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use modorch::{prelude::*, *};
@@ -7,7 +11,7 @@ use serde::Deserialize;
 use std::{collections::HashMap, sync::Arc};
 use taskflow_proto::{
     ExecutionDriverMode, MigrateWorkspaceRequest, MigrationMode, NodeAdminStatus, NodeHealthStatus,
-    WorkerNodeView, WorkspaceListQuery, WorkspaceStatus,
+    UpdateRole, WorkerNodeView, WorkspaceListQuery, WorkspaceStatus,
     topics::{MIGRATION_EXECUTE, NODE_HEALTH_CHANGED, WORKSPACE_SCHEDULABLE},
 };
 use taskflow_storage::{TaskFlowRepo, node_satisfies_process_data_store};
@@ -48,6 +52,7 @@ pub fn auto_scheduler_descriptor() -> ComponentDescriptor {
     desc.optional = vec![
         ComponentRef::module("node-registry"),
         ComponentRef::module("migration-orchestrator"),
+        ComponentRef::module("state-ledger"),
     ];
     desc.execution = ExecutionPolicy::Serial;
     desc
@@ -120,6 +125,7 @@ impl Module for AutoSchedulerModule {
                 config: self.config.clone(),
                 repo_handle,
                 timeout_cooldowns: HashMap::new(),
+                idle_dispatch_cooldowns: HashMap::new(),
             }),
             subscriptions: vec![
                 SubscriptionSpec::new(400, target.clone(), WORKSPACE_SCHEDULABLE),
@@ -168,6 +174,30 @@ impl Module for AutoSchedulerModule {
                             );
                         }
                     }
+                    // Also recover IDLE hosted workspaces that still hold missed runnable items
+                    // (e.g. after transient node outage, PENDING_SYNC, or Control restart losing
+                    // in-memory deferred dispatches).
+                    if let Ok(idle_list) = lease
+                        .list_workspaces(&WorkspaceListQuery {
+                            status: Some("IDLE".to_string()),
+                            ..Default::default()
+                        })
+                        .await
+                    {
+                        for ws in idle_list {
+                            if ws.assigned_node_id.is_some() {
+                                let _ = hub.publish(
+                                    WORKSPACE_SCHEDULABLE,
+                                    Destination::Broadcast,
+                                    WorkspaceSchedulableEvent {
+                                        workspace_id: ws.workspace_id,
+                                    },
+                                    MessageOptions::default(),
+                                    PublishPolicy::DropNewest,
+                                );
+                            }
+                        }
+                    }
                     Ok(())
                 })
             }),
@@ -180,7 +210,10 @@ struct AutoSchedulerHandler {
     config: AutoSchedulerConfig,
     repo_handle: ServiceHandle<TaskFlowRepo>,
     timeout_cooldowns: HashMap<String, DateTime<Utc>>,
+    idle_dispatch_cooldowns: HashMap<String, DateTime<Utc>>,
 }
+
+const IDLE_DISPATCH_RECOVERY_COOLDOWN_SECS: i64 = 15;
 
 #[async_trait]
 impl SerialHandler for AutoSchedulerHandler {
@@ -190,8 +223,9 @@ impl SerialHandler for AutoSchedulerHandler {
         message: MessageEnvelope,
     ) -> FrameworkResult<HandlerReply> {
         let lease = self.repo_handle.acquire()?;
-        self.timeout_cooldowns
-            .retain(|_, until| *until > Utc::now());
+        let now = Utc::now();
+        self.timeout_cooldowns.retain(|_, until| *until > now);
+        self.idle_dispatch_cooldowns.retain(|_, until| *until > now);
 
         match message.topic.as_str() {
             WORKSPACE_SCHEDULABLE => {
@@ -202,16 +236,73 @@ impl SerialHandler for AutoSchedulerHandler {
                 if ws.last_error.as_deref() == Some("INTERACTION_TIMEOUT_PAUSED") {
                     self.timeout_cooldowns.insert(
                         ws.workspace_id.clone(),
-                        Utc::now() + ChronoDuration::seconds(self.config.timeout_cooldown_secs),
+                        now + ChronoDuration::seconds(self.config.timeout_cooldown_secs),
                     );
                     return Ok(Arc::new(()));
                 }
-                if self.timeout_cooldowns.contains_key(&ws.workspace_id)
-                    || ws.status != WorkspaceStatus::Unbound
-                {
+                if self.timeout_cooldowns.contains_key(&ws.workspace_id) {
                     return Ok(Arc::new(()));
                 }
-                let Ok(Some((_, next_item))) = lease.next_runnable_item(&ws.workspace_id).await
+
+                if ws.status == WorkspaceStatus::Idle {
+                    if self.idle_dispatch_cooldowns.contains_key(&ws.workspace_id) {
+                        return Ok(Arc::new(()));
+                    }
+                    let Some(ref node_id) = ws.assigned_node_id else {
+                        return Ok(Arc::new(()));
+                    };
+                    let Ok(node_view) = lease.get_node(node_id).await else {
+                        return Ok(Arc::new(()));
+                    };
+                    if node_view.node.admin_status != NodeAdminStatus::Online
+                        || node_view.node.health_status != NodeHealthStatus::Healthy
+                    {
+                        return Ok(Arc::new(()));
+                    }
+                    if lease
+                        .get_active_update_job(UpdateRole::Agent, node_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        return Ok(Arc::new(()));
+                    }
+                    let Ok(Some((_, next_item))) =
+                        lease.next_auto_dispatchable_item(&ws.workspace_id).await
+                    else {
+                        return Ok(Arc::new(()));
+                    };
+                    self.idle_dispatch_cooldowns.insert(
+                        ws.workspace_id.clone(),
+                        now + ChronoDuration::seconds(IDLE_DISPATCH_RECOVERY_COOLDOWN_SECS),
+                    );
+                    tracing::info!(
+                        workspace_id = %ws.workspace_id,
+                        node_id = %node_id,
+                        item_id = %next_item.item_id,
+                        "auto-scheduler recovering missed runnable item on IDLE workspace"
+                    );
+                    let _ = ctx.event_hub.command(
+                        CONTROL_WORKSPACES_DISPATCH_NEXT,
+                        Destination::Component(ComponentRef::module("state-ledger")),
+                        WorkspaceDispatchNextMsg {
+                            workspace_id: ws.workspace_id.clone(),
+                            preferred_item_id: Some(next_item.item_id),
+                        },
+                        MessageOptions {
+                            lane_key: Some(ws.workspace_id),
+                            ..Default::default()
+                        },
+                    );
+                    return Ok(Arc::new(()));
+                }
+
+                if ws.status != WorkspaceStatus::Unbound {
+                    return Ok(Arc::new(()));
+                }
+                let Ok(Some((_, next_item))) =
+                    lease.next_auto_dispatchable_item(&ws.workspace_id).await
                 else {
                     return Ok(Arc::new(()));
                 };
@@ -271,10 +362,34 @@ impl SerialHandler for AutoSchedulerHandler {
                 }
             }
             NODE_HEALTH_CHANGED => {
+                let ev = extract_payload::<NodeHealthChangedEvent>(&message)?;
+                if ev.new_health == NodeHealthStatus::Healthy {
+                    if let Ok(hosted) = lease
+                        .list_workspaces(&WorkspaceListQuery {
+                            node_id: Some(ev.node_id.clone()),
+                            status: Some("IDLE".to_string()),
+                            ..Default::default()
+                        })
+                        .await
+                    {
+                        for ws in hosted {
+                            self.idle_dispatch_cooldowns.remove(&ws.workspace_id);
+                            let _ = ctx.event_hub.publish(
+                                WORKSPACE_SCHEDULABLE,
+                                Destination::Broadcast,
+                                WorkspaceSchedulableEvent {
+                                    workspace_id: ws.workspace_id,
+                                },
+                                MessageOptions::default(),
+                                PublishPolicy::DropNewest,
+                            );
+                        }
+                    }
+                    return Ok(Arc::new(()));
+                }
                 if !self.config.auto_rebalance_on_unreachable {
                     return Ok(Arc::new(()));
                 }
-                let ev = extract_payload::<NodeHealthChangedEvent>(&message)?;
                 if ev.new_health == NodeHealthStatus::Unreachable {
                     let Ok(src_node) = lease.get_node(&ev.node_id).await else {
                         return Ok(Arc::new(()));

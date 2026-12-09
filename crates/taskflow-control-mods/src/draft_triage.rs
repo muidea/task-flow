@@ -6,7 +6,7 @@ use taskflow_proto::{
     AgentTriageRequest, AgentTriageResponse, AgentTriageWorkspaceDigest, CredentialSecretPayload,
     DraftDispatchMode, DraftDomain, DraftEntry, DraftKind, DraftMatchCandidate, DraftStatus,
     DraftTriageMode, DraftTriageSettings, DraftTriageStatus, NodeAdminStatus, NodeHealthStatus,
-    SharedResourceSpec, TaskFlowError, TaskFlowResult, TaskPriority,
+    SharedResourceSpec, TaskFlowError, TaskFlowResult, TaskItem, TaskPriority,
     TestDraftTriageSettingsResponse, UpdateDraftTriageSettingsRequest, WorkerNodeView, Workspace,
     WorkspaceListQuery,
 };
@@ -1420,6 +1420,11 @@ pub async fn test_triage_settings(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
+            auto_review_enabled: c.auto_review_enabled.unwrap_or(saved.auto_review_enabled),
+            auto_review_max_followups: c
+                .auto_review_max_followups
+                .unwrap_or(saved.auto_review_max_followups)
+                .clamp(1, 3),
             updated_at: saved.updated_at,
         },
         None => saved,
@@ -1524,6 +1529,258 @@ pub async fn test_triage_settings(
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct DraftExecutionReviewVerdict {
+    pub passed: bool,
+    pub missing_points: Vec<String>,
+    pub summary: String,
+    pub followup_instruction: Option<String>,
+    pub provider: String,
+}
+
+fn extract_item_outcome_text(item: &TaskItem) -> String {
+    let Some(ref val) = item.structured_outcome else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for key in ["response_preview", "summary", "message", "output_preview"] {
+        if let Some(s) = val
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(s.to_string());
+        }
+    }
+    if parts.is_empty() {
+        if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return s.to_string();
+        }
+        return serde_json::to_string(val).unwrap_or_default();
+    }
+    parts.join("\n")
+}
+
+/// Deterministic fallback completeness check used when `LLM_API` is unavailable or disabled.
+/// Conservative by design so normal completed executions pass without triggering loops.
+pub fn run_rules_execution_review(
+    draft: &DraftEntry,
+    completed_item: &TaskItem,
+) -> DraftExecutionReviewVerdict {
+    let outcome_text = extract_item_outcome_text(completed_item);
+    let trimmed = outcome_text.trim();
+    let unchecked_actions: Vec<String> = draft
+        .action_items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let done = draft.action_items_done.get(idx).copied().unwrap_or(false);
+            if !done && !item.trim().is_empty() {
+                Some(item.trim().to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if trimmed.chars().count() < 8 {
+        let mut missing =
+            vec!["本轮执行结果摘要为空或过短，疑似提前结束或未产出有效交付".to_string()];
+        if !unchecked_actions.is_empty() {
+            missing.extend(unchecked_actions.iter().take(5).cloned());
+        }
+        let instruction = if unchecked_actions.is_empty() {
+            "上一轮执行未输出有效交付摘要。请重新核对草案要求、补齐遗漏改动与验证，并输出清晰的完成结果摘要。".to_string()
+        } else {
+            format!(
+                "上一轮执行未输出有效交付摘要。请逐项完成以下行动项并输出验证结果：\n{}",
+                unchecked_actions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, it)| format!("{}. {}", i + 1, it))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        };
+        return DraftExecutionReviewVerdict {
+            passed: false,
+            missing_points: missing,
+            summary: "规则核验发现本轮输出为空或过短，需补充执行。".into(),
+            followup_instruction: Some(instruction),
+            provider: "RULES".into(),
+        };
+    }
+
+    let lower = trimmed.to_lowercase();
+    let gap_signals = [
+        "待后续补充",
+        "待补充实现",
+        "尚未实现",
+        "尚未完成",
+        "未能完成",
+        "未完成全部",
+        "仅输出设计",
+        "仅完成设计",
+        "部分完成",
+        "unfinished",
+        "not yet implemented",
+        "partially completed",
+        "left todo",
+        "remaining work",
+    ];
+    let hit_signal = gap_signals.iter().find(|sig| lower.contains(**sig));
+    if let Some(sig) = hit_signal {
+        let mut missing = vec![format!("执行摘要包含未闭环标记（{sig}）")];
+        if !unchecked_actions.is_empty() {
+            missing.extend(unchecked_actions.iter().take(5).cloned());
+        }
+        let instruction = format!(
+            "自动核验检测到上一轮执行仍存在未闭环内容（命中标记：{sig}）。请基于已有改动继续补齐所有遗漏实现与测试验证，直至完整收口。"
+        );
+        return DraftExecutionReviewVerdict {
+            passed: false,
+            missing_points: missing,
+            summary: format!("规则核验检测到未闭环标记（{sig}），触发补充执行。"),
+            followup_instruction: Some(instruction),
+            provider: "RULES".into(),
+        };
+    }
+
+    DraftExecutionReviewVerdict {
+        passed: true,
+        missing_points: vec![],
+        summary: "规则核验通过（已产出有效结果且未发现明显未闭环标记），请人工终验确认。".into(),
+        followup_instruction: None,
+        provider: "RULES".into(),
+    }
+}
+
+/// Review whether a completed `WORK_TASK` execution covered the draft requirements.
+/// Uses the configured `LLM_API` when available, gracefully falling back to deterministic rules.
+pub async fn review_completed_draft_execution(
+    repo: &TaskFlowRepo,
+    draft: &DraftEntry,
+    completed_item: &TaskItem,
+    settings: &DraftTriageSettings,
+) -> DraftExecutionReviewVerdict {
+    if settings.mode != DraftTriageMode::LlmApi {
+        return run_rules_execution_review(draft, completed_item);
+    }
+
+    let (raw_clipped, _) = clip_head_tail_chars(&draft.raw_content, 6000);
+    let outcome_text = extract_item_outcome_text(completed_item);
+    let (outcome_clipped, _) = clip_head_tail_chars(&outcome_text, 4000);
+    let action_items_json: Vec<Value> = draft
+        .action_items
+        .iter()
+        .enumerate()
+        .map(|(i, text)| {
+            let done = draft.action_items_done.get(i).copied().unwrap_or(false);
+            json!({ "index": i + 1, "item": text, "checked": done })
+        })
+        .collect();
+
+    let system_prompt = "You are a strict software delivery reviewer for TaskFlow. \
+Compare the original draft requirements and action items against the execution outcome summary. \
+Only flag `passed: false` when there is clear, concrete evidence of omitted requirements, unfinished work, or missing implementation/verification. \
+Do NOT invent nitpicks when the summary reasonably indicates completion. \
+Return ONLY a single JSON object with keys: \
+`passed` (boolean), `missing_points` (array of concise Chinese strings, empty when passed=true), \
+`summary` (concise Chinese verdict <= 200 chars), \
+`followup_instruction` (actionable Chinese supplement instruction when passed=false, or null when passed=true).";
+
+    let user_prompt = json!({
+        "draft_id": draft.draft_id,
+        "title": draft.title,
+        "organized_summary": draft.organized_summary,
+        "raw_content": raw_clipped,
+        "action_items": action_items_json,
+        "followup_round": draft.followup_count,
+        "execution_outcome_summary": outcome_clipped,
+    })
+    .to_string();
+
+    match invoke_llm_api(repo, settings, system_prompt, &user_prompt).await {
+        Ok(val) => {
+            if let Some(passed) = val.get("passed").and_then(Value::as_bool) {
+                let missing_points: Vec<String> = val
+                    .get("missing_points")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .take(8)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let summary = val
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        if passed {
+                            "LLM 核验通过，请人工终验确认。".to_string()
+                        } else if !missing_points.is_empty() {
+                            format!("检测到遗漏项：{}", missing_points.join("；"))
+                        } else {
+                            "LLM 核验发现执行可能存在遗漏，建议补充执行。".to_string()
+                        }
+                    });
+                let followup_instruction = if passed {
+                    None
+                } else {
+                    val.get("followup_instruction")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            if missing_points.is_empty() {
+                                Some("请核对原始草案要求，补齐遗漏的实现与验证内容。".into())
+                            } else {
+                                Some(format!(
+                                    "请补齐以下核验发现的遗漏点并完成验证：\n{}",
+                                    missing_points
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, p)| format!("{}. {}", i + 1, p))
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
+                                ))
+                            }
+                        })
+                };
+                return DraftExecutionReviewVerdict {
+                    passed,
+                    missing_points,
+                    summary,
+                    followup_instruction,
+                    provider: "LLM_API".into(),
+                };
+            }
+            tracing::warn!(
+                draft_id = %draft.draft_id,
+                "LLM execution review response missing boolean `passed`; falling back to rules"
+            );
+            run_rules_execution_review(draft, completed_item)
+        }
+        Err(err) => {
+            tracing::warn!(
+                draft_id = %draft.draft_id,
+                error = %err,
+                "LLM execution review failed; falling back to rules"
+            );
+            run_rules_execution_review(draft, completed_item)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1618,6 +1875,10 @@ mod tests {
             completed_by: None,
             resolution_summary: None,
             reopen_count: 0,
+            followup_count: 0,
+            last_review_status: None,
+            last_review_note: None,
+            last_reviewed_at: None,
             execution: None,
             attachments: vec![],
             created_at: String::new(),
@@ -1782,6 +2043,10 @@ mod tests {
             completed_by: None,
             resolution_summary: None,
             reopen_count: 0,
+            followup_count: 0,
+            last_review_status: None,
+            last_review_note: None,
+            last_reviewed_at: None,
             execution: None,
             attachments: vec![],
             created_at: "2026-12-08T00:00:00Z".into(),
@@ -1920,6 +2185,7 @@ mod tests {
                 enable_vision_for_images: Some(false),
                 acp_agent_profile: None,
                 acp_preferred_node_id: None,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2130,6 +2396,7 @@ mod tests {
                 enable_vision_for_images: Some(false),
                 acp_agent_profile: None,
                 acp_preferred_node_id: None,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2186,5 +2453,58 @@ mod tests {
         assert!(err.to_string().contains("max_tokens=2048"));
 
         srv.abort();
+    }
+
+    #[test]
+    fn rules_execution_review_detects_empty_and_unfinished_outcomes() {
+        let mut draft = mk_draft("实现草案自动补充执行并验证");
+        draft.action_items = vec!["补齐实现".into(), "运行单测".into()];
+        draft.action_items_done = vec![false, false];
+
+        let mk_item = |outcome: Option<Value>| TaskItem {
+            item_id: "ITM-1".into(),
+            task_id: "TSK-1".into(),
+            workspace_id: "WS-1".into(),
+            step_index: 1,
+            name: "step".into(),
+            depends_on: vec![],
+            exec_type: "PROCESS".into(),
+            driver_mode: taskflow_proto::ExecutionDriverMode::AcpAgent,
+            driver_config: None,
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: true,
+            cross_platform: true,
+            status: taskflow_proto::TaskItemStatus::Completed,
+            progress_pct: 100,
+            structured_outcome: outcome,
+            last_error: None,
+            started_at: None,
+            updated_at: String::new(),
+            completed_at: None,
+        };
+
+        let v_empty = run_rules_execution_review(&draft, &mk_item(None));
+        assert!(!v_empty.passed);
+        assert!(v_empty.followup_instruction.is_some());
+
+        let v_gap = run_rules_execution_review(
+            &draft,
+            &mk_item(Some(
+                json!({"response_preview": "仅完成设计，待后续补充实现"}),
+            )),
+        );
+        assert!(!v_gap.passed);
+        assert!(v_gap.summary.contains("未闭环"));
+
+        let v_ok = run_rules_execution_review(
+            &draft,
+            &mk_item(Some(
+                json!({"response_preview": "已清理代码中的 TODO: 注释并运行所有单元测试通过"}),
+            )),
+        );
+        assert!(v_ok.passed);
+        assert!(v_ok.followup_instruction.is_none());
     }
 }

@@ -3392,12 +3392,16 @@ async fn draft_dispatch_handover_triage_settings_and_ingest_tokens() {
             enable_vision_for_images: Some(true),
             acp_agent_profile: Some("agy".into()),
             acp_preferred_node_id: None,
+            auto_review_enabled: Some(true),
+            auto_review_max_followups: Some(2),
         })
         .await
         .unwrap();
     assert_eq!(updated_cfg.mode, DraftTriageMode::LlmApi);
     assert!(updated_cfg.enable_vision_for_images);
     assert_eq!(updated_cfg.llm_timeout_secs, 30);
+    assert!(updated_cfg.auto_review_enabled);
+    assert_eq!(updated_cfg.auto_review_max_followups, 2);
 
     // Ingest token lifecycle & verification.
     let created_tok = repo
@@ -3978,11 +3982,34 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
     )
     .await
     .unwrap();
+    // P1-1: Even when completing the sole item rolls the workspace up to COMPLETED via
+    // recompute_rollup_tx, WORK_TASK drafts must NOT auto-complete; they remain DISPATCHED +
+    // AWAITING_REVIEW until human sign-off or explicit workspace completion.
+    let sole_item_review = repo.get_draft(&d_work.draft_id).await.unwrap();
+    assert_eq!(sole_item_review.status, DraftStatus::Dispatched);
+    assert_eq!(
+        sole_item_review
+            .execution
+            .as_ref()
+            .map(|e| e.summary_state.as_str()),
+        Some("AWAITING_REVIEW")
+    );
+    let counts_review = repo
+        .list_drafts(&DraftListQuery::default())
+        .await
+        .unwrap()
+        .counts;
+    assert_eq!(counts_review.dispatched_awaiting_review, 1);
+
+    // Explicitly completing the workspace (human/operator action) DOES auto-complete dispatched drafts.
+    repo.set_workspace_status(&ws.workspace_id, WorkspaceStatus::Completed, None)
+        .await
+        .unwrap();
     let completed_draft = repo.get_draft(&d_work.draft_id).await.unwrap();
     assert_eq!(completed_draft.status, DraftStatus::Completed);
     assert_eq!(
         completed_draft.completed_by.as_deref(),
-        Some("AUTO_ITEM_COMPLETED")
+        Some("AUTO_WORKSPACE_COMPLETED")
     );
     assert!(
         completed_draft
@@ -3991,6 +4018,206 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
             .unwrap_or("")
             .contains("舍入误差")
     );
+
+    // 2b. WORK_TASK item completing while workspace stays open (sibling unfinished item)
+    //     must NOT auto-complete the draft; it stays DISPATCHED + AWAITING_REVIEW for human sign-off.
+    let d_work_review = repo
+        .create_draft(CreateDraftRecord {
+            draft_id: None,
+            raw_content: "调研缓存一致性方案并输出设计文档".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some("缓存一致性调研".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Todo),
+            tags: vec![],
+            priority: None,
+            initial_locked_fields: None,
+        })
+        .await
+        .unwrap();
+    let item_work_review = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: None,
+                name: "输出设计文档".into(),
+                depends_on: vec![],
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "agent_profile": "agy",
+                    "session_key": "draft-review",
+                    "session_mode": "SINGLE_TURN",
+                    "prompt": "调研缓存一致性",
+                })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    let item_sibling_open = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: None,
+                name: "主对话保持活跃".into(),
+                depends_on: vec![],
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "agent_profile": "agy",
+                    "session_key": "main",
+                    "session_mode": "MULTI_TURN",
+                    "prompt": "keep workspace open",
+                })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    let _ = repo
+        .mark_draft_dispatched(DraftDispatchRecord {
+            draft_id: d_work_review.draft_id.clone(),
+            dispatched_mode: DraftDispatchMode::WorkTask,
+            workspace_id: ws.workspace_id.clone(),
+            task_id: Some(task.task_id.clone()),
+            item_id: Some(item_work_review.item_id.clone()),
+            session_key: Some("draft-review".into()),
+            commit_sha: None,
+            attachment_updates: vec![],
+        })
+        .await
+        .unwrap();
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws.current_epoch,
+            context_revision: 2,
+            instance_token: tok.clone(),
+            git_branch: "ws/ws-life/epoch-1".into(),
+            git_commit_sha: sha1_hex('e'),
+            context_digest_sha256: sha256_hex('f'),
+            trigger_task_id: Some(task.task_id.clone()),
+            trigger_item_id: Some(item_work_review.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("node-1".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            structured_outcome: Some(json!({"response_preview": "已完成设计方案，请审阅确认"})),
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+        },
+    )
+    .await
+    .unwrap();
+    let review_draft = repo.get_draft(&d_work_review.draft_id).await.unwrap();
+    assert_eq!(
+        review_draft.status,
+        DraftStatus::Dispatched,
+        "WORK_TASK item completion while workspace is still open must stay DISPATCHED"
+    );
+    assert_eq!(
+        review_draft
+            .execution
+            .as_ref()
+            .map(|e| e.summary_state.as_str()),
+        Some("AWAITING_REVIEW")
+    );
+    assert!(
+        review_draft
+            .execution
+            .as_ref()
+            .and_then(|e| e.outcome_preview.as_deref())
+            .unwrap_or("")
+            .contains("设计方案")
+    );
+    // P1-1 & P2-2: record_draft_followup enforces expected_item_id CAS and overwrites last_review_note
+    // rather than leaking stale GAPS_FOUND notes into a new MANUAL_FOLLOWUP round.
+    let cas_err = repo
+        .record_draft_followup(
+            &d_work_review.draft_id,
+            Some("ITM-WRONG-EXPECTED"),
+            &task.task_id,
+            "ITM-NEXT",
+            "draft-review-r1",
+            Some("MANUAL_FOLLOWUP"),
+            Some("不会生效"),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(cas_err, TaskFlowError::Conflict(_)));
+    let _ = repo
+        .record_draft_review_result(
+            &d_work_review.draft_id,
+            &item_work_review.item_id,
+            "GAPS_FOUND",
+            Some("上一轮旧遗漏说明"),
+        )
+        .await
+        .unwrap();
+    let fu_updated = repo
+        .record_draft_followup(
+            &d_work_review.draft_id,
+            Some(&item_work_review.item_id),
+            &task.task_id,
+            &item_work_review.item_id,
+            "draft-review-r1",
+            Some("MANUAL_FOLLOWUP"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fu_updated.followup_count, 1);
+    assert_eq!(
+        fu_updated.last_review_status.as_deref(),
+        Some("MANUAL_FOLLOWUP")
+    );
+    assert_eq!(
+        fu_updated.last_review_note, None,
+        "new review status with empty note must not retain stale previous review note"
+    );
+
+    // P2-1: Completing a DISPATCHED draft with no manual summary & default "MANUAL" source
+    // normalizes completed_by -> MANUAL_REVIEW and backfills outcome_preview into resolution_summary.
+    let review_completed = repo
+        .complete_draft(&d_work_review.draft_id, None, "MANUAL")
+        .await
+        .unwrap();
+    assert_eq!(review_completed.status, DraftStatus::Completed);
+    assert_eq!(
+        review_completed.completed_by.as_deref(),
+        Some("MANUAL_REVIEW")
+    );
+    assert!(
+        review_completed
+            .resolution_summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("设计方案"),
+        "expected outcome_preview fallback in resolution_summary, got {:?}",
+        review_completed.resolution_summary
+    );
+    let _ = repo.delete_draft(&d_work_review.draft_id).await.unwrap();
+    repo.delete_task_item(&item_sibling_open.item_id)
+        .await
+        .unwrap();
     // COMPLETED guard: rejects metadata edit, status rollback, attachment upload, and merge; allows resolution_summary
     let comp_meta_err = repo
         .patch_draft(
@@ -4108,7 +4335,7 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
         &ws.workspace_id,
         CommitWorkspaceStateRequest {
             epoch: ws.current_epoch,
-            context_revision: 2,
+            context_revision: 3,
             instance_token: tok.clone(),
             git_branch: "ws/ws-life/epoch-1".into(),
             git_commit_sha: sha1_hex('c'),

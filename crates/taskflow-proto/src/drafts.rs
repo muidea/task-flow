@@ -399,6 +399,14 @@ pub struct DraftEntry {
     #[serde(default)]
     pub reopen_count: u32,
     #[serde(default)]
+    pub followup_count: u32,
+    #[serde(default)]
+    pub last_review_status: Option<String>,
+    #[serde(default)]
+    pub last_review_note: Option<String>,
+    #[serde(default)]
+    pub last_reviewed_at: Option<String>,
+    #[serde(default)]
     pub execution: Option<DraftExecutionSnapshot>,
 
     #[serde(default)]
@@ -413,6 +421,8 @@ pub struct DraftListCounts {
     pub dispatched: u64,
     #[serde(default)]
     pub dispatched_attention: u64,
+    #[serde(default)]
+    pub dispatched_awaiting_review: u64,
     #[serde(default)]
     pub completed: u64,
     pub kept: u64,
@@ -456,6 +466,10 @@ pub struct DraftListQuery {
     pub offset: Option<u32>,
 }
 
+fn default_auto_review_max_followups() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DraftTriageSettings {
     pub mode: DraftTriageMode,
@@ -470,6 +484,10 @@ pub struct DraftTriageSettings {
     pub acp_agent_profile: Option<String>,
     #[serde(default)]
     pub acp_preferred_node_id: Option<String>,
+    #[serde(default)]
+    pub auto_review_enabled: bool,
+    #[serde(default = "default_auto_review_max_followups")]
+    pub auto_review_max_followups: u32,
     pub updated_at: String,
 }
 
@@ -488,6 +506,10 @@ pub struct UpdateDraftTriageSettingsRequest {
     pub acp_agent_profile: Option<String>,
     #[serde(default)]
     pub acp_preferred_node_id: Option<String>,
+    #[serde(default)]
+    pub auto_review_enabled: Option<bool>,
+    #[serde(default)]
+    pub auto_review_max_followups: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -813,6 +835,30 @@ pub struct TriggerDraftResponse {
     pub dispatch_state: String,
     #[serde(default)]
     pub migrated_session_key: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FollowupDraftRequest {
+    #[serde(default)]
+    pub instruction: Option<String>,
+    #[serde(default)]
+    pub include_unchecked_action_items: Option<bool>,
+    #[serde(default)]
+    pub agent_profile: Option<String>,
+    #[serde(default)]
+    pub trigger_immediately: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FollowupDraftResponse {
+    pub draft: DraftEntry,
+    pub workspace_id: String,
+    pub task_id: String,
+    pub created_item_id: String,
+    pub session_key: String,
+    pub followup_round: u32,
+    /// One of `"DISPATCHED"`, `"QUEUED_FOR_NEXT_IDLE"`, `"SCHEDULING"`, `"QUEUED"`.
+    pub dispatch_state: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

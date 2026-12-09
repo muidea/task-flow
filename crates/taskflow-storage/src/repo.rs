@@ -2049,7 +2049,8 @@ impl TaskFlowRepo {
         {
             self.recompute_rollup_tx(&mut tx, workspace_id).await?;
         } else if final_target_status == WorkspaceStatus::Completed {
-            crate::drafts_repo::sync_dispatched_drafts_tx(&mut tx, workspace_id, &now).await?;
+            crate::drafts_repo::sync_dispatched_drafts_tx(&mut tx, workspace_id, &now, true)
+                .await?;
         }
 
         tx.commit().await.map_err(db_err)?;
@@ -2106,7 +2107,8 @@ impl TaskFlowRepo {
             )));
         }
         if status == WorkspaceStatus::Completed {
-            crate::drafts_repo::sync_dispatched_drafts_tx(&mut tx, workspace_id, &now).await?;
+            crate::drafts_repo::sync_dispatched_drafts_tx(&mut tx, workspace_id, &now, true)
+                .await?;
         }
         tx.commit().await.map_err(db_err)?;
         self.get_workspace(workspace_id).await
@@ -2800,26 +2802,67 @@ impl TaskFlowRepo {
             item.progress_pct as i32
         };
 
-        sqlx::query(
-            r#"
-            UPDATE task_items
-            SET status = ?,
-                progress_pct = ?,
-                last_error = ?,
-                completed_at = COALESCE(?, completed_at),
-                updated_at = ?
-            WHERE item_id = ?
-            "#,
-        )
-        .bind(target_status.as_str())
-        .bind(progress_pct)
-        .bind(reason)
-        .bind(&completed_at)
-        .bind(&now)
-        .bind(item_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        let updated_driver_cfg = if matches!(
+            action,
+            TaskItemAction::Start | TaskItemAction::Resume | TaskItemAction::Retry
+        ) && !item.is_auto_dispatch_enabled()
+        {
+            item.driver_config.as_ref().map(|cfg| {
+                let mut cloned = cfg.clone();
+                if let Some(map) = cloned.as_object_mut() {
+                    map.remove("auto_dispatch");
+                }
+                serde_json::to_string(&cloned).unwrap_or_else(|_| "{}".to_string())
+            })
+        } else {
+            None
+        };
+
+        if let Some(cfg_json) = updated_driver_cfg {
+            sqlx::query(
+                r#"
+                UPDATE task_items
+                SET status = ?,
+                    progress_pct = ?,
+                    last_error = ?,
+                    completed_at = COALESCE(?, completed_at),
+                    driver_config_json = ?,
+                    updated_at = ?
+                WHERE item_id = ?
+                "#,
+            )
+            .bind(target_status.as_str())
+            .bind(progress_pct)
+            .bind(reason)
+            .bind(&completed_at)
+            .bind(&cfg_json)
+            .bind(&now)
+            .bind(item_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        } else {
+            sqlx::query(
+                r#"
+                UPDATE task_items
+                SET status = ?,
+                    progress_pct = ?,
+                    last_error = ?,
+                    completed_at = COALESCE(?, completed_at),
+                    updated_at = ?
+                WHERE item_id = ?
+                "#,
+            )
+            .bind(target_status.as_str())
+            .bind(progress_pct)
+            .bind(reason)
+            .bind(&completed_at)
+            .bind(&now)
+            .bind(item_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
 
         self.recompute_rollup_tx(&mut tx, &item.workspace_id)
             .await?;
@@ -3077,6 +3120,69 @@ impl TaskFlowRepo {
         self.recompute_rollup_tx(&mut tx, workspace_id).await?;
         tx.commit().await.map_err(db_err)?;
         Ok(())
+    }
+
+    pub async fn enable_task_item_auto_dispatch(&self, item_id: &str) -> TaskFlowResult<()> {
+        let mut tx = self.begin_write().await?;
+        let item = Self::get_item_tx(&mut tx, item_id).await?;
+        if item.is_auto_dispatch_enabled() {
+            return Ok(());
+        }
+        let Some(mut cfg) = item.driver_config else {
+            return Ok(());
+        };
+        if let Some(map) = cfg.as_object_mut() {
+            map.remove("auto_dispatch");
+        }
+        let now = now_utc_str();
+        let cfg_json = serde_json::to_string(&cfg).unwrap_or_else(|_| "{}".to_string());
+        sqlx::query(
+            "UPDATE task_items SET driver_config_json = ?, updated_at = ? WHERE item_id = ?",
+        )
+        .bind(&cfg_json)
+        .bind(&now)
+        .bind(item_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn next_auto_dispatchable_item(
+        &self,
+        workspace_id: &str,
+    ) -> TaskFlowResult<Option<(WorkTask, TaskItem)>> {
+        let items = self.list_workspace_items(workspace_id).await?;
+        let blocked_or_active = items.iter().any(|it| {
+            matches!(
+                it.status,
+                TaskItemStatus::Running | TaskItemStatus::AwaitingInput | TaskItemStatus::Failed
+            )
+        });
+        if blocked_or_active {
+            return Ok(None);
+        }
+
+        let satisfied: HashSet<&str> = items
+            .iter()
+            .filter(|it| it.status.is_satisfied_dependency())
+            .map(|it| it.item_id.as_str())
+            .collect();
+
+        for item in &items {
+            if matches!(item.status, TaskItemStatus::Pending | TaskItemStatus::Ready)
+                && item.is_auto_dispatch_enabled()
+                && item
+                    .depends_on
+                    .iter()
+                    .all(|dep| satisfied.contains(dep.as_str()))
+            {
+                let task = self.get_work_task(&item.task_id).await?;
+                return Ok(Some((task, item.clone())));
+            }
+        }
+        Ok(None)
     }
 
     pub async fn next_runnable_item(
@@ -3722,7 +3828,7 @@ impl TaskFlowRepo {
             }
         }
 
-        crate::drafts_repo::sync_dispatched_drafts_tx(&mut *tx, workspace_id, &now).await?;
+        crate::drafts_repo::sync_dispatched_drafts_tx(&mut *tx, workspace_id, &now, false).await?;
 
         Ok(())
     }
@@ -3928,8 +4034,8 @@ impl TaskFlowRepo {
                 sqlx::query(
                     r#"
                     UPDATE task_items
-                    SET status = COALESCE(?, status),
-                        progress_pct = COALESCE(?, progress_pct),
+                    SET status = CASE WHEN status = 'SKIPPED' THEN status ELSE COALESCE(?, status) END,
+                        progress_pct = CASE WHEN status = 'SKIPPED' THEN progress_pct ELSE COALESCE(?, progress_pct) END,
                         structured_outcome_json = COALESCE(?, structured_outcome_json),
                         last_error = COALESCE(?, last_error),
                         started_at = COALESCE(started_at, ?),

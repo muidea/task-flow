@@ -149,6 +149,10 @@ struct DraftEntryRow {
     completed_by: Option<String>,
     resolution_summary: Option<String>,
     reopen_count: i64,
+    followup_count: i64,
+    last_review_status: Option<String>,
+    last_review_note: Option<String>,
+    last_reviewed_at: Option<String>,
     created_at: String,
     updated_at: String,
 }
@@ -264,6 +268,10 @@ impl DraftEntryRow {
             completed_by: self.completed_by,
             resolution_summary: self.resolution_summary,
             reopen_count: self.reopen_count.max(0) as u32,
+            followup_count: self.followup_count.max(0) as u32,
+            last_review_status: self.last_review_status,
+            last_review_note: self.last_review_note,
+            last_reviewed_at: self.last_reviewed_at,
             execution: None,
             attachments,
             created_at: self.created_at,
@@ -363,6 +371,8 @@ struct DraftTriageSettingsRow {
     enable_vision_for_images: i64,
     acp_agent_profile: Option<String>,
     acp_preferred_node_id: Option<String>,
+    auto_review_enabled: i64,
+    auto_review_max_followups: i64,
     updated_at: String,
 }
 
@@ -379,6 +389,8 @@ impl DraftTriageSettingsRow {
             enable_vision_for_images: self.enable_vision_for_images != 0,
             acp_agent_profile: self.acp_agent_profile,
             acp_preferred_node_id: self.acp_preferred_node_id,
+            auto_review_enabled: self.auto_review_enabled != 0,
+            auto_review_max_followups: self.auto_review_max_followups.clamp(1, 3) as u32,
             updated_at: self.updated_at,
         })
     }
@@ -435,6 +447,7 @@ const DRAFT_ENTRY_SELECT: &str = r#"
            dispatched_mode, dispatched_workspace_id, dispatched_task_id, dispatched_item_id,
            dispatched_session_key, dispatched_commit_sha, dispatched_at,
            completed_at, completed_by, resolution_summary, reopen_count,
+           followup_count, last_review_status, last_review_note, last_reviewed_at,
            created_at, updated_at
     FROM draft_entries
 "#;
@@ -618,6 +631,7 @@ fn extract_outcome_preview(raw: Option<&str>, max_chars: usize) -> Option<String
 }
 
 struct ExecSummaryInput<'a> {
+    draft_status: DraftStatus,
     workspace_deleted: bool,
     workspace_status: Option<WorkspaceStatus>,
     task_id: Option<&'a str>,
@@ -640,9 +654,16 @@ fn derive_execution_summary_state(inp: &ExecSummaryInput<'_>) -> String {
             TaskItemStatus::AwaitingInput => "AWAITING_INPUT",
             TaskItemStatus::Running => "RUNNING",
             TaskItemStatus::SessionIdle => "AWAITING_REVIEW",
+            TaskItemStatus::Completed => {
+                if inp.draft_status == DraftStatus::Completed {
+                    "COMPLETED"
+                } else {
+                    "AWAITING_REVIEW"
+                }
+            }
             TaskItemStatus::Failed => "FAILED",
             TaskItemStatus::Paused => "PAUSED",
-            TaskItemStatus::Completed | TaskItemStatus::Skipped => "COMPLETED",
+            TaskItemStatus::Skipped => "COMPLETED",
             TaskItemStatus::Pending | TaskItemStatus::Ready => {
                 if inp.workspace_status == Some(WorkspaceStatus::Paused) {
                     "PAUSED"
@@ -659,7 +680,13 @@ fn derive_execution_summary_state(inp: &ExecSummaryInput<'_>) -> String {
             TaskStatus::InProgress => "RUNNING",
             TaskStatus::Failed => "FAILED",
             TaskStatus::Paused => "PAUSED",
-            TaskStatus::Completed => "COMPLETED",
+            TaskStatus::Completed => {
+                if inp.draft_status == DraftStatus::Completed {
+                    "COMPLETED"
+                } else {
+                    "AWAITING_REVIEW"
+                }
+            }
             TaskStatus::Pending => {
                 if inp.workspace_status == Some(WorkspaceStatus::Paused) {
                     "PAUSED"
@@ -710,7 +737,6 @@ struct DispatchedSyncRow {
     draft_id: String,
     dispatched_mode: Option<String>,
     ws_status: Option<String>,
-    task_status: Option<String>,
     item_status: Option<String>,
     structured_outcome_json: Option<String>,
 }
@@ -721,6 +747,7 @@ struct CompleteDraftLookupRow {
     completed_at: Option<String>,
     completed_by: Option<String>,
     resolution_summary: Option<String>,
+    dispatched_item_id: Option<String>,
 }
 
 #[derive(FromRow)]
@@ -888,6 +915,7 @@ async fn enrich_draft_executions_conn(
             };
 
         let summary_state = derive_execution_summary_state(&ExecSummaryInput {
+            draft_status: e.status,
             workspace_deleted,
             workspace_status,
             task_id: e.dispatched_task_id.as_deref().filter(|s| !s.is_empty()),
@@ -921,7 +949,9 @@ async fn enrich_draft_executions_conn(
     Ok(())
 }
 
-async fn compute_dispatched_attention_conn(conn: &mut SqliteConnection) -> TaskFlowResult<u64> {
+async fn compute_dispatched_attention_conn(
+    conn: &mut SqliteConnection,
+) -> TaskFlowResult<(u64, u64)> {
     let rows: Vec<DispatchedAttentionRow> = sqlx::query_as(
         r#"
         SELECT d.dispatched_workspace_id, d.dispatched_task_id, d.dispatched_item_id,
@@ -938,6 +968,7 @@ async fn compute_dispatched_attention_conn(conn: &mut SqliteConnection) -> TaskF
     .map_err(db_err)?;
 
     let mut attention = 0u64;
+    let mut awaiting_review = 0u64;
     for r in rows {
         if r.dispatched_workspace_id
             .as_deref()
@@ -955,6 +986,7 @@ async fn compute_dispatched_attention_conn(conn: &mut SqliteConnection) -> TaskF
         let item_deleted = item_id_ref.is_some() && item_status.is_none();
 
         let state = derive_execution_summary_state(&ExecSummaryInput {
+            draft_status: DraftStatus::Dispatched,
             workspace_deleted: ws_deleted,
             workspace_status: ws_status,
             task_id: task_id_ref,
@@ -966,26 +998,35 @@ async fn compute_dispatched_attention_conn(conn: &mut SqliteConnection) -> TaskF
         });
         if is_attention_summary_state(&state) {
             attention += 1;
+        } else if state == "AWAITING_REVIEW" {
+            awaiting_review += 1;
         }
     }
-    Ok(attention)
+    Ok((attention, awaiting_review))
 }
 
-/// Atomically advance `DISPATCHED` drafts targeting `workspace_id` into `COMPLETED`
-/// when their linked execution target (task item / work task / workspace) reaches terminal completion.
+/// Atomically advance `DISPATCHED` drafts targeting `workspace_id` into `COMPLETED`.
+///
+/// Under Scheme B:
+/// - `TaskItemStatus::Completed` and implicit workspace completion rolled up by
+///   `recompute_rollup_tx` (`workspace_explicitly_completed = false`) leave `WORK_TASK` and
+///   `ACP_TURN` drafts in `DISPATCHED` + `AWAITING_REVIEW` for human verification.
+/// - Only explicit item skip (`AUTO_ITEM_SKIPPED`), explicit workspace completion
+///   (`workspace_explicitly_completed = true` -> `AUTO_WORKSPACE_COMPLETED`), or workspace
+///   completion for item-less `NEW_WORKSPACE_PREFILL` drafts auto-completes dispatched drafts.
 pub(crate) async fn sync_dispatched_drafts_tx(
     conn: &mut SqliteConnection,
     workspace_id: &str,
     now: &str,
+    workspace_explicitly_completed: bool,
 ) -> TaskFlowResult<u64> {
     let rows: Vec<DispatchedSyncRow> = sqlx::query_as(
         r#"
         SELECT d.draft_id, d.dispatched_mode,
-               w.status AS ws_status, t.status AS task_status,
+               w.status AS ws_status,
                i.status AS item_status, i.structured_outcome_json
         FROM draft_entries d
         LEFT JOIN workspaces w ON w.workspace_id = d.dispatched_workspace_id
-        LEFT JOIN work_tasks t ON t.task_id = d.dispatched_task_id
         LEFT JOIN task_items i ON i.item_id = d.dispatched_item_id
         WHERE d.status = 'DISPATCHED' AND d.dispatched_workspace_id = ?
         "#,
@@ -1007,14 +1048,15 @@ pub(crate) async fn sync_dispatched_drafts_tx(
             .and_then(DraftDispatchMode::parse)
             .unwrap_or(DraftDispatchMode::WorkTask);
         let ws_status = r.ws_status.as_deref().and_then(WorkspaceStatus::parse);
-        let task_status = r.task_status.as_deref().and_then(TaskStatus::parse);
         let item_status = r.item_status.as_deref().and_then(TaskItemStatus::parse);
 
         let completed_by: Option<&'static str> = match mode {
-            DraftDispatchMode::AcpTurn => {
-                if item_status == Some(TaskItemStatus::Completed) {
-                    Some("AUTO_ITEM_COMPLETED")
-                } else if ws_status == Some(WorkspaceStatus::Completed) {
+            DraftDispatchMode::AcpTurn | DraftDispatchMode::WorkTask => {
+                if item_status == Some(TaskItemStatus::Skipped) {
+                    Some("AUTO_ITEM_SKIPPED")
+                } else if workspace_explicitly_completed
+                    && ws_status == Some(WorkspaceStatus::Completed)
+                {
                     Some("AUTO_WORKSPACE_COMPLETED")
                 } else {
                     None
@@ -1022,19 +1064,6 @@ pub(crate) async fn sync_dispatched_drafts_tx(
             }
             DraftDispatchMode::NewWorkspacePrefill => {
                 if ws_status == Some(WorkspaceStatus::Completed) {
-                    Some("AUTO_WORKSPACE_COMPLETED")
-                } else {
-                    None
-                }
-            }
-            DraftDispatchMode::WorkTask => {
-                if item_status == Some(TaskItemStatus::Completed) {
-                    Some("AUTO_ITEM_COMPLETED")
-                } else if item_status == Some(TaskItemStatus::Skipped) {
-                    Some("AUTO_ITEM_SKIPPED")
-                } else if task_status == Some(TaskStatus::Completed) {
-                    Some("AUTO_TASK_COMPLETED")
-                } else if ws_status == Some(WorkspaceStatus::Completed) {
                     Some("AUTO_WORKSPACE_COMPLETED")
                 } else {
                     None
@@ -1110,10 +1139,10 @@ async fn compute_draft_counts_conn(conn: &mut SqliteConnection) -> TaskFlowResul
     .map_err(db_err)?;
 
     let dispatched = row.1.max(0) as u64;
-    let dispatched_attention = if dispatched > 0 {
+    let (dispatched_attention, dispatched_awaiting_review) = if dispatched > 0 {
         compute_dispatched_attention_conn(conn).await?
     } else {
-        0
+        (0, 0)
     };
     let completed = row.2.max(0) as u64;
     let kept = row.3.max(0) as u64;
@@ -1124,6 +1153,7 @@ async fn compute_draft_counts_conn(conn: &mut SqliteConnection) -> TaskFlowResul
         pending: row.0.max(0) as u64,
         dispatched,
         dispatched_attention,
+        dispatched_awaiting_review,
         completed,
         kept,
         merged,
@@ -2572,6 +2602,10 @@ impl TaskFlowRepo {
                 completed_at = NULL,
                 completed_by = NULL,
                 resolution_summary = NULL,
+                followup_count = 0,
+                last_review_status = NULL,
+                last_review_note = NULL,
+                last_reviewed_at = NULL,
                 updated_at = ?
             WHERE draft_id = ? AND status NOT IN ('DISPATCHED', 'MERGED', 'COMPLETED')
             "#,
@@ -2701,12 +2735,159 @@ impl TaskFlowRepo {
         Ok(rows.into_iter().collect())
     }
 
+    pub async fn find_dispatched_draft_by_item(
+        &self,
+        workspace_id: &str,
+        item_id: &str,
+    ) -> TaskFlowResult<Option<DraftEntry>> {
+        let mut tx = self.begin_read().await?;
+        let row: Option<DraftEntryRow> = sqlx::query_as(&format!(
+            "{DRAFT_ENTRY_SELECT} WHERE status = 'DISPATCHED' AND dispatched_workspace_id = ? AND dispatched_item_id = ? LIMIT 1"
+        ))
+        .bind(workspace_id)
+        .bind(item_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let mut att_map =
+            fetch_attachments_map_conn(&mut tx, std::slice::from_ref(&r.draft_id)).await?;
+        let atts = att_map.remove(&r.draft_id).unwrap_or_default();
+        let mut entry = r.into_model(atts)?;
+        enrich_draft_executions_conn(&mut tx, std::slice::from_mut(&mut entry)).await?;
+        Ok(Some(entry))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_draft_followup(
+        &self,
+        draft_id: &str,
+        expected_item_id: Option<&str>,
+        task_id: &str,
+        new_item_id: &str,
+        new_session_key: &str,
+        review_status: Option<&str>,
+        review_note: Option<&str>,
+    ) -> TaskFlowResult<DraftEntry> {
+        let mut tx = self.begin_write().await?;
+        let now = now_utc_str();
+        let clean_note = review_note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(s, 1000));
+        let clean_status = review_status.map(str::trim).filter(|s| !s.is_empty());
+        let expected = expected_item_id.map(str::trim).filter(|s| !s.is_empty());
+
+        let res = if let Some(status_val) = clean_status {
+            sqlx::query(
+                r#"
+                UPDATE draft_entries
+                SET dispatched_task_id = ?,
+                    dispatched_item_id = ?,
+                    dispatched_session_key = ?,
+                    followup_count = followup_count + 1,
+                    last_review_status = ?,
+                    last_review_note = ?,
+                    last_reviewed_at = ?,
+                    updated_at = ?
+                WHERE draft_id = ?
+                  AND status = 'DISPATCHED'
+                  AND (? IS NULL OR dispatched_item_id = ?)
+                "#,
+            )
+            .bind(task_id)
+            .bind(new_item_id)
+            .bind(new_session_key)
+            .bind(status_val)
+            .bind(&clean_note)
+            .bind(&now)
+            .bind(&now)
+            .bind(draft_id)
+            .bind(expected)
+            .bind(expected)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?
+        } else {
+            sqlx::query(
+                r#"
+                UPDATE draft_entries
+                SET dispatched_task_id = ?,
+                    dispatched_item_id = ?,
+                    dispatched_session_key = ?,
+                    followup_count = followup_count + 1,
+                    updated_at = ?
+                WHERE draft_id = ?
+                  AND status = 'DISPATCHED'
+                  AND (? IS NULL OR dispatched_item_id = ?)
+                "#,
+            )
+            .bind(task_id)
+            .bind(new_item_id)
+            .bind(new_session_key)
+            .bind(&now)
+            .bind(draft_id)
+            .bind(expected)
+            .bind(expected)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?
+        };
+        if res.rows_affected() == 0 {
+            return Err(TaskFlowError::Conflict(format!(
+                "draft '{draft_id}' changed status or linked item concurrently during follow-up"
+            )));
+        }
+        let updated = get_draft_conn(&mut tx, draft_id).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(updated)
+    }
+
+    pub async fn record_draft_review_result(
+        &self,
+        draft_id: &str,
+        expected_item_id: &str,
+        review_status: &str,
+        review_note: Option<&str>,
+    ) -> TaskFlowResult<bool> {
+        let mut tx = self.begin_write().await?;
+        let now = now_utc_str();
+        let clean_note = review_note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(s, 1000));
+        let res = sqlx::query(
+            r#"
+            UPDATE draft_entries
+            SET last_review_status = ?,
+                last_review_note = ?,
+                last_reviewed_at = ?,
+                updated_at = ?
+            WHERE draft_id = ? AND status = 'DISPATCHED' AND dispatched_item_id = ?
+            "#,
+        )
+        .bind(review_status.trim())
+        .bind(&clean_note)
+        .bind(&now)
+        .bind(&now)
+        .bind(draft_id)
+        .bind(expected_item_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(res.rows_affected() == 1)
+    }
+
     pub async fn get_draft_triage_settings(&self) -> TaskFlowResult<DraftTriageSettings> {
         let mut tx = self.begin_read().await?;
         let row: Option<DraftTriageSettingsRow> = sqlx::query_as(
             r#"
             SELECT mode, llm_endpoint_resource_id, llm_model_override, llm_timeout_secs,
-                   enable_vision_for_images, acp_agent_profile, acp_preferred_node_id, updated_at
+                   enable_vision_for_images, acp_agent_profile, acp_preferred_node_id,
+                   auto_review_enabled, auto_review_max_followups, updated_at
             FROM draft_triage_settings
             WHERE singleton_id = 1
             "#,
@@ -2724,6 +2905,8 @@ impl TaskFlowRepo {
                 enable_vision_for_images: false,
                 acp_agent_profile: None,
                 acp_preferred_node_id: None,
+                auto_review_enabled: false,
+                auto_review_max_followups: 1,
                 updated_at: now_utc_str(),
             }),
         }
@@ -2737,7 +2920,8 @@ impl TaskFlowRepo {
         let cur_row: Option<DraftTriageSettingsRow> = sqlx::query_as(
             r#"
             SELECT mode, llm_endpoint_resource_id, llm_model_override, llm_timeout_secs,
-                   enable_vision_for_images, acp_agent_profile, acp_preferred_node_id, updated_at
+                   enable_vision_for_images, acp_agent_profile, acp_preferred_node_id,
+                   auto_review_enabled, auto_review_max_followups, updated_at
             FROM draft_triage_settings
             WHERE singleton_id = 1
             "#,
@@ -2745,24 +2929,34 @@ impl TaskFlowRepo {
         .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?;
-        let (cur_timeout, cur_vision) = match cur_row {
+        let (cur_timeout, cur_vision, cur_auto_review, cur_max_followups) = match cur_row {
             Some(r) => {
                 let m = r.into_model()?;
-                (m.llm_timeout_secs, m.enable_vision_for_images)
+                (
+                    m.llm_timeout_secs,
+                    m.enable_vision_for_images,
+                    m.auto_review_enabled,
+                    m.auto_review_max_followups,
+                )
             }
-            None => (25, false),
+            None => (25, false, false, 1),
         };
         let now = now_utc_str();
         let timeout = req.llm_timeout_secs.unwrap_or(cur_timeout).clamp(5, 180) as i64;
         let vision = req.enable_vision_for_images.unwrap_or(cur_vision);
+        let auto_review = req.auto_review_enabled.unwrap_or(cur_auto_review);
+        let max_followups = req
+            .auto_review_max_followups
+            .unwrap_or(cur_max_followups)
+            .clamp(1, 3) as i64;
 
         sqlx::query(
             r#"
             INSERT INTO draft_triage_settings (
                 singleton_id, mode, llm_endpoint_resource_id, llm_model_override,
                 llm_timeout_secs, enable_vision_for_images, acp_agent_profile,
-                acp_preferred_node_id, updated_at
-            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
+                acp_preferred_node_id, auto_review_enabled, auto_review_max_followups, updated_at
+            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(singleton_id) DO UPDATE SET
                 mode = excluded.mode,
                 llm_endpoint_resource_id = excluded.llm_endpoint_resource_id,
@@ -2771,6 +2965,8 @@ impl TaskFlowRepo {
                 enable_vision_for_images = excluded.enable_vision_for_images,
                 acp_agent_profile = excluded.acp_agent_profile,
                 acp_preferred_node_id = excluded.acp_preferred_node_id,
+                auto_review_enabled = excluded.auto_review_enabled,
+                auto_review_max_followups = excluded.auto_review_max_followups,
                 updated_at = excluded.updated_at
             "#,
         )
@@ -2781,6 +2977,8 @@ impl TaskFlowRepo {
         .bind(if vision { 1 } else { 0 })
         .bind(normalize_opt_str(req.acp_agent_profile))
         .bind(normalize_opt_str(req.acp_preferred_node_id))
+        .bind(if auto_review { 1 } else { 0 })
+        .bind(max_followups)
         .bind(&now)
         .execute(&mut *tx)
         .await
@@ -2789,7 +2987,8 @@ impl TaskFlowRepo {
         let saved: DraftTriageSettingsRow = sqlx::query_as(
             r#"
             SELECT mode, llm_endpoint_resource_id, llm_model_override, llm_timeout_secs,
-                   enable_vision_for_images, acp_agent_profile, acp_preferred_node_id, updated_at
+                   enable_vision_for_images, acp_agent_profile, acp_preferred_node_id,
+                   auto_review_enabled, auto_review_max_followups, updated_at
             FROM draft_triage_settings
             WHERE singleton_id = 1
             "#,
@@ -3057,7 +3256,7 @@ impl TaskFlowRepo {
     ) -> TaskFlowResult<DraftEntry> {
         let mut tx = self.begin_write().await?;
         let row: Option<CompleteDraftLookupRow> = sqlx::query_as(
-            "SELECT status, completed_at, completed_by, resolution_summary FROM draft_entries WHERE draft_id = ?",
+            "SELECT status, completed_at, completed_by, resolution_summary, dispatched_item_id FROM draft_entries WHERE draft_id = ?",
         )
         .bind(draft_id)
         .fetch_optional(&mut *tx)
@@ -3068,6 +3267,7 @@ impl TaskFlowRepo {
             completed_at: cur_completed_at,
             completed_by: cur_completed_by,
             resolution_summary: cur_summary,
+            dispatched_item_id,
         }) = row
         else {
             return Err(TaskFlowError::NotFound(format!(
@@ -3085,13 +3285,29 @@ impl TaskFlowRepo {
             )));
         }
         let now = now_utc_str();
-        let next_summary = normalize_opt_str(resolution_summary)
+        let mut next_summary = normalize_opt_str(resolution_summary)
             .map(|s| truncate_chars(&s, 2000))
             .or(cur_summary);
+        if next_summary.is_none()
+            && let Some(ref iid) = dispatched_item_id
+            && !iid.trim().is_empty()
+        {
+            let outcome_row: Option<(Option<String>,)> =
+                sqlx::query_as("SELECT structured_outcome_json FROM task_items WHERE item_id = ?")
+                    .bind(iid)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+            if let Some((Some(outcome_json),)) = outcome_row {
+                next_summary = extract_outcome_preview(Some(&outcome_json), 600);
+            }
+        }
         let next_completed_at = cur_completed_at.unwrap_or_else(|| now.clone());
         let next_completed_by = cur_completed_by.unwrap_or_else(|| {
             let trimmed = completed_by.trim();
-            if trimmed.is_empty() {
+            if status == DraftStatus::Dispatched && (trimmed.is_empty() || trimmed == "MANUAL") {
+                "MANUAL_REVIEW".to_string()
+            } else if trimmed.is_empty() {
                 "MANUAL".to_string()
             } else {
                 trimmed.to_string()

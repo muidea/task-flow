@@ -2221,6 +2221,23 @@
     </div>
   </div>
 
+  <div id="draft-followup-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-[56]">
+    <div class="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-lg overflow-hidden text-xs">
+      <div class="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between shrink-0">
+        <div>
+          <h3 class="text-sm font-bold text-slate-900">补充执行（原位续跑遗漏项）</h3>
+          <p id="df-subtitle" class="text-[11px] text-slate-500 mt-0.5">在原工作区与原任务下追加新一轮执行，自动承接未完成行动项与补充说明</p>
+        </div>
+        <button type="button" data-close-modal="draft-followup-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">关闭</button>
+      </div>
+      <div id="draft-followup-body" class="p-5 space-y-3"></div>
+      <div class="px-5 py-3 border-t border-slate-200 bg-slate-50 flex justify-end gap-2 shrink-0">
+        <button type="button" data-close-modal="draft-followup-modal" class="px-3.5 py-1.5 rounded-lg border border-slate-200 bg-white">取消</button>
+        <button id="draft-followup-confirm-btn" type="button" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">确认发起补充执行 ▶</button>
+      </div>
+    </div>
+  </div>
+
   <div id="draft-cleanup-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-[56]">
     <div class="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden text-xs">
       <div class="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3 shrink-0">

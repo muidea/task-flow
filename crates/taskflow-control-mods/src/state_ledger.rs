@@ -17,9 +17,10 @@ use std::{
 };
 use taskflow_proto::{
     ActivateWorkspaceRequest, ActivateWorkspaceResponse, AgentWorkspaceActionRequest, CommitReason,
-    ExecuteWorkspaceItemRequest, GitRepoSource, MigrateWorkspaceRequest, MigrationMode,
-    NodeHealthStatus, SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, TaskFlowError,
-    TaskItemAction, TaskStatus, UpdateRole, WorkspaceAction, WorkspaceRuntimeSpec, WorkspaceStatus,
+    DraftDispatchMode, DraftStatus, ExecuteWorkspaceItemRequest, GitRepoSource,
+    MigrateWorkspaceRequest, MigrationMode, NodeHealthStatus, SyncWorkspaceFilesRequest,
+    SyncWorkspaceFilesResponse, TaskFlowError, TaskItemAction, TaskItemStatus, TaskStatus,
+    UpdateRole, WorkspaceAction, WorkspaceRuntimeSpec, WorkspaceStatus,
     topics::{
         CONTROL_ITEMS_ACTION, CONTROL_PROPOSALS_SUBMIT, CONTROL_WORKSPACES_ACTION,
         CONTROL_WORKSPACES_HANDOVER, CONTROL_WORKSPACES_REPORT, CONTROL_WORKSPACES_STATE_COMMIT,
@@ -989,6 +990,31 @@ impl SerialHandler for StateLedgerHandler {
                             Ok(())
                         });
                     }
+                    if msg.req.item_status == Some(TaskItemStatus::Completed)
+                        && let Some(completed_item_id) = msg.req.trigger_item_id.clone()
+                    {
+                        let repo_handle = self.repo_handle.clone();
+                        let git_handle = self.git_handle.clone();
+                        let deferred_dispatches = self.deferred_dispatches.clone();
+                        let http = self.http.clone();
+                        let cluster_token = self.config.cluster_token.clone();
+                        let advertise_url = self.config.control_advertise_url.clone();
+                        let ws_id = msg.workspace_id.clone();
+                        let _ = self.tasks.spawn(move |_cancel| async move {
+                            maybe_auto_review_and_followup_draft(
+                                &repo_handle,
+                                git_handle.as_ref(),
+                                &deferred_dispatches,
+                                &http,
+                                &cluster_token,
+                                advertise_url.as_deref(),
+                                &ws_id,
+                                &completed_item_id,
+                            )
+                            .await;
+                            Ok(())
+                        });
+                    }
                 }
                 reply_result(res)
             }
@@ -1361,13 +1387,28 @@ async fn dispatch_next_runnable_item_inner(
         &node.node.endpoint,
     )
     .await;
-    let Ok(Some((task, item))) = lease
-        .next_runnable_item_preferring(workspace_id, preferred_item_id)
-        .await
-    else {
+    let next_candidate = if preferred_item_id.is_some() {
+        lease
+            .next_runnable_item_preferring(workspace_id, preferred_item_id)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        lease
+            .next_auto_dispatchable_item(workspace_id)
+            .await
+            .ok()
+            .flatten()
+    };
+    let Some((task, item)) = next_candidate else {
         return Ok(DispatchAttempt::IdleOrSkipped);
     };
     if only_preferred && preferred_item_id.is_some_and(|pref_id| item.item_id.as_str() != pref_id) {
+        return Ok(DispatchAttempt::IdleOrSkipped);
+    }
+    if preferred_item_id.is_some_and(|pref_id| item.item_id.as_str() != pref_id)
+        && !item.is_auto_dispatch_enabled()
+    {
         return Ok(DispatchAttempt::IdleOrSkipped);
     }
     let ep = node.node.endpoint.trim_end_matches('/').to_string();
@@ -1638,4 +1679,160 @@ async fn send_ok(builder: reqwest::RequestBuilder, url: &str) -> Result<(), Stri
         return Err(format!("{url} returned {st}: {body}"));
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn maybe_auto_review_and_followup_draft(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    deferred_dispatches: &DeferredDispatchMap,
+    http: &reqwest::Client,
+    cluster_token: &str,
+    control_advertise_url: Option<&str>,
+    workspace_id: &str,
+    completed_item_id: &str,
+) {
+    let Ok(lease) = repo_handle.acquire() else {
+        return;
+    };
+    let Ok(Some(draft)) = lease
+        .find_dispatched_draft_by_item(workspace_id, completed_item_id)
+        .await
+    else {
+        return;
+    };
+    if draft.status != DraftStatus::Dispatched
+        || draft.dispatched_mode != Some(DraftDispatchMode::WorkTask)
+    {
+        return;
+    }
+    let Ok(settings) = lease.get_draft_triage_settings().await else {
+        return;
+    };
+    if !settings.auto_review_enabled {
+        return;
+    }
+    let Ok(completed_item) = lease.get_task_item(completed_item_id).await else {
+        return;
+    };
+    if completed_item.status != TaskItemStatus::Completed {
+        return;
+    }
+
+    let verdict = crate::draft_triage::review_completed_draft_execution(
+        &lease,
+        &draft,
+        &completed_item,
+        &settings,
+    )
+    .await;
+
+    if verdict.passed {
+        let _ = lease
+            .record_draft_review_result(
+                &draft.draft_id,
+                completed_item_id,
+                "PASSED",
+                Some(&verdict.summary),
+            )
+            .await;
+        return;
+    }
+
+    let max_rounds = settings.auto_review_max_followups.clamp(1, 3);
+    if draft.followup_count >= max_rounds {
+        let note = format!(
+            "已达自动补充上限（{} 轮），仍检测到可能遗漏：{}",
+            max_rounds, verdict.summary
+        );
+        let _ = lease
+            .record_draft_review_result(
+                &draft.draft_id,
+                completed_item_id,
+                "GAPS_FOUND",
+                Some(&note),
+            )
+            .await;
+        return;
+    }
+
+    // Re-verify the draft is still pointing at the exact same completed item before creating a
+    // follow-up, avoiding races with concurrent manual acceptance, reopen, or manual follow-up.
+    let Ok(latest_draft) = lease.get_draft(&draft.draft_id).await else {
+        return;
+    };
+    if latest_draft.status != DraftStatus::Dispatched
+        || latest_draft.dispatched_item_id.as_deref() != Some(completed_item_id)
+    {
+        return;
+    }
+
+    let note = format!("[{}] {}", verdict.provider, verdict.summary);
+    match crate::draft_http::create_draft_followup_item(
+        &lease,
+        crate::draft_http::DraftFollowupParams {
+            draft_id: &draft.draft_id,
+            expected_item_id: Some(completed_item_id),
+            instruction: verdict.followup_instruction.as_deref(),
+            include_unchecked_action_items: true,
+            agent_profile_override: None,
+            trigger_immediately: true,
+            review_status: Some("AUTO_FOLLOWUP_TRIGGERED"),
+            review_note: Some(&note),
+        },
+    )
+    .await
+    {
+        Ok(created) => {
+            tracing::info!(
+                draft_id = %draft.draft_id,
+                workspace_id = %workspace_id,
+                new_item_id = %created.item_id,
+                followup_round = created.followup_round,
+                provider = %verdict.provider,
+                "auto-review detected execution gaps; triggered follow-up execution"
+            );
+            let dispatch_res = dispatch_next_runnable_item_inner(
+                repo_handle,
+                git_handle,
+                http,
+                cluster_token,
+                control_advertise_url,
+                workspace_id,
+                Some(&created.item_id),
+                false,
+            )
+            .await;
+            if matches!(
+                dispatch_res,
+                Ok(DispatchAttempt::Busy) | Err(TaskFlowError::Conflict(_))
+            ) {
+                enqueue_deferred_dispatch_map(
+                    deferred_dispatches,
+                    workspace_id,
+                    created.item_id,
+                    false,
+                );
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                draft_id = %draft.draft_id,
+                workspace_id = %workspace_id,
+                error = %err,
+                "auto-review failed to create follow-up execution item"
+            );
+            let _ = lease
+                .record_draft_review_result(
+                    &draft.draft_id,
+                    completed_item_id,
+                    "GAPS_FOUND",
+                    Some(&format!(
+                        "自动补充创建失败（{err}）；核验结论：{}",
+                        verdict.summary
+                    )),
+                )
+                .await;
+        }
+    }
 }

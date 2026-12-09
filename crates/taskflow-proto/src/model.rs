@@ -786,6 +786,17 @@ pub struct TaskItem {
 }
 
 impl TaskItem {
+    /// Whether this item is eligible for automatic background recovery dispatch when its
+    /// hosting workspace is `IDLE`. Defaults to `true` unless `driver_config.auto_dispatch`
+    /// is explicitly set to `false` (e.g. a draft queued with `trigger_immediately = false`).
+    pub fn is_auto_dispatch_enabled(&self) -> bool {
+        self.driver_config
+            .as_ref()
+            .and_then(|v| v.get("auto_dispatch"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    }
+
     /// Parse `driver_config` into an `AcpDriverConfig` when `driver_mode == AcpAgent`.
     pub fn acp_driver_config(&self) -> Option<AcpDriverConfig> {
         if self.driver_mode != ExecutionDriverMode::AcpAgent {

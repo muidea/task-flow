@@ -30,7 +30,7 @@ const STATUS_META = {
 const EXEC_STATE_META = {
   RUNNING: { label: '运行中', cls: 'bg-teal-50 text-teal-700 border-teal-200', dot: 'bg-teal-500 animate-pulse' },
   AWAITING_INPUT: { label: '待人工审批', cls: 'bg-violet-50 text-violet-700 border-violet-300', dot: 'bg-violet-600 animate-pulse' },
-  AWAITING_REVIEW: { label: 'ACP 已回复 · 待验收', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200', dot: 'bg-indigo-500' },
+  AWAITING_REVIEW: { label: '已执行 · 待验收', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200', dot: 'bg-indigo-500' },
   FAILED: { label: '执行失败', cls: 'bg-rose-50 text-rose-700 border-rose-200', dot: 'bg-rose-500' },
   PAUSED: { label: '已暂停', cls: 'bg-amber-50 text-amber-700 border-amber-200', dot: 'bg-amber-500' },
   QUEUED: { label: '排队等待', cls: 'bg-slate-100 text-slate-700 border-slate-200', dot: 'bg-slate-400' },
@@ -45,6 +45,13 @@ const COMPLETED_BY_LABELS = {
   AUTO_WORKSPACE_COMPLETED: '自动完成 · 工作区完成',
   MANUAL_REVIEW: '人工验收完成',
   MANUAL: '手动标为完成',
+};
+
+const REVIEW_STATUS_META = {
+  PASSED: { label: '自动核验通过', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+  GAPS_FOUND: { label: '核验发现遗漏', cls: 'bg-amber-50 text-amber-800 border-amber-300' },
+  AUTO_FOLLOWUP_TRIGGERED: { label: '已自动补充执行', cls: 'bg-sky-50 text-sky-700 border-sky-200' },
+  MANUAL_FOLLOWUP: { label: '已发起补充执行', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
 };
 
 const SOURCE_LABELS = {
@@ -118,6 +125,7 @@ export function initDraftsModule(ctx) {
       pending: 0,
       dispatched: 0,
       dispatched_attention: 0,
+      dispatched_awaiting_review: 0,
       completed: 0,
       kept: 0,
       merged: 0,
@@ -134,6 +142,7 @@ export function initDraftsModule(ctx) {
     dispatchDraft: null,
     dispatchTasks: [],
     completeDraft: null,
+    followupDraft: null,
     cleanupTab: 'manual',
     cleanupForm: {
       statuses: ['COMPLETED', 'MERGED', 'ARCHIVED'],
@@ -174,6 +183,8 @@ export function initDraftsModule(ctx) {
       ds.mergeTargetIds = [];
     } else if (id === 'draft-complete-modal') {
       ds.completeDraft = null;
+    } else if (id === 'draft-followup-modal') {
+      ds.followupDraft = null;
     } else if (id === 'draft-cleanup-modal') {
       clearTimeout(ds.cleanupPreviewTimer);
       ds.cleanupArmed = false;
@@ -298,6 +309,13 @@ export function initDraftsModule(ctx) {
     }
   }
 
+  function resolveExecStateLabel(ex, summaryState) {
+    if (summaryState === 'AWAITING_REVIEW') {
+      return ex?.item_status === 'SESSION_IDLE' ? 'ACP 已回复 · 待验收' : '任务已执行 · 待验收';
+    }
+    return (EXEC_STATE_META[summaryState] || EXEC_STATE_META.QUEUED).label;
+  }
+
   function renderDispatchedFooter(d, wsList) {
     const ex = d.execution || {};
     const wsName =
@@ -334,12 +352,17 @@ export function initDraftsModule(ctx) {
         </div>
       `;
     } else if (summaryState === 'AWAITING_REVIEW' && ex.outcome_preview) {
-      detailLine = `<div class="w-full mt-1 px-2.5 py-1.5 rounded-lg bg-white/90 border border-indigo-200 text-slate-700 text-[11px] line-clamp-2"><span class="font-semibold text-indigo-700">最新回复：</span>${esc(ex.outcome_preview)}</div>`;
+      const previewPrefix = ex.item_status === 'SESSION_IDLE' ? '最新回复：' : '执行摘要：';
+      detailLine = `<div class="w-full mt-1 px-2.5 py-1.5 rounded-lg bg-white/90 border border-indigo-200 text-slate-700 text-[11px] line-clamp-2"><span class="font-semibold text-indigo-700">${previewPrefix}</span>${esc(ex.outcome_preview)}</div>`;
     } else if (summaryState === 'FAILED' && ex.last_error) {
       detailLine = `<div class="w-full mt-1 px-2.5 py-1.5 rounded-lg bg-white/90 border border-rose-200 text-rose-800 text-[11px] line-clamp-2"><span class="font-semibold">失败原因：</span>${esc(ex.last_error)}</div>`;
     } else if (summaryState === 'TARGET_DELETED') {
       detailLine = `<div class="w-full mt-1 text-[11px] text-amber-800">原关联的工作区或任务已被删除，可退回待处理重新分派，或直接归档清理。</div>`;
     }
+    const reviewNoteLine =
+      d.last_review_note && (summaryState === 'AWAITING_REVIEW' || d.last_review_status === 'GAPS_FOUND' || d.last_review_status === 'AUTO_FOLLOWUP_TRIGGERED')
+        ? `<div class="w-full mt-1 px-2.5 py-1 rounded-lg ${d.last_review_status === 'GAPS_FOUND' ? 'bg-amber-50 border border-amber-200 text-amber-900' : 'bg-white/80 border border-slate-200 text-slate-600'} text-[11px] line-clamp-2"><span class="font-semibold">核验说明：</span>${esc(d.last_review_note)}</div>`
+        : '';
 
     let actionBtns = '';
     if (summaryState === 'AWAITING_INPUT') {
@@ -348,14 +371,20 @@ export function initDraftsModule(ctx) {
         ${wsId ? `<button type="button" data-draft-act="jump-console" data-ws-id="${esc(wsId)}" data-session-key="${esc(sessionKey)}" class="px-3 py-1 rounded-lg bg-violet-600 hover:bg-violet-700 text-white font-semibold shadow-sm">立即去响应 ↗</button>` : ''}
       `;
     } else if (summaryState === 'AWAITING_REVIEW') {
+      const consoleLabel = ex.item_status === 'SESSION_IDLE' ? '继续对话 ↗' : '查看结果 ↗';
+      const canFollowup = Boolean(wsId) && ex.item_status !== 'SESSION_IDLE';
       actionBtns = `
         <button type="button" data-draft-act="open-detail" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-white hover:bg-indigo-100 text-indigo-800 font-medium">详情</button>
-        ${wsId ? `<button type="button" data-draft-act="jump-console" data-ws-id="${esc(wsId)}" data-session-key="${esc(sessionKey)}" class="px-2.5 py-1 rounded-lg border border-indigo-300 bg-white hover:bg-indigo-50 text-indigo-700 font-semibold">继续对话 ↗</button>` : ''}
+        ${wsId && filePath ? `<button type="button" data-draft-act="jump-ws-files" data-ws-id="${esc(wsId)}" data-draft-id="${esc(d.draft_id)}" data-file-path="${esc(filePath)}" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-white hover:bg-indigo-50 text-indigo-800 font-medium">查看文件</button>` : ''}
+        ${wsId ? `<button type="button" data-draft-act="jump-console" data-ws-id="${esc(wsId)}" data-session-key="${esc(sessionKey)}" class="px-2.5 py-1 rounded-lg border border-indigo-300 bg-white hover:bg-indigo-50 text-indigo-700 font-semibold">${consoleLabel}</button>` : ''}
+        ${canFollowup ? `<button type="button" data-draft-act="open-followup" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-800 font-semibold">补充执行 ▶</button>` : ''}
+        <button type="button" data-draft-act="reopen" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-medium">退回重派 ↺</button>
         <button type="button" data-draft-act="open-complete" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold">验收完成 ✓</button>
       `;
     } else if (summaryState === 'FAILED') {
       actionBtns = `
         ${d.dispatched_item_id ? `<button type="button" data-draft-act="trigger-draft" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-semibold shadow-sm">重试执行 ▶</button>` : ''}
+        ${wsId ? `<button type="button" data-draft-act="open-followup" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-sky-300 bg-white hover:bg-sky-50 text-sky-800 font-semibold">补充执行 ▶</button>` : ''}
         ${wsId ? `<button type="button" data-draft-act="jump-console" data-ws-id="${esc(wsId)}" data-session-key="${esc(sessionKey)}" class="px-2.5 py-1 rounded-lg border border-rose-200 bg-white hover:bg-rose-100 text-rose-800 font-semibold">查看控制台 ↗</button>` : ''}
         <button type="button" data-draft-act="reopen" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold">退回重派 ↺</button>
       `;
@@ -376,14 +405,17 @@ export function initDraftsModule(ctx) {
       `;
     }
 
+    const reviewMeta = d.last_review_status ? REVIEW_STATUS_META[d.last_review_status] : null;
     return `
       <div class="p-2.5 rounded-xl border ${bgCls} space-y-1">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex flex-wrap items-center gap-1.5 min-w-0">
             <span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[10.5px] font-bold ${em.cls}">
               <span class="w-1.5 h-1.5 rounded-full ${em.dot}"></span>
-              ${esc(em.label)}${pct != null && summaryState === 'RUNNING' ? ` · ${pct}%` : ''}
+              ${esc(resolveExecStateLabel(ex, summaryState))}${pct != null && summaryState === 'RUNNING' ? ` · ${pct}%` : ''}
             </span>
+            ${d.followup_count > 0 ? `<span class="px-1.5 py-0.5 rounded-full bg-sky-100 text-sky-800 border border-sky-200 text-[10px] font-semibold">补充第 ${d.followup_count} 轮</span>` : ''}
+            ${reviewMeta ? `<span class="px-1.5 py-0.5 rounded-full border text-[10px] font-semibold ${reviewMeta.cls}">${esc(reviewMeta.label)}</span>` : ''}
             <span class="px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-700 font-semibold">→ ${esc(wsName)}</span>
             ${d.dispatched_task_id ? `<code class="badge-mono px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px]">${esc(d.dispatched_task_id)}</code>` : ''}
             ${sessionKey ? `<code class="badge-mono px-1.5 py-0.5 rounded bg-white border border-indigo-200 text-indigo-700 text-[10px]">session:${esc(sessionKey)}</code>` : ''}
@@ -392,6 +424,7 @@ export function initDraftsModule(ctx) {
           <div class="flex flex-wrap items-center gap-1.5">${actionBtns}</div>
         </div>
         ${detailLine}
+        ${reviewNoteLine}
       </div>
     `;
   }
@@ -424,6 +457,7 @@ export function initDraftsModule(ctx) {
     const kpi = document.getElementById('draft-kpi-grid');
     if (kpi) {
       const attn = Number(c.dispatched_attention || 0);
+      const revCnt = Number(c.dispatched_awaiting_review || 0);
       kpi.innerHTML = `
         <button type="button" data-draft-kpi="PENDING" class="bg-white p-4 rounded-2xl border ${ds.subTab === 'PENDING' && !ds.hasAttachments ? 'border-indigo-400 ring-1 ring-indigo-100' : 'border-slate-200'} shadow-sm text-left hover:border-indigo-300 transition">
           <div class="text-xs text-slate-500 flex justify-between"><span>待整理 / 待确认</span><span>↗</span></div>
@@ -433,7 +467,11 @@ export function initDraftsModule(ctx) {
         <button type="button" data-draft-kpi="DISPATCHED" class="bg-white p-4 rounded-2xl border ${ds.subTab === 'DISPATCHED' ? 'border-teal-400 ring-1 ring-teal-100' : 'border-slate-200'} shadow-sm text-left hover:border-teal-300 transition">
           <div class="text-xs text-slate-500 flex items-center justify-between gap-1">
             <span>分派推进中</span>
-            ${attn > 0 ? `<span class="px-1.5 py-0.5 rounded-full bg-rose-100 text-rose-700 text-[10px] font-bold">${attn} 项需关注</span>` : '<span>↗</span>'}
+            <span class="flex items-center gap-1">
+              ${revCnt > 0 ? `<span class="px-1.5 py-0.5 rounded-full bg-indigo-100 text-indigo-700 text-[10px] font-bold">${revCnt} 待验收</span>` : ''}
+              ${attn > 0 ? `<span class="px-1.5 py-0.5 rounded-full bg-rose-100 text-rose-700 text-[10px] font-bold">${attn} 需关注</span>` : ''}
+              ${revCnt === 0 && attn === 0 ? '<span>↗</span>' : ''}
+            </span>
           </div>
           <div class="text-2xl font-bold text-teal-600 mt-1">${c.dispatched || 0}</div>
           <div class="text-[11px] text-slate-500 mt-1">实时联动工作区任务执行态</div>
@@ -475,12 +513,14 @@ export function initDraftsModule(ctx) {
     if (execBar) {
       if (ds.subTab === 'DISPATCHED') {
         execBar.classList.remove('hidden');
+        const revCnt = Number(c.dispatched_awaiting_review || 0);
+        const attnCnt = Number(c.dispatched_attention || 0);
         const items = [
           ['ALL', '全部推进中'],
-          ['ATTENTION', '需关注（审批/失败/已删）'],
+          ['ATTENTION', attnCnt > 0 ? `需关注 (${attnCnt})` : '需关注（审批/失败/已删）'],
+          ['AWAITING_REVIEW', revCnt > 0 ? `待验收 (${revCnt})` : '待验收'],
           ['RUNNING', '运行中'],
           ['AWAITING_INPUT', '待人工审批'],
-          ['AWAITING_REVIEW', 'ACP 待验收'],
           ['FAILED', '执行失败'],
           ['QUEUED', '排队中'],
           ['TARGET_DELETED', '目标已删'],
@@ -897,27 +937,31 @@ export function initDraftsModule(ctx) {
     }
 
     const em = EXEC_STATE_META[ex?.summary_state] || EXEC_STATE_META.QUEUED;
+    const execLabel = resolveExecStateLabel(ex, ex?.summary_state || 'QUEUED');
+    const reviewMeta = d.last_review_status ? REVIEW_STATUS_META[d.last_review_status] : null;
     const pct = ex?.item_progress_pct ?? ex?.task_progress_pct ?? null;
     return `
       <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex flex-wrap items-center gap-1.5">
             <span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[10.5px] font-bold ${em.cls}">
-              <span class="w-1.5 h-1.5 rounded-full ${em.dot}"></span>${esc(em.label)}
+              <span class="w-1.5 h-1.5 rounded-full ${em.dot}"></span>${esc(execLabel)}
             </span>
+            ${d.followup_count > 0 ? `<span class="px-1.5 py-0.5 rounded-full bg-sky-100 text-sky-800 border border-sky-200 text-[10px] font-semibold">补充第 ${d.followup_count} 轮</span>` : ''}
+            ${reviewMeta ? `<span class="px-1.5 py-0.5 rounded-full border text-[10px] font-semibold ${reviewMeta.cls}">${esc(reviewMeta.label)}</span>` : ''}
             <span class="font-bold text-slate-800">→ ${esc(wsName)}</span>
             ${d.dispatched_task_id ? `<code class="badge-mono px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px]">${esc(d.dispatched_task_id)}</code>` : ''}
             ${d.dispatched_item_id ? `<code class="badge-mono px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px]">${esc(d.dispatched_item_id)}</code>` : ''}
           </div>
           <div class="flex flex-wrap gap-1.5">
             ${['QUEUED', 'PAUSED', 'FAILED'].includes(ex?.summary_state) && d.dispatched_item_id ? `<button type="button" data-draft-act="trigger-draft" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-semibold">${ex?.summary_state === 'FAILED' ? '重试执行 ▶' : ex?.summary_state === 'PAUSED' ? '恢复执行 ▶' : '立即执行 ▶'}</button>` : ''}
-            ${wsId ? `<button type="button" data-draft-act="jump-console" data-ws-id="${esc(wsId)}" data-session-key="${esc(sessionKey)}" class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">进入控制台 ↗</button>` : ''}
             ${wsId && filePath ? `<button type="button" data-draft-act="jump-ws-files" data-ws-id="${esc(wsId)}" data-draft-id="${esc(d.draft_id)}" data-file-path="${esc(filePath)}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-medium">查看文件</button>` : ''}
           </div>
         </div>
         ${pct != null ? `<div class="flex items-center gap-2"><div class="flex-1 h-1.5 rounded-full bg-slate-200 overflow-hidden"><div class="h-full rounded-full bg-teal-600" style="width:${Math.min(100, Math.max(0, pct))}%"></div></div><span class="badge-mono text-[10.5px] text-slate-600">${pct}%</span></div>` : ''}
         ${ex?.last_error ? `<div class="p-2 rounded-lg bg-rose-50 border border-rose-200 text-rose-800">${esc(ex.last_error)}</div>` : ''}
-        ${ex?.outcome_preview ? `<div class="p-2 rounded-lg bg-white border border-indigo-200 text-slate-700"><span class="font-semibold text-indigo-700">最新回复摘要：</span>${esc(ex.outcome_preview)}</div>` : ''}
+        ${ex?.outcome_preview ? `<div class="p-2 rounded-lg bg-white border border-indigo-200 text-slate-700"><span class="font-semibold text-indigo-700">${ex?.item_status === 'SESSION_IDLE' ? '最新回复摘要：' : '执行结果摘要：'}</span>${esc(ex.outcome_preview)}</div>` : ''}
+        ${d.last_review_note ? `<div class="p-2 rounded-lg ${d.last_review_status === 'GAPS_FOUND' ? 'bg-amber-50 border border-amber-200 text-amber-900' : 'bg-white border border-slate-200 text-slate-600'}"><span class="font-semibold">核验说明：</span>${esc(d.last_review_note)}</div>` : ''}
       </div>
     `;
   }
@@ -1126,13 +1170,23 @@ export function initDraftsModule(ctx) {
       const filePath = d.dispatched_commit_sha ? `drafts/${d.draft_id}/DRAFT.md` : '';
 
       if (d.status === 'DISPATCHED') {
+        const summarySt = d.execution?.summary_state || 'QUEUED';
+        const consoleLabel =
+          summarySt === 'AWAITING_REVIEW' && d.execution?.item_status !== 'SESSION_IDLE'
+            ? '查看结果 ↗'
+            : '进入控制台 ↗';
+        const canFollowup =
+          Boolean(wsId) &&
+          ((summarySt === 'AWAITING_REVIEW' && d.execution?.item_status !== 'SESSION_IDLE') ||
+            summarySt === 'FAILED');
         footEl.innerHTML = `
           <div class="flex flex-wrap gap-2">
-            <button type="button" data-draft-act="reopen" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1.5 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 font-semibold">退回待处理 ↺</button>
+            <button type="button" data-draft-act="reopen" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1.5 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 font-semibold">退回重派 ↺</button>
             <button type="button" data-draft-act="archive" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100">归档</button>
           </div>
           <div class="flex flex-wrap gap-2">
-            ${wsId ? `<button type="button" data-draft-act="jump-console" data-ws-id="${esc(wsId)}" data-session-key="${esc(sessionKey)}" class="px-3.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold">打开控制台 ↗</button>` : ''}
+            ${wsId ? `<button type="button" data-draft-act="jump-console" data-ws-id="${esc(wsId)}" data-session-key="${esc(sessionKey)}" class="px-3.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold">${consoleLabel}</button>` : ''}
+            ${canFollowup ? `<button type="button" data-draft-act="open-followup" data-draft-id="${esc(d.draft_id)}" class="px-3.5 py-1.5 rounded-lg border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-800 font-semibold">补充执行 ▶</button>` : ''}
             <button type="button" data-draft-act="open-complete" data-draft-id="${esc(d.draft_id)}" class="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold">验收完成 ✓</button>
           </div>
         `;
@@ -1246,6 +1300,91 @@ export function initDraftsModule(ctx) {
       await Promise.all([loadDraftsView(), refreshData()]);
     } catch (err) {
       toast(`标为完成失败: ${err.message}`, true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  // ---------- Follow-up Execution Modal ----------
+  async function openFollowupModal(draftId) {
+    try {
+      const d = await api.getDraft(draftId);
+      ds.followupDraft = d;
+      const unchecked = (d.action_items || []).filter((_, i) => !(d.action_items_done || [])[i]);
+      const nextRound = Number(d.followup_count || 0) + 1;
+      const subEl = document.getElementById('df-subtitle');
+      if (subEl) {
+        subEl.textContent = `${d.draft_id} · ${d.title || '未命名草案'} · 将追加第 ${nextRound} 轮补充执行`;
+      }
+      const body = document.getElementById('draft-followup-body');
+      if (!body) return;
+      body.innerHTML = `
+        ${
+          d.execution?.outcome_preview
+            ? `<div class="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-slate-700">
+                 <div class="text-[11px] font-semibold text-slate-600 mb-0.5">上一轮执行摘要</div>
+                 <div class="line-clamp-3">${esc(d.execution.outcome_preview)}</div>
+               </div>`
+            : ''
+        }
+        ${
+          unchecked.length
+            ? `<label class="flex items-start gap-2.5 p-3 rounded-xl bg-sky-50 border border-sky-200 text-sky-900 cursor-pointer">
+                 <input id="df-include-unchecked-chk" type="checkbox" checked class="mt-0.5 rounded border-sky-300" />
+                 <span>
+                   <b>自动带入 ${unchecked.length} 条未勾选行动项</b>
+                   <ul class="mt-1 list-disc list-inside text-[11px] text-sky-800 space-y-0.5">
+                     ${unchecked.slice(0, 6).map(it => `<li>${esc(it)}</li>`).join('')}
+                     ${unchecked.length > 6 ? `<li>...其余 ${unchecked.length - 6} 项</li>` : ''}
+                   </ul>
+                 </span>
+               </label>`
+            : ''
+        }
+        <div>
+          <label class="block font-semibold text-slate-700 mb-1">补充执行要求 / 遗漏修复说明${unchecked.length ? '（可选）' : '（必填）'}</label>
+          <textarea id="df-instruction-inp" rows="4" placeholder="描述遗漏的功能点、未完成的代码改动、需要补充的测试或验证标准..." class="w-full px-3 py-2 border border-slate-200 rounded-xl bg-white focus:outline-none focus:border-indigo-500">${esc(d.last_review_status === 'GAPS_FOUND' && d.last_review_note ? d.last_review_note : '')}</textarea>
+        </div>
+      `;
+      openModal('draft-followup-modal');
+    } catch (err) {
+      toast(`加载草案失败: ${err.message}`, true);
+    }
+  }
+
+  async function confirmFollowupDraft() {
+    const d = ds.followupDraft;
+    if (!d) return;
+    const instruction = document.getElementById('df-instruction-inp')?.value?.trim() || '';
+    const incEl = document.getElementById('df-include-unchecked-chk');
+    const includeUnchecked = incEl ? Boolean(incEl.checked) : false;
+    if (!instruction && !includeUnchecked) {
+      toast('请填写补充执行说明，或勾选未完成行动项', true);
+      return;
+    }
+    const btn = document.getElementById('draft-followup-confirm-btn');
+    if (btn) btn.disabled = true;
+    try {
+      const resp = await api.followupDraft(d.draft_id, {
+        instruction: instruction || null,
+        include_unchecked_action_items: includeUnchecked,
+        trigger_immediately: true,
+      });
+      if (ds.activeDraft?.draft_id === d.draft_id && resp?.draft) {
+        ds.activeDraft = resp.draft;
+        renderDraftDetail();
+      }
+      closeModal('draft-followup-modal');
+      const stateHint =
+        resp?.dispatch_state === 'QUEUED_FOR_NEXT_IDLE'
+          ? '（当前工作区执行中，已排入队尾待空闲自动执行）'
+          : resp?.dispatch_state === 'DISPATCHED'
+            ? '（已立即触发执行）'
+            : '';
+      toast(`已发起第 ${resp?.followup_round || 1} 轮补充执行${stateHint}`);
+      await Promise.all([loadDraftsView(), refreshData()]);
+    } catch (err) {
+      toast(`发起补充执行失败: ${err.message}`, true);
     } finally {
       if (btn) btn.disabled = false;
     }
@@ -1873,6 +2012,22 @@ export function initDraftsModule(ctx) {
           </div>
           <div class="p-2 rounded-lg bg-cyan-50 border border-cyan-200 text-cyan-900 text-[11px]">沙箱隔离保证：ACP 整理接口硬性拒绝一切 fs/*、terminal/* 与权限审批请求，阻断 Prompt 注入。</div>
         </div>
+        <div class="p-3 rounded-xl border border-indigo-200 bg-indigo-50/40 space-y-2">
+          <div class="font-bold text-slate-800">执行后自动遗漏核验与补充执行</div>
+          <label class="flex items-start gap-2 cursor-pointer">
+            <input id="ts-auto-review" type="checkbox" ${cfg.auto_review_enabled ? 'checked' : ''} class="mt-0.5 rounded border-indigo-300" />
+            <span>
+              <b>启用任务完成后自动核验（发现遗漏自动补充执行）</b><br/>
+              <span class="text-slate-500 text-[11px]">当派发的 WORK_TASK 执行完毕进入待验收时，自动核对是否遗漏需求或未闭环（LLM_API 模式走已配置大模型语义核验，其余模式走内置完整性规则），发现遗漏则在上限内自动追加补充执行；最终仍停在「待验收」由人工确认。</span>
+            </span>
+          </label>
+          <div class="flex items-center justify-between gap-2 pt-1">
+            <span class="text-slate-700 font-medium">单条草案最多自动补充轮次（防循环上限）</span>
+            <select id="ts-auto-review-max" class="px-2.5 py-1 border border-slate-200 rounded-lg bg-white">
+              ${[1, 2, 3].map(n => `<option value="${n}" ${(cfg.auto_review_max_followups || 1) === n ? 'selected' : ''}>最多 ${n} 轮</option>`).join('')}
+            </select>
+          </div>
+        </div>
       `;
       openModal('draft-triage-settings-drawer');
     } catch (err) {
@@ -1895,6 +2050,11 @@ export function initDraftsModule(ctx) {
       enable_vision_for_images: Boolean(ds.triageSettings?.enable_vision_for_images),
       acp_agent_profile: document.getElementById('ts-profile')?.value || null,
       acp_preferred_node_id: document.getElementById('ts-node')?.value || null,
+      auto_review_enabled: Boolean(document.getElementById('ts-auto-review')?.checked),
+      auto_review_max_followups: Math.min(
+        3,
+        Math.max(1, Number(document.getElementById('ts-auto-review-max')?.value || 1))
+      ),
     };
   }
 
@@ -2094,6 +2254,7 @@ export function initDraftsModule(ctx) {
   document.getElementById('draft-merge-confirm-btn')?.addEventListener('click', confirmMerge);
   document.getElementById('draft-dispatch-confirm-btn')?.addEventListener('click', confirmDispatch);
   document.getElementById('draft-complete-confirm-btn')?.addEventListener('click', confirmCompleteDraft);
+  document.getElementById('draft-followup-confirm-btn')?.addEventListener('click', confirmFollowupDraft);
   document.getElementById('draft-triage-save-btn')?.addEventListener('click', saveTriageSettings);
   document.getElementById('draft-triage-test-btn')?.addEventListener('click', testTriageSettings);
 
@@ -2522,14 +2683,36 @@ export function initDraftsModule(ctx) {
         await openDispatchModal(did);
       } else if (act === 'open-complete') {
         await openCompleteModal(did);
+      } else if (act === 'open-followup') {
+        await openFollowupModal(did);
       } else if (act === 'reopen') {
-        const updated = await api.reopenDraft(did, {});
-        if (ds.activeDraft?.draft_id === did) {
-          ds.activeDraft = updated;
-          renderDraftDetail();
+        const targetDraft = ds.entries.find(x => x.draft_id === did) || ds.activeDraft;
+        const doReopen = async () => {
+          try {
+            const updated = await api.reopenDraft(did, {});
+            if (ds.activeDraft?.draft_id === did) {
+              ds.activeDraft = updated;
+              renderDraftDetail();
+            }
+            await loadDraftsView();
+            toast(`草案 ${did} 已退回待处理`);
+          } catch (err) {
+            toast(`退回失败: ${err.message}`, true);
+          }
+        };
+        if (targetDraft?.status === 'DISPATCHED' && typeof openConfirm === 'function') {
+          openConfirm({
+            title: '退回待处理以重新分派',
+            sub: '原目标工作区中的任务记录与已交接文件不会被删除',
+            message: '确定将该已派发草案退回「待处理」吗？如仅需在原工作区补齐遗漏内容，建议直接使用「补充执行 ▶」。',
+            target: `${did}${targetDraft?.title ? ` · ${targetDraft.title}` : ''}`,
+            confirmText: '确认退回重派',
+            danger: false,
+            onConfirm: doReopen,
+          });
+        } else {
+          await doReopen();
         }
-        await loadDraftsView();
-        toast(`草案 ${did} 已退回待处理`);
       } else if (act === 'retriage') {
         await api.retriageDraft(did);
         await loadDraftsView();
