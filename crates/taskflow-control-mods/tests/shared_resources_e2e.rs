@@ -541,6 +541,8 @@ async fn t1_t2_credentials_aead_never_echoed_multi_slots_conflicts_and_delete_gu
             seed_files: vec![],
             process_data_store: None,
             resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
         })
         .send()
         .await
@@ -760,6 +762,8 @@ async fn t3_t4_dynamic_selector_autosync_and_cross_node_migration_without_secret
                 },
                 read_only_notice: None,
             }],
+            default_acp_model: None,
+            default_acp_thought_level: None,
         })
         .send()
         .await
@@ -1010,6 +1014,8 @@ async fn t5_t6_active_rotation_non_interruption_and_stream_redaction() {
                     read_only_notice: None,
                 },
             ],
+            default_acp_model: None,
+            default_acp_thought_level: None,
         })
         .send()
         .await
@@ -1345,6 +1351,8 @@ async fn t7_sync_409_while_active_force_true_and_secret_file_guard() {
                 },
                 read_only_notice: None,
             }],
+            default_acp_model: None,
+            default_acp_thought_level: None,
         })
         .send()
         .await
@@ -1806,6 +1814,8 @@ async fn t8_kv_secret_endpoint_kv_config_preview_and_clear_bindings_e2e() {
                 storage_tags: vec![],
             }),
             resource_bindings: draft_bindings,
+            default_acp_model: None,
+            default_acp_thought_level: None,
         })
         .send()
         .await

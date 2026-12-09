@@ -1763,6 +1763,9 @@ fn enrich_data_repo_summary(live: &mut Option<DataRepoStatusSummary>, ws: &Works
         if summary.git_repo_url.trim().is_empty() {
             summary.git_repo_url = pds.git_repo_url.clone();
         }
+        if summary.disk_used_mb == 0 && ws.data_disk_used_mb > 0 {
+            summary.disk_used_mb = ws.data_disk_used_mb;
+        }
         summary.sync_policy = pds.sync_policy;
         summary.required_disk_mb = pds.required_disk_mb;
     } else {
@@ -3974,6 +3977,24 @@ async fn post_workspace_input(
             let _ = lease
                 .update_session_idle_item_config_option(&ws_id, sk, cid, val)
                 .await;
+            if sanitize_session_key(sk) == "main" {
+                let patch = match cid.trim() {
+                    "model" => Some(PatchWorkspaceRequest {
+                        default_acp_model: Some(val.trim().to_string()),
+                        ..Default::default()
+                    }),
+                    "thought_level" | "reasoning_effort" | "effort" => {
+                        Some(PatchWorkspaceRequest {
+                            default_acp_thought_level: Some(val.trim().to_string()),
+                            ..Default::default()
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(patch_req) = patch {
+                    let _ = lease.patch_workspace(&ws_id, patch_req).await;
+                }
+            }
         }
     }
     Ok(Json(ack))
@@ -4157,6 +4178,35 @@ pub(crate) async fn submit_workspace_turn_inner(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let initial_ws = lease.get_workspace(&ws_id).await?;
+    let req_model = req_model.or_else(|| {
+        initial_ws
+            .default_acp_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    });
+    let explicit_req_tl = req
+        .thought_level
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|v| !v.is_empty());
+    let req_thought_level = if req_model
+        .as_deref()
+        .is_some_and(|m| m.to_ascii_lowercase().contains("orchestrator"))
+        && !explicit_req_tl
+    {
+        None
+    } else {
+        req_thought_level.or_else(|| {
+            initial_ws
+                .default_acp_thought_level
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        })
+    };
     if initial_ws.status == WorkspaceStatus::Migrating {
         return Err(
             TaskFlowError::Conflict(format!("workspace {ws_id} is currently migrating")).into(),
@@ -4263,6 +4313,9 @@ pub(crate) async fn submit_workspace_turn_inner(
             cfg.attachments = attachments.clone();
             if let Some(ref m) = req_model {
                 cfg.model = Some(m.clone());
+                if m.to_ascii_lowercase().contains("orchestrator") && req_thought_level.is_none() {
+                    cfg.thought_level = None;
+                }
             }
             if let Some(ref tl) = req_thought_level {
                 cfg.thought_level = Some(tl.clone());
@@ -4369,6 +4422,9 @@ pub(crate) async fn submit_workspace_turn_inner(
         cfg.attachments = attachments.clone();
         if let Some(ref m) = req_model {
             cfg.model = Some(m.clone());
+            if m.to_ascii_lowercase().contains("orchestrator") && req_thought_level.is_none() {
+                cfg.thought_level = None;
+            }
         }
         if let Some(ref tl) = req_thought_level {
             cfg.thought_level = Some(tl.clone());

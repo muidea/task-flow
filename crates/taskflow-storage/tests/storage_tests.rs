@@ -112,6 +112,8 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
                 seed_files: vec![],
                 process_data_store: None,
                 resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
             },
             None,
         )
@@ -145,6 +147,8 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
         seed_files: vec![],
         process_data_store: None,
         resource_bindings: vec![],
+        default_acp_model: None,
+        default_acp_thought_level: None,
     };
     let (ws, created1) = repo
         .create_workspace(ws_req.clone(), Some("req-ws-1"))
@@ -483,6 +487,8 @@ async fn migration_handover_gc_and_slot_checks() {
                 seed_files: vec![],
                 process_data_store: None,
                 resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
             },
             None,
         )
@@ -765,6 +771,8 @@ async fn accept_proposed_items_idempotent_compensation_and_skip_from_running() {
                 seed_files: vec![],
                 process_data_store: None,
                 resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
             },
             None,
         )
@@ -1040,6 +1048,8 @@ async fn delete_workspace_rejects_active_migration_in_prefetch_phase() {
                 seed_files: vec![],
                 process_data_store: None,
                 resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
             },
             None,
         )
@@ -1118,6 +1128,8 @@ async fn heartbeat_completes_activating_migration_even_after_fast_workspace_comp
                 seed_files: vec![],
                 process_data_store: None,
                 resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
             },
             None,
         )
@@ -1241,6 +1253,8 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
                         seed_files: vec![],
                         process_data_store: None,
                         resource_bindings: vec![],
+                        default_acp_model: None,
+                        default_acp_thought_level: None,
                     },
                     None,
                 )
@@ -1331,6 +1345,8 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
                 seed_files: vec![],
                 process_data_store: None,
                 resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
             },
             None,
         )
@@ -1359,6 +1375,8 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
                 seed_files: vec![],
                 process_data_store: None,
                 resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
             },
             None,
         )
@@ -1388,6 +1406,8 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
                     seed_files: vec![],
                     process_data_store: None,
                     resource_bindings: vec![],
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
                 },
                 None,
             )
@@ -1593,6 +1613,8 @@ async fn pause_resume_reconciles_completed_and_resets_paused_items() {
                 seed_files: vec![],
                 process_data_store: None,
                 resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
             },
             None,
         )
@@ -1705,6 +1727,8 @@ async fn pause_resume_reconciles_completed_and_resets_paused_items() {
                 seed_files: vec![],
                 process_data_store: None,
                 resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
             },
             None,
         )
@@ -1837,6 +1861,8 @@ async fn acp_driver_config_persists_and_ensure_session_turn_reuses_idle_item() {
                 seed_files: vec![],
                 process_data_store: None,
                 resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
             },
             None,
         )
@@ -1922,6 +1948,8 @@ async fn acp_driver_config_persists_and_ensure_session_turn_reuses_idle_item() {
                 seed_files: vec![],
                 process_data_store: None,
                 resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
             },
             None,
         )
@@ -2054,6 +2082,8 @@ async fn next_runnable_item_preferring_and_pending_acp_turn_reuse() {
                 work_dir: None,
                 process_data_store: None,
                 resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
             },
             None,
         )
@@ -2225,6 +2255,8 @@ async fn node_view_distinguishes_hosted_vs_busy_workspaces() {
                 seed_files: vec![],
                 process_data_store: None,
                 resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
             },
             None,
         )
@@ -2306,6 +2338,8 @@ async fn node_view_distinguishes_hosted_vs_busy_workspaces() {
                 seed_files: vec![],
                 process_data_store: None,
                 resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
             },
             None,
         )
@@ -2413,6 +2447,8 @@ async fn failed_item_with_ready_sibling_rolls_up_to_blocked_and_heartbeat_heals_
                 seed_files: vec![],
                 process_data_store: None,
                 resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
             },
             None,
         )
@@ -2647,6 +2683,8 @@ async fn pds_admission_patch_guards_and_authoritative_data_sha_persistence() {
                 seed_files: vec![],
                 process_data_store: Some(bad_cred_pds),
                 resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
             },
             None,
         )
@@ -2688,6 +2726,8 @@ async fn pds_admission_patch_guards_and_authoritative_data_sha_persistence() {
                 seed_files: vec![],
                 process_data_store: Some(pds.clone()),
                 resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
             },
             None,
         )
@@ -2914,6 +2954,8 @@ async fn blocked_workspace_recovery_restores_failed_acp_and_pty_items() {
                 seed_files: vec![],
                 process_data_store: None,
                 resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
             },
             None,
         )
@@ -3051,6 +3093,8 @@ async fn blocked_workspace_recovery_restores_failed_acp_and_pty_items() {
                 seed_files: vec![],
                 process_data_store: None,
                 resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
             },
             None,
         )
@@ -3169,6 +3213,8 @@ async fn workspace_routing_keywords_persist_and_patch() {
                 seed_files: vec![],
                 process_data_store: None,
                 resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
             },
             None,
         )
@@ -3809,6 +3855,8 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
                 seed_files: vec![],
                 process_data_store: None,
                 resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
             },
             None,
         )
@@ -4597,6 +4645,8 @@ async fn test_next_runnable_item_allows_ready_item_when_other_session_is_idle() 
                 seed_files: vec![],
                 process_data_store: None,
                 resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
             },
             None,
         )
@@ -4829,6 +4879,8 @@ async fn test_session_config_option_sync_and_background_reclaim_status_cleanup()
                 seed_files: vec![],
                 process_data_store: None,
                 resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
             },
             None,
         )
@@ -5021,6 +5073,8 @@ async fn ensure_session_turn_item_handles_attachment_only_and_clears_stale_attac
                 seed_files: vec![],
                 process_data_store: None,
                 resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
             },
             None,
         )
@@ -5077,4 +5131,266 @@ async fn ensure_session_turn_item_handles_attachment_only_and_clears_stale_attac
         "stale attachments from previous turn must be cleared on text-only reuse"
     );
     assert_eq!(cfg2.prompt, "follow up without files");
+}
+
+#[tokio::test]
+async fn workspace_acp_defaults_create_patch_clear_and_orchestrator_normalization() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("ws-acp-defaults".into()),
+                name: "ACP Defaults WS".into(),
+                owner_group: "core".into(),
+                common_goal: "verify workspace default_acp_model & thought_level".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                default_acp_model: Some("  gemini-pro-orchestrator-neon  ".into()),
+                default_acp_thought_level: Some("high".into()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        ws.default_acp_model.as_deref(),
+        Some("gemini-pro-orchestrator-neon")
+    );
+    assert_eq!(
+        ws.default_acp_thought_level, None,
+        "orchestrator model must auto-clear thought_level on create"
+    );
+
+    let patched_non_orch = repo
+        .patch_workspace(
+            &ws.workspace_id,
+            PatchWorkspaceRequest {
+                default_acp_model: Some("gemini-4-neon".into()),
+                default_acp_thought_level: Some("medium".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        patched_non_orch.default_acp_model.as_deref(),
+        Some("gemini-4-neon")
+    );
+    assert_eq!(
+        patched_non_orch.default_acp_thought_level.as_deref(),
+        Some("medium")
+    );
+
+    let cleared = repo
+        .patch_workspace(
+            &ws.workspace_id,
+            PatchWorkspaceRequest {
+                default_acp_model: Some("   ".into()),
+                default_acp_thought_level: Some("".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cleared.default_acp_model, None);
+    assert_eq!(cleared.default_acp_thought_level, None);
+
+    // Seed non-orchestrator + effort again, then switch model only to orchestrator.
+    let seeded = repo
+        .patch_workspace(
+            &ws.workspace_id,
+            PatchWorkspaceRequest {
+                default_acp_model: Some("gemini-4-neon".into()),
+                default_acp_thought_level: Some("high".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(seeded.default_acp_thought_level.as_deref(), Some("high"));
+
+    let switched_orch = repo
+        .patch_workspace(
+            &ws.workspace_id,
+            PatchWorkspaceRequest {
+                default_acp_model: Some("gemini-pro-orchestrator".into()),
+                default_acp_thought_level: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        switched_orch.default_acp_model.as_deref(),
+        Some("gemini-pro-orchestrator")
+    );
+    assert_eq!(
+        switched_orch.default_acp_thought_level, None,
+        "switching to orchestrator with thought_level=None must clear previous thought_level"
+    );
+
+    // Verify patch_workspace syncs/clears non-terminal `main` ACP items without touching sub-sessions,
+    // and update_session_idle_item_config_option handles `"reasoning_effort"`.
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("node-acp-sync".into()),
+        name: "ACP Sync Node".into(),
+        endpoint: "http://127.0.0.1:9124".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["acp:agy".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo {
+            os_family: "linux".into(),
+            ..Default::default()
+        }),
+    })
+    .await
+    .unwrap();
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-acp-sync".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "test".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (bound_ws, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord.order_id,
+            Some("node-acp-sync"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    let tok = bound_ws.instance_token.clone().unwrap();
+
+    let (main_task, main_item, _) = repo
+        .ensure_session_turn_item_with_options(
+            &ws.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "initial turn",
+            Some("gemini-pro-orchestrator"),
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: bound_ws.current_epoch,
+            instance_token: tok,
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(main_task.task_id.clone()),
+            active_item_id: Some(main_item.item_id.clone()),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(50),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            disk_quota_exceeded: false,
+            last_error: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let (_, sub_item, _) = repo
+        .ensure_session_turn_item_with_options(
+            &ws.workspace_id,
+            "draft-sub",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "sub turn",
+            Some("claude-sonnet-5-5"),
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+
+    repo.patch_workspace(
+        &ws.workspace_id,
+        PatchWorkspaceRequest {
+            default_acp_model: Some("gemini-4-neon".into()),
+            default_acp_thought_level: Some("low".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let main_after_patch = repo.get_task_item(&main_item.item_id).await.unwrap();
+    let main_cfg_after = main_after_patch.acp_driver_config().unwrap();
+    assert_eq!(main_cfg_after.model.as_deref(), Some("gemini-4-neon"));
+    assert_eq!(main_cfg_after.thought_level.as_deref(), Some("low"));
+
+    let sub_after_patch = repo.get_task_item(&sub_item.item_id).await.unwrap();
+    assert_eq!(
+        sub_after_patch
+            .acp_driver_config()
+            .unwrap()
+            .model
+            .as_deref(),
+        Some("claude-sonnet-5-5"),
+        "patch_workspace must not overwrite sub-session items"
+    );
+
+    let eff_cnt = repo
+        .update_session_idle_item_config_option(
+            &ws.workspace_id,
+            "main",
+            "reasoning_effort",
+            "high",
+        )
+        .await
+        .unwrap();
+    assert_eq!(eff_cnt, 1);
+    let main_after_eff = repo.get_task_item(&main_item.item_id).await.unwrap();
+    assert_eq!(
+        main_after_eff
+            .acp_driver_config()
+            .unwrap()
+            .thought_level
+            .as_deref(),
+        Some("high")
+    );
+
+    repo.patch_workspace(
+        &ws.workspace_id,
+        PatchWorkspaceRequest {
+            default_acp_model: Some("".into()),
+            default_acp_thought_level: Some("".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let main_after_clear = repo.get_task_item(&main_item.item_id).await.unwrap();
+    let main_cfg_cleared = main_after_clear.acp_driver_config().unwrap();
+    assert_eq!(main_cfg_cleared.model, None);
+    assert_eq!(main_cfg_cleared.thought_level, None);
 }

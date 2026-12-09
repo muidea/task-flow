@@ -237,7 +237,7 @@ const state = {
     rawEvents: [],
     lastSeq: 0,
     oldestBufferedSeq: 0,
-    truncationMsg: '',
+    _subSessionsCollapsed: false,
     detail: null,
     snapshot: null,
     sse: null,
@@ -1187,6 +1187,12 @@ function openPatchWorkspaceModal(wsId) {
   document.getElementById('pm-timeout-secs').value = String(tp.after_secs || 1800);
   document.getElementById('pm-auto-plan').checked = Boolean(ws.allow_auto_plan_mutation);
   populateProcessDataStoreForm('pm', ws.process_data_store);
+  syncAcpDefaultSelectPair(
+    'pm-acp-model',
+    'pm-acp-thought-level',
+    ws.default_acp_model || '',
+    ws.default_acp_thought_level || ''
+  );
   renderPatchDryRun();
   renderPatchResSummary(wsId);
   openModal('patch-workspace-modal');
@@ -2475,7 +2481,7 @@ function renderWorkspaces() {
       const blockedDetail = w.status === 'BLOCKED' ? getWorkspaceBlockedDetail(w) : '';
       return `
         <tr class="border-b border-slate-100 text-xs hover:bg-slate-50/70">
-          <td class="py-3 px-4 max-w-md min-w-[240px]">
+          <td class="py-3 px-3 max-w-[340px] xl:max-w-md min-w-[190px]">
             <button type="button" data-action="open-files" data-id="${esc(w.workspace_id)}" class="group inline-flex flex-wrap items-center gap-1.5 text-left max-w-full" title="点击打开文件浏览">
               <span class="badge-mono font-bold text-indigo-700 group-hover:underline shrink-0">${esc(w.workspace_id)}</span>
               <span class="font-semibold text-slate-900 group-hover:text-indigo-700 group-hover:underline truncate">${esc(w.name)}</span>
@@ -2497,13 +2503,13 @@ function renderWorkspaces() {
             ${w.active_item_id ? `<div class="badge-mono text-[10px] text-slate-500 mt-0.5 max-w-[160px] truncate" title="${esc(w.active_item_id)}">当前项: ${esc(w.active_item_id)}</div>` : ''}
           </td>
           <td class="py-3 px-3 badge-mono whitespace-nowrap">
-            ${w.assigned_node_id ? `<button type="button" data-action="inspect-node" data-id="${esc(w.assigned_node_id)}" class="inline-block max-w-[180px] xl:max-w-[230px] truncate align-bottom text-indigo-700 hover:underline font-semibold" title="${esc(w.assigned_node_id)}">${esc(w.assigned_node_id)}</button>` : '<span class="text-amber-600">待调度池</span>'}
+            ${w.assigned_node_id ? `<button type="button" data-action="inspect-node" data-id="${esc(w.assigned_node_id)}" class="inline-block max-w-[150px] xl:max-w-[200px] truncate align-bottom text-indigo-700 hover:underline font-semibold" title="${esc(w.assigned_node_id)}">${esc(w.assigned_node_id)}</button>` : '<span class="text-amber-600">待调度池</span>'}
           </td>
-          <td class="hidden xl:table-cell py-3 px-3 badge-mono text-[11px] text-slate-600 whitespace-nowrap">
+          <td class="hidden 2xl:table-cell py-3 px-3 badge-mono text-[11px] text-slate-600 whitespace-nowrap">
             <div>SHA: ${esc(headShort)}</div>
             <div>Digest: ${esc(digestShort)}</div>
           </td>
-          <td class="py-3 px-4 text-right whitespace-nowrap w-[1%]">
+          <td class="py-3 px-3 text-right whitespace-nowrap w-[1%]">
             ${workspaceActionsHtml(w)}
           </td>
         </tr>
@@ -2745,6 +2751,39 @@ function renderGitDirtySamplePanel(repo) {
   `;
 }
 
+function renderDataSyncGuidanceBanner(w, dataRepo, dsSummary = null) {
+  const pds = w?.process_data_store;
+  const pdsEnabled = Boolean(pds?.enabled || dataRepo?.enabled || dsSummary?.enabled);
+  if (!pdsEnabled) return '';
+  const policy = dsSummary?.sync_policy || pds?.sync_policy || 'AUTO_COMMIT_PUSH';
+  const dirty = Number(dataRepo?.dirty_count ?? dsSummary?.dirty_count ?? w?.data_repo_dirty_count ?? 0) || 0;
+  const syncState = dataRepo?.sync_state || dsSummary?.sync_state || 'UNKNOWN';
+  const hints = [];
+  if (policy === 'MANUAL_PUSH') {
+    hints.push('当前策略为仅手动推送（MANUAL_PUSH），过程数据变更不会在后台自动推送，请确认后点击「立即推送远端」。');
+  }
+  if (dirty > 0) {
+    hints.push(`存在 ${dirty} 个未提交变更；工作区迁移或重置前请先提交或推送中间数据目录。`);
+  }
+  if (syncState === 'AHEAD') {
+    hints.push(`本地领先远端 ${dataRepo?.ahead_count ?? dsSummary?.ahead_count ?? '?'} 个提交，建议及时推送以免跨节点不同步。`);
+  } else if (syncState === 'BEHIND') {
+    hints.push(`本地落后远端 ${dataRepo?.behind_count ?? dsSummary?.behind_count ?? '?'} 个提交，可执行「拉取刷新」同步远端最新数据。`);
+  } else if (syncState === 'DIVERGED') {
+    hints.push('本地与远端提交分叉，请先检查提交历史并手工协调后再推送。');
+  } else if (syncState === 'NO_TRACKING_REF') {
+    hints.push('远端分支尚未建立追踪关联，请确认远端分支或首次推送建立追踪。');
+  } else if (syncState === 'REMOTE_UNREACHABLE') {
+    hints.push('远端过程数据仓库不可达，请核对凭证、分支或网络连通性。');
+  }
+  if (!hints.length) return '';
+  const urgent = syncState === 'DIVERGED' || syncState === 'REMOTE_UNREACHABLE';
+  const cls = urgent
+    ? 'border-rose-200 bg-rose-50/90 text-rose-800'
+    : 'border-amber-200 bg-amber-50/90 text-amber-900';
+  return `<div class="w-full px-2.5 py-1.5 rounded-lg border ${cls} text-[11px] leading-relaxed"><span class="font-bold">数据同步提示：</span>${esc(hints.join(' '))}</div>`;
+}
+
 function renderWsDetailGitStatusSection(w) {
   const wsId = w.workspace_id;
   const gs = state.wsGitStatusById[wsId] || null;
@@ -2818,6 +2857,7 @@ function renderWsDetailGitStatusSection(w) {
       <div class="space-y-1.5">
         ${renderRow('工作目录', 'workspace', wsRepo, wsFallbackBranch, w.head_commit_sha, true)}
         ${renderRow('中间数据目录', 'data', dataRepo, dataFallbackBranch, w.data_repo_head_sha, pdsEnabled)}
+        ${renderDataSyncGuidanceBanner(w, dataRepo)}
       </div>
     </div>
   `;
@@ -2838,7 +2878,7 @@ function renderWorkspaceConsoleGitPill() {
     pill.innerHTML = '';
     return;
   }
-  const alertStates = new Set(['AHEAD', 'BEHIND', 'DIVERGED', 'REMOTE_UNREACHABLE', 'DETACHED_HEAD']);
+  const alertStates = new Set(['AHEAD', 'BEHIND', 'DIVERGED', 'NO_TRACKING_REF', 'REMOTE_UNREACHABLE', 'DETACHED_HEAD']);
   const chips = [];
   const collect = (repo, label, scopeKey) => {
     if (!repo || !repo.enabled || repo.source !== 'AGENT_LIVE' || !repo.is_git_repo) return;
@@ -2849,6 +2889,7 @@ function renderWorkspaceConsoleGitPill() {
       if (repo.sync_state === 'AHEAD') parts.push(`↑${repo.ahead_count ?? '?'}`);
       else if (repo.sync_state === 'BEHIND') parts.push(`↓${repo.behind_count ?? '?'}`);
       else if (repo.sync_state === 'DIVERGED') parts.push(`分叉 ↑${repo.ahead_count ?? '?'}/↓${repo.behind_count ?? '?'}`);
+      else if (repo.sync_state === 'NO_TRACKING_REF') parts.push('无远端追踪');
       else if (repo.sync_state === 'REMOTE_UNREACHABLE') parts.push('远端失败');
       else if (repo.sync_state === 'DETACHED_HEAD') parts.push('游离HEAD');
     }
@@ -3099,10 +3140,11 @@ function renderWsDetail(opts = {}) {
       <div><div class="text-[11px] text-slate-500">上下文摘要</div><div class="badge-mono font-semibold truncate">${esc(w.context_digest_sha256 || '--')}</div></div>
       <div><div class="text-[11px] text-slate-500">资源配额</div><div class="font-semibold">${w.required_slots} 槽位 · ${w.disk_quota_mb} MB</div></div>
       <div><div class="text-[11px] text-slate-500">活跃执行项</div><div class="badge-mono font-semibold">${esc(w.active_item_id || '--')}</div></div>
-      <div class="col-span-full pt-2 border-t border-slate-200/80 grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px]">
+      <div class="col-span-full pt-2 border-t border-slate-200/80 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-[11px]">
         <div class="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">工作目录 (work_dir)</div><div class="badge-mono font-semibold text-slate-800 truncate">workspaces/${esc(w.work_dir || w.workspace_id)}</div></div>
         <div class="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">临时目录 (tmp/)</div><div class="badge-mono text-slate-700 truncate">tmp/ (仅本机，不迁移)</div></div>
         <div class="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">中间数据目录 (data_dir)</div><div class="badge-mono text-cyan-900 truncate" title="${esc(pdsSummary)}">${esc(pdsSummary)}</div></div>
+        <div class="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">默认 ACP 模型</div><div class="badge-mono font-semibold ${w.default_acp_model ? 'text-indigo-800' : 'text-slate-500'} truncate" title="${esc(w.default_acp_model || '跟随全局默认')}">${esc(w.default_acp_model ? `${w.default_acp_model}${w.default_acp_thought_level ? ` · ${w.default_acp_thought_level}` : ''}` : '跟随全局默认')}</div></div>
       </div>
       ${w.last_error ? `<div class="col-span-full text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5">${esc(w.last_error)}</div>` : ''}
     </div>
@@ -5050,10 +5092,89 @@ const AGY_FALLBACK_MODEL_OPTIONS = [
   { value: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5' },
 ];
 
+const AGY_FALLBACK_THOUGHT_LEVELS = [
+  { value: 'low', name: 'Low' },
+  { value: 'medium', name: 'Medium' },
+  { value: 'high', name: 'High' },
+];
+
 function isOrchestratorModel(modelId, modelName) {
   const id = String(modelId || '').toLowerCase();
   const name = String(modelName || '').toLowerCase();
   return id.includes('orchestrator') || name.includes('orchestrator');
+}
+
+function stripConsolePreviewMarkdown(raw) {
+  return String(raw || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^\s{0,3}(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+\.\s+)/gm, '')
+    .replace(/[*_~]{1,3}([^*_~]+)[*_~]{1,3}/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function resolveSessionDisplayTurnCount(sessionKey) {
+  const lc = state.liveConsole;
+  const sk = String(sessionKey || 'main').trim() || 'main';
+  const bucketCount = Number(lc.turnsBySession?.[sk]?.turnOrder?.length || 0) || 0;
+  const snapSess = Array.isArray(lc.snapshot?.sessions)
+    ? lc.snapshot.sessions.find(s => s.session_key === sk)
+    : null;
+  const snapCount = Number(snapSess?.turn_count || 0) || 0;
+  return Math.max(bucketCount, snapCount);
+}
+
+function syncAcpDefaultSelectPair(modelInputId, thoughtSelectId, initialModel = '', initialThought = '') {
+  const modelEl = document.getElementById(modelInputId);
+  const thoughtSel = document.getElementById(thoughtSelectId);
+  if (!modelEl || !thoughtSel) return;
+
+  const datalistEl = document.getElementById('acp-model-presets-list');
+  if (datalistEl && !datalistEl.dataset.populated) {
+    datalistEl.dataset.populated = '1';
+    datalistEl.innerHTML = AGY_FALLBACK_MODEL_OPTIONS.map(
+      m => `<option value="${esc(m.value)}">${esc(m.name)}</option>`
+    ).join('');
+  }
+
+  const cleanModel = String(initialModel || '').trim();
+  modelEl.value = cleanModel;
+
+  const cleanThought = String(initialThought || '').trim();
+  const hasKnownThought = Boolean(
+    cleanThought && AGY_FALLBACK_THOUGHT_LEVELS.some(t => t.value === cleanThought)
+  );
+  thoughtSel.innerHTML = [
+    '<option value="">默认 / 不指定</option>',
+    cleanThought && !hasKnownThought
+      ? `<option value="${esc(cleanThought)}">${esc(cleanThought)}</option>`
+      : '',
+    ...AGY_FALLBACK_THOUGHT_LEVELS.map(
+      t => `<option value="${esc(t.value)}">${esc(t.name)}</option>`
+    ),
+  ].join('');
+
+  const syncThoughtDisable = () => {
+    const isOrch = isOrchestratorModel(modelEl.value, '');
+    if (isOrch) {
+      thoughtSel.value = '';
+      thoughtSel.disabled = true;
+      thoughtSel.title = 'Orchestrator 模型无需单独配置思考等级';
+    } else {
+      thoughtSel.disabled = false;
+      thoughtSel.title = '未选择 Orchestrator 时可指定默认思考等级 / Effort';
+    }
+  };
+  thoughtSel.value = isOrchestratorModel(cleanModel, '') ? '' : cleanThought;
+  syncThoughtDisable();
+  if (!modelEl.dataset.acpPairBound) {
+    modelEl.dataset.acpPairBound = '1';
+    modelEl.addEventListener('input', syncThoughtDisable);
+    modelEl.addEventListener('change', syncThoughtDisable);
+  }
 }
 
 function collectAcpOptionChoices(arr, out = []) {
@@ -5158,6 +5279,7 @@ function applyAcpModelEffortPayload(bucket, turn, payload, isFullSnapshot, sessi
     if (bucket) {
       bucket.currentModel = parsed.modelId;
       bucket.currentModelName = parsed.modelName || null;
+      bucket._modelCleared = false;
       if (bucket.pendingModel === parsed.modelId) bucket.pendingModel = '';
     }
     if (turn) {
@@ -5226,6 +5348,7 @@ function resolveActiveSessionModelEffort(sessionKey = null) {
       : Array.isArray(snapSess?.available_models) && snapSess.available_models.length > 0
         ? snapSess.available_models
         : [];
+  const modelCleared = Boolean(bucket?._modelCleared);
   const thoughtCleared = Boolean(bucket?._thoughtLevelCleared);
   const availableThoughtLevels = thoughtCleared
     ? []
@@ -5235,9 +5358,11 @@ function resolveActiveSessionModelEffort(sessionKey = null) {
         ? snapSess.available_thought_levels
         : [];
 
-  let modelId = bucket?.pendingModel || bucket?.currentModel || snapSess?.current_model || '';
+  let modelId = modelCleared
+    ? bucket?.pendingModel || ''
+    : bucket?.pendingModel || bucket?.currentModel || snapSess?.current_model || '';
   let modelName =
-    bucket?.pendingModel
+    modelCleared || bucket?.pendingModel
       ? ''
       : (bucket?.currentModel ? bucket.currentModelName : snapSess?.current_model_name) || '';
   let thoughtLevel = thoughtCleared
@@ -5251,10 +5376,10 @@ function resolveActiveSessionModelEffort(sessionKey = null) {
           ? bucket.currentThoughtLevelName
           : snapSess?.current_thought_level_name) || '';
 
-  if ((!modelId || (!thoughtLevel && !thoughtCleared)) && bucket?.turnOrder?.length) {
+  if ((!modelId && !modelCleared || (!thoughtLevel && !thoughtCleared)) && bucket?.turnOrder?.length) {
     for (let i = bucket.turnOrder.length - 1; i >= 0; i--) {
       const t = bucket.turns[bucket.turnOrder[i]];
-      if (!modelId && t?.modelId) {
+      if (!modelId && !modelCleared && t?.modelId) {
         modelId = t.modelId;
         modelName = t.modelName || '';
         if (!thoughtLevel && !thoughtCleared && t?.thoughtLevel) {
@@ -5268,11 +5393,11 @@ function resolveActiveSessionModelEffort(sessionKey = null) {
         thoughtLevel = t.thoughtLevel;
         thoughtLevelName = t.thoughtLevelName || '';
       }
-      if (modelId && (thoughtLevel || thoughtCleared)) break;
+      if ((modelId || modelCleared) && (thoughtLevel || thoughtCleared)) break;
     }
   }
 
-  if (!modelId && Array.isArray(lc.detail?.items)) {
+  if (!modelId && !modelCleared && Array.isArray(lc.detail?.items)) {
     const matchedItem = [...lc.detail.items]
       .reverse()
       .find(
@@ -5287,6 +5412,20 @@ function resolveActiveSessionModelEffort(sessionKey = null) {
     if (!thoughtLevel && !thoughtCleared && matchedItem?.driver_config?.thought_level) {
       thoughtLevel = String(matchedItem.driver_config.thought_level).trim();
     }
+  }
+
+  const wsObj =
+    lc.detail?.workspace ||
+    state.workspaces?.find(w => w.workspace_id === lc.wsId) ||
+    state.allWorkspaces?.find(w => w.workspace_id === lc.wsId) ||
+    null;
+  if (!modelId && !modelCleared && wsObj?.default_acp_model) {
+    modelId = String(wsObj.default_acp_model).trim();
+    if (!thoughtLevel && !thoughtCleared && !isOrchestratorModel(modelId, '') && wsObj.default_acp_thought_level) {
+      thoughtLevel = String(wsObj.default_acp_thought_level).trim();
+    }
+  } else if (!thoughtLevel && !thoughtCleared && modelId && !isOrchestratorModel(modelId, '') && wsObj?.default_acp_thought_level) {
+    thoughtLevel = String(wsObj.default_acp_thought_level).trim();
   }
 
   const cleanModelId = String(modelId || '').trim();
@@ -5340,16 +5479,20 @@ function renderAcpModelEffortPill() {
   }
 
   const isOrch = isOrchestratorModel(meta.modelId, meta.modelName);
+  const hasLiveSession = Boolean(
+    lc.interactive &&
+      Array.isArray(lc.snapshot?.sessions) &&
+      lc.snapshot.sessions.some(s => s.session_key === lc.sessionKey)
+  );
   const switching = Boolean(lc._switchingAcpConfig);
   const disabledAttr = st.isBusy || switching ? 'disabled' : '';
   const parts = [];
 
   if (modelChoices.length > 0) {
     const hasCur = Boolean(meta.modelId && modelChoices.some(m => m.value === meta.modelId));
+    const clearModelLabel = hasLiveSession ? '清除默认覆盖（下个会话生效）' : '跟随默认';
     const optsHtml = [
-      !meta.modelId
-        ? '<option value="">默认模型</option>'
-        : '',
+      `<option value="" ${!meta.modelId ? 'selected' : ''}>${clearModelLabel}</option>`,
       meta.modelId && !hasCur
         ? `<option value="${esc(meta.modelId)}" selected>${esc(meta.modelName || meta.modelId)}</option>`
         : '',
@@ -5377,18 +5520,25 @@ function renderAcpModelEffortPill() {
     );
   }
 
-  const showThought = !isOrch && (Boolean(meta.thoughtLevel) || meta.availableThoughtLevels.length > 0);
+  const thoughtChoices =
+    meta.availableThoughtLevels.length > 0
+      ? meta.availableThoughtLevels
+      : !isOrch && profile === 'agy' && (meta.modelId || meta.thoughtLevel)
+        ? AGY_FALLBACK_THOUGHT_LEVELS
+        : [];
+  const showThought = !isOrch && (Boolean(meta.thoughtLevel) || thoughtChoices.length > 0);
   if (showThought) {
-    if (meta.availableThoughtLevels.length > 0) {
+    if (thoughtChoices.length > 0) {
       const hasCurTl = Boolean(
-        meta.thoughtLevel && meta.availableThoughtLevels.some(t => t.value === meta.thoughtLevel)
+        meta.thoughtLevel && thoughtChoices.some(t => t.value === meta.thoughtLevel)
       );
+      const clearTlLabel = hasLiveSession ? '清除默认（下个会话生效）' : '默认';
       const tlOptsHtml = [
-        !meta.thoughtLevel ? '<option value="">默认</option>' : '',
+        `<option value="" ${!meta.thoughtLevel ? 'selected' : ''}>${clearTlLabel}</option>`,
         meta.thoughtLevel && !hasCurTl
           ? `<option value="${esc(meta.thoughtLevel)}" selected>${esc(meta.thoughtLevelName || meta.thoughtLevel)}</option>`
           : '',
-        ...meta.availableThoughtLevels.map(
+        ...thoughtChoices.map(
           t =>
             `<option value="${esc(t.value)}" ${meta.thoughtLevel === t.value ? 'selected' : ''}>${esc(t.name)}</option>`
         ),
@@ -5585,8 +5735,7 @@ function renderWorkspaceConsoleControls() {
       chPill.textContent = `主通道：${DRIVER_MODE_META[lc.driverMode] || '托管终端'}`;
     } else if (lc.channel === 'acp') {
       chPill.className = 'px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-800 text-[11px] font-semibold';
-      const bucket = ensureSessionBucket(lc.sessionKey);
-      chPill.textContent = `主通道：ACP 对话 (${bucket.turnOrder.length} 轮)`;
+      chPill.textContent = `主通道：ACP 对话 (${resolveSessionDisplayTurnCount(lc.sessionKey)} 轮)`;
     } else {
       chPill.className = 'px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-700 text-[11px] font-semibold';
       chPill.textContent = '主通道：按需待选';
@@ -5633,10 +5782,7 @@ function renderWorkspaceConsoleControls() {
       else activeKeys.push(k);
     });
     const fmtOpt = (k, closed) => {
-      const snapSess = Array.isArray(lc.snapshot?.sessions)
-        ? lc.snapshot.sessions.find(s => s.session_key === k)
-        : null;
-      const cnt = lc.turnsBySession[k]?.turnOrder?.length || snapSess?.turn_count || 0;
+      const cnt = resolveSessionDisplayTurnCount(k);
       const suffixParts = [];
       if (cnt) suffixParts.push(`${cnt} 轮`);
       if (closed) suffixParts.push('已结束');
@@ -6688,7 +6834,7 @@ function renderConsoleSubSessionsBar() {
         r.draftStatus === 'DISPATCHED' &&
         ['awaiting_review', 'failed'].includes(r.stateCode);
       const previewTxt = r.outcomePreview
-        ? r.outcomePreview.replace(/\s+/g, ' ').slice(0, 90)
+        ? stripConsolePreviewMarkdown(r.outcomePreview).slice(0, 90)
         : '';
 
       return `
@@ -6737,6 +6883,7 @@ function renderConsoleSubSessionsBar() {
     })
     .join('');
 
+  const barCollapsed = Boolean(lc._subSessionsCollapsed);
   bar.classList.remove('hidden');
   bar.innerHTML = `
     <div class="space-y-1.5">
@@ -6757,16 +6904,19 @@ function renderConsoleSubSessionsBar() {
               : ''
           }
           ${
-            closedRows.length > 0
+            closedRows.length > 0 && !barCollapsed
               ? `<button type="button" data-subsess-act="toggle-closed" class="px-2 py-0.5 rounded-md border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 font-medium text-[10px]">${showClosed ? '收起已回收' : `展开已回收 (${closedRows.length})`}</button>`
               : ''
           }
+          <button type="button" data-subsess-act="toggle-bar" class="px-2 py-0.5 rounded-md border border-indigo-200 bg-white hover:bg-indigo-50 text-indigo-800 font-medium text-[10px]">${barCollapsed ? '展开' : '收起'}</button>
         </div>
       </div>
       ${
-        visibleRows.length > 0
-          ? `<div class="flex flex-wrap items-center gap-1.5">${cardsHtml}</div>`
-          : '<div class="text-[10px] text-slate-500">当前无活跃派生子会话（全部历史子会话均已回收，可点击「展开已回收」查看历史记录）。</div>'
+        barCollapsed
+          ? ''
+          : visibleRows.length > 0
+            ? `<div class="flex flex-wrap items-center gap-1.5">${cardsHtml}</div>`
+            : '<div class="text-[10px] text-slate-500">当前无活跃派生子会话（全部历史子会话均已回收，可点击「展开已回收」查看历史记录）。</div>'
       }
     </div>
   `;
@@ -7231,7 +7381,7 @@ async function openLiveConsole(wsId, opts = {}) {
     rawEvents: [],
     lastSeq: 0,
     oldestBufferedSeq: 0,
-    truncationMsg: '',
+    _subSessionsCollapsed: false,
     detail: null,
     snapshot: null,
     sse: null,
@@ -9008,6 +9158,7 @@ document.getElementById('open-create-workspace-btn')?.addEventListener('click', 
   renderCwResSummary();
   populateCredentialPickers();
   updateCreateDefaultsUI();
+  syncAcpDefaultSelectPair('cw-acp-model', 'cw-acp-thought-level', '', '');
   renderCwMdList();
   openModal('create-workspace-modal');
 });
@@ -9221,6 +9372,10 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
     toast('启用中间数据目录时请填写远端 Git 仓库地址', true);
     return;
   }
+  const pmAcpModel = document.getElementById('pm-acp-model')?.value.trim() ?? '';
+  const pmAcpThought = isOrchestratorModel(pmAcpModel, '')
+    ? ''
+    : (document.getElementById('pm-acp-thought-level')?.value.trim() ?? '');
   try {
     await api.patchWorkspace(wsId, {
       name: pmName,
@@ -9233,6 +9388,8 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
       default_input_timeout: timeoutPolicy,
       allow_auto_plan_mutation: Boolean(document.getElementById('pm-auto-plan')?.checked),
       process_data_store: pdsPayload,
+      default_acp_model: pmAcpModel,
+      default_acp_thought_level: pmAcpThought,
     });
     closeModal('patch-workspace-modal');
     toast(`已更新 ${wsId} 配置`);
@@ -9319,6 +9476,11 @@ document.getElementById('wc-subsessions-bar')?.addEventListener('click', async e
   }
   if (act === 'toggle-closed') {
     lc._showClosedSubSessions = !lc._showClosedSubSessions;
+    renderConsoleSubSessionsBar();
+    return;
+  }
+  if (act === 'toggle-bar') {
+    lc._subSessionsCollapsed = !lc._subSessionsCollapsed;
     renderConsoleSubSessionsBar();
     return;
   }
@@ -9483,17 +9645,81 @@ document.getElementById('wc-acp-model-effort-pill')?.addEventListener('change', 
   const configId = sel.getAttribute('data-acp-config-select');
   const value = String(sel.value || '').trim();
   const bucket = ensureSessionBucket(lc.sessionKey);
+
+  const syncWorkspaceAcpCache = updatedWs => {
+    if (!updatedWs) return;
+    if (lc.detail?.workspace) {
+      lc.detail.workspace.default_acp_model = updatedWs.default_acp_model ?? null;
+      lc.detail.workspace.default_acp_thought_level = updatedWs.default_acp_thought_level ?? null;
+    }
+    const patchArr = arr => {
+      if (!Array.isArray(arr)) return;
+      const item = arr.find(w => w.workspace_id === lc.wsId);
+      if (item) {
+        item.default_acp_model = updatedWs.default_acp_model ?? null;
+        item.default_acp_thought_level = updatedWs.default_acp_thought_level ?? null;
+      }
+    };
+    patchArr(state.workspaces);
+    patchArr(state.allWorkspaces);
+  };
+
+  const persistMainWorkspaceDefault = async patch => {
+    if (lc.sessionKey !== 'main') return;
+    try {
+      const updatedWs = await api.patchWorkspace(lc.wsId, patch);
+      syncWorkspaceAcpCache(updatedWs);
+    } catch (patchErr) {
+      toast(`保存工作区默认配置失败：${patchErr?.message || patchErr}`, true);
+    }
+  };
+
+  const hasLiveSession = Boolean(
+    lc.interactive &&
+      Array.isArray(lc.snapshot?.sessions) &&
+      lc.snapshot.sessions.some(s => s.session_key === lc.sessionKey)
+  );
+
   if (!value) {
-    if (configId === 'model') bucket.pendingModel = '';
-    if (configId === 'thought_level') bucket.pendingThoughtLevel = '';
-    renderAcpModelEffortPill();
+    if (configId === 'model') {
+      await persistMainWorkspaceDefault({ default_acp_model: '', default_acp_thought_level: '' });
+      if (hasLiveSession) {
+        bucket.pendingModel = '';
+        bucket._modelCleared = false;
+        renderAcpModelEffortPill();
+        toast('已清除工作区默认模型覆盖；当前活跃进程仍沿用当前模型，新建或重启会话后将跟随全局默认');
+      } else {
+        bucket.pendingModel = '';
+        bucket.currentModel = null;
+        bucket.currentModelName = null;
+        bucket._modelCleared = true;
+        bucket.pendingThoughtLevel = '';
+        bucket.currentThoughtLevel = null;
+        bucket.currentThoughtLevelName = null;
+        bucket._thoughtLevelCleared = true;
+        renderAcpModelEffortPill();
+        toast('已恢复跟随全局默认模型');
+      }
+    } else if (configId === 'thought_level') {
+      await persistMainWorkspaceDefault({ default_acp_thought_level: '' });
+      if (hasLiveSession) {
+        bucket.pendingThoughtLevel = '';
+        renderAcpModelEffortPill();
+        toast('已清除工作区默认思考等级覆盖；新建或重启会话后生效');
+      } else {
+        bucket.pendingThoughtLevel = '';
+        bucket.currentThoughtLevel = null;
+        bucket.currentThoughtLevelName = null;
+        bucket._thoughtLevelCleared = true;
+        renderAcpModelEffortPill();
+        toast('已恢复默认思考等级');
+      }
+    } else {
+      renderAcpModelEffortPill();
+    }
     return;
   }
   const label = sel.options[sel.selectedIndex]?.textContent || value;
-  const hasLiveSession =
-    lc.interactive &&
-    Array.isArray(lc.snapshot?.sessions) &&
-    lc.snapshot.sessions.some(s => s.session_key === lc.sessionKey);
 
   const prevPendingModel = bucket.pendingModel;
   const prevPendingThoughtLevel = bucket.pendingThoughtLevel;
@@ -9501,6 +9727,7 @@ document.getElementById('wc-acp-model-effort-pill')?.addEventListener('change', 
 
   if (configId === 'model') {
     bucket.pendingModel = value;
+    bucket._modelCleared = false;
     if (isOrchestratorModel(value, label)) {
       bucket.pendingThoughtLevel = '';
       bucket._thoughtLevelCleared = true;
@@ -9512,9 +9739,18 @@ document.getElementById('wc-acp-model-effort-pill')?.addEventListener('change', 
     bucket._thoughtLevelCleared = false;
   }
 
+  const defaultPatch =
+    configId === 'model'
+      ? {
+          default_acp_model: value,
+          ...(isOrchestratorModel(value, label) ? { default_acp_thought_level: '' } : {}),
+        }
+      : { default_acp_thought_level: value };
+
   if (!hasLiveSession) {
+    await persistMainWorkspaceDefault(defaultPatch);
     renderAcpModelEffortPill();
-    toast(`已预选${configId === 'model' ? '模型' : '思考等级'}「${label}」，将在发送下一轮指令时生效`);
+    toast(`已保存${lc.sessionKey === 'main' ? '工作区默认' : '预选'}${configId === 'model' ? '模型' : '思考等级'}「${label}」，将在发送下一轮指令时生效`);
     return;
   }
 
@@ -9536,6 +9772,20 @@ document.getElementById('wc-acp-model-effort-pill')?.addEventListener('change', 
       bucket.currentThoughtLevelName = label;
       bucket.pendingThoughtLevel = '';
     }
+    if (lc.sessionKey === 'main') {
+      syncWorkspaceAcpCache({
+        default_acp_model:
+          configId === 'model'
+            ? value
+            : lc.detail?.workspace?.default_acp_model ?? bucket.currentModel ?? null,
+        default_acp_thought_level:
+          configId === 'model' && isOrchestratorModel(value, label)
+            ? null
+            : configId === 'thought_level'
+              ? value
+              : lc.detail?.workspace?.default_acp_thought_level ?? null,
+      });
+    }
     const snap = await api.getWorkspaceRuntime(lc.wsId, 50).catch(() => null);
     if (snap && state.liveConsole.wsId === lc.wsId) {
       state.liveConsole.snapshot = snap;
@@ -9550,7 +9800,8 @@ document.getElementById('wc-acp-model-effort-pill')?.addEventListener('change', 
   } catch (err) {
     const msg = String(err?.message || '');
     if (msg.includes('not active on node') || msg.includes('not alive')) {
-      toast(`已预选${configId === 'model' ? '模型' : '思考等级'}「${label}」，将在发送下一轮指令时生效`);
+      await persistMainWorkspaceDefault(defaultPatch);
+      toast(`已保存${lc.sessionKey === 'main' ? '工作区默认' : '预选'}${configId === 'model' ? '模型' : '思考等级'}「${label}」，将在发送下一轮指令时生效`);
     } else {
       bucket.pendingModel = prevPendingModel;
       bucket.pendingThoughtLevel = prevPendingThoughtLevel;
@@ -10814,6 +11065,12 @@ document.getElementById('new-workspace-form')?.addEventListener('submit', async 
     submitBtn.textContent = '提交中...';
   }
 
+  const cwAcpModel = document.getElementById('cw-acp-model')?.value.trim() || '';
+  const cwAcpThought =
+    cwAcpModel && isOrchestratorModel(cwAcpModel, '')
+      ? ''
+      : (document.getElementById('cw-acp-thought-level')?.value.trim() || '');
+
   let createdWs = null;
   let followUpErr = null;
   try {
@@ -10833,6 +11090,8 @@ document.getElementById('new-workspace-form')?.addEventListener('submit', async 
         disk_quota_mb: diskQuotaMb,
         affinity_tags: affinityTags,
         routing_keywords: splitCsv(document.getElementById('cw-routing-keywords')?.value),
+        ...(cwAcpModel ? { default_acp_model: cwAcpModel } : {}),
+        ...(cwAcpThought ? { default_acp_thought_level: cwAcpThought } : {}),
         ...(seedFiles.length ? { seed_files: seedFiles } : {}),
         ...(pdsCreate.enabled ? { process_data_store: pdsCreate } : {}),
         ...(state.cwResourceBindings.length ? { resource_bindings: state.cwResourceBindings } : {}),
@@ -10863,6 +11122,8 @@ document.getElementById('new-workspace-form')?.addEventListener('submit', async 
               session_mode: cwAcpSessionMode,
               session_key: cwAcpSessionKey,
               permission_mode: cwAcpPerm,
+              ...(cwAcpModel ? { model: cwAcpModel } : {}),
+              ...(cwAcpThought ? { thought_level: cwAcpThought } : {}),
               prompt: cmd,
             }
           : null;
@@ -11194,7 +11455,7 @@ function feFileIcon(node) {
   return tag('TXT', 'bg-slate-50 text-slate-500 border-slate-200');
 }
 
-function feZoneBadge(zone) {
+function feZoneBadge(zone, relPath = '') {
   if (zone === 'process_data') {
     return '<span class="px-1.5 py-0.5 rounded-full border border-cyan-200 bg-cyan-50 text-cyan-800 text-[10px] font-semibold">中间数据 · 只读</span>';
   }
@@ -11206,6 +11467,10 @@ function feZoneBadge(zone) {
   }
   if (zone === 'system') {
     return '<span class="px-1.5 py-0.5 rounded-full border border-violet-200 bg-violet-50 text-violet-700 text-[10px] font-semibold">系统目录</span>';
+  }
+  const cleanPath = String(relPath || '').replace(/^\/+/, '');
+  if (cleanPath === 'drafts' || cleanPath.startsWith('drafts/')) {
+    return '<span class="px-1.5 py-0.5 rounded-full border border-indigo-200 bg-indigo-50 text-indigo-700 text-[10px] font-semibold">草案 · Git</span>';
   }
   return '<span class="px-1.5 py-0.5 rounded-full border border-slate-200 bg-slate-100 text-slate-700 text-[10px] font-semibold">工作区文件</span>';
 }
@@ -11557,7 +11822,10 @@ function feRenderStatusBanners(w, treeResp) {
       const repoUrl = liveDataRepo?.remote_url || ds?.git_repo_url || w.process_data_store?.git_repo_url || '--';
       const branch = fallbackDataRepo.detached_head ? '游离 HEAD' : fallbackDataRepo.branch || 'main';
       const shaShort = (fallbackDataRepo.head_sha || '--').slice(0, 8);
-      const diskMb = ds?.disk_used_mb ?? w.data_disk_used_mb ?? 0;
+      const diskMb =
+        ds?.disk_used_mb != null && ds.disk_used_mb > 0
+          ? ds.disk_used_mb
+          : (w.data_disk_used_mb ?? ds?.disk_used_mb ?? 0);
       const polLabel = DATA_POLICY_LABELS[ds?.sync_policy || w.process_data_store?.sync_policy] || '自动提交并推送';
       const expKey = `${w.workspace_id}:data`;
       const expanded = Boolean(state.wsGitDirtyExpanded[expKey]);
@@ -11583,7 +11851,8 @@ function feRenderStatusBanners(w, treeResp) {
         `<button type="button" id="fe-data-refresh-btn" ${canLive ? '' : 'disabled'} title="拉取远端最新提交（仅工作树干净且可 fast-forward 时自动更新）" class="px-2.5 py-1 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-50 text-emerald-800 font-semibold disabled:opacity-40 shrink-0">↓ 拉取刷新</button>` +
         `<button type="button" id="fe-data-push-btn" ${canLive ? '' : 'disabled'} class="px-3 py-1 rounded-lg bg-cyan-700 text-white font-semibold hover:bg-cyan-800 disabled:opacity-40 shrink-0">立即推送远端</button>` +
         `</div>` +
-        (expanded ? renderGitDirtySamplePanel(fallbackDataRepo) : '');
+        (expanded ? renderGitDirtySamplePanel(fallbackDataRepo) : '') +
+        renderDataSyncGuidanceBanner(w, fallbackDataRepo, ds);
     }
   }
 }
@@ -12295,8 +12564,9 @@ function renderWorkspaceFilesView() {
         const childCache = entry.is_dir ? feState.dirCache[entry.path] : null;
         const isSel = feState.selectedPath === entry.path;
         let tag = '';
-        if (entry.is_dir && depth === 0) {
+        if (feState.scope !== 'data' && entry.is_dir && depth === 0) {
           if (entry.path === 'artifacts') tag = '<span class="px-1 rounded text-[9px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">Git</span>';
+          else if (entry.path === 'drafts') tag = '<span class="px-1 rounded text-[9px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">Git</span>';
           else if (entry.path === 'tmp') tag = '<span class="px-1 rounded text-[9px] font-bold bg-amber-50 text-amber-800 border border-amber-200">本地</span>';
           else if (entry.path === '.taskflow') tag = '<span class="px-1 rounded text-[9px] font-bold bg-violet-50 text-violet-700 border border-violet-200">系统</span>';
         }
@@ -12405,7 +12675,7 @@ function renderWorkspaceFilesView() {
     }
     const rows = items
       .map(ch => {
-        const z = feZoneBadge(ch.zone);
+        const z = feZoneBadge(ch.zone, ch.path);
         const editableChild = canEditWs && !feIsProtectedPath(ch.path);
         const acts = ch.is_dir
           ? `<button type="button" data-fe-select="${esc(ch.path)}" class="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-[11px]">打开</button>` +
@@ -12447,7 +12717,7 @@ function renderWorkspaceFilesView() {
   const metaCard =
     '<div class="p-3 rounded-xl border border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">' +
     '<div class="min-w-0">' +
-    `<div class="flex flex-wrap items-center gap-2">${feFileIcon({ isDir: false, path: feState.selectedPath })}<span class="badge-mono font-bold text-slate-900">${esc(feState.selectedPath)}</span>${feZoneBadge(fZone)}</div>` +
+    `<div class="flex flex-wrap items-center gap-2">${feFileIcon({ isDir: false, path: feState.selectedPath })}<span class="badge-mono font-bold text-slate-900">${esc(feState.selectedPath)}</span>${feZoneBadge(fZone, feState.selectedPath)}</div>` +
     `<div class="text-[11px] text-slate-500 mt-1">大小：<span class="badge-mono">${formatBytes(fSize)}</span> · 修改时间：<span class="badge-mono">${esc(fMtime)}</span>${fData?.mime_type ? ` · 类型：<span class="badge-mono">${esc(fData.mime_type)}</span>` : ''} · ${isDataScope || !editableFile ? '只读' : '可在线编辑'}</div>` +
     '</div>' +
     '<div class="flex flex-wrap gap-1.5">' +
@@ -15646,6 +15916,7 @@ function openCreateWorkspacePrefill(draft) {
   renderCwResSummary();
   populateCredentialPickers();
   updateCreateDefaultsUI();
+  syncAcpDefaultSelectPair('cw-acp-model', 'cw-acp-thought-level', '', '');
   renderCwMdList();
   openModal('create-workspace-modal');
 }
@@ -15663,6 +15934,7 @@ draftsMod = initDraftsModule({
   openWorkspaceFiles: (wsId, path) => openWorkspaceFilesView(wsId, { path }),
   openLiveConsole,
   openCreateWorkspacePrefill,
+  stripPreviewMarkdown: stripConsolePreviewMarkdown,
 });
 
 [

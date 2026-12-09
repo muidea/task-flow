@@ -401,6 +401,8 @@ async fn workspace_and_data_dir_git_status_e2e_covers_dirty_ahead_insync_behind_
             credential_ref: None,
         }),
         resource_bindings: Vec::new(),
+        default_acp_model: None,
+        default_acp_thought_level: None,
     };
     let ws: Workspace = client
         .post(format!("{control_url}/api/v1/workspaces"))

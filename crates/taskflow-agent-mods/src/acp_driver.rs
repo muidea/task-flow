@@ -36,8 +36,10 @@ pub struct AcpServerInitInfo {
 pub struct AcpSessionRuntimeMeta {
     pub model_id: Option<String>,
     pub model_name: Option<String>,
+    pub model_config_id: Option<String>,
     pub thought_level: Option<String>,
     pub thought_level_name: Option<String>,
+    pub thought_level_config_id: Option<String>,
     pub available_models: Vec<AcpConfigOptionChoice>,
     pub available_thought_levels: Vec<AcpConfigOptionChoice>,
 }
@@ -46,8 +48,10 @@ impl AcpSessionRuntimeMeta {
     pub fn is_empty(&self) -> bool {
         self.model_id.is_none()
             && self.model_name.is_none()
+            && self.model_config_id.is_none()
             && self.thought_level.is_none()
             && self.thought_level_name.is_none()
+            && self.thought_level_config_id.is_none()
             && self.available_models.is_empty()
             && self.available_thought_levels.is_empty()
     }
@@ -59,11 +63,17 @@ impl AcpSessionRuntimeMeta {
                 self.model_name = fallback.model_name.clone();
             }
         }
+        if self.model_config_id.is_none() {
+            self.model_config_id = fallback.model_config_id.clone();
+        }
         if self.thought_level.is_none() {
             self.thought_level = fallback.thought_level.clone();
             if self.thought_level_name.is_none() {
                 self.thought_level_name = fallback.thought_level_name.clone();
             }
+        }
+        if self.thought_level_config_id.is_none() {
+            self.thought_level_config_id = fallback.thought_level_config_id.clone();
         }
         if self.available_models.is_empty() {
             self.available_models = fallback.available_models.clone();
@@ -658,6 +668,19 @@ impl AcpProcessClient {
             .await
     }
 
+    pub async fn session_set_model(
+        &self,
+        acp_session_id: &str,
+        model_id: &str,
+    ) -> TaskFlowResult<Value> {
+        let params = json!({
+            "sessionId": acp_session_id,
+            "modelId": model_id,
+        });
+        self.call("session/set_model", params, Duration::from_secs(15))
+            .await
+    }
+
     pub async fn session_prompt(
         &self,
         acp_session_id: &str,
@@ -848,6 +871,74 @@ fn select_config_option<'a>(
         })
 }
 
+fn normalize_effort_suffix(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" | "low" | "medium" | "high" | "xhigh" | "max" => {
+            Some(raw.trim().to_ascii_lowercase())
+        }
+        "extra" => Some("xhigh".to_string()),
+        _ => None,
+    }
+}
+
+fn resolve_known_agy_display_alias(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "orchestrator (neon)" => Some("gemini-pro-orchestrator-neon"),
+        "orchestrator (carbon)" => Some("gemini-pro-orchestrator"),
+        "orchestrator (argon)" => Some("gemini-pro-orchestrator-argon"),
+        "gemini 4 neon" => Some("gemini-4-neon"),
+        "gemini 4 carbon" => Some("gemini-4-carbon"),
+        "gemini 4 hydrogen" => Some("gemini-4-hydrogen"),
+        "claude opus 5.5" => Some("claude-opus-5-5"),
+        "claude sonnet 5.5" => Some("claude-sonnet-5-5"),
+        _ => None,
+    }
+}
+
+/// Resolves a configured model string (which may be a concrete ACP option `value` or a
+/// human-readable display name such as `"Orchestrator (Neon)"` or `"Gemini 4 Neon (High)"` from
+/// `agy` `settings.json`) against the session's advertised `available_models` (with static
+/// known `agy` display-name alias fallback when `available_models` is empty).
+/// Returns `(resolved_model_id, optional_implied_thought_level)`.
+pub fn resolve_acp_model_and_thought_hint(
+    raw_model: &str,
+    available_models: &[AcpConfigOptionChoice],
+) -> (String, Option<String>) {
+    let trimmed = raw_model.trim();
+    if trimmed.is_empty() {
+        return (String::new(), None);
+    }
+    if let Some(found) = available_models
+        .iter()
+        .find(|c| c.value.eq_ignore_ascii_case(trimmed) || c.name.eq_ignore_ascii_case(trimmed))
+    {
+        return (found.value.clone(), None);
+    }
+    if let Some(alias) = resolve_known_agy_display_alias(trimmed) {
+        return (alias.to_string(), None);
+    }
+    if trimmed.ends_with(')')
+        && let Some(open_idx) = trimmed.rfind('(')
+    {
+        let base = trimmed[..open_idx].trim();
+        let eff_raw = trimmed[open_idx + 1..trimmed.len() - 1].trim();
+        if let Some(mapped_effort) = normalize_effort_suffix(eff_raw)
+            && !base.is_empty()
+        {
+            if let Some(found) = available_models
+                .iter()
+                .find(|c| c.value.eq_ignore_ascii_case(base) || c.name.eq_ignore_ascii_case(base))
+            {
+                return (found.value.clone(), Some(mapped_effort));
+            }
+            if let Some(alias) = resolve_known_agy_display_alias(base) {
+                return (alias.to_string(), Some(mapped_effort));
+            }
+        }
+    }
+    (trimmed.to_string(), None)
+}
+
 pub fn extract_session_runtime_meta(val: &Value) -> AcpSessionRuntimeMeta {
     let mut meta = AcpSessionRuntimeMeta::default();
 
@@ -857,6 +948,7 @@ pub fn extract_session_runtime_meta(val: &Value) -> AcpSessionRuntimeMeta {
         .and_then(Value::as_array)
     {
         if let Some(model_opt) = select_config_option(opts, "model", &["model"]) {
+            meta.model_config_id = non_empty_str(model_opt.get("id"));
             collect_config_option_choices(model_opt.get("options"), &mut meta.available_models);
             meta.model_id = non_empty_str(
                 model_opt
@@ -872,6 +964,7 @@ pub fn extract_session_runtime_meta(val: &Value) -> AcpSessionRuntimeMeta {
             "thought_level",
             &["thought_level", "reasoning_effort", "effort"],
         ) {
+            meta.thought_level_config_id = non_empty_str(tl_opt.get("id"));
             collect_config_option_choices(
                 tl_opt.get("options"),
                 &mut meta.available_thought_levels,
@@ -945,11 +1038,15 @@ pub fn merge_runtime_meta_from_update(meta: &mut AcpSessionRuntimeMeta, payload:
             meta.model_id = fresh.model_id;
             meta.model_name = fresh.model_name;
         }
+        if fresh.model_config_id.is_some() {
+            meta.model_config_id = fresh.model_config_id;
+        }
         if !fresh.available_models.is_empty() {
             meta.available_models = fresh.available_models;
         }
         meta.thought_level = fresh.thought_level;
         meta.thought_level_name = fresh.thought_level_name;
+        meta.thought_level_config_id = fresh.thought_level_config_id;
         meta.available_thought_levels = fresh.available_thought_levels;
         return *meta != before;
     }
@@ -2069,6 +2166,91 @@ mod tests {
                 "update": { "sessionUpdate": "current_mode_update", "currentModeId": "auto" }
             }))
             .is_none()
+        );
+    }
+
+    #[test]
+    fn resolve_acp_model_and_thought_hint_and_extract_dynamic_config_ids() {
+        use super::{AcpConfigOptionChoice, resolve_acp_model_and_thought_hint};
+
+        let models = vec![
+            AcpConfigOptionChoice {
+                value: "gemini-pro-orchestrator-neon".to_string(),
+                name: "Orchestrator (Neon)".to_string(),
+            },
+            AcpConfigOptionChoice {
+                value: "gemini-4-neon".to_string(),
+                name: "Gemini 4 Neon".to_string(),
+            },
+        ];
+
+        assert_eq!(
+            resolve_acp_model_and_thought_hint("gemini-pro-orchestrator-neon", &models),
+            ("gemini-pro-orchestrator-neon".to_string(), None)
+        );
+        assert_eq!(
+            resolve_acp_model_and_thought_hint("Orchestrator (Neon)", &models),
+            ("gemini-pro-orchestrator-neon".to_string(), None)
+        );
+        assert_eq!(
+            resolve_acp_model_and_thought_hint("Gemini 4 Neon (High)", &models),
+            ("gemini-4-neon".to_string(), Some("high".to_string()))
+        );
+        assert_eq!(
+            resolve_acp_model_and_thought_hint("  custom-model-v1  ", &models),
+            ("custom-model-v1".to_string(), None)
+        );
+        // Empty available_models still resolves known agy display-name aliases.
+        assert_eq!(
+            resolve_acp_model_and_thought_hint("Orchestrator (Neon)", &[]),
+            ("gemini-pro-orchestrator-neon".to_string(), None)
+        );
+        assert_eq!(
+            resolve_acp_model_and_thought_hint("Gemini 4 Neon (High)", &[]),
+            ("gemini-4-neon".to_string(), Some("high".to_string()))
+        );
+
+        let codex_open = json!({
+            "sessionId": "codex-sid-1",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "gpt-5.4",
+                    "options": [{ "value": "gpt-5.4", "name": "GPT 5.4" }]
+                },
+                {
+                    "id": "reasoning_effort",
+                    "category": "thought_level",
+                    "currentValue": "medium",
+                    "options": [
+                        { "value": "low", "name": "Low" },
+                        { "value": "medium", "name": "Medium" },
+                        { "value": "high", "name": "High" }
+                    ]
+                }
+            ]
+        });
+        let mut meta = extract_session_runtime_meta(&codex_open);
+        assert_eq!(meta.model_config_id.as_deref(), Some("model"));
+        assert_eq!(meta.model_id.as_deref(), Some("gpt-5.4"));
+        assert_eq!(
+            meta.thought_level_config_id.as_deref(),
+            Some("reasoning_effort")
+        );
+        assert_eq!(meta.thought_level.as_deref(), Some("medium"));
+
+        let delta = json!({
+            "sessionUpdate": "config_option_update",
+            "configId": "reasoning_effort",
+            "value": "high",
+            "name": "High"
+        });
+        assert!(merge_runtime_meta_from_update(&mut meta, &delta));
+        assert_eq!(meta.thought_level.as_deref(), Some("high"));
+        assert_eq!(
+            meta.thought_level_config_id.as_deref(),
+            Some("reasoning_effort")
         );
     }
 }

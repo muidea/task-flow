@@ -749,6 +749,10 @@ pub struct Workspace {
     pub resource_bundle_digest: Option<String>,
     #[serde(default)]
     pub node_synced_resource_digest: Option<String>,
+    #[serde(default)]
+    pub default_acp_model: Option<String>,
+    #[serde(default)]
+    pub default_acp_thought_level: Option<String>,
     pub active_task_id: Option<String>,
     pub active_item_id: Option<String>,
     pub pending_interaction: Option<PendingInteraction>,

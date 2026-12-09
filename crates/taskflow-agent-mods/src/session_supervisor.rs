@@ -2,8 +2,9 @@ use crate::{
     acp_driver::{
         AcpNotificationEvent, AcpPermissionPrompt, AcpProcessClient, AcpSessionOpenResult,
         AcpSessionRuntimeMeta, ActiveTurnBridge, PermissionReplyTx, merge_runtime_meta_from_update,
+        resolve_acp_model_and_thought_hint,
     },
-    acp_profiles::{AgentProfileConfig, AgentProfileRegistry},
+    acp_profiles::{AgentProfileConfig, AgentProfileRegistry, detect_agy_settings_default_model},
     git_workspace::{CheckpointPushOutput, GitWorkspaceService},
     ipc_sidecar::IpcSidecarServer,
     messages::{
@@ -509,6 +510,8 @@ pub struct HostedWorkspaceRuntime {
     pub data_disk_used_mb: u64,
     pub synced_commit_sha: Option<String>,
     pub synced_resource_digest: Option<String>,
+    pub default_acp_model: Option<String>,
+    pub default_acp_thought_level: Option<String>,
     pub resource_env_vars: BTreeMap<String, String>,
     pub context_revision: i64,
     pub status: WorkspaceStatus,
@@ -1286,6 +1289,8 @@ async fn activate_workspace_session(
         synced_resource_digest: materialized_on_activate
             .as_ref()
             .and_then(|m| m.synced_digest.clone()),
+        default_acp_model: req.runtime_spec.default_acp_model.clone(),
+        default_acp_thought_level: req.runtime_spec.default_acp_thought_level.clone(),
         resource_env_vars: materialized_on_activate
             .as_ref()
             .map(|m| m.env_vars.clone())
@@ -1744,11 +1749,15 @@ async fn refresh_live_data_anchor_for_checkpoint(
     let (branch, head_sha, dirty_count, _) = git_lease
         .inspect_data_repo_status(&data_dir, Some(&fallback_branch))
         .await;
+    let disk_used_mb = git_lease
+        .compute_dir_size_mb_bounded(&data_dir, Duration::from_secs(60), Duration::from_secs(3))
+        .await;
     {
         let mut g = rt.lock().await;
         g.data_repo_branch = Some(branch.clone());
         g.data_repo_head_sha = head_sha.clone();
         g.data_repo_dirty_count = dirty_count;
+        g.data_disk_used_mb = disk_used_mb;
     }
     Some(ProcessDataAnchor {
         git_repo_url: sanitize_git_url_for_display(&pds.git_repo_url),
@@ -4165,6 +4174,8 @@ async fn recover_workspace_after_restart(
         data_disk_used_mb: rec_data_disk,
         synced_commit_sha: local_head.clone(),
         synced_resource_digest: rec_synced_digest,
+        default_acp_model: None,
+        default_acp_thought_level: None,
         resource_env_vars: rec_env_vars,
         context_revision: recovered_context_revision
             .unwrap_or(0)
@@ -4831,6 +4842,8 @@ struct EnsuredAcpSession {
     bootstrap_context: Option<String>,
     reused_existing: bool,
     prior_turn_count: u32,
+    persisted_model: Option<String>,
+    persisted_thought_level: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4893,6 +4906,8 @@ async fn ensure_persistent_acp_session(
                 bootstrap_context: None,
                 reused_existing: true,
                 prior_turn_count: existing_turns,
+                persisted_model: None,
+                persisted_thought_level: None,
             });
         }
         client.terminate().await;
@@ -4960,16 +4975,34 @@ async fn ensure_persistent_acp_session(
 
     let mut bootstrap_context: Option<String> = None;
     let mut prior_turn_count: u32 = 0;
+    let mut persisted_model: Option<String> = None;
+    let mut persisted_thought_level: Option<String> = None;
 
     let acp_session_res: TaskFlowResult<AcpSessionOpenResult> =
         if let Ok(meta_bytes) = tokio::fs::read(&meta_path).await {
             if let Ok(meta) = serde_json::from_slice::<PersistedSessionMeta>(&meta_bytes) {
                 prior_turn_count = meta.turn_count;
+                if !meta.closed {
+                    persisted_model = meta
+                        .current_model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    persisted_thought_level = meta
+                        .current_thought_level
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
                 let persisted_fallback_meta = AcpSessionRuntimeMeta {
                     model_id: meta.current_model.clone(),
                     model_name: meta.current_model_name.clone(),
+                    model_config_id: None,
                     thought_level: meta.current_thought_level.clone(),
                     thought_level_name: meta.current_thought_level_name.clone(),
+                    thought_level_config_id: None,
                     available_models: meta.available_models.clone(),
                     available_thought_levels: meta.available_thought_levels.clone(),
                 };
@@ -5067,6 +5100,8 @@ async fn ensure_persistent_acp_session(
         bootstrap_context,
         reused_existing: false,
         prior_turn_count,
+        persisted_model,
+        persisted_thought_level,
     })
 }
 
@@ -5521,6 +5556,8 @@ async fn launch_acp_turn(
                 bootstrap_context: bootstrap,
                 reused_existing,
                 prior_turn_count,
+                persisted_model,
+                persisted_thought_level,
             } = match startup_res {
                 AcpStartupOutcome::Ready(ensured) => ensured,
                 AcpStartupOutcome::Stopped(StopReason::Fenced, _) => {
@@ -5750,14 +5787,21 @@ async fn launch_acp_turn(
                 .contains_key("TASKFLOW_RESOURCES_FILE");
             let data_dir_hint = if turn_index == 1 || bootstrap.is_some() {
                 let mut sections = Vec::new();
+                let tmp_path = workspace_dir.join("tmp");
+                let art_path = workspace_dir.join("artifacts");
                 if let Some(ref ddir) = active_data_dir {
-                    let tmp_path = workspace_dir.join("tmp");
-                    let art_path = workspace_dir.join("artifacts");
                     sections.push(format!(
-                        "[TaskFlow Directory Layout]\n- Workspace dir ($TASKFLOW_WORKSPACE_DIR): {} (requirements, docs, deliverables under $TASKFLOW_ARTIFACTS_DIR = {})\n- Process data dir ($TASKFLOW_DATA_DIR): {} (source code & bulky build outputs managed via separate Git)\n- Temp dir ($TASKFLOW_TMP_DIR): {}",
+                        "[TaskFlow Directory Layout]\n- Workspace dir ($TASKFLOW_WORKSPACE_DIR): {} (authoritative requirements, designs, release checklists, delivery status, handed-over drafts/, and deliverables under $TASKFLOW_ARTIFACTS_DIR = {}; keep workspace authoritative docs updated when code/data advances or releases)\n- Process data dir ($TASKFLOW_DATA_DIR): {} (source code, orchestration scripts & bulky build outputs managed via separate Git)\n- Temp dir ($TASKFLOW_TMP_DIR): {} (ephemeral scratch files only; never tracked in Git or migrated across nodes)",
                         workspace_dir.display(),
                         art_path.display(),
                         ddir.display(),
+                        tmp_path.display(),
+                    ));
+                } else {
+                    sections.push(format!(
+                        "[TaskFlow Directory Layout]\n- Workspace dir ($TASKFLOW_WORKSPACE_DIR): {} (authoritative requirements, designs, release checklists, delivery status, handed-over drafts/, and deliverables under $TASKFLOW_ARTIFACTS_DIR = {}; keep authoritative docs in sync with actual delivery)\n- Temp dir ($TASKFLOW_TMP_DIR): {} (ephemeral scratch files only; never tracked in Git or migrated across nodes)",
+                        workspace_dir.display(),
+                        art_path.display(),
                         tmp_path.display(),
                     ));
                 }
@@ -5853,6 +5897,13 @@ async fn launch_acp_turn(
 
             {
                 let item_acp_cfg = resolve_acp_item_config(&item);
+                let (ws_default_model, ws_default_thought_level) = {
+                    let g = rt.lock().await;
+                    (
+                        g.default_acp_model.clone(),
+                        g.default_acp_thought_level.clone(),
+                    )
+                };
                 let (profile_default_model, profile_default_thought_level) = {
                     let reg = profile_registry.read().await;
                     reg.get(&agent_profile)
@@ -5864,49 +5915,104 @@ async fn launch_acp_turn(
                         })
                         .unwrap_or((None, None))
                 };
-                let desired_model = item_acp_cfg
-                    .model
+                let norm_opt = |opt: &Option<String>| {
+                    opt.as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                };
+                let live_agy_default = if agent_profile == "agy" {
+                    detect_agy_settings_default_model()
+                } else {
+                    None
+                };
+                let explicit_item_model = norm_opt(&item_acp_cfg.model);
+                let explicit_item_tl = norm_opt(&item_acp_cfg.thought_level);
+                let raw_desired_model = if reused_existing
+                    && explicit_item_model.is_none()
+                    && current_runtime_meta.model_id.is_some()
+                {
+                    None
+                } else {
+                    explicit_item_model
+                        .or_else(|| norm_opt(&ws_default_model))
+                        .or_else(|| norm_opt(&persisted_model))
+                        .or_else(|| norm_opt(&profile_default_model))
+                        .or(live_agy_default)
+                };
+                let (desired_model, implied_thought_level) = match raw_desired_model {
+                    Some(raw) => {
+                        let (resolved, hint) = resolve_acp_model_and_thought_hint(
+                            &raw,
+                            &current_runtime_meta.available_models,
+                        );
+                        ((!resolved.is_empty()).then_some(resolved), hint)
+                    }
+                    None => (None, None),
+                };
+                let target_is_orchestrator = desired_model
                     .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| {
-                        profile_default_model
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                    });
-                let desired_thought_level = item_acp_cfg
-                    .thought_level
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| {
-                        profile_default_thought_level
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                    });
+                    .or(current_runtime_meta.model_id.as_deref())
+                    .is_some_and(|m| m.to_ascii_lowercase().contains("orchestrator"));
+                let desired_thought_level = if target_is_orchestrator
+                    || (reused_existing && explicit_item_tl.is_none() && desired_model.is_none())
+                {
+                    None
+                } else {
+                    explicit_item_tl
+                        .or_else(|| norm_opt(&ws_default_thought_level))
+                        .or_else(|| norm_opt(&persisted_thought_level))
+                        .or(implied_thought_level)
+                        .or_else(|| norm_opt(&profile_default_thought_level))
+                };
 
                 let mut config_update_payload: Option<Value> = None;
                 if let Some(ref target_model) = desired_model
                     && current_runtime_meta.model_id.as_deref() != Some(target_model.as_str())
                 {
+                    let model_cfg_id = current_runtime_meta
+                        .model_config_id
+                        .clone()
+                        .unwrap_or_else(|| "model".to_string());
                     match client
-                        .session_set_config_option(&acp_session_id, "model", target_model)
+                        .session_set_config_option(&acp_session_id, &model_cfg_id, target_model)
                         .await
                     {
                         Ok(res) => {
                             merge_runtime_meta_from_update(&mut current_runtime_meta, &res);
                             config_update_payload = Some(res);
                         }
+                        Err(err) if current_runtime_meta.model_config_id.is_none() => {
+                            match client.session_set_model(&acp_session_id, target_model).await {
+                                Ok(_) => {
+                                    current_runtime_meta.model_id = Some(target_model.clone());
+                                    current_runtime_meta.model_name = current_runtime_meta
+                                        .available_models
+                                        .iter()
+                                        .find(|c| c.value == *target_model)
+                                        .map(|c| c.name.clone());
+                                    config_update_payload = Some(json!({
+                                        "configId": "model",
+                                        "value": target_model,
+                                    }));
+                                }
+                                Err(err2) => {
+                                    tracing::warn!(
+                                        workspace_id = %ws_id,
+                                        session_key = %session_key,
+                                        model = %target_model,
+                                        set_config_error = %err,
+                                        set_model_error = %err2,
+                                        "ACP model switch failed; continuing with server default"
+                                    );
+                                }
+                            }
+                        }
                         Err(err) => {
                             tracing::warn!(
                                 workspace_id = %ws_id,
                                 session_key = %session_key,
+                                config_id = %model_cfg_id,
                                 model = %target_model,
                                 error = %err,
                                 "ACP session/set_config_option(model) failed; continuing with server default"
@@ -5920,8 +6026,12 @@ async fn launch_acp_turn(
                     && supports_thought_level
                     && current_runtime_meta.thought_level.as_deref() != Some(target_tl.as_str())
                 {
+                    let tl_cfg_id = current_runtime_meta
+                        .thought_level_config_id
+                        .clone()
+                        .unwrap_or_else(|| "thought_level".to_string());
                     match client
-                        .session_set_config_option(&acp_session_id, "thought_level", target_tl)
+                        .session_set_config_option(&acp_session_id, &tl_cfg_id, target_tl)
                         .await
                     {
                         Ok(res) => {
@@ -5932,6 +6042,7 @@ async fn launch_acp_turn(
                             tracing::warn!(
                                 workspace_id = %ws_id,
                                 session_key = %session_key,
+                                config_id = %tl_cfg_id,
                                 thought_level = %target_tl,
                                 error = %err,
                                 "ACP session/set_config_option(thought_level) failed; continuing"
@@ -7044,6 +7155,14 @@ async fn handle_acp_send_turn(
         cfg.session_mode = SessionMode::MultiTurn;
         if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
             cfg.model = Some(m.to_string());
+            if m.to_ascii_lowercase().contains("orchestrator")
+                && thought_level
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+            {
+                cfg.thought_level = None;
+            }
         }
         if let Some(tl) = thought_level.map(str::trim).filter(|s| !s.is_empty()) {
             cfg.thought_level = Some(tl.to_string());
@@ -7332,20 +7451,62 @@ async fn handle_acp_set_session_config_option(
         )));
     }
 
-    let mut res_payload = client
-        .session_set_config_option(&acp_session_id, clean_cfg_id, clean_val)
-        .await?;
+    let (effective_val, _) = if clean_cfg_id == "model" {
+        resolve_acp_model_and_thought_hint(clean_val, &runtime_meta.available_models)
+    } else {
+        (clean_val.to_string(), None)
+    };
+    let wire_cfg_id = if clean_cfg_id == "model" {
+        runtime_meta
+            .model_config_id
+            .clone()
+            .unwrap_or_else(|| "model".to_string())
+    } else {
+        runtime_meta
+            .thought_level_config_id
+            .clone()
+            .unwrap_or_else(|| "thought_level".to_string())
+    };
+
+    let mut res_payload = match client
+        .session_set_config_option(&acp_session_id, &wire_cfg_id, &effective_val)
+        .await
+    {
+        Ok(res) => res,
+        Err(err) if clean_cfg_id == "model" && runtime_meta.model_config_id.is_none() => {
+            client
+                .session_set_model(&acp_session_id, &effective_val)
+                .await
+                .map_err(|_| err)?;
+            json!({
+                "configId": "model",
+                "value": effective_val,
+            })
+        }
+        Err(err) => return Err(err),
+    };
     merge_runtime_meta_from_update(&mut runtime_meta, &res_payload);
     if clean_cfg_id == "model" && runtime_meta.model_id.is_none() {
-        runtime_meta.model_id = Some(clean_val.to_string());
+        runtime_meta.model_id = Some(effective_val.clone());
+        runtime_meta.model_name = runtime_meta
+            .available_models
+            .iter()
+            .find(|c| c.value == effective_val)
+            .map(|c| c.name.clone());
     } else if clean_cfg_id == "thought_level" && runtime_meta.thought_level.is_none() {
-        runtime_meta.thought_level = Some(clean_val.to_string());
+        runtime_meta.thought_level = Some(effective_val);
     }
 
     let now = Utc::now();
     let now_str = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     {
         let mut g = rt.lock().await;
+        if clean_sk == "main" {
+            if let Some(ref m) = runtime_meta.model_id {
+                g.default_acp_model = Some(m.clone());
+            }
+            g.default_acp_thought_level = runtime_meta.thought_level.clone();
+        }
         let active_item_opt = g
             .active_item
             .as_ref()
@@ -8366,6 +8527,8 @@ while True:
             data_disk_used_mb: 0,
             synced_commit_sha: None,
             synced_resource_digest: None,
+            default_acp_model: None,
+            default_acp_thought_level: None,
             resource_env_vars: BTreeMap::new(),
             context_revision: 1,
             status,
@@ -9678,5 +9841,310 @@ for line in sys.stdin:
             !dumped.contains("leak.txt"),
             "symlinked attachment path must not be included in prompt blocks"
         );
+    }
+
+    #[tokio::test]
+    async fn acp_meta_replay_restores_orchestrator_uses_reasoning_effort_and_injects_layout() {
+        use super::{
+            PersistedSessionMeta, handle_acp_set_session_config_option, session_files_paths,
+        };
+        use taskflow_proto::SessionUpdateKind;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = ws_root.join("workspaces").join("WS-REPLAY-1");
+        std::fs::create_dir_all(ws_dir.join(".taskflow/sessions")).unwrap();
+
+        let trace_path = tmp.path().join("acp_trace.jsonl");
+        let script_path = tmp.path().join("mock_acp_replay.py");
+        let trace_lit = serde_json::to_string(&trace_path.to_string_lossy().to_string()).unwrap();
+        let script_body = format!(
+            r#"import json, sys
+
+TRACE_PATH = {trace_lit}
+cur_model = "gemini-4-neon"
+cur_effort = "medium"
+
+def record(obj):
+    with open(TRACE_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps(obj) + "\n")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def build_config_options():
+    opts = [
+        {{
+            "id": "model",
+            "category": "model",
+            "currentValue": cur_model,
+            "options": [
+                {{"value": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"}},
+                {{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}}
+            ]
+        }}
+    ]
+    if "orchestrator" not in cur_model:
+        opts.append({{
+            "id": "reasoning_effort",
+            "category": "thought_level",
+            "currentValue": cur_effort,
+            "options": [
+                {{"value": "low", "name": "Low"}},
+                {{"value": "medium", "name": "Medium"}},
+                {{"value": "high", "name": "High"}}
+            ]
+        }})
+    return opts
+
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        record({{"method": "initialize"}})
+        send({{
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {{
+                "protocolVersion": 1,
+                "agentInfo": {{"name": "mock-replay", "version": "1.0.0"}},
+                "agentCapabilities": {{"loadSession": True, "sessionCapabilities": {{"resume": True}}}}
+            }}
+        }})
+    elif method == "session/resume" or method == "session/new":
+        record({{"method": method, "sessionId": params.get("sessionId")}})
+        send({{
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {{
+                "sessionId": "mock-sid-replay",
+                "configOptions": build_config_options()
+            }}
+        }})
+    elif method == "session/set_config_option":
+        cid = params.get("configId")
+        val = params.get("value")
+        record({{"method": "session/set_config_option", "configId": cid, "value": val}})
+        if cid == "model":
+            cur_model = val
+        elif cid == "reasoning_effort":
+            cur_effort = val
+        send({{
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {{
+                "configOptions": build_config_options()
+            }}
+        }})
+    elif method == "session/prompt":
+        prompt_blocks = params.get("prompt") or []
+        prompt_text = "\n".join(b.get("text", "") for b in prompt_blocks if isinstance(b, dict))
+        record({{"method": "session/prompt", "text": prompt_text}})
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+"#
+        );
+        std::fs::write(&script_path, script_body).unwrap();
+        #[cfg(windows)]
+        let py_bin = "python".to_string();
+        #[cfg(not(windows))]
+        let py_bin = "python3".to_string();
+
+        // Pre-seed main.meta.json with Orchestrator selected in a prior non-closed session.
+        let (_, meta_path, _) = session_files_paths(&ws_dir, "main");
+        let seed_meta = PersistedSessionMeta {
+            session_key: "main".to_string(),
+            acp_session_id: "mock-sid-replay".to_string(),
+            agent_profile: "mock-acp".to_string(),
+            turn_count: 0,
+            updated_at: "2026-12-09T00:00:00Z".to_string(),
+            current_model: Some("gemini-pro-orchestrator-neon".to_string()),
+            current_model_name: Some("Orchestrator (Neon)".to_string()),
+            current_thought_level: None,
+            current_thought_level_name: None,
+            available_models: Vec::new(),
+            available_thought_levels: Vec::new(),
+            closed: false,
+        };
+        std::fs::write(&meta_path, serde_json::to_vec_pretty(&seed_meta).unwrap()).unwrap();
+
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let profile_registry = build_mock_profile_registry(&py_bin, &script_path, &ws_dir).await;
+        let (task, item) = make_test_task_and_item(
+            "WS-REPLAY-1",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".to_string(),
+                session_key: Some("main".to_string()),
+                session_mode: SessionMode::MultiTurn,
+                prompt: "verify replay and layout".to_string(),
+                ..Default::default()
+            },
+        );
+        let (rt, workspaces) = make_test_runtime(
+            "WS-REPLAY-1",
+            &ws_dir,
+            Some(task.clone()),
+            Some(item.clone()),
+            WorkspaceStatus::Idle,
+        );
+        let mut sub = rt
+            .lock()
+            .await
+            .ring
+            .lock()
+            .unwrap()
+            .subscribe_with_backfill(0);
+
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-replay".to_string(),
+            control_url: "http://127.0.0.1:1".to_string(),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+
+        launch_acp_turn(
+            rt.clone(),
+            workspaces.clone(),
+            deps.git_handle.clone(),
+            deps.tasks.clone(),
+            http,
+            deps.hub.clone(),
+            cfg,
+            profile_registry,
+            task,
+            item,
+            "main".to_string(),
+            "mock-acp".to_string(),
+            AcpPermissionMode::AutoInWorkspace,
+            SessionMode::MultiTurn,
+            "verify replay and layout".to_string(),
+        )
+        .await
+        .expect("replay turn launch should succeed");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut turn_done = false;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(ConsoleStreamEvent::SessionUpdate { update })) =
+                tokio::time::timeout_at(deadline, sub.rx.recv()).await
+                && update.kind == SessionUpdateKind::TurnCompleted
+            {
+                turn_done = true;
+                break;
+            }
+        }
+        assert!(turn_done, "expected TurnCompleted for replayed session");
+
+        {
+            let g = rt.lock().await;
+            let summary = g.session_summaries.get("main").expect("main summary");
+            assert_eq!(
+                summary.current_model.as_deref(),
+                Some("gemini-pro-orchestrator-neon")
+            );
+        }
+
+        // Now hot-switch back to gemini-4-neon and set thought_level=high -> must send configId="reasoning_effort".
+        let sw_model_cmd = WorkspaceInputCommand {
+            expected_epoch: 1,
+            idempotency_key: "cmd-replay-model".to_string(),
+            payload: WorkspaceInputPayload::SetSessionConfigOption {
+                session_key: "main".to_string(),
+                config_id: "model".to_string(),
+                value: "gemini-4-neon".to_string(),
+            },
+        };
+        let ack_model = handle_acp_set_session_config_option(
+            &rt,
+            "WS-REPLAY-1",
+            &sw_model_cmd,
+            "main",
+            "model",
+            "gemini-4-neon",
+        )
+        .await
+        .expect("model hot-switch should succeed");
+        assert!(ack_model.accepted);
+
+        let sw_effort_cmd = WorkspaceInputCommand {
+            expected_epoch: 1,
+            idempotency_key: "cmd-replay-effort".to_string(),
+            payload: WorkspaceInputPayload::SetSessionConfigOption {
+                session_key: "main".to_string(),
+                config_id: "thought_level".to_string(),
+                value: "high".to_string(),
+            },
+        };
+        let ack_effort = handle_acp_set_session_config_option(
+            &rt,
+            "WS-REPLAY-1",
+            &sw_effort_cmd,
+            "main",
+            "thought_level",
+            "high",
+        )
+        .await
+        .expect("dynamic reasoning_effort hot-switch should succeed");
+        assert!(ack_effort.accepted);
+
+        let trace_raw = std::fs::read_to_string(&trace_path).unwrap();
+        let entries: Vec<serde_json::Value> = trace_raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            entries.iter().any(|e| e["method"] == "session/resume"),
+            "expected session/resume call in trace: {entries:?}"
+        );
+        assert!(
+            entries.iter().any(|e| {
+                e["method"] == "session/set_config_option"
+                    && e["configId"] == "model"
+                    && e["value"] == "gemini-pro-orchestrator-neon"
+            }),
+            "expected persisted Orchestrator replay via set_config_option even when resume returned default model: {entries:?}"
+        );
+        assert!(
+            entries.iter().any(|e| {
+                e["method"] == "session/set_config_option"
+                    && e["configId"] == "reasoning_effort"
+                    && e["value"] == "high"
+            }),
+            "expected dynamic thought_level_config_id='reasoning_effort' on hot-switch: {entries:?}"
+        );
+        let prompt_entry = entries
+            .iter()
+            .find(|e| e["method"] == "session/prompt")
+            .expect("expected session/prompt entry");
+        let prompt_txt = prompt_entry["text"].as_str().unwrap_or("");
+        assert!(
+            prompt_txt.contains("[TaskFlow Directory Layout]"),
+            "expected [TaskFlow Directory Layout] even without data_dir: {prompt_txt}"
+        );
+        assert!(
+            prompt_txt.contains("$TASKFLOW_WORKSPACE_DIR")
+                && prompt_txt.contains("$TASKFLOW_TMP_DIR"),
+            "expected workspace & tmp dir layout hints: {prompt_txt}"
+        );
+
+        {
+            let mut g = rt.lock().await;
+            stop_active_run(&mut g, StopReason::Fenced).await;
+        }
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
     }
 }

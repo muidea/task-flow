@@ -2067,6 +2067,8 @@ mod tests {
             node_synced_commit_sha: None,
             resource_bundle_digest: None,
             node_synced_resource_digest: None,
+            default_acp_model: None,
+            default_acp_thought_level: None,
             active_task_id: None,
             active_item_id: None,
             pending_interaction: None,
@@ -2188,6 +2190,8 @@ mod tests {
                     seed_files: vec![],
                     process_data_store: None,
                     resource_bindings: vec![],
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
                 },
                 None,
             )

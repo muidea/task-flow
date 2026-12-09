@@ -1054,13 +1054,20 @@ async fn get_workspace_files_tree(
                     scoped_git_token: None,
                 };
                 let st = git.inspect_repo_git_status(&root, &opts).await;
+                let disk_used_mb = git
+                    .compute_dir_size_mb_bounded(
+                        &root,
+                        Duration::from_secs(60),
+                        Duration::from_millis(1200),
+                    )
+                    .await;
                 Some(DataRepoStatusSummary {
                     enabled: true,
                     git_repo_url: st.remote_url.unwrap_or_default(),
                     branch: st.branch.unwrap_or_else(|| "HEAD".to_string()),
                     head_sha: st.head_sha,
                     dirty_count: st.dirty_count,
-                    disk_used_mb: 0,
+                    disk_used_mb,
                     active_data_dir: Some(root.to_string_lossy().to_string()),
                     sync_policy: Default::default(),
                     required_disk_mb: 0,

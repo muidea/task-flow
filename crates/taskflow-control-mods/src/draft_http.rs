@@ -1391,6 +1391,43 @@ async fn dispatch_draft(
     Ok(Json(resp))
 }
 
+fn apply_workspace_acp_defaults_to_driver_cfg(
+    map: &mut serde_json::Map<String, Value>,
+    ws: &taskflow_proto::Workspace,
+    fallback_cfg: Option<&taskflow_proto::AcpDriverConfig>,
+) {
+    let model = ws
+        .default_acp_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            fallback_cfg
+                .and_then(|c| c.model.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(m) = model {
+        map.insert("model".to_string(), Value::String(m.to_string()));
+    }
+    let is_orch = model.is_some_and(|m| m.to_ascii_lowercase().contains("orchestrator"));
+    if !is_orch
+        && let Some(tl) = ws
+            .default_acp_thought_level
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                fallback_cfg
+                    .and_then(|c| c.thought_level.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    {
+        map.insert("thought_level".to_string(), Value::String(tl.to_string()));
+    }
+}
+
 async fn dispatch_draft_inner(
     s: &HttpState,
     draft_id: &str,
@@ -1762,8 +1799,11 @@ async fn dispatch_draft_inner(
                 "session_mode": "SINGLE_TURN",
                 "prompt": prompt,
             });
-            if !trigger_now && let Some(map) = driver_cfg.as_object_mut() {
-                map.insert("auto_dispatch".to_string(), Value::Bool(false));
+            if let Some(map) = driver_cfg.as_object_mut() {
+                apply_workspace_acp_defaults_to_driver_cfg(map, &ws, None);
+                if !trigger_now {
+                    map.insert("auto_dispatch".to_string(), Value::Bool(false));
+                }
             }
             let item = lease
                 .create_task_item(
@@ -2670,8 +2710,12 @@ pub(crate) async fn create_draft_followup_item(
         "session_mode": "SINGLE_TURN",
         "prompt": prompt,
     });
-    if !trigger_immediately && let Some(map) = driver_cfg.as_object_mut() {
-        map.insert("auto_dispatch".to_string(), Value::Bool(false));
+    let prev_acp_cfg = prev_item.as_ref().and_then(|pi| pi.acp_driver_config());
+    if let Some(map) = driver_cfg.as_object_mut() {
+        apply_workspace_acp_defaults_to_driver_cfg(map, &ws, prev_acp_cfg.as_ref());
+        if !trigger_immediately {
+            map.insert("auto_dispatch".to_string(), Value::Bool(false));
+        }
     }
 
     let item = repo
@@ -3694,5 +3738,95 @@ mod tests {
     fn parse_multipart_rejects_missing_boundary() {
         let err = parse_multipart_form_data("multipart/form-data", b"abc").unwrap_err();
         assert!(matches!(err, TaskFlowError::InvalidRequest(_)));
+    }
+
+    #[test]
+    fn apply_workspace_acp_defaults_covers_ws_default_fallback_and_orchestrator() {
+        let base_ws = taskflow_proto::Workspace {
+            workspace_id: "WS-TEST-1".into(),
+            name: "test".into(),
+            work_dir: "WS-TEST-1".into(),
+            owner_group: "core".into(),
+            common_goal: "goal".into(),
+            retention_policy: taskflow_proto::WorkspaceRetentionPolicy::ContextOnly,
+            git_source: taskflow_proto::GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: taskflow_proto::InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            status: WorkspaceStatus::Unbound,
+            assigned_node_id: None,
+            current_epoch: 0,
+            instance_token: None,
+            context_revision: 0,
+            head_state_id: None,
+            head_commit_sha: None,
+            context_digest_sha256: None,
+            process_data_store: None,
+            active_data_dir: None,
+            data_repo_branch: None,
+            data_repo_head_sha: None,
+            data_repo_dirty_count: 0,
+            data_disk_used_mb: 0,
+            node_synced_commit_sha: None,
+            resource_bundle_digest: None,
+            node_synced_resource_digest: None,
+            default_acp_model: Some("gemini-4-neon".into()),
+            default_acp_thought_level: Some("medium".into()),
+            active_task_id: None,
+            active_item_id: None,
+            pending_interaction: None,
+            last_error: None,
+            version: 1,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let fallback = taskflow_proto::AcpDriverConfig {
+            agent_profile: "agy".into(),
+            model: Some("claude-sonnet-5-5".into()),
+            thought_level: Some("low".into()),
+            ..Default::default()
+        };
+
+        // 1) Workspace defaults win over fallback_cfg.
+        let mut m1 = serde_json::Map::new();
+        apply_workspace_acp_defaults_to_driver_cfg(&mut m1, &base_ws, Some(&fallback));
+        assert_eq!(
+            m1.get("model").and_then(Value::as_str),
+            Some("gemini-4-neon")
+        );
+        assert_eq!(
+            m1.get("thought_level").and_then(Value::as_str),
+            Some("medium")
+        );
+
+        // 2) Fallback config inherited when workspace defaults are None.
+        let mut ws_no_default = base_ws.clone();
+        ws_no_default.default_acp_model = None;
+        ws_no_default.default_acp_thought_level = None;
+        let mut m2 = serde_json::Map::new();
+        apply_workspace_acp_defaults_to_driver_cfg(&mut m2, &ws_no_default, Some(&fallback));
+        assert_eq!(
+            m2.get("model").and_then(Value::as_str),
+            Some("claude-sonnet-5-5")
+        );
+        assert_eq!(m2.get("thought_level").and_then(Value::as_str), Some("low"));
+
+        // 3) Orchestrator model omits thought_level even if fallback/ws carries one.
+        let mut ws_orch = base_ws;
+        ws_orch.default_acp_model = Some("gemini-pro-orchestrator-neon".into());
+        let mut m3 = serde_json::Map::new();
+        apply_workspace_acp_defaults_to_driver_cfg(&mut m3, &ws_orch, Some(&fallback));
+        assert_eq!(
+            m3.get("model").and_then(Value::as_str),
+            Some("gemini-pro-orchestrator-neon")
+        );
+        assert!(!m3.contains_key("thought_level"));
     }
 }

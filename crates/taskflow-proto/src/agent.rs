@@ -96,6 +96,10 @@ pub struct WorkspaceRuntimeSpec {
     pub expected_data_branch: Option<String>,
     #[serde(default)]
     pub expected_data_sha: Option<String>,
+    #[serde(default)]
+    pub default_acp_model: Option<String>,
+    #[serde(default)]
+    pub default_acp_thought_level: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

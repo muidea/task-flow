@@ -206,7 +206,7 @@
                     <th class="py-2.5 px-3 whitespace-nowrap">分组与版本</th>
                     <th class="py-2.5 px-3 whitespace-nowrap">状态与进度</th>
                     <th class="py-2.5 px-3 whitespace-nowrap">托管节点</th>
-                    <th class="hidden xl:table-cell py-2.5 px-3 whitespace-nowrap">检查点</th>
+                    <th class="hidden 2xl:table-cell py-2.5 px-3 whitespace-nowrap">检查点</th>
                     <th class="py-2.5 px-4 text-right whitespace-nowrap w-[1%]">操作</th>
                   </tr>
                 </thead>
@@ -569,8 +569,8 @@
         </section>
 
         <!-- TAB 6 (Sub-View): Unified Workspace Console & ACP Dialogue Workbench -->
-        <section id="tab-workspace-console" class="tab-panel hidden space-y-3">
-          <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-3.5 space-y-2.5 text-xs">
+        <section id="tab-workspace-console" class="tab-panel hidden space-y-2.5">
+          <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-3 space-y-2 text-xs">
             <div class="flex flex-wrap items-center justify-between gap-3">
               <div class="flex flex-wrap items-center gap-2 min-w-0">
                 <button id="wc-back-btn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 font-semibold shrink-0">← 返回列表</button>
@@ -608,7 +608,7 @@
             </div>
           </div>
 
-          <div id="wc-main-card" class="bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col overflow-hidden h-[calc(100vh-250px)] min-h-[540px]">
+          <div id="wc-main-card" class="bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col overflow-hidden h-[calc(100vh-208px)] min-h-[460px]">
             <!-- Concise High-Frequency Toolbar -->
             <div class="px-4 py-2.5 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
               <div class="flex flex-wrap items-center gap-2 min-w-0">
@@ -1125,6 +1125,14 @@
                   <label class="block font-medium text-slate-600 mb-1">初始阶段名称（有命令时生效）</label>
                   <input id="cw-task-title" name="initial_task_title" value="主执行序列" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
                 </div>
+                <div>
+                  <label class="block font-medium text-slate-600 mb-1">默认 ACP 模型（可选）</label>
+                  <input id="cw-acp-model" name="default_acp_model" list="acp-model-presets-list" placeholder="留空继承全局默认（可选预设或自定义模型 ID）" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono" />
+                </div>
+                <div>
+                  <label class="block font-medium text-slate-600 mb-1">默认思考等级 / Effort（可选）</label>
+                  <select id="cw-acp-thought-level" name="default_acp_thought_level" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white font-mono disabled:opacity-50"></select>
+                </div>
               </div>
               <div id="cw-acp-fields" class="hidden grid grid-cols-1 sm:grid-cols-2 gap-2.5 p-2.5 rounded-xl border border-indigo-200 bg-indigo-50/40">
                 <div>
@@ -1494,6 +1502,17 @@
           <div id="pm-timeout-secs-wrap" class="hidden">
             <label class="block font-medium text-slate-700 mb-1">超时秒数</label>
             <input id="pm-timeout-secs" type="number" min="10" value="1800" class="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+          </div>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label class="block font-medium text-slate-700 mb-1">默认 ACP 模型（可选）</label>
+            <input id="pm-acp-model" list="acp-model-presets-list" placeholder="留空继承全局默认（可选预设或自定义模型 ID）" class="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white font-mono" />
+            <datalist id="acp-model-presets-list"></datalist>
+          </div>
+          <div>
+            <label class="block font-medium text-slate-700 mb-1">默认思考等级 / Effort（可选）</label>
+            <select id="pm-acp-thought-level" class="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white font-mono disabled:opacity-50"></select>
           </div>
         </div>
         <label class="flex items-center gap-2 text-slate-700 cursor-pointer pt-1">

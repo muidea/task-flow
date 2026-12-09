@@ -787,6 +787,9 @@ pub struct GitWorkspaceService {
     workspace_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     writability_cache: Mutex<HashMap<String, (bool, Instant)>>,
     remote_probe_cache: Mutex<HashMap<(String, GitRepoScope), RemoteProbeCacheEntry>>,
+    dir_size_cache: Arc<std::sync::Mutex<HashMap<PathBuf, (Instant, u64)>>>,
+    dir_size_inflight:
+        Arc<std::sync::Mutex<HashMap<PathBuf, tokio::sync::watch::Receiver<Option<u64>>>>>,
 }
 
 fn normalize_workspace_path(path: PathBuf) -> PathBuf {
@@ -833,6 +836,8 @@ impl GitWorkspaceService {
             workspace_locks: Mutex::new(HashMap::new()),
             writability_cache: Mutex::new(HashMap::new()),
             remote_probe_cache: Mutex::new(HashMap::new()),
+            dir_size_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            dir_size_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -1095,6 +1100,73 @@ impl GitWorkspaceService {
         Err(TaskFlowError::NotFound(format!(
             "process data directory for '{safe_ws_id}' does not exist on node"
         )))
+    }
+
+    pub async fn compute_dir_size_mb_bounded(
+        &self,
+        dir: &Path,
+        ttl: Duration,
+        max_wait: Duration,
+    ) -> u64 {
+        let key = normalize_workspace_path(dir.to_path_buf());
+        let stale_mb = if let Ok(guard) = self.dir_size_cache.lock()
+            && let Some((measured_at, cached_mb)) = guard.get(&key)
+        {
+            if !ttl.is_zero() && measured_at.elapsed() < ttl {
+                return *cached_mb;
+            }
+            Some(*cached_mb)
+        } else {
+            None
+        };
+
+        let (mut rx, spawn_tx) = {
+            let Ok(mut inflight) = self.dir_size_inflight.lock() else {
+                if max_wait.is_zero() {
+                    return stale_mb.unwrap_or(0);
+                }
+                return Self::compute_dir_size_mb(&key).await;
+            };
+            if let Some(existing_rx) = inflight.get(&key) {
+                (existing_rx.clone(), None)
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                inflight.insert(key.clone(), rx.clone());
+                (rx, Some(tx))
+            }
+        };
+
+        if let Some(tx) = spawn_tx {
+            let key_bg = key.clone();
+            let cache = self.dir_size_cache.clone();
+            let inflight = self.dir_size_inflight.clone();
+            tokio::spawn(async move {
+                let measured_mb = Self::compute_dir_size_mb(&key_bg).await;
+                if let Ok(mut guard) = cache.lock() {
+                    guard.insert(key_bg.clone(), (Instant::now(), measured_mb));
+                }
+                if let Ok(mut guard) = inflight.lock() {
+                    guard.remove(&key_bg);
+                }
+                let _ = tx.send(Some(measured_mb));
+            });
+        }
+
+        if let Some(mb) = *rx.borrow() {
+            return mb;
+        }
+        if max_wait.is_zero() {
+            return stale_mb.unwrap_or(0);
+        }
+        match tokio::time::timeout(max_wait, rx.wait_for(|v| v.is_some())).await {
+            Ok(Ok(val)) => (*val).unwrap_or_else(|| stale_mb.unwrap_or(0)),
+            _ => stale_mb.unwrap_or(0),
+        }
+    }
+
+    pub async fn compute_dir_size_mb_cached(&self, dir: &Path, ttl: Duration) -> u64 {
+        self.compute_dir_size_mb_bounded(dir, ttl, Duration::from_secs(30))
+            .await
     }
 
     pub async fn compute_dir_size_mb(dir: &Path) -> u64 {
@@ -6175,5 +6247,61 @@ mod tests {
             );
             assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn compute_dir_size_mb_cached_measures_non_zero_and_respects_ttl() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        // Write 1.5 MiB so integer MiB calculation is >= 1.
+        std::fs::write(data_dir.join("payload.bin"), vec![7u8; 1_600_000]).unwrap();
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+
+        let first = svc
+            .compute_dir_size_mb_cached(&data_dir, std::time::Duration::from_secs(60))
+            .await;
+        assert!(first >= 1, "expected >= 1 MB for 1.6MB dir, got {first}");
+
+        // Add another 3 MiB within TTL; cached result must be returned immediately.
+        std::fs::write(data_dir.join("payload2.bin"), vec![9u8; 3_200_000]).unwrap();
+        let second = svc
+            .compute_dir_size_mb_cached(&data_dir, std::time::Duration::from_secs(60))
+            .await;
+        assert_eq!(second, first, "expected cached dir size within TTL");
+
+        // Zero max_wait on expired TTL triggers background refresh without blocking,
+        // returning stale cached size immediately and populating the cache asynchronously.
+        let non_blocking = svc
+            .compute_dir_size_mb_bounded(
+                &data_dir,
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+            )
+            .await;
+        assert!(non_blocking == first || non_blocking >= 4);
+
+        let mut populated = non_blocking;
+        for _ in 0..50 {
+            if populated >= 4 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            populated = svc
+                .compute_dir_size_mb_bounded(
+                    &data_dir,
+                    std::time::Duration::from_secs(60),
+                    std::time::Duration::ZERO,
+                )
+                .await;
+        }
+        assert!(
+            populated >= 4,
+            "expected >= 4 MB after background refresh, got {populated}"
+        );
     }
 }

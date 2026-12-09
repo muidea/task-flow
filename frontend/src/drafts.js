@@ -3,6 +3,18 @@
  * Terminal Draft Cleanup (Dry-Run + Policy) & Webhook UI Module.
  */
 
+function stripDraftPreviewMarkdown(raw) {
+  return String(raw || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^\s{0,3}(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+\.\s+)/gm, '')
+    .replace(/[*_~]{1,3}([^*_~]+)[*_~]{1,3}/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 const DOMAIN_META = {
   WORK: { label: '工作', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
   LIFE: { label: '生活', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
@@ -107,7 +119,10 @@ export function initDraftsModule(ctx) {
     openWorkspaceFiles,
     openLiveConsole,
     openCreateWorkspacePrefill,
+    stripPreviewMarkdown,
   } = ctx;
+  const cleanPreviewMd =
+    typeof stripPreviewMarkdown === 'function' ? stripPreviewMarkdown : stripDraftPreviewMarkdown;
 
   const ds = {
     subTab: 'PENDING',
@@ -472,7 +487,8 @@ export function initDraftsModule(ctx) {
       `;
     } else if (summaryState === 'AWAITING_REVIEW' && ex.outcome_preview) {
       const previewPrefix = ex.item_status === 'SESSION_IDLE' ? '最新回复：' : '执行摘要：';
-      detailLine = `<div class="w-full mt-1 px-2.5 py-1.5 rounded-lg bg-white/90 border border-indigo-200 text-slate-700 text-[11px] line-clamp-2"><span class="font-semibold text-indigo-700">${previewPrefix}</span>${esc(ex.outcome_preview)}</div>`;
+      const cleanPreview = cleanPreviewMd(ex.outcome_preview);
+      detailLine = `<div class="w-full mt-1 px-2.5 py-1.5 rounded-lg bg-white/90 border border-indigo-200 text-slate-700 text-[11px] line-clamp-2"><span class="font-semibold text-indigo-700">${previewPrefix}</span>${esc(cleanPreview)}</div>`;
     } else if (summaryState === 'FAILED' && ex.last_error) {
       detailLine = `<div class="w-full mt-1 px-2.5 py-1.5 rounded-lg bg-white/90 border border-rose-200 text-rose-800 text-[11px] line-clamp-2"><span class="font-semibold">失败原因：</span>${esc(ex.last_error)}</div>`;
     } else if (summaryState === 'TARGET_DELETED') {
@@ -1945,13 +1961,19 @@ export function initDraftsModule(ctx) {
     const body = document.getElementById('draft-merge-body');
     if (!body) return;
     const totalAtts = items.reduce((acc, x) => acc + (x.attachments?.length || 0), 0);
+    const baseMergeTitle = String(items[0]?.title || '')
+      .replace(/(?:\s*等\s*\d+\s*项合并)+$/g, '')
+      .trim();
+    const defaultMergeTitle = baseMergeTitle
+      ? `${baseMergeTitle} 等 ${items.length} 项合并`
+      : `合并 ${items.length} 条草案`;
     body.innerHTML = `
       <div class="flex flex-wrap gap-1.5">
         ${items.map(x => `<span class="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 badge-mono">${esc(x.draft_id)}: ${esc(x.title || '未命名')}</span>`).join('')}
       </div>
       <div>
         <label class="block font-semibold text-slate-700 mb-1">合并后标题（留空则自动整理生成）</label>
-        <input id="draft-merge-title" value="${esc(`${items[0]?.title || ''} 等 ${items.length} 项合并`)}" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg bg-white" />
+        <input id="draft-merge-title" value="${esc(defaultMergeTitle)}" class="w-full px-3 py-1.5 border border-slate-200 rounded-lg bg-white" />
       </div>
       <div class="text-slate-600">将保留所有源草案原文分段与共 <b>${totalAtts}</b> 份去重附件，并在合并后自动运行一次整理引擎。</div>
     `;

@@ -1095,6 +1095,8 @@ async fn activate_on_target(
                     .clone()
                     .or_else(|| ws_after.data_repo_head_sha.clone())
             },
+            default_acp_model: ws_after.default_acp_model.clone(),
+            default_acp_thought_level: ws_after.default_acp_thought_level.clone(),
         },
         scoped_git_token: scoped_tok,
         resolved_resources,

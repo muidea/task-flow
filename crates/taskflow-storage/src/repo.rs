@@ -111,6 +111,8 @@ struct WorkspaceRow {
     node_synced_commit_sha: Option<String>,
     resource_bundle_digest: Option<String>,
     node_synced_resource_digest: Option<String>,
+    default_acp_model: Option<String>,
+    default_acp_thought_level: Option<String>,
     active_task_id: Option<String>,
     active_item_id: Option<String>,
     pending_interaction_json: Option<String>,
@@ -447,6 +449,8 @@ impl WorkspaceRow {
             node_synced_commit_sha: self.node_synced_commit_sha,
             resource_bundle_digest: self.resource_bundle_digest,
             node_synced_resource_digest: self.node_synced_resource_digest,
+            default_acp_model: self.default_acp_model,
+            default_acp_thought_level: self.default_acp_thought_level,
             active_task_id: self.active_task_id,
             active_item_id: self.active_item_id,
             pending_interaction,
@@ -596,6 +600,7 @@ const WORKSPACE_SELECT: &str = r#"
            process_data_store_json, active_data_dir, data_repo_branch, data_repo_head_sha,
            data_repo_dirty_count, data_disk_used_mb, node_synced_commit_sha,
            resource_bundle_digest, node_synced_resource_digest,
+           default_acp_model, default_acp_thought_level,
            active_task_id, active_item_id, pending_interaction_json,
            last_error, version, created_at, updated_at
     FROM workspaces
@@ -1439,6 +1444,29 @@ impl TaskFlowRepo {
             .into_model()
     }
 
+    fn normalize_workspace_acp_defaults(
+        model: Option<String>,
+        thought_level: Option<String>,
+    ) -> (Option<String>, Option<String>) {
+        let norm_model = model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut norm_tl = thought_level
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if norm_model
+            .as_deref()
+            .is_some_and(|m| m.to_ascii_lowercase().contains("orchestrator"))
+        {
+            norm_tl = None;
+        }
+        (norm_model, norm_tl)
+    }
+
     pub async fn create_workspace(
         &self,
         req: CreateWorkspaceRequest,
@@ -1527,6 +1555,10 @@ impl TaskFlowRepo {
             .as_ref()
             .filter(|d| d.enabled)
             .and_then(|d| d.work_branch.clone().or_else(|| Some(d.base_ref.clone())));
+        let (default_acp_model, default_acp_thought_level) = Self::normalize_workspace_acp_defaults(
+            req.default_acp_model,
+            req.default_acp_thought_level,
+        );
         let now = now_utc_str();
 
         let mut tx = self.begin_write().await?;
@@ -1563,9 +1595,10 @@ impl TaskFlowRepo {
                 git_source_json, default_input_timeout_json, allow_auto_plan_mutation,
                 priority, required_slots, disk_quota_mb, affinity_tags_json, routing_keywords_json,
                 process_data_store_json, data_repo_branch,
+                default_acp_model, default_acp_thought_level,
                 status, assigned_node_id, current_epoch, context_revision,
                 version, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'UNBOUND', NULL, 0, 0, 1, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'UNBOUND', NULL, 0, 0, 1, ?, ?)
             "#,
         )
         .bind(&workspace_id)
@@ -1584,6 +1617,8 @@ impl TaskFlowRepo {
         .bind(&keywords_json)
         .bind(&data_store_json)
         .bind(&initial_data_branch)
+        .bind(&default_acp_model)
+        .bind(&default_acp_thought_level)
         .bind(&now)
         .bind(&now)
         .execute(&mut *tx)
@@ -1766,6 +1801,41 @@ impl TaskFlowRepo {
             }
             _ => (None, None, None, 0, 0),
         };
+        let patch_model_requested = req.default_acp_model.is_some();
+        let patch_tl_requested = req.default_acp_thought_level.is_some();
+        let req_tl_explicit_nonempty = req
+            .default_acp_thought_level
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let default_acp_model = match req.default_acp_model {
+            Some(raw) => {
+                let t = raw.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            }
+            None => ws.default_acp_model,
+        };
+        let mut default_acp_thought_level = match req.default_acp_thought_level {
+            Some(raw) => {
+                let t = raw.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            }
+            None => ws.default_acp_thought_level,
+        };
+        if default_acp_model
+            .as_deref()
+            .is_some_and(|m| m.to_ascii_lowercase().contains("orchestrator"))
+            && !req_tl_explicit_nonempty
+        {
+            default_acp_thought_level = None;
+        }
         let now = now_utc_str();
 
         sqlx::query(
@@ -1776,6 +1846,7 @@ impl TaskFlowRepo {
                 priority = ?, affinity_tags_json = ?, routing_keywords_json = ?, process_data_store_json = ?,
                 active_data_dir = ?, data_repo_branch = ?, data_repo_head_sha = ?,
                 data_repo_dirty_count = ?, data_disk_used_mb = ?,
+                default_acp_model = ?, default_acp_thought_level = ?,
                 updated_at = ?, version = version + 1
             WHERE workspace_id = ?
             "#,
@@ -1795,11 +1866,71 @@ impl TaskFlowRepo {
         .bind(&data_repo_head_sha)
         .bind(data_repo_dirty_count)
         .bind(data_disk_used_mb)
+        .bind(&default_acp_model)
+        .bind(&default_acp_thought_level)
         .bind(&now)
         .bind(workspace_id)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+
+        if patch_model_requested || patch_tl_requested {
+            let acp_rows: Vec<TaskItemRow> = sqlx::query_as(
+                r#"
+                SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
+                       name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
+                       env_overrides_json, resumable, cross_platform, status, progress_pct,
+                       structured_outcome_json, last_error, started_at, updated_at, completed_at
+                FROM task_items
+                WHERE workspace_id = ?
+                  AND driver_mode = 'ACP_AGENT'
+                  AND status IN ('PENDING', 'READY', 'SESSION_IDLE')
+                "#,
+            )
+            .bind(workspace_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?;
+
+            for row in acp_rows {
+                if let Ok(item) = row.into_model() {
+                    let mut cfg = item.acp_driver_config().unwrap_or_default();
+                    let it_key = cfg
+                        .session_key
+                        .as_deref()
+                        .map(sanitize_session_key)
+                        .unwrap_or_else(|| "main".to_string());
+                    if it_key != "main" {
+                        continue;
+                    }
+                    if patch_model_requested {
+                        cfg.model = default_acp_model.clone();
+                        if default_acp_model.is_none()
+                            || (default_acp_model
+                                .as_deref()
+                                .is_some_and(|m| m.to_ascii_lowercase().contains("orchestrator"))
+                                && !req_tl_explicit_nonempty)
+                        {
+                            cfg.thought_level = None;
+                        }
+                    }
+                    if patch_tl_requested {
+                        cfg.thought_level = default_acp_thought_level.clone();
+                    }
+                    if let Ok(cfg_json) = serde_json::to_string(&cfg) {
+                        sqlx::query(
+                            "UPDATE task_items SET driver_config_json = ?, updated_at = ? WHERE item_id = ?",
+                        )
+                        .bind(&cfg_json)
+                        .bind(&now)
+                        .bind(&item.item_id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db_err)?;
+                    }
+                }
+            }
+        }
 
         tx.commit().await.map_err(db_err)?;
         self.get_workspace(workspace_id).await
@@ -3429,6 +3560,14 @@ impl TaskFlowRepo {
             cfg.attachments = attachments.to_vec();
             if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
                 cfg.model = Some(m.to_string());
+                if m.to_ascii_lowercase().contains("orchestrator")
+                    && thought_level
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_none()
+                {
+                    cfg.thought_level = None;
+                }
             }
             if let Some(tl) = thought_level.map(str::trim).filter(|s| !s.is_empty()) {
                 cfg.thought_level = Some(tl.to_string());
@@ -3665,7 +3804,11 @@ impl TaskFlowRepo {
         let clean_key = sanitize_session_key(session_key);
         let clean_cfg = config_id.trim();
         let clean_val = value.trim();
-        if !matches!(clean_cfg, "model" | "thought_level") || clean_val.is_empty() {
+        if !matches!(
+            clean_cfg,
+            "model" | "thought_level" | "reasoning_effort" | "effort"
+        ) || clean_val.is_empty()
+        {
             return Ok(0);
         }
         let mut tx = self.begin_write().await?;
@@ -3702,7 +3845,7 @@ impl TaskFlowRepo {
                     if clean_val.to_ascii_lowercase().contains("orchestrator") {
                         cfg.thought_level = None;
                     }
-                } else if clean_cfg == "thought_level" {
+                } else if matches!(clean_cfg, "thought_level" | "reasoning_effort" | "effort") {
                     cfg.thought_level = Some(clean_val.to_string());
                 }
                 if let Ok(cfg_json) = serde_json::to_string(&cfg) {

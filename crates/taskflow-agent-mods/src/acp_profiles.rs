@@ -45,6 +45,29 @@ pub struct AgentProfileRegistry {
     profiles: BTreeMap<String, ResolvedAgentProfile>,
 }
 
+/// Reads the `model` field from an Antigravity CLI (`agy`) `settings.json` file.
+pub fn read_agy_settings_default_model_from_path(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("model")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Detects the user's configured default model from `$HOME/.gemini/antigravity-cli/settings.json`.
+pub fn detect_agy_settings_default_model() -> Option<String> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)?;
+    let path = home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("settings.json");
+    read_agy_settings_default_model_from_path(&path)
+}
+
 impl AgentProfileRegistry {
     /// Loads explicit `agent_profiles` from config, optionally auto-detecting local `agy`,
     /// and probes each command with a bounded ACP `initialize` handshake.
@@ -61,7 +84,17 @@ impl AgentProfileRegistry {
             if !cfg.enabled || id.is_empty() || cfg.command.trim().is_empty() || !seen.insert(id) {
                 continue;
             }
-            ordered_configs.push((cfg.clone(), "config"));
+            let mut normalized = cfg.clone();
+            if normalized.id == "agy"
+                && normalized
+                    .default_model
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+            {
+                normalized.default_model = detect_agy_settings_default_model();
+            }
+            ordered_configs.push((normalized, "config"));
         }
 
         if auto_detect && !seen.contains("agy") {
@@ -74,7 +107,7 @@ impl AgentProfileRegistry {
                         args: vec!["acp".to_string()],
                         env: BTreeMap::new(),
                         default_permission_mode: AcpPermissionMode::AutoInWorkspace,
-                        default_model: None,
+                        default_model: detect_agy_settings_default_model(),
                         default_thought_level: None,
                         enabled: true,
                     },
@@ -201,4 +234,32 @@ pub fn detect_executable_path(bin_name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_agy_settings_default_model_from_path;
+
+    #[test]
+    fn read_agy_settings_default_model_handles_valid_blank_missing_and_invalid_json() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let valid = dir.path().join("valid.json");
+        std::fs::write(&valid, r#"{"model": " Orchestrator (Neon) "}"#).unwrap();
+        assert_eq!(
+            read_agy_settings_default_model_from_path(&valid).as_deref(),
+            Some("Orchestrator (Neon)")
+        );
+
+        let blank = dir.path().join("blank.json");
+        std::fs::write(&blank, r#"{"model": "   "}"#).unwrap();
+        assert_eq!(read_agy_settings_default_model_from_path(&blank), None);
+
+        let invalid = dir.path().join("invalid.json");
+        std::fs::write(&invalid, "{not valid json").unwrap();
+        assert_eq!(read_agy_settings_default_model_from_path(&invalid), None);
+
+        let missing = dir.path().join("does-not-exist.json");
+        assert_eq!(read_agy_settings_default_model_from_path(&missing), None);
+    }
 }

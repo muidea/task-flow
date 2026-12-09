@@ -423,6 +423,8 @@ async fn e2e_draft_capture_triage_merge_and_dispatch_attachment_handover() {
             seed_files: vec![],
             process_data_store: None,
             resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
         })
         .send()
         .await
@@ -713,6 +715,8 @@ async fn e2e_draft_capture_triage_merge_and_dispatch_attachment_handover() {
             seed_files: vec![],
             process_data_store: None,
             resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
         })
         .send()
         .await
@@ -1095,6 +1099,8 @@ async fn e2e_webhook_ingest_idempotency_auth_isolation_and_llm_triage() {
             seed_files: vec![],
             process_data_store: None,
             resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
         })
         .send()
         .await
@@ -1364,6 +1370,8 @@ async fn e2e_v24_draft_lifecycle_sync_prefill_batch_and_terminal_cleanup() {
             seed_files: vec![],
             process_data_store: None,
             resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
         })
         .send()
         .await
@@ -1543,6 +1551,8 @@ async fn e2e_v24_draft_lifecycle_sync_prefill_batch_and_terminal_cleanup() {
             seed_files: vec![],
             process_data_store: None,
             resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
         })
         .send()
         .await
@@ -2044,6 +2054,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             seed_files: vec![],
             process_data_store: None,
             resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
         })
         .send()
         .await
@@ -2652,6 +2664,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             seed_files: vec![],
             process_data_store: None,
             resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
         })
         .send()
         .await
@@ -3610,6 +3624,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             seed_files: vec![],
             process_data_store: None,
             resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
         })
         .send()
         .await
@@ -4015,6 +4031,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             seed_files: vec![],
             process_data_store: None,
             resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
         })
         .send()
         .await
@@ -4585,6 +4603,8 @@ async fn e2e_async_draft_reedit_workspace_auto_rematch_and_reroute() {
             seed_files: vec![],
             process_data_store: None,
             resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
         })
         .send()
         .await
@@ -4668,6 +4688,8 @@ async fn e2e_async_draft_reedit_workspace_auto_rematch_and_reroute() {
             seed_files: vec![],
             process_data_store: None,
             resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
         })
         .send()
         .await

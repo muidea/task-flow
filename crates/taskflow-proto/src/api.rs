@@ -483,6 +483,10 @@ pub struct CreateWorkspaceRequest {
     pub process_data_store: Option<ProcessDataStoreConfig>,
     #[serde(default)]
     pub resource_bindings: Vec<crate::resources::WorkspaceResourceBindingInput>,
+    #[serde(default)]
+    pub default_acp_model: Option<String>,
+    #[serde(default)]
+    pub default_acp_thought_level: Option<String>,
 }
 
 fn default_owner_group() -> String {
@@ -511,6 +515,10 @@ pub struct PatchWorkspaceRequest {
     pub routing_keywords: Option<Vec<String>>,
     #[serde(default)]
     pub process_data_store: Option<ProcessDataStoreConfig>,
+    #[serde(default)]
+    pub default_acp_model: Option<String>,
+    #[serde(default)]
+    pub default_acp_thought_level: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
