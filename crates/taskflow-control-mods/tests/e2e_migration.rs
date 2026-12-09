@@ -4189,10 +4189,17 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .await
         .unwrap();
     assert!(
-        hist.events
-            .iter()
-            .any(|e| e.payload.to_string().contains("ECHO:TURN_OVER_READY_PTY")),
-        "session history must contain ECHO:TURN_OVER_READY_PTY: {:?}",
+        hist.events.iter().any(|e| {
+            e.kind == taskflow_proto::SessionUpdateKind::AgentMessageChunk
+                && e.payload
+                    .get("content")
+                    .and_then(|c| c.get("text"))
+                    .and_then(|t| t.as_str())
+                    .is_some_and(|txt| {
+                        txt.starts_with("ECHO:") && txt.contains("TURN_OVER_READY_PTY")
+                    })
+        }),
+        "session history must contain AgentMessageChunk ECHO:...TURN_OVER_READY_PTY: {:?}",
         hist.events
     );
 
