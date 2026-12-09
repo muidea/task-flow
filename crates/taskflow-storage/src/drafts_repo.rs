@@ -2735,6 +2735,43 @@ impl TaskFlowRepo {
         Ok(rows.into_iter().collect())
     }
 
+    pub async fn list_workspace_linked_drafts(
+        &self,
+        workspace_id: &str,
+    ) -> TaskFlowResult<Vec<taskflow_proto::WorkspaceLinkedDraftSummary>> {
+        let mut tx = self.begin_read().await?;
+        let rows: Vec<DraftEntryRow> = sqlx::query_as(&format!(
+            "{DRAFT_ENTRY_SELECT} WHERE dispatched_workspace_id = ? AND status IN ('DISPATCHED', 'COMPLETED') ORDER BY updated_at DESC, draft_id DESC LIMIT 60"
+        ))
+        .bind(workspace_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut entries: Vec<DraftEntry> = rows
+            .into_iter()
+            .filter_map(|r| r.into_model(Vec::new()).ok())
+            .collect();
+        enrich_draft_executions_conn(&mut tx, &mut entries).await?;
+        Ok(entries
+            .into_iter()
+            .map(|d| taskflow_proto::WorkspaceLinkedDraftSummary {
+                draft_id: d.draft_id,
+                title: d.title.or_else(|| {
+                    let s = d.raw_content.trim();
+                    (!s.is_empty()).then(|| truncate_chars(s, 80))
+                }),
+                status: d.status,
+                dispatched_item_id: d.dispatched_item_id,
+                dispatched_session_key: d.dispatched_session_key,
+                outcome_preview: d.execution.and_then(|ex| ex.outcome_preview),
+                updated_at: d.updated_at,
+            })
+            .collect())
+    }
+
     pub async fn find_dispatched_draft_by_item(
         &self,
         workspace_id: &str,

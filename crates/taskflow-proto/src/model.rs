@@ -407,6 +407,8 @@ pub struct AcpDriverConfig {
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
+    pub thought_level: Option<String>,
+    #[serde(default)]
     pub agent_name: Option<String>,
 }
 
@@ -424,6 +426,7 @@ impl Default for AcpDriverConfig {
             prompt: String::new(),
             extra_args: Vec::new(),
             model: None,
+            thought_level: None,
             agent_name: None,
         }
     }
@@ -926,6 +929,12 @@ pub struct SessionUpdateRecord {
     pub timestamp: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AcpConfigOptionChoice {
+    pub value: String,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct HostedSessionSummary {
     pub session_key: String,
@@ -945,6 +954,10 @@ pub struct HostedSessionSummary {
     pub current_thought_level: Option<String>,
     #[serde(default)]
     pub current_thought_level_name: Option<String>,
+    #[serde(default)]
+    pub available_models: Vec<AcpConfigOptionChoice>,
+    #[serde(default)]
+    pub available_thought_levels: Vec<AcpConfigOptionChoice>,
 }
 
 /// SSE stream event emitted by Agent `/stream` and proxied by Control `HostingProxyModule`.
@@ -1038,10 +1051,22 @@ pub enum WorkspaceInputPayload {
         #[serde(default)]
         item_id: Option<String>,
         prompt: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        thought_level: Option<String>,
     },
     CompleteSessionTurn {
         session_key: String,
         item_id: String,
+    },
+    CloseSession {
+        session_key: String,
+    },
+    SetSessionConfigOption {
+        session_key: String,
+        config_id: String,
+        value: String,
     },
     ResizePty {
         cols: u16,

@@ -3995,14 +3995,19 @@ function ingestSessionUpdate(rec, opts = {}) {
     const turnIdx = Number(rec.turn_index || 0);
     const existingTurn = turnIdx > 0 ? bucket.turns[turnIdx] || null : null;
     const isFullSnapshot =
-      Array.isArray(payload.configOptions) || Array.isArray(payload.config_options);
+      Array.isArray(payload.configOptions) ||
+      Array.isArray(payload.config_options) ||
+      Boolean(String(payload.current_model || '').trim());
     applyAcpModelEffortPayload(
-      fromHistory ? null : bucket,
+      bucket,
       existingTurn,
       payload,
       isFullSnapshot,
       fromHistory ? null : skey
     );
+    if (!fromHistory && skey === lc.sessionKey) {
+      renderAcpModelEffortPill();
+    }
     return;
   }
   if (kind === 'SESSION_CLOSED') {
@@ -4026,6 +4031,12 @@ function ingestSessionUpdate(rec, opts = {}) {
         workspaceStatus: 'IDLE',
         itemStatus: 'COMPLETED',
       });
+    }
+    if (!fromHistory) {
+      renderConsoleSubSessionsBar();
+      if (skey !== 'main' && lc.wsId) {
+        scheduleSubSessionDetailRefresh(lc.wsId);
+      }
     }
     return;
   }
@@ -4097,6 +4108,10 @@ function ingestSessionUpdate(rec, opts = {}) {
     if (!fromHistory && skey === lc.sessionKey && rec.seq > 0) {
       lc.turnStreaming = true;
       lc.activeTurnStartedAt = turn.startedAt || new Date().toISOString();
+    }
+    if (!fromHistory && skey !== 'main') {
+      renderConsoleSubSessionsBar();
+      if (lc.wsId) scheduleSubSessionDetailRefresh(lc.wsId);
     }
   } else if (kind === 'AGENT_THOUGHT_CHUNK') {
     if (turn.optimisticFailed) {
@@ -4211,6 +4226,10 @@ function ingestSessionUpdate(rec, opts = {}) {
         workspaceStatus: payload.error ? 'BLOCKED' : 'IDLE',
         itemStatus: payload.error ? 'FAILED' : 'SESSION_IDLE',
       });
+    }
+    if (!fromHistory && skey !== 'main') {
+      renderConsoleSubSessionsBar();
+      if (lc.wsId) scheduleSubSessionDetailRefresh(lc.wsId);
     }
   }
 }
@@ -4866,12 +4885,51 @@ function reconcileActiveAcpRuntimeState() {
   }
 }
 
+const AGY_FALLBACK_MODEL_OPTIONS = [
+  { value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+  { value: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)' },
+  { value: 'gemini-pro-orchestrator-argon', name: 'Orchestrator (Argon)' },
+  { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+  { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+  { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+  { value: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+  { value: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5' },
+];
+
+function isOrchestratorModel(modelId, modelName) {
+  const id = String(modelId || '').toLowerCase();
+  const name = String(modelName || '').toLowerCase();
+  return id.includes('orchestrator') || name.includes('orchestrator');
+}
+
+function collectAcpOptionChoices(arr, out = []) {
+  if (!Array.isArray(arr)) return out;
+  for (const item of arr) {
+    if (!item || typeof item !== 'object') continue;
+    const val = String(item.value || item.modelId || item.model_id || item.id || '').trim();
+    if (val && !out.some(c => c.value === val)) {
+      const name = String(item.name || item.label || val).trim() || val;
+      out.push({ value: val, name });
+    }
+    if (Array.isArray(item.options)) {
+      collectAcpOptionChoices(item.options, out);
+    }
+  }
+  return out;
+}
+
 function extractAcpModelEffortFromPayload(payload) {
   if (!payload || typeof payload !== 'object') return null;
   let modelId = String(payload.current_model || '').trim() || null;
   let modelName = String(payload.current_model_name || '').trim() || null;
   let thoughtLevel = String(payload.current_thought_level || '').trim() || null;
   let thoughtLevelName = String(payload.current_thought_level_name || '').trim() || null;
+  let availableModels = Array.isArray(payload.available_models)
+    ? collectAcpOptionChoices(payload.available_models)
+    : null;
+  let availableThoughtLevels = Array.isArray(payload.available_thought_levels)
+    ? collectAcpOptionChoices(payload.available_thought_levels)
+    : null;
   const opts = Array.isArray(payload.configOptions)
     ? payload.configOptions
     : Array.isArray(payload.config_options)
@@ -4892,24 +4950,45 @@ function extractAcpModelEffortFromPayload(payload) {
     const pickOpt = (cat, ids) =>
       opts.find(o => String(o?.category || '').toLowerCase() === cat) ||
       opts.find(o => ids.includes(String(o?.id || '').toLowerCase()));
-    if (!modelId) {
-      const mOpt = pickOpt('model', ['model']);
-      const mv = String(mOpt?.currentValue || mOpt?.current_value || '').trim();
-      if (mv) {
-        modelId = mv;
-        modelName = modelName || findLabel(mOpt?.options, mv);
+    const mOpt = pickOpt('model', ['model']);
+    if (mOpt) {
+      const choices = collectAcpOptionChoices(mOpt.options);
+      if (choices.length > 0) availableModels = choices;
+      if (!modelId) {
+        const mv = String(mOpt.currentValue || mOpt.current_value || '').trim();
+        if (mv) {
+          modelId = mv;
+          modelName = modelName || findLabel(mOpt.options, mv);
+        }
+      } else if (!modelName) {
+        modelName = findLabel(mOpt.options, modelId);
       }
     }
-    if (!thoughtLevel) {
-      const tOpt = pickOpt('thought_level', ['thought_level', 'reasoning_effort', 'effort']);
-      const tv = String(tOpt?.currentValue || tOpt?.current_value || '').trim();
-      if (tv) {
-        thoughtLevel = tv;
-        thoughtLevelName = thoughtLevelName || findLabel(tOpt?.options, tv);
+    const tOpt = pickOpt('thought_level', ['thought_level', 'reasoning_effort', 'effort']);
+    if (tOpt) {
+      const choices = collectAcpOptionChoices(tOpt.options);
+      availableThoughtLevels = choices;
+      if (!thoughtLevel) {
+        const tv = String(tOpt.currentValue || tOpt.current_value || '').trim();
+        if (tv) {
+          thoughtLevel = tv;
+          thoughtLevelName = thoughtLevelName || findLabel(tOpt.options, tv);
+        }
+      } else if (!thoughtLevelName) {
+        thoughtLevelName = findLabel(tOpt.options, thoughtLevel);
       }
+    } else if (!availableThoughtLevels) {
+      availableThoughtLevels = [];
     }
   }
-  return { modelId, modelName, thoughtLevel, thoughtLevelName };
+  return {
+    modelId,
+    modelName,
+    thoughtLevel,
+    thoughtLevelName,
+    availableModels,
+    availableThoughtLevels,
+  };
 }
 
 function applyAcpModelEffortPayload(bucket, turn, payload, isFullSnapshot, sessionKey = null) {
@@ -4925,6 +5004,7 @@ function applyAcpModelEffortPayload(bucket, turn, payload, isFullSnapshot, sessi
     if (bucket) {
       bucket.currentModel = parsed.modelId;
       bucket.currentModelName = parsed.modelName || null;
+      if (bucket.pendingModel === parsed.modelId) bucket.pendingModel = '';
     }
     if (turn) {
       turn.modelId = parsed.modelId;
@@ -4935,11 +5015,16 @@ function applyAcpModelEffortPayload(bucket, turn, payload, isFullSnapshot, sessi
       snapSess.current_model_name = parsed.modelName || null;
     }
   }
+  if (Array.isArray(parsed.availableModels) && parsed.availableModels.length > 0) {
+    if (bucket) bucket.availableModels = parsed.availableModels;
+    if (snapSess) snapSess.available_models = parsed.availableModels;
+  }
   if (parsed.thoughtLevel) {
     if (bucket) {
       bucket.currentThoughtLevel = parsed.thoughtLevel;
       bucket.currentThoughtLevelName = parsed.thoughtLevelName || null;
       bucket._thoughtLevelCleared = false;
+      if (bucket.pendingThoughtLevel === parsed.thoughtLevel) bucket.pendingThoughtLevel = '';
     }
     if (turn) {
       turn.thoughtLevel = parsed.thoughtLevel;
@@ -4953,6 +5038,7 @@ function applyAcpModelEffortPayload(bucket, turn, payload, isFullSnapshot, sessi
     if (bucket) {
       bucket.currentThoughtLevel = null;
       bucket.currentThoughtLevelName = null;
+      bucket.pendingThoughtLevel = '';
       bucket._thoughtLevelCleared = true;
     }
     if (turn) {
@@ -4962,6 +5048,12 @@ function applyAcpModelEffortPayload(bucket, turn, payload, isFullSnapshot, sessi
     if (snapSess) {
       snapSess.current_thought_level = null;
       snapSess.current_thought_level_name = null;
+    }
+  }
+  if (Array.isArray(parsed.availableThoughtLevels)) {
+    if (parsed.availableThoughtLevels.length > 0 || isFullSnapshot) {
+      if (bucket) bucket.availableThoughtLevels = parsed.availableThoughtLevels;
+      if (snapSess) snapSess.available_thought_levels = parsed.availableThoughtLevels;
     }
   }
 }
@@ -4974,30 +5066,55 @@ function resolveActiveSessionModelEffort(sessionKey = null) {
     ? lc.snapshot.sessions.find(s => s.session_key === sk)
     : null;
 
-  let modelId = bucket?.currentModel || snapSess?.current_model || '';
-  let modelName =
-    (bucket?.currentModel ? bucket.currentModelName : snapSess?.current_model_name) || '';
-  let thoughtLevel = bucket?._thoughtLevelCleared
-    ? ''
-    : bucket?.currentThoughtLevel || snapSess?.current_thought_level || '';
-  let thoughtLevelName = bucket?._thoughtLevelCleared
-    ? ''
-    : (bucket?.currentThoughtLevel
-        ? bucket.currentThoughtLevelName
-        : snapSess?.current_thought_level_name) || '';
+  const availableModels =
+    Array.isArray(bucket?.availableModels) && bucket.availableModels.length > 0
+      ? bucket.availableModels
+      : Array.isArray(snapSess?.available_models) && snapSess.available_models.length > 0
+        ? snapSess.available_models
+        : [];
+  const thoughtCleared = Boolean(bucket?._thoughtLevelCleared);
+  const availableThoughtLevels = thoughtCleared
+    ? []
+    : Array.isArray(bucket?.availableThoughtLevels) && bucket.availableThoughtLevels.length > 0
+      ? bucket.availableThoughtLevels
+      : Array.isArray(snapSess?.available_thought_levels) && snapSess.available_thought_levels.length > 0
+        ? snapSess.available_thought_levels
+        : [];
 
-  if ((!modelId || !thoughtLevel) && bucket?.turnOrder?.length) {
+  let modelId = bucket?.pendingModel || bucket?.currentModel || snapSess?.current_model || '';
+  let modelName =
+    bucket?.pendingModel
+      ? ''
+      : (bucket?.currentModel ? bucket.currentModelName : snapSess?.current_model_name) || '';
+  let thoughtLevel = thoughtCleared
+    ? ''
+    : bucket?.pendingThoughtLevel || bucket?.currentThoughtLevel || snapSess?.current_thought_level || '';
+  let thoughtLevelName = thoughtCleared
+    ? ''
+    : bucket?.pendingThoughtLevel
+      ? ''
+      : (bucket?.currentThoughtLevel
+          ? bucket.currentThoughtLevelName
+          : snapSess?.current_thought_level_name) || '';
+
+  if ((!modelId || (!thoughtLevel && !thoughtCleared)) && bucket?.turnOrder?.length) {
     for (let i = bucket.turnOrder.length - 1; i >= 0; i--) {
       const t = bucket.turns[bucket.turnOrder[i]];
       if (!modelId && t?.modelId) {
         modelId = t.modelId;
         modelName = t.modelName || '';
+        if (!thoughtLevel && !thoughtCleared && t?.thoughtLevel) {
+          thoughtLevel = t.thoughtLevel;
+          thoughtLevelName = t.thoughtLevelName || '';
+        }
+        // Do not borrow an older turn's thoughtLevel across model switches (e.g. Orchestrator).
+        break;
       }
-      if (!thoughtLevel && t?.thoughtLevel) {
+      if (!thoughtLevel && !thoughtCleared && t?.thoughtLevel) {
         thoughtLevel = t.thoughtLevel;
         thoughtLevelName = t.thoughtLevelName || '';
       }
-      if (modelId && thoughtLevel) break;
+      if (modelId && (thoughtLevel || thoughtCleared)) break;
     }
   }
 
@@ -5013,13 +5130,32 @@ function resolveActiveSessionModelEffort(sessionKey = null) {
     if (matchedItem?.driver_config?.model) {
       modelId = String(matchedItem.driver_config.model).trim();
     }
+    if (!thoughtLevel && !thoughtCleared && matchedItem?.driver_config?.thought_level) {
+      thoughtLevel = String(matchedItem.driver_config.thought_level).trim();
+    }
+  }
+
+  const cleanModelId = String(modelId || '').trim();
+  const cleanThoughtLevel = String(thoughtLevel || '').trim();
+  if (cleanModelId && !modelName) {
+    const foundModel =
+      availableModels.find(m => m.value === cleanModelId) ||
+      AGY_FALLBACK_MODEL_OPTIONS.find(m => m.value === cleanModelId);
+    if (foundModel?.name) modelName = foundModel.name;
+  }
+  if (cleanThoughtLevel && !thoughtLevelName) {
+    const foundTl = availableThoughtLevels.find(t => t.value === cleanThoughtLevel);
+    if (foundTl?.name) thoughtLevelName = foundTl.name;
   }
 
   return {
-    modelId: String(modelId || '').trim(),
+    modelId: cleanModelId,
     modelName: String(modelName || '').trim(),
-    thoughtLevel: String(thoughtLevel || '').trim(),
+    thoughtLevel: cleanThoughtLevel,
     thoughtLevelName: String(thoughtLevelName || '').trim(),
+    availableModels,
+    availableThoughtLevels,
+    isPendingModel: Boolean(bucket?.pendingModel && bucket.pendingModel !== (bucket?.currentModel || snapSess?.current_model || '')),
   };
 }
 
@@ -5033,24 +5169,93 @@ function renderAcpModelEffortPill() {
     return;
   }
   const meta = resolveActiveSessionModelEffort(lc.sessionKey);
-  if (!meta.modelId && !meta.thoughtLevel) {
+  const st = deriveAcpExecutionStatus();
+  const profile = String(lc.agentProfile || 'agy').trim();
+  const modelChoices =
+    meta.availableModels.length > 0
+      ? meta.availableModels
+      : profile === 'agy'
+        ? AGY_FALLBACK_MODEL_OPTIONS
+        : [];
+  const hasAnyInfo =
+    Boolean(meta.modelId) || Boolean(meta.thoughtLevel) || modelChoices.length > 0;
+  if (!hasAnyInfo) {
     pill.classList.add('hidden');
     pill.innerHTML = '';
     return;
   }
-  const modelLabel = meta.modelName || meta.modelId;
-  const effortLabel = meta.thoughtLevelName || meta.thoughtLevel;
+
+  const isOrch = isOrchestratorModel(meta.modelId, meta.modelName);
+  const switching = Boolean(lc._switchingAcpConfig);
+  const disabledAttr = st.isBusy || switching ? 'disabled' : '';
   const parts = [];
-  if (modelLabel) {
+
+  if (modelChoices.length > 0) {
+    const hasCur = Boolean(meta.modelId && modelChoices.some(m => m.value === meta.modelId));
+    const optsHtml = [
+      !meta.modelId
+        ? '<option value="">默认模型</option>'
+        : '',
+      meta.modelId && !hasCur
+        ? `<option value="${esc(meta.modelId)}" selected>${esc(meta.modelName || meta.modelId)}</option>`
+        : '',
+      ...modelChoices.map(
+        m =>
+          `<option value="${esc(m.value)}" ${meta.modelId === m.value ? 'selected' : ''}>${esc(m.name)}</option>`
+      ),
+    ].join('');
     parts.push(
-      `<span class="badge-mono font-semibold text-indigo-900" title="当前 ACP 模型: ${esc(meta.modelId || modelLabel)}">模型 ${esc(modelLabel)}</span>`
+      `<label class="inline-flex items-center gap-1 text-[11px]" title="当前 ACP 模型: ${esc(meta.modelId || '服务端默认')}（可切换 Orchestrator 等模型）">` +
+        `<span class="${isOrch ? 'text-violet-800 font-bold' : 'text-indigo-800 font-semibold'}">${isOrch ? 'Orchestrator' : '模型'}</span>` +
+        `<select data-acp-config-select="model" ${disabledAttr} class="px-1.5 py-0.5 rounded border ${isOrch ? 'border-violet-300 bg-violet-50 text-violet-900' : 'border-indigo-200 bg-white text-indigo-900'} font-mono text-[11px] font-semibold max-w-[180px] disabled:opacity-50">${optsHtml}</select>` +
+        `</label>`
+    );
+  } else if (meta.modelId) {
+    const modelLabel = meta.modelName || meta.modelId;
+    parts.push(
+      `<span class="badge-mono font-semibold ${isOrch ? 'text-violet-900' : 'text-indigo-900'}" title="当前 ACP 模型: ${esc(meta.modelId)}">${isOrch ? 'Orchestrator · ' : '模型 '}${esc(modelLabel)}</span>`
     );
   }
-  if (effortLabel) {
+
+  if (meta.isPendingModel) {
     parts.push(
-      `<span class="px-1.5 py-0.5 rounded bg-white/90 border border-indigo-200 text-indigo-700 badge-mono text-[10px] font-semibold" title="当前思考等级 (Effort): ${esc(meta.thoughtLevel || effortLabel)}">Effort: ${esc(effortLabel)}</span>`
+      '<span class="px-1 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px]" title="尚未建立活跃进程，将在发送下一轮指令时生效">下轮生效</span>'
     );
   }
+
+  const showThought = !isOrch && (Boolean(meta.thoughtLevel) || meta.availableThoughtLevels.length > 0);
+  if (showThought) {
+    if (meta.availableThoughtLevels.length > 0) {
+      const hasCurTl = Boolean(
+        meta.thoughtLevel && meta.availableThoughtLevels.some(t => t.value === meta.thoughtLevel)
+      );
+      const tlOptsHtml = [
+        !meta.thoughtLevel ? '<option value="">默认</option>' : '',
+        meta.thoughtLevel && !hasCurTl
+          ? `<option value="${esc(meta.thoughtLevel)}" selected>${esc(meta.thoughtLevelName || meta.thoughtLevel)}</option>`
+          : '',
+        ...meta.availableThoughtLevels.map(
+          t =>
+            `<option value="${esc(t.value)}" ${meta.thoughtLevel === t.value ? 'selected' : ''}>${esc(t.name)}</option>`
+        ),
+      ].join('');
+      parts.push(
+        `<label class="inline-flex items-center gap-1 text-[10px]" title="当前思考等级 (Effort): ${esc(meta.thoughtLevel || '默认')}">` +
+          `<span class="text-indigo-700 font-semibold">Effort</span>` +
+          `<select data-acp-config-select="thought_level" ${disabledAttr} class="px-1 py-0.5 rounded border border-indigo-200 bg-white text-indigo-800 font-mono text-[10px] font-semibold disabled:opacity-50">${tlOptsHtml}</select>` +
+          `</label>`
+      );
+    } else if (meta.thoughtLevel) {
+      const effortLabel = meta.thoughtLevelName || meta.thoughtLevel;
+      parts.push(
+        `<span class="px-1.5 py-0.5 rounded bg-white/90 border border-indigo-200 text-indigo-700 badge-mono text-[10px] font-semibold" title="当前思考等级 (Effort): ${esc(meta.thoughtLevel)}">Effort: ${esc(effortLabel)}</span>`
+      );
+    }
+  }
+
+  pill.className = isOrch
+    ? 'inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg border border-violet-300 bg-violet-50/80 text-violet-900 text-[11px] font-medium'
+    : 'inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg border border-indigo-200/80 bg-indigo-50/70 text-indigo-800 text-[11px] font-medium';
   pill.innerHTML = parts.join('');
   pill.classList.remove('hidden');
 }
@@ -5902,6 +6107,358 @@ function syncLiveConsoleInteractiveState() {
   renderWorkspaceConsoleControls();
   renderConsoleBanner();
   renderConsoleQueuedItemsBar();
+  renderConsoleSubSessionsBar();
+}
+
+let _subSessionDetailRefreshTimer = null;
+function scheduleSubSessionDetailRefresh(wsId) {
+  if (!wsId) return;
+  if (_subSessionDetailRefreshTimer) clearTimeout(_subSessionDetailRefreshTimer);
+  _subSessionDetailRefreshTimer = setTimeout(async () => {
+    _subSessionDetailRefreshTimer = null;
+    if (!state.liveConsole.open || state.liveConsole.wsId !== wsId) return;
+    try {
+      const [detail, snap] = await Promise.all([
+        api.getWorkspaceDetail(wsId),
+        api.getWorkspaceRuntime(wsId, 50).catch(() => null),
+      ]);
+      if (!state.liveConsole.open || state.liveConsole.wsId !== wsId) return;
+      if (detail) state.liveConsole.detail = detail;
+      if (snap) state.liveConsole.snapshot = snap;
+      renderWorkspaceConsoleControls();
+      renderConsoleQueuedItemsBar();
+      renderConsoleSubSessionsBar();
+    } catch (_) {}
+  }, 350);
+}
+
+async function switchConsoleSession(sessionKey) {
+  const key = String(sessionKey || 'main').trim() || 'main';
+  const targetWsId = state.liveConsole.wsId;
+  const seq = (state.liveConsole._sessionSwitchSeq = (state.liveConsole._sessionSwitchSeq || 0) + 1);
+  document.getElementById('wc-new-session-box')?.classList.add('hidden');
+  resetAcpTurnTimingState();
+  state.liveConsole._openSysCtx = {};
+  state.liveConsole._expandedExecTurns = {};
+  state.liveConsole._urgentInterrupting = false;
+  state.liveConsole._urgentSeq = (state.liveConsole._urgentSeq || 0) + 1;
+  state.liveConsole.sessionKey = key;
+  ensureSessionBucket(key);
+  if (targetWsId) {
+    await loadSessionHistoryIntoConsole(targetWsId, key);
+  }
+  if (
+    !state.liveConsole.open ||
+    state.liveConsole.wsId !== targetWsId ||
+    state.liveConsole._sessionSwitchSeq !== seq ||
+    state.liveConsole.sessionKey !== key
+  ) {
+    return;
+  }
+  reconcileActiveAcpRuntimeState();
+  renderConsoleOutput();
+  renderConsoleSubSessionsBar();
+}
+
+function collectWorkspaceSubSessions() {
+  const lc = state.liveConsole;
+  if (!lc.open || !lc.wsId) return [];
+  const items = Array.isArray(lc.detail?.items) ? lc.detail.items : [];
+  const linkedDrafts = Array.isArray(lc.detail?.linked_drafts) ? lc.detail.linked_drafts : [];
+  const draftByItem = lc.detail?.dispatched_drafts_by_item || {};
+  const liveSessions = Array.isArray(lc.snapshot?.sessions) ? lc.snapshot.sessions : [];
+
+  const liveByKey = new Map();
+  liveSessions.forEach(s => {
+    const sk = String(s?.session_key || '').trim();
+    if (sk) liveByKey.set(sk, s);
+  });
+
+  const draftByItemObj = new Map();
+  const draftBySessionKey = new Map();
+  linkedDrafts.forEach(d => {
+    if (d.dispatched_item_id) draftByItemObj.set(d.dispatched_item_id, d);
+    const sk = String(d.dispatched_session_key || '').trim();
+    if (sk && !draftBySessionKey.has(sk)) draftBySessionKey.set(sk, d);
+  });
+
+  const itemsByKey = new Map();
+  items
+    .filter(it => it.driver_mode === 'ACP_AGENT')
+    .forEach(it => {
+      const sk = String(it.driver_config?.session_key || 'main').trim() || 'main';
+      if (sk === 'main') return;
+      if (!itemsByKey.has(sk)) itemsByKey.set(sk, []);
+      itemsByKey.get(sk).push(it);
+    });
+
+  const allKeys = new Set();
+  itemsByKey.forEach((_, sk) => allKeys.add(sk));
+  liveByKey.forEach((_, sk) => {
+    if (sk !== 'main') allKeys.add(sk);
+  });
+  draftBySessionKey.forEach((_, sk) => {
+    if (sk !== 'main') allKeys.add(sk);
+  });
+  (Array.isArray(lc.sessionKeys) ? lc.sessionKeys : []).forEach(sk => {
+    if (sk && sk !== 'main') allKeys.add(sk);
+  });
+
+  const rows = [];
+  allKeys.forEach(sk => {
+    const list = itemsByKey.get(sk) || [];
+    const latestItem = list.length ? list[list.length - 1] : null;
+    const liveSess = liveByKey.get(sk) || null;
+    const bucket = lc.turnsBySession?.[sk] || null;
+    const linkedDraft =
+      (latestItem && draftByItemObj.get(latestItem.item_id)) ||
+      draftBySessionKey.get(sk) ||
+      null;
+    const draftId =
+      linkedDraft?.draft_id ||
+      (latestItem ? String(draftByItem[latestItem.item_id] || '').trim() : '') ||
+      '';
+    const isDraft = sk.startsWith('draft-') || Boolean(draftId);
+    const itemSt = latestItem?.status || '';
+    const liveSt = String(liveSess?.status || '').toUpperCase();
+    const isRunning = itemSt === 'RUNNING' || liveSt === 'RUNNING';
+    const isAwaitingInput = itemSt === 'AWAITING_INPUT';
+    const isQueued = ['READY', 'PENDING', 'PAUSED'].includes(itemSt);
+    const isFailed = itemSt === 'FAILED';
+    const isIdleLive = Boolean(liveSess && !isRunning) || itemSt === 'SESSION_IDLE';
+    const isAwaitingReview =
+      !isRunning &&
+      !isAwaitingInput &&
+      !isQueued &&
+      !isFailed &&
+      !isIdleLive &&
+      Boolean(draftId) &&
+      linkedDraft?.status === 'DISPATCHED';
+
+    let stateCode = 'closed';
+    let sortRank = 60;
+    if (isAwaitingInput) {
+      stateCode = 'awaiting_input';
+      sortRank = 10;
+    } else if (isRunning) {
+      stateCode = 'running';
+      sortRank = 20;
+    } else if (isIdleLive) {
+      stateCode = 'idle_live';
+      sortRank = 30;
+    } else if (isFailed) {
+      stateCode = 'failed';
+      sortRank = 35;
+    } else if (isQueued) {
+      stateCode = 'queued';
+      sortRank = 40;
+    } else if (isAwaitingReview) {
+      stateCode = 'awaiting_review';
+      sortRank = 45;
+    }
+
+    const turnCount =
+      bucket?.turnOrder?.length ||
+      liveSess?.turn_count ||
+      (itemSt === 'COMPLETED' ? 1 : 0);
+    const modelName =
+      bucket?.currentModelName ||
+      liveSess?.current_model_name ||
+      bucket?.currentModel ||
+      liveSess?.current_model ||
+      latestItem?.driver_config?.model ||
+      '';
+    const title =
+      linkedDraft?.title ||
+      latestItem?.name ||
+      sk;
+    const outcomePreview = String(
+      linkedDraft?.outcome_preview ||
+        latestItem?.structured_outcome?.response_preview ||
+        ''
+    ).trim();
+
+    rows.push({
+      sessionKey: sk,
+      isDraft,
+      draftId,
+      draftStatus: linkedDraft?.status || '',
+      title,
+      latestItem,
+      itemStatus: itemSt,
+      liveSess,
+      turnCount,
+      modelName,
+      outcomePreview,
+      stateCode,
+      sortRank,
+    });
+  });
+
+  rows.sort((a, b) => a.sortRank - b.sortRank || a.sessionKey.localeCompare(b.sessionKey));
+  return rows;
+}
+
+function renderConsoleSubSessionsBar() {
+  const bar = document.getElementById('wc-subsessions-bar');
+  if (!bar) return;
+  const lc = state.liveConsole;
+  if (!lc.open || !lc.wsId || lc.channel === 'pty') {
+    bar.classList.add('hidden');
+    bar.innerHTML = '';
+    return;
+  }
+  const rows = collectWorkspaceSubSessions();
+  if (!rows.length) {
+    bar.classList.add('hidden');
+    bar.innerHTML = '';
+    return;
+  }
+
+  const ws = getConsoleWorkspace();
+  const wsStatus = ws?.status || lc.wsStatus || '';
+  const wsBlockedOrPaused = ['PAUSED', 'BLOCKED', 'MIGRATING', 'COMPLETED'].includes(wsStatus);
+  const runningCnt = rows.filter(r => r.stateCode === 'running' || r.stateCode === 'awaiting_input').length;
+  const idleLiveRows = rows.filter(r => r.stateCode === 'idle_live');
+  const queuedCnt = rows.filter(r => r.stateCode === 'queued').length;
+  const reviewCnt = rows.filter(r => r.stateCode === 'awaiting_review').length;
+  const failedCnt = rows.filter(r => r.stateCode === 'failed').length;
+  const closedRows = rows.filter(r => r.stateCode === 'closed');
+  const activeRows = rows.filter(r => r.stateCode !== 'closed');
+  const showClosed = Boolean(lc._showClosedSubSessions);
+  const visibleRows = showClosed ? rows : activeRows;
+
+  const summaryChips = [];
+  if (runningCnt) summaryChips.push(`<span class="px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300 font-semibold">${runningCnt} 运行中</span>`);
+  if (idleLiveRows.length) summaryChips.push(`<span class="px-1.5 py-0.5 rounded-full bg-cyan-100 text-cyan-900 border border-cyan-300 font-semibold">${idleLiveRows.length} 驻留空闲</span>`);
+  if (queuedCnt) summaryChips.push(`<span class="px-1.5 py-0.5 rounded-full bg-sky-100 text-sky-800 border border-sky-200 font-semibold">${queuedCnt} 待执行</span>`);
+  if (reviewCnt) summaryChips.push(`<span class="px-1.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200 font-semibold">${reviewCnt} 待验收</span>`);
+  if (failedCnt) summaryChips.push(`<span class="px-1.5 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-200 font-semibold">${failedCnt} 失败</span>`);
+  if (closedRows.length) summaryChips.push(`<span class="px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200">${closedRows.length} 已回收</span>`);
+
+  const badgeForState = r => {
+    switch (r.stateCode) {
+      case 'awaiting_input':
+        return '<span class="px-1.5 py-0.5 rounded-full bg-violet-100 text-violet-800 border border-violet-300 font-semibold">等待审批</span>';
+      case 'running':
+        return '<span class="px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300 font-semibold">运行中</span>';
+      case 'idle_live':
+        return '<span class="px-1.5 py-0.5 rounded-full bg-cyan-100 text-cyan-900 border border-cyan-300 font-semibold" title="子会话进程驻留中，可继续对话或立即回收">驻留空闲</span>';
+      case 'queued':
+        return `<span class="px-1.5 py-0.5 rounded-full bg-sky-100 text-sky-800 border border-sky-200 font-semibold">${r.itemStatus === 'PAUSED' ? '已暂停' : '待执行'}</span>`;
+      case 'failed':
+        return '<span class="px-1.5 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-300 font-semibold">执行失败</span>';
+      case 'awaiting_review':
+        return '<span class="px-1.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200 font-semibold" title="子会话进程已回收，来源草案等待人工验收">已回收 · 待验收</span>';
+      default:
+        return '<span class="px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-500 border border-slate-200">已回收</span>';
+    }
+  };
+
+  const statusById = new Map(
+    (Array.isArray(lc.detail?.items) ? lc.detail.items : []).map(it => [it.item_id, it.status])
+  );
+  const cardsHtml = visibleRows
+    .map(r => {
+      const isCurrent = lc.sessionKey === r.sessionKey;
+      const itemId = r.latestItem?.item_id || '';
+      const unmetDeps = (Array.isArray(r.latestItem?.depends_on) ? r.latestItem.depends_on : []).filter(
+        dep => !['COMPLETED', 'SKIPPED'].includes(statusById.get(dep))
+      );
+      const canStart = r.stateCode === 'queued' && !wsBlockedOrPaused && unmetDeps.length === 0 && itemId;
+      const canInterrupt = (r.stateCode === 'running' || r.stateCode === 'awaiting_input') && lc.interactive;
+      const canReclaim = r.stateCode === 'idle_live' && lc.interactive;
+      const canReviewDraft =
+        Boolean(r.draftId) &&
+        r.draftStatus === 'DISPATCHED' &&
+        ['awaiting_review', 'idle_live', 'failed'].includes(r.stateCode);
+      const canFollowup =
+        Boolean(r.draftId) &&
+        r.draftStatus === 'DISPATCHED' &&
+        ['awaiting_review', 'failed'].includes(r.stateCode);
+      const previewTxt = r.outcomePreview
+        ? r.outcomePreview.replace(/\s+/g, ' ').slice(0, 90)
+        : '';
+
+      return `
+        <div class="inline-flex flex-wrap items-center gap-1.5 px-2.5 py-1 rounded-lg border ${isCurrent ? 'border-indigo-400 bg-indigo-50/90 ring-1 ring-indigo-300' : 'border-indigo-200/80 bg-white'} shadow-xs max-w-full">
+          ${r.isDraft ? `<span class="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 font-semibold text-[10px]" title="${esc(r.draftId || r.sessionKey)}">草案</span>` : '<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-medium text-[10px]">子会话</span>'}
+          <span class="font-semibold text-slate-800 truncate max-w-[180px]" title="${esc(r.title)}">${esc(r.title)}</span>
+          <code class="badge-mono text-[10px] text-slate-500">${esc(r.sessionKey)}</code>
+          ${badgeForState(r)}
+          ${r.modelName ? `<span class="badge-mono text-[10px] text-indigo-700 bg-indigo-50 px-1 rounded">${esc(r.modelName)}</span>` : ''}
+          ${r.turnCount ? `<span class="text-[10px] text-slate-500">${r.turnCount} 轮</span>` : ''}
+          ${previewTxt ? `<span class="text-[10px] text-slate-500 truncate max-w-[180px]" title="${esc(r.outcomePreview)}">· ${esc(previewTxt)}</span>` : ''}
+          <div class="inline-flex items-center gap-1 ml-0.5">
+            ${
+              isCurrent
+                ? '<span class="px-1.5 py-0.5 rounded bg-indigo-600 text-white text-[10px] font-semibold">当前</span>'
+                : `<button type="button" data-subsess-act="switch" data-session-key="${esc(r.sessionKey)}" class="px-2 py-0.5 rounded border border-indigo-200 bg-white hover:bg-indigo-50 text-indigo-700 font-semibold text-[10px]">查看</button>`
+            }
+            ${
+              canStart
+                ? `<button type="button" data-subsess-act="start" data-item-id="${esc(itemId)}" data-draft-id="${esc(r.draftId)}" data-item-status="${esc(r.itemStatus)}" class="px-2 py-0.5 rounded bg-sky-600 hover:bg-sky-700 text-white font-semibold text-[10px]">发起执行 ▶</button>`
+                : ''
+            }
+            ${
+              canInterrupt
+                ? `<button type="button" data-subsess-act="interrupt" data-session-key="${esc(r.sessionKey)}" class="px-2 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold text-[10px]">中止</button>`
+                : ''
+            }
+            ${
+              canReclaim
+                ? `<button type="button" data-subsess-act="reclaim" data-session-key="${esc(r.sessionKey)}" class="px-2 py-0.5 rounded border border-cyan-300 bg-cyan-50 hover:bg-cyan-100 text-cyan-900 font-semibold text-[10px]" title="关闭并回收该子会话 ACP 进程">回收进程</button>`
+                : ''
+            }
+            ${
+              canFollowup
+                ? `<button type="button" data-subsess-act="followup" data-draft-id="${esc(r.draftId)}" class="px-2 py-0.5 rounded border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-800 font-semibold text-[10px]">补充执行</button>`
+                : ''
+            }
+            ${
+              canReviewDraft
+                ? `<button type="button" data-subsess-act="complete-draft" data-draft-id="${esc(r.draftId)}" data-session-key="${esc(r.sessionKey)}" class="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-[10px]" title="验收通过并自动回收隔离的子会话">验收 ✓</button>`
+                : ''
+            }
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  bar.classList.remove('hidden');
+  bar.innerHTML = `
+    <div class="space-y-1.5">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+          <span class="font-bold text-indigo-950">🧩 派生子会话管理 (${rows.length})</span>
+          ${summaryChips.join('')}
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+          ${
+            lc.sessionKey !== 'main'
+              ? '<button type="button" data-subsess-act="switch" data-session-key="main" class="px-2 py-0.5 rounded-md border border-indigo-300 bg-white hover:bg-indigo-100 text-indigo-800 font-semibold text-[10px]">← 返回 main 会话</button>'
+              : ''
+          }
+          ${
+            idleLiveRows.length > 0 && lc.interactive
+              ? `<button type="button" data-subsess-act="reclaim-all" class="px-2 py-0.5 rounded-md border border-cyan-300 bg-white hover:bg-cyan-50 text-cyan-900 font-semibold text-[10px]">回收全部空闲 (${idleLiveRows.length})</button>`
+              : ''
+          }
+          ${
+            closedRows.length > 0
+              ? `<button type="button" data-subsess-act="toggle-closed" class="px-2 py-0.5 rounded-md border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 font-medium text-[10px]">${showClosed ? '收起已回收' : `展开已回收 (${closedRows.length})`}</button>`
+              : ''
+          }
+        </div>
+      </div>
+      ${
+        visibleRows.length > 0
+          ? `<div class="flex flex-wrap items-center gap-1.5">${cardsHtml}</div>`
+          : '<div class="text-[10px] text-slate-500">当前无活跃派生子会话（全部历史子会话均已回收，可点击「展开已回收」查看历史记录）。</div>'
+      }
+    </div>
+  `;
 }
 
 function renderConsoleQueuedItemsBar() {
@@ -5922,7 +6479,15 @@ function renderConsoleQueuedItemsBar() {
   }
 
   const items = Array.isArray(lc.detail.items) ? lc.detail.items : [];
-  const queuedItems = items.filter(it => ['READY', 'PENDING', 'PAUSED'].includes(it.status));
+  const queuedItems = items.filter(it => {
+    if (!['READY', 'PENDING', 'PAUSED'].includes(it.status)) return false;
+    // 非 PTY 视图下，非 main 的 ACP 子会话（含草案派生 draft-*）由 #wc-subsessions-bar 统一托管，避免重复展示
+    if (lc.channel !== 'pty' && it.driver_mode === 'ACP_AGENT') {
+      const sk = String(it.driver_config?.session_key || 'main').trim() || 'main';
+      if (sk !== 'main') return false;
+    }
+    return true;
+  });
   if (!queuedItems.length) {
     bar.classList.add('hidden');
     bar.innerHTML = '';
@@ -6618,11 +7183,15 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
   renderConsoleOutput();
 
   try {
+    const selectedModel = String(bucket.pendingModel || '').trim() || undefined;
+    const selectedThoughtLevel = String(bucket.pendingThoughtLevel || '').trim() || undefined;
     const resp = await api.submitWorkspaceTurn(wsId, {
       prompt: txt,
       session_key: lc.sessionKey,
       agent_profile: lc.agentProfile,
       permission_mode: lc.permissionMode,
+      model: selectedModel,
+      thought_level: selectedThoughtLevel,
       idempotency_key: makeKey('turn'),
     });
     lc._sendingTurn = false;
@@ -8412,39 +8981,168 @@ document.getElementById('wc-session-select')?.addEventListener('change', async e
     document.getElementById('wc-new-session-input')?.focus();
     return;
   }
-  box?.classList.add('hidden');
-  resetAcpTurnTimingState();
-  state.liveConsole._openSysCtx = {};
-  state.liveConsole._expandedExecTurns = {};
-  state.liveConsole._urgentInterrupting = false;
-  state.liveConsole._urgentSeq = (state.liveConsole._urgentSeq || 0) + 1;
-  state.liveConsole.sessionKey = val;
-  ensureSessionBucket(val);
-  if (state.liveConsole.wsId) {
-    await loadSessionHistoryIntoConsole(state.liveConsole.wsId, val);
+  await switchConsoleSession(val);
+});
+document.getElementById('wc-subsessions-bar')?.addEventListener('click', async e => {
+  const btn = e.target.closest('[data-subsess-act]');
+  if (!btn) return;
+  const act = btn.getAttribute('data-subsess-act');
+  const lc = state.liveConsole;
+  if (!lc.open || !lc.wsId) return;
+
+  if (act === 'switch') {
+    const sk = btn.getAttribute('data-session-key') || 'main';
+    await switchConsoleSession(sk);
+    return;
   }
-  reconcileActiveAcpRuntimeState();
-  renderConsoleOutput();
+  if (act === 'toggle-closed') {
+    lc._showClosedSubSessions = !lc._showClosedSubSessions;
+    renderConsoleSubSessionsBar();
+    return;
+  }
+  if (act === 'start') {
+    const itemId = btn.getAttribute('data-item-id') || '';
+    const draftId = btn.getAttribute('data-draft-id') || '';
+    const itemStatus = btn.getAttribute('data-item-status') || '';
+    btn.disabled = true;
+    try {
+      if (draftId) {
+        const resp = await api.triggerDraft(draftId);
+        if (resp?.session_key) ensureSessionBucket(resp.session_key);
+        toast(
+          resp?.dispatch_state === 'QUEUED_FOR_NEXT_IDLE'
+            ? '当前工作区执行中，已排入队列等待执行'
+            : '已从主控制台发起派生子会话执行'
+        );
+      } else if (itemId) {
+        await api.postTaskItemAction(itemId, { action: itemStatus === 'PAUSED' ? 'RESUME' : 'START' });
+        toast(`已发起 ${itemId} 执行`);
+      }
+      scheduleSubSessionDetailRefresh(lc.wsId);
+    } catch (err) {
+      toast(`发起执行失败：${err.message}`, true);
+    } finally {
+      btn.disabled = false;
+    }
+    return;
+  }
+  if (act === 'interrupt') {
+    if (!ensureLiveConsoleInteractive()) return;
+    btn.disabled = true;
+    try {
+      await sendConsoleCommand({ action: 'INTERRUPT', item_id: lc.activeItemId || null });
+      toast('已发送中止指令');
+      scheduleSubSessionDetailRefresh(lc.wsId);
+    } catch (err) {
+      toast(`中止失败：${err.message}`, true);
+    } finally {
+      btn.disabled = false;
+    }
+    return;
+  }
+  if (act === 'reclaim') {
+    const sk = btn.getAttribute('data-session-key') || '';
+    if (!sk || !ensureLiveConsoleInteractive()) return;
+    btn.disabled = true;
+    try {
+      await sendConsoleCommand({ action: 'CLOSE_SESSION', session_key: sk });
+      const b = lc.turnsBySession?.[sk];
+      if (b) b.closed = true;
+      if (Array.isArray(lc.snapshot?.sessions)) {
+        lc.snapshot.sessions = lc.snapshot.sessions.filter(s => s.session_key !== sk);
+      }
+      toast(`已回收子会话 ${sk} 的运行进程`);
+      renderWorkspaceConsoleControls();
+      renderConsoleSubSessionsBar();
+      scheduleSubSessionDetailRefresh(lc.wsId);
+    } catch (err) {
+      toast(`回收子会话失败：${err.message}`, true);
+    } finally {
+      btn.disabled = false;
+    }
+    return;
+  }
+  if (act === 'reclaim-all') {
+    if (!ensureLiveConsoleInteractive()) return;
+    const idleRows = collectWorkspaceSubSessions().filter(r => r.stateCode === 'idle_live');
+    if (!idleRows.length) return;
+    btn.disabled = true;
+    let okCount = 0;
+    for (const r of idleRows) {
+      try {
+        await sendConsoleCommand({ action: 'CLOSE_SESSION', session_key: r.sessionKey });
+        const b = lc.turnsBySession?.[r.sessionKey];
+        if (b) b.closed = true;
+        if (Array.isArray(lc.snapshot?.sessions)) {
+          lc.snapshot.sessions = lc.snapshot.sessions.filter(s => s.session_key !== r.sessionKey);
+        }
+        okCount++;
+      } catch (_) {}
+    }
+    toast(okCount > 0 ? `已回收 ${okCount} 个空闲子会话进程` : '无可回收的空闲子会话', okCount === 0);
+    renderWorkspaceConsoleControls();
+    renderConsoleSubSessionsBar();
+    scheduleSubSessionDetailRefresh(lc.wsId);
+    btn.disabled = false;
+    return;
+  }
+  if (act === 'followup') {
+    const draftId = btn.getAttribute('data-draft-id') || '';
+    if (!draftId) return;
+    const instruction = window.prompt('输入对该派生草案的补充执行要求：', '');
+    if (instruction === null) return;
+    btn.disabled = true;
+    try {
+      const resp = await api.followupDraft(draftId, {
+        instruction: instruction.trim() || undefined,
+        include_unchecked_action_items: true,
+        trigger_immediately: true,
+      });
+      if (resp?.session_key) ensureSessionBucket(resp.session_key);
+      toast(`已发起补充执行${resp?.session_key ? `（子会话 ${resp.session_key}）` : ''}`);
+      scheduleSubSessionDetailRefresh(lc.wsId);
+    } catch (err) {
+      toast(`发起补充执行失败：${err.message}`, true);
+    } finally {
+      btn.disabled = false;
+    }
+    return;
+  }
+  if (act === 'complete-draft') {
+    const draftId = btn.getAttribute('data-draft-id') || '';
+    const sk = btn.getAttribute('data-session-key') || '';
+    if (!draftId) return;
+    btn.disabled = true;
+    try {
+      await api.completeDraft(draftId, {
+        resolution_summary: '在工作区控制台验收通过',
+        complete_acp_session: true,
+      });
+      if (sk) {
+        const b = lc.turnsBySession?.[sk];
+        if (b) b.closed = true;
+        if (Array.isArray(lc.snapshot?.sessions)) {
+          lc.snapshot.sessions = lc.snapshot.sessions.filter(s => s.session_key !== sk);
+        }
+      }
+      toast(`草案 ${draftId} 已验收完成并回收关联子会话`);
+      renderWorkspaceConsoleControls();
+      renderConsoleSubSessionsBar();
+      scheduleSubSessionDetailRefresh(lc.wsId);
+    } catch (err) {
+      toast(`验收失败：${err.message}`, true);
+    } finally {
+      btn.disabled = false;
+    }
+  }
 });
 document.getElementById('wc-new-session-ok')?.addEventListener('click', async () => {
   const inp = document.getElementById('wc-new-session-input');
   const k = (inp?.value || '').trim().replace(/[^a-zA-Z0-9_-]/g, '-');
   if (!k) return;
   if (inp) inp.value = '';
-  document.getElementById('wc-new-session-box')?.classList.add('hidden');
-  resetAcpTurnTimingState();
-  state.liveConsole._openSysCtx = {};
-  state.liveConsole._expandedExecTurns = {};
-  state.liveConsole._urgentInterrupting = false;
-  state.liveConsole._urgentSeq = (state.liveConsole._urgentSeq || 0) + 1;
-  state.liveConsole.sessionKey = k;
-  ensureSessionBucket(k);
   if (state.liveConsole.channel === 'idle') state.liveConsole.channel = 'acp';
-  if (state.liveConsole.wsId) {
-    await loadSessionHistoryIntoConsole(state.liveConsole.wsId, k);
-  }
-  reconcileActiveAcpRuntimeState();
-  renderConsoleOutput();
+  await switchConsoleSession(k);
   toast(`已切换到会话 ${k}`);
 });
 document.getElementById('wc-new-session-cancel')?.addEventListener('click', () => {
@@ -8453,6 +9151,94 @@ document.getElementById('wc-new-session-cancel')?.addEventListener('click', () =
 });
 document.getElementById('wc-profile-select')?.addEventListener('change', e => {
   state.liveConsole.agentProfile = e.target.value;
+  renderAcpModelEffortPill();
+});
+document.getElementById('wc-acp-model-effort-pill')?.addEventListener('change', async e => {
+  const sel = e.target.closest('[data-acp-config-select]');
+  if (!sel) return;
+  const lc = state.liveConsole;
+  if (!lc.open || !lc.wsId) return;
+  const configId = sel.getAttribute('data-acp-config-select');
+  const value = String(sel.value || '').trim();
+  const bucket = ensureSessionBucket(lc.sessionKey);
+  if (!value) {
+    if (configId === 'model') bucket.pendingModel = '';
+    if (configId === 'thought_level') bucket.pendingThoughtLevel = '';
+    renderAcpModelEffortPill();
+    return;
+  }
+  const label = sel.options[sel.selectedIndex]?.textContent || value;
+  const hasLiveSession =
+    lc.interactive &&
+    Array.isArray(lc.snapshot?.sessions) &&
+    lc.snapshot.sessions.some(s => s.session_key === lc.sessionKey);
+
+  const prevPendingModel = bucket.pendingModel;
+  const prevPendingThoughtLevel = bucket.pendingThoughtLevel;
+  const prevCleared = bucket._thoughtLevelCleared;
+
+  if (configId === 'model') {
+    bucket.pendingModel = value;
+    if (isOrchestratorModel(value, label)) {
+      bucket.pendingThoughtLevel = '';
+      bucket._thoughtLevelCleared = true;
+    } else {
+      bucket._thoughtLevelCleared = false;
+    }
+  } else if (configId === 'thought_level') {
+    bucket.pendingThoughtLevel = value;
+    bucket._thoughtLevelCleared = false;
+  }
+
+  if (!hasLiveSession) {
+    renderAcpModelEffortPill();
+    toast(`已预选${configId === 'model' ? '模型' : '思考等级'}「${label}」，将在发送下一轮指令时生效`);
+    return;
+  }
+
+  lc._switchingAcpConfig = true;
+  renderAcpModelEffortPill();
+  try {
+    await sendConsoleCommand({
+      action: 'SET_SESSION_CONFIG_OPTION',
+      session_key: lc.sessionKey,
+      config_id: configId,
+      value,
+    });
+    if (configId === 'model') {
+      bucket.currentModel = value;
+      bucket.currentModelName = label;
+      bucket.pendingModel = '';
+    } else if (configId === 'thought_level') {
+      bucket.currentThoughtLevel = value;
+      bucket.currentThoughtLevelName = label;
+      bucket.pendingThoughtLevel = '';
+    }
+    const snap = await api.getWorkspaceRuntime(lc.wsId, 50).catch(() => null);
+    if (snap && state.liveConsole.wsId === lc.wsId) {
+      state.liveConsole.snapshot = snap;
+      const curSess = Array.isArray(snap.sessions)
+        ? snap.sessions.find(s => s.session_key === lc.sessionKey)
+        : null;
+      if (curSess) {
+        applyAcpModelEffortPayload(bucket, null, curSess, true, lc.sessionKey);
+      }
+    }
+    toast(`已切换${configId === 'model' ? '模型' : '思考等级'}为「${label}」`);
+  } catch (err) {
+    const msg = String(err?.message || '');
+    if (msg.includes('not active on node') || msg.includes('not alive')) {
+      toast(`已预选${configId === 'model' ? '模型' : '思考等级'}「${label}」，将在发送下一轮指令时生效`);
+    } else {
+      bucket.pendingModel = prevPendingModel;
+      bucket.pendingThoughtLevel = prevPendingThoughtLevel;
+      bucket._thoughtLevelCleared = prevCleared;
+      toast(`切换${configId === 'model' ? '模型' : '思考等级'}失败：${msg}`, true);
+    }
+  } finally {
+    lc._switchingAcpConfig = false;
+    renderAcpModelEffortPill();
+  }
 });
 document.getElementById('wc-perm-select')?.addEventListener('change', e => {
   state.liveConsole.permissionMode = e.target.value;

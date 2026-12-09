@@ -4781,3 +4781,212 @@ async fn test_next_runnable_item_allows_ready_item_when_other_session_is_idle() 
         .expect("independent READY item should be runnable once turn yields to SessionIdle");
     assert_eq!(picked_again.1.item_id, indep_item.item_id);
 }
+
+#[tokio::test]
+async fn test_session_config_option_sync_and_background_reclaim_status_cleanup() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("node-reclaim-db".into()),
+        name: "Reclaim DB Node".into(),
+        endpoint: "http://127.0.0.1:9124".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["acp:agy".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo {
+            os_family: "linux".into(),
+            ..Default::default()
+        }),
+    })
+    .await
+    .unwrap();
+
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: None,
+                name: "reclaim-db-ws".into(),
+                owner_group: "core".into(),
+                common_goal: "verify config sync and subsession cleanup".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-reclaim-db".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "test".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord.order_id,
+            Some("node-reclaim-db"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    let tok = ws.instance_token.clone().unwrap();
+
+    // Park both a main session item and a background draft-* sub-session item in SESSION_IDLE.
+    let (main_task, main_item, _) = repo
+        .ensure_session_turn_item_with_options(
+            &ws.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "main turn",
+            Some("gemini-4-neon"),
+            Some("high"),
+        )
+        .await
+        .unwrap();
+    let (draft_task, draft_item, _) = repo
+        .ensure_session_turn_item(
+            &ws.workspace_id,
+            "draft-sub1",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "draft turn",
+        )
+        .await
+        .unwrap();
+
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(draft_task.task_id.clone()),
+            active_item_id: Some(draft_item.item_id.clone()),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(50),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            disk_quota_exceeded: false,
+            last_error: None,
+        },
+    )
+    .await
+    .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(main_task.task_id.clone()),
+            active_item_id: Some(main_item.item_id.clone()),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(50),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            disk_quota_exceeded: false,
+            last_error: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // 1. Hot-switch config option persistence: switching to orchestrator clears thought_level.
+    let updated_cnt = repo
+        .update_session_idle_item_config_option(
+            &ws.workspace_id,
+            "main",
+            "model",
+            "gemini-pro-orchestrator-neon",
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated_cnt, 1);
+    let main_after_orch = repo.get_task_item(&main_item.item_id).await.unwrap();
+    let cfg_orch: taskflow_proto::AcpDriverConfig =
+        serde_json::from_value(main_after_orch.driver_config.unwrap()).unwrap();
+    assert_eq!(
+        cfg_orch.model.as_deref(),
+        Some("gemini-pro-orchestrator-neon")
+    );
+    assert_eq!(cfg_orch.thought_level, None);
+
+    // Switching thought_level updates driver_config.thought_level.
+    let updated_tl = repo
+        .update_session_idle_item_config_option(&ws.workspace_id, "main", "thought_level", "xhigh")
+        .await
+        .unwrap();
+    assert_eq!(updated_tl, 1);
+    let main_after_tl = repo.get_task_item(&main_item.item_id).await.unwrap();
+    let cfg_tl: taskflow_proto::AcpDriverConfig =
+        serde_json::from_value(main_after_tl.driver_config.unwrap()).unwrap();
+    assert_eq!(cfg_tl.thought_level.as_deref(), Some("xhigh"));
+
+    // 2. Background reaper terminal report (status: None) completes draft_item WITHOUT overwriting workspace active_item_id (main_item).
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: None,
+            active_task_id: Some(draft_task.task_id.clone()),
+            active_item_id: Some(draft_item.item_id.clone()),
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            disk_quota_exceeded: false,
+            last_error: None,
+        },
+    )
+    .await
+    .unwrap();
+    let draft_item_now = repo.get_task_item(&draft_item.item_id).await.unwrap();
+    assert_eq!(draft_item_now.status, TaskItemStatus::Completed);
+    let ws_after_bg = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(
+        ws_after_bg.active_item_id.as_deref(),
+        Some(main_item.item_id.as_str()),
+        "background terminal item report must not overwrite workspace active_item_id"
+    );
+
+    // 3. Explicit complete_session_idle_items_for_session on main completes main_item AND clears workspace active_item_id.
+    let closed_cnt = repo
+        .complete_session_idle_items_for_session(&ws.workspace_id, "main")
+        .await
+        .unwrap();
+    assert_eq!(closed_cnt, 1);
+    let main_item_now = repo.get_task_item(&main_item.item_id).await.unwrap();
+    assert_eq!(main_item_now.status, TaskItemStatus::Completed);
+    let ws_after_close = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(
+        ws_after_close.active_item_id, None,
+        "closing active SESSION_IDLE session must clear workspace active_item_id"
+    );
+}

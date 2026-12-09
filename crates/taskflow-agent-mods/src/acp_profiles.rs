@@ -18,6 +18,10 @@ pub struct AgentProfileConfig {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub default_permission_mode: AcpPermissionMode,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub default_thought_level: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -70,6 +74,8 @@ impl AgentProfileRegistry {
                         args: vec!["acp".to_string()],
                         env: BTreeMap::new(),
                         default_permission_mode: AcpPermissionMode::AutoInWorkspace,
+                        default_model: None,
+                        default_thought_level: None,
                         enabled: true,
                     },
                     "auto",

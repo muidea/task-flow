@@ -10,7 +10,9 @@ use std::{
     },
     time::Duration,
 };
-use taskflow_proto::{AcpPermissionMode, SessionUpdateKind, TaskFlowError, TaskFlowResult};
+use taskflow_proto::{
+    AcpConfigOptionChoice, AcpPermissionMode, SessionUpdateKind, TaskFlowError, TaskFlowResult,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
@@ -34,6 +36,8 @@ pub struct AcpSessionRuntimeMeta {
     pub model_name: Option<String>,
     pub thought_level: Option<String>,
     pub thought_level_name: Option<String>,
+    pub available_models: Vec<AcpConfigOptionChoice>,
+    pub available_thought_levels: Vec<AcpConfigOptionChoice>,
 }
 
 impl AcpSessionRuntimeMeta {
@@ -42,6 +46,8 @@ impl AcpSessionRuntimeMeta {
             && self.model_name.is_none()
             && self.thought_level.is_none()
             && self.thought_level_name.is_none()
+            && self.available_models.is_empty()
+            && self.available_thought_levels.is_empty()
     }
 
     pub fn merge_fallback_from(&mut self, fallback: &Self) {
@@ -56,6 +62,12 @@ impl AcpSessionRuntimeMeta {
             if self.thought_level_name.is_none() {
                 self.thought_level_name = fallback.thought_level_name.clone();
             }
+        }
+        if self.available_models.is_empty() {
+            self.available_models = fallback.available_models.clone();
+        }
+        if self.available_thought_levels.is_empty() {
+            self.available_thought_levels = fallback.available_thought_levels.clone();
         }
     }
 }
@@ -629,6 +641,21 @@ impl AcpProcessClient {
         Ok(())
     }
 
+    pub async fn session_set_config_option(
+        &self,
+        acp_session_id: &str,
+        config_id: &str,
+        value: &str,
+    ) -> TaskFlowResult<Value> {
+        let params = json!({
+            "sessionId": acp_session_id,
+            "configId": config_id,
+            "value": value,
+        });
+        self.call("session/set_config_option", params, Duration::from_secs(15))
+            .await
+    }
+
     pub async fn session_prompt(
         &self,
         acp_session_id: &str,
@@ -726,6 +753,37 @@ fn extract_available_modes(val: &Value) -> Vec<String> {
         .collect()
 }
 
+fn collect_config_option_choices(options: Option<&Value>, out: &mut Vec<AcpConfigOptionChoice>) {
+    let Some(arr) = options.and_then(Value::as_array) else {
+        return;
+    };
+    for item in arr {
+        if let Some(val) = item
+            .get("value")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let name = item
+                .get("name")
+                .or_else(|| item.get("label"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(val);
+            if !out.iter().any(|c| c.value == val) {
+                out.push(AcpConfigOptionChoice {
+                    value: val.to_string(),
+                    name: name.to_string(),
+                });
+            }
+        }
+        if let Some(sub) = item.get("options") {
+            collect_config_option_choices(Some(sub), out);
+        }
+    }
+}
+
 fn find_config_option_label(options: Option<&Value>, target_val: &str) -> Option<String> {
     let arr = options.and_then(Value::as_array)?;
     for item in arr {
@@ -785,6 +843,7 @@ pub fn extract_session_runtime_meta(val: &Value) -> AcpSessionRuntimeMeta {
         .and_then(Value::as_array)
     {
         if let Some(model_opt) = select_config_option(opts, "model", &["model"]) {
+            collect_config_option_choices(model_opt.get("options"), &mut meta.available_models);
             meta.model_id = non_empty_str(
                 model_opt
                     .get("currentValue")
@@ -799,6 +858,10 @@ pub fn extract_session_runtime_meta(val: &Value) -> AcpSessionRuntimeMeta {
             "thought_level",
             &["thought_level", "reasoning_effort", "effort"],
         ) {
+            collect_config_option_choices(
+                tl_opt.get("options"),
+                &mut meta.available_thought_levels,
+            );
             meta.thought_level = non_empty_str(
                 tl_opt
                     .get("currentValue")
@@ -819,21 +882,31 @@ pub fn extract_session_runtime_meta(val: &Value) -> AcpSessionRuntimeMeta {
                 .get("currentModelId")
                 .or_else(|| models_obj.get("current_model_id")),
         );
-        if let Some(ref cur) = meta.model_id
-            && let Some(avail) = models_obj
-                .get("availableModels")
-                .or_else(|| models_obj.get("available_models"))
-                .and_then(Value::as_array)
+        if let Some(avail) = models_obj
+            .get("availableModels")
+            .or_else(|| models_obj.get("available_models"))
+            .and_then(Value::as_array)
         {
             for m in avail {
-                let mid = m
+                let Some(mid) = m
                     .get("modelId")
                     .or_else(|| m.get("model_id"))
                     .or_else(|| m.get("id"))
-                    .and_then(Value::as_str);
-                if mid == Some(cur.as_str()) {
-                    meta.model_name = non_empty_str(m.get("name").or_else(|| m.get("label")));
-                    break;
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let mname = non_empty_str(m.get("name").or_else(|| m.get("label")));
+                if meta.available_models.iter().all(|c| c.value != mid) {
+                    meta.available_models.push(AcpConfigOptionChoice {
+                        value: mid.to_string(),
+                        name: mname.clone().unwrap_or_else(|| mid.to_string()),
+                    });
+                }
+                if meta.model_id.as_deref() == Some(mid) && meta.model_name.is_none() {
+                    meta.model_name = mname;
                 }
             }
         }
@@ -858,8 +931,12 @@ pub fn merge_runtime_meta_from_update(meta: &mut AcpSessionRuntimeMeta, payload:
             meta.model_id = fresh.model_id;
             meta.model_name = fresh.model_name;
         }
+        if !fresh.available_models.is_empty() {
+            meta.available_models = fresh.available_models;
+        }
         meta.thought_level = fresh.thought_level;
         meta.thought_level_name = fresh.thought_level_name;
+        meta.available_thought_levels = fresh.available_thought_levels;
         return *meta != before;
     }
 
@@ -1899,6 +1976,9 @@ mod tests {
         assert_eq!(meta.model_name.as_deref(), Some("Gemini 4 Neon"));
         assert_eq!(meta.thought_level.as_deref(), Some("high"));
         assert_eq!(meta.thought_level_name.as_deref(), Some("High"));
+        assert_eq!(meta.available_models.len(), 2);
+        assert_eq!(meta.available_models[0].value, "gemini-4-neon");
+        assert_eq!(meta.available_thought_levels.len(), 2);
 
         // 2. Full config_option_update switching to a model without thought_level clears stale thought_level
         let update_no_tl = json!({
@@ -1909,16 +1989,19 @@ mod tests {
                     "category": "model",
                     "currentValue": "gemini-pro-orchestrator",
                     "options": [
-                        { "value": "gemini-pro-orchestrator", "name": "Gemini Pro Orchestrator" }
+                        { "value": "gemini-pro-orchestrator", "name": "Orchestrator (Carbon)" }
                     ]
                 }
             ]
         });
         assert!(merge_runtime_meta_from_update(&mut meta, &update_no_tl));
         assert_eq!(meta.model_id.as_deref(), Some("gemini-pro-orchestrator"));
-        assert_eq!(meta.model_name.as_deref(), Some("Gemini Pro Orchestrator"));
+        assert_eq!(meta.model_name.as_deref(), Some("Orchestrator (Carbon)"));
         assert_eq!(meta.thought_level, None);
         assert_eq!(meta.thought_level_name, None);
+        assert!(meta.available_thought_levels.is_empty());
+        assert_eq!(meta.available_models.len(), 1);
+        assert_eq!(meta.available_models[0].name, "Orchestrator (Carbon)");
 
         // 3. Delta-style config_option_update updates effort without clobbering model
         let delta_tl = json!({

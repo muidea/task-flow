@@ -3429,6 +3429,8 @@ MOCK_ACP_NODE = "node-b"
             session_key: Some("main".into()),
             agent_profile: Some("mock-acp".into()),
             permission_mode: None,
+            model: None,
+            thought_level: None,
             target_node_id: Some("node-a".into()),
             idempotency_key: Some("turn-1-key".into()),
         })
@@ -3515,6 +3517,8 @@ MOCK_ACP_NODE = "node-b"
             session_key: Some("main".into()),
             agent_profile: Some("mock-acp".into()),
             permission_mode: None,
+            model: None,
+            thought_level: None,
             target_node_id: None,
             idempotency_key: Some("turn-2-key".into()),
         })
@@ -3766,6 +3770,8 @@ MOCK_ACP_NODE = "node-b"
             session_key: Some("main".into()),
             agent_profile: Some("mock-acp".into()),
             permission_mode: None,
+            model: None,
+            thought_level: None,
             target_node_id: None,
             idempotency_key: Some("turn-4-key".into()),
         })
@@ -4099,6 +4105,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             session_key: Some("main".into()),
             agent_profile: Some("mock-acp".into()),
             permission_mode: None,
+            model: None,
+            thought_level: None,
             target_node_id: None,
             idempotency_key: Some("turn-over-pty-1".into()),
         })
@@ -4217,6 +4225,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             session_key: Some("main".into()),
             agent_profile: Some("mock-acp".into()),
             permission_mode: None,
+            model: None,
+            thought_level: None,
             target_node_id: None,
             idempotency_key: Some("turn-fail-sync-1".into()),
         })
@@ -4396,6 +4406,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             session_key: Some("main".into()),
             agent_profile: Some("mock-acp".into()),
             permission_mode: None,
+            model: None,
+            thought_level: None,
             target_node_id: Some("node-a".into()),
             idempotency_key: Some("warm-turn-1".into()),
         })
@@ -4701,6 +4713,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                     session_key: Some("main".into()),
                     agent_profile: Some("mock-acp".into()),
                     permission_mode: None,
+                    model: None,
+                    thought_level: None,
                     target_node_id: Some("node-a".into()),
                     idempotency_key: Some("blocked-turn".into()),
                 })
@@ -4799,6 +4813,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             session_key: Some("main".into()),
             agent_profile: Some("mock-acp".into()),
             permission_mode: None,
+            model: None,
+            thought_level: None,
             target_node_id: None,
             idempotency_key: Some("warm-turn-2".into()),
         })
@@ -5113,6 +5129,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             session_key: Some("main".into()),
             agent_profile: Some("mock-acp".into()),
             permission_mode: None,
+            model: None,
+            thought_level: None,
             target_node_id: None,
             idempotency_key: Some("warm-turn-3".into()),
         })
@@ -7112,6 +7130,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             session_key: Some("main".into()),
             agent_profile: Some("mock-acp".into()),
             permission_mode: None,
+            model: None,
+            thought_level: None,
             target_node_id: Some("node-a".into()),
             idempotency_key: Some("slow-turn-1".into()),
         })
@@ -7222,6 +7242,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             session_key: Some("main".into()),
             agent_profile: Some("mock-acp".into()),
             permission_mode: None,
+            model: None,
+            thought_level: None,
             target_node_id: Some("node-a".into()),
             idempotency_key: Some("urgent-turn-2".into()),
         })

@@ -2252,6 +2252,19 @@ impl TaskFlowRepo {
                 .map(|pi| serde_json::to_string(pi).ok())
         };
 
+        let is_background_item_terminal_report =
+            req.status.is_none() && req.item_status.is_some_and(|s| s.is_terminal());
+        let ws_active_task_bind = if is_background_item_terminal_report {
+            None
+        } else {
+            req.active_task_id.as_deref()
+        };
+        let ws_active_item_bind = if is_background_item_terminal_report {
+            None
+        } else {
+            req.active_item_id.as_deref()
+        };
+
         if let Some(pi_opt) = pending_json_update {
             sqlx::query(
                 r#"
@@ -2267,8 +2280,8 @@ impl TaskFlowRepo {
                 "#,
             )
             .bind(&next_status)
-            .bind(&req.active_task_id)
-            .bind(&req.active_item_id)
+            .bind(ws_active_task_bind)
+            .bind(ws_active_item_bind)
             .bind(pi_opt)
             .bind(&err_msg)
             .bind(&now)
@@ -2290,8 +2303,8 @@ impl TaskFlowRepo {
                 "#,
             )
             .bind(&next_status)
-            .bind(&req.active_task_id)
-            .bind(&req.active_item_id)
+            .bind(ws_active_task_bind)
+            .bind(ws_active_item_bind)
             .bind(&err_msg)
             .bind(&now)
             .bind(workspace_id)
@@ -3257,6 +3270,29 @@ impl TaskFlowRepo {
         permission_mode: AcpPermissionMode,
         prompt: &str,
     ) -> TaskFlowResult<(WorkTask, TaskItem, bool)> {
+        self.ensure_session_turn_item_with_options(
+            workspace_id,
+            session_key,
+            agent_profile,
+            permission_mode,
+            prompt,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ensure_session_turn_item_with_options(
+        &self,
+        workspace_id: &str,
+        session_key: &str,
+        agent_profile: &str,
+        permission_mode: AcpPermissionMode,
+        prompt: &str,
+        model: Option<&str>,
+        thought_level: Option<&str>,
+    ) -> TaskFlowResult<(WorkTask, TaskItem, bool)> {
         let prompt_trimmed = prompt.trim();
         if prompt_trimmed.is_empty() {
             return Err(TaskFlowError::InvalidRequest(
@@ -3388,6 +3424,12 @@ impl TaskFlowRepo {
             cfg.session_key = Some(clean_key);
             cfg.permission_mode = permission_mode;
             cfg.prompt = prompt_trimmed.to_string();
+            if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+                cfg.model = Some(m.to_string());
+            }
+            if let Some(tl) = thought_level.map(str::trim).filter(|s| !s.is_empty()) {
+                cfg.thought_level = Some(tl.to_string());
+            }
             let cfg_json = serde_json::to_string(&cfg).map_err(|e| {
                 TaskFlowError::Internal(format!("serialize ACP driver_config failed: {e}"))
             })?;
@@ -3478,7 +3520,14 @@ impl TaskFlowRepo {
             permission_mode,
             prompt: prompt_trimmed.to_string(),
             extra_args: Vec::new(),
-            model: None,
+            model: model
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            thought_level: thought_level
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             agent_name: None,
         };
         let cfg_json = serde_json::to_string(&cfg).map_err(|e| {
@@ -3514,6 +3563,160 @@ impl TaskFlowRepo {
         let task = self.get_work_task(&task_id).await?;
         let item = self.get_task_item(&item_id).await?;
         Ok((task, item, false))
+    }
+
+    /// Marks any `SESSION_IDLE` ACP items belonging to `(workspace_id, session_key)` as `COMPLETED`
+    /// after the underlying session has been explicitly closed/reclaimed.
+    pub async fn complete_session_idle_items_for_session(
+        &self,
+        workspace_id: &str,
+        session_key: &str,
+    ) -> TaskFlowResult<u64> {
+        let clean_key = sanitize_session_key(session_key);
+        let mut tx = self.begin_write().await?;
+        let rows: Vec<TaskItemRow> = sqlx::query_as(
+            r#"
+            SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
+                   name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
+                   env_overrides_json, resumable, cross_platform, status, progress_pct,
+                   structured_outcome_json, last_error, started_at, updated_at, completed_at
+            FROM task_items
+            WHERE workspace_id = ? AND status = 'SESSION_IDLE' AND driver_mode = 'ACP_AGENT'
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let mut matched_ids = Vec::new();
+        for row in rows {
+            if let Ok(item) = row.into_model() {
+                let it_key = item
+                    .acp_driver_config()
+                    .and_then(|c| c.session_key)
+                    .map(|k| sanitize_session_key(&k))
+                    .unwrap_or_else(|| "main".to_string());
+                if it_key == clean_key {
+                    matched_ids.push(item.item_id);
+                }
+            }
+        }
+        if matched_ids.is_empty() {
+            return Ok(0);
+        }
+        let now = now_utc_str();
+        let mut updated: u64 = 0;
+        for iid in &matched_ids {
+            let res = sqlx::query(
+                r#"
+                UPDATE task_items
+                SET status = 'COMPLETED',
+                    progress_pct = 100,
+                    completed_at = COALESCE(completed_at, ?),
+                    updated_at = ?
+                WHERE item_id = ? AND status = 'SESSION_IDLE'
+                "#,
+            )
+            .bind(&now)
+            .bind(&now)
+            .bind(iid)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            updated += res.rows_affected();
+        }
+        if updated > 0 {
+            for iid in &matched_ids {
+                sqlx::query(
+                    r#"
+                    UPDATE workspaces
+                    SET active_item_id = NULL, updated_at = ?, version = version + 1
+                    WHERE workspace_id = ? AND active_item_id = ?
+                    "#,
+                )
+                .bind(&now)
+                .bind(workspace_id)
+                .bind(iid)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            }
+            self.recompute_rollup_tx(&mut tx, workspace_id).await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(updated)
+    }
+
+    /// Persists a runtime ACP config option change (`model` or `thought_level`) onto any
+    /// `SESSION_IDLE` ACP item for `(workspace_id, session_key)` so subsequent turns do not
+    /// revert the session back to an older `driver_config` value.
+    pub async fn update_session_idle_item_config_option(
+        &self,
+        workspace_id: &str,
+        session_key: &str,
+        config_id: &str,
+        value: &str,
+    ) -> TaskFlowResult<u64> {
+        let clean_key = sanitize_session_key(session_key);
+        let clean_cfg = config_id.trim();
+        let clean_val = value.trim();
+        if !matches!(clean_cfg, "model" | "thought_level") || clean_val.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self.begin_write().await?;
+        let rows: Vec<TaskItemRow> = sqlx::query_as(
+            r#"
+            SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
+                   name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
+                   env_overrides_json, resumable, cross_platform, status, progress_pct,
+                   structured_outcome_json, last_error, started_at, updated_at, completed_at
+            FROM task_items
+            WHERE workspace_id = ? AND status = 'SESSION_IDLE' AND driver_mode = 'ACP_AGENT'
+            "#,
+        )
+        .bind(workspace_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let now = now_utc_str();
+        let mut updated: u64 = 0;
+        for row in rows {
+            if let Ok(item) = row.into_model() {
+                let mut cfg = item.acp_driver_config().unwrap_or_default();
+                let it_key = cfg
+                    .session_key
+                    .as_deref()
+                    .map(sanitize_session_key)
+                    .unwrap_or_else(|| "main".to_string());
+                if it_key != clean_key {
+                    continue;
+                }
+                if clean_cfg == "model" {
+                    cfg.model = Some(clean_val.to_string());
+                    if clean_val.to_ascii_lowercase().contains("orchestrator") {
+                        cfg.thought_level = None;
+                    }
+                } else if clean_cfg == "thought_level" {
+                    cfg.thought_level = Some(clean_val.to_string());
+                }
+                if let Ok(cfg_json) = serde_json::to_string(&cfg) {
+                    let res = sqlx::query(
+                        "UPDATE task_items SET driver_config_json = ?, updated_at = ? WHERE item_id = ?",
+                    )
+                    .bind(&cfg_json)
+                    .bind(&now)
+                    .bind(&item.item_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                    updated += res.rows_affected();
+                }
+            }
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(updated)
     }
 
     pub async fn has_runnable_item_for_handover(&self, workspace_id: &str) -> TaskFlowResult<bool> {

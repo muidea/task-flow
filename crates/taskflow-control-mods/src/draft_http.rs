@@ -1052,11 +1052,26 @@ async fn patch_draft(
     Json(req): Json<PatchDraftRequest>,
 ) -> Result<Json<DraftEntry>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
+    let archiving = req.status == Some(DraftStatus::Archived);
     let lease = s
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    Ok(Json(lease.patch_draft(&draft_id, req).await?))
+    let prev = if archiving {
+        lease.get_draft(&draft_id).await.ok()
+    } else {
+        None
+    };
+    let updated = lease.patch_draft(&draft_id, req).await?;
+    if archiving
+        && let Some(d) = prev.as_ref()
+        && d.dispatched_session_key
+            .as_deref()
+            .is_some_and(|sk| sk.trim().starts_with("draft-"))
+    {
+        reclaim_draft_subsession_best_effort(&s, &lease, d, "archive").await;
+    }
+    Ok(Json(updated))
 }
 
 async fn delete_draft(
@@ -1573,6 +1588,8 @@ async fn dispatch_draft(
                     session_key: Some(session_key.clone()),
                     agent_profile: Some(agent_profile),
                     permission_mode: None,
+                    model: None,
+                    thought_level: None,
                     target_node_id: None,
                     idempotency_key: Some(format!("draft-dispatch-{}", draft.draft_id)),
                 },
@@ -2405,6 +2422,90 @@ async fn followup_draft(
     }))
 }
 
+async fn reclaim_draft_subsession_best_effort(
+    s: &HttpState,
+    lease: &taskflow_storage::TaskFlowRepo,
+    draft: &DraftEntry,
+    reason: &str,
+) {
+    let Some(ws_id) = draft.dispatched_workspace_id.as_deref() else {
+        return;
+    };
+    let session_key = draft
+        .dispatched_session_key
+        .clone()
+        .filter(|k| !k.trim().is_empty())
+        .unwrap_or_else(|| "main".to_string());
+    let Ok(ws) = lease.get_workspace(ws_id).await else {
+        return;
+    };
+    if ws.assigned_node_id.is_none() {
+        let _ = lease
+            .complete_session_idle_items_for_session(ws_id, &session_key)
+            .await;
+        return;
+    }
+    let cmd = WorkspaceInputCommand {
+        expected_epoch: ws.current_epoch,
+        idempotency_key: format!(
+            "draft-{reason}-{}-{}",
+            draft.draft_id,
+            Uuid::new_v4().simple()
+        ),
+        payload: WorkspaceInputPayload::CloseSession {
+            session_key: session_key.clone(),
+        },
+    };
+    match s.external.request::<_, Value>(
+        HOSTING_PROXY_INPUT,
+        Destination::Component(ComponentRef::module("hosting-proxy")),
+        ProxyInputMsg {
+            workspace_id: ws_id.to_string(),
+            cmd,
+        },
+        MessageOptions::default(),
+    ) {
+        Ok(handle) => match handle.wait(Duration::from_secs(10)).await {
+            Ok(reply) => match decode_reply::<WorkspaceInputAck>(reply) {
+                Ok(_) => {
+                    let _ = lease
+                        .complete_session_idle_items_for_session(ws_id, &session_key)
+                        .await;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        draft_id = %draft.draft_id,
+                        workspace_id = %ws_id,
+                        session_key = %session_key,
+                        reason,
+                        error = %err,
+                        "best-effort CloseSession rejected by node while finishing draft"
+                    );
+                }
+            },
+            Err(err) => {
+                tracing::warn!(
+                    draft_id = %draft.draft_id,
+                    workspace_id = %ws_id,
+                    session_key = %session_key,
+                    reason,
+                    error = %err,
+                    "best-effort CloseSession timed out or failed while finishing draft"
+                );
+            }
+        },
+        Err(err) => {
+            tracing::warn!(
+                draft_id = %draft.draft_id,
+                workspace_id = %ws_id,
+                reason,
+                error = %err,
+                "best-effort CloseSession request dispatch failed"
+            );
+        }
+    }
+}
+
 async fn complete_draft(
     State(s): State<HttpState>,
     headers: HeaderMap,
@@ -2425,73 +2526,17 @@ async fn complete_draft(
         .into());
     }
 
-    // Best-effort close linked ACP session if requested and item is currently SESSION_IDLE.
-    if req.complete_acp_session.unwrap_or(false)
-        && let (Some(ws_id), Some(item_id)) = (
-            draft.dispatched_workspace_id.as_deref(),
-            draft.dispatched_item_id.as_deref(),
-        )
-    {
-        let item_is_session_idle = draft.execution.as_ref().and_then(|ex| ex.item_status)
-            == Some(TaskItemStatus::SessionIdle);
-        if item_is_session_idle
-            && let Ok(ws) = lease.get_workspace(ws_id).await
-            && ws.assigned_node_id.is_some()
-        {
-            let session_key = draft
-                .dispatched_session_key
-                .clone()
-                .filter(|k| !k.trim().is_empty())
-                .unwrap_or_else(|| "main".to_string());
-            let cmd = WorkspaceInputCommand {
-                expected_epoch: ws.current_epoch,
-                idempotency_key: format!("draft-complete-{}-{}", draft_id, Uuid::new_v4().simple()),
-                payload: WorkspaceInputPayload::CompleteSessionTurn {
-                    session_key,
-                    item_id: item_id.to_string(),
-                },
-            };
-            match s.external.request::<_, Value>(
-                HOSTING_PROXY_INPUT,
-                Destination::Component(ComponentRef::module("hosting-proxy")),
-                ProxyInputMsg {
-                    workspace_id: ws_id.to_string(),
-                    cmd,
-                },
-                MessageOptions::default(),
-            ) {
-                Ok(handle) => match handle.wait(Duration::from_secs(10)).await {
-                    Ok(reply) => {
-                        if let Err(err) = decode_reply::<WorkspaceInputAck>(reply) {
-                            tracing::warn!(
-                                draft_id = %draft_id,
-                                workspace_id = %ws_id,
-                                item_id = %item_id,
-                                error = %err,
-                                "best-effort CompleteSessionTurn rejected by node while completing draft"
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            draft_id = %draft_id,
-                            workspace_id = %ws_id,
-                            item_id = %item_id,
-                            error = %err,
-                            "best-effort CompleteSessionTurn timed out or failed while completing draft"
-                        );
-                    }
-                },
-                Err(err) => {
-                    tracing::warn!(
-                        draft_id = %draft_id,
-                        workspace_id = %ws_id,
-                        error = %err,
-                        "best-effort CompleteSessionTurn request dispatch failed"
-                    );
-                }
-            }
-        }
+    // Best-effort reclaim linked isolated `draft-*` sub-session by default (unless caller
+    // explicitly sets `complete_acp_session = false`), and only close `"main"` when explicitly requested.
+    let is_isolated_draft_session = draft
+        .dispatched_session_key
+        .as_deref()
+        .is_some_and(|k| k.trim().starts_with("draft-"));
+    let should_reclaim = req
+        .complete_acp_session
+        .unwrap_or(is_isolated_draft_session);
+    if should_reclaim && draft.dispatched_workspace_id.is_some() {
+        reclaim_draft_subsession_best_effort(&s, &lease, &draft, "complete").await;
     }
 
     let completed_by = if draft.status == DraftStatus::Dispatched {
@@ -2565,11 +2610,22 @@ async fn batch_draft_action(
     for id in unique_ids {
         match req.action {
             DraftBatchAction::Complete => {
+                let prev = lease.get_draft(&id).await.ok();
                 match lease
                     .complete_draft(&id, req.resolution_summary.clone(), "MANUAL")
                     .await
                 {
-                    Ok(_) => resp.succeeded_ids.push(id),
+                    Ok(_) => {
+                        if let Some(d) = prev.as_ref()
+                            && d.dispatched_session_key
+                                .as_deref()
+                                .is_some_and(|sk| sk.trim().starts_with("draft-"))
+                        {
+                            reclaim_draft_subsession_best_effort(&s, &lease, d, "batch-complete")
+                                .await;
+                        }
+                        resp.succeeded_ids.push(id);
+                    }
                     Err(e) => resp.skipped.push(BatchDraftSkippedItem {
                         draft_id: id,
                         reason: e.to_string(),
@@ -2595,6 +2651,7 @@ async fn batch_draft_action(
                 }
             }
             DraftBatchAction::Archive => {
+                let prev = lease.get_draft(&id).await.ok();
                 match lease
                     .patch_draft(
                         &id,
@@ -2605,7 +2662,17 @@ async fn batch_draft_action(
                     )
                     .await
                 {
-                    Ok(_) => resp.succeeded_ids.push(id),
+                    Ok(_) => {
+                        if let Some(d) = prev.as_ref()
+                            && d.dispatched_session_key
+                                .as_deref()
+                                .is_some_and(|sk| sk.trim().starts_with("draft-"))
+                        {
+                            reclaim_draft_subsession_best_effort(&s, &lease, d, "batch-archive")
+                                .await;
+                        }
+                        resp.succeeded_ids.push(id);
+                    }
                     Err(e) => resp.skipped.push(BatchDraftSkippedItem {
                         draft_id: id,
                         reason: e.to_string(),

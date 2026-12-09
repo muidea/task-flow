@@ -1241,6 +1241,7 @@ async fn get_workspace(
     let states = lease.list_workspace_states(&ws_id).await?;
     let migrations = lease.list_workspace_migrations(&ws_id, 50).await?;
     let dispatched_drafts_by_item = lease.list_dispatched_drafts_by_item(&ws_id).await?;
+    let linked_drafts = lease.list_workspace_linked_drafts(&ws_id).await?;
     Ok(Json(WorkspaceDetailResponse {
         workspace,
         tasks,
@@ -1248,6 +1249,7 @@ async fn get_workspace(
         states,
         migrations,
         dispatched_drafts_by_item,
+        linked_drafts,
     }))
 }
 
@@ -3736,13 +3738,25 @@ async fn post_workspace_input(
     Json(cmd): Json<WorkspaceInputCommand>,
 ) -> Result<Json<WorkspaceInputAck>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
+    let close_session_key = match &cmd.payload {
+        WorkspaceInputPayload::CloseSession { session_key } => Some(session_key.clone()),
+        _ => None,
+    };
+    let config_option_change = match &cmd.payload {
+        WorkspaceInputPayload::SetSessionConfigOption {
+            session_key,
+            config_id,
+            value,
+        } => Some((session_key.clone(), config_id.clone(), value.clone())),
+        _ => None,
+    };
     let handle = s
         .external
         .request::<_, Value>(
             HOSTING_PROXY_INPUT,
             Destination::Component(ComponentRef::module("hosting-proxy")),
             ProxyInputMsg {
-                workspace_id: ws_id,
+                workspace_id: ws_id.clone(),
                 cmd,
             },
             MessageOptions::default(),
@@ -3752,7 +3766,22 @@ async fn post_workspace_input(
         .wait(Duration::from_secs(15))
         .await
         .map_err(map_hub_err)?;
-    Ok(Json(decode_reply(reply)?))
+    let ack: WorkspaceInputAck = decode_reply(reply)?;
+    if ack.accepted
+        && let Ok(lease) = s.repo_handle.acquire()
+    {
+        if let Some(ref sk) = close_session_key {
+            let _ = lease
+                .complete_session_idle_items_for_session(&ws_id, sk)
+                .await;
+        }
+        if let Some((ref sk, ref cid, ref val)) = config_option_change {
+            let _ = lease
+                .update_session_idle_item_config_option(&ws_id, sk, cid, val)
+                .await;
+        }
+    }
+    Ok(Json(ack))
 }
 
 async fn get_cluster_agent_profiles(
@@ -3819,6 +3848,18 @@ pub(crate) async fn submit_workspace_turn_inner(
         .unwrap_or("agy")
         .to_string();
     let permission_mode = req.permission_mode.unwrap_or_default();
+    let req_model = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    let req_thought_level = req
+        .thought_level
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
 
     let lease = s
         .repo_handle
@@ -3897,12 +3938,14 @@ pub(crate) async fn submit_workspace_turn_inner(
     }
 
     let (task, item, reused_idle) = lease
-        .ensure_session_turn_item(
+        .ensure_session_turn_item_with_options(
             &ws_id,
             &session_key,
             &agent_profile,
             permission_mode,
             &prompt_trimmed,
+            req_model.as_deref(),
+            req_thought_level.as_deref(),
         )
         .await?;
     let ws = lease.get_workspace(&ws_id).await?;
@@ -3925,6 +3968,12 @@ pub(crate) async fn submit_workspace_turn_inner(
             cfg.session_key = Some(session_key.clone());
             cfg.permission_mode = permission_mode;
             cfg.prompt = prompt_trimmed.clone();
+            if let Some(ref m) = req_model {
+                cfg.model = Some(m.clone());
+            }
+            if let Some(ref tl) = req_thought_level {
+                cfg.thought_level = Some(tl.clone());
+            }
             updated_item = lease
                 .patch_task_item(
                     &item.item_id,
@@ -4024,6 +4073,12 @@ pub(crate) async fn submit_workspace_turn_inner(
         cfg.session_key = Some(session_key.clone());
         cfg.permission_mode = permission_mode;
         cfg.prompt = prompt_trimmed.clone();
+        if let Some(ref m) = req_model {
+            cfg.model = Some(m.clone());
+        }
+        if let Some(ref tl) = req_thought_level {
+            cfg.thought_level = Some(tl.clone());
+        }
         let updated_item = lease
             .patch_task_item(
                 &item.item_id,
@@ -4071,6 +4126,8 @@ pub(crate) async fn submit_workspace_turn_inner(
                 session_key: session_key.clone(),
                 item_id: Some(updated_item.item_id.clone()),
                 prompt: prompt_trimmed.clone(),
+                model: req_model.clone(),
+                thought_level: req_thought_level.clone(),
             },
         };
         let input_res: Result<WorkspaceInputAck, AppHttpError> =

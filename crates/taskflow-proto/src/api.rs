@@ -522,6 +522,21 @@ pub struct WorkspaceListQuery {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceLinkedDraftSummary {
+    pub draft_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub status: crate::drafts::DraftStatus,
+    #[serde(default)]
+    pub dispatched_item_id: Option<String>,
+    #[serde(default)]
+    pub dispatched_session_key: Option<String>,
+    #[serde(default)]
+    pub outcome_preview: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceDetailResponse {
     pub workspace: Workspace,
     pub tasks: Vec<WorkTask>,
@@ -532,6 +547,9 @@ pub struct WorkspaceDetailResponse {
     /// items in this workspace.
     #[serde(default)]
     pub dispatched_drafts_by_item: BTreeMap<String, String>,
+    /// Lightweight summary of drafts linked to this workspace (for unified sub-session management).
+    #[serde(default)]
+    pub linked_drafts: Vec<WorkspaceLinkedDraftSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -644,6 +662,10 @@ pub struct SubmitWorkspaceTurnRequest {
     pub agent_profile: Option<String>,
     #[serde(default)]
     pub permission_mode: Option<AcpPermissionMode>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub thought_level: Option<String>,
     #[serde(default)]
     pub target_node_id: Option<String>,
     #[serde(default)]

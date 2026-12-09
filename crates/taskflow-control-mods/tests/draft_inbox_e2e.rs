@@ -2048,6 +2048,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             session_key: Some("main".into()),
             agent_profile: Some("mock-acp".into()),
             permission_mode: None,
+            model: None,
+            thought_level: None,
             target_node_id: None,
             idempotency_key: Some("turn-main-1".into()),
         })
@@ -2256,6 +2258,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             session_key: Some("main".into()),
             agent_profile: Some("mock-acp".into()),
             permission_mode: None,
+            model: None,
+            thought_level: None,
             target_node_id: None,
             idempotency_key: Some("turn-main-2".into()),
         })
@@ -2649,6 +2653,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             session_key: Some("main".into()),
             agent_profile: Some("mock-acp".into()),
             permission_mode: None,
+            model: None,
+            thought_level: None,
             target_node_id: None,
             idempotency_key: Some("turn-trig-main-1".into()),
         })
@@ -3104,6 +3110,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             session_key: Some("main".into()),
             agent_profile: Some("mock-acp".into()),
             permission_mode: None,
+            model: None,
+            thought_level: None,
             target_node_id: None,
             idempotency_key: Some("turn-trig-main-slow-1".into()),
         })
@@ -3242,6 +3250,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             session_key: Some("main".into()),
             agent_profile: Some("mock-acp".into()),
             permission_mode: None,
+            model: None,
+            thought_level: None,
             target_node_id: None,
             idempotency_key: Some("turn-trig-main-slow-2".into()),
         })
@@ -4412,6 +4422,75 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .unwrap()
         .status();
     assert_eq!(acp_fu_st, reqwest::StatusCode::CONFLICT);
+
+    // Workspace detail exposes `linked_drafts` for unified main-console sub-session management.
+    let ws_detail: taskflow_proto::WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws1.workspace_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        ws_detail
+            .linked_drafts
+            .iter()
+            .any(|ld| ld.draft_id == draft_acp.draft_id
+                && ld
+                    .dispatched_session_key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("draft-"))),
+        "workspace detail must include linked draft sub-session summary: {:?}",
+        ws_detail.linked_drafts
+    );
+
+    // Completing an isolated `draft-*` draft with default options automatically reclaims its
+    // ACP sub-session process and completes the lingering SESSION_IDLE item.
+    let completed_acp_draft: DraftEntry = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/complete",
+            draft_acp.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&taskflow_proto::CompleteDraftRequest {
+            resolution_summary: Some("验收完成并自动回收子会话".into()),
+            complete_acp_session: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(completed_acp_draft.status, DraftStatus::Completed);
+    let rt_after_complete: taskflow_proto::HostedWorkspaceSnapshot = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/runtime?tail=20",
+            ws1.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        rt_after_complete
+            .sessions
+            .iter()
+            .all(|s| !s.session_key.starts_with("draft-")),
+        "isolated draft-* sub-session must be reclaimed after complete_draft: {:?}",
+        rt_after_complete.sessions
+    );
 
     shutdown_app(agent_h).await;
     shutdown_app(ctrl_h).await;
