@@ -3669,7 +3669,13 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             .json()
             .await
             .unwrap();
-        if d_cur.execution.as_ref().and_then(|e| e.item_status) == Some(TaskItemStatus::Completed) {
+        if d_cur.execution.as_ref().and_then(|e| e.item_status) == Some(TaskItemStatus::Completed)
+            && d_cur
+                .execution
+                .as_ref()
+                .and_then(|e| e.outcome_preview.as_deref())
+                .is_some()
+        {
             assert_eq!(
                 d_cur.status,
                 DraftStatus::Dispatched,
@@ -3748,6 +3754,11 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         if d_cur.dispatched_item_id.as_deref() == Some(fu_resp.created_item_id.as_str())
             && d_cur.execution.as_ref().and_then(|e| e.item_status)
                 == Some(TaskItemStatus::Completed)
+            && d_cur
+                .execution
+                .as_ref()
+                .and_then(|e| e.outcome_preview.as_deref())
+                .is_some()
         {
             assert_eq!(d_cur.status, DraftStatus::Dispatched);
             assert_eq!(d_cur.followup_count, 1);
@@ -3805,7 +3816,10 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             .resolution_summary
             .as_deref()
             .unwrap_or("")
-            .contains("已补齐全部实现")
+            .contains("已补齐全部实现"),
+        "expected outcome_preview fallback in resolution_summary, got {:?} (exec={:?})",
+        done_manual.resolution_summary,
+        done_manual.execution
     );
 
     // 2. Enable auto_review_enabled = true (max 1 auto follow-up):
@@ -4223,11 +4237,10 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             .json()
             .await
             .unwrap();
-        if d_cur.execution.as_ref().and_then(|e| e.item_status) == Some(TaskItemStatus::Failed) {
-            assert_eq!(
-                d_cur.execution.as_ref().and_then(|e| e.workspace_status),
-                Some(taskflow_proto::WorkspaceStatus::Blocked)
-            );
+        if d_cur.execution.as_ref().and_then(|e| e.item_status) == Some(TaskItemStatus::Failed)
+            && d_cur.execution.as_ref().and_then(|e| e.workspace_status)
+                == Some(taskflow_proto::WorkspaceStatus::Blocked)
+        {
             break;
         }
         assert!(
@@ -4278,6 +4291,11 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         if d_cur.dispatched_item_id.as_deref() == Some(fu_fail.created_item_id.as_str())
             && d_cur.execution.as_ref().and_then(|e| e.item_status)
                 == Some(TaskItemStatus::Completed)
+            && d_cur
+                .execution
+                .as_ref()
+                .and_then(|e| e.outcome_preview.as_deref())
+                .is_some()
         {
             assert_eq!(d_cur.status, DraftStatus::Dispatched);
             let det: taskflow_proto::WorkspaceDetailResponse = client
