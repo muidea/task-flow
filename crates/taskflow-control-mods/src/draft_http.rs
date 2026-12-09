@@ -2,7 +2,7 @@ use crate::{
     builtin_git::WorkspaceFileOp,
     control_http::{
         AppHttpError, HttpState, check_admin_auth, commit_and_maybe_dispatch_workspace_files,
-        notify_task_item_created, submit_workspace_turn_inner,
+        notify_task_item_created_preferring, submit_workspace_turn_inner,
     },
     draft_triage::{execute_draft_triage, test_triage_settings},
     hosting_proxy::{HOSTING_PROXY_INPUT, ProxyInputMsg},
@@ -1414,6 +1414,7 @@ async fn dispatch_draft(
     let mut attachment_updates: Vec<AttachmentHandoverUpdate> = Vec::new();
     let mut node_sync_state = "NO_HANDOVER".to_string();
     let mut node_ready_for_exec = true;
+    let mut deferred_due_to_running = false;
 
     if do_handover {
         if is_builtin {
@@ -1497,6 +1498,10 @@ async fn dispatch_draft(
                 "UNBOUND_QUEUED".to_string()
             } else {
                 node_ready_for_exec = false;
+                deferred_due_to_running = matches!(
+                    mut_res.workspace.status,
+                    WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput
+                );
                 "PENDING_SYNC".to_string()
             };
 
@@ -1611,9 +1616,21 @@ async fn dispatch_draft(
                 wt.task_id
             };
 
+            let short = draft
+                .draft_id
+                .rsplit('-')
+                .next()
+                .unwrap_or("draft")
+                .to_ascii_lowercase();
+            let session_key = if req.session_target.as_deref() == Some("main") {
+                "main".to_string()
+            } else {
+                format!("draft-{short}")
+            };
             let driver_cfg = json!({
                 "agent_profile": agent_profile,
-                "session_key": "main",
+                "session_key": session_key,
+                "session_mode": "SINGLE_TURN",
                 "prompt": prompt,
             });
             let item = lease
@@ -1636,13 +1653,20 @@ async fn dispatch_draft(
                     },
                 )
                 .await?;
-            if req.trigger_immediately.unwrap_or(false)
-                && node_ready_for_exec
+            if req.trigger_immediately.unwrap_or(true)
                 && let Ok(latest_ws) = lease.get_workspace(&ws.workspace_id).await
             {
-                notify_task_item_created(&s, &latest_ws);
+                let can_dispatch_or_queue = node_ready_for_exec
+                    || deferred_due_to_running
+                    || matches!(
+                        latest_ws.status,
+                        WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput
+                    );
+                if can_dispatch_or_queue {
+                    notify_task_item_created_preferring(&s, &latest_ws, Some(item.item_id.clone()));
+                }
             }
-            (Some(task_id), Some(item.item_id), None)
+            (Some(task_id), Some(item.item_id), Some(session_key))
         }
     };
 

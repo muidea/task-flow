@@ -55,7 +55,7 @@ const SOURCE_LABELS = {
   MERGE: '多条合并',
 };
 
-const DISPATCH_PREF_KEY = 'taskflow.draft.dispatch.prefs.v1';
+const DISPATCH_PREF_KEY = 'taskflow.draft.dispatch.prefs.v2';
 
 function readDispatchPrefs() {
   try {
@@ -1650,6 +1650,7 @@ export function initDraftsModule(ctx) {
     const isPrefill = effectiveMode === 'NEW_WORKSPACE_PREFILL';
     const isMigrating = !isPrefill && ws?.status === 'MIGRATING';
     const isExt = ws?.git_source?.source === 'EXTERNAL';
+    const triggerChecked = prefs.triggerImmediately !== false;
     const relRoot = `drafts/${d.draft_id}/`;
 
     let syncHint = '';
@@ -1701,7 +1702,7 @@ export function initDraftsModule(ctx) {
       </div>
       ${
         effectiveMode === 'WORK_TASK'
-          ? `<label class="flex items-center gap-2 text-slate-700 cursor-pointer"><input id="disp-trigger-now" type="checkbox" ${prefs.triggerImmediately ? 'checked' : ''} class="rounded border-slate-300" /> 分派后立即触发调度执行（如工作区空闲则立刻开始）</label>`
+          ? `<label class="flex items-center gap-2 text-slate-700 cursor-pointer"><input id="disp-trigger-now" type="checkbox" ${triggerChecked ? 'checked' : ''} class="rounded border-slate-300" /> 分派后立即触发调度执行（空闲立即开始，运行中则排队待当前轮次结束后自动开始）</label>`
           : ''
       }
       ${
@@ -1767,9 +1768,14 @@ export function initDraftsModule(ctx) {
     if (!d) return;
     const wsId = document.getElementById('disp-ws-sel')?.value || '';
     const mode = document.getElementById('disp-mode-sel')?.value || 'WORK_TASK';
-    const triggerNow = Boolean(document.getElementById('disp-trigger-now')?.checked);
-    const jumpConsole = Boolean(document.getElementById('disp-jump-console')?.checked);
-    writeDispatchPrefs({ mode, triggerImmediately: triggerNow, jumpConsole });
+    const triggerEl = document.getElementById('disp-trigger-now');
+    const jumpEl = document.getElementById('disp-jump-console');
+    const triggerNow = triggerEl ? Boolean(triggerEl.checked) : true;
+    const jumpConsole = jumpEl ? Boolean(jumpEl.checked) : false;
+    const prefPatch = { mode };
+    if (triggerEl) prefPatch.triggerImmediately = triggerNow;
+    if (jumpEl) prefPatch.jumpConsole = jumpConsole;
+    writeDispatchPrefs(prefPatch);
 
     if (mode === 'NEW_WORKSPACE_PREFILL') {
       closeModal('draft-dispatch-modal');

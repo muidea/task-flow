@@ -3092,12 +3092,15 @@ impl TaskFlowRepo {
         preferred_item_id: Option<&str>,
     ) -> TaskFlowResult<Option<(WorkTask, TaskItem)>> {
         let items = self.list_workspace_items(workspace_id).await?;
+        // `SessionIdle` means a multi-turn ACP session is parked between turns (no active
+        // execution on the Agent), so it must not block independent READY items (such as
+        // WorkTasks or isolated draft-* sessions) from being scheduled. Items that explicitly
+        // `depends_on` a `SessionIdle` item remain blocked below because
+        // `SessionIdle.is_satisfied_dependency()` is false.
         let active_exists = items.iter().any(|it| {
             matches!(
                 it.status,
-                TaskItemStatus::Running
-                    | TaskItemStatus::AwaitingInput
-                    | TaskItemStatus::SessionIdle
+                TaskItemStatus::Running | TaskItemStatus::AwaitingInput
             )
         });
         if active_exists {

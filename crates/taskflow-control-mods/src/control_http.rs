@@ -3989,6 +3989,14 @@ async fn list_task_items(
 }
 
 pub(crate) fn notify_task_item_created(s: &HttpState, ws: &Workspace) {
+    notify_task_item_created_preferring(s, ws, None);
+}
+
+pub(crate) fn notify_task_item_created_preferring(
+    s: &HttpState,
+    ws: &Workspace,
+    preferred_item_id: Option<String>,
+) {
     let ws_id = ws.workspace_id.clone();
     if ws.status == WorkspaceStatus::Unbound {
         let _ = s.external.publish(
@@ -4000,13 +4008,19 @@ pub(crate) fn notify_task_item_created(s: &HttpState, ws: &Workspace) {
             MessageOptions::default(),
             PublishPolicy::DropNewest,
         );
-    } else if ws.status == WorkspaceStatus::Idle {
+    } else if ws.status == WorkspaceStatus::Idle
+        || (preferred_item_id.is_some()
+            && matches!(
+                ws.status,
+                WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput
+            ))
+    {
         let _ = s.external.command(
             CONTROL_WORKSPACES_DISPATCH_NEXT,
             Destination::Component(ComponentRef::module("state-ledger")),
             WorkspaceDispatchNextMsg {
                 workspace_id: ws_id.clone(),
-                preferred_item_id: None,
+                preferred_item_id,
             },
             MessageOptions {
                 lane_key: Some(ws_id),

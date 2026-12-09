@@ -9,7 +9,12 @@ use crate::{
 };
 use modorch::{prelude::*, *};
 use serde::Deserialize;
-use std::{num::NonZeroUsize, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    num::NonZeroUsize,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use taskflow_proto::{
     ActivateWorkspaceRequest, ActivateWorkspaceResponse, AgentWorkspaceActionRequest, CommitReason,
     ExecuteWorkspaceItemRequest, GitRepoSource, MigrateWorkspaceRequest, MigrationMode,
@@ -66,6 +71,7 @@ impl ModuleFactory for StateLedgerFactory {
             repo_handle: None,
             git_handle: None,
             tasks: None,
+            deferred_dispatches: Arc::new(Mutex::new(HashMap::new())),
             http: reqwest::Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(15))
@@ -80,6 +86,7 @@ pub struct StateLedgerModule {
     repo_handle: Option<ServiceHandle<TaskFlowRepo>>,
     git_handle: Option<ServiceHandle<BuiltinGitService>>,
     tasks: Option<TaskScheduler>,
+    deferred_dispatches: Arc<Mutex<HashMap<String, VecDeque<String>>>>,
     http: reqwest::Client,
 }
 
@@ -126,6 +133,7 @@ impl Module for StateLedgerModule {
             .ok_or_else(|| FrameworkError::ServiceUnavailable("scheduler missing".into()))?;
         let http = self.http.clone();
         let git_handle = self.git_handle.clone();
+        let deferred_dispatches = self.deferred_dispatches.clone();
         let cfg = self.config.clone();
         let target = ComponentRef::module("state-ledger");
         Ok(Some(HandlerRegistration::Dynamic {
@@ -136,6 +144,7 @@ impl Module for StateLedgerModule {
                     repo_handle: repo_handle.clone(),
                     git_handle: git_handle.clone(),
                     tasks: tasks.clone(),
+                    deferred_dispatches: deferred_dispatches.clone(),
                     http: http.clone(),
                     config: cfg.clone(),
                 }) as Box<dyn SerialHandler>)
@@ -156,12 +165,68 @@ impl Module for StateLedgerModule {
     }
 }
 
+type DeferredDispatchMap = Arc<Mutex<HashMap<String, VecDeque<String>>>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DispatchAttempt {
+    Dispatched,
+    IdleOrSkipped,
+    Busy,
+}
+
+fn enqueue_deferred_dispatch_map(
+    map: &DeferredDispatchMap,
+    workspace_id: &str,
+    item_id: String,
+    front: bool,
+) {
+    if let Ok(mut guard) = map.lock() {
+        let queue = guard.entry(workspace_id.to_string()).or_default();
+        if !queue.iter().any(|existing| existing == &item_id) {
+            if queue.len() >= 64 {
+                if front {
+                    queue.pop_back();
+                } else {
+                    queue.pop_front();
+                }
+            }
+            if front {
+                queue.push_front(item_id);
+            } else {
+                queue.push_back(item_id);
+            }
+        }
+    }
+}
+
 struct StateLedgerHandler {
     repo_handle: ServiceHandle<TaskFlowRepo>,
     git_handle: Option<ServiceHandle<BuiltinGitService>>,
     tasks: TaskScheduler,
+    deferred_dispatches: DeferredDispatchMap,
     http: reqwest::Client,
     config: StateLedgerConfig,
+}
+
+impl StateLedgerHandler {
+    fn enqueue_deferred_dispatch(&self, workspace_id: &str, item_id: String) {
+        enqueue_deferred_dispatch_map(&self.deferred_dispatches, workspace_id, item_id, false);
+    }
+
+    fn pop_deferred_dispatch(&self, workspace_id: &str) -> Option<String> {
+        let mut guard = self.deferred_dispatches.lock().ok()?;
+        let item_id = guard.get_mut(workspace_id)?.pop_front();
+        if guard.get(workspace_id).is_some_and(VecDeque::is_empty) {
+            guard.remove(workspace_id);
+        }
+        item_id
+    }
+
+    fn clear_deferred_dispatches(&self, workspace_id: &str) {
+        if let Ok(mut guard) = self.deferred_dispatches.lock() {
+            guard.remove(workspace_id);
+        }
+    }
 }
 
 #[async_trait]
@@ -791,29 +856,62 @@ impl SerialHandler for StateLedgerHandler {
                     .req
                     .item_status
                     .is_some_and(|s| s.is_satisfied_dependency());
+                let item_session_idle =
+                    msg.req.item_status == Some(taskflow_proto::TaskItemStatus::SessionIdle);
                 let res = lease
                     .commit_authoritative_state(&msg.workspace_id, msg.req.clone())
                     .await;
-                if res.is_ok() && item_done {
-                    let repo_handle = self.repo_handle.clone();
-                    let git_handle = self.git_handle.clone();
-                    let http = self.http.clone();
-                    let cluster_token = self.config.cluster_token.clone();
-                    let advertise_url = self.config.control_advertise_url.clone();
-                    let ws_id = msg.workspace_id.clone();
-                    let _ = self.tasks.spawn(move |_cancel| async move {
-                        let _ = dispatch_next_runnable_item(
-                            &repo_handle,
-                            git_handle.as_ref(),
-                            &http,
-                            &cluster_token,
-                            advertise_url.as_deref(),
-                            &ws_id,
-                            None,
-                        )
-                        .await;
-                        Ok(())
-                    });
+                if res.is_ok() && (item_done || item_session_idle) {
+                    let mut deferred_pref = None;
+                    while let Some(cand) = self.pop_deferred_dispatch(&msg.workspace_id) {
+                        if lease.get_task_item(&cand).await.is_ok_and(|it| {
+                            matches!(
+                                it.status,
+                                taskflow_proto::TaskItemStatus::Pending
+                                    | taskflow_proto::TaskItemStatus::Ready
+                            )
+                        }) {
+                            deferred_pref = Some(cand);
+                            break;
+                        }
+                    }
+                    if item_done || deferred_pref.is_some() {
+                        let repo_handle = self.repo_handle.clone();
+                        let git_handle = self.git_handle.clone();
+                        let deferred_dispatches = self.deferred_dispatches.clone();
+                        let http = self.http.clone();
+                        let cluster_token = self.config.cluster_token.clone();
+                        let advertise_url = self.config.control_advertise_url.clone();
+                        let ws_id = msg.workspace_id.clone();
+                        let only_preferred = !item_done;
+                        let _ = self.tasks.spawn(move |_cancel| async move {
+                            let res = dispatch_next_runnable_item_inner(
+                                &repo_handle,
+                                git_handle.as_ref(),
+                                &http,
+                                &cluster_token,
+                                advertise_url.as_deref(),
+                                &ws_id,
+                                deferred_pref.as_deref(),
+                                only_preferred,
+                            )
+                            .await;
+                            if let Some(pref_id) = deferred_pref
+                                && matches!(
+                                    res,
+                                    Ok(DispatchAttempt::Busy) | Err(TaskFlowError::Conflict(_))
+                                )
+                            {
+                                enqueue_deferred_dispatch_map(
+                                    &deferred_dispatches,
+                                    &ws_id,
+                                    pref_id,
+                                    true,
+                                );
+                            }
+                            Ok(())
+                        });
+                    }
                 }
                 reply_result(res)
             }
@@ -833,6 +931,7 @@ impl SerialHandler for StateLedgerHandler {
                 let msg = extract_payload::<WorkspaceDeleteMsg>(&message)?;
                 let res = lease.delete_workspace(&msg.workspace_id).await;
                 if res.is_ok() {
+                    self.clear_deferred_dispatches(&msg.workspace_id);
                     if let Some(ref gh) = self.git_handle {
                         if let Ok(gl) = gh.acquire() {
                             let _ = gl.delete_repo(&msg.workspace_id).await;
@@ -876,7 +975,29 @@ impl SerialHandler for StateLedgerHandler {
             }
             CONTROL_WORKSPACES_DISPATCH_NEXT => {
                 let msg = extract_payload::<WorkspaceDispatchNextMsg>(&message)?;
-                let res = dispatch_next_runnable_item(
+                if let Some(ref pref_id) = msg.preferred_item_id {
+                    let busy_now = lease
+                        .list_workspace_items(&msg.workspace_id)
+                        .await
+                        .map(|items| {
+                            items.into_iter().any(|it| {
+                                matches!(
+                                    it.status,
+                                    taskflow_proto::TaskItemStatus::Running
+                                        | taskflow_proto::TaskItemStatus::AwaitingInput
+                                )
+                            })
+                        })
+                        .unwrap_or(false);
+                    if busy_now {
+                        self.enqueue_deferred_dispatch(&msg.workspace_id, pref_id.clone());
+                        return reply_result(Ok(serde_json::json!({
+                            "dispatched": false,
+                            "deferred": true
+                        })));
+                    }
+                }
+                let res = dispatch_next_runnable_item_inner(
                     &self.repo_handle,
                     self.git_handle.as_ref(),
                     &self.http,
@@ -884,9 +1005,26 @@ impl SerialHandler for StateLedgerHandler {
                     self.config.control_advertise_url.as_deref(),
                     &msg.workspace_id,
                     msg.preferred_item_id.as_deref(),
+                    false,
                 )
                 .await;
-                reply_result(res.map(|()| serde_json::json!({ "dispatched": true })))
+                if let Some(ref pref_id) = msg.preferred_item_id
+                    && matches!(
+                        res,
+                        Ok(DispatchAttempt::Busy) | Err(TaskFlowError::Conflict(_))
+                    )
+                {
+                    self.enqueue_deferred_dispatch(&msg.workspace_id, pref_id.clone());
+                    return reply_result(Ok(serde_json::json!({
+                        "dispatched": false,
+                        "deferred": true
+                    })));
+                }
+                reply_result(res.map(|attempt| {
+                    serde_json::json!({
+                        "dispatched": attempt == DispatchAttempt::Dispatched
+                    })
+                }))
             }
             CONTROL_PROPOSALS_SUBMIT => {
                 let msg = extract_payload::<WorkspaceProposalsMsg>(&message)?;
@@ -1055,17 +1193,42 @@ async fn dispatch_next_runnable_item(
     workspace_id: &str,
     preferred_item_id: Option<&str>,
 ) -> Result<(), TaskFlowError> {
+    dispatch_next_runnable_item_inner(
+        repo_handle,
+        git_handle,
+        http,
+        cluster_token,
+        control_advertise_url,
+        workspace_id,
+        preferred_item_id,
+        false,
+    )
+    .await
+    .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_next_runnable_item_inner(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    http: &reqwest::Client,
+    cluster_token: &str,
+    control_advertise_url: Option<&str>,
+    workspace_id: &str,
+    preferred_item_id: Option<&str>,
+    only_preferred: bool,
+) -> Result<DispatchAttempt, TaskFlowError> {
     let Ok(lease) = repo_handle.acquire() else {
-        return Ok(());
+        return Ok(DispatchAttempt::IdleOrSkipped);
     };
     let Ok(ws) = lease.get_workspace(workspace_id).await else {
-        return Ok(());
+        return Ok(DispatchAttempt::IdleOrSkipped);
     };
     if !matches!(ws.status, WorkspaceStatus::Active | WorkspaceStatus::Idle) {
-        return Ok(());
+        return Ok(DispatchAttempt::IdleOrSkipped);
     }
     let Some(ref node_id) = ws.assigned_node_id else {
-        return Ok(());
+        return Ok(DispatchAttempt::IdleOrSkipped);
     };
     if lease
         .get_active_update_job(UpdateRole::Agent, node_id)
@@ -1074,24 +1237,14 @@ async fn dispatch_next_runnable_item(
         .flatten()
         .is_some()
     {
-        return Ok(());
+        return Ok(DispatchAttempt::IdleOrSkipped);
     }
     let Ok(node) = lease.get_node(node_id).await else {
-        return Ok(());
+        return Ok(DispatchAttempt::IdleOrSkipped);
     };
     if node.node.health_status != NodeHealthStatus::Healthy {
-        return Ok(());
+        return Ok(DispatchAttempt::IdleOrSkipped);
     }
-    sync_pending_workspace_edits_if_needed(
-        repo_handle,
-        git_handle,
-        http,
-        cluster_token,
-        control_advertise_url,
-        &ws,
-        &node.node.endpoint,
-    )
-    .await;
     let has_running_or_awaiting = lease
         .list_workspace_items(workspace_id)
         .await
@@ -1105,25 +1258,39 @@ async fn dispatch_next_runnable_item(
             })
         })
         .unwrap_or(true);
-    if !has_running_or_awaiting {
-        sync_pending_workspace_resources_if_needed(
-            repo_handle,
-            http,
-            cluster_token,
-            &ws,
-            &node.node.endpoint,
-        )
-        .await;
+    if has_running_or_awaiting {
+        return Ok(DispatchAttempt::Busy);
     }
+    sync_pending_workspace_edits_if_needed(
+        repo_handle,
+        git_handle,
+        http,
+        cluster_token,
+        control_advertise_url,
+        &ws,
+        &node.node.endpoint,
+    )
+    .await;
+    sync_pending_workspace_resources_if_needed(
+        repo_handle,
+        http,
+        cluster_token,
+        &ws,
+        &node.node.endpoint,
+    )
+    .await;
     let Ok(Some((task, item))) = lease
         .next_runnable_item_preferring(workspace_id, preferred_item_id)
         .await
     else {
-        return Ok(());
+        return Ok(DispatchAttempt::IdleOrSkipped);
     };
+    if only_preferred && preferred_item_id.is_some_and(|pref_id| item.item_id.as_str() != pref_id) {
+        return Ok(DispatchAttempt::IdleOrSkipped);
+    }
     let ep = node.node.endpoint.trim_end_matches('/').to_string();
     if ep.starts_with("sim://") {
-        return Ok(());
+        return Ok(DispatchAttempt::IdleOrSkipped);
     }
     let req = ExecuteWorkspaceItemRequest {
         epoch: ws.current_epoch,
@@ -1137,7 +1304,7 @@ async fn dispatch_next_runnable_item(
         builder = builder.header("X-TaskFlow-Cluster-Token", cluster_token.trim());
     }
     match builder.send().await {
-        Ok(resp) if resp.status().is_success() => Ok(()),
+        Ok(resp) if resp.status().is_success() => Ok(DispatchAttempt::Dispatched),
         Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
             let (repo_url, base_ref, scoped_tok) = resolve_git_activation_source_async(
                 git_handle,
@@ -1161,6 +1328,7 @@ async fn dispatch_next_runnable_item(
                 preferred_item_id,
             )
             .await
+            .map(|()| DispatchAttempt::Dispatched)
         }
         Ok(resp) => {
             let st = resp.status();

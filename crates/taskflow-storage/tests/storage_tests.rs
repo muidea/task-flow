@@ -4322,3 +4322,235 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
     assert_eq!(recorded.last_deleted_count, 5);
     assert_eq!(recorded.last_freed_bytes, 4096);
 }
+
+#[tokio::test]
+async fn test_next_runnable_item_allows_ready_item_when_other_session_is_idle() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("node-idle-test".into()),
+        name: "Idle Test Node".into(),
+        endpoint: "http://127.0.0.1:9123".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["acp:agy".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo {
+            os_family: "linux".into(),
+            ..Default::default()
+        }),
+    })
+    .await
+    .unwrap();
+
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: None,
+                name: "session-idle-ws".into(),
+                owner_group: "core".into(),
+                common_goal: "verify SessionIdle does not block independent READY items".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-idle-test".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "test".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord.order_id,
+            Some("node-idle-test"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    let tok = ws.instance_token.clone().unwrap();
+
+    // Create a multi-turn ACP session item and park it in SESSION_IDLE.
+    let (chat_task, chat_item, _) = repo
+        .ensure_session_turn_item(
+            &ws.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "hello",
+        )
+        .await
+        .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(chat_task.task_id.clone()),
+            active_item_id: Some(chat_item.item_id.clone()),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(50),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            disk_quota_exceeded: false,
+            last_error: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Create an independent WorkTask READY item and another READY item that depends on chat_item.
+    let wt = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: None,
+                name: "Dispatched Draft Task".into(),
+                goal_description: "run while main chat is idle".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let dep_item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &wt.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(1),
+                name: "Depends on chat session".into(),
+                depends_on: vec![chat_item.item_id.clone()],
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::default(),
+                driver_config: None,
+                exec_command: "echo dep".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    let indep_item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &wt.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(2),
+                name: "Independent draft item".into(),
+                depends_on: vec![],
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::default(),
+                driver_config: None,
+                exec_command: "echo indep".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Independent item MUST be runnable even though chat_item is SESSION_IDLE.
+    let picked = repo
+        .next_runnable_item(&ws.workspace_id)
+        .await
+        .unwrap()
+        .expect("independent READY item should not be blocked by SessionIdle");
+    assert_eq!(picked.1.item_id, indep_item.item_id);
+
+    // Dependent item explicitly depending on the SESSION_IDLE item must remain blocked.
+    let picked_pref = repo
+        .next_runnable_item_preferring(&ws.workspace_id, Some(&dep_item.item_id))
+        .await
+        .unwrap()
+        .expect("fallback to independent item when preferred depends on SessionIdle");
+    assert_eq!(picked_pref.1.item_id, indep_item.item_id);
+
+    // While chat_item is actively RUNNING, no other item may be scheduled.
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Active),
+            active_task_id: Some(chat_task.task_id.clone()),
+            active_item_id: Some(chat_item.item_id.clone()),
+            item_status: Some(TaskItemStatus::Running),
+            item_progress_pct: Some(60),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            disk_quota_exceeded: false,
+            last_error: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        repo.next_runnable_item(&ws.workspace_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "RUNNING item must still enforce strict serial execution"
+    );
+
+    // Once chat_item returns to SESSION_IDLE, independent item becomes runnable again.
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok,
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(chat_task.task_id),
+            active_item_id: Some(chat_item.item_id),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(65),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            disk_quota_exceeded: false,
+            last_error: None,
+        },
+    )
+    .await
+    .unwrap();
+    let picked_again = repo
+        .next_runnable_item(&ws.workspace_id)
+        .await
+        .unwrap()
+        .expect("independent READY item should be runnable once turn yields to SessionIdle");
+    assert_eq!(picked_again.1.item_id, indep_item.item_id);
+}
