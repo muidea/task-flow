@@ -2280,7 +2280,7 @@ dependencies = [
 
 [[package]]
 name = "taskflow-agent"
-version = "0.2.0-rc.40"
+version = "0.2.0-rc.41"
 dependencies = [
  "clap",
  "modorch",
@@ -2294,7 +2294,7 @@ dependencies = [
 
 [[package]]
 name = "taskflow-agent-mods"
-version = "0.2.0-rc.40"
+version = "0.2.0-rc.41"
 dependencies = [
  "aho-corasick",
  "axum",
@@ -2319,7 +2319,7 @@ dependencies = [
 
 [[package]]
 name = "taskflow-control"
-version = "0.2.0-rc.40"
+version = "0.2.0-rc.41"
 dependencies = [
  "clap",
  "modorch",
@@ -2334,7 +2334,7 @@ dependencies = [
 
 [[package]]
 name = "taskflow-control-mods"
-version = "0.2.0-rc.40"
+version = "0.2.0-rc.41"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2361,7 +2361,7 @@ dependencies = [
 
 [[package]]
 name = "taskflow-proto"
-version = "0.2.0-rc.40"
+version = "0.2.0-rc.41"
 dependencies = [
  "serde",
  "serde_json",
@@ -2370,7 +2370,7 @@ dependencies = [
 
 [[package]]
 name = "taskflow-storage"
-version = "0.2.0-rc.40"
+version = "0.2.0-rc.41"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2389,7 +2389,7 @@ dependencies = [
 
 [[package]]
 name = "taskflow-updater"
-version = "0.2.0-rc.40"
+version = "0.2.0-rc.41"
 dependencies = [
  "reqwest",
  "serde",
