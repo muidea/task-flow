@@ -1883,7 +1883,33 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
     elif method == "session/new":
         sid_counter += 1
-        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": f"mock-sid-{sid_counter}"}})
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "sessionId": f"mock-sid-{sid_counter}",
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "category": "model",
+                        "currentValue": "gemini-4-neon",
+                        "options": [
+                            {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                            {"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"}
+                        ]
+                    },
+                    {
+                        "id": "thought_level",
+                        "category": "thought_level",
+                        "currentValue": "high",
+                        "options": [
+                            {"value": "low", "name": "Low"},
+                            {"value": "high", "name": "High"}
+                        ]
+                    }
+                ]
+            }
+        })
     elif method == "session/load":
         send({"jsonrpc": "2.0", "id": rid, "result": {}})
     elif method == "session/prompt":
@@ -2412,7 +2438,33 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
     elif method == "session/new":
         sid_counter += 1
-        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": f"mock-sid-{sid_counter}"}})
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "sessionId": f"mock-sid-{sid_counter}",
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "category": "model",
+                        "currentValue": "gemini-4-neon",
+                        "options": [
+                            {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                            {"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"}
+                        ]
+                    },
+                    {
+                        "id": "thought_level",
+                        "category": "thought_level",
+                        "currentValue": "high",
+                        "options": [
+                            {"value": "low", "name": "Low"},
+                            {"value": "high", "name": "High"}
+                        ]
+                    }
+                ]
+            }
+        })
     elif method == "session/load":
         send({"jsonrpc": "2.0", "id": rid, "result": {}})
     elif method == "session/prompt":
@@ -2421,6 +2473,48 @@ for line in sys.stdin:
         text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict))
         if "SLOW_TURN_3000MS" in text:
             time.sleep(3.0)
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [{"name": "help"}]
+                }
+            }
+        })
+        if "hello main session" in text:
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "config_option_update",
+                        "configOptions": [
+                            {
+                                "id": "model",
+                                "category": "model",
+                                "currentValue": "gemini-4-neon",
+                                "options": [
+                                    {"value": "gemini-4-neon", "name": "Gemini 4 Neon"}
+                                ]
+                            },
+                            {
+                                "id": "thought_level",
+                                "category": "thought_level",
+                                "currentValue": "medium",
+                                "options": [
+                                    {"value": "low", "name": "Low"},
+                                    {"value": "medium", "name": "Medium"},
+                                    {"value": "high", "name": "High"}
+                                ]
+                            }
+                        ]
+                    }
+                }
+            })
         send({
             "jsonrpc": "2.0",
             "method": "session/update",
@@ -2571,6 +2665,90 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         );
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
+
+    // Verify HostedWorkspaceSnapshot.sessions and session history expose ACP model & effort.
+    let runtime_snap: taskflow_proto::HostedWorkspaceSnapshot = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/runtime",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let main_sess = runtime_snap
+        .sessions
+        .iter()
+        .find(|s| s.session_key == "main")
+        .expect("main session present in runtime snapshot");
+    assert_eq!(main_sess.current_model.as_deref(), Some("gemini-4-neon"));
+    assert_eq!(
+        main_sess.current_model_name.as_deref(),
+        Some("Gemini 4 Neon")
+    );
+    assert_eq!(main_sess.current_thought_level.as_deref(), Some("medium"));
+    assert_eq!(
+        main_sess.current_thought_level_name.as_deref(),
+        Some("Medium")
+    );
+
+    let main_hist: taskflow_proto::WorkspaceSessionHistoryResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/sessions/main/history",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let prompt_ev = main_hist
+        .events
+        .iter()
+        .find(|ev| ev.kind == taskflow_proto::SessionUpdateKind::UserPrompt)
+        .expect("UserPrompt recorded in main history");
+    assert_eq!(
+        prompt_ev
+            .payload
+            .get("current_model")
+            .and_then(|v| v.as_str()),
+        Some("gemini-4-neon")
+    );
+    assert_eq!(
+        prompt_ev
+            .payload
+            .get("current_thought_level")
+            .and_then(|v| v.as_str()),
+        Some("high")
+    );
+    let cfg_ev = main_hist
+        .events
+        .iter()
+        .find(|ev| ev.kind == taskflow_proto::SessionUpdateKind::ConfigOptionUpdate)
+        .expect("ConfigOptionUpdate recorded in main history");
+    assert_eq!(
+        cfg_ev
+            .payload
+            .get("current_thought_level")
+            .and_then(|v| v.as_str()),
+        Some("medium")
+    );
+    assert!(
+        !main_hist.events.iter().any(|ev| {
+            ev.payload.get("sessionUpdate").and_then(|v| v.as_str())
+                == Some("available_commands_update")
+        }),
+        "available_commands_update noise must not be recorded as a session message"
+    );
 
     // 2. Scenario 1: Legacy rc.36 dispatched draft (session_key="main", dispatched_session_key empty).
     //    POST /api/v1/drafts/{id}/trigger must auto-migrate it to `draft-<short>` (SINGLE_TURN),
@@ -2764,6 +2942,59 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         !det_after_complete
             .dispatched_drafts_by_item
             .contains_key(&legacy_item_id)
+    );
+
+    // Completed SingleTurn draft session must be reclaimed immediately from live runtime sessions
+    // while keeping "main" active and preserving its history with SessionClosed.
+    let runtime_after_single_turn: taskflow_proto::HostedWorkspaceSnapshot = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/runtime",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        runtime_after_single_turn
+            .sessions
+            .iter()
+            .any(|s| s.session_key == "main"),
+        "main multi-turn session should remain live"
+    );
+    assert!(
+        !runtime_after_single_turn
+            .sessions
+            .iter()
+            .any(|s| s.session_key == migrated_sk),
+        "completed SingleTurn session '{migrated_sk}' must be reclaimed from runtime sessions: {:?}",
+        runtime_after_single_turn.sessions
+    );
+    let draft_hist: taskflow_proto::WorkspaceSessionHistoryResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/sessions/{migrated_sk}/history",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        draft_hist
+            .events
+            .iter()
+            .any(|ev| ev.kind == taskflow_proto::SessionUpdateKind::SessionClosed),
+        "SingleTurn session history should record SessionClosed"
     );
 
     tokio::time::sleep(Duration::from_millis(300)).await;

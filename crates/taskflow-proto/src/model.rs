@@ -899,6 +899,7 @@ pub enum SessionUpdateKind {
     PermissionRequest,
     TurnCompleted,
     SessionClosed,
+    ConfigOptionUpdate,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -925,6 +926,14 @@ pub struct HostedSessionSummary {
     #[serde(default)]
     pub active_item_id: Option<String>,
     pub last_activity_at: String,
+    #[serde(default)]
+    pub current_model: Option<String>,
+    #[serde(default)]
+    pub current_model_name: Option<String>,
+    #[serde(default)]
+    pub current_thought_level: Option<String>,
+    #[serde(default)]
+    pub current_thought_level_name: Option<String>,
 }
 
 /// SSE stream event emitted by Agent `/stream` and proxied by Control `HostingProxyModule`.

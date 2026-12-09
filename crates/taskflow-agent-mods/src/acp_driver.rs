@@ -28,6 +28,45 @@ pub struct AcpServerInitInfo {
     pub embedded_context: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AcpSessionRuntimeMeta {
+    pub model_id: Option<String>,
+    pub model_name: Option<String>,
+    pub thought_level: Option<String>,
+    pub thought_level_name: Option<String>,
+}
+
+impl AcpSessionRuntimeMeta {
+    pub fn is_empty(&self) -> bool {
+        self.model_id.is_none()
+            && self.model_name.is_none()
+            && self.thought_level.is_none()
+            && self.thought_level_name.is_none()
+    }
+
+    pub fn merge_fallback_from(&mut self, fallback: &Self) {
+        if self.model_id.is_none() {
+            self.model_id = fallback.model_id.clone();
+            if self.model_name.is_none() {
+                self.model_name = fallback.model_name.clone();
+            }
+        }
+        if self.thought_level.is_none() {
+            self.thought_level = fallback.thought_level.clone();
+            if self.thought_level_name.is_none() {
+                self.thought_level_name = fallback.thought_level_name.clone();
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AcpSessionOpenResult {
+    pub session_id: String,
+    pub available_modes: Vec<String>,
+    pub runtime_meta: AcpSessionRuntimeMeta,
+}
+
 #[derive(Debug, Clone)]
 pub struct AcpNotificationEvent {
     pub kind: SessionUpdateKind,
@@ -313,9 +352,10 @@ impl AcpProcessClient {
                     (Some(m), None) => {
                         if m == "session/update" {
                             if let Some(params) = msg.get("params") {
-                                let ev = parse_session_update(params);
-                                if let Some(ref b) = *reader_bridge.read().await {
-                                    let _ = b.event_tx.send(ev);
+                                if let Some(ev) = parse_session_update(params) {
+                                    if let Some(ref b) = *reader_bridge.read().await {
+                                        let _ = b.event_tx.send(ev);
+                                    }
                                 }
                             }
                         }
@@ -509,10 +549,15 @@ impl AcpProcessClient {
     }
 
     pub async fn session_new(&self) -> TaskFlowResult<String> {
-        self.session_new_with_modes().await.map(|(sid, _)| sid)
+        self.session_new_detailed().await.map(|r| r.session_id)
     }
 
     pub async fn session_new_with_modes(&self) -> TaskFlowResult<(String, Vec<String>)> {
+        let r = self.session_new_detailed().await?;
+        Ok((r.session_id, r.available_modes))
+    }
+
+    pub async fn session_new_detailed(&self) -> TaskFlowResult<AcpSessionOpenResult> {
         let params = json!({
             "cwd": self.workspace_dir.to_string_lossy().to_string(),
             "mcpServers": [],
@@ -523,16 +568,21 @@ impl AcpProcessClient {
         let sid = extract_session_id(&res).ok_or_else(|| {
             TaskFlowError::Internal(format!("ACP session/new missing sessionId in {res}"))
         })?;
-        let modes = extract_available_modes(&res);
-        Ok((sid, modes))
+        let available_modes = extract_available_modes(&res);
+        let runtime_meta = extract_session_runtime_meta(&res);
+        Ok(AcpSessionOpenResult {
+            session_id: sid,
+            available_modes,
+            runtime_meta,
+        })
     }
 
-    pub async fn session_resume_or_load(
+    pub async fn session_resume_or_load_detailed(
         &self,
         acp_session_id: &str,
         prefer_resume: bool,
         allow_load: bool,
-    ) -> TaskFlowResult<Vec<String>> {
+    ) -> TaskFlowResult<AcpSessionOpenResult> {
         let params = json!({
             "sessionId": acp_session_id,
             "cwd": self.workspace_dir.to_string_lossy().to_string(),
@@ -543,14 +593,22 @@ impl AcpProcessClient {
                 .call("session/resume", params.clone(), Duration::from_secs(20))
                 .await
             {
-                return Ok(extract_available_modes(&res));
+                return Ok(AcpSessionOpenResult {
+                    session_id: acp_session_id.to_string(),
+                    available_modes: extract_available_modes(&res),
+                    runtime_meta: extract_session_runtime_meta(&res),
+                });
             }
         }
         if allow_load {
             let res = self
                 .call("session/load", params, Duration::from_secs(20))
                 .await?;
-            return Ok(extract_available_modes(&res));
+            return Ok(AcpSessionOpenResult {
+                session_id: acp_session_id.to_string(),
+                available_modes: extract_available_modes(&res),
+                runtime_meta: extract_session_runtime_meta(&res),
+            });
         }
         Err(TaskFlowError::Internal(
             "ACP server does not support session resume/load".into(),
@@ -668,6 +726,179 @@ fn extract_available_modes(val: &Value) -> Vec<String> {
         .collect()
 }
 
+fn find_config_option_label(options: Option<&Value>, target_val: &str) -> Option<String> {
+    let arr = options.and_then(Value::as_array)?;
+    for item in arr {
+        if let Some(val) = item.get("value").and_then(Value::as_str)
+            && val == target_val
+        {
+            return item
+                .get("name")
+                .or_else(|| item.get("label"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        if let Some(sub) = item.get("options")
+            && let Some(found) = find_config_option_label(Some(sub), target_val)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn non_empty_str(val: Option<&Value>) -> Option<String> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn select_config_option<'a>(
+    opts: &'a [Value],
+    category: &str,
+    fallback_ids: &[&str],
+) -> Option<&'a Value> {
+    opts.iter()
+        .find(|o| {
+            o.get("category")
+                .and_then(Value::as_str)
+                .is_some_and(|c| c.eq_ignore_ascii_case(category))
+        })
+        .or_else(|| {
+            opts.iter().find(|o| {
+                o.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| fallback_ids.iter().any(|f| id.eq_ignore_ascii_case(f)))
+            })
+        })
+}
+
+pub fn extract_session_runtime_meta(val: &Value) -> AcpSessionRuntimeMeta {
+    let mut meta = AcpSessionRuntimeMeta::default();
+
+    if let Some(opts) = val
+        .get("configOptions")
+        .or_else(|| val.get("config_options"))
+        .and_then(Value::as_array)
+    {
+        if let Some(model_opt) = select_config_option(opts, "model", &["model"]) {
+            meta.model_id = non_empty_str(
+                model_opt
+                    .get("currentValue")
+                    .or_else(|| model_opt.get("current_value")),
+            );
+            if let Some(ref cur) = meta.model_id {
+                meta.model_name = find_config_option_label(model_opt.get("options"), cur);
+            }
+        }
+        if let Some(tl_opt) = select_config_option(
+            opts,
+            "thought_level",
+            &["thought_level", "reasoning_effort", "effort"],
+        ) {
+            meta.thought_level = non_empty_str(
+                tl_opt
+                    .get("currentValue")
+                    .or_else(|| tl_opt.get("current_value")),
+            );
+            if let Some(ref cur) = meta.thought_level {
+                meta.thought_level_name = find_config_option_label(tl_opt.get("options"), cur);
+            }
+        }
+    }
+
+    // Legacy ACP fallback: `models: { currentModelId, availableModels: [{ modelId, name }] }`
+    if meta.model_id.is_none()
+        && let Some(models_obj) = val.get("models").and_then(Value::as_object)
+    {
+        meta.model_id = non_empty_str(
+            models_obj
+                .get("currentModelId")
+                .or_else(|| models_obj.get("current_model_id")),
+        );
+        if let Some(ref cur) = meta.model_id
+            && let Some(avail) = models_obj
+                .get("availableModels")
+                .or_else(|| models_obj.get("available_models"))
+                .and_then(Value::as_array)
+        {
+            for m in avail {
+                let mid = m
+                    .get("modelId")
+                    .or_else(|| m.get("model_id"))
+                    .or_else(|| m.get("id"))
+                    .and_then(Value::as_str);
+                if mid == Some(cur.as_str()) {
+                    meta.model_name = non_empty_str(m.get("name").or_else(|| m.get("label")));
+                    break;
+                }
+            }
+        }
+    }
+
+    meta
+}
+
+/// Applies an ACP `config_option_update` payload onto `meta`, returning `true` if any field changed.
+pub fn merge_runtime_meta_from_update(meta: &mut AcpSessionRuntimeMeta, payload: &Value) -> bool {
+    let before = meta.clone();
+    if payload
+        .get("configOptions")
+        .or_else(|| payload.get("config_options"))
+        .and_then(Value::as_array)
+        .is_some()
+    {
+        let fresh = extract_session_runtime_meta(payload);
+        // Full `configOptions` snapshot replaces both model and thought_level (so switching to a
+        // model without thought_level cleanly clears stale thought_level).
+        if fresh.model_id.is_some() {
+            meta.model_id = fresh.model_id;
+            meta.model_name = fresh.model_name;
+        }
+        meta.thought_level = fresh.thought_level;
+        meta.thought_level_name = fresh.thought_level_name;
+        return *meta != before;
+    }
+
+    // Delta-style update fallback: `{ configId/id/category, currentValue/value, name? }`
+    let category = payload
+        .get("category")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let id = payload
+        .get("configId")
+        .or_else(|| payload.get("config_id"))
+        .or_else(|| payload.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let val = non_empty_str(
+        payload
+            .get("currentValue")
+            .or_else(|| payload.get("current_value"))
+            .or_else(|| payload.get("value")),
+    );
+    let label = non_empty_str(payload.get("name").or_else(|| payload.get("label")));
+
+    if category.eq_ignore_ascii_case("model") || id.eq_ignore_ascii_case("model") {
+        if val.is_some() {
+            meta.model_id = val;
+            meta.model_name = label;
+        }
+    } else if category.eq_ignore_ascii_case("thought_level")
+        || id.eq_ignore_ascii_case("thought_level")
+        || id.eq_ignore_ascii_case("reasoning_effort")
+        || id.eq_ignore_ascii_case("effort")
+    {
+        meta.thought_level = val;
+        meta.thought_level_name = label;
+    }
+
+    *meta != before
+}
+
 fn parse_init_info(val: &Value) -> AcpServerInitInfo {
     let protocol_version = val
         .get("protocolVersion")
@@ -714,7 +945,7 @@ fn parse_init_info(val: &Value) -> AcpServerInitInfo {
     }
 }
 
-fn parse_session_update(params: &Value) -> AcpNotificationEvent {
+fn parse_session_update(params: &Value) -> Option<AcpNotificationEvent> {
     let update = params.get("update").unwrap_or(params);
     let tag = update
         .get("sessionUpdate")
@@ -726,12 +957,23 @@ fn parse_session_update(params: &Value) -> AcpNotificationEvent {
         "tool_call" => SessionUpdateKind::ToolCall,
         "tool_call_update" => SessionUpdateKind::ToolCallUpdate,
         "plan" => SessionUpdateKind::Plan,
-        _ => SessionUpdateKind::AgentMessageChunk,
+        "config_option_update" => SessionUpdateKind::ConfigOptionUpdate,
+        "current_mode_update"
+        | "available_commands_update"
+        | "session_info_update"
+        | "usage_update" => return None,
+        "agent_message_chunk" | "message" | "" => SessionUpdateKind::AgentMessageChunk,
+        _ => {
+            if update.get("content").is_none() && update.get("text").is_none() {
+                return None;
+            }
+            SessionUpdateKind::AgentMessageChunk
+        }
     };
-    AcpNotificationEvent {
+    Some(AcpNotificationEvent {
         kind,
         payload: update.clone(),
-    }
+    })
 }
 
 const MAX_ACP_READ_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -1619,5 +1861,107 @@ mod tests {
         .unwrap();
         assert!(client_drop.is_alive().await);
         drop(client_drop);
+    }
+
+    #[test]
+    fn extract_and_merge_acp_model_and_thought_level_and_parse_updates() {
+        // 1. Standard ACP configOptions (with category matching + Codex-style reasoning_effort id + grouped options)
+        let init_res = json!({
+            "sessionId": "sid-1",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "gemini-4-neon",
+                    "options": [
+                        {
+                            "group": "Gemini",
+                            "options": [
+                                { "value": "gemini-4-neon", "name": "Gemini 4 Neon" },
+                                { "value": "gemini-4-carbon", "name": "Gemini 4 Carbon" }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "id": "reasoning_effort",
+                    "category": "thought_level",
+                    "currentValue": "high",
+                    "options": [
+                        { "value": "low", "name": "Low" },
+                        { "value": "high", "name": "High" }
+                    ]
+                }
+            ]
+        });
+        let mut meta = extract_session_runtime_meta(&init_res);
+        assert_eq!(meta.model_id.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(meta.model_name.as_deref(), Some("Gemini 4 Neon"));
+        assert_eq!(meta.thought_level.as_deref(), Some("high"));
+        assert_eq!(meta.thought_level_name.as_deref(), Some("High"));
+
+        // 2. Full config_option_update switching to a model without thought_level clears stale thought_level
+        let update_no_tl = json!({
+            "sessionUpdate": "config_option_update",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "gemini-pro-orchestrator",
+                    "options": [
+                        { "value": "gemini-pro-orchestrator", "name": "Gemini Pro Orchestrator" }
+                    ]
+                }
+            ]
+        });
+        assert!(merge_runtime_meta_from_update(&mut meta, &update_no_tl));
+        assert_eq!(meta.model_id.as_deref(), Some("gemini-pro-orchestrator"));
+        assert_eq!(meta.model_name.as_deref(), Some("Gemini Pro Orchestrator"));
+        assert_eq!(meta.thought_level, None);
+        assert_eq!(meta.thought_level_name, None);
+
+        // 3. Delta-style config_option_update updates effort without clobbering model
+        let delta_tl = json!({
+            "sessionUpdate": "config_option_update",
+            "configId": "effort",
+            "value": "low",
+            "name": "Low"
+        });
+        assert!(merge_runtime_meta_from_update(&mut meta, &delta_tl));
+        assert_eq!(meta.model_id.as_deref(), Some("gemini-pro-orchestrator"));
+        assert_eq!(meta.thought_level.as_deref(), Some("low"));
+        assert_eq!(meta.thought_level_name.as_deref(), Some("Low"));
+
+        // 4. Legacy models fallback (no configOptions)
+        let legacy_res = json!({
+            "sessionId": "sid-legacy",
+            "models": {
+                "currentModelId": "claude-opus-4",
+                "availableModels": [
+                    { "modelId": "claude-opus-4", "name": "Claude Opus 4" }
+                ]
+            }
+        });
+        let legacy_meta = extract_session_runtime_meta(&legacy_res);
+        assert_eq!(legacy_meta.model_id.as_deref(), Some("claude-opus-4"));
+        assert_eq!(legacy_meta.model_name.as_deref(), Some("Claude Opus 4"));
+        assert_eq!(legacy_meta.thought_level, None);
+
+        // 5. parse_session_update classifies config_option_update and filters non-message metadata noise
+        let parsed_cfg = parse_session_update(&json!({ "update": update_no_tl }))
+            .expect("config_option_update should emit");
+        assert_eq!(parsed_cfg.kind, SessionUpdateKind::ConfigOptionUpdate);
+        assert!(
+            parse_session_update(&json!({
+                "update": { "sessionUpdate": "available_commands_update", "availableCommands": [] }
+            }))
+            .is_none()
+        );
+        assert!(
+            parse_session_update(&json!({
+                "update": { "sessionUpdate": "current_mode_update", "currentModeId": "auto" }
+            }))
+            .is_none()
+        );
     }
 }

@@ -1,7 +1,7 @@
 use crate::{
     acp_driver::{
-        AcpNotificationEvent, AcpPermissionPrompt, AcpProcessClient, ActiveTurnBridge,
-        PermissionReplyTx,
+        AcpNotificationEvent, AcpPermissionPrompt, AcpProcessClient, AcpSessionOpenResult,
+        AcpSessionRuntimeMeta, ActiveTurnBridge, PermissionReplyTx, merge_runtime_meta_from_update,
     },
     acp_profiles::{AgentProfileConfig, AgentProfileRegistry},
     git_workspace::{CheckpointPushOutput, GitWorkspaceService},
@@ -413,6 +413,7 @@ struct PersistentAcpSession {
     resource_digest: Option<String>,
     client: Arc<AcpProcessClient>,
     available_modes: Vec<String>,
+    runtime_meta: AcpSessionRuntimeMeta,
     turn_count: u32,
     last_used_at: DateTime<Utc>,
     last_prompt_at: Option<String>,
@@ -429,6 +430,10 @@ impl PersistentAcpSession {
             turn_count: self.turn_count,
             active_item_id,
             last_activity_at: self.last_used_at.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            current_model: self.runtime_meta.model_id.clone(),
+            current_model_name: self.runtime_meta.model_name.clone(),
+            current_thought_level: self.runtime_meta.thought_level.clone(),
+            current_thought_level_name: self.runtime_meta.thought_level_name.clone(),
         }
     }
 }
@@ -454,6 +459,18 @@ struct PersistedSessionMeta {
     agent_profile: String,
     turn_count: u32,
     updated_at: String,
+    #[serde(default)]
+    current_model: Option<String>,
+    #[serde(default)]
+    current_model_name: Option<String>,
+    #[serde(default)]
+    current_thought_level: Option<String>,
+    #[serde(default)]
+    current_thought_level_name: Option<String>,
+    /// True once a `SingleTurn` session has finished or a `MultiTurn` session was explicitly ended.
+    /// Closed sessions remain in `.jsonl` history but are not re-exposed as live `IDLE` sessions.
+    #[serde(default)]
+    closed: bool,
 }
 
 pub struct HostedWorkspaceRuntime {
@@ -3312,7 +3329,7 @@ async fn handle_workspace_input(
             .await
         }
         WorkspaceInputPayload::CompleteSessionTurn {
-            session_key: _,
+            session_key,
             item_id,
         } => {
             handle_acp_complete_session_turn(
@@ -3323,6 +3340,7 @@ async fn handle_workspace_input(
                 config,
                 workspace_id,
                 &cmd,
+                session_key,
                 item_id,
             )
             .await
@@ -3741,6 +3759,9 @@ async fn scan_persisted_session_summaries(
         {
             if let Ok(raw) = tokio::fs::read_to_string(&path).await {
                 if let Ok(meta) = serde_json::from_str::<PersistedSessionMeta>(&raw) {
+                    if meta.closed {
+                        continue;
+                    }
                     map.insert(
                         meta.session_key.clone(),
                         HostedSessionSummary {
@@ -3751,6 +3772,10 @@ async fn scan_persisted_session_summaries(
                             turn_count: meta.turn_count,
                             active_item_id: active_item_id.map(str::to_string),
                             last_activity_at: meta.updated_at,
+                            current_model: meta.current_model,
+                            current_model_name: meta.current_model_name,
+                            current_thought_level: meta.current_thought_level,
+                            current_thought_level_name: meta.current_thought_level_name,
                         },
                     );
                 }
@@ -4650,6 +4675,15 @@ fn select_acp_server_mode(
         .find(|cand| available_modes.iter().any(|m| m == cand))
 }
 
+struct EnsuredAcpSession {
+    client: Arc<AcpProcessClient>,
+    acp_session_id: String,
+    allow_always_keys: Arc<Mutex<HashSet<String>>>,
+    bootstrap_context: Option<String>,
+    reused_existing: bool,
+    prior_turn_count: u32,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn ensure_persistent_acp_session(
     rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
@@ -4664,12 +4698,7 @@ async fn ensure_persistent_acp_session(
     session_key: &str,
     explicit_proxy: Option<&str>,
     expected_epoch: i64,
-) -> TaskFlowResult<(
-    Arc<AcpProcessClient>,
-    String,
-    Arc<Mutex<HashSet<String>>>,
-    Option<String>,
-)> {
+) -> TaskFlowResult<EnsuredAcpSession> {
     let (active_matches, existing, resource_env_vars, current_resource_digest, current_redactor) = {
         let g = rt.lock().await;
         let matches = g.epoch == expected_epoch
@@ -4683,6 +4712,7 @@ async fn ensure_persistent_acp_session(
                 s.client.clone(),
                 s.acp_session_id.clone(),
                 s.allow_always_keys.clone(),
+                s.turn_count,
             )
         });
         (
@@ -4699,13 +4729,22 @@ async fn ensure_persistent_acp_session(
         ));
     }
 
-    if let Some((existing_profile, existing_digest, client, acp_sid, allow_keys)) = existing {
+    if let Some((existing_profile, existing_digest, client, acp_sid, allow_keys, existing_turns)) =
+        existing
+    {
         if existing_profile == profile_id
             && existing_digest == current_resource_digest
             && client.is_alive().await
         {
             client.set_redactor(current_redactor.clone());
-            return Ok((client, acp_sid, allow_keys, None));
+            return Ok(EnsuredAcpSession {
+                client,
+                acp_session_id: acp_sid,
+                allow_always_keys: allow_keys,
+                bootstrap_context: None,
+                reused_existing: true,
+                prior_turn_count: existing_turns,
+            });
         }
         client.terminate().await;
         let mut g = rt.lock().await;
@@ -4773,35 +4812,51 @@ async fn ensure_persistent_acp_session(
     let mut bootstrap_context: Option<String> = None;
     let mut prior_turn_count: u32 = 0;
 
-    let acp_session_res: TaskFlowResult<(String, Vec<String>)> =
+    let acp_session_res: TaskFlowResult<AcpSessionOpenResult> =
         if let Ok(meta_bytes) = tokio::fs::read(&meta_path).await {
             if let Ok(meta) = serde_json::from_slice::<PersistedSessionMeta>(&meta_bytes) {
                 prior_turn_count = meta.turn_count;
-                let resumed_modes = if _init_info.resume_session || _init_info.load_session {
-                    client
-                        .session_resume_or_load(
-                            &meta.acp_session_id,
-                            _init_info.resume_session,
-                            _init_info.load_session,
-                        )
-                        .await
-                        .ok()
-                } else {
-                    None
+                let persisted_fallback_meta = AcpSessionRuntimeMeta {
+                    model_id: meta.current_model.clone(),
+                    model_name: meta.current_model_name.clone(),
+                    thought_level: meta.current_thought_level.clone(),
+                    thought_level_name: meta.current_thought_level_name.clone(),
                 };
-                if let Some(modes) = resumed_modes {
-                    Ok((meta.acp_session_id, modes))
+                let resumed =
+                    if !meta.closed && (_init_info.resume_session || _init_info.load_session) {
+                        client
+                            .session_resume_or_load_detailed(
+                                &meta.acp_session_id,
+                                _init_info.resume_session,
+                                _init_info.load_session,
+                            )
+                            .await
+                            .ok()
+                    } else {
+                        None
+                    };
+                if let Some(mut opened) = resumed {
+                    if opened.runtime_meta.is_empty() {
+                        opened
+                            .runtime_meta
+                            .merge_fallback_from(&persisted_fallback_meta);
+                    }
+                    Ok(opened)
                 } else {
                     bootstrap_context = load_session_bootstrap_summary(&jsonl_path).await;
-                    client.session_new_with_modes().await
+                    client.session_new_detailed().await
                 }
             } else {
-                client.session_new_with_modes().await
+                client.session_new_detailed().await
             }
         } else {
-            client.session_new_with_modes().await
+            client.session_new_detailed().await
         };
-    let (acp_session_id, available_modes) = match acp_session_res {
+    let AcpSessionOpenResult {
+        session_id: acp_session_id,
+        available_modes,
+        runtime_meta,
+    } = match acp_session_res {
         Ok(res) => res,
         Err(e) => {
             client.terminate().await;
@@ -4818,6 +4873,7 @@ async fn ensure_persistent_acp_session(
         resource_digest: current_resource_digest,
         client: client.clone(),
         available_modes,
+        runtime_meta,
         turn_count: prior_turn_count,
         last_used_at: now,
         last_prompt_at: None,
@@ -4849,7 +4905,14 @@ async fn ensure_persistent_acp_session(
     if let Some(old_sess) = replaced {
         old_sess.client.terminate().await;
     }
-    Ok((client, acp_session_id, allow_always_keys, bootstrap_context))
+    Ok(EnsuredAcpSession {
+        client,
+        acp_session_id,
+        allow_always_keys,
+        bootstrap_context,
+        reused_existing: false,
+        prior_turn_count,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4883,6 +4946,54 @@ async fn record_turn_completed_update(
     done_rec.seq = seq;
     if let Ok(val) = serde_json::to_value(&done_rec) {
         append_session_jsonl(jsonl_path, &val).await;
+    }
+}
+
+fn attach_runtime_meta_fields(target: &mut Value, meta: &AcpSessionRuntimeMeta) {
+    let Some(obj) = target.as_object_mut() else {
+        return;
+    };
+    if let Some(ref v) = meta.model_id {
+        obj.insert("current_model".to_string(), Value::String(v.clone()));
+    }
+    if let Some(ref v) = meta.model_name {
+        obj.insert("current_model_name".to_string(), Value::String(v.clone()));
+    }
+    if let Some(ref v) = meta.thought_level {
+        obj.insert(
+            "current_thought_level".to_string(),
+            Value::String(v.clone()),
+        );
+    }
+    if let Some(ref v) = meta.thought_level_name {
+        obj.insert(
+            "current_thought_level_name".to_string(),
+            Value::String(v.clone()),
+        );
+    }
+}
+
+async fn sync_config_option_update_if_needed(
+    rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
+    session_key: &str,
+    item_id: &str,
+    current_runtime_meta: &mut AcpSessionRuntimeMeta,
+    ev: &mut AcpNotificationEvent,
+) {
+    if ev.kind != SessionUpdateKind::ConfigOptionUpdate {
+        return;
+    }
+    merge_runtime_meta_from_update(current_runtime_meta, &ev.payload);
+    attach_runtime_meta_fields(&mut ev.payload, current_runtime_meta);
+    let mut g = rt.lock().await;
+    let updated_summary = if let Some(sess) = g.sessions.get_mut(session_key) {
+        sess.runtime_meta = current_runtime_meta.clone();
+        Some(sess.summary("RUNNING", Some(item_id.to_string())))
+    } else {
+        None
+    };
+    if let Some(summary) = updated_summary {
+        g.session_summaries.insert(session_key.to_string(), summary);
     }
 }
 
@@ -5194,12 +5305,7 @@ async fn launch_acp_turn(
             let _ = tokio::fs::create_dir_all(&sessions_dir).await;
 
             enum AcpStartupOutcome {
-                Ready(
-                    Arc<AcpProcessClient>,
-                    String,
-                    Arc<Mutex<HashSet<String>>>,
-                    Option<String>,
-                ),
+                Ready(EnsuredAcpSession),
                 Stopped(StopReason, Option<String>),
             }
 
@@ -5231,9 +5337,7 @@ async fn launch_acp_turn(
                     }
                     res = &mut sess_fut => {
                         match res {
-                            Ok((c, sid, allow, boot)) => {
-                                AcpStartupOutcome::Ready(c, sid, allow, boot)
-                            }
+                            Ok(ensured) => AcpStartupOutcome::Ready(ensured),
                             Err(e) => {
                                 AcpStartupOutcome::Stopped(StopReason::Cancel, Some(e.to_string()))
                             }
@@ -5242,8 +5346,15 @@ async fn launch_acp_turn(
                 }
             };
 
-            let (client, acp_session_id, allow_always_keys, bootstrap) = match startup_res {
-                AcpStartupOutcome::Ready(c, sid, allow, boot) => (c, sid, allow, boot),
+            let EnsuredAcpSession {
+                client,
+                acp_session_id,
+                allow_always_keys,
+                bootstrap_context: bootstrap,
+                reused_existing,
+                prior_turn_count,
+            } = match startup_res {
+                AcpStartupOutcome::Ready(ensured) => ensured,
                 AcpStartupOutcome::Stopped(StopReason::Fenced, _) => {
                     let mut g = rt.lock().await;
                     g.active_acp_turn.take();
@@ -5536,11 +5647,13 @@ async fn launch_acp_turn(
                     g.last_activity_at = activity_now.clone();
                     let mut computed_idx = turn_index;
                     let mut modes = Vec::new();
+                    let mut runtime_meta = AcpSessionRuntimeMeta::default();
                     let running_summary = if let Some(sess) = g.sessions.get_mut(&session_key) {
                         sess.last_used_at = Utc::now();
                         sess.last_prompt_at = Some(activity_now);
                         computed_idx = sess.turn_count + 1;
                         modes = sess.available_modes.clone();
+                        runtime_meta = sess.runtime_meta.clone();
                         Some(sess.summary("RUNNING", Some(item.item_id.clone())))
                     } else {
                         None
@@ -5548,12 +5661,13 @@ async fn launch_acp_turn(
                     if let Some(summary) = running_summary {
                         g.session_summaries.insert(session_key.clone(), summary);
                     }
-                    Some((computed_idx, modes))
+                    Some((computed_idx, modes, runtime_meta))
                 } else {
                     None
                 }
             };
-            let Some((turn_index, available_modes)) = turn_index_opt else {
+            let Some((turn_index, available_modes, mut current_runtime_meta)) = turn_index_opt
+            else {
                 client.terminate().await;
                 let _ = finished_tx.send(());
                 return Ok(());
@@ -5581,6 +5695,11 @@ async fn launch_acp_turn(
             client.set_turn_bridge(Some(bridge)).await;
 
             {
+                let mut user_payload = match injected_context {
+                    Some(ctx) => json!({ "prompt": raw_user_prompt, "injected_context": ctx }),
+                    None => json!({ "prompt": raw_user_prompt }),
+                };
+                attach_runtime_meta_fields(&mut user_payload, &current_runtime_meta);
                 let mut user_rec = SessionUpdateRecord {
                     seq: 0,
                     workspace_id: ws_id.clone(),
@@ -5589,10 +5708,7 @@ async fn launch_acp_turn(
                     session_key: session_key.clone(),
                     turn_index,
                     kind: SessionUpdateKind::UserPrompt,
-                    payload: match injected_context {
-                        Some(ctx) => json!({ "prompt": raw_user_prompt, "injected_context": ctx }),
-                        None => json!({ "prompt": raw_user_prompt }),
-                    },
+                    payload: user_payload,
                     timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
                 };
                 let seq = {
@@ -5683,7 +5799,15 @@ async fn launch_acp_turn(
                         });
                         break;
                     }
-                    Some(ev) = event_rx.recv() => {
+                    Some(mut ev) = event_rx.recv() => {
+                        sync_config_option_update_if_needed(
+                            &rt,
+                            &session_key,
+                            &item.item_id,
+                            &mut current_runtime_meta,
+                            &mut ev,
+                        )
+                        .await;
                         push_redacted_acp_event(
                             &ring,
                             &jsonl_path,
@@ -5776,7 +5900,15 @@ async fn launch_acp_turn(
                         .await;
                     }
                     join_res = &mut prompt_handle => {
-                        while let Ok(ev) = event_rx.try_recv() {
+                        while let Ok(mut ev) = event_rx.try_recv() {
+                            sync_config_option_update_if_needed(
+                                &rt,
+                                &session_key,
+                                &item.item_id,
+                                &mut current_runtime_meta,
+                                &mut ev,
+                            )
+                            .await;
                             push_redacted_acp_event(
                                 &ring,
                                 &jsonl_path,
@@ -5889,7 +6021,22 @@ async fn launch_acp_turn(
             let now = Utc::now();
             let now_str = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
-            let (turn_count, stop_reason_done, item_status, final_pct, ws_status, item_err, outcome_val) = {
+            // Reclaim isolated one-shot SingleTurn sessions immediately, while preserving any
+            // pre-existing shared persistent session (e.g. a SingleTurn item explicitly targeting
+            // an active or historical multi-turn "main" chat).
+            let close_single_turn_session = session_mode == SessionMode::SingleTurn
+                && !reused_existing
+                && !(session_key == "main" && prior_turn_count > 0);
+            let (
+                turn_count,
+                stop_reason_done,
+                item_status,
+                final_pct,
+                ws_status,
+                item_err,
+                outcome_val,
+                reclaimed_sess,
+            ) = {
                 let mut g = rt.lock().await;
                 g.active_acp_turn.take();
                 g.pending_interaction = None;
@@ -5900,7 +6047,20 @@ async fn launch_acp_turn(
                 let succeeded = turn_res.is_ok();
                 let mut tc = turn_index.saturating_sub(1);
                 let mut next_summary: Option<HostedSessionSummary> = None;
-                if alive {
+                let mut reclaimed_sess: Option<PersistentAcpSession> = None;
+                if close_single_turn_session {
+                    if let Some(sess) = g.sessions.remove(&session_key) {
+                        tc = if succeeded {
+                            sess.turn_count + 1
+                        } else {
+                            sess.turn_count
+                        };
+                        reclaimed_sess = Some(sess);
+                    } else if succeeded {
+                        tc = turn_index;
+                    }
+                    g.session_summaries.remove(&session_key);
+                } else if alive {
                     if let Some(sess) = g.sessions.get_mut(&session_key) {
                         if succeeded {
                             sess.turn_count += 1;
@@ -5926,76 +6086,97 @@ async fn launch_acp_turn(
                     g.session_summaries.remove(&session_key);
                 }
 
-                match turn_res {
-                    Ok(stop_reason) => {
-                        let preview: String = g
-                            .ring
-                            .lock()
-                            .unwrap()
-                            .redactor()
-                            .redact_str(&assistant_chunks)
-                            .chars()
-                            .take(1200)
-                            .collect();
-                        let outcome = json!({
-                            "driver": "ACP_AGENT",
-                            "agent_profile": agent_profile,
-                            "session_key": session_key,
-                            "acp_session_id": acp_session_id,
-                            "stop_reason": stop_reason,
-                            "turn_count": tc,
-                            "response_preview": preview,
-                        });
-                        if session_mode == SessionMode::MultiTurn {
-                            let pct = g.live_progress_pct.clamp(25, 95);
-                            g.live_progress_pct = pct;
-                            g.status = WorkspaceStatus::Idle;
-                            g.items_runtime_summary
-                                .insert(item.item_id.clone(), (TaskItemStatus::SessionIdle, pct));
-                            (
-                                tc,
-                                Some(stop_reason),
-                                TaskItemStatus::SessionIdle,
-                                pct,
-                                WorkspaceStatus::Idle,
-                                None,
-                                Some(outcome),
-                            )
-                        } else {
-                            g.live_progress_pct = 100;
-                            g.status = WorkspaceStatus::Idle;
+                let (tc_out, stop_out, it_st, pct_out, ws_st, err_out, outcome_out) =
+                    match turn_res {
+                        Ok(stop_reason) => {
+                            let preview: String = g
+                                .ring
+                                .lock()
+                                .unwrap()
+                                .redactor()
+                                .redact_str(&assistant_chunks)
+                                .chars()
+                                .take(1200)
+                                .collect();
+                            let outcome = json!({
+                                "driver": "ACP_AGENT",
+                                "agent_profile": agent_profile,
+                                "session_key": session_key,
+                                "acp_session_id": acp_session_id,
+                                "stop_reason": stop_reason,
+                                "turn_count": tc,
+                                "response_preview": preview,
+                            });
+                            if session_mode == SessionMode::MultiTurn {
+                                let pct = g.live_progress_pct.clamp(25, 95);
+                                g.live_progress_pct = pct;
+                                g.status = WorkspaceStatus::Idle;
+                                g.items_runtime_summary.insert(
+                                    item.item_id.clone(),
+                                    (TaskItemStatus::SessionIdle, pct),
+                                );
+                                (
+                                    tc,
+                                    Some(stop_reason),
+                                    TaskItemStatus::SessionIdle,
+                                    pct,
+                                    WorkspaceStatus::Idle,
+                                    None,
+                                    Some(outcome),
+                                )
+                            } else {
+                                g.live_progress_pct = 100;
+                                g.status = WorkspaceStatus::Idle;
+                                g.active_item = None;
+                                g.items_runtime_summary
+                                    .insert(item.item_id.clone(), (TaskItemStatus::Completed, 100));
+                                (
+                                    tc,
+                                    Some(stop_reason),
+                                    TaskItemStatus::Completed,
+                                    100u8,
+                                    WorkspaceStatus::Idle,
+                                    None,
+                                    Some(outcome),
+                                )
+                            }
+                        }
+                        Err(e) => {
+                            let pct = g.live_progress_pct;
+                            g.status = WorkspaceStatus::Blocked;
                             g.active_item = None;
                             g.items_runtime_summary
-                                .insert(item.item_id.clone(), (TaskItemStatus::Completed, 100));
+                                .insert(item.item_id.clone(), (TaskItemStatus::Failed, pct));
                             (
                                 tc,
-                                Some(stop_reason),
-                                TaskItemStatus::Completed,
-                                100u8,
-                                WorkspaceStatus::Idle,
                                 None,
-                                Some(outcome),
+                                TaskItemStatus::Failed,
+                                pct,
+                                WorkspaceStatus::Blocked,
+                                Some(e.to_string()),
+                                None,
                             )
                         }
-                    }
-                    Err(e) => {
-                        let pct = g.live_progress_pct;
-                        g.status = WorkspaceStatus::Blocked;
-                        g.active_item = None;
-                        g.items_runtime_summary
-                            .insert(item.item_id.clone(), (TaskItemStatus::Failed, pct));
-                        (
-                            tc,
-                            None,
-                            TaskItemStatus::Failed,
-                            pct,
-                            WorkspaceStatus::Blocked,
-                            Some(e.to_string()),
-                            None,
-                        )
-                    }
-                }
+                    };
+                (
+                    tc_out,
+                    stop_out,
+                    it_st,
+                    pct_out,
+                    ws_st,
+                    err_out,
+                    outcome_out,
+                    reclaimed_sess,
+                )
             };
+
+            if close_single_turn_session {
+                if let Some(sess) = reclaimed_sess {
+                    sess.client.terminate().await;
+                } else {
+                    client.terminate().await;
+                }
+            }
 
             let redacted_item_err = item_err
                 .as_deref()
@@ -6042,12 +6223,39 @@ async fn launch_acp_turn(
                 .await;
             }
 
+            if close_single_turn_session {
+                let mut closed_rec = SessionUpdateRecord {
+                    seq: 0,
+                    workspace_id: ws_id.clone(),
+                    task_id: task.task_id.clone(),
+                    item_id: item.item_id.clone(),
+                    session_key: session_key.clone(),
+                    turn_index,
+                    kind: SessionUpdateKind::SessionClosed,
+                    payload: json!({
+                        "reason": "single_turn_completed",
+                        "turn_count": turn_count,
+                    }),
+                    timestamp: now_str.clone(),
+                };
+                let seq = ring.lock().unwrap().push_session_update(closed_rec.clone());
+                closed_rec.seq = seq;
+                if let Ok(val) = serde_json::to_value(&closed_rec) {
+                    append_session_jsonl(&jsonl_path, &val).await;
+                }
+            }
+
             let meta = PersistedSessionMeta {
                 session_key: session_key.clone(),
                 acp_session_id: acp_session_id.clone(),
                 agent_profile: agent_profile.clone(),
                 turn_count,
                 updated_at: now_str,
+                current_model: current_runtime_meta.model_id.clone(),
+                current_model_name: current_runtime_meta.model_name.clone(),
+                current_thought_level: current_runtime_meta.thought_level.clone(),
+                current_thought_level_name: current_runtime_meta.thought_level_name.clone(),
+                closed: close_single_turn_session,
             };
             if let Ok(meta_bytes) = serde_json::to_vec_pretty(&meta) {
                 let meta_tmp = meta_path.with_extension("json.tmp");
@@ -6451,9 +6659,20 @@ async fn handle_acp_complete_session_turn(
     config: &SessionSupervisorConfig,
     workspace_id: &str,
     cmd: &WorkspaceInputCommand,
+    session_key: &str,
     item_id: &str,
 ) -> TaskFlowResult<WorkspaceInputAck> {
-    let (epoch, instance_token, task_id, outcome_val) = {
+    let (
+        epoch,
+        instance_token,
+        task_id,
+        outcome_val,
+        eff_session_key,
+        workspace_dir,
+        ring,
+        reclaim_session_now,
+        reclaimed_sess,
+    ) = {
         let mut g = rt.lock().await;
         if let Some(ack) = check_epoch_and_dedup(&mut g, workspace_id, cmd, false)? {
             return Ok(ack);
@@ -6474,6 +6693,22 @@ async fn handle_acp_complete_session_turn(
                 "item {item_id} is not the active SessionIdle item"
             )));
         }
+        let _ = session_key;
+        let eff_sk = resolve_effective_session_key(&resolve_acp_item_config(&active_item), item_id);
+        // Isolated draft sessions (`draft-*`) have no cross-item reuse, so reclaim immediately.
+        // General persistent sessions (such as `"main"`) remain warm for cross-item DAG reuse
+        // until reaped by `reap_idle_acp_sessions`.
+        let reclaim_session_now = eff_sk.starts_with("draft-");
+        let reclaimed_sess = if reclaim_session_now {
+            g.session_summaries.remove(&eff_sk);
+            g.sessions.remove(&eff_sk)
+        } else {
+            if let Some(summary) = g.session_summaries.get_mut(&eff_sk) {
+                summary.status = "IDLE".to_string();
+                summary.active_item_id = None;
+            }
+            None
+        };
         g.active_item = None;
         g.status = WorkspaceStatus::Idle;
         g.live_progress_pct = 100;
@@ -6484,9 +6719,78 @@ async fn handle_acp_complete_session_turn(
             "driver": "ACP_AGENT",
             "status": "completed_session",
             "item_id": item_id,
+            "session_key": eff_sk,
         });
-        (g.epoch, g.instance_token.clone(), task.task_id, outcome)
+        (
+            g.epoch,
+            g.instance_token.clone(),
+            task.task_id,
+            outcome,
+            eff_sk,
+            g.workspace_dir.clone(),
+            g.ring.clone(),
+            reclaim_session_now,
+            reclaimed_sess,
+        )
     };
+
+    if reclaim_session_now {
+        let now_str = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let (_, meta_path, jsonl_path) = session_files_paths(&workspace_dir, &eff_session_key);
+        let closed_turn_count = reclaimed_sess.as_ref().map(|s| s.turn_count).unwrap_or(0);
+        if let Some(sess) = reclaimed_sess {
+            sess.client.terminate().await;
+            let meta = PersistedSessionMeta {
+                session_key: eff_session_key.clone(),
+                acp_session_id: sess.acp_session_id,
+                agent_profile: sess.profile_id,
+                turn_count: sess.turn_count,
+                updated_at: now_str.clone(),
+                current_model: sess.runtime_meta.model_id,
+                current_model_name: sess.runtime_meta.model_name,
+                current_thought_level: sess.runtime_meta.thought_level,
+                current_thought_level_name: sess.runtime_meta.thought_level_name,
+                closed: true,
+            };
+            if let Ok(meta_bytes) = serde_json::to_vec_pretty(&meta) {
+                let meta_tmp = meta_path.with_extension("json.tmp");
+                if tokio::fs::write(&meta_tmp, &meta_bytes).await.is_ok() {
+                    let _ = tokio::fs::rename(&meta_tmp, &meta_path).await;
+                }
+            }
+        } else if let Ok(raw) = tokio::fs::read(&meta_path).await
+            && let Ok(mut meta) = serde_json::from_slice::<PersistedSessionMeta>(&raw)
+        {
+            meta.closed = true;
+            meta.updated_at = now_str.clone();
+            if let Ok(meta_bytes) = serde_json::to_vec_pretty(&meta) {
+                let meta_tmp = meta_path.with_extension("json.tmp");
+                if tokio::fs::write(&meta_tmp, &meta_bytes).await.is_ok() {
+                    let _ = tokio::fs::rename(&meta_tmp, &meta_path).await;
+                }
+            }
+        }
+
+        let mut closed_rec = SessionUpdateRecord {
+            seq: 0,
+            workspace_id: workspace_id.to_string(),
+            task_id: task_id.clone(),
+            item_id: item_id.to_string(),
+            session_key: eff_session_key,
+            turn_index: closed_turn_count.max(1),
+            kind: SessionUpdateKind::SessionClosed,
+            payload: json!({
+                "reason": "session_completed",
+                "turn_count": closed_turn_count,
+            }),
+            timestamp: now_str,
+        };
+        let seq = ring.lock().unwrap().push_session_update(closed_rec.clone());
+        closed_rec.seq = seq;
+        if let Ok(val) = serde_json::to_value(&closed_rec) {
+            append_session_jsonl(&jsonl_path, &val).await;
+        }
+    }
 
     commit_acp_turn_outcome(
         rt,
@@ -6523,9 +6827,7 @@ async fn reap_idle_acp_sessions(workspaces: &WorkspaceMap, ttl_secs: u64) {
     let mut to_terminate = Vec::new();
     for rt in rts {
         let mut g = rt.lock().await;
-        if g.has_active_execution() {
-            continue;
-        }
+        let running_key = g.active_acp_turn.as_ref().map(|t| t.session_key.clone());
         let active_key = g
             .active_item
             .as_ref()
@@ -6536,7 +6838,8 @@ async fn reap_idle_acp_sessions(workspaces: &WorkspaceMap, ttl_secs: u64) {
             .sessions
             .iter()
             .filter(|(k, s)| {
-                active_key.as_deref() != Some(k.as_str())
+                running_key.as_deref() != Some(k.as_str())
+                    && active_key.as_deref() != Some(k.as_str())
                     && (now - s.last_used_at).num_seconds() >= ttl_secs as i64
             })
             .map(|(k, _)| k.clone())

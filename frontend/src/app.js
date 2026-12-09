@@ -3441,6 +3441,10 @@ function ensureSessionBucket(sessionKey) {
       seenSeqs: new Set(),
       seenContentKeys: new Set(),
       events: [],
+      currentModel: null,
+      currentModelName: null,
+      currentThoughtLevel: null,
+      currentThoughtLevelName: null,
     };
   }
   if (!lc.sessionKeys.includes(key)) {
@@ -3687,6 +3691,47 @@ function ingestSessionUpdate(rec, opts = {}) {
   );
   if (lc.rawEvents.length > 600) lc.rawEvents.splice(0, lc.rawEvents.length - 600);
 
+  const kind = String(rec.kind || '');
+  const payload = rec.payload || {};
+  if (kind === 'CONFIG_OPTION_UPDATE') {
+    const turnIdx = Number(rec.turn_index || 0);
+    const existingTurn = turnIdx > 0 ? bucket.turns[turnIdx] || null : null;
+    const isFullSnapshot =
+      Array.isArray(payload.configOptions) || Array.isArray(payload.config_options);
+    applyAcpModelEffortPayload(
+      fromHistory ? null : bucket,
+      existingTurn,
+      payload,
+      isFullSnapshot,
+      fromHistory ? null : skey
+    );
+    return;
+  }
+  if (kind === 'SESSION_CLOSED') {
+    bucket.closed = true;
+    const turnIdx = Number(rec.turn_index || 0);
+    const existingTurn = turnIdx > 0 ? bucket.turns[turnIdx] || null : null;
+    if (existingTurn) {
+      existingTurn.completed = true;
+      existingTurn.hasCompletionEvent = true;
+    }
+    if (!fromHistory && Array.isArray(lc.snapshot?.sessions)) {
+      lc.snapshot.sessions = lc.snapshot.sessions.filter(s => s.session_key !== skey);
+    }
+    if (!fromHistory && skey === lc.sessionKey) {
+      lc.turnStreaming = false;
+      lc._localTurnEndedAt = Date.now();
+      resetAcpTurnTimingState();
+      closeOpenTurnsInSessionBucket(lc, skey, { failed: false });
+      markAcpRuntimeIdleInMemory(lc, {
+        sessionKey: skey,
+        workspaceStatus: 'IDLE',
+        itemStatus: 'COMPLETED',
+      });
+    }
+    return;
+  }
+
   const turnIdx = Number(rec.turn_index || 1);
   if (!bucket.turns[turnIdx]) {
     bucket.turns[turnIdx] = {
@@ -3703,13 +3748,15 @@ function ingestSessionUpdate(rec, opts = {}) {
       completed: false,
       hasCompletionEvent: false,
       stopReason: '',
+      modelId: '',
+      modelName: '',
+      thoughtLevel: '',
+      thoughtLevelName: '',
     };
     bucket.turnOrder.push(turnIdx);
     bucket.turnOrder.sort((a, b) => a - b);
   }
   const turn = bucket.turns[turnIdx];
-  const kind = String(rec.kind || '');
-  const payload = rec.payload || {};
   if (rec.timestamp) {
     if (!turn.startedAt) turn.startedAt = rec.timestamp;
     turn.lastEventAt = rec.timestamp;
@@ -3741,6 +3788,14 @@ function ingestSessionUpdate(rec, opts = {}) {
       turn.systemContext = parsedPrompt.systemContext;
     }
     turn.timestamp = rec.timestamp || turn.timestamp;
+    const hasModelMeta = Boolean(String(payload.current_model || '').trim());
+    applyAcpModelEffortPayload(
+      fromHistory ? null : bucket,
+      turn,
+      payload,
+      hasModelMeta,
+      fromHistory ? null : skey
+    );
     if (!fromHistory && skey === lc.sessionKey && rec.seq > 0) {
       lc.turnStreaming = true;
       lc.activeTurnStartedAt = turn.startedAt || new Date().toISOString();
@@ -3857,20 +3912,6 @@ function ingestSessionUpdate(rec, opts = {}) {
         sessionKey: skey,
         workspaceStatus: payload.error ? 'BLOCKED' : 'IDLE',
         itemStatus: payload.error ? 'FAILED' : 'SESSION_IDLE',
-      });
-    }
-  } else if (kind === 'SESSION_CLOSED') {
-    turn.completed = true;
-    turn.hasCompletionEvent = true;
-    if (!fromHistory && skey === lc.sessionKey) {
-      lc.turnStreaming = false;
-      lc._localTurnEndedAt = Date.now();
-      resetAcpTurnTimingState();
-      closeOpenTurnsInSessionBucket(lc, skey, { failed: false });
-      markAcpRuntimeIdleInMemory(lc, {
-        sessionKey: skey,
-        workspaceStatus: 'IDLE',
-        itemStatus: 'SESSION_IDLE',
       });
     }
   }
@@ -4526,6 +4567,195 @@ function reconcileActiveAcpRuntimeState() {
   }
 }
 
+function extractAcpModelEffortFromPayload(payload) {
+  if (!payload || typeof payload !== 'object') return null;
+  let modelId = String(payload.current_model || '').trim() || null;
+  let modelName = String(payload.current_model_name || '').trim() || null;
+  let thoughtLevel = String(payload.current_thought_level || '').trim() || null;
+  let thoughtLevelName = String(payload.current_thought_level_name || '').trim() || null;
+  const opts = Array.isArray(payload.configOptions)
+    ? payload.configOptions
+    : Array.isArray(payload.config_options)
+      ? payload.config_options
+      : null;
+  if (opts) {
+    const findLabel = (arr, val) => {
+      if (!Array.isArray(arr) || !val) return null;
+      for (const o of arr) {
+        if (o && o.value === val) return String(o.name || o.label || '').trim() || null;
+        if (o && Array.isArray(o.options)) {
+          const found = findLabel(o.options, val);
+          if (found) return found;
+        }
+      }
+      return null;
+    };
+    const pickOpt = (cat, ids) =>
+      opts.find(o => String(o?.category || '').toLowerCase() === cat) ||
+      opts.find(o => ids.includes(String(o?.id || '').toLowerCase()));
+    if (!modelId) {
+      const mOpt = pickOpt('model', ['model']);
+      const mv = String(mOpt?.currentValue || mOpt?.current_value || '').trim();
+      if (mv) {
+        modelId = mv;
+        modelName = modelName || findLabel(mOpt?.options, mv);
+      }
+    }
+    if (!thoughtLevel) {
+      const tOpt = pickOpt('thought_level', ['thought_level', 'reasoning_effort', 'effort']);
+      const tv = String(tOpt?.currentValue || tOpt?.current_value || '').trim();
+      if (tv) {
+        thoughtLevel = tv;
+        thoughtLevelName = thoughtLevelName || findLabel(tOpt?.options, tv);
+      }
+    }
+  }
+  return { modelId, modelName, thoughtLevel, thoughtLevelName };
+}
+
+function applyAcpModelEffortPayload(bucket, turn, payload, isFullSnapshot, sessionKey = null) {
+  const parsed = extractAcpModelEffortFromPayload(payload);
+  if (!parsed) return;
+  const lc = state.liveConsole;
+  const snapSess =
+    sessionKey && Array.isArray(lc?.snapshot?.sessions)
+      ? lc.snapshot.sessions.find(s => s.session_key === sessionKey)
+      : null;
+
+  if (parsed.modelId) {
+    if (bucket) {
+      bucket.currentModel = parsed.modelId;
+      bucket.currentModelName = parsed.modelName || null;
+    }
+    if (turn) {
+      turn.modelId = parsed.modelId;
+      turn.modelName = parsed.modelName || '';
+    }
+    if (snapSess) {
+      snapSess.current_model = parsed.modelId;
+      snapSess.current_model_name = parsed.modelName || null;
+    }
+  }
+  if (parsed.thoughtLevel) {
+    if (bucket) {
+      bucket.currentThoughtLevel = parsed.thoughtLevel;
+      bucket.currentThoughtLevelName = parsed.thoughtLevelName || null;
+      bucket._thoughtLevelCleared = false;
+    }
+    if (turn) {
+      turn.thoughtLevel = parsed.thoughtLevel;
+      turn.thoughtLevelName = parsed.thoughtLevelName || '';
+    }
+    if (snapSess) {
+      snapSess.current_thought_level = parsed.thoughtLevel;
+      snapSess.current_thought_level_name = parsed.thoughtLevelName || null;
+    }
+  } else if (isFullSnapshot) {
+    if (bucket) {
+      bucket.currentThoughtLevel = null;
+      bucket.currentThoughtLevelName = null;
+      bucket._thoughtLevelCleared = true;
+    }
+    if (turn) {
+      turn.thoughtLevel = '';
+      turn.thoughtLevelName = '';
+    }
+    if (snapSess) {
+      snapSess.current_thought_level = null;
+      snapSess.current_thought_level_name = null;
+    }
+  }
+}
+
+function resolveActiveSessionModelEffort(sessionKey = null) {
+  const lc = state.liveConsole;
+  const sk = String(sessionKey || lc.sessionKey || 'main').trim() || 'main';
+  const bucket = lc.turnsBySession?.[sk];
+  const snapSess = Array.isArray(lc.snapshot?.sessions)
+    ? lc.snapshot.sessions.find(s => s.session_key === sk)
+    : null;
+
+  let modelId = bucket?.currentModel || snapSess?.current_model || '';
+  let modelName =
+    (bucket?.currentModel ? bucket.currentModelName : snapSess?.current_model_name) || '';
+  let thoughtLevel = bucket?._thoughtLevelCleared
+    ? ''
+    : bucket?.currentThoughtLevel || snapSess?.current_thought_level || '';
+  let thoughtLevelName = bucket?._thoughtLevelCleared
+    ? ''
+    : (bucket?.currentThoughtLevel
+        ? bucket.currentThoughtLevelName
+        : snapSess?.current_thought_level_name) || '';
+
+  if ((!modelId || !thoughtLevel) && bucket?.turnOrder?.length) {
+    for (let i = bucket.turnOrder.length - 1; i >= 0; i--) {
+      const t = bucket.turns[bucket.turnOrder[i]];
+      if (!modelId && t?.modelId) {
+        modelId = t.modelId;
+        modelName = t.modelName || '';
+      }
+      if (!thoughtLevel && t?.thoughtLevel) {
+        thoughtLevel = t.thoughtLevel;
+        thoughtLevelName = t.thoughtLevelName || '';
+      }
+      if (modelId && thoughtLevel) break;
+    }
+  }
+
+  if (!modelId && Array.isArray(lc.detail?.items)) {
+    const matchedItem = [...lc.detail.items]
+      .reverse()
+      .find(
+        it =>
+          it.driver_mode === 'ACP_AGENT' &&
+          (it.driver_config?.session_key || 'main') === sk &&
+          it.driver_config?.model
+      );
+    if (matchedItem?.driver_config?.model) {
+      modelId = String(matchedItem.driver_config.model).trim();
+    }
+  }
+
+  return {
+    modelId: String(modelId || '').trim(),
+    modelName: String(modelName || '').trim(),
+    thoughtLevel: String(thoughtLevel || '').trim(),
+    thoughtLevelName: String(thoughtLevelName || '').trim(),
+  };
+}
+
+function renderAcpModelEffortPill() {
+  const pill = document.getElementById('wc-acp-model-effort-pill');
+  if (!pill) return;
+  const lc = state.liveConsole;
+  if (!lc.open || lc.channel === 'pty') {
+    pill.classList.add('hidden');
+    pill.innerHTML = '';
+    return;
+  }
+  const meta = resolveActiveSessionModelEffort(lc.sessionKey);
+  if (!meta.modelId && !meta.thoughtLevel) {
+    pill.classList.add('hidden');
+    pill.innerHTML = '';
+    return;
+  }
+  const modelLabel = meta.modelName || meta.modelId;
+  const effortLabel = meta.thoughtLevelName || meta.thoughtLevel;
+  const parts = [];
+  if (modelLabel) {
+    parts.push(
+      `<span class="badge-mono font-semibold text-indigo-900" title="当前 ACP 模型: ${esc(meta.modelId || modelLabel)}">模型 ${esc(modelLabel)}</span>`
+    );
+  }
+  if (effortLabel) {
+    parts.push(
+      `<span class="px-1.5 py-0.5 rounded bg-white/90 border border-indigo-200 text-indigo-700 badge-mono text-[10px] font-semibold" title="当前思考等级 (Effort): ${esc(meta.thoughtLevel || effortLabel)}">Effort: ${esc(effortLabel)}</span>`
+    );
+  }
+  pill.innerHTML = parts.join('');
+  pill.classList.remove('hidden');
+}
+
 function renderAcpStatusIndicators() {
   const lc = state.liveConsole;
   const pill = document.getElementById('wc-acp-status-pill');
@@ -4603,6 +4833,15 @@ function renderAcpStatusIndicators() {
             : `<button type="button" data-action="wc-interrupt-turn" class="px-2 py-0.5 rounded-md border border-rose-200 bg-white hover:bg-rose-50 text-rose-700 font-semibold">停止当前轮</button>`
           : '';
       const refreshBtn = `<button type="button" data-action="wc-refresh-status" ${lc._statusRefreshing ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-medium">${lc._statusRefreshing ? '刷新中...' : '刷新状态'}</button>`;
+      const liveMeta = resolveActiveSessionModelEffort(
+        st.code === 'busy_other_session' && st.runningSessionKey ? st.runningSessionKey : lc.sessionKey
+      );
+      const liveModelLabel = liveMeta.modelName || liveMeta.modelId;
+      const liveEffortLabel = liveMeta.thoughtLevelName || liveMeta.thoughtLevel;
+      const liveModelEffortHtml =
+        liveModelLabel || liveEffortLabel
+          ? `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/85 border border-current/20 badge-mono text-[10px]" title="${esc([liveMeta.modelId ? `模型: ${liveMeta.modelId}` : '', liveMeta.thoughtLevel ? `Effort: ${liveMeta.thoughtLevel}` : ''].filter(Boolean).join(' · '))}">${liveModelLabel ? `<span>${esc(liveModelLabel)}</span>` : ''}${liveModelLabel && liveEffortLabel ? '<span class="opacity-50">·</span>' : ''}${liveEffortLabel ? `<span>Effort: ${esc(liveEffortLabel)}</span>` : ''}</span>`
+          : '';
 
       bar.innerHTML = `
         <div class="flex flex-wrap items-center gap-2 min-w-0">
@@ -4610,6 +4849,7 @@ function renderAcpStatusIndicators() {
           <span class="font-bold">${esc(st.label)}</span>
           ${st.itemId ? `<code class="badge-mono px-1.5 py-0.5 rounded bg-white/80 border border-current/20 text-[10px]">${esc(st.itemId)}</code>` : ''}
           ${st.turnIndex ? `<span class="badge-mono text-[10px] opacity-80">Turn #${st.turnIndex}</span>` : ''}
+          ${liveModelEffortHtml}
           ${st.isBusy && st.elapsedSec != null ? `<span data-acp-elapsed class="badge-mono text-[10px] opacity-90">已运行 ${formatElapsedClock(st.elapsedSec)}</span>` : ''}
           ${st.isBusy && st.silentSec != null ? `<span data-acp-silent class="badge-mono text-[10px] opacity-80">${st.isLongSilence ? `最近事件 ${formatSilentAgo(st.silentSec)}（等待模型/子任务）` : `最近事件 ${formatSilentAgo(st.silentSec)}`}</span>` : ''}
           <span class="truncate opacity-85">${esc(st.detail)}</span>
@@ -4624,6 +4864,7 @@ function renderAcpStatusIndicators() {
     }
   }
 
+  renderAcpModelEffortPill();
   syncAcpStatusTicker(st.isBusy);
 }
 
@@ -4703,11 +4944,58 @@ function renderWorkspaceConsoleControls() {
 
   const sessSel = document.getElementById('wc-session-select');
   if (sessSel) {
-    const opts = lc.sessionKeys.map(k => {
-      const cnt = lc.turnsBySession[k]?.turnOrder?.length || 0;
-      return `<option value="${esc(k)}">${esc(k)}${cnt ? ` (${cnt} 轮)` : ''}</option>`;
-    }).join('') + '<option value="__new__">+ 新建会话...</option>';
-    sessSel.innerHTML = opts;
+    const liveSessKeys = new Set(
+      (Array.isArray(lc.snapshot?.sessions) ? lc.snapshot.sessions : [])
+        .map(s => String(s?.session_key || '').trim())
+        .filter(Boolean)
+    );
+    const acpItemsByKey = new Map();
+    items
+      .filter(it => it.driver_mode === 'ACP_AGENT')
+      .forEach(it => {
+        const sk = String(it.driver_config?.session_key || 'main').trim() || 'main';
+        if (!acpItemsByKey.has(sk)) acpItemsByKey.set(sk, []);
+        acpItemsByKey.get(sk).push(it);
+      });
+    const isClosedSession = k => {
+      if (liveSessKeys.has(k)) return false;
+      const bucket = lc.turnsBySession[k];
+      const list = acpItemsByKey.get(k) || [];
+      const hasNonTerminalItem = list.some(it =>
+        !['COMPLETED', 'FAILED', 'SKIPPED'].includes(it.status)
+      );
+      if (hasNonTerminalItem) return false;
+      if (bucket?.closed) return true;
+      return list.length > 0;
+    };
+    const activeKeys = [];
+    const closedKeys = [];
+    lc.sessionKeys.forEach(k => {
+      if (isClosedSession(k)) closedKeys.push(k);
+      else activeKeys.push(k);
+    });
+    const fmtOpt = (k, closed) => {
+      const snapSess = Array.isArray(lc.snapshot?.sessions)
+        ? lc.snapshot.sessions.find(s => s.session_key === k)
+        : null;
+      const cnt = lc.turnsBySession[k]?.turnOrder?.length || snapSess?.turn_count || 0;
+      const suffixParts = [];
+      if (cnt) suffixParts.push(`${cnt} 轮`);
+      if (closed) suffixParts.push('已结束');
+      const suffix = suffixParts.length ? ` (${suffixParts.join(' · ')})` : '';
+      return `<option value="${esc(k)}">${esc(k)}${suffix}</option>`;
+    };
+    if (closedKeys.length > 0) {
+      const activeGroup = activeKeys.length
+        ? `<optgroup label="活跃会话">${activeKeys.map(k => fmtOpt(k, false)).join('')}</optgroup>`
+        : '';
+      const closedGroup = `<optgroup label="已结束会话（历史记录）">${closedKeys.map(k => fmtOpt(k, true)).join('')}</optgroup>`;
+      sessSel.innerHTML = `${activeGroup}${closedGroup}<option value="__new__">+ 新建会话...</option>`;
+    } else {
+      sessSel.innerHTML =
+        activeKeys.map(k => fmtOpt(k, false)).join('') +
+        '<option value="__new__">+ 新建会话...</option>';
+    }
     sessSel.value = lc.sessionKey;
   }
 
@@ -4743,6 +5031,7 @@ function renderWorkspaceConsoleControls() {
 
   const permSel = document.getElementById('wc-perm-select');
   if (permSel) permSel.value = lc.permissionMode || 'AUTO_IN_WORKSPACE';
+  renderAcpModelEffortPill();
 
   const activeIdleItem = items.find(
     it =>
@@ -5044,9 +5333,11 @@ function renderAcpTurnCard(turn) {
     <div class="flex justify-start">
       <div class="max-w-[92%] w-full sm:w-auto sm:min-w-[380px] space-y-1">
         <div class="flex items-center justify-between gap-2 text-[10px] text-slate-500 badge-mono">
-          <div class="flex items-center gap-1.5">
+          <div class="flex flex-wrap items-center gap-1.5">
             <span class="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-semibold">${esc(lc.agentProfile)}</span>
             <span>Turn #${turn.turnIndex}</span>
+            ${turn.modelName || turn.modelId ? `<span class="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-700 font-medium" title="模型: ${esc(turn.modelId || turn.modelName)}">${esc(turn.modelName || turn.modelId)}</span>` : ''}
+            ${turn.thoughtLevelName || turn.thoughtLevel ? `<span class="px-1.5 py-0.5 rounded bg-violet-50 border border-violet-200 text-violet-700 font-medium" title="思考等级 (Effort): ${esc(turn.thoughtLevel || turn.thoughtLevelName)}">Effort: ${esc(turn.thoughtLevelName || turn.thoughtLevel)}</span>` : ''}
             ${activeBadge}
           </div>
           <div class="flex items-center gap-1.5">
@@ -5820,16 +6111,27 @@ async function openLiveConsole(wsId, opts = {}) {
   }
 
   if (!opts.sessionKey) {
-    const activeAcp = acpItems.find(it => it.item_id === state.liveConsole.activeItemId)
-      || acpItems.find(it => ['RUNNING', 'AWAITING_INPUT', 'SESSION_IDLE'].includes(it.status))
-      || acpItems.at(-1);
+    const liveSnapMain = Array.isArray(snap?.sessions)
+      ? snap.sessions.find(s => s.session_key === 'main') || snap.sessions[0]
+      : null;
+    const activeAcp =
+      acpItems.find(
+        it =>
+          it.item_id === state.liveConsole.activeItemId &&
+          !['COMPLETED', 'FAILED', 'SKIPPED'].includes(it.status)
+      ) ||
+      acpItems.find(it => ['RUNNING', 'AWAITING_INPUT', 'SESSION_IDLE'].includes(it.status)) ||
+      (liveSnapMain
+        ? acpItems.find(it => (it.driver_config?.session_key || 'main') === liveSnapMain.session_key)
+        : null) ||
+      acpItems.at(-1);
     if (activeAcp) {
       state.liveConsole.sessionKey = activeAcp.driver_config?.session_key || 'main';
       state.liveConsole.agentProfile = activeAcp.driver_config?.agent_profile || state.liveConsole.agentProfile;
       state.liveConsole.permissionMode = activeAcp.driver_config?.permission_mode || state.liveConsole.permissionMode;
-    } else if (snap?.sessions?.[0]?.session_key) {
-      state.liveConsole.sessionKey = snap.sessions[0].session_key;
-      state.liveConsole.agentProfile = snap.sessions[0].agent_profile || state.liveConsole.agentProfile;
+    } else if (liveSnapMain?.session_key) {
+      state.liveConsole.sessionKey = liveSnapMain.session_key;
+      state.liveConsole.agentProfile = liveSnapMain.agent_profile || state.liveConsole.agentProfile;
     }
   }
 
