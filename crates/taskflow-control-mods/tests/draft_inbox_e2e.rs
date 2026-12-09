@@ -1890,8 +1890,8 @@ for line in sys.stdin:
         sid = params.get("sessionId")
         blocks = params.get("prompt") or []
         text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict))
-        if "SLOW_TURN_700MS" in text:
-            time.sleep(0.7)
+        if "SLOW_TURN_1500MS" in text:
+            time.sleep(1.5)
         send({
             "jsonrpc": "2.0",
             "method": "session/update",
@@ -2206,7 +2206,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         ))
         .bearer_auth(adm)
         .json(&SubmitWorkspaceTurnRequest {
-            prompt: "SLOW_TURN_700MS continue main chat".into(),
+            prompt: "SLOW_TURN_1500MS continue main chat".into(),
             session_key: Some("main".into()),
             agent_profile: Some("mock-acp".into()),
             permission_mode: None,
@@ -2324,12 +2324,47 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         if it_b.status == TaskItemStatus::Completed && d_cur.status == DraftStatus::Completed {
             break;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for queued draft B to auto-dispatch after main turn yielded to SESSION_IDLE (item={:?}, draft={:?})",
-            it_b.status,
-            d_cur.status
-        );
+        if tokio::time::Instant::now() >= deadline {
+            let det: taskflow_proto::WorkspaceDetailResponse = client
+                .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+                .bearer_auth(adm)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let runtime_txt = client
+                .get(format!(
+                    "{ctrl_url}/api/v1/workspaces/{}/runtime",
+                    ws.workspace_id
+                ))
+                .bearer_auth(adm)
+                .send()
+                .await
+                .ok()
+                .map(|r| r.text());
+            let runtime_body = match runtime_txt {
+                Some(f) => f.await.unwrap_or_default(),
+                None => String::new(),
+            };
+            let item_summary: Vec<String> = det
+                .items
+                .iter()
+                .map(|i| format!("{}:{:?}(err={:?})", i.item_id, i.status, i.last_error))
+                .collect();
+            panic!(
+                "timed out waiting for queued draft B to auto-dispatch after main turn yielded to SESSION_IDLE (item={:?}, draft={:?}, sync_state={}, ws_status={:?}, ws_rev={}, ws_err={:?}, items={:?}, runtime={})",
+                it_b.status,
+                d_cur.status,
+                disp_b.node_sync_state,
+                det.workspace.status,
+                det.workspace.context_revision,
+                det.workspace.last_error,
+                item_summary,
+                runtime_body
+            );
+        }
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
 
