@@ -9115,6 +9115,22 @@ fn clip_sandbox_content(input: &str, max_chars: usize, max_bytes: usize) -> (Str
     (clipped, true)
 }
 
+fn sanitize_triage_hint(hint: &str) -> String {
+    hint.chars()
+        .map(|c| {
+            if matches!(c, '\r' | '\n' | '\t') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(120)
+        .collect()
+}
+
 fn build_sandboxed_triage_prompt(req: &AgentTriageRequest) -> String {
     let catalog_json =
         serde_json::to_string_pretty(&req.workspace_catalog).unwrap_or_else(|_| "[]".to_string());
@@ -9129,6 +9145,34 @@ fn build_sandboxed_triage_prompt(req: &AgentTriageRequest) -> String {
         "attachment_hints": req.attachment_hints,
     }))
     .unwrap_or_else(|_| "{}".to_string());
+    let mut binding_notes = Vec::new();
+    if let Some(locked_ws) = req
+        .locked_workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let ws_name = req
+            .workspace_catalog
+            .iter()
+            .find(|w| w.workspace_id == locked_ws)
+            .map(|w| w.name.as_str())
+            .unwrap_or(locked_ws);
+        binding_notes.push(format!(
+            "已显式锁定目标 Workspace：{locked_ws}（{ws_name}），请围绕该工作区语境提炼摘要与行动项"
+        ));
+    }
+    if let Some(raw_hint) = req.workspace_hint.as_deref() {
+        let hint = sanitize_triage_hint(raw_hint);
+        if !hint.is_empty() {
+            binding_notes.push(format!("提交接入线索 (workspace_hint)：{hint}"));
+        }
+    }
+    let binding_section = if binding_notes.is_empty() {
+        String::new()
+    } else {
+        format!("\n{}\n", binding_notes.join("\n"))
+    };
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     format!(
         "你是 TaskFlow 临时草案（Draft Inbox）自动整理分类器。\n\
@@ -9143,7 +9187,7 @@ fn build_sandboxed_triage_prompt(req: &AgentTriageRequest) -> String {
          \"tags\":[\"标签\"],\"priority\":\"P0|P1|P2|P3\",\
          \"matches\":[{{\"workspace_id\":\"id\",\"confidence\":0.9,\"reason\":\"匹配理由\"}}],\
          \"suggested_dispatch_mode\":\"WORK_TASK|ACP_TURN|KEEP_NOTE\"}}\n\n\
-         可用 Workspace 目录：\n{catalog_json}\n\n\
+         可用 Workspace 目录：\n{catalog_json}{binding_section}\n\n\
          <<<UNTRUSTED_DRAFT_{nonce}_START>>>\n{untrusted_payload}\n<<<UNTRUSTED_DRAFT_{nonce}_END>>>"
     )
 }
@@ -12199,5 +12243,48 @@ while True:
         assert_eq!(res3, None);
         assert_eq!(hits3.load(Ordering::SeqCst), 2);
         h3.abort();
+    }
+
+    #[test]
+    fn build_sandboxed_triage_prompt_includes_sanitized_context_when_present() {
+        let catalog = vec![taskflow_proto::AgentTriageWorkspaceDigest {
+            workspace_id: "WS-ALPHA".into(),
+            name: "核心研发".into(),
+            owner_group: "core".into(),
+            common_goal: "dev".into(),
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+        }];
+
+        let plain_req = taskflow_proto::AgentTriageRequest {
+            draft_id: "DRF-1".into(),
+            agent_profile: "agy".into(),
+            raw_content: "plain content".into(),
+            attachment_hints: vec![],
+            workspace_catalog: catalog.clone(),
+            locked_workspace_id: None,
+            workspace_hint: None,
+        };
+        let plain_prompt = super::build_sandboxed_triage_prompt(&plain_req);
+        assert!(!plain_prompt.contains("已显式锁定目标 Workspace"));
+        assert!(!plain_prompt.contains("workspace_hint"));
+
+        let ctx_req = taskflow_proto::AgentTriageRequest {
+            draft_id: "DRF-2".into(),
+            agent_profile: "agy".into(),
+            raw_content: "context content".into(),
+            attachment_hints: vec![],
+            workspace_catalog: catalog,
+            locked_workspace_id: Some("WS-ALPHA".into()),
+            workspace_hint: Some("线索A\n恶意换行\t注入".into()),
+        };
+        let ctx_prompt = super::build_sandboxed_triage_prompt(&ctx_req);
+        assert!(ctx_prompt.contains("已显式锁定目标 Workspace：WS-ALPHA（核心研发）"));
+        let hint_line = ctx_prompt
+            .lines()
+            .find(|l| l.starts_with("提交接入线索 (workspace_hint)："))
+            .expect("missing workspace_hint line");
+        assert!(hint_line.contains("线索A 恶意换行 注入"));
+        assert!(!hint_line.contains('\t'));
     }
 }

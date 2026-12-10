@@ -28,7 +28,7 @@ pub const MAX_DRAFT_TAGS_COUNT: usize = 50;
 pub const MAX_DRAFT_ATTACHMENTS_COUNT: usize = 20;
 pub const MAX_DRAFT_ATTACHMENTS_TOTAL_BYTES_U64: u64 = 50 * 1024 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CreateDraftRecord {
     pub draft_id: Option<String>,
     pub raw_content: String,
@@ -40,8 +40,13 @@ pub struct CreateDraftRecord {
     pub kind: Option<DraftKind>,
     pub tags: Vec<String>,
     pub priority: Option<TaskPriority>,
+    pub matched_workspace_id: Option<String>,
+    pub match_confidence: Option<f32>,
+    pub match_reason: Option<String>,
+    pub match_candidates: Vec<DraftMatchCandidate>,
+    pub matched_catalog_rev: Option<i64>,
     /// Optional explicit initial user-locked fields. When `None`, defaults to locking
-    /// any non-empty `title`/`domain`/`kind`/`tags`/`priority` supplied on creation.
+    /// any non-empty `title`/`domain`/`kind`/`tags`/`priority`/`matched_workspace_id` supplied on creation.
     pub initial_locked_fields: Option<Vec<String>>,
 }
 
@@ -369,6 +374,7 @@ impl DraftEntryRow {
             main_review_item_id: self.main_review_item_id,
             main_review_summary: self.main_review_summary,
             execution: None,
+            submit_notice: None,
             attachments,
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -429,6 +435,7 @@ struct DraftIngestTokenRow {
     default_kind: Option<String>,
     default_tags_json: String,
     default_workspace_hint: Option<String>,
+    allow_direct_dispatch: i64,
     last_used_at: Option<String>,
     created_at: String,
 }
@@ -452,6 +459,7 @@ impl DraftIngestTokenRow {
             default_kind: self.default_kind.as_deref().and_then(DraftKind::parse),
             default_tags,
             default_workspace_hint: self.default_workspace_hint,
+            allow_direct_dispatch: self.allow_direct_dispatch != 0,
             last_used_at: self.last_used_at,
             created_at: self.created_at,
         })
@@ -559,7 +567,8 @@ const DRAFT_ATTACHMENT_SELECT: &str = r#"
 
 const INGEST_TOKEN_SELECT: &str = r#"
     SELECT token_id, name, masked_prefix, enabled, default_source, default_domain,
-           default_kind, default_tags_json, default_workspace_hint, last_used_at, created_at
+           default_kind, default_tags_json, default_workspace_hint, allow_direct_dispatch,
+           last_used_at, created_at
     FROM draft_ingest_tokens
 "#;
 
@@ -1296,6 +1305,11 @@ struct PreparedCreateDraft {
     kind: Option<DraftKind>,
     tags: Vec<String>,
     priority: Option<TaskPriority>,
+    matched_workspace_id: Option<String>,
+    match_confidence: Option<f32>,
+    match_reason: Option<String>,
+    match_candidates: Vec<DraftMatchCandidate>,
+    matched_catalog_rev: i64,
     locked: Vec<String>,
 }
 
@@ -1309,8 +1323,10 @@ async fn insert_draft_tx(
         INSERT INTO draft_entries (
             draft_id, raw_content, source, source_token_id, external_ref, status,
             title, domain, kind, tags_json, priority, user_locked_fields_json,
+            matched_workspace_id, match_confidence, match_reason,
+            match_candidates_json, matched_catalog_rev,
             triage_status, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 'CAPTURED', ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, 'CAPTURED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)
         "#,
     )
     .bind(&prepared.draft_id)
@@ -1324,11 +1340,82 @@ async fn insert_draft_tx(
     .bind(serde_json::to_string(&prepared.tags).unwrap_or_else(|_| "[]".into()))
     .bind(prepared.priority.map(|p| p.as_str().to_string()))
     .bind(serde_json::to_string(&prepared.locked).unwrap_or_else(|_| "[]".into()))
+    .bind(prepared.matched_workspace_id.as_deref())
+    .bind(prepared.match_confidence.map(|c| c as f64))
+    .bind(prepared.match_reason.as_deref())
+    .bind(serde_json::to_string(&prepared.match_candidates).unwrap_or_else(|_| "[]".into()))
+    .bind(prepared.matched_catalog_rev)
     .bind(now)
     .bind(now)
     .execute(conn)
     .await?;
     Ok(())
+}
+
+fn sanitize_triage_confidence(c: f32) -> f32 {
+    if c.is_finite() {
+        c.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_match_candidates(candidates: Vec<DraftMatchCandidate>) -> Vec<DraftMatchCandidate> {
+    candidates
+        .into_iter()
+        .map(|mut c| {
+            c.confidence = sanitize_triage_confidence(c.confidence);
+            c
+        })
+        .collect()
+}
+
+fn merge_locked_match_candidates(
+    locked_ws_id: &str,
+    existing_candidates: &[DraftMatchCandidate],
+    incoming_candidates: Vec<DraftMatchCandidate>,
+) -> Vec<DraftMatchCandidate> {
+    let mut out: Vec<DraftMatchCandidate> = Vec::with_capacity(3);
+    let mut seen: HashSet<String> = HashSet::new();
+
+    if let Some(existing_locked) = existing_candidates
+        .iter()
+        .find(|c| c.workspace_id == locked_ws_id)
+    {
+        let mut c = existing_locked.clone();
+        c.confidence = sanitize_triage_confidence(c.confidence);
+        seen.insert(c.workspace_id.clone());
+        out.push(c);
+    } else if let Some(incoming_locked) = incoming_candidates
+        .iter()
+        .find(|c| c.workspace_id == locked_ws_id)
+    {
+        let mut c = incoming_locked.clone();
+        c.confidence = sanitize_triage_confidence(c.confidence);
+        seen.insert(c.workspace_id.clone());
+        out.push(c);
+    } else if !existing_candidates.is_empty() {
+        for cand in existing_candidates.iter().take(3) {
+            let mut c = cand.clone();
+            c.confidence = sanitize_triage_confidence(c.confidence);
+            if seen.insert(c.workspace_id.clone()) {
+                out.push(c);
+            }
+        }
+        return out;
+    }
+
+    for mut cand in incoming_candidates {
+        if out.len() >= 3 {
+            break;
+        }
+        if cand.workspace_id == locked_ws_id || !seen.insert(cand.workspace_id.clone()) {
+            continue;
+        }
+        cand.confidence = sanitize_triage_confidence(cand.confidence);
+        out.push(cand);
+    }
+    out
 }
 
 fn prepare_create_draft_values(input: CreateDraftRecord) -> TaskFlowResult<PreparedCreateDraft> {
@@ -1359,9 +1446,36 @@ fn prepare_create_draft_values(input: CreateDraftRecord) -> TaskFlowResult<Prepa
     if tags.len() > MAX_DRAFT_TAGS_COUNT {
         tags.truncate(MAX_DRAFT_TAGS_COUNT);
     }
+    let matched_workspace_id = normalize_opt_str(input.matched_workspace_id);
+    let match_confidence = input
+        .match_confidence
+        .filter(|c| c.is_finite())
+        .map(|c| c.clamp(0.0, 1.0));
+    let match_reason = normalize_opt_str(input.match_reason);
+    let match_candidates = input
+        .match_candidates
+        .into_iter()
+        .map(|mut c| {
+            c.confidence = if c.confidence.is_finite() {
+                c.confidence.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            c
+        })
+        .collect();
+    let matched_catalog_rev = input.matched_catalog_rev.unwrap_or(0);
 
     let locked = if let Some(explicit) = input.initial_locked_fields {
-        let allowed: HashSet<&'static str> = ["title", "domain", "kind", "tags", "priority"].into();
+        let allowed: HashSet<&'static str> = [
+            "title",
+            "domain",
+            "kind",
+            "tags",
+            "priority",
+            "matched_workspace_id",
+        ]
+        .into();
         let mut out = Vec::new();
         for f in explicit {
             let k = f.trim().to_ascii_lowercase();
@@ -1372,6 +1486,7 @@ fn prepare_create_draft_values(input: CreateDraftRecord) -> TaskFlowResult<Prepa
                     "kind" => input.kind.is_some(),
                     "tags" => !tags.is_empty(),
                     "priority" => input.priority.is_some(),
+                    "matched_workspace_id" => matched_workspace_id.is_some(),
                     _ => false,
                 };
                 if present {
@@ -1398,6 +1513,9 @@ fn prepare_create_draft_values(input: CreateDraftRecord) -> TaskFlowResult<Prepa
         if input.priority.is_some() {
             out.push("priority".to_string());
         }
+        if matched_workspace_id.is_some() {
+            out.push("matched_workspace_id".to_string());
+        }
         out
     };
 
@@ -1412,6 +1530,11 @@ fn prepare_create_draft_values(input: CreateDraftRecord) -> TaskFlowResult<Prepa
         kind: input.kind,
         tags,
         priority: input.priority,
+        matched_workspace_id,
+        match_confidence,
+        match_reason,
+        match_candidates,
+        matched_catalog_rev,
         locked,
     })
 }
@@ -2198,35 +2321,28 @@ impl TaskFlowRepo {
             return Ok(false);
         }
         let locked: HashSet<String> = existing.user_locked_fields.iter().cloned().collect();
-        let sanitize_conf = |c: f32| -> f32 {
-            if c.is_finite() {
-                c.clamp(0.0, 1.0)
-            } else {
-                0.0
-            }
+        let locked_ws =
+            locked.contains("matched_workspace_id") && existing.matched_workspace_id.is_some();
+        let (matched_workspace_id, match_confidence, match_reason) = if locked_ws {
+            (
+                existing.matched_workspace_id.clone(),
+                existing.match_confidence,
+                existing.match_reason.clone(),
+            )
+        } else {
+            (
+                upd.matched_workspace_id.clone(),
+                upd.match_confidence.map(sanitize_triage_confidence),
+                upd.match_reason.clone(),
+            )
         };
-        let (matched_workspace_id, match_confidence, match_reason) =
-            if locked.contains("matched_workspace_id") {
-                (
-                    existing.matched_workspace_id.clone(),
-                    existing.match_confidence,
-                    existing.match_reason.clone(),
-                )
-            } else {
-                (
-                    upd.matched_workspace_id.clone(),
-                    upd.match_confidence.map(sanitize_conf),
-                    upd.match_reason.clone(),
-                )
-            };
-        let clean_candidates: Vec<DraftMatchCandidate> = upd
-            .match_candidates
-            .into_iter()
-            .map(|mut c| {
-                c.confidence = sanitize_conf(c.confidence);
-                c
-            })
-            .collect();
+        let clean_candidates = if let Some(ref lid) = existing.matched_workspace_id
+            && locked_ws
+        {
+            merge_locked_match_candidates(lid, &existing.match_candidates, upd.match_candidates)
+        } else {
+            sanitize_match_candidates(upd.match_candidates)
+        };
         let changed = matched_workspace_id != existing.matched_workspace_id
             || clean_candidates.first().map(|c| c.workspace_id.as_str())
                 != existing
@@ -2406,35 +2522,28 @@ impl TaskFlowRepo {
         } else {
             upd.priority.or(existing.priority)
         };
-        let sanitize_conf = |c: f32| -> f32 {
-            if c.is_finite() {
-                c.clamp(0.0, 1.0)
-            } else {
-                0.0
-            }
+        let locked_ws =
+            locked.contains("matched_workspace_id") && existing.matched_workspace_id.is_some();
+        let (matched_workspace_id, match_confidence, match_reason) = if locked_ws {
+            (
+                existing.matched_workspace_id,
+                existing.match_confidence,
+                existing.match_reason,
+            )
+        } else {
+            (
+                upd.matched_workspace_id,
+                upd.match_confidence.map(sanitize_triage_confidence),
+                upd.match_reason,
+            )
         };
-        let (matched_workspace_id, match_confidence, match_reason) =
-            if locked.contains("matched_workspace_id") {
-                (
-                    existing.matched_workspace_id,
-                    existing.match_confidence,
-                    existing.match_reason,
-                )
-            } else {
-                (
-                    upd.matched_workspace_id,
-                    upd.match_confidence.map(sanitize_conf),
-                    upd.match_reason,
-                )
-            };
-        let clean_candidates: Vec<DraftMatchCandidate> = upd
-            .match_candidates
-            .into_iter()
-            .map(|mut c| {
-                c.confidence = sanitize_conf(c.confidence);
-                c
-            })
-            .collect();
+        let clean_candidates = if let Some(ref lid) = matched_workspace_id
+            && locked_ws
+        {
+            merge_locked_match_candidates(lid, &existing.match_candidates, upd.match_candidates)
+        } else {
+            sanitize_match_candidates(upd.match_candidates)
+        };
 
         let next_status = if existing.status == DraftStatus::Captured
             && matches!(
@@ -3622,6 +3731,7 @@ impl TaskFlowRepo {
             default_tags.truncate(MAX_DRAFT_TAGS_COUNT);
         }
         let hint = normalize_opt_str(req.default_workspace_hint);
+        let allow_direct_dispatch = req.allow_direct_dispatch.unwrap_or(false);
         let now = now_utc_str();
 
         let mut tx = self.begin_write().await?;
@@ -3630,8 +3740,8 @@ impl TaskFlowRepo {
             INSERT INTO draft_ingest_tokens (
                 token_id, name, token_hash, masked_prefix, enabled,
                 default_source, default_domain, default_kind, default_tags_json,
-                default_workspace_hint, created_at
-            ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+                default_workspace_hint, allow_direct_dispatch, created_at
+            ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&token_id)
@@ -3643,6 +3753,7 @@ impl TaskFlowRepo {
         .bind(req.default_kind.map(|k| k.as_str().to_string()))
         .bind(serde_json::to_string(&default_tags).unwrap_or_else(|_| "[]".into()))
         .bind(&hint)
+        .bind(if allow_direct_dispatch { 1 } else { 0 })
         .bind(&now)
         .execute(&mut *tx)
         .await
@@ -3749,12 +3860,16 @@ impl TaskFlowRepo {
             Some(s) => normalize_opt_str(Some(s)),
             None => cur.default_workspace_hint,
         };
+        let allow_direct_dispatch = req
+            .allow_direct_dispatch
+            .unwrap_or(cur.allow_direct_dispatch);
 
         let res = sqlx::query(
             r#"
             UPDATE draft_ingest_tokens
             SET name = ?, enabled = ?, default_source = ?, default_domain = ?,
-                default_kind = ?, default_tags_json = ?, default_workspace_hint = ?
+                default_kind = ?, default_tags_json = ?, default_workspace_hint = ?,
+                allow_direct_dispatch = ?
             WHERE token_id = ?
             "#,
         )
@@ -3765,6 +3880,7 @@ impl TaskFlowRepo {
         .bind(default_kind.map(|k| k.as_str().to_string()))
         .bind(serde_json::to_string(&default_tags).unwrap_or_else(|_| "[]".into()))
         .bind(&hint)
+        .bind(if allow_direct_dispatch { 1 } else { 0 })
         .bind(token_id)
         .execute(&mut *tx)
         .await

@@ -3488,6 +3488,7 @@ async fn draft_crud_locked_fields_triage_and_merge_roundtrip() {
             tags: vec!["acp".into()],
             priority: None,
             initial_locked_fields: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -3601,6 +3602,7 @@ async fn draft_crud_locked_fields_triage_and_merge_roundtrip() {
             tags: vec!["日志".into(), "气泡".into()],
             priority: Some(TaskPriority::P0),
             initial_locked_fields: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -3690,6 +3692,7 @@ async fn draft_dispatch_handover_triage_settings_and_ingest_tokens() {
             default_kind: Some(DraftKind::Todo),
             default_tags: Some(vec!["mobile".into()]),
             default_workspace_hint: Some("ws-app".into()),
+            allow_direct_dispatch: None,
         })
         .await
         .unwrap();
@@ -3715,6 +3718,7 @@ async fn draft_dispatch_handover_triage_settings_and_ingest_tokens() {
             tags: vec![],
             priority: None,
             initial_locked_fields: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -3835,6 +3839,7 @@ async fn draft_security_locking_atomicity_and_query_edge_cases() {
             default_kind: Some(DraftKind::Todo),
             default_tags: Some(vec!["default-tag".into()]),
             default_workspace_hint: None,
+            allow_direct_dispatch: None,
         })
         .await
         .unwrap();
@@ -3853,6 +3858,7 @@ async fn draft_security_locking_atomicity_and_query_edge_cases() {
             tags: vec!["default-tag".into()],
             priority: None,
             initial_locked_fields: Some(vec![]),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -3872,6 +3878,7 @@ async fn draft_security_locking_atomicity_and_query_edge_cases() {
             tags: vec![],
             priority: None,
             initial_locked_fields: Some(vec![]),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -3892,6 +3899,7 @@ async fn draft_security_locking_atomicity_and_query_edge_cases() {
             tags: vec![],
             priority: None,
             initial_locked_fields: Some(vec![]),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -3908,6 +3916,7 @@ async fn draft_security_locking_atomicity_and_query_edge_cases() {
             tags: vec![],
             priority: None,
             initial_locked_fields: Some(vec![]),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -4106,6 +4115,7 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
             tags: vec!["billing".into()],
             priority: Some(TaskPriority::P1),
             initial_locked_fields: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -4322,6 +4332,7 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
             tags: vec![],
             priority: None,
             initial_locked_fields: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -4575,6 +4586,7 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
             tags: vec![],
             priority: None,
             initial_locked_fields: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -4686,6 +4698,7 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
             tags: vec![],
             priority: None,
             initial_locked_fields: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -4732,6 +4745,7 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
             tags: vec![],
             priority: None,
             initial_locked_fields: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -5671,6 +5685,7 @@ async fn draft_subsession_lifecycle_state_machine_and_recovery() {
             tags: vec![],
             priority: None,
             initial_locked_fields: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -5708,6 +5723,7 @@ async fn draft_subsession_lifecycle_state_machine_and_recovery() {
             tags: vec![],
             priority: None,
             initial_locked_fields: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -5878,6 +5894,7 @@ async fn draft_subsession_lifecycle_state_machine_and_recovery() {
             tags: vec![],
             priority: None,
             initial_locked_fields: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -5934,6 +5951,7 @@ async fn draft_subsession_lifecycle_state_machine_and_recovery() {
             tags: vec![],
             priority: None,
             initial_locked_fields: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -5995,6 +6013,7 @@ async fn draft_subsession_reopen_followup_main_and_idle_running_helpers() {
             tags: vec![],
             priority: None,
             initial_locked_fields: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -6058,6 +6077,7 @@ async fn draft_subsession_reopen_followup_main_and_idle_running_helpers() {
             tags: vec![],
             priority: None,
             initial_locked_fields: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -6484,6 +6504,7 @@ async fn draft_dispatch_work_task_atomic_commits_and_rolls_back_cleanly() {
             tags: vec![],
             priority: Some(TaskPriority::P2),
             initial_locked_fields: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -6799,6 +6820,7 @@ async fn draft_dispatch_acp_turn_atomic_commits_and_rolls_back_cleanly() {
             tags: vec![],
             priority: Some(TaskPriority::P2),
             initial_locked_fields: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -6923,6 +6945,7 @@ async fn draft_dispatch_acp_turn_atomic_commits_and_rolls_back_cleanly() {
             tags: vec![],
             priority: Some(TaskPriority::P2),
             initial_locked_fields: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -7077,6 +7100,7 @@ async fn draft_followup_atomic_rolls_back_on_cas_mismatch() {
             tags: vec![],
             priority: Some(TaskPriority::P2),
             initial_locked_fields: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -7298,6 +7322,7 @@ async fn draft_dispatch_consistency_audit_and_reconcile_repairs_orphans_without_
             tags: vec![],
             priority: Some(TaskPriority::P1),
             initial_locked_fields: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -7382,6 +7407,7 @@ async fn draft_dispatch_consistency_audit_and_reconcile_repairs_orphans_without_
             tags: vec![],
             priority: Some(TaskPriority::P2),
             initial_locked_fields: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -7436,6 +7462,7 @@ async fn draft_dispatch_consistency_audit_and_reconcile_repairs_orphans_without_
             tags: vec![],
             priority: Some(TaskPriority::P2),
             initial_locked_fields: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -7507,6 +7534,7 @@ async fn draft_dispatch_consistency_audit_and_reconcile_repairs_orphans_without_
             tags: vec![],
             priority: Some(TaskPriority::P2),
             initial_locked_fields: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -7591,6 +7619,7 @@ async fn draft_dispatch_consistency_audit_and_reconcile_repairs_orphans_without_
             tags: vec![],
             priority: Some(TaskPriority::P2),
             initial_locked_fields: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -9076,4 +9105,182 @@ async fn causal_runtime_seq_centralized_fsm_and_pre_checkpoint_completion_atomic
         .unwrap();
     assert_eq!(ws_handover.runtime_seq, 0);
     assert_eq!(ws_handover.current_epoch, ws2_bound.current_epoch + 1);
+}
+
+#[tokio::test]
+async fn draft_creation_workspace_binding_and_ingest_token_direct_dispatch() {
+    use taskflow_proto::{
+        CreateDraftIngestTokenRequest, DraftDispatchMode, DraftDomain, DraftKind,
+        DraftMatchCandidate, DraftSource, DraftTriageMode, DraftTriageStatus,
+        PatchDraftIngestTokenRequest, TaskPriority,
+    };
+    use taskflow_storage::{CreateDraftRecord, DraftTriageUpdate};
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+
+    // 1. Creating a draft with matched_workspace_id locks it by default against L2 overwrite.
+    let locked_draft = repo
+        .create_draft(CreateDraftRecord {
+            raw_content: "#WS-DIRECT check lock".into(),
+            source: DraftSource::WebQuick,
+            matched_workspace_id: Some("WS-DIRECT".into()),
+            match_confidence: Some(1.0),
+            match_reason: Some("提交指定工作区".into()),
+            match_candidates: vec![DraftMatchCandidate {
+                workspace_id: "WS-DIRECT".into(),
+                workspace_name: "Direct WS".into(),
+                confidence: 1.0,
+                reason: "提交指定工作区".into(),
+            }],
+            matched_catalog_rev: Some(5),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        locked_draft.matched_workspace_id.as_deref(),
+        Some("WS-DIRECT")
+    );
+    assert_eq!(locked_draft.match_confidence, Some(1.0));
+    assert_eq!(locked_draft.matched_catalog_rev, 5);
+    assert!(
+        locked_draft
+            .user_locked_fields
+            .contains(&"matched_workspace_id".to_string())
+    );
+
+    let after_triage = repo
+        .apply_draft_triage_result(
+            &locked_draft.draft_id,
+            DraftTriageUpdate {
+                title: Some("Check Lock".into()),
+                organized_summary: Some("Summary".into()),
+                action_items: vec!["Step 1".into()],
+                domain: Some(DraftDomain::Work),
+                kind: Some(DraftKind::Todo),
+                tags: vec!["tag".into()],
+                priority: Some(TaskPriority::P2),
+                triage_status: DraftTriageStatus::Done,
+                triage_provider: DraftTriageMode::LlmApi,
+                triage_error: None,
+                matched_workspace_id: Some("WS-OTHER".into()),
+                match_confidence: Some(0.88),
+                match_reason: Some("LLM suggestion".into()),
+                match_candidates: vec![],
+                suggested_dispatch_mode: Some(DraftDispatchMode::WorkTask),
+                matched_catalog_rev: Some(6),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        after_triage.matched_workspace_id.as_deref(),
+        Some("WS-DIRECT"),
+        "LLM triage must not overwrite locked matched_workspace_id"
+    );
+    assert_eq!(
+        after_triage
+            .match_candidates
+            .first()
+            .map(|c| c.workspace_id.as_str()),
+        Some("WS-DIRECT"),
+        "locked matched_workspace_id candidate must stay first when incoming candidates are empty"
+    );
+
+    let after_other_cand = repo
+        .apply_draft_triage_result(
+            &locked_draft.draft_id,
+            DraftTriageUpdate {
+                title: Some("Check Lock 2".into()),
+                organized_summary: Some("Summary 2".into()),
+                action_items: vec!["Step 1".into()],
+                domain: Some(DraftDomain::Work),
+                kind: Some(DraftKind::Todo),
+                tags: vec!["tag".into()],
+                priority: Some(TaskPriority::P2),
+                triage_status: DraftTriageStatus::Done,
+                triage_provider: DraftTriageMode::LlmApi,
+                triage_error: None,
+                matched_workspace_id: Some("WS-OTHER".into()),
+                match_confidence: Some(0.99),
+                match_reason: Some("LLM override attempt".into()),
+                match_candidates: vec![DraftMatchCandidate {
+                    workspace_id: "WS-OTHER".into(),
+                    workspace_name: "Other WS".into(),
+                    confidence: 0.99,
+                    reason: "LLM override attempt".into(),
+                }],
+                suggested_dispatch_mode: Some(DraftDispatchMode::WorkTask),
+                matched_catalog_rev: Some(6),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        after_other_cand.matched_workspace_id.as_deref(),
+        Some("WS-DIRECT")
+    );
+    assert_eq!(after_other_cand.match_candidates.len(), 2);
+    assert_eq!(
+        after_other_cand.match_candidates[0].workspace_id,
+        "WS-DIRECT"
+    );
+    assert_eq!(
+        after_other_cand.match_candidates[1].workspace_id,
+        "WS-OTHER"
+    );
+
+    // 2. Explicit empty initial_locked_fields leaves matched_workspace_id unlocked.
+    let unlocked_draft = repo
+        .create_draft(CreateDraftRecord {
+            raw_content: "unlocked initial ws".into(),
+            source: DraftSource::Webhook,
+            matched_workspace_id: Some("WS-CAND".into()),
+            match_confidence: Some(0.6),
+            initial_locked_fields: Some(vec![]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        !unlocked_draft
+            .user_locked_fields
+            .contains(&"matched_workspace_id".to_string())
+    );
+
+    // 3. Ingest token allow_direct_dispatch defaults to false and toggles cleanly.
+    let tok = repo
+        .create_draft_ingest_token(CreateDraftIngestTokenRequest {
+            name: "Restricted Hook".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!tok.token.allow_direct_dispatch);
+    let verified = repo
+        .verify_draft_ingest_token(&tok.plaintext_token)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!verified.allow_direct_dispatch);
+
+    let patched = repo
+        .patch_draft_ingest_token(
+            &tok.token.token_id,
+            PatchDraftIngestTokenRequest {
+                allow_direct_dispatch: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(patched.allow_direct_dispatch);
+    let listed = repo.list_draft_ingest_tokens().await.unwrap();
+    assert!(
+        listed
+            .iter()
+            .any(|t| t.token_id == tok.token.token_id && t.allow_direct_dispatch)
+    );
 }

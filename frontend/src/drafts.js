@@ -187,6 +187,8 @@ export function initDraftsModule(ctx) {
     webhookExampleTab: 'curl-json',
     qcFiles: [],
     qcSubmitting: false,
+    qcDispatchTouched: false,
+    qcMentionState: null,
     previewUrls: [],
     wsFilterSig: '',
     searchTimer: null,
@@ -869,12 +871,13 @@ export function initDraftsModule(ctx) {
           `;
         } else {
           const conf = d.match_confidence != null ? `${Math.round(d.match_confidence * 100)}%` : '';
+          const wsLocked = (d.user_locked_fields || []).includes('matched_workspace_id');
           footerHtml = `
             <div class="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-2">
               <div class="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
                 ${
                   matchedWs
-                    ? `<span class="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 font-semibold">推荐：${esc(matchedWs.name)} ${conf ? `(${conf})` : ''}</span>
+                    ? `<span class="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 font-semibold">${wsLocked ? '📌 已锁定' : '推荐'}：${esc(matchedWs.name)} ${conf ? `(${conf})` : ''}</span>
                        <span class="px-1.5 py-0.5 rounded border border-slate-200 bg-white text-[10px] font-mono">${esc(matchedWs.status)}</span>
                        <span class="text-slate-600 truncate">${esc(d.match_reason || '')}</span>`
                     : `<span class="px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-600">无匹配工作区</span>
@@ -1002,31 +1005,615 @@ export function initDraftsModule(ctx) {
       .join('');
   }
 
+  function renderQcWorkspaceSelector(preserveVal) {
+    const sel = document.getElementById('qc-workspace-sel');
+    if (!sel) return;
+    const prev = preserveVal !== undefined ? preserveVal : sel.value || '';
+    const wsList = allWorkspaces();
+    sel.innerHTML =
+      `<option value="">自动匹配（后台整理推荐）</option>` +
+      wsList
+        .map(w => `<option value="${esc(w.workspace_id)}">${esc(w.name)} (${esc(w.workspace_id)}) [${esc(w.status)}]</option>`)
+        .join('');
+    if (prev && wsList.some(w => w.workspace_id === prev)) {
+      sel.value = prev;
+    } else {
+      sel.value = '';
+    }
+  }
+
+  function resolveQcWorkspaceQuery(query, explicitSyntax, wsList) {
+    const q = String(query || '').trim();
+    if (!q) return { kind: 'ignored' };
+    const ql = q.toLowerCase();
+
+    const evalMatches = (list, conf, tier) => {
+      if (list.length === 1) {
+        return { kind: 'unique', workspace: list[0], confidence: conf, tier };
+      }
+      if (list.length >= 2) {
+        return {
+          kind: 'ambiguous',
+          candidates: [...list].sort((a, b) => a.workspace_id.localeCompare(b.workspace_id)),
+        };
+      }
+      return null;
+    };
+
+    const t1 = wsList.filter(w => String(w.workspace_id || '').toLowerCase() === ql);
+    let r = evalMatches(t1, 1.0, 'ID 精确匹配');
+    if (r) return r;
+
+    const t2 = wsList.filter(
+      w =>
+        String(w.name || '').trim().toLowerCase() === ql ||
+        String(w.work_dir || '').trim().toLowerCase() === ql
+    );
+    r = evalMatches(t2, 0.99, '名称精确匹配');
+    if (r) return r;
+
+    const t3 = wsList.filter(w =>
+      (w.routing_keywords || []).some(kw => String(kw || '').trim().toLowerCase() === ql)
+    );
+    r = evalMatches(t3, 0.97, '路由关键词精确匹配');
+    if (r) return r;
+
+    if (q.length >= 6) {
+      const t4a = wsList.filter(w => {
+        const wsIdL = String(w.workspace_id || '').toLowerCase();
+        const parts = wsIdL.split('-');
+        const suffix = parts[parts.length - 1] || '';
+        return wsIdL.startsWith(ql) || suffix === ql;
+      });
+      r = evalMatches(t4a, 0.96, 'ID 前缀/短后缀匹配');
+      if (r) return r;
+    }
+
+    if (q.length >= 2) {
+      const t4b = wsList.filter(w => {
+        const wsIdL = String(w.workspace_id || '').toLowerCase();
+        const nameL = String(w.name || '').trim().toLowerCase();
+        const wdL = String(w.work_dir || '').trim().toLowerCase();
+        return (
+          nameL.includes(ql) ||
+          (wdL && wdL !== wsIdL && wdL.includes(ql)) ||
+          (w.routing_keywords || []).some(kw => String(kw || '').trim().toLowerCase().includes(ql))
+        );
+      });
+      r = evalMatches(t4b, 0.95, '名称/关键词匹配');
+      if (r) return r;
+    }
+
+    if (explicitSyntax || (ql.startsWith('ws-') && ql.length > 3)) {
+      return { kind: 'unmatched' };
+    }
+    return { kind: 'ignored' };
+  }
+
+  function parseQcDirectives(rawText, wsList) {
+    const raw = String(rawText || '');
+    const refs = [];
+    let cmdDirect = false;
+    let cmdMode = null;
+    let explicitDomain = null;
+    let explicitPriority = null;
+    const encMap = { '"': '"', '“': '”', '[': ']', '【': '】' };
+
+    let i = 0;
+    let prev = '';
+    while (i < raw.length) {
+      if (raw.startsWith('```', i)) {
+        const endFence = raw.indexOf('```', i + 3);
+        if (endFence === -1) break;
+        i = endFence + 3;
+        prev = '`';
+        continue;
+      }
+      const ch = raw[i];
+      if (ch === '`') {
+        const endInline = raw.indexOf('`', i + 1);
+        if (endInline !== -1 && !raw.slice(i + 1, endInline).includes('\n')) {
+          i = endInline + 1;
+          prev = '`';
+          continue;
+        }
+        i += 1;
+        prev = '`';
+        continue;
+      }
+      const atBoundary = i === 0 || /[\s(\[（【]/.test(prev);
+      if (!atBoundary || (ch !== '@' && ch !== '#' && ch !== '!' && ch !== '+')) {
+        prev = ch;
+        i += 1;
+        continue;
+      }
+      const after = i + 1;
+      if (after >= raw.length) break;
+      if (ch === '#' && (/\s/.test(raw[after]) || raw[after] === '#')) {
+        prev = '#';
+        i = after;
+        continue;
+      }
+
+      if ((ch === '@' || ch === '#') && encMap[raw[after]]) {
+        const closer = encMap[raw[after]];
+        let scan = after + 1;
+        let closePos = -1;
+        while (scan < raw.length) {
+          const c = raw[scan];
+          if (c === '\n' || c === '\r') break;
+          if (c === closer) {
+            closePos = scan;
+            break;
+          }
+          scan += 1;
+        }
+        if (closePos !== -1) {
+          const afterClose = closePos + 1;
+          const hasBang = raw[afterClose] === '!' || raw[afterClose] === '！';
+          const tokenEnd = hasBang ? afterClose + 1 : afterClose;
+          const nextCh = raw[tokenEnd] || '';
+          if (!nextCh || /[\s,，;；.。:：)\]）】?!！？]/.test(nextCh)) {
+            const q = raw.slice(after + 1, closePos).trim();
+            if (q) {
+              const res = resolveQcWorkspaceQuery(q, true, wsList);
+              refs.push({
+                rawToken: raw.slice(i, tokenEnd),
+                prefix: ch,
+                query: q,
+                trailingBang: hasBang,
+                resolution: res,
+              });
+              prev = raw[tokenEnd - 1] || '';
+              i = tokenEnd;
+              continue;
+            }
+          }
+        }
+      }
+
+      let end = after;
+      while (end < raw.length && !/[\s,，;；。:：)\]）】]/.test(raw[end])) {
+        end += 1;
+      }
+      while (end > after && /[.?？]/.test(raw[end - 1])) {
+        end -= 1;
+      }
+      if (end <= after) {
+        prev = ch;
+        i = after;
+        continue;
+      }
+      const body = raw.slice(after, end);
+      if (ch === '!') {
+        const lower = body.toLowerCase();
+        if (/^p[0-3]$/.test(lower)) {
+          explicitPriority = lower.toUpperCase();
+        } else if (['run', 'exec', 'dispatch', '执行', '立即执行'].includes(lower)) {
+          cmdDirect = true;
+        } else if (lower === 'acp') {
+          cmdDirect = true;
+          cmdMode = 'ACP_TURN';
+        }
+        prev = raw[end - 1] || '';
+        i = end;
+        continue;
+      }
+      if (ch === '+') {
+        prev = raw[end - 1] || '';
+        i = end;
+        continue;
+      }
+      const trailingBang = body.endsWith('!') || body.endsWith('！');
+      const queryRaw = trailingBang ? body.slice(0, -1) : body;
+      if (!queryRaw) {
+        prev = raw[end - 1] || '';
+        i = end;
+        continue;
+      }
+      const qLow = queryRaw.toLowerCase();
+      if (ch === '@' && ['工作', 'work', '生活', 'life', '个人', 'personal'].includes(qLow)) {
+        explicitDomain = qLow === '工作' || qLow === 'work' ? '工作' : qLow === '生活' || qLow === 'life' ? '生活' : '个人';
+        if (trailingBang) cmdDirect = true;
+        prev = raw[end - 1] || '';
+        i = end;
+        continue;
+      }
+      const res = resolveQcWorkspaceQuery(
+        queryRaw,
+        trailingBang || (qLow.startsWith('ws-') && qLow.length > 3),
+        wsList
+      );
+      refs.push({
+        rawToken: raw.slice(i, end),
+        prefix: ch,
+        query: queryRaw,
+        trailingBang,
+        resolution: res,
+      });
+      prev = raw[end - 1] || '';
+      i = end;
+    }
+
+    const uniqueMap = new Map();
+    const conflictCandMap = new Map();
+    let hasAtUnique = false;
+    let hasHashBangUnique = false;
+    let hasAmbiguity = false;
+    let hasExplicitUnmatched = false;
+    const unmatchedTokens = [];
+    const notices = [];
+
+    for (const ref of refs) {
+      if (ref.resolution.kind === 'unique') {
+        const ws = ref.resolution.workspace;
+        uniqueMap.set(ws.workspace_id, ws);
+        conflictCandMap.set(ws.workspace_id, ws);
+        if (ref.prefix === '@') hasAtUnique = true;
+        if (ref.prefix === '#' && ref.trailingBang) hasHashBangUnique = true;
+      } else if (ref.resolution.kind === 'ambiguous') {
+        hasAmbiguity = true;
+        for (const c of ref.resolution.candidates) conflictCandMap.set(c.workspace_id, c);
+        notices.push(
+          `「${ref.rawToken}」同时匹配多个工作区：${ref.resolution.candidates.map(c => `${c.name} (${c.workspace_id})`).join('、')}`
+        );
+      } else if (ref.resolution.kind === 'unmatched') {
+        hasExplicitUnmatched = true;
+        unmatchedTokens.push(ref.rawToken);
+      }
+    }
+
+    const hasConflict = uniqueMap.size > 1;
+    if (hasConflict) {
+      notices.unshift(
+        `正文中包含多个不同工作区前导符：${Array.from(uniqueMap.values()).map(w => `${w.name} (${w.workspace_id})`).join('、')}`
+      );
+    }
+    if (hasExplicitUnmatched) {
+      notices.push(`未匹配到工作区前导符：${unmatchedTokens.join('、')}`);
+    }
+
+    const resolvedWorkspace =
+      !hasConflict && !hasAmbiguity && uniqueMap.size === 1
+        ? Array.from(uniqueMap.values())[0]
+        : null;
+    const prefixDirectExecute =
+      Boolean(resolvedWorkspace && !hasExplicitUnmatched && (hasAtUnique || hasHashBangUnique || cmdDirect));
+
+    return {
+      resolvedWorkspace,
+      prefixDirectExecute,
+      cmdDirect,
+      cmdMode: cmdMode || 'WORK_TASK',
+      explicitDomain,
+      explicitPriority,
+      hasConflict,
+      hasAmbiguity,
+      hasExplicitUnmatched,
+      conflictCandidates: Array.from(conflictCandMap.values()),
+      notices,
+    };
+  }
+
+  function formatQcMentionToken(prefix, ws, wsList) {
+    const cleanName = String(ws.name || '').trim();
+    const dup =
+      wsList.filter(x => String(x.name || '').trim().toLowerCase() === cleanName.toLowerCase()).length > 1;
+    const isReservedDomain =
+      prefix === '@' && ['工作', 'work', '生活', 'life', '个人', 'personal'].includes(cleanName.toLowerCase());
+    if (dup || !cleanName || /["\r\n]/.test(cleanName) || isReservedDomain) {
+      return `${prefix}${ws.workspace_id} `;
+    }
+    if (/[\s,，;；.。:：(\[（【)\]）】?!！？“”]/.test(cleanName)) {
+      return `${prefix}"${cleanName}" `;
+    }
+    return `${prefix}${cleanName} `;
+  }
+
+  function closeQcMentionPopup() {
+    ds.qcMentionState = null;
+    const pop = document.getElementById('qc-mention-popup');
+    if (pop) {
+      pop.classList.add('hidden');
+      pop.innerHTML = '';
+    }
+  }
+
+  function renderQcMentionPopup() {
+    const pop = document.getElementById('qc-mention-popup');
+    const st = ds.qcMentionState;
+    if (!pop || !st || !st.items.length) {
+      closeQcMentionPopup();
+      return;
+    }
+    pop.innerHTML = st.items
+      .map((item, idx) => {
+        const active = idx === st.activeIdx;
+        return `
+          <button type="button" data-qc-mention-idx="${idx}" class="w-full px-3 py-2 text-left flex items-center justify-between gap-2 ${active ? 'bg-indigo-50 text-indigo-900' : 'hover:bg-slate-50 text-slate-800'}">
+            <div class="min-w-0">
+              <div class="font-semibold truncate">${esc(item.label)}</div>
+              ${item.sub ? `<div class="text-[10px] text-slate-500 truncate">${esc(item.sub)}</div>` : ''}
+            </div>
+            <span class="px-1.5 py-0.5 rounded border text-[10px] font-semibold shrink-0 ${item.badgeCls || 'border-slate-200 bg-slate-100 text-slate-600'}">${esc(item.badge)}</span>
+          </button>
+        `;
+      })
+      .join('');
+    pop.classList.remove('hidden');
+  }
+
+  function updateQcMentionPopup() {
+    const inp = document.getElementById('qc-content');
+    if (!inp) return;
+    const caret = typeof inp.selectionStart === 'number' ? inp.selectionStart : inp.value.length;
+    const before = inp.value.slice(0, caret);
+    const m = before.match(/(?:^|[\s(\[（【])([@#])([^\s@"#()\[\]（）【】,:;，；。：]*)$/);
+    if (!m) {
+      closeQcMentionPopup();
+      return;
+    }
+    const prefix = m[1];
+    const query = (m[2] || '').toLowerCase();
+    const sigilPos = before.length - m[2].length - 1;
+    if (prefix === '#' && sigilPos > 0 && before[sigilPos - 1] === '#') {
+      closeQcMentionPopup();
+      return;
+    }
+
+    const wsList = allWorkspaces();
+    const matchedWs = wsList
+      .filter(w => {
+        if (!query) return true;
+        return (
+          String(w.workspace_id || '').toLowerCase().includes(query) ||
+          String(w.name || '').toLowerCase().includes(query) ||
+          String(w.work_dir || '').toLowerCase().includes(query) ||
+          (w.routing_keywords || []).some(kw => String(kw || '').toLowerCase().includes(query))
+        );
+      })
+      .slice(0, 7)
+      .map(w => ({
+        kind: 'ws',
+        insertText: formatQcMentionToken(prefix, w, wsList),
+        label: w.name,
+        sub: `${w.workspace_id}${w.routing_keywords?.length ? ` · 关键词: ${w.routing_keywords.slice(0, 3).join(', ')}` : ''}`,
+        badge: prefix === '@' ? `@ 直接执行 [${w.status}]` : `# 仅锁定 [${w.status}]`,
+        badgeCls:
+          prefix === '@'
+            ? 'border-indigo-200 bg-indigo-50 text-indigo-700'
+            : 'border-slate-200 bg-slate-100 text-slate-700',
+      }));
+
+    const items = [...matchedWs];
+    if (prefix === '@') {
+      const domains = [
+        { token: '@工作 ', label: '@工作', sub: '分类为 WORK 领域（不指定工作区）' },
+        { token: '@生活 ', label: '@生活', sub: '分类为 LIFE 领域（生活备忘）' },
+        { token: '@个人 ', label: '@个人', sub: '分类为 PERSONAL 领域' },
+      ];
+      for (const dom of domains) {
+        if (!query || dom.label.slice(1).includes(query)) {
+          items.push({
+            kind: 'domain',
+            insertText: dom.token,
+            label: dom.label,
+            sub: dom.sub,
+            badge: '领域标签',
+            badgeCls: 'border-emerald-200 bg-emerald-50 text-emerald-700',
+          });
+        }
+      }
+    }
+
+    if (!items.length) {
+      closeQcMentionPopup();
+      return;
+    }
+    ds.qcMentionState = {
+      prefix,
+      startIdx: sigilPos,
+      endIdx: caret,
+      items: items.slice(0, 8),
+      activeIdx: 0,
+    };
+    renderQcMentionPopup();
+  }
+
+  function applyQcMentionItem(idx) {
+    const inp = document.getElementById('qc-content');
+    const st = ds.qcMentionState;
+    if (!inp || !st || !st.items[idx]) return;
+    const tok = st.items[idx].insertText;
+    const before = inp.value.slice(0, st.startIdx);
+    const after = inp.value.slice(st.endIdx);
+    const needTrimLeadingSpace = after.startsWith(' ');
+    const nextVal = before + tok + (needTrimLeadingSpace ? after.slice(1) : after);
+    inp.value = nextVal;
+    const nextCaret = before.length + tok.length;
+    inp.focus();
+    inp.setSelectionRange(nextCaret, nextCaret);
+    closeQcMentionPopup();
+    saveQcDraftText(nextVal);
+    setQcError('');
+    updateQcDirectivePreview();
+  }
+
+  function insertQcTokenAtCursor(tok, triggerMention) {
+    const inp = document.getElementById('qc-content');
+    if (!inp) return;
+    const start = typeof inp.selectionStart === 'number' ? inp.selectionStart : inp.value.length;
+    const end = typeof inp.selectionEnd === 'number' ? inp.selectionEnd : inp.value.length;
+    const before = inp.value.slice(0, start);
+    const after = inp.value.slice(end);
+    const prev = before.slice(-1);
+    const prefixSpace = before.length > 0 && !/[\s(\[（【]/.test(prev) ? ' ' : '';
+    const inserted = prefixSpace + tok;
+    inp.value = before + inserted + after;
+    const nextCaret = before.length + inserted.length;
+    inp.focus();
+    inp.setSelectionRange(nextCaret, nextCaret);
+    saveQcDraftText(inp.value);
+    setQcError('');
+    updateQcDirectivePreview();
+    if (triggerMention) updateQcMentionPopup();
+  }
+
+  function updateQcDirectivePreview() {
+    const inp = document.getElementById('qc-content');
+    const wsSel = document.getElementById('qc-workspace-sel');
+    const chk = document.getElementById('qc-dispatch-now');
+    const prevBox = document.getElementById('qc-directive-preview');
+    const submitBtn = document.getElementById('qc-submit-btn');
+    if (!inp || !prevBox) return;
+
+    const wsList = allWorkspaces();
+    const parsed = parseQcDirectives(inp.value || '', wsList);
+    const selWsId = wsSel?.value || '';
+    const selWs = selWsId ? wsList.find(w => w.workspace_id === selWsId) || null : null;
+
+    const prefixConflictsWithSel = Boolean(
+      selWs &&
+        ((parsed.resolvedWorkspace && parsed.resolvedWorkspace.workspace_id !== selWs.workspace_id) ||
+          parsed.hasConflict ||
+          parsed.hasAmbiguity ||
+          parsed.hasExplicitUnmatched)
+    );
+    const nativeDirect = selWs
+      ? !prefixConflictsWithSel && (parsed.prefixDirectExecute || parsed.cmdDirect)
+      : parsed.prefixDirectExecute;
+
+    if (chk && !ds.qcDispatchTouched) {
+      chk.checked = nativeDirect;
+    }
+
+    const effectiveDirect = chk
+      ? ds.qcDispatchTouched
+        ? Boolean(chk.checked)
+        : nativeDirect
+      : nativeDirect;
+    const targetWs = selWs || parsed.resolvedWorkspace || null;
+
+    const chips = [];
+    let boxCls = 'px-3 py-2 rounded-xl border text-[11px] flex flex-wrap items-center gap-2 ';
+
+    if (selWs && prefixConflictsWithSel) {
+      boxCls += 'border-amber-200 bg-amber-50 text-amber-900';
+      if (effectiveDirect) {
+        const modeTxt = parsed.cmdMode === 'ACP_TURN' ? 'ACP 主会话执行' : 'WorkTask 立即执行';
+        chips.push(
+          `<span class="px-1.5 py-0.5 rounded bg-indigo-600 text-white font-semibold">⚡ 直接执行 (${modeTxt})</span>`
+        );
+      }
+      chips.push(`<b>已按下拉选定「${esc(selWs.name)}」</b>`);
+      if (parsed.resolvedWorkspace && parsed.resolvedWorkspace.workspace_id !== selWs.workspace_id) {
+        chips.push(`<span>将忽略正文前导符指向的「${esc(parsed.resolvedWorkspace.name)}」</span>`);
+      } else if (parsed.notices.length) {
+        chips.push(`<span>${esc(parsed.notices[0])}</span>`);
+      }
+    } else if (!selWs && (parsed.hasConflict || parsed.hasAmbiguity || parsed.hasExplicitUnmatched)) {
+      boxCls += 'border-amber-200 bg-amber-50 text-amber-900';
+      chips.push(`<span>⚠ ${esc(parsed.notices.join('；'))}（提交将安全回退收件箱待确认）</span>`);
+    } else if (!selWs && parsed.cmdDirect && !parsed.resolvedWorkspace) {
+      boxCls += 'border-amber-200 bg-amber-50 text-amber-900';
+      chips.push('<span>⚠ 检测到 !执行 指令但未指定目标工作区，请从上方下拉选择或输入 @工作区 / #工作区</span>');
+    } else if (targetWs && effectiveDirect) {
+      boxCls += 'border-indigo-200 bg-indigo-50 text-indigo-900';
+      const modeTxt = parsed.cmdMode === 'ACP_TURN' ? 'ACP 主会话执行' : 'WorkTask 立即执行';
+      chips.push(
+        `<span class="px-1.5 py-0.5 rounded bg-indigo-600 text-white font-semibold">⚡ 直接执行 (${modeTxt})</span>`
+      );
+      chips.push(`<span>目标工作区：<b>${esc(targetWs.name)}</b> (<code class="badge-mono">${esc(targetWs.workspace_id)}</code>)</span>`);
+    } else if (targetWs) {
+      boxCls += 'border-slate-200 bg-slate-50 text-slate-700';
+      chips.push(`<span class="px-1.5 py-0.5 rounded bg-slate-800 text-white font-semibold">📌 锁定归属</span>`);
+      chips.push(`<span>目标工作区：<b>${esc(targetWs.name)}</b> (<code class="badge-mono">${esc(targetWs.workspace_id)}</code>) · 提交后入收件箱待确认</span>`);
+      if (ds.qcDispatchTouched && nativeDirect && !chk?.checked) {
+        chips.push('<span class="text-amber-700">（已手动取消直接执行）</span>');
+      }
+    }
+
+    if (parsed.explicitDomain) {
+      chips.push(`<span class="px-1.5 py-0.5 rounded bg-white border border-slate-200">领域：${esc(parsed.explicitDomain)}</span>`);
+    }
+    if (parsed.explicitPriority) {
+      chips.push(`<span class="px-1.5 py-0.5 rounded bg-white border border-slate-200">优先级：${esc(parsed.explicitPriority)}</span>`);
+    }
+
+    if (chips.length) {
+      prevBox.className = boxCls;
+      prevBox.innerHTML = chips.join('');
+    } else {
+      prevBox.className = 'hidden';
+      prevBox.innerHTML = '';
+    }
+
+    if (submitBtn && !ds.qcSubmitting) {
+      if (targetWs && effectiveDirect) {
+        submitBtn.textContent = '提交并直接分派执行 (Ctrl+Enter)';
+        submitBtn.className = 'px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold';
+      } else {
+        submitBtn.textContent = '保存并后台整理 (Ctrl+Enter)';
+        submitBtn.className = 'px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold';
+      }
+    }
+  }
+
   function openQuickCapture() {
     updateBadges();
     setQcError('');
+    ds.qcDispatchTouched = false;
+    closeQcMentionPopup();
+    renderQcWorkspaceSelector('');
+    const chk = document.getElementById('qc-dispatch-now');
+    if (chk) chk.checked = false;
     const inp = document.getElementById('qc-content');
     if (inp && !inp.value.trim()) {
       const saved = loadQcDraftText();
       if (saved) inp.value = saved;
     }
+    updateQcDirectivePreview();
     openModal('quick-capture-modal');
     setTimeout(() => document.getElementById('qc-content')?.focus(), 40);
   }
 
   async function submitQuickCapture() {
     if (ds.qcSubmitting) return;
+    closeQcMentionPopup();
     const txt = (document.getElementById('qc-content')?.value || '').trim();
     if (!txt && ds.qcFiles.length === 0) {
       setQcError('请先填写草案正文或添加至少一个附件');
       return;
     }
+    const wsId = document.getElementById('qc-workspace-sel')?.value || '';
+    const chk = document.getElementById('qc-dispatch-now');
+    const dispatchOverride = ds.qcDispatchTouched ? Boolean(chk?.checked) : undefined;
+    const parsed = parseQcDirectives(txt, allWorkspaces());
+    if (dispatchOverride === true && !wsId && !parsed.resolvedWorkspace) {
+      setQcError(
+        parsed.notices[0] ||
+          '已勾选「提交后立即分派执行」，请先选择归属工作区或输入无歧义的 @工作区 / #工作区 标记'
+      );
+      return;
+    }
+
     setQcError('');
     ds.qcSubmitting = true;
+    const prefixConflictsWithSel = Boolean(
+      wsId &&
+        ((parsed.resolvedWorkspace && parsed.resolvedWorkspace.workspace_id !== wsId) ||
+          parsed.hasConflict ||
+          parsed.hasAmbiguity ||
+          parsed.hasExplicitUnmatched)
+    );
+    const nativeDirect = wsId
+      ? !prefixConflictsWithSel && (parsed.prefixDirectExecute || parsed.cmdDirect)
+      : parsed.prefixDirectExecute;
+    const willDirect = dispatchOverride === true || (!ds.qcDispatchTouched && nativeDirect);
     const btn = document.getElementById('qc-submit-btn');
     if (btn) {
       btn.disabled = true;
-      btn.textContent = '提交保存中...';
+      btn.textContent = willDirect ? '提交并分派中...' : '提交保存中...';
     }
     try {
       let created = null;
@@ -1036,34 +1623,60 @@ export function initDraftsModule(ctx) {
         fd.append('source', 'WEB_QUICK');
         fd.append('auto_triage', 'true');
         fd.append('async_triage', 'true');
+        if (wsId) fd.append('workspace_id', wsId);
+        if (typeof dispatchOverride === 'boolean') {
+          fd.append('dispatch_immediately', dispatchOverride ? 'true' : 'false');
+        }
         ds.qcFiles.forEach(file => fd.append('files', file, file.name));
         created = await api.createDraftMultipart(fd);
       } else {
-        created = await api.createDraftJson({
+        const payload = {
           raw_content: txt,
           source: 'WEB_QUICK',
           auto_triage: true,
           async_triage: true,
-        });
+        };
+        if (wsId) payload.workspace_id = wsId;
+        if (typeof dispatchOverride === 'boolean') {
+          payload.dispatch_immediately = dispatchOverride;
+        }
+        created = await api.createDraftJson(payload);
       }
       ds.qcFiles = [];
+      ds.qcDispatchTouched = false;
       renderQcAttachments();
       const inp = document.getElementById('qc-content');
       if (inp) inp.value = '';
+      const wsSel = document.getElementById('qc-workspace-sel');
+      if (wsSel) wsSel.value = '';
+      if (chk) chk.checked = false;
       saveQcDraftText('');
       setQcError('');
+      updateQcDirectivePreview();
       closeModal('quick-capture-modal');
-      toast(`已保存 ${created.draft_id}，正在后台自动整理…`);
+      if (created.status === 'DISPATCHED') {
+        toast(
+          `已直接分派 ${created.draft_id} 到工作区 ${created.dispatched_workspace_id || ''}${created.submit_notice ? `（${created.submit_notice}）` : ''}`,
+          Boolean(created.submit_notice)
+        );
+      } else if (created.submit_notice) {
+        toast(`已保存 ${created.draft_id}：${created.submit_notice}`, true);
+      } else if (created.matched_workspace_id && (created.user_locked_fields || []).includes('matched_workspace_id')) {
+        toast(`已保存 ${created.draft_id} 并锁定工作区 ${created.matched_workspace_id}，正在后台整理…`);
+      } else {
+        toast(`已保存 ${created.draft_id}，正在后台自动整理…`);
+      }
       await loadDraftsView();
+      if (created.status === 'DISPATCHED' && typeof refreshData === 'function') {
+        await refreshData();
+      }
     } catch (err) {
       setQcError(`保存失败：${err.message}（正文与附件已保留，可直接修改或点击重试）`);
       toast(`保存草案失败: ${err.message}`, true);
     } finally {
       ds.qcSubmitting = false;
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = '保存并后台整理 (Ctrl+Enter)';
-      }
+      if (btn) btn.disabled = false;
+      updateQcDirectivePreview();
     }
   }
 
@@ -1395,8 +2008,12 @@ export function initDraftsModule(ctx) {
     const matchBlock = `
       <div class="p-3 rounded-xl border border-slate-200 space-y-2">
         <div class="font-bold text-slate-800">Workspace 推荐匹配</div>
-        <div class="text-slate-600">
-          ${matchedWs ? `当前选定：<b class="text-indigo-700">${esc(matchedWs.name)}</b> — ${esc(d.match_reason || '')}` : '当前未匹配工作区'}
+        <div class="text-slate-600 flex flex-wrap items-center gap-1.5">
+          ${
+            matchedWs
+              ? `${locked.has('matched_workspace_id') ? '<span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px] font-semibold">📌 已锁定</span>' : ''}<span>当前选定：<b class="text-indigo-700">${esc(matchedWs.name)}</b> — ${esc(d.match_reason || '')}</span>`
+              : '当前未匹配工作区'
+          }
         </div>
         ${
           (d.match_candidates || []).length && !isMetaReadOnly
@@ -2583,9 +3200,9 @@ export function initDraftsModule(ctx) {
     const baseUrl = window?.location?.origin || 'http://127.0.0.1:8080';
     const sampleTok = ds.latestPlaintextToken || '<INGEST_TOKEN>';
     const snippets = {
-      'curl-json': `curl -X POST ${baseUrl}/api/v1/ingest/drafts \\\n  -H "Authorization: Bearer ${sampleTok}" \\\n  -H "Idempotency-Key: shortcut-$(date +%s)" \\\n  -H "Content-Type: application/json" \\\n  -d '{"content":"@工作 !P1 随手上报待排查问题","attachments":[]}'`,
-      'curl-multi': `curl -X POST ${baseUrl}/api/v1/ingest/drafts \\\n  -H "Authorization: Bearer ${sampleTok}" \\\n  -F "content=线上报错截图见附件" \\\n  -F "files=@/tmp/error.png"`,
-      ios: `iOS 快捷指令步骤：\n1. 请求输入文本或接收分享菜单截图\n2. 如含图片 -> Base64 编码\n3. 获取 URL 内容：POST ${baseUrl}/api/v1/ingest/drafts\n4. Header：Authorization: Bearer ${sampleTok} 与 Idempotency-Key: <UUID>\n5. JSON 体：{"content": 文本, "attachments": [...] }`,
+      'curl-json': `curl -X POST ${baseUrl}/api/v1/ingest/drafts \\\n  -H "Authorization: Bearer ${sampleTok}" \\\n  -H "Idempotency-Key: shortcut-$(date +%s)" \\\n  -H "Content-Type: application/json" \\\n  -d '{"content":"@WS-20261208-30A0A3 !P1 随手上报待排查问题","workspace_id":null,"attachments":[]}'`,
+      'curl-multi': `curl -X POST ${baseUrl}/api/v1/ingest/drafts \\\n  -H "Authorization: Bearer ${sampleTok}" \\\n  -F "content=#WS-20261208-30A0A3 线上报错截图见附件" \\\n  -F "files=@/tmp/error.png"`,
+      ios: `iOS 快捷指令步骤：\n1. 请求输入文本或接收分享菜单截图\n2. 如含图片 -> Base64 编码\n3. 获取 URL 内容：POST ${baseUrl}/api/v1/ingest/drafts\n4. Header：Authorization: Bearer ${sampleTok} 与 Idempotency-Key: <UUID>\n5. JSON 体：{"content": 文本（可用 @工作区 / #工作区）, "workspace_id": 可选固定ID, "attachments": [...] }`,
     };
 
     body.innerHTML = `
@@ -2615,8 +3232,12 @@ export function initDraftsModule(ctx) {
             <option value="PERSONAL">PERSONAL (个人)</option>
           </select>
         </div>
-        <div class="flex gap-2">
-          <input id="wh-tok-hint" placeholder="默认工作区线索（可选，如 计费）" class="flex-1 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
+        <div class="flex flex-wrap items-center gap-2">
+          <input id="wh-tok-hint" placeholder="默认工作区线索（可选，如 计费）" class="flex-1 min-w-[160px] px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
+          <label class="inline-flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer shrink-0">
+            <input id="wh-tok-direct-dispatch" type="checkbox" class="rounded border-slate-300" />
+            <span>允许 @ / ! 直接执行</span>
+          </label>
           <button type="submit" class="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">+ 创建令牌</button>
         </div>
       </form>
@@ -2629,10 +3250,19 @@ export function initDraftsModule(ctx) {
                 .map(
                   tk => `<div class="p-2.5 rounded-xl border border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <div class="font-semibold text-slate-800">${esc(tk.name)} <code class="badge-mono px-1.5 py-0.5 rounded bg-slate-100 text-[10px]">${esc(tk.masked_prefix)}</code></div>
+                      <div class="font-semibold text-slate-800 flex flex-wrap items-center gap-1.5">
+                        <span>${esc(tk.name)}</span>
+                        <code class="badge-mono px-1.5 py-0.5 rounded bg-slate-100 text-[10px]">${esc(tk.masked_prefix)}</code>
+                        ${
+                          tk.allow_direct_dispatch
+                            ? '<span class="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px] font-semibold">允许直接执行</span>'
+                            : '<span class="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-500 text-[10px]">仅入收件箱</span>'
+                        }
+                      </div>
                       <div class="text-[10.5px] text-slate-500">来源: ${esc(tk.default_source)} · 默认领域: ${esc(tk.default_domain || '自动')}${tk.default_workspace_hint ? ` · 线索: ${esc(tk.default_workspace_hint)}` : ''}</div>
                     </div>
                     <div class="flex gap-1.5 items-center">
+                      <button type="button" data-wh-act="toggle-direct" data-tok-id="${esc(tk.token_id)}" data-allow="${Boolean(tk.allow_direct_dispatch)}" class="px-2 py-1 rounded border ${tk.allow_direct_dispatch ? 'border-indigo-200 bg-indigo-50 text-indigo-700' : 'border-slate-200 bg-white text-slate-600'}">${tk.allow_direct_dispatch ? '直接执行:开' : '直接执行:关'}</button>
                       <button type="button" data-wh-act="toggle" data-tok-id="${esc(tk.token_id)}" data-enabled="${tk.enabled}" class="px-2 py-1 rounded border ${tk.enabled ? 'border-emerald-200 bg-emerald-50 text-emerald-700' : 'border-slate-200 bg-slate-100 text-slate-500'}">${tk.enabled ? '已启用' : '已停用'}</button>
                       <button type="button" data-wh-act="rotate" data-tok-id="${esc(tk.token_id)}" class="px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50">轮换</button>
                       <button type="button" data-wh-act="delete" data-tok-id="${esc(tk.token_id)}" class="px-2 py-1 rounded border border-rose-200 bg-rose-50 text-rose-700">吊销</button>
@@ -2734,6 +3364,29 @@ export function initDraftsModule(ctx) {
   document.getElementById('qc-content')?.addEventListener('input', e => {
     saveQcDraftText(e.target.value);
     setQcError('');
+    updateQcDirectivePreview();
+    updateQcMentionPopup();
+  });
+  document.getElementById('qc-content')?.addEventListener('click', () => {
+    updateQcMentionPopup();
+  });
+  document.getElementById('qc-content')?.addEventListener('blur', () => {
+    setTimeout(closeQcMentionPopup, 120);
+  });
+  document.getElementById('qc-workspace-sel')?.addEventListener('change', () => {
+    setQcError('');
+    updateQcDirectivePreview();
+  });
+  document.getElementById('qc-dispatch-now')?.addEventListener('change', () => {
+    ds.qcDispatchTouched = true;
+    setQcError('');
+    updateQcDirectivePreview();
+  });
+  document.getElementById('qc-mention-popup')?.addEventListener('mousedown', e => {
+    const item = e.target.closest('[data-qc-mention-idx]');
+    if (!item) return;
+    e.preventDefault();
+    applyQcMentionItem(Number(item.dataset.qcMentionIdx));
   });
   document.getElementById('draft-reroute-confirm-btn')?.addEventListener('click', confirmRerouteDraft);
   document.getElementById('draft-batch-merge-btn')?.addEventListener('click', openMergeModal);
@@ -2792,12 +3445,12 @@ export function initDraftsModule(ctx) {
 
   document.querySelectorAll('.qc-chip').forEach(btn => {
     btn.addEventListener('click', () => {
-      const inp = document.getElementById('qc-content');
-      if (!inp) return;
-      inp.value = `${inp.value ? `${inp.value} ` : ''}${btn.dataset.token || ''}`;
-      saveQcDraftText(inp.value);
-      setQcError('');
-      inp.focus();
+      insertQcTokenAtCursor(btn.dataset.token || '', false);
+    });
+  });
+  document.querySelectorAll('[data-mention-trigger]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      insertQcTokenAtCursor(btn.dataset.mentionTrigger || '@', true);
     });
   });
 
@@ -2845,9 +3498,37 @@ export function initDraftsModule(ctx) {
   });
 
   document.getElementById('qc-content')?.addEventListener('keydown', e => {
+    if (e.isComposing || e.keyCode === 229) return;
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       e.preventDefault();
+      closeQcMentionPopup();
       submitQuickCapture();
+      return;
+    }
+    const st = ds.qcMentionState;
+    if (st && st.items.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        st.activeIdx = (st.activeIdx + 1) % st.items.length;
+        renderQcMentionPopup();
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        st.activeIdx = (st.activeIdx - 1 + st.items.length) % st.items.length;
+        renderQcMentionPopup();
+        return;
+      }
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        applyQcMentionItem(st.activeIdx);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeQcMentionPopup();
+        return;
+      }
     }
   });
 
@@ -3187,6 +3868,10 @@ export function initDraftsModule(ctx) {
       try {
         if (act === 'toggle') {
           await api.patchDraftIngestToken(tid, { enabled: whAct.dataset.enabled !== 'true' });
+        } else if (act === 'toggle-direct') {
+          await api.patchDraftIngestToken(tid, {
+            allow_direct_dispatch: whAct.dataset.allow !== 'true',
+          });
         } else if (act === 'rotate') {
           const resp = await api.rotateDraftIngestToken(tid);
           ds.latestPlaintextToken = resp.plaintext_token;
@@ -3393,6 +4078,7 @@ export function initDraftsModule(ctx) {
           default_source: document.getElementById('wh-tok-source')?.value || 'WEBHOOK',
           default_domain: document.getElementById('wh-tok-domain')?.value || null,
           default_workspace_hint: document.getElementById('wh-tok-hint')?.value?.trim() || null,
+          allow_direct_dispatch: Boolean(document.getElementById('wh-tok-direct-dispatch')?.checked),
         });
         ds.latestPlaintextToken = resp.plaintext_token;
         await openWebhookDrawer();

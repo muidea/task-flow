@@ -809,6 +809,7 @@ async fn e2e_webhook_ingest_idempotency_auth_isolation_and_llm_triage() {
             default_kind: Some(DraftKind::Todo),
             default_tags: Some(vec!["mobile".into()]),
             default_workspace_hint: None,
+            allow_direct_dispatch: None,
         })
         .send()
         .await
@@ -862,6 +863,7 @@ async fn e2e_webhook_ingest_idempotency_auth_isolation_and_llm_triage() {
                 mime_type: "image/png".into(),
                 content_base64: BASE64.encode(&png),
             }],
+            ..Default::default()
         })
         .send()
         .await
@@ -3705,6 +3707,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             priority: Some(TaskPriority::P1),
             auto_triage: Some(false),
             async_triage: Some(false),
+            ..Default::default()
         })
         .send()
         .await
@@ -3964,6 +3967,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             priority: Some(TaskPriority::P1),
             auto_triage: Some(false),
             async_triage: Some(false),
+            ..Default::default()
         })
         .send()
         .await
@@ -4112,6 +4116,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             priority: Some(TaskPriority::P2),
             auto_triage: Some(false),
             async_triage: Some(false),
+            ..Default::default()
         })
         .send()
         .await
@@ -4300,6 +4305,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             priority: Some(TaskPriority::P1),
             auto_triage: Some(false),
             async_triage: Some(false),
+            ..Default::default()
         })
         .send()
         .await
@@ -4450,6 +4456,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             priority: Some(TaskPriority::P2),
             auto_triage: Some(false),
             async_triage: Some(false),
+            ..Default::default()
         })
         .send()
         .await
@@ -5170,6 +5177,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             priority: Some(TaskPriority::P1),
             auto_triage: Some(false),
             async_triage: Some(false),
+            ..Default::default()
         })
         .send()
         .await
@@ -5642,6 +5650,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             priority: Some(TaskPriority::P2),
             auto_triage: Some(false),
             async_triage: Some(false),
+            ..Default::default()
         })
         .send()
         .await
@@ -5740,6 +5749,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             priority: Some(TaskPriority::P2),
             auto_triage: Some(false),
             async_triage: Some(false),
+            ..Default::default()
         })
         .send()
         .await
@@ -5910,6 +5920,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             priority: Some(TaskPriority::P2),
             auto_triage: Some(false),
             async_triage: Some(false),
+            ..Default::default()
         })
         .send()
         .await
@@ -8018,6 +8029,887 @@ async fn e2e_task_complete_auto_archives_process_data_store_on_mainline_branch()
         "archived-ok"
     );
 
+    shutdown_app(agent_h).await;
+    shutdown_app(ctrl_h).await;
+}
+
+#[tokio::test]
+async fn e2e_draft_submit_workspace_binding_and_prefix_direct_dispatch() {
+    use taskflow_proto::{DraftStatus, PatchDraftIngestTokenRequest, TaskItemStatus, Workspace};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ctrl_root = tmp.path().join("control");
+    let node_ws = tmp.path().join("node-ws");
+    let node_scratch = tmp.path().join("node-scratch");
+    let mock_script = tmp.path().join("mock_agy_acp.py");
+
+    let script_code = r#"#!/usr/bin/env python3
+import sys, json
+
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+sid_counter = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method == "session/new":
+        sid_counter += 1
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "sessionId": f"mock-sid-{sid_counter}",
+                "configOptions": []
+            }
+        })
+    elif method == "session/load":
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/set_config_option":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"configOptions": []}})
+    elif method == "session/set_model":
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "已完成草案要求，验证通过"}
+                }
+            }
+        })
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+    elif rid is not None:
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+"#;
+    std::fs::write(&mock_script, script_code).unwrap();
+
+    let profiles_toml = format!(
+        r#"
+[[modules.session-supervisor.config.agent_profiles]]
+id = "agy"
+name = "Mock AGY ACP"
+command = "python3"
+args = ["-u", "{}"]
+default_permission_mode = "AUTO_IN_WORKSPACE"
+"#,
+        toml_path(&mock_script)
+    );
+
+    let adm = "adm-draft-prefix";
+    let cls = "cls-draft-prefix";
+    let (ctrl_h, ctrl_url) =
+        start_control_with_scheduler(&ctrl_root, Some(adm), Some(cls), true).await;
+    let (agent_h, _) = start_agent(
+        "node-draft-prefix",
+        &node_ws,
+        &node_scratch,
+        &ctrl_url,
+        Some(cls),
+        &profiles_toml,
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_for_node(&client, &ctrl_url, adm, "node-draft-prefix").await;
+
+    // 1. Create 3 workspaces (two share `magicPlatform` substring for ambiguity testing).
+    let mk_workspace = |name: &str, kws: Vec<&str>| CreateWorkspaceRequest {
+        workspace_id: None,
+        name: name.into(),
+        owner_group: "core".into(),
+        common_goal: format!("goal for {name}"),
+        retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+        git_source: GitRepoSource::BuiltinManaged {
+            base_ref: "main".into(),
+        },
+        default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+        allow_auto_plan_mutation: false,
+        priority: TaskPriority::P2,
+        required_slots: 1,
+        disk_quota_mb: 512,
+        affinity_tags: vec![],
+        routing_keywords: kws.into_iter().map(String::from).collect(),
+        assigned_node_id: None,
+        work_dir: None,
+        seed_files: vec![],
+        process_data_store: None,
+        resource_bindings: vec![],
+        default_acp_model: None,
+        default_acp_thought_level: None,
+    };
+
+    let ws_a: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&mk_workspace("taskflow 软件开发", vec!["taskflow"]))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_b: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&mk_workspace("重新部署magicPlatform平台", vec!["部署"]))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _ws_c: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&mk_workspace("magicPlatform模拟应用", vec!["模拟"]))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Bind ws_a to the online worker node so direct dispatch executes live.
+    let ord: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws_a.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-draft-prefix".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "tester".into(),
+            reason: "bind for direct draft exec".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord.order_id).await;
+
+    // 2. Configure mock LLM triage endpoint that intentionally guesses `ws_b` so we prove
+    // explicit `workspace_id` / `#ws` lock resists L2 overwrite.
+    let wrong_ws_id = ws_b.workspace_id.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = listener.local_addr().unwrap();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let guess = wrong_ws_id.clone();
+            async move {
+                let body = json!({
+                    "title": "LLM 建议标题",
+                    "summary": "LLM 归纳摘要",
+                    "action_items": ["执行检查"],
+                    "domain": "WORK",
+                    "kind": "TODO",
+                    "tags": ["llm"],
+                    "priority": "P2",
+                    "matches": [{ "workspace_id": guess, "confidence": 0.99, "reason": "wrong guess" }],
+                    "suggested_dispatch_mode": "WORK_TASK"
+                });
+                Json(json!({
+                    "choices": [{ "message": { "content": body.to_string() } }]
+                }))
+            }
+        }),
+    );
+    let llm_srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    client
+        .post(format!("{ctrl_url}/api/v1/credentials"))
+        .bearer_auth(adm)
+        .json(&CreateCredentialRequest {
+            credential_id: Some("CRED-LLM-LOCK".into()),
+            name: "LLM Key".into(),
+            owner_group: "ai".into(),
+            tags: vec![],
+            description: String::new(),
+            payload: CredentialSecretPayload::ApiToken {
+                token: "sk-test-lock".into(),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: None,
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let mut extra_meta = BTreeMap::new();
+    extra_meta.insert("api_style".into(), "openai".into());
+    extra_meta.insert("model".into(), "gpt-4.1-mini".into());
+    client
+        .post(format!("{ctrl_url}/api/v1/resources"))
+        .bearer_auth(adm)
+        .json(&CreateSharedResourceRequest {
+            resource_id: Some("RES-LLM-LOCK".into()),
+            name: "LLM Endpoint".into(),
+            default_alias: "res_llm_lock".into(),
+            owner_group: "ai".into(),
+            tags: vec![],
+            description: String::new(),
+            spec: SharedResourceSpec::Endpoint {
+                protocol: "https".into(),
+                endpoint_url: format!("http://{llm_addr}/v1/chat/completions"),
+                environment: Some("test".into()),
+                credential_slots: vec![ResourceCredentialSlot {
+                    role: "api_key".into(),
+                    credential_id: "CRED-LLM-LOCK".into(),
+                    note: String::new(),
+                }],
+                extra_meta,
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    client
+        .put(format!("{ctrl_url}/api/v1/drafts/triage-settings"))
+        .bearer_auth(adm)
+        .json(&UpdateDraftTriageSettingsRequest {
+            mode: DraftTriageMode::LlmApi,
+            llm_endpoint_resource_id: Some("RES-LLM-LOCK".into()),
+            llm_timeout_secs: Some(10),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // 3a. Invalid explicit workspace_id -> 400 ERR_INVALID_REQUEST
+    let bad_ws_resp = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "invalid ws test".into(),
+            workspace_id: Some("WS-NOT-EXIST".into()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ws_resp.status().as_u16(), 400);
+
+    // 3b. Explicit workspace_id locks matched_workspace_id against L2 LLM overwrite
+    let locked_explicit: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "校验显式指定工作区不被 LLM 覆写".into(),
+            workspace_id: Some(ws_a.workspace_id.clone()),
+            auto_triage: Some(true),
+            async_triage: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(locked_explicit.status, DraftStatus::Triaged);
+    assert_eq!(
+        locked_explicit.matched_workspace_id.as_deref(),
+        Some(ws_a.workspace_id.as_str())
+    );
+    assert!(
+        locked_explicit
+            .user_locked_fields
+            .contains(&"matched_workspace_id".to_string())
+    );
+    assert_eq!(
+        locked_explicit.triage_provider,
+        Some(DraftTriageMode::LlmApi)
+    );
+    assert_eq!(
+        locked_explicit
+            .match_candidates
+            .first()
+            .map(|c| c.workspace_id.as_str()),
+        Some(ws_a.workspace_id.as_str())
+    );
+
+    // 3c. Quoted `#` workspace name with space binds & locks without auto-executing
+    let hash_quoted: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: r#"#"taskflow 软件开发" 仅锁定等待人工确认"#.into(),
+            auto_triage: Some(true),
+            async_triage: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hash_quoted.status, DraftStatus::Triaged);
+    assert_eq!(
+        hash_quoted.matched_workspace_id.as_deref(),
+        Some(ws_a.workspace_id.as_str())
+    );
+    assert!(
+        hash_quoted
+            .user_locked_fields
+            .contains(&"matched_workspace_id".to_string())
+    );
+
+    // 3d. Ambiguity, conflict, and explicit unmatched -> safe fallback + strict_prefix 400
+    let amb_fallback: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "@magicPlatform 歧义检查".into(),
+            async_triage: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(amb_fallback.status, DraftStatus::Triaged);
+    assert!(amb_fallback.matched_workspace_id.is_none());
+    assert_eq!(amb_fallback.match_candidates.len(), 2);
+    assert!(amb_fallback.submit_notice.is_some());
+
+    let conf_fallback: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: format!("@{} #{} 多前导符冲突", ws_a.workspace_id, ws_b.workspace_id),
+            async_triage: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(conf_fallback.status, DraftStatus::Triaged);
+    assert!(conf_fallback.matched_workspace_id.is_none());
+    assert_eq!(conf_fallback.match_candidates.len(), 2);
+    assert!(conf_fallback.submit_notice.is_some());
+
+    let unmatched_fallback: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "@WS-NOTFOUND 未知前导符".into(),
+            async_triage: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unmatched_fallback.status, DraftStatus::Triaged);
+    assert!(unmatched_fallback.submit_notice.is_some());
+
+    for bad_text in [
+        "@magicPlatform strict".to_string(),
+        format!("@{} #{} strict", ws_a.workspace_id, ws_b.workspace_id),
+        "@WS-NOTFOUND strict".to_string(),
+    ] {
+        let strict_resp = client
+            .post(format!("{ctrl_url}/api/v1/drafts"))
+            .bearer_auth(adm)
+            .json(&CreateDraftRequest {
+                raw_content: bad_text,
+                strict_prefix: Some(true),
+                ..Default::default()
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(strict_resp.status().as_u16(), 400);
+    }
+
+    let missing_target_direct = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "no workspace target".into(),
+            dispatch_immediately: Some(true),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_target_direct.status().as_u16(), 400);
+
+    // 3e. Explicit workspace_id overrides conflicting prefix & suppresses prefix-only auto-exec
+    let override_conflict: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: format!("@{} 冲突前导符", ws_b.workspace_id),
+            workspace_id: Some(ws_a.workspace_id.clone()),
+            async_triage: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(override_conflict.status, DraftStatus::Triaged);
+    assert_eq!(
+        override_conflict.matched_workspace_id.as_deref(),
+        Some(ws_a.workspace_id.as_str())
+    );
+    assert_eq!(
+        override_conflict
+            .match_candidates
+            .first()
+            .map(|c| c.workspace_id.as_str()),
+        Some(ws_a.workspace_id.as_str())
+    );
+    assert!(
+        override_conflict
+            .action_items
+            .iter()
+            .all(|it| !it.contains(&ws_b.name))
+    );
+    assert!(override_conflict.submit_notice.is_some());
+
+    // Verify L1 triage action_item for locked workspace with conflicting prefix uses ws_a, not ws_b.
+    client
+        .put(format!("{ctrl_url}/api/v1/drafts/triage-settings"))
+        .bearer_auth(adm)
+        .json(&UpdateDraftTriageSettingsRequest {
+            mode: DraftTriageMode::RulesOnly,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let override_l1: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: format!("@{} 冲突前导符 L1 行动项检查", ws_b.workspace_id),
+            workspace_id: Some(ws_a.workspace_id.clone()),
+            async_triage: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        override_l1
+            .action_items
+            .first()
+            .is_some_and(|it| it.contains(&ws_a.name) && !it.contains(&ws_b.name)),
+        "L1 action items for locked override must point to ws_a: {:?}",
+        override_l1.action_items
+    );
+    client
+        .put(format!("{ctrl_url}/api/v1/drafts/triage-settings"))
+        .bearer_auth(adm)
+        .json(&UpdateDraftTriageSettingsRequest {
+            mode: DraftTriageMode::LlmApi,
+            llm_endpoint_resource_id: Some("RES-LLM-LOCK".into()),
+            llm_timeout_secs: Some(10),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // 3f. Generic `@ws` prose must not match `WS-*` IDs or raise strict_prefix ambiguity,
+    // and malformed multipart booleans/enums must fail with 400.
+    let ws_prose_resp: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "@ws 断线重连测试".into(),
+            strict_prefix: Some(true),
+            auto_triage: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ws_prose_resp.status, DraftStatus::Captured);
+    assert!(ws_prose_resp.matched_workspace_id.is_none());
+    assert!(ws_prose_resp.dispatched_item_id.is_none());
+    assert!(ws_prose_resp.submit_notice.is_none());
+
+    for (bad_field, bad_val) in [("dispatch_mode", "INVALID"), ("strict_prefix", "notabool")] {
+        let bad_b = "----TaskFlowBadMpBoundary";
+        let bad_body = format!(
+            "--{bad_b}\r\nContent-Disposition: form-data; name=\"raw_content\"\r\n\r\n测试非法 multipart 字段\r\n\
+             --{bad_b}\r\nContent-Disposition: form-data; name=\"{bad_field}\"\r\n\r\n{bad_val}\r\n--{bad_b}--\r\n"
+        );
+        let bad_mp_resp = client
+            .post(format!("{ctrl_url}/api/v1/drafts"))
+            .bearer_auth(adm)
+            .header(
+                "Content-Type",
+                format!("multipart/form-data; boundary={bad_b}"),
+            )
+            .body(bad_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_mp_resp.status().as_u16(), 400);
+    }
+
+    // 4a. `@<ws>` JSON direct dispatch -> WorkTask + TaskItem created & dispatched immediately
+    let at_direct: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "@taskflow !P1 直接分派执行任务 A".into(),
+            auto_triage: Some(true),
+            async_triage: Some(true),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(at_direct.status, DraftStatus::Dispatched);
+    assert_eq!(
+        at_direct.dispatched_workspace_id.as_deref(),
+        Some(ws_a.workspace_id.as_str())
+    );
+    assert!(at_direct.dispatched_task_id.is_some());
+    assert!(at_direct.dispatched_item_id.is_some());
+    assert!(at_direct.dispatched_commit_sha.is_some());
+
+    // 4b. `!执行 #<ws>` Multipart with PNG attachment -> direct dispatch + attachment handover + execution
+    let png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    let boundary = "----TaskFlowDirectBound1234";
+    let mut mp_body = Vec::new();
+    mp_body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"raw_content\"\r\n\r\n!执行 #{} 携带截图直接执行\r\n",
+            ws_a.workspace_id
+        )
+        .as_bytes(),
+    );
+    mp_body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"shot.png\"\r\nContent-Type: image/png\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    mp_body.extend_from_slice(&png);
+    mp_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let mp_direct: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .header(
+            "Content-Type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(mp_body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mp_direct.status, DraftStatus::Dispatched);
+    assert_eq!(
+        mp_direct.dispatched_workspace_id.as_deref(),
+        Some(ws_a.workspace_id.as_str())
+    );
+    assert_eq!(mp_direct.attachments.len(), 1);
+    assert_eq!(
+        mp_direct.attachments[0].handover_rel_path.as_deref(),
+        Some(format!("drafts/{}/shot.png", mp_direct.draft_id).as_str())
+    );
+
+    // 5. External `/api/v1/ingest/drafts`: restricted token (`allow_direct_dispatch=false`) vs enabled (`true`)
+    let tok_resp: CreateDraftIngestTokenResponse = client
+        .post(format!("{ctrl_url}/api/v1/drafts/ingest-tokens"))
+        .bearer_auth(adm)
+        .json(&CreateDraftIngestTokenRequest {
+            name: "Restricted Hook".into(),
+            default_source: Some(taskflow_proto::DraftSource::Webhook),
+            allow_direct_dispatch: None,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!tok_resp.token.allow_direct_dispatch);
+    let hook_bearer = tok_resp.plaintext_token.clone();
+
+    let ingest_restricted: IngestDraftResponse = client
+        .post(format!("{ctrl_url}/api/v1/ingest/drafts"))
+        .bearer_auth(&hook_bearer)
+        .header("Idempotency-Key", "hook-lock-1")
+        .json(&IngestDraftRequest {
+            content: format!("@{} 外部未授权直派仅锁定", ws_a.workspace_id),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ingest_restricted.draft.status, DraftStatus::Triaged);
+    assert_eq!(
+        ingest_restricted.draft.matched_workspace_id.as_deref(),
+        Some(ws_a.workspace_id.as_str())
+    );
+    assert!(
+        ingest_restricted
+            .draft
+            .submit_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("allow_direct_dispatch=false"))
+    );
+
+    // Enable `allow_direct_dispatch` on the token and verify direct dispatch + idempotency.
+    let patched_tok: taskflow_proto::DraftIngestTokenSummary = client
+        .patch(format!(
+            "{ctrl_url}/api/v1/drafts/ingest-tokens/{}",
+            tok_resp.token.token_id
+        ))
+        .bearer_auth(adm)
+        .json(&PatchDraftIngestTokenRequest {
+            allow_direct_dispatch: Some(true),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(patched_tok.allow_direct_dispatch);
+
+    let ingest_exec: IngestDraftResponse = client
+        .post(format!("{ctrl_url}/api/v1/ingest/drafts"))
+        .bearer_auth(&hook_bearer)
+        .header("Idempotency-Key", "hook-exec-1")
+        .json(&IngestDraftRequest {
+            content: format!("#{}! 外部授权直派执行", ws_a.workspace_id),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!ingest_exec.deduplicated);
+    assert_eq!(ingest_exec.draft.status, DraftStatus::Dispatched);
+    assert_eq!(
+        ingest_exec.draft.dispatched_workspace_id.as_deref(),
+        Some(ws_a.workspace_id.as_str())
+    );
+
+    let ingest_replay = client
+        .post(format!("{ctrl_url}/api/v1/ingest/drafts"))
+        .bearer_auth(&hook_bearer)
+        .header("Idempotency-Key", "hook-exec-1")
+        .json(&IngestDraftRequest {
+            content: format!("#{}! 外部授权直派执行", ws_a.workspace_id),
+            workspace_id: Some("WS-DELETED-LATER".into()),
+            strict_prefix: Some(true),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ingest_replay.status().as_u16(), 200);
+    let replay_body: IngestDraftResponse = ingest_replay.json().await.unwrap();
+    assert!(replay_body.deduplicated);
+    assert_eq!(replay_body.draft.draft_id, ingest_exec.draft.draft_id);
+    assert_eq!(
+        replay_body.draft.dispatched_item_id,
+        ingest_exec.draft.dispatched_item_id
+    );
+
+    // 5b. Multipart external ingest with PNG attachment + `#<ws>!` reloads attachments before L1 triage & direct dispatch.
+    let hook_mp_boundary = "----TaskFlowHookMpDirectBound99";
+    let mut hook_mp_body = Vec::new();
+    hook_mp_body.extend_from_slice(
+        format!(
+            "--{hook_mp_boundary}\r\nContent-Disposition: form-data; name=\"content\"\r\n\r\n#{}! 外部 Multipart 带附件直派\r\n",
+            ws_a.workspace_id
+        )
+        .as_bytes(),
+    );
+    hook_mp_body.extend_from_slice(
+        format!(
+            "--{hook_mp_boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"ingest_shot.png\"\r\nContent-Type: image/png\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    hook_mp_body.extend_from_slice(&png);
+    hook_mp_body.extend_from_slice(format!("\r\n--{hook_mp_boundary}--\r\n").as_bytes());
+
+    let ingest_mp: IngestDraftResponse = client
+        .post(format!("{ctrl_url}/api/v1/ingest/drafts"))
+        .bearer_auth(&hook_bearer)
+        .header("Idempotency-Key", "hook-mp-exec-1")
+        .header(
+            "Content-Type",
+            format!("multipart/form-data; boundary={hook_mp_boundary}"),
+        )
+        .body(hook_mp_body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!ingest_mp.deduplicated);
+    assert_eq!(ingest_mp.draft.status, DraftStatus::Dispatched);
+    assert!(ingest_mp.draft.tags.contains(&"含附件".to_string()));
+    assert!(
+        ingest_mp
+            .draft
+            .organized_summary
+            .as_deref()
+            .is_some_and(|s| s.contains("含 1 份附件"))
+    );
+    assert_eq!(ingest_mp.draft.attachments.len(), 1);
+    assert_eq!(
+        ingest_mp.draft.attachments[0].handover_rel_path.as_deref(),
+        Some(format!("drafts/{}/ingest_shot.png", ingest_mp.draft.draft_id).as_str())
+    );
+
+    // 6. Verify direct-dispatched items actually execute and complete on the worker node.
+    let item_ids = [
+        at_direct.dispatched_item_id.clone().unwrap(),
+        mp_direct.dispatched_item_id.clone().unwrap(),
+        ingest_exec.draft.dispatched_item_id.clone().unwrap(),
+        ingest_mp.draft.dispatched_item_id.clone().unwrap(),
+    ];
+    let exec_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let det: WorkspaceDetailResponse = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}",
+                ws_a.workspace_id
+            ))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let all_done = item_ids.iter().all(|iid| {
+            det.items
+                .iter()
+                .find(|it| &it.item_id == iid)
+                .is_some_and(|it| it.status == TaskItemStatus::Completed)
+        });
+        if all_done {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < exec_deadline,
+            "timed out waiting for direct-dispatched draft items to complete (ws_status={:?}, ws_err={:?}): {:?}",
+            det.workspace.status,
+            det.workspace.last_error,
+            det.items
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    llm_srv.abort();
     shutdown_app(agent_h).await;
     shutdown_app(ctrl_h).await;
 }

@@ -479,6 +479,8 @@ pub struct DraftEntry {
     pub main_review_summary: Option<String>,
     #[serde(default)]
     pub execution: Option<DraftExecutionSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submit_notice: Option<String>,
 
     #[serde(default)]
     pub attachments: Vec<DraftAttachment>,
@@ -611,11 +613,13 @@ pub struct DraftIngestTokenSummary {
     #[serde(default)]
     pub default_workspace_hint: Option<String>,
     #[serde(default)]
+    pub allow_direct_dispatch: bool,
+    #[serde(default)]
     pub last_used_at: Option<String>,
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CreateDraftIngestTokenRequest {
     pub name: String,
     #[serde(default)]
@@ -628,6 +632,8 @@ pub struct CreateDraftIngestTokenRequest {
     pub default_tags: Option<Vec<String>>,
     #[serde(default)]
     pub default_workspace_hint: Option<String>,
+    #[serde(default)]
+    pub allow_direct_dispatch: Option<bool>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -665,6 +671,8 @@ pub struct PatchDraftIngestTokenRequest {
     pub default_tags: Option<Vec<String>>,
     #[serde(default)]
     pub default_workspace_hint: Option<String>,
+    #[serde(default)]
+    pub allow_direct_dispatch: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -683,6 +691,18 @@ pub struct CreateDraftRequest {
     pub tags: Option<Vec<String>>,
     #[serde(default)]
     pub priority: Option<TaskPriority>,
+    #[serde(default, alias = "matched_workspace_id")]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub workspace_hint: Option<String>,
+    #[serde(default)]
+    pub dispatch_immediately: Option<bool>,
+    #[serde(default)]
+    pub dispatch_mode: Option<DraftDispatchMode>,
+    #[serde(default)]
+    pub dispatch_trigger_immediately: Option<bool>,
+    #[serde(default)]
+    pub strict_prefix: Option<bool>,
     #[serde(default)]
     pub auto_triage: Option<bool>,
     #[serde(default)]
@@ -1080,8 +1100,18 @@ pub struct IngestDraftRequest {
     pub kind: Option<DraftKind>,
     #[serde(default)]
     pub tags: Option<Vec<String>>,
+    #[serde(default, alias = "matched_workspace_id")]
+    pub workspace_id: Option<String>,
     #[serde(default)]
     pub workspace_hint: Option<String>,
+    #[serde(default)]
+    pub dispatch_immediately: Option<bool>,
+    #[serde(default)]
+    pub dispatch_mode: Option<DraftDispatchMode>,
+    #[serde(default)]
+    pub dispatch_trigger_immediately: Option<bool>,
+    #[serde(default)]
+    pub strict_prefix: Option<bool>,
     #[serde(default)]
     pub external_ref: Option<String>,
     #[serde(default)]
@@ -1111,6 +1141,10 @@ pub struct AgentTriageRequest {
     pub raw_content: String,
     pub attachment_hints: Vec<String>,
     pub workspace_catalog: Vec<AgentTriageWorkspaceDigest>,
+    #[serde(default)]
+    pub locked_workspace_id: Option<String>,
+    #[serde(default)]
+    pub workspace_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1270,6 +1304,7 @@ mod tests {
                 default_kind: None,
                 default_tags: vec![],
                 default_workspace_hint: None,
+                allow_direct_dispatch: false,
                 last_used_at: None,
                 created_at: "2026-01-01T00:00:00Z".into(),
             },

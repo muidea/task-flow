@@ -5,7 +5,9 @@ use crate::{
         execute_prepared_workspace_turn, notify_task_item_created_preferring,
         prepare_workspace_turn_preflight,
     },
-    draft_triage::{execute_draft_triage, run_l1_rules_triage, test_triage_settings},
+    draft_triage::{
+        execute_draft_triage, parse_draft_directives, run_l1_rules_triage, test_triage_settings,
+    },
     hosting_proxy::{HOSTING_PROXY_INPUT, ProxyInputMsg},
     messages::{
         TaskItemActionMsg, WorkspaceDispatchNextMsg, WorkspaceSchedulableEvent, decode_reply,
@@ -39,8 +41,8 @@ use taskflow_proto::{
     CreateWorkTaskRequest, DispatchDraftRequest, DispatchDraftResponse, DraftAttachment,
     DraftBatchAction, DraftCleanupPreviewResponse, DraftCleanupRequest, DraftCleanupResponse,
     DraftCleanupSettings, DraftDispatchAudit, DraftDispatchConsistencyReport, DraftDispatchMode,
-    DraftDomain, DraftEntry, DraftKind, DraftListQuery, DraftListResponse, DraftSource,
-    DraftStatus, DraftTriageSettings, ExecutionDriverMode, FollowupDraftRequest,
+    DraftDomain, DraftEntry, DraftKind, DraftListQuery, DraftListResponse, DraftMatchCandidate,
+    DraftSource, DraftStatus, DraftTriageSettings, ExecutionDriverMode, FollowupDraftRequest,
     FollowupDraftResponse, GitRepoSource, IngestDraftRequest, IngestDraftResponse,
     MergeDraftsRequest, NodeHealthStatus, PatchDraftIngestTokenRequest, PatchDraftRequest,
     PatchTaskItemRequest, RematchDraftsMode, RematchDraftsRequest, RematchDraftsResponse,
@@ -48,8 +50,8 @@ use taskflow_proto::{
     SubmitWorkspaceTurnRequest, SubsessionReclaimStatus, TaskFlowError, TaskFlowResult,
     TaskItemAction, TaskItemActionRequest, TaskItemStatus, TaskPriority,
     TestDraftTriageSettingsResponse, TriggerDraftResponse, UpdateDraftCleanupSettingsRequest,
-    UpdateDraftTriageSettingsRequest, UpdateRole, WorkspaceInputAck, WorkspaceInputCommand,
-    WorkspaceInputPayload, WorkspaceListQuery, WorkspaceStatus,
+    UpdateDraftTriageSettingsRequest, UpdateRole, Workspace, WorkspaceInputAck,
+    WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceListQuery, WorkspaceStatus,
     build_content_disposition_attachment, is_ephemeral_draft_session_key,
     sanitize_attachment_filename,
     topics::{CONTROL_ITEMS_ACTION, WORKSPACE_SCHEDULABLE},
@@ -951,6 +953,320 @@ async fn get_draft(
     Ok(Json(lease.get_draft(&draft_id).await?))
 }
 
+fn parse_opt_bool_field(field_name: &str, val: Option<&String>) -> TaskFlowResult<Option<bool>> {
+    let Some(raw) = val else {
+        return Ok(None);
+    };
+    let v = raw.trim().to_ascii_lowercase();
+    if v.is_empty() {
+        return Ok(None);
+    }
+    match v.as_str() {
+        "true" | "1" | "yes" => Ok(Some(true)),
+        "false" | "0" | "no" => Ok(Some(false)),
+        _ => Err(TaskFlowError::InvalidRequest(format!(
+            "invalid boolean value '{raw}' for field '{field_name}'"
+        ))),
+    }
+}
+
+fn parse_opt_dispatch_mode_field(
+    val: Option<&String>,
+) -> TaskFlowResult<Option<DraftDispatchMode>> {
+    let Some(raw) = val else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    DraftDispatchMode::parse(trimmed).map(Some).ok_or_else(|| {
+        TaskFlowError::InvalidRequest(format!("invalid dispatch_mode value '{trimmed}'"))
+    })
+}
+
+struct DraftSubmissionPlan {
+    workspaces: Vec<Workspace>,
+    catalog_rev: i64,
+    locked_ws: Option<(Workspace, f32, String)>,
+    initial_candidates: Vec<DraftMatchCandidate>,
+    initial_match_reason: Option<String>,
+    should_direct_dispatch: bool,
+    dispatch_mode: DraftDispatchMode,
+    trigger_immediately: bool,
+    notices: Vec<String>,
+}
+
+struct DraftSubmissionOptions<'a> {
+    raw_content: &'a str,
+    workspace_id: Option<&'a str>,
+    dispatch_immediately: Option<bool>,
+    dispatch_mode: Option<DraftDispatchMode>,
+    trigger_immediately: Option<bool>,
+    strict_prefix: Option<bool>,
+    token_allow_direct_dispatch: Option<bool>,
+}
+
+async fn resolve_draft_submission_plan(
+    lease: &TaskFlowRepo,
+    opts: DraftSubmissionOptions<'_>,
+) -> Result<DraftSubmissionPlan, AppHttpError> {
+    let DraftSubmissionOptions {
+        raw_content,
+        workspace_id: req_workspace_id,
+        dispatch_immediately: req_dispatch_immediately,
+        dispatch_mode: req_dispatch_mode,
+        trigger_immediately: req_trigger_immediately,
+        strict_prefix: req_strict_prefix,
+        token_allow_direct_dispatch,
+    } = opts;
+    if let Some(m) = req_dispatch_mode
+        && !matches!(m, DraftDispatchMode::WorkTask | DraftDispatchMode::AcpTurn)
+    {
+        return Err(TaskFlowError::InvalidRequest(
+            "dispatch_mode on draft submission only supports WORK_TASK or ACP_TURN".into(),
+        )
+        .into());
+    }
+
+    let workspaces = lease
+        .list_workspaces(&WorkspaceListQuery::default())
+        .await?;
+    let catalog_rev = lease.get_workspace_catalog_rev().await.unwrap_or(1);
+    let parsed = parse_draft_directives(raw_content, &workspaces);
+    let strict = req_strict_prefix.unwrap_or(false);
+
+    let dispatch_mode = req_dispatch_mode
+        .or(parsed.command_dispatch_mode)
+        .unwrap_or(DraftDispatchMode::WorkTask);
+    let trigger_immediately = req_trigger_immediately.unwrap_or(true);
+
+    let explicit_ws = match req_workspace_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ws_id) => {
+            let ws = lease.get_workspace(ws_id).await.map_err(|e| match e {
+                TaskFlowError::NotFound(_) => {
+                    TaskFlowError::InvalidRequest(format!("workspace '{ws_id}' not found"))
+                }
+                other => other,
+            })?;
+            Some(ws)
+        }
+        None => None,
+    };
+
+    let mut notices: Vec<String> = Vec::new();
+    let mut locked_ws: Option<(Workspace, f32, String)> = None;
+    let mut initial_candidates: Vec<DraftMatchCandidate> = Vec::new();
+    let mut initial_match_reason: Option<String> = None;
+    let mut should_direct_dispatch = false;
+
+    if let Some(ws) = explicit_ws {
+        let mut prefix_conflict_with_explicit = false;
+        if let Some((ref p_id, ref p_name, _, _)) = parsed.resolved_workspace
+            && p_id != &ws.workspace_id
+        {
+            prefix_conflict_with_explicit = true;
+            if strict {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "explicit workspace_id '{}' ({}) conflicts with text directive target '{}' ({p_id})",
+                    ws.workspace_id, ws.name, p_name
+                ))
+                .into());
+            }
+            notices.push(format!(
+                "已按显式指定工作区「{} ({})」绑定，已忽略正文前导符指向的「{} ({})」",
+                ws.name, ws.workspace_id, p_name, p_id
+            ));
+        }
+        if parsed.has_conflict || parsed.has_ambiguity || parsed.has_explicit_unmatched {
+            prefix_conflict_with_explicit = true;
+            if strict {
+                return Err(TaskFlowError::InvalidRequest(parsed.notices.join("；")).into());
+            }
+            notices.extend(parsed.notices.clone());
+        }
+
+        let prefix_direct = parsed.at_direct_execute
+            || parsed.hash_bang_direct_execute
+            || parsed.command_direct_execute;
+        should_direct_dispatch = if prefix_conflict_with_explicit {
+            req_dispatch_immediately == Some(true)
+        } else {
+            req_dispatch_immediately.unwrap_or(prefix_direct)
+        };
+
+        let reason = "提交显式指定目标工作区".to_string();
+        initial_candidates.push(DraftMatchCandidate {
+            workspace_id: ws.workspace_id.clone(),
+            workspace_name: ws.name.clone(),
+            confidence: 1.0,
+            reason: reason.clone(),
+        });
+        initial_match_reason = Some(reason.clone());
+        locked_ws = Some((ws, 1.0, reason));
+    } else if parsed.has_conflict || parsed.has_ambiguity {
+        for (ws_id, ws_name) in parsed.conflict_candidates.iter().take(3) {
+            initial_candidates.push(DraftMatchCandidate {
+                workspace_id: ws_id.clone(),
+                workspace_name: ws_name.clone(),
+                confidence: 0.75,
+                reason: "前导符存在冲突或歧义，请确认目标工作区".to_string(),
+            });
+        }
+        let msg = parsed.notices.join("；");
+        if strict || req_dispatch_immediately == Some(true) {
+            return Err(TaskFlowError::InvalidRequest(msg).into());
+        }
+        notices.extend(parsed.notices);
+        initial_match_reason = Some(msg);
+    } else if parsed.has_explicit_unmatched {
+        let msg = parsed.notices.join("；");
+        if strict {
+            return Err(TaskFlowError::InvalidRequest(msg).into());
+        }
+        if let Some((ref ws_id, _, conf, ref reason)) = parsed.resolved_workspace {
+            let ws = if let Some(found) = workspaces.iter().find(|w| w.workspace_id == *ws_id) {
+                found.clone()
+            } else {
+                lease.get_workspace(ws_id).await?
+            };
+            notices.extend(parsed.notices);
+            should_direct_dispatch = req_dispatch_immediately == Some(true);
+            initial_candidates.push(DraftMatchCandidate {
+                workspace_id: ws.workspace_id.clone(),
+                workspace_name: ws.name.clone(),
+                confidence: conf,
+                reason: reason.clone(),
+            });
+            initial_match_reason = Some(reason.clone());
+            locked_ws = Some((ws, conf, reason.clone()));
+        } else {
+            if req_dispatch_immediately == Some(true) {
+                return Err(TaskFlowError::InvalidRequest(format!("无法直接执行：{msg}")).into());
+            }
+            notices.extend(parsed.notices);
+            initial_match_reason = Some(msg);
+        }
+    } else if let Some((ref ws_id, _, conf, ref reason)) = parsed.resolved_workspace {
+        let ws = if let Some(found) = workspaces.iter().find(|w| w.workspace_id == *ws_id) {
+            found.clone()
+        } else {
+            lease.get_workspace(ws_id).await?
+        };
+        let prefix_direct = parsed.at_direct_execute
+            || parsed.hash_bang_direct_execute
+            || parsed.command_direct_execute;
+        should_direct_dispatch = req_dispatch_immediately.unwrap_or(prefix_direct);
+        initial_candidates.push(DraftMatchCandidate {
+            workspace_id: ws.workspace_id.clone(),
+            workspace_name: ws.name.clone(),
+            confidence: conf,
+            reason: reason.clone(),
+        });
+        initial_match_reason = Some(reason.clone());
+        locked_ws = Some((ws, conf, reason.clone()));
+    } else {
+        if req_dispatch_immediately == Some(true) {
+            return Err(TaskFlowError::InvalidRequest(
+                "dispatch_immediately=true requires workspace_id or an unambiguous @/# workspace directive".into(),
+            )
+            .into());
+        }
+        if parsed.command_direct_execute {
+            let msg = "检测到直接执行前导符，但未指定明确的目标工作区，已回退至收件箱自动整理"
+                .to_string();
+            if strict {
+                return Err(TaskFlowError::InvalidRequest(msg).into());
+            }
+            notices.push(msg);
+        }
+    }
+
+    if should_direct_dispatch && token_allow_direct_dispatch == Some(false) {
+        should_direct_dispatch = false;
+        notices.push(
+            "当前接入令牌未开启直接执行权限（allow_direct_dispatch=false），已锁定目标工作区并保存至草案收件箱等待确认"
+                .to_string(),
+        );
+    }
+
+    if strict
+        && should_direct_dispatch
+        && let Some((ref ws, _, _)) = locked_ws
+        && ws.status == WorkspaceStatus::Migrating
+    {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace '{}' is currently migrating; dispatch rejected",
+            ws.workspace_id
+        ))
+        .into());
+    }
+
+    Ok(DraftSubmissionPlan {
+        workspaces,
+        catalog_rev,
+        locked_ws,
+        initial_candidates,
+        initial_match_reason,
+        should_direct_dispatch,
+        dispatch_mode,
+        trigger_immediately,
+        notices,
+    })
+}
+
+async fn execute_direct_dispatch_with_fallback(
+    s: &HttpState,
+    lease: &TaskFlowRepo,
+    mut created: DraftEntry,
+    plan: &DraftSubmissionPlan,
+    workspace_hint: Option<&str>,
+    auto_triage: bool,
+    notices: &mut Vec<String>,
+) -> Result<DraftEntry, AppHttpError> {
+    let Some((ref target_ws, _, _)) = plan.locked_ws else {
+        return Ok(created);
+    };
+
+    if auto_triage {
+        let mut l1 = run_l1_rules_triage(&created, &plan.workspaces, workspace_hint);
+        l1.matched_catalog_rev = Some(plan.catalog_rev);
+        created = lease
+            .apply_draft_triage_result(&created.draft_id, l1, false)
+            .await?;
+    } else {
+        created = lease.mark_draft_triage_idle(&created.draft_id).await?;
+    }
+
+    let _dispatch_guard =
+        DispatchDraftGuard::acquire(s.dispatching_drafts.clone(), &created.draft_id).await?;
+    let dispatch_req = DispatchDraftRequest {
+        workspace_id: target_ws.workspace_id.clone(),
+        mode: plan.dispatch_mode,
+        existing_task_id: None,
+        task_name: None,
+        agent_profile: None,
+        session_target: None,
+        trigger_immediately: Some(plan.trigger_immediately),
+        handover_attachments: Some(true),
+    };
+    match dispatch_draft_inner(s, &created.draft_id, dispatch_req).await {
+        Ok(resp) => {
+            if let Some(warn) = resp.dispatch_warning {
+                notices.push(warn);
+            }
+            Ok(resp.draft)
+        }
+        Err(err) => {
+            notices.push(format!(
+                "已保存并锁定工作区「{} ({})」，但直接分派失败（已回退待确认）：{}",
+                target_ws.name, target_ws.workspace_id, err.0
+            ));
+            Ok(lease.get_draft(&created.draft_id).await.unwrap_or(created))
+        }
+    }
+}
+
 async fn create_draft(
     State(s): State<HttpState>,
     headers: HeaderMap,
@@ -962,10 +1278,26 @@ async fn create_draft(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/json");
 
-    let (record, files, auto_triage, async_triage, workspace_hint) = if ct
-        .to_ascii_lowercase()
-        .starts_with("multipart/form-data")
-    {
+    struct ParsedCreateInput {
+        raw_content: String,
+        source: DraftSource,
+        title: Option<String>,
+        domain: Option<DraftDomain>,
+        kind: Option<DraftKind>,
+        tags: Vec<String>,
+        priority: Option<TaskPriority>,
+        workspace_id: Option<String>,
+        workspace_hint: Option<String>,
+        dispatch_immediately: Option<bool>,
+        dispatch_mode: Option<DraftDispatchMode>,
+        dispatch_trigger_immediately: Option<bool>,
+        strict_prefix: Option<bool>,
+        auto_triage: bool,
+        async_triage: bool,
+        files: Vec<MultipartFilePart>,
+    }
+
+    let input = if ct.to_ascii_lowercase().starts_with("multipart/form-data") {
         let form = parse_multipart_form_data(ct, &body)?;
         let req_meta: CreateDraftRequest = if let Some(meta_raw) = form.fields.get("metadata") {
             serde_json::from_str(meta_raw)
@@ -1012,19 +1344,40 @@ async fn create_draft(
             .and_then(|src| DraftSource::parse(src))
             .or(req_meta.source)
             .unwrap_or(DraftSource::WebQuick);
-        let auto_triage = form
-            .fields
-            .get("auto_triage")
-            .map(|v| v.trim() != "false" && v.trim() != "0")
+        let auto_triage = parse_opt_bool_field("auto_triage", form.fields.get("auto_triage"))?
             .or(req_meta.auto_triage)
             .unwrap_or(true);
-        let async_triage = form
-            .fields
-            .get("async_triage")
-            .map(|v| v.trim() != "false" && v.trim() != "0")
+        let async_triage = parse_opt_bool_field("async_triage", form.fields.get("async_triage"))?
             .or(req_meta.async_triage)
             .unwrap_or(true);
-        let hint = form.fields.get("workspace_hint").cloned();
+        let workspace_id = form
+            .fields
+            .get("workspace_id")
+            .or_else(|| form.fields.get("matched_workspace_id"))
+            .cloned()
+            .filter(|v| !v.trim().is_empty())
+            .or(req_meta.workspace_id);
+        let workspace_hint = form
+            .fields
+            .get("workspace_hint")
+            .cloned()
+            .filter(|v| !v.trim().is_empty())
+            .or(req_meta.workspace_hint);
+        let dispatch_immediately = parse_opt_bool_field(
+            "dispatch_immediately",
+            form.fields.get("dispatch_immediately"),
+        )?
+        .or(req_meta.dispatch_immediately);
+        let dispatch_mode = parse_opt_dispatch_mode_field(form.fields.get("dispatch_mode"))?
+            .or(req_meta.dispatch_mode);
+        let dispatch_trigger_immediately = parse_opt_bool_field(
+            "dispatch_trigger_immediately",
+            form.fields.get("dispatch_trigger_immediately"),
+        )?
+        .or(req_meta.dispatch_trigger_immediately);
+        let strict_prefix =
+            parse_opt_bool_field("strict_prefix", form.fields.get("strict_prefix"))?
+                .or(req_meta.strict_prefix);
 
         if raw_content.trim().is_empty() && form.files.is_empty() {
             return Err(TaskFlowError::InvalidRequest(
@@ -1032,84 +1385,145 @@ async fn create_draft(
             )
             .into());
         }
-        let rec = CreateDraftRecord {
-            draft_id: None,
+        ParsedCreateInput {
             raw_content: if raw_content.trim().is_empty() {
                 "（附件记录）".to_string()
             } else {
                 raw_content
             },
             source,
-            source_token_id: None,
-            external_ref: None,
             title,
             domain,
             kind,
             tags,
             priority,
-            initial_locked_fields: None,
-        };
-        (rec, form.files, auto_triage, async_triage, hint)
+            workspace_id,
+            workspace_hint,
+            dispatch_immediately,
+            dispatch_mode,
+            dispatch_trigger_immediately,
+            strict_prefix,
+            auto_triage,
+            async_triage,
+            files: form.files,
+        }
     } else {
         let req: CreateDraftRequest = serde_json::from_slice(&body)
             .map_err(|e| TaskFlowError::InvalidRequest(format!("invalid JSON body: {e}")))?;
         if req.raw_content.trim().is_empty() {
             return Err(TaskFlowError::InvalidRequest("raw_content cannot be empty".into()).into());
         }
-        let rec = CreateDraftRecord {
-            draft_id: None,
+        ParsedCreateInput {
             raw_content: req.raw_content,
             source: req.source.unwrap_or(DraftSource::WebQuick),
-            source_token_id: None,
-            external_ref: None,
             title: req.title,
             domain: req.domain,
             kind: req.kind,
             tags: req.tags.unwrap_or_default(),
             priority: req.priority,
-            initial_locked_fields: None,
-        };
-        (
-            rec,
-            Vec::new(),
-            req.auto_triage.unwrap_or(true),
-            req.async_triage.unwrap_or(true),
-            None,
-        )
+            workspace_id: req.workspace_id,
+            workspace_hint: req.workspace_hint,
+            dispatch_immediately: req.dispatch_immediately,
+            dispatch_mode: req.dispatch_mode,
+            dispatch_trigger_immediately: req.dispatch_trigger_immediately,
+            strict_prefix: req.strict_prefix,
+            auto_triage: req.auto_triage.unwrap_or(true),
+            async_triage: req.async_triage.unwrap_or(true),
+            files: Vec::new(),
+        }
     };
 
-    validate_raw_content_bounds(&record.raw_content)?;
-    prevalidate_uploaded_attachments(0, 0, &files)?;
+    validate_raw_content_bounds(&input.raw_content)?;
+    prevalidate_uploaded_attachments(0, 0, &input.files)?;
 
     let lease = s
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    let mut created = lease.create_draft(record).await?;
-    if !files.is_empty() {
-        if let Err(err) = save_uploaded_attachments(&s, &created.draft_id, 0, 0, files).await {
+
+    let plan = resolve_draft_submission_plan(
+        &lease,
+        DraftSubmissionOptions {
+            raw_content: &input.raw_content,
+            workspace_id: input.workspace_id.as_deref(),
+            dispatch_immediately: input.dispatch_immediately,
+            dispatch_mode: input.dispatch_mode,
+            trigger_immediately: input.dispatch_trigger_immediately,
+            strict_prefix: input.strict_prefix,
+            token_allow_direct_dispatch: None,
+        },
+    )
+    .await?;
+
+    let rec = CreateDraftRecord {
+        draft_id: None,
+        raw_content: input.raw_content,
+        source: input.source,
+        source_token_id: None,
+        external_ref: None,
+        title: input.title,
+        domain: input.domain,
+        kind: input.kind,
+        tags: input.tags,
+        priority: input.priority,
+        matched_workspace_id: plan
+            .locked_ws
+            .as_ref()
+            .map(|(w, _, _)| w.workspace_id.clone()),
+        match_confidence: plan.locked_ws.as_ref().map(|(_, c, _)| *c),
+        match_reason: plan.initial_match_reason.clone(),
+        match_candidates: plan.initial_candidates.clone(),
+        matched_catalog_rev: if plan.locked_ws.is_some() || !plan.initial_candidates.is_empty() {
+            Some(plan.catalog_rev)
+        } else {
+            None
+        },
+        initial_locked_fields: None,
+    };
+
+    let mut created = lease.create_draft(rec).await?;
+    if !input.files.is_empty() {
+        if let Err(err) = save_uploaded_attachments(&s, &created.draft_id, 0, 0, input.files).await
+        {
             let _ = lease.delete_draft(&created.draft_id).await;
             return Err(err.into());
         }
         created = lease.get_draft(&created.draft_id).await?;
     }
-    if auto_triage {
-        if async_triage {
+
+    let mut notices = plan.notices.clone();
+    if plan.should_direct_dispatch && plan.locked_ws.is_some() {
+        created = execute_direct_dispatch_with_fallback(
+            &s,
+            &lease,
+            created,
+            &plan,
+            input.workspace_hint.as_deref(),
+            input.auto_triage,
+            &mut notices,
+        )
+        .await?;
+    } else if input.auto_triage {
+        if input.async_triage {
             s.triage_coord
-                .enqueue(created.draft_id.clone(), workspace_hint, false);
+                .enqueue(created.draft_id.clone(), input.workspace_hint, false);
         } else {
             created = execute_draft_triage(
                 &lease,
                 &s.int_http,
                 &s.cluster_token,
                 &created.draft_id,
-                workspace_hint.as_deref(),
+                input.workspace_hint.as_deref(),
                 false,
             )
             .await?;
         }
     } else {
         created = lease.mark_draft_triage_idle(&created.draft_id).await?;
+    }
+
+    if !notices.is_empty() {
+        created.submit_notice = Some(notices.join("；"));
     }
     Ok((StatusCode::CREATED, Json(created)))
 }
@@ -3943,6 +4357,32 @@ async fn ingest_external_draft(
         {
             req.workspace_hint = Some(hint.clone());
         }
+        if let Some(ws_id) = form
+            .fields
+            .get("workspace_id")
+            .or_else(|| form.fields.get("matched_workspace_id"))
+            .filter(|v| !v.trim().is_empty())
+        {
+            req.workspace_id = Some(ws_id.clone());
+        }
+        if let Some(v) = parse_opt_bool_field(
+            "dispatch_immediately",
+            form.fields.get("dispatch_immediately"),
+        )? {
+            req.dispatch_immediately = Some(v);
+        }
+        if let Some(m) = parse_opt_dispatch_mode_field(form.fields.get("dispatch_mode"))? {
+            req.dispatch_mode = Some(m);
+        }
+        if let Some(v) = parse_opt_bool_field(
+            "dispatch_trigger_immediately",
+            form.fields.get("dispatch_trigger_immediately"),
+        )? {
+            req.dispatch_trigger_immediately = Some(v);
+        }
+        if let Some(v) = parse_opt_bool_field("strict_prefix", form.fields.get("strict_prefix"))? {
+            req.strict_prefix = Some(v);
+        }
         if let Some(ext) = form
             .fields
             .get("external_ref")
@@ -3999,6 +4439,19 @@ async fn ingest_external_draft(
         .map(str::to_string)
         .or(header_idem);
 
+    // Check existing idempotent draft BEFORE validating/resolving live workspace directives so retries remain strictly idempotent even if workspaces changed.
+    if let Some(ref ext) = external_ref
+        && let Some(existing) = lease.find_draft_by_ingest_ref(&tok.token_id, ext).await?
+    {
+        return Ok((
+            StatusCode::OK,
+            Json(IngestDraftResponse {
+                draft: existing,
+                deduplicated: true,
+            }),
+        ));
+    }
+
     // Only lock explicit per-request overrides, leaving token defaults enrichable by auto-triage.
     let mut initial_locked = Vec::new();
     if req.title.as_deref().is_some_and(|s| !s.trim().is_empty()) {
@@ -4026,6 +4479,24 @@ async fn ingest_external_draft(
         .map(str::to_string)
         .or(tok.default_workspace_hint.clone());
 
+    let plan = resolve_draft_submission_plan(
+        &lease,
+        DraftSubmissionOptions {
+            raw_content: &final_raw_content,
+            workspace_id: req.workspace_id.as_deref(),
+            dispatch_immediately: req.dispatch_immediately,
+            dispatch_mode: req.dispatch_mode,
+            trigger_immediately: req.dispatch_trigger_immediately,
+            strict_prefix: req.strict_prefix,
+            token_allow_direct_dispatch: Some(tok.allow_direct_dispatch),
+        },
+    )
+    .await?;
+
+    if plan.locked_ws.is_some() {
+        initial_locked.push("matched_workspace_id".to_string());
+    }
+
     let (mut created, deduplicated) = lease
         .create_or_get_draft_by_ingest_ref(CreateDraftRecord {
             draft_id: None,
@@ -4038,6 +4509,19 @@ async fn ingest_external_draft(
             kind: req.kind.or(tok.default_kind),
             tags: merged_tags,
             priority: None,
+            matched_workspace_id: plan
+                .locked_ws
+                .as_ref()
+                .map(|(w, _, _)| w.workspace_id.clone()),
+            match_confidence: plan.locked_ws.as_ref().map(|(_, c, _)| *c),
+            match_reason: plan.initial_match_reason.clone(),
+            match_candidates: plan.initial_candidates.clone(),
+            matched_catalog_rev: if plan.locked_ws.is_some() || !plan.initial_candidates.is_empty()
+            {
+                Some(plan.catalog_rev)
+            } else {
+                None
+            },
             initial_locked_fields: Some(initial_locked),
         })
         .await?;
@@ -4052,21 +4536,40 @@ async fn ingest_external_draft(
         ));
     }
 
-    if !files.is_empty()
-        && let Err(err) = save_uploaded_attachments(&s, &created.draft_id, 0, 0, files).await
-    {
-        let _ = lease.delete_draft(&created.draft_id).await;
-        return Err(err.into());
+    if !files.is_empty() {
+        if let Err(err) = save_uploaded_attachments(&s, &created.draft_id, 0, 0, files).await {
+            let _ = lease.delete_draft(&created.draft_id).await;
+            return Err(err.into());
+        }
+        created = lease.get_draft(&created.draft_id).await?;
     }
-    created = execute_draft_triage(
-        &lease,
-        &s.int_http,
-        &s.cluster_token,
-        &created.draft_id,
-        workspace_hint.as_deref(),
-        false,
-    )
-    .await?;
+
+    let mut notices = plan.notices.clone();
+    if plan.should_direct_dispatch && plan.locked_ws.is_some() {
+        created = execute_direct_dispatch_with_fallback(
+            &s,
+            &lease,
+            created,
+            &plan,
+            workspace_hint.as_deref(),
+            true,
+            &mut notices,
+        )
+        .await?;
+    } else {
+        created = execute_draft_triage(
+            &lease,
+            &s.int_http,
+            &s.cluster_token,
+            &created.draft_id,
+            workspace_hint.as_deref(),
+            false,
+        )
+        .await?;
+    }
+    if !notices.is_empty() {
+        created.submit_notice = Some(notices.join("；"));
+    }
 
     Ok((
         StatusCode::CREATED,
