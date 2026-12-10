@@ -11,7 +11,7 @@ use crate::{
 use modorch::{prelude::*, *};
 use serde::Deserialize;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     num::NonZeroUsize,
     sync::{Arc, Mutex},
     time::Duration,
@@ -76,7 +76,7 @@ impl ModuleFactory for StateLedgerFactory {
             git_handle: None,
             tasks: None,
             deferred_dispatches: Arc::new(Mutex::new(HashMap::new())),
-            inflight_reclaims: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            inflight_reclaims: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             http: reqwest::Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(15))
@@ -92,7 +92,7 @@ pub struct StateLedgerModule {
     git_handle: Option<ServiceHandle<BuiltinGitService>>,
     tasks: Option<TaskScheduler>,
     deferred_dispatches: Arc<Mutex<HashMap<String, VecDeque<String>>>>,
-    inflight_reclaims: Arc<tokio::sync::Mutex<HashSet<String>>>,
+    inflight_reclaims: crate::subsession_lifecycle::WorkspaceReclaimLocks,
     http: reqwest::Client,
 }
 
@@ -213,7 +213,7 @@ struct StateLedgerHandler {
     git_handle: Option<ServiceHandle<BuiltinGitService>>,
     tasks: TaskScheduler,
     deferred_dispatches: DeferredDispatchMap,
-    inflight_reclaims: Arc<tokio::sync::Mutex<HashSet<String>>>,
+    inflight_reclaims: crate::subsession_lifecycle::WorkspaceReclaimLocks,
     http: reqwest::Client,
     config: StateLedgerConfig,
 }

@@ -238,6 +238,7 @@ impl Module for AutoSchedulerModule {
                                     include_idle_acp_sessions: false,
                                     sweep_legacy_closed: false,
                                     destroy_only: false,
+                                    wait_if_inflight: false,
                                 },
                                 MessageOptions {
                                     lane_key: Some(format!("reclaim:{ws_id}")),

@@ -117,6 +117,7 @@ pub struct WorkspaceReclaimSubsessionsMsg {
     pub include_idle_acp_sessions: bool,
     pub sweep_legacy_closed: bool,
     pub destroy_only: bool,
+    pub wait_if_inflight: bool,
 }
 
 #[derive(Debug, Clone)]

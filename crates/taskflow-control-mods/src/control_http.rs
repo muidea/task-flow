@@ -4087,6 +4087,7 @@ async fn post_reclaim_workspace_subsessions(
                 include_idle_acp_sessions: req.include_idle_acp_sessions.unwrap_or(false),
                 sweep_legacy_closed: req.sweep_legacy_closed.unwrap_or(false),
                 destroy_only: false,
+                wait_if_inflight: true,
             },
             MessageOptions {
                 lane_key: Some(format!("reclaim:{ws_id}")),

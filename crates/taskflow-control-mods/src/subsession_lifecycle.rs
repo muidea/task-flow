@@ -12,7 +12,7 @@ use taskflow_proto::{
     is_ephemeral_draft_session_key, sanitize_session_key,
 };
 use taskflow_storage::TaskFlowRepo;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use uuid::Uuid;
 
 use crate::builtin_git::{BuiltinGitService, WorkspaceFileOp};
@@ -22,38 +22,26 @@ use crate::state_ledger::{
     resolve_git_activation_source_async, sync_pending_workspace_resources_if_needed,
 };
 
-struct InflightReclaimGuard {
-    map: Arc<Mutex<HashSet<String>>>,
-    workspace_id: String,
-}
+pub(crate) type WorkspaceReclaimLocks = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
 
-impl Drop for InflightReclaimGuard {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.map.try_lock() {
-            guard.remove(&self.workspace_id);
-        } else {
-            let map = self.map.clone();
-            let ws_id = self.workspace_id.clone();
-            tokio::spawn(async move {
-                map.lock().await.remove(&ws_id);
-            });
-        }
-    }
-}
-
-async fn acquire_inflight_reclaim_guard(
-    map: &Arc<Mutex<HashSet<String>>>,
+async fn acquire_workspace_reclaim_lock(
+    locks: &WorkspaceReclaimLocks,
     workspace_id: &str,
-) -> Option<InflightReclaimGuard> {
-    let mut guard = map.lock().await;
-    if guard.contains(workspace_id) {
-        return None;
+    wait_if_inflight: bool,
+) -> Option<OwnedMutexGuard<()>> {
+    let ws_lock = {
+        let mut map = locks.lock().await;
+        map.entry(workspace_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    };
+    if wait_if_inflight {
+        tokio::time::timeout(std::time::Duration::from_secs(30), ws_lock.lock_owned())
+            .await
+            .ok()
+    } else {
+        ws_lock.try_lock_owned().ok()
     }
-    guard.insert(workspace_id.to_string());
-    Some(InflightReclaimGuard {
-        map: map.clone(),
-        workspace_id: workspace_id.to_string(),
-    })
 }
 
 fn clip_preview(text: &str, max_chars: usize) -> String {
@@ -548,21 +536,6 @@ async fn collect_orphan_git_subsession_keys(
     let Ok(ws) = lease.get_workspace(workspace_id).await else {
         return Vec::new();
     };
-    let GitRepoSource::BuiltinManaged { .. } = ws.git_source else {
-        return Vec::new();
-    };
-    let Some(ref head_sha) = ws.head_commit_sha else {
-        return Vec::new();
-    };
-    let Some(gh) = git_handle else {
-        return Vec::new();
-    };
-    let Ok(gl) = gh.acquire() else {
-        return Vec::new();
-    };
-    let Ok(files) = gl.list_files_at_commit(workspace_id, head_sha).await else {
-        return Vec::new();
-    };
 
     let active_drafts = lease
         .list_workspace_active_subsession_drafts(workspace_id)
@@ -575,37 +548,55 @@ async fn collect_orphan_git_subsession_keys(
         .filter(|sk| is_ephemeral_draft_session_key(sk))
         .collect();
 
+    let mut candidates = BTreeSet::new();
     if let Ok(ws_items) = lease.list_workspace_items(workspace_id).await {
+        let mut idle_ephemeral = Vec::new();
         for it in ws_items {
-            if matches!(
-                it.status,
-                TaskItemStatus::Running
-                    | TaskItemStatus::AwaitingInput
-                    | TaskItemStatus::Ready
-                    | TaskItemStatus::Pending
-            ) && let Some(cfg) = it.acp_driver_config()
+            if let Some(cfg) = it.acp_driver_config()
                 && let Some(sk) = cfg.session_key
             {
                 let clean = sanitize_session_key(&sk);
-                if is_ephemeral_draft_session_key(&clean) {
-                    keep_keys.insert(clean);
+                if !is_ephemeral_draft_session_key(&clean) {
+                    continue;
                 }
+                if matches!(
+                    it.status,
+                    TaskItemStatus::Running
+                        | TaskItemStatus::AwaitingInput
+                        | TaskItemStatus::Ready
+                        | TaskItemStatus::Pending
+                ) {
+                    keep_keys.insert(clean);
+                } else if it.status == TaskItemStatus::SessionIdle {
+                    idle_ephemeral.push(clean);
+                }
+            }
+        }
+        for clean in idle_ephemeral {
+            if !keep_keys.contains(&clean) {
+                candidates.insert(clean);
             }
         }
     }
 
-    let mut candidates = BTreeSet::new();
-    for entry in files {
-        let Some(rest) = entry.path.strip_prefix(".taskflow/sessions/") else {
-            continue;
-        };
-        let sk_raw = rest
-            .strip_suffix(".meta.json")
-            .or_else(|| rest.strip_suffix(".jsonl"));
-        if let Some(raw) = sk_raw {
-            let clean = sanitize_session_key(raw);
-            if is_ephemeral_draft_session_key(&clean) && !keep_keys.contains(&clean) {
-                candidates.insert(clean);
+    if let GitRepoSource::BuiltinManaged { .. } = ws.git_source
+        && let Some(ref head_sha) = ws.head_commit_sha
+        && let Some(gh) = git_handle
+        && let Ok(gl) = gh.acquire()
+        && let Ok(files) = gl.list_files_at_commit(workspace_id, head_sha).await
+    {
+        for entry in files {
+            let Some(rest) = entry.path.strip_prefix(".taskflow/sessions/") else {
+                continue;
+            };
+            let sk_raw = rest
+                .strip_suffix(".meta.json")
+                .or_else(|| rest.strip_suffix(".jsonl"));
+            if let Some(raw) = sk_raw {
+                let clean = sanitize_session_key(raw);
+                if is_ephemeral_draft_session_key(&clean) && !keep_keys.contains(&clean) {
+                    candidates.insert(clean);
+                }
             }
         }
     }
@@ -620,10 +611,12 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
     http: &reqwest::Client,
     cluster_token: &str,
     control_advertise_url: Option<&str>,
-    inflight_reclaims: &Arc<Mutex<HashSet<String>>>,
+    inflight_reclaims: &WorkspaceReclaimLocks,
     msg: WorkspaceReclaimSubsessionsMsg,
 ) -> TaskFlowResult<ReclaimWorkspaceSubsessionsResponse> {
-    let Some(_guard) = acquire_inflight_reclaim_guard(inflight_reclaims, &msg.workspace_id).await
+    let Some(_guard) =
+        acquire_workspace_reclaim_lock(inflight_reclaims, &msg.workspace_id, msg.wait_if_inflight)
+            .await
     else {
         return Ok(ReclaimWorkspaceSubsessionsResponse {
             workspace_id: msg.workspace_id,
@@ -1278,7 +1271,7 @@ pub(crate) async fn handle_post_commit_subsession_lifecycle(
     http: &reqwest::Client,
     cluster_token: &str,
     control_advertise_url: Option<&str>,
-    inflight_reclaims: &Arc<Mutex<HashSet<String>>>,
+    inflight_reclaims: &WorkspaceReclaimLocks,
     workspace_id: &str,
     trigger_item_id: &str,
     item_status: TaskItemStatus,
@@ -1395,6 +1388,7 @@ pub(crate) async fn handle_post_commit_subsession_lifecycle(
                 include_idle_acp_sessions: false,
                 sweep_legacy_closed: false,
                 destroy_only: false,
+                wait_if_inflight: false,
             },
         )
         .await;
@@ -1410,7 +1404,7 @@ pub(crate) async fn handle_report_item_status_subsession_lifecycle(
     http: &reqwest::Client,
     cluster_token: &str,
     control_advertise_url: Option<&str>,
-    inflight_reclaims: &Arc<Mutex<HashSet<String>>>,
+    inflight_reclaims: &WorkspaceReclaimLocks,
     workspace_id: &str,
     active_item_id: &str,
     item_status: TaskItemStatus,
@@ -1483,6 +1477,7 @@ pub(crate) async fn handle_report_item_status_subsession_lifecycle(
                 include_idle_acp_sessions: false,
                 sweep_legacy_closed: false,
                 destroy_only: false,
+                wait_if_inflight: false,
             },
         )
         .await;
