@@ -168,6 +168,8 @@ pub struct AgentWorkspaceActionRequest {
     pub git_repo_url: Option<String>,
     #[serde(default)]
     pub scoped_git_token: Option<String>,
+    #[serde(default)]
+    pub process_data_store: Option<ProcessDataStoreConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -300,7 +302,30 @@ pub struct RefreshDataRepoRequest {
     pub epoch: i64,
     #[serde(default)]
     pub instance_token: String,
+    #[serde(default)]
     pub process_data_store: ProcessDataStoreConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncDataRepoConfigRequest {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub epoch: i64,
+    #[serde(default)]
+    pub instance_token: String,
+    #[serde(default)]
+    pub process_data_store: Option<ProcessDataStoreConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncDataRepoConfigResponse {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub data_repo_branch: Option<String>,
+    #[serde(default)]
+    pub data_repo_head_sha: Option<String>,
+    #[serde(default)]
+    pub data_repo_dirty_count: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

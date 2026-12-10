@@ -266,6 +266,29 @@ pub struct ProcessDataStoreConfig {
     pub storage_tags: Vec<String>,
 }
 
+impl ProcessDataStoreConfig {
+    /// Configured Git branch ignoring enabled flag: explicit `work_branch` if non-empty,
+    /// else `base_ref` if non-empty.
+    pub fn configured_branch(&self) -> Option<&str> {
+        self.work_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let b = self.base_ref.trim();
+                (!b.is_empty()).then_some(b)
+            })
+    }
+
+    /// Effective Git branch when enabled (`configured_branch()` or `"main"`).
+    pub fn effective_branch(&self) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        Some(self.configured_branch().unwrap_or("main").to_string())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ProcessDataAnchor {
     pub git_repo_url: String,

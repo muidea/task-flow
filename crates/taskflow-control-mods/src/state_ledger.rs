@@ -530,6 +530,15 @@ impl SerialHandler for StateLedgerHandler {
                                     raw_tok,
                                 )
                                 .await;
+                                let resolved_pds = if msg.req.action == WorkspaceAction::Pause {
+                                    crate::resource_sync::resolve_workspace_pds_for_agent(
+                                        &lease,
+                                        updated.process_data_store.as_ref(),
+                                    )
+                                    .await
+                                } else {
+                                    None
+                                };
                                 let rpc_req = AgentWorkspaceActionRequest {
                                     epoch: updated.current_epoch,
                                     instance_token: updated
@@ -541,6 +550,7 @@ impl SerialHandler for StateLedgerHandler {
                                     git_repo_url: (!repo_url.is_empty())
                                         .then_some(repo_url.clone()),
                                     scoped_git_token: scoped_tok.clone(),
+                                    process_data_store: resolved_pds,
                                 };
                                 let ws_id = updated.workspace_id.clone();
                                 let action = msg.req.action;
@@ -775,6 +785,12 @@ impl SerialHandler for StateLedgerHandler {
                                                 raw_tok,
                                             )
                                             .await;
+                                        let resolved_pds =
+                                            crate::resource_sync::resolve_workspace_pds_for_agent(
+                                                &lease,
+                                                ws.process_data_store.as_ref(),
+                                            )
+                                            .await;
                                         let rpc_req = AgentWorkspaceActionRequest {
                                             epoch: ws.current_epoch,
                                             instance_token: ws
@@ -786,6 +802,7 @@ impl SerialHandler for StateLedgerHandler {
                                             git_repo_url: (!repo_url.is_empty())
                                                 .then_some(repo_url),
                                             scoped_git_token: scoped_tok,
+                                            process_data_store: resolved_pds,
                                         };
                                         let http = self.http.clone();
                                         let repo_handle = self.repo_handle.clone();
@@ -1653,8 +1670,12 @@ pub(crate) async fn reactivate_fenced_workspace(
             active_item,
             completed_task_refs,
             process_data_store: resolved_pds,
-            expected_data_branch: ws.data_repo_branch.clone(),
-            expected_data_sha: ws.data_repo_head_sha.clone(),
+            expected_data_branch: ws
+                .process_data_store
+                .as_ref()
+                .and_then(|p| p.effective_branch())
+                .or_else(|| ws.data_repo_branch.clone()),
+            expected_data_sha: None,
             default_acp_model: ws.default_acp_model.clone(),
             default_acp_thought_level: ws.default_acp_thought_level.clone(),
         },

@@ -2911,6 +2911,201 @@ async fn pds_admission_patch_guards_and_authoritative_data_sha_persistence() {
 }
 
 #[tokio::test]
+async fn pds_blank_work_branch_follows_base_ref_and_allows_non_active_branch_patch() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-branch".into()),
+        name: "Branch Node".into(),
+        endpoint: "http://127.0.0.1:41009".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec![],
+        max_slots: 4,
+        disk_total_mb: 100_000,
+        disk_used_mb: 1_000,
+        host_info: None,
+    })
+    .await
+    .unwrap();
+
+    // Creating a workspace with blank work_branch keeps work_branch == None (no synthetic taskflow/* branch)
+    // and follows base_ref ("master").
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-PDS-MAINLINE".into()),
+                work_dir: Some("mainline-proj".into()),
+                name: "Mainline WS".into(),
+                owner_group: "default".into(),
+                priority: TaskPriority::P1,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                common_goal: "test blank work_branch follows base_ref".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                required_slots: 1,
+                disk_quota_mb: 512,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                seed_files: vec![],
+                process_data_store: Some(ProcessDataStoreConfig {
+                    enabled: true,
+                    git_repo_url: "https://example.com/team/mainline.git".into(),
+                    base_ref: "master".into(),
+                    work_branch: None,
+                    credential_ref: None,
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    clone_depth: None,
+                    required_disk_mb: 64,
+                    storage_tags: vec![],
+                }),
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let created_pds = ws.process_data_store.as_ref().unwrap();
+    assert!(
+        created_pds.work_branch.is_none(),
+        "blank work_branch must remain None, got {:?}",
+        created_pds.work_branch
+    );
+    assert_eq!(ws.data_repo_branch.as_deref(), Some("master"));
+
+    // Host workspace on n-branch as Idle, then set an explicit work_branch and commit a data SHA.
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-branch".into()),
+                mode: MigrationMode::ColdTakeover,
+                operator: "op".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    repo.atomic_handover_epoch(
+        &ws.workspace_id,
+        &ord.order_id,
+        Some("n-branch"),
+        WorkspaceStatus::Idle,
+    )
+    .await
+    .unwrap();
+
+    let patched_feature = repo
+        .patch_workspace(
+            &ws.workspace_id,
+            PatchWorkspaceRequest {
+                process_data_store: Some(ProcessDataStoreConfig {
+                    work_branch: Some("feature/temp".into()),
+                    ..created_pds.clone()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        patched_feature
+            .process_data_store
+            .as_ref()
+            .unwrap()
+            .work_branch
+            .as_deref(),
+        Some("feature/temp")
+    );
+    assert_eq!(
+        patched_feature.data_repo_branch.as_deref(),
+        Some("feature/temp")
+    );
+
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: patched_feature.current_epoch,
+            instance_token: patched_feature.instance_token.clone().unwrap(),
+            git_branch: format!(
+                "ws/{}/epoch-{}",
+                ws.workspace_id, patched_feature.current_epoch
+            ),
+            git_commit_sha: sha1_hex('a'),
+            context_digest_sha256: sha256_hex('b'),
+            context_revision: 2,
+            trigger_task_id: None,
+            trigger_item_id: None,
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("n-branch".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: None,
+            item_progress_pct: None,
+            structured_outcome: None,
+            item_error: None,
+            data_repo_branch: Some("feature/temp".into()),
+            data_repo_commit_sha: Some(sha1_hex('f')),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Clearing work_branch on a hosted Idle/Paused workspace must stick, fall back to base_ref ("master"),
+    // and clear the previous branch's stale data_repo_head_sha.
+    repo.set_workspace_status(&ws.workspace_id, WorkspaceStatus::Paused, None)
+        .await
+        .unwrap();
+    let cleared = repo
+        .patch_workspace(
+            &ws.workspace_id,
+            PatchWorkspaceRequest {
+                process_data_store: Some(ProcessDataStoreConfig {
+                    work_branch: None,
+                    ..created_pds.clone()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        cleared
+            .process_data_store
+            .as_ref()
+            .unwrap()
+            .work_branch
+            .is_none(),
+        "clearing work_branch must persist None instead of re-filling taskflow/*"
+    );
+    assert_eq!(cleared.data_repo_branch.as_deref(), Some("master"));
+    assert!(cleared.data_repo_head_sha.is_none());
+
+    // Changing branch while workspace is Active must still be rejected with Conflict.
+    repo.set_workspace_status(&ws.workspace_id, WorkspaceStatus::Active, None)
+        .await
+        .unwrap();
+    let active_conflict = repo
+        .patch_workspace(
+            &ws.workspace_id,
+            PatchWorkspaceRequest {
+                process_data_store: Some(ProcessDataStoreConfig {
+                    work_branch: Some("other/branch".into()),
+                    ..created_pds.clone()
+                }),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(active_conflict, Err(TaskFlowError::Conflict(_))));
+}
+
+#[tokio::test]
 async fn blocked_workspace_recovery_restores_failed_acp_and_pty_items() {
     let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
     repo.upsert_node(CreateNodeRequest {

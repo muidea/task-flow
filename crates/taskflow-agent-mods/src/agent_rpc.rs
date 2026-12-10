@@ -5,13 +5,13 @@ use crate::{
         WorkspaceExecuteItemMsg, WorkspaceFencedEvent, WorkspaceGcMsg, WorkspaceInputMsg,
         WorkspacePrefetchMsg, WorkspacePushDataRepoMsg, WorkspaceQuiesceMsg,
         WorkspaceRefreshDataRepoMsg, WorkspaceRuntimeQueryMsg, WorkspaceStreamSubscribeMsg,
-        WorkspaceStreamSubscription, WorkspaceSyncFilesMsg, WorkspaceSyncResourcesMsg,
-        WorkspacesSnapshotMsg, decode_reply,
+        WorkspaceStreamSubscription, WorkspaceSyncDataRepoConfigMsg, WorkspaceSyncFilesMsg,
+        WorkspaceSyncResourcesMsg, WorkspacesSnapshotMsg, decode_reply,
     },
     session_supervisor::{
-        AGENT_TRIAGE_RUN, AGENT_WORKSPACE_DATA_PUSH, AGENT_WORKSPACE_DATA_REFRESH,
-        AGENT_WORKSPACE_INPUT, AGENT_WORKSPACE_RUNTIME_QUERY, AGENT_WORKSPACE_STREAM_SUB,
-        AGENT_WORKSPACE_SYNC_FILES,
+        AGENT_TRIAGE_RUN, AGENT_WORKSPACE_DATA_CONFIG_SYNC, AGENT_WORKSPACE_DATA_PUSH,
+        AGENT_WORKSPACE_DATA_REFRESH, AGENT_WORKSPACE_INPUT, AGENT_WORKSPACE_RUNTIME_QUERY,
+        AGENT_WORKSPACE_STREAM_SUB, AGENT_WORKSPACE_SYNC_FILES,
     },
 };
 use axum::{
@@ -49,11 +49,12 @@ use taskflow_proto::{
     GcWorkspaceResponse, GitRepoScope, HostedWorkspaceReport, HostedWorkspaceSnapshot, HostingMode,
     PrefetchWorkspaceRequest, PrefetchWorkspaceResponse, PushDataRepoRequest, PushDataRepoResponse,
     QuiesceWorkspaceRequest, QuiesceWorkspaceResponse, RefreshDataRepoRequest,
-    RefreshDataRepoResponse, RuntimeSnapshotQuery, SyncWorkspaceFilesRequest,
-    SyncWorkspaceFilesResponse, SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse,
-    TaskFlowError, TaskFlowResult, UpdateRole, UploadChatAttachmentsResponse, WorkspaceAction,
-    WorkspaceFileContentQuery, WorkspaceFileContentResponse, WorkspaceFileDownloadQuery,
-    WorkspaceFileScope, WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
+    RefreshDataRepoResponse, RuntimeSnapshotQuery, SyncDataRepoConfigRequest,
+    SyncDataRepoConfigResponse, SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse,
+    SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse, TaskFlowError, TaskFlowResult,
+    UpdateRole, UploadChatAttachmentsResponse, WorkspaceAction, WorkspaceFileContentQuery,
+    WorkspaceFileContentResponse, WorkspaceFileDownloadQuery, WorkspaceFileScope,
+    WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
     WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceGitStatusResponse,
     WorkspaceInputAck, WorkspaceInputCommand, WorkspaceStatus, WorkspaceTmpStatsResponse,
     normalize_and_validate_work_dir,
@@ -313,6 +314,10 @@ impl Module for AgentRpcModule {
             .route(
                 "/agent/v1/workspaces/{ws_id}/data-repo/refresh",
                 post(post_refresh_data_repo),
+            )
+            .route(
+                "/agent/v1/workspaces/{ws_id}/data-repo/config",
+                post(post_sync_data_repo_config),
             )
             .route(
                 "/agent/v1/workspaces/{ws_id}/tmp/stats",
@@ -1248,6 +1253,35 @@ async fn post_refresh_data_repo(
         .map_err(map_err)?;
     let reply = handle
         .wait(Duration::from_secs(120))
+        .await
+        .map_err(map_err)?;
+    Ok(Json(decode_reply(reply)?))
+}
+
+async fn post_sync_data_repo_config(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath(ws_id): AxumPath<String>,
+    Json(mut req): Json<SyncDataRepoConfigRequest>,
+) -> Result<Json<SyncDataRepoConfigResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    reject_if_upgrading(&s.upgrade_in_progress)?;
+    let ws_id = validate_workspace_id_segment(&ws_id)?;
+    req.workspace_id = ws_id.clone();
+    let handle = s
+        .external
+        .request::<_, Value>(
+            AGENT_WORKSPACE_DATA_CONFIG_SYNC,
+            Destination::Component(ComponentRef::module("session-supervisor")),
+            WorkspaceSyncDataRepoConfigMsg(req),
+            MessageOptions {
+                lane_key: Some(ws_id),
+                ..Default::default()
+            },
+        )
+        .map_err(map_err)?;
+    let reply = handle
+        .wait(Duration::from_secs(15))
         .await
         .map_err(map_err)?;
     Ok(Json(decode_reply(reply)?))

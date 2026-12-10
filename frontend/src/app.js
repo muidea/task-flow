@@ -1092,8 +1092,14 @@ function readProcessDataStoreForm(prefix, existingConfig = null) {
     return { enabled: false };
   }
   const url = (document.getElementById(`${prefix}-pds-url`)?.value || '').trim();
-  const baseRef = (document.getElementById(`${prefix}-pds-base-ref`)?.value || 'main').trim() || 'main';
-  const workBranch = (document.getElementById(`${prefix}-pds-branch`)?.value || '').trim() || undefined;
+  const baseEl = document.getElementById(`${prefix}-pds-base-ref`);
+  const preserveBranch = Boolean(baseEl?.disabled && existingConfig?.enabled);
+  const baseRef = preserveBranch
+    ? (existingConfig?.base_ref || 'main').trim() || 'main'
+    : (baseEl?.value || 'main').trim() || 'main';
+  const preservedWorkBranch = preserveBranch
+    ? (existingConfig?.work_branch || '').trim() || undefined
+    : undefined;
   const credInput = (document.getElementById(`${prefix}-pds-cred`)?.value || '').trim();
   const credRef = credInput || existingConfig?.credential_ref || undefined;
   const syncPolicy = document.getElementById(`${prefix}-pds-policy`)?.value || 'AUTO_COMMIT_PUSH';
@@ -1105,7 +1111,7 @@ function readProcessDataStoreForm(prefix, existingConfig = null) {
     enabled: true,
     git_repo_url: url,
     base_ref: baseRef,
-    ...(workBranch ? { work_branch: workBranch } : {}),
+    ...(preservedWorkBranch ? { work_branch: preservedWorkBranch } : {}),
     ...(credRef ? { credential_ref: credRef } : {}),
     sync_policy: syncPolicy,
     required_disk_mb: diskMb,
@@ -1114,17 +1120,41 @@ function readProcessDataStoreForm(prefix, existingConfig = null) {
   };
 }
 
-function populateProcessDataStoreForm(prefix, pds) {
+function populateProcessDataStoreForm(prefix, pds, liveBranch = '', opts = {}) {
+  const { branchLocked = false } = opts;
   const enabled = Boolean(pds && pds.enabled);
   const chk = document.getElementById(`${prefix}-pds-enabled`);
   if (chk) chk.checked = enabled;
   document.getElementById(`${prefix}-pds-fields`)?.classList.toggle('hidden', !enabled);
   const urlEl = document.getElementById(`${prefix}-pds-url`);
   if (urlEl) urlEl.value = pds?.git_repo_url || '';
+  const legacyWorkBranch = (pds?.work_branch || '').trim();
+  const cleanLive = (liveBranch || '').trim();
+  const cleanBase = (pds?.base_ref || '').trim();
+  let effectiveBranch = cleanBase || cleanLive || 'main';
+  if (legacyWorkBranch && !legacyWorkBranch.startsWith('taskflow/')) {
+    effectiveBranch = legacyWorkBranch;
+  } else if (legacyWorkBranch.startsWith('taskflow/')) {
+    effectiveBranch = (cleanLive && !cleanLive.startsWith('taskflow/') ? cleanLive : '') || cleanBase || 'main';
+  }
   const baseEl = document.getElementById(`${prefix}-pds-base-ref`);
-  if (baseEl) baseEl.value = pds?.base_ref || 'main';
-  const branchEl = document.getElementById(`${prefix}-pds-branch`);
-  if (branchEl) branchEl.value = pds?.work_branch || '';
+  if (baseEl) {
+    baseEl.value = effectiveBranch;
+    baseEl.disabled = Boolean(branchLocked);
+  }
+  const noteEl = document.getElementById(`${prefix}-pds-legacy-branch-note`);
+  if (noteEl) {
+    if (enabled && branchLocked) {
+      noteEl.textContent = '工作区运行中或迁移中，暂不可修改 Git 分支（空闲或暂停后可调整）';
+      noteEl.classList.remove('hidden');
+    } else if (enabled && legacyWorkBranch) {
+      noteEl.textContent = `检测到旧工作分支 ${legacyWorkBranch}，保存后将统一收口至此处填写的分支`;
+      noteEl.classList.remove('hidden');
+    } else {
+      noteEl.textContent = '';
+      noteEl.classList.add('hidden');
+    }
+  }
   const polEl = document.getElementById(`${prefix}-pds-policy`);
   if (polEl) polEl.value = pds?.sync_policy || 'AUTO_COMMIT_PUSH';
   const credEl = document.getElementById(`${prefix}-pds-cred`);
@@ -1186,7 +1216,17 @@ function openPatchWorkspaceModal(wsId) {
   document.getElementById('pm-timeout-secs-wrap')?.classList.toggle('hidden', tp.policy === 'KEEP_WAITING');
   document.getElementById('pm-timeout-secs').value = String(tp.after_secs || 1800);
   document.getElementById('pm-auto-plan').checked = Boolean(ws.allow_auto_plan_mutation);
-  populateProcessDataStoreForm('pm', ws.process_data_store);
+  const pdsBranchLocked = ['ACTIVE', 'AWAITING_INPUT', 'MIGRATING'].includes(ws.status);
+  populateProcessDataStoreForm('pm', ws.process_data_store, ws.data_repo_branch, {
+    branchLocked: pdsBranchLocked,
+  });
+  state.patchPdsBranchLocked = pdsBranchLocked;
+  state.patchHasLegacyPdsBranch = Boolean(
+    ws.process_data_store?.enabled && (ws.process_data_store?.work_branch || '').trim()
+  );
+  state.patchInitialPdsJson = JSON.stringify(
+    readProcessDataStoreForm('pm', ws.process_data_store)
+  );
   syncAcpDefaultSelectPair(
     'pm-acp-model',
     'pm-acp-thought-level',
@@ -9495,7 +9535,9 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
     state.allWorkspaces.find(x => x.workspace_id === wsId) ||
     state.workspaces.find(x => x.workspace_id === wsId);
   const pdsPayload = readProcessDataStoreForm('pm', prevWs?.process_data_store);
-  if (pdsPayload.enabled && !pdsPayload.git_repo_url) {
+  const pdsChanged = JSON.stringify(pdsPayload) !== state.patchInitialPdsJson;
+  const includePds = pdsChanged || (!state.patchPdsBranchLocked && state.patchHasLegacyPdsBranch);
+  if (includePds && pdsPayload.enabled && !pdsPayload.git_repo_url) {
     toast('启用中间数据目录时请填写远端 Git 仓库地址', true);
     return;
   }
@@ -9514,7 +9556,7 @@ document.getElementById('patch-workspace-form')?.addEventListener('submit', asyn
       retention_policy: retentionPolicy,
       default_input_timeout: timeoutPolicy,
       allow_auto_plan_mutation: Boolean(document.getElementById('pm-auto-plan')?.checked),
-      process_data_store: pdsPayload,
+      ...(includePds ? { process_data_store: pdsPayload } : {}),
       default_acp_model: pmAcpModel,
       default_acp_thought_level: pmAcpThought,
     });

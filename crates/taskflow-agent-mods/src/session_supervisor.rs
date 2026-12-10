@@ -12,8 +12,8 @@ use crate::{
         WorkspaceActionMsg, WorkspaceActivateMsg, WorkspaceExecuteItemMsg, WorkspaceFencedEvent,
         WorkspaceInputMsg, WorkspacePushDataRepoMsg, WorkspaceQuiesceMsg,
         WorkspaceRefreshDataRepoMsg, WorkspaceRuntimeQueryMsg, WorkspaceStreamSubscribeMsg,
-        WorkspaceStreamSubscription, WorkspaceSyncFilesMsg, WorkspaceSyncResourcesMsg,
-        reply_result,
+        WorkspaceStreamSubscription, WorkspaceSyncDataRepoConfigMsg, WorkspaceSyncFilesMsg,
+        WorkspaceSyncResourcesMsg, reply_result,
     },
     pty_driver::{ProcessHandle, RawProcessOutput, SpawnProcessSpec, build_tokio_shell_command},
     runtime_resources::{
@@ -42,12 +42,13 @@ use taskflow_proto::{
     OutputChunk, OutputStreamChannel, PendingInteraction, ProcessDataAnchor,
     ProcessDataStoreConfig, PushDataRepoRequest, PushDataRepoResponse, QuiesceWorkspaceResponse,
     RefreshDataRepoRequest, RefreshDataRepoResponse, ReportWorkspaceStatusRequest, SessionMode,
-    SessionUpdateKind, SessionUpdateRecord, SubmitProposalsRequest, SyncWorkspaceFilesRequest,
-    SyncWorkspaceFilesResponse, SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse,
-    TaskFlowError, TaskFlowResult, TaskItem, TaskItemStatus, TurnAttachmentRef, WorkTask,
-    WorkspaceAction, WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload,
-    WorkspaceRecoveryContextResponse, WorkspaceRetentionPolicy, WorkspaceRuntimeStateFile,
-    WorkspaceStatus, sanitize_git_url_for_display, sanitize_session_key,
+    SessionUpdateKind, SessionUpdateRecord, SubmitProposalsRequest, SyncDataRepoConfigRequest,
+    SyncDataRepoConfigResponse, SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse,
+    SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse, TaskFlowError, TaskFlowResult,
+    TaskItem, TaskItemStatus, TurnAttachmentRef, WorkTask, WorkspaceAction, WorkspaceInputAck,
+    WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceRecoveryContextResponse,
+    WorkspaceRetentionPolicy, WorkspaceRuntimeStateFile, WorkspaceStatus,
+    sanitize_git_url_for_display, sanitize_session_key,
     topics::{
         AGENT_HEARTBEAT_TRIGGER, AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_PROFILES_SNAPSHOT,
         AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE, AGENT_WORKSPACE_FENCED,
@@ -63,6 +64,7 @@ pub const AGENT_WORKSPACE_STREAM_SUB: &str = "agent/workspace/stream/subscribe/v
 pub const AGENT_WORKSPACE_SYNC_FILES: &str = "agent/workspace/sync_files/v1";
 pub const AGENT_WORKSPACE_DATA_PUSH: &str = "agent/workspace/data_push/v1";
 pub const AGENT_WORKSPACE_DATA_REFRESH: &str = "agent/workspace/data_refresh/v1";
+pub const AGENT_WORKSPACE_DATA_CONFIG_SYNC: &str = "agent/workspace/data_config_sync/v1";
 pub const AGENT_TRIAGE_RUN: &str = "agent/triage/run/v1";
 
 const DEFAULT_RING_CAPACITY_BYTES: usize = 2 * 1024 * 1024;
@@ -849,7 +851,8 @@ impl Module for SessionSupervisorModule {
                 SubscriptionSpec::new(1212, target.clone(), AGENT_WORKSPACE_DATA_PUSH),
                 SubscriptionSpec::new(1213, target.clone(), AGENT_WORKSPACE_SYNC_RESOURCES),
                 SubscriptionSpec::new(1214, target.clone(), AGENT_TRIAGE_RUN),
-                SubscriptionSpec::new(1215, target, AGENT_WORKSPACE_DATA_REFRESH),
+                SubscriptionSpec::new(1215, target.clone(), AGENT_WORKSPACE_DATA_REFRESH),
+                SubscriptionSpec::new(1216, target, AGENT_WORKSPACE_DATA_CONFIG_SYNC),
             ],
         }))
     }
@@ -1150,6 +1153,17 @@ impl SerialHandler for SessionSupervisorHandler {
                 let res = handle_refresh_data_repo(&self.workspaces, &git_lease, &msg.0).await;
                 reply_result(res)
             }
+            AGENT_WORKSPACE_DATA_CONFIG_SYNC => {
+                let msg = message.payload::<WorkspaceSyncDataRepoConfigMsg>()?;
+                let res = handle_sync_data_repo_config(
+                    &self.workspaces,
+                    &git_lease,
+                    &self.config,
+                    &msg.0,
+                )
+                .await;
+                reply_result(res)
+            }
             AGENT_WORKSPACE_SYNC_RESOURCES => {
                 let msg = message.payload::<WorkspaceSyncResourcesMsg>()?;
                 let res = handle_sync_workspace_resources(&self.workspaces, &msg.0).await;
@@ -1441,19 +1455,9 @@ async fn inject_workspace_directory_env(
                     sanitize_git_url_for_display(&pds.git_repo_url),
                 );
             }
-            if let Some(branch) = data_repo_branch
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    pds.work_branch
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                })
-                .or_else(|| {
-                    let b = pds.base_ref.trim();
-                    (!b.is_empty()).then_some(b)
-                })
+            if let Some(branch) = pds
+                .configured_branch()
+                .or_else(|| data_repo_branch.map(str::trim).filter(|s| !s.is_empty()))
             {
                 env.insert("TASKFLOW_DATA_BRANCH".into(), branch.to_string());
             } else {
@@ -1669,6 +1673,7 @@ async fn handle_push_data_repo(
     let resp = git_lease.push_data_repo_now(&effective_req).await?;
     {
         let mut g = rt.lock().await;
+        g.process_data_store = Some(effective_req.process_data_store.clone());
         g.data_repo_branch = Some(resp.data_repo_branch.clone());
         if !resp.head_commit_sha.is_empty() {
             g.data_repo_head_sha = Some(resp.head_commit_sha.clone());
@@ -1716,6 +1721,7 @@ async fn handle_refresh_data_repo(
     let resp = git_lease.refresh_data_repo_now(&effective_req).await?;
     {
         let mut g = rt.lock().await;
+        g.process_data_store = Some(effective_req.process_data_store.clone());
         g.data_repo_branch = Some(resp.data_repo_branch.clone());
         if !resp.head_commit_sha.is_empty() {
             g.data_repo_head_sha = Some(resp.head_commit_sha.clone());
@@ -1723,6 +1729,97 @@ async fn handle_refresh_data_repo(
         g.data_repo_dirty_count = resp.dirty_count;
     }
     Ok(resp)
+}
+
+async fn handle_sync_data_repo_config(
+    workspaces: &WorkspaceMap,
+    git_lease: &GitWorkspaceService,
+    config: &SessionSupervisorConfig,
+    req: &SyncDataRepoConfigRequest,
+) -> TaskFlowResult<SyncDataRepoConfigResponse> {
+    let rt = workspaces
+        .read()
+        .await
+        .get(&req.workspace_id)
+        .cloned()
+        .ok_or_else(|| {
+            TaskFlowError::NotFound(format!(
+                "workspace {} is not hosted on node",
+                req.workspace_id
+            ))
+        })?;
+    let (active_data_dir, fallback_branch) = {
+        let mut g = rt.lock().await;
+        if req.epoch > 0 && g.epoch != req.epoch {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {} is at epoch {}, expected {}",
+                req.workspace_id, g.epoch, req.epoch
+            )));
+        }
+        if !req.instance_token.is_empty() && g.instance_token != req.instance_token {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {} instance_token mismatch at epoch {}",
+                req.workspace_id, g.epoch
+            )));
+        }
+        g.process_data_store = req.process_data_store.clone();
+        let enabled = g.process_data_store.as_ref().is_some_and(|p| p.enabled);
+        let fallback = g
+            .process_data_store
+            .as_ref()
+            .and_then(|p| p.effective_branch())
+            .or_else(|| g.data_repo_branch.clone());
+        if !enabled {
+            g.data_repo_branch = None;
+            g.data_repo_head_sha = None;
+            g.data_repo_dirty_count = 0;
+            let _ = write_runtime_state_atomic(
+                &g.workspace_dir,
+                &g.runtime_state_file(&config.node_id),
+            )
+            .await;
+            return Ok(SyncDataRepoConfigResponse {
+                workspace_id: req.workspace_id.clone(),
+                data_repo_branch: None,
+                data_repo_head_sha: None,
+                data_repo_dirty_count: 0,
+            });
+        }
+        (g.active_data_dir.clone(), fallback)
+    };
+    let live_state = if let Some(ref ddir) = active_data_dir {
+        Some(
+            git_lease
+                .inspect_data_repo_status(ddir, fallback_branch.as_deref())
+                .await,
+        )
+    } else {
+        None
+    };
+    let (branch, head_sha, dirty_count) = {
+        let mut g = rt.lock().await;
+        if let Some((b, sha, dirty, _)) = live_state {
+            g.data_repo_branch = Some(b.clone());
+            g.data_repo_head_sha = sha.clone();
+            g.data_repo_dirty_count = dirty;
+        } else {
+            g.data_repo_branch = fallback_branch.clone();
+        }
+        let _ =
+            write_runtime_state_atomic(&g.workspace_dir, &g.runtime_state_file(&config.node_id))
+                .await;
+        (
+            g.data_repo_branch.clone(),
+            g.data_repo_head_sha.clone(),
+            g.data_repo_dirty_count,
+        )
+    };
+    Ok(SyncDataRepoConfigResponse {
+        workspace_id: req.workspace_id.clone(),
+        data_repo_branch: branch,
+        data_repo_head_sha: head_sha,
+        data_repo_dirty_count: dirty_count,
+    })
 }
 
 /// Probes the live `$TASKFLOW_DATA_DIR` Git state on disk before checkpointing and updates
@@ -2952,6 +3049,9 @@ async fn quiesce_workspace_inner(
                 )));
             }
         }
+        if let Some(pds_override) = override_process_data_store {
+            g.process_data_store = Some(pds_override.clone());
+        }
         let preserved_quiescent_status = (preserve_quiescent
             && !g.is_busy_for_upgrade()
             && matches!(g.status, WorkspaceStatus::Idle | WorkspaceStatus::Blocked))
@@ -3328,7 +3428,7 @@ async fn handle_workspace_action(
                 req.retention_policy.as_ref(),
                 req.git_repo_url.as_deref(),
                 req.scoped_git_token.as_deref(),
-                None,
+                req.process_data_store.as_ref(),
                 15,
                 CommitReason::NodeQuiesce,
                 false,
@@ -4129,7 +4229,7 @@ async fn recover_workspace_after_restart(
                 enabled: true,
                 git_repo_url: a.git_repo_url.clone(),
                 base_ref: a.data_repo_branch.clone(),
-                work_branch: Some(a.data_repo_branch.clone()),
+                work_branch: None,
                 ..Default::default()
             })
         });
@@ -5795,21 +5895,36 @@ async fn launch_acp_turn(
                 return Ok(());
             }
 
-            let has_runtime_resources = rt
-                .lock()
-                .await
-                .resource_env_vars
-                .contains_key("TASKFLOW_RESOURCES_FILE");
+            let (has_runtime_resources, configured_data_branch) = {
+                let g = rt.lock().await;
+                let has_res = g.resource_env_vars.contains_key("TASKFLOW_RESOURCES_FILE");
+                let branch = g
+                    .process_data_store
+                    .as_ref()
+                    .and_then(|p| p.effective_branch())
+                    .or_else(|| {
+                        g.data_repo_branch
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                    })
+                    .unwrap_or_else(|| "main".to_string());
+                (has_res, branch)
+            };
             let data_dir_hint = if turn_index == 1 || bootstrap.is_some() {
                 let mut sections = Vec::new();
                 let tmp_path = workspace_dir.join("tmp");
                 let art_path = workspace_dir.join("artifacts");
                 if let Some(ref ddir) = active_data_dir {
                     sections.push(format!(
-                        "[TaskFlow Directory Layout]\n- Workspace dir ($TASKFLOW_WORKSPACE_DIR): {} (authoritative requirements, designs, release checklists, delivery status, handed-over drafts/, and deliverables under $TASKFLOW_ARTIFACTS_DIR = {}; keep workspace authoritative docs updated when code/data advances or releases)\n- Process data dir ($TASKFLOW_DATA_DIR): {} (source code, orchestration scripts & bulky build outputs managed via separate Git)\n- Temp dir ($TASKFLOW_TMP_DIR): {} (ephemeral scratch files only; never tracked in Git or migrated across nodes)",
+                        "[TaskFlow Directory Layout]\n- Workspace dir ($TASKFLOW_WORKSPACE_DIR): {} (authoritative requirements, designs, release checklists, delivery status, handed-over drafts/, and deliverables under $TASKFLOW_ARTIFACTS_DIR = {}; keep workspace authoritative docs updated when code/data advances or releases)\n- Process data dir ($TASKFLOW_DATA_DIR): {} (source code, orchestration scripts & bulky build outputs managed via separate Git on configured mainline branch `$TASKFLOW_DATA_BRANCH` = `{}`; always develop, commit, and sync directly on `{}` so all iterations converge on one mainline without creating permanent `taskflow/*` or per-task branches, follow real Git permissions, and if a temporary branch or historical commit/branch checkout is needed for debugging/investigation, switch back to `{}` and delete the temporary branch immediately upon completion so `$TASKFLOW_DATA_DIR` stays clean)\n- Temp dir ($TASKFLOW_TMP_DIR): {} (ephemeral scratch files only; never tracked in Git or migrated across nodes)",
                         workspace_dir.display(),
                         art_path.display(),
                         ddir.display(),
+                        configured_data_branch,
+                        configured_data_branch,
+                        configured_data_branch,
                         tmp_path.display(),
                     ));
                 } else {
@@ -10914,6 +11029,104 @@ while True:
         assert_eq!(state.calls.load(Ordering::SeqCst), 2);
 
         server.abort();
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[tokio::test]
+    async fn sync_data_repo_config_updates_runtime_pds_and_refreshes_live_branch_and_sha() {
+        use super::handle_sync_data_repo_config;
+        use taskflow_proto::{
+            DataRepoSyncPolicy, ProcessDataStoreConfig, SyncDataRepoConfigRequest,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = ws_root.join("workspaces").join("WS-CFG-SYNC");
+        let data_dir = ws_root.join(".workdata").join("WS-CFG-SYNC");
+        std::fs::create_dir_all(ws_dir.join(".taskflow")).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let git_lease = deps.git_handle.acquire().unwrap();
+        let git_ok = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .current_dir(&data_dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git_ok(&["init", "-b", "master"]);
+        git_ok(&["config", "user.name", "Test"]);
+        git_ok(&["config", "user.email", "test@local"]);
+        std::fs::write(data_dir.join("README.md"), "ok\n").unwrap();
+        git_ok(&["add", "-A"]);
+        git_ok(&["commit", "-m", "init"]);
+        let expected_sha = git_ok(&["rev-parse", "HEAD"]);
+
+        let (rt, workspaces) =
+            make_test_runtime("WS-CFG-SYNC", &ws_dir, None, None, WorkspaceStatus::Idle);
+        let tok = {
+            let mut g = rt.lock().await;
+            g.active_data_dir = Some(data_dir.clone());
+            g.process_data_store = Some(ProcessDataStoreConfig {
+                enabled: true,
+                git_repo_url: "https://example.com/org/repo.git".into(),
+                base_ref: "main".into(),
+                work_branch: Some("taskflow/WS-CFG-SYNC".into()),
+                ..Default::default()
+            });
+            g.data_repo_branch = Some("taskflow/WS-CFG-SYNC".into());
+            g.data_repo_head_sha = None;
+            g.instance_token.clone()
+        };
+
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-cfg-sync".to_string(),
+            control_url: "http://127.0.0.1:1".to_string(),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let next_pds = ProcessDataStoreConfig {
+            enabled: true,
+            git_repo_url: "https://example.com/org/repo.git".into(),
+            base_ref: "master".into(),
+            work_branch: None,
+            sync_policy: DataRepoSyncPolicy::ManualPushOnly,
+            ..Default::default()
+        };
+        let resp = handle_sync_data_repo_config(
+            &workspaces,
+            &git_lease,
+            &cfg,
+            &SyncDataRepoConfigRequest {
+                workspace_id: "WS-CFG-SYNC".into(),
+                epoch: 1,
+                instance_token: tok,
+                process_data_store: Some(next_pds.clone()),
+            },
+        )
+        .await
+        .expect("sync data repo config must succeed");
+
+        assert_eq!(resp.data_repo_branch.as_deref(), Some("master"));
+        assert_eq!(
+            resp.data_repo_head_sha.as_deref(),
+            Some(expected_sha.as_str())
+        );
+
+        let g = rt.lock().await;
+        assert_eq!(g.process_data_store, Some(next_pds));
+        assert_eq!(g.data_repo_branch.as_deref(), Some("master"));
+        assert_eq!(g.data_repo_head_sha.as_deref(), Some(expected_sha.as_str()));
+        drop(g);
+
         let _ = app.shutdown_checked(ShutdownOptions::default()).await;
     }
 }

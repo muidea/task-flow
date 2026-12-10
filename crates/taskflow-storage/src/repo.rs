@@ -273,7 +273,6 @@ pub(crate) fn db_err(e: sqlx::Error) -> TaskFlowError {
 
 fn normalize_process_data_store(
     raw: Option<ProcessDataStoreConfig>,
-    work_dir: &str,
 ) -> TaskFlowResult<Option<ProcessDataStoreConfig>> {
     let Some(mut ds) = raw else {
         return Ok(None);
@@ -291,14 +290,12 @@ fn normalize_process_data_store(
     if ds.base_ref.is_empty() {
         ds.base_ref = "main".to_string();
     }
-    let clean_branch = ds
+    ds.work_branch = ds
         .work_branch
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| format!("taskflow/{work_dir}"));
-    ds.work_branch = Some(clean_branch);
+        .map(ToString::to_string);
     validate_process_data_store_config(&ds)?;
     ds.git_repo_url = sanitize_git_url_for_display(&ds.git_repo_url);
     Ok(Some(ds))
@@ -1546,15 +1543,13 @@ impl TaskFlowRepo {
         let tags_json = serde_json::to_string(&req.affinity_tags).unwrap_or_else(|_| "[]".into());
         let clean_keywords = crate::drafts_repo::normalize_string_list(req.routing_keywords);
         let keywords_json = serde_json::to_string(&clean_keywords).unwrap_or_else(|_| "[]".into());
-        let normalized_data_store =
-            normalize_process_data_store(req.process_data_store, &work_dir)?;
+        let normalized_data_store = normalize_process_data_store(req.process_data_store)?;
         let data_store_json = normalized_data_store
             .as_ref()
             .and_then(|d| serde_json::to_string(d).ok());
         let initial_data_branch = normalized_data_store
             .as_ref()
-            .filter(|d| d.enabled)
-            .and_then(|d| d.work_branch.clone().or_else(|| Some(d.base_ref.clone())));
+            .and_then(ProcessDataStoreConfig::effective_branch);
         let (default_acp_model, default_acp_thought_level) = Self::normalize_workspace_acp_defaults(
             req.default_acp_model,
             req.default_acp_thought_level,
@@ -1732,27 +1727,43 @@ impl TaskFlowRepo {
             .unwrap_or(ws.routing_keywords);
         let prev_pds = ws.process_data_store.clone();
         let process_data_store = if req.process_data_store.is_some() {
-            let next_pds = normalize_process_data_store(req.process_data_store, &work_dir)?;
-            let mut structural_change = false;
+            let next_pds = normalize_process_data_store(req.process_data_store)?;
+            let mut repo_structural_change = false;
+            let mut branch_changed = false;
             if prev_pds != next_pds {
                 let prev_en = prev_pds.as_ref().is_some_and(|c| c.enabled);
                 let next_en = next_pds.as_ref().is_some_and(|c| c.enabled);
                 if prev_en != next_en {
-                    structural_change = true;
+                    repo_structural_change = true;
                 } else if prev_en && next_en {
                     let p = prev_pds.as_ref().unwrap();
                     let n = next_pds.as_ref().unwrap();
-                    if p.git_repo_url != n.git_repo_url || p.work_branch != n.work_branch {
-                        structural_change = true;
+                    if p.git_repo_url != n.git_repo_url {
+                        repo_structural_change = true;
+                    }
+                    if p.effective_branch() != n.effective_branch() {
+                        branch_changed = true;
                     }
                 }
             }
-            if structural_change
+            if repo_structural_change
                 && (ws.status == WorkspaceStatus::Migrating
                     || (ws.assigned_node_id.is_some() && ws.status != WorkspaceStatus::Unbound))
             {
                 return Err(TaskFlowError::Conflict(format!(
-                    "cannot change process_data_store repo/branch/enabled on hosted or migrating workspace {workspace_id}"
+                    "cannot change process_data_store repo/enabled on hosted or migrating workspace {workspace_id}"
+                )));
+            }
+            if branch_changed
+                && matches!(
+                    ws.status,
+                    WorkspaceStatus::Active
+                        | WorkspaceStatus::AwaitingInput
+                        | WorkspaceStatus::Migrating
+                )
+            {
+                return Err(TaskFlowError::Conflict(format!(
+                    "cannot change process_data_store branch while workspace {workspace_id} is active or migrating"
                 )));
             }
             next_pds
@@ -1762,15 +1773,14 @@ impl TaskFlowRepo {
         let data_store_json = process_data_store
             .as_ref()
             .and_then(|d| serde_json::to_string(d).ok());
-        let repo_or_branch_changed = {
-            let p_url = prev_pds.as_ref().map(|c| c.git_repo_url.as_str());
-            let n_url = process_data_store.as_ref().map(|c| c.git_repo_url.as_str());
-            let p_br = prev_pds.as_ref().and_then(|c| c.work_branch.as_deref());
-            let n_br = process_data_store
+        let repo_changed = prev_pds.as_ref().map(|c| c.git_repo_url.as_str())
+            != process_data_store.as_ref().map(|c| c.git_repo_url.as_str());
+        let effective_branch_changed = prev_pds
+            .as_ref()
+            .and_then(ProcessDataStoreConfig::effective_branch)
+            != process_data_store
                 .as_ref()
-                .and_then(|c| c.work_branch.as_deref());
-            p_url != n_url || p_br != n_br
-        };
+                .and_then(ProcessDataStoreConfig::effective_branch);
         let (
             active_data_dir,
             data_repo_branch,
@@ -1779,14 +1789,13 @@ impl TaskFlowRepo {
             data_disk_used_mb,
         ) = match &process_data_store {
             Some(ds) if ds.enabled => {
-                let next_branch = if repo_or_branch_changed || ws.data_repo_branch.is_none() {
-                    ds.work_branch.clone().or_else(|| Some(ds.base_ref.clone()))
-                } else {
-                    ws.data_repo_branch.clone()
-                };
-                let next_head = if prev_pds.as_ref().map(|c| c.git_repo_url.as_str())
-                    != Some(ds.git_repo_url.as_str())
-                {
+                let next_branch =
+                    if repo_changed || effective_branch_changed || ws.data_repo_branch.is_none() {
+                        ds.effective_branch()
+                    } else {
+                        ws.data_repo_branch.clone()
+                    };
+                let next_head = if repo_changed || effective_branch_changed {
                     None
                 } else {
                     ws.data_repo_head_sha.clone()

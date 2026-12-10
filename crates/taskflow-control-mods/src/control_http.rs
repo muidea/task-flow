@@ -60,16 +60,17 @@ use taskflow_proto::{
     RuntimeSnapshotQuery, SessionUpdateRecord, SharedResource, SharedResourceListQuery,
     SharedResourceMutationResponse, SharedResourceReferencesResponse, StreamTicketResponse,
     SubmitProposalsRequest, SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse,
-    SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, SyncWorkspaceResourcesApiRequest,
-    TaskFlowError, TaskItem, TaskItemAction, TaskItemActionRequest, TaskItemStatus,
-    TriggerControlUpdateRequest, TriggerNodeUpdateRequest, UpdateCheckRequest, UpdateJob,
-    UpdateRole, UpdateStatusResponse, UploadChatAttachmentsResponse,
-    UpsertWorkspaceContextFilesRequest, WorkTask, WorkerNodeView, Workspace, WorkspaceAction,
-    WorkspaceActionRequest, WorkspaceContextFile, WorkspaceDetailResponse,
-    WorkspaceFileConflictResponse, WorkspaceFileContentQuery, WorkspaceFileContentResponse,
-    WorkspaceFileDownloadQuery, WorkspaceFileEntry, WorkspaceFileMutationResponse,
-    WorkspaceFileScope, WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
-    WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceFileZone, WorkspaceGitStatusQuery,
+    SyncDataRepoConfigRequest, SyncDataRepoConfigResponse, SyncWorkspaceFilesRequest,
+    SyncWorkspaceFilesResponse, SyncWorkspaceResourcesApiRequest, TaskFlowError, TaskItem,
+    TaskItemAction, TaskItemActionRequest, TaskItemStatus, TriggerControlUpdateRequest,
+    TriggerNodeUpdateRequest, UpdateCheckRequest, UpdateJob, UpdateRole, UpdateStatusResponse,
+    UploadChatAttachmentsResponse, UpsertWorkspaceContextFilesRequest, WorkTask, WorkerNodeView,
+    Workspace, WorkspaceAction, WorkspaceActionRequest, WorkspaceContextFile,
+    WorkspaceDetailResponse, WorkspaceFileConflictResponse, WorkspaceFileContentQuery,
+    WorkspaceFileContentResponse, WorkspaceFileDownloadQuery, WorkspaceFileEntry,
+    WorkspaceFileMutationResponse, WorkspaceFileScope, WorkspaceFileSearchQuery,
+    WorkspaceFileSearchResponse, WorkspaceFileSource, WorkspaceFileTreeQuery,
+    WorkspaceFileTreeResponse, WorkspaceFileZone, WorkspaceGitStatusQuery,
     WorkspaceGitStatusResponse, WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload,
     WorkspaceListQuery, WorkspaceRecoveryContextResponse, WorkspaceResourcesView,
     WorkspaceSessionHistoryResponse, WorkspaceStatus, WorkspaceTmpStatsResponse,
@@ -1341,6 +1342,7 @@ async fn patch_workspace(
 ) -> Result<Json<Workspace>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
     validate_process_data_store(req.process_data_store.as_ref())?;
+    let pds_patched = req.process_data_store.is_some();
     let catalog_relevant = req.name.is_some()
         || req.common_goal.is_some()
         || req.routing_keywords.is_some()
@@ -1349,7 +1351,59 @@ async fn patch_workspace(
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    let updated = lease.patch_workspace(&ws_id, req).await?;
+    let mut updated = lease.patch_workspace(&ws_id, req).await?;
+    if pds_patched
+        && updated.status != WorkspaceStatus::Unbound
+        && let Some(ref node_id) = updated.assigned_node_id
+        && let Ok(node) = lease.get_node(node_id).await
+        && node.node.admin_status == NodeAdminStatus::Online
+        && node.node.health_status == NodeHealthStatus::Healthy
+        && !node.node.endpoint.trim().is_empty()
+        && !node.node.endpoint.starts_with("sim://")
+    {
+        let resolved_pds = crate::resource_sync::resolve_workspace_pds_for_agent(
+            &lease,
+            updated.process_data_store.as_ref(),
+        )
+        .await;
+        let sync_req = SyncDataRepoConfigRequest {
+            workspace_id: updated.workspace_id.clone(),
+            epoch: updated.current_epoch,
+            instance_token: updated.instance_token.clone().unwrap_or_default(),
+            process_data_store: resolved_pds,
+        };
+        let url_path = format!(
+            "/agent/v1/workspaces/{}/data-repo/config",
+            updated.workspace_id
+        );
+        if let Ok(resp) = agent_files_post_with(
+            &s.int_http,
+            &s.cluster_token,
+            &node.node.endpoint,
+            &url_path,
+        )
+        .timeout(Duration::from_secs(5))
+        .json(&sync_req)
+        .send()
+        .await
+            && resp.status().is_success()
+            && let Ok(parsed) = resp.json::<SyncDataRepoConfigResponse>().await
+            && lease
+                .update_workspace_data_repo_state(
+                    &updated.workspace_id,
+                    None,
+                    parsed.data_repo_branch.as_deref(),
+                    parsed.data_repo_head_sha.as_deref(),
+                    parsed.data_repo_dirty_count,
+                    updated.data_disk_used_mb,
+                )
+                .await
+                .is_ok()
+            && let Ok(fresh) = lease.get_workspace(&updated.workspace_id).await
+        {
+            updated = fresh;
+        }
+    }
     if catalog_relevant {
         s.triage_coord
             .notify_workspace_catalog_changed("workspace_patched");
@@ -1739,9 +1793,9 @@ fn build_db_data_repo_summary(ws: &Workspace) -> Option<DataRepoStatusSummary> {
     let branch = ws
         .data_repo_branch
         .clone()
-        .or_else(|| pds.work_branch.clone())
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| pds.base_ref.clone());
+        .or_else(|| pds.effective_branch())
+        .unwrap_or_else(|| "main".to_string());
     Some(DataRepoStatusSummary {
         enabled: true,
         git_repo_url: pds.git_repo_url.clone(),
@@ -1840,9 +1894,8 @@ fn build_control_cache_data_git_status(ws: &Workspace, error: Option<String>) ->
     let branch = ws
         .data_repo_branch
         .clone()
-        .or_else(|| pds.work_branch.clone())
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| Some(pds.base_ref.clone()));
+        .or_else(|| pds.effective_branch());
     let has_remote = !pds.git_repo_url.trim().is_empty();
     RepoGitStatus {
         scope: GitRepoScope::Data,
@@ -2032,15 +2085,11 @@ async fn get_workspace_git_status(
     };
 
     let data_expected_branch = ws
-        .data_repo_branch
-        .clone()
-        .or_else(|| {
-            ws.process_data_store
-                .as_ref()
-                .and_then(|p| p.work_branch.clone())
-        })
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| ws.process_data_store.as_ref().map(|p| p.base_ref.clone()));
+        .process_data_store
+        .as_ref()
+        .and_then(|p| p.effective_branch())
+        .or_else(|| ws.data_repo_branch.clone())
+        .filter(|s| !s.trim().is_empty());
 
     let resolved_pds = if q.scope.includes_data() && q.refresh_remote {
         if let Ok(lease) = s.repo_handle.acquire() {

@@ -1470,21 +1470,20 @@ impl GitWorkspaceService {
         cfg: &ProcessDataStoreConfig,
         override_branch: Option<&str>,
     ) -> String {
-        override_branch
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                cfg.work_branch
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-            .or_else(|| {
-                let b = cfg.base_ref.trim();
-                (!b.is_empty()).then_some(b)
-            })
+        cfg.configured_branch()
+            .or_else(|| override_branch.map(str::trim).filter(|s| !s.is_empty()))
             .unwrap_or("main")
             .to_string()
+    }
+
+    async fn is_git_ancestor(&self, dir: &Path, ancestor: &str, descendant: &str) -> bool {
+        self.run_git(
+            dir,
+            &[],
+            &["merge-base", "--is-ancestor", ancestor, descendant],
+        )
+        .await
+        .is_ok()
     }
 
     async fn configure_git_repo_identity(&self, dir: &Path) -> TaskFlowResult<()> {
@@ -1719,16 +1718,46 @@ impl GitWorkspaceService {
             }
         }
 
-        // Clean local dirty modifications if restoring a sealed commit on reactivation.
-        if expected_sha.is_some() && self.read_head_sha(&data_dir).await.is_some() {
-            let _ = self
-                .run_git(&data_dir, &[], &["reset", "--hard", "HEAD"])
-                .await;
-            let _ = self.run_git(&data_dir, &[], &["clean", "-fd"]).await;
-        }
-
-        let origin_branch = format!("origin/{branch}");
+        let local_branch = self
+            .run_git(
+                &data_dir,
+                &[],
+                &["symbolic-ref", "--quiet", "--short", "HEAD"],
+            )
+            .await
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let local_head = self.read_head_sha(&data_dir).await;
+        let local_dirty = self
+            .run_git(&data_dir, &[], &["status", "--porcelain"])
+            .await
+            .map(|out| out.lines().filter(|l| !l.trim().is_empty()).count() as u32)
+            .unwrap_or(0);
+        let origin_branch_ref = format!("refs/remotes/origin/{branch}");
+        let origin_branch_sha = self
+            .run_git(
+                &data_dir,
+                &[],
+                &["rev-parse", "--verify", &origin_branch_ref],
+            )
+            .await
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let local_branch_ref = format!("refs/heads/{branch}");
+        let local_branch_ref_sha = self
+            .run_git(
+                &data_dir,
+                &[],
+                &["rev-parse", "--verify", &local_branch_ref],
+            )
+            .await
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let origin_base = format!("origin/{}", cfg.base_ref.trim());
+
         if let Some(sha) = expected_sha.filter(|s| !s.is_empty()) {
             if self
                 .run_git(&data_dir, &[], &["cat-file", "-e", sha])
@@ -1741,15 +1770,69 @@ impl GitWorkspaceService {
                 self.run_git(&data_dir, &auth, &["fetch", "origin", sha])
                     .await?;
             }
-            self.run_git(&data_dir, &[], &["checkout", "-B", &branch, sha])
-                .await?;
-        } else if self
-            .run_git(&data_dir, &[], &["rev-parse", "--verify", &origin_branch])
-            .await
-            .is_ok()
+            let already_on_branch_and_ahead = local_branch.as_deref() == Some(branch.as_str())
+                && match local_head.as_deref() {
+                    Some(head) if !head.is_empty() => {
+                        self.is_git_ancestor(&data_dir, sha, head).await
+                    }
+                    _ => false,
+                };
+            if !already_on_branch_and_ahead {
+                if local_head.is_some() {
+                    let _ = self
+                        .run_git(&data_dir, &[], &["reset", "--hard", "HEAD"])
+                        .await;
+                    let _ = self.run_git(&data_dir, &[], &["clean", "-fd"]).await;
+                }
+                self.run_git(&data_dir, &[], &["checkout", "-B", &branch, sha])
+                    .await?;
+            }
+        } else if local_branch.as_deref() == Some(branch.as_str())
+            && let Some(ref head) = local_head
         {
-            self.run_git(&data_dir, &[], &["checkout", "-B", &branch, &origin_branch])
-                .await?;
+            if let Some(ref remote_sha) = origin_branch_sha
+                && head != remote_sha
+                && local_dirty == 0
+                && self.is_git_ancestor(&data_dir, head, remote_sha).await
+            {
+                self.run_git(&data_dir, &[], &["merge", "--ff-only", &origin_branch_ref])
+                    .await?;
+            }
+        } else if local_head.is_some() {
+            if local_dirty == 0 {
+                let local_strictly_behind_remote = match (
+                    local_branch_ref_sha.as_deref(),
+                    origin_branch_sha.as_deref(),
+                ) {
+                    (Some(lb), Some(r)) => lb != r && self.is_git_ancestor(&data_dir, lb, r).await,
+                    _ => false,
+                };
+                if local_branch_ref_sha.is_some() && !local_strictly_behind_remote {
+                    self.run_git(&data_dir, &[], &["checkout", &branch]).await?;
+                } else if origin_branch_sha.is_some() {
+                    self.run_git(
+                        &data_dir,
+                        &[],
+                        &["checkout", "-B", &branch, &origin_branch_ref],
+                    )
+                    .await?;
+                } else if !cfg.base_ref.trim().is_empty()
+                    && self
+                        .run_git(&data_dir, &[], &["rev-parse", "--verify", &origin_base])
+                        .await
+                        .is_ok()
+                {
+                    self.run_git(&data_dir, &[], &["checkout", "-B", &branch, &origin_base])
+                        .await?;
+                }
+            }
+        } else if origin_branch_sha.is_some() {
+            self.run_git(
+                &data_dir,
+                &[],
+                &["checkout", "-B", &branch, &origin_branch_ref],
+            )
+            .await?;
         } else if !cfg.base_ref.trim().is_empty()
             && self
                 .run_git(&data_dir, &[], &["rev-parse", "--verify", &origin_base])
@@ -1758,7 +1841,7 @@ impl GitWorkspaceService {
         {
             self.run_git(&data_dir, &[], &["checkout", "-B", &branch, &origin_base])
                 .await?;
-        } else if self.read_head_sha(&data_dir).await.is_none() {
+        } else {
             self.run_git(
                 &data_dir,
                 &[],
@@ -1830,6 +1913,32 @@ impl GitWorkspaceService {
         let (_, initial_head, dirty_count, _) = self
             .inspect_data_repo_status_opts(data_dir, Some(&target_branch), false)
             .await;
+
+        if !(is_quiesce && cfg.sync_policy == DataRepoSyncPolicy::ManualPushOnly) {
+            let live_symbolic_branch = self
+                .run_git(
+                    data_dir,
+                    &[],
+                    &["symbolic-ref", "--quiet", "--short", "HEAD"],
+                )
+                .await
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            match live_symbolic_branch.as_deref() {
+                None if initial_head.is_some() => {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "process data repo is in detached HEAD state; switch back to configured branch '{target_branch}' before pushing"
+                    )));
+                }
+                Some(b) if b != target_branch => {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "checked-out branch '{b}' differs from configured branch '{target_branch}'; switch back to '{target_branch}' and clean up temporary branches before pushing"
+                    )));
+                }
+                _ => {}
+            }
+        }
 
         let auth = Self::git_auth_env(&cfg.git_repo_url, resolved_pds_git_token(cfg));
         match cfg.sync_policy {
@@ -3065,12 +3174,10 @@ impl GitWorkspaceService {
             let pds = req.process_data_store.as_ref().expect("checked enabled");
             match self.resolve_existing_data_dir(&safe_ws_id, req.work_dir.as_deref()) {
                 Ok(data_dir) => {
-                    let expected_branch = req
-                        .data_expected_branch
-                        .clone()
-                        .or_else(|| pds.work_branch.clone())
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| Some(pds.base_ref.clone()));
+                    let expected_branch = Some(Self::effective_data_branch(
+                        pds,
+                        req.data_expected_branch.as_deref(),
+                    ));
                     let opts = InspectRepoGitStatusOpts {
                         workspace_id: safe_ws_id.clone(),
                         scope: GitRepoScope::Data,
@@ -3089,11 +3196,10 @@ impl GitWorkspaceService {
                     is_git_repo: false,
                     source: GitStatusSource::AgentLive,
                     local_path: None,
-                    branch: req
-                        .data_expected_branch
-                        .clone()
-                        .or_else(|| pds.work_branch.clone())
-                        .or_else(|| Some(pds.base_ref.clone())),
+                    branch: Some(Self::effective_data_branch(
+                        pds,
+                        req.data_expected_branch.as_deref(),
+                    )),
                     detached_head: false,
                     head_sha: None,
                     has_uncommitted_changes: false,
@@ -6370,6 +6476,248 @@ mod tests {
         let r4 = svc.refresh_data_repo_now(&req).await.unwrap();
         assert_eq!(r4.status, "DETACHED_HEAD_SKIPPED");
         assert!(!r4.updated);
+    }
+
+    #[tokio::test]
+    async fn checkout_data_repo_never_rewinds_ahead_mainline_and_fast_forwards_when_clean_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("remote.git");
+        let peer = tmp.path().join("peer");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&peer).unwrap();
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().join("wsroot").to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        svc.run_git(&bare, &[], &["init", "--bare"]).await.unwrap();
+        svc.run_git(&peer, &[], &["init"]).await.unwrap();
+        svc.configure_git_repo_identity(&peer).await.unwrap();
+        std::fs::write(peer.join("data.txt"), "v1\n").unwrap();
+        svc.run_git(&peer, &[], &["add", "-A"]).await.unwrap();
+        svc.run_git(&peer, &[], &["commit", "-m", "v1"])
+            .await
+            .unwrap();
+        svc.run_git(&peer, &[], &["branch", "-M", "master"])
+            .await
+            .unwrap();
+        svc.run_git(
+            &peer,
+            &[],
+            &["remote", "add", "origin", &bare.to_string_lossy()],
+        )
+        .await
+        .unwrap();
+        svc.run_git(&peer, &[], &["push", "-u", "origin", "master"])
+            .await
+            .unwrap();
+        let v1_sha = svc.read_head_sha(&peer).await.unwrap();
+
+        let pds = ProcessDataStoreConfig {
+            enabled: true,
+            git_repo_url: bare.to_string_lossy().to_string(),
+            base_ref: "master".into(),
+            work_branch: None,
+            credential_ref: None,
+            sync_policy: DataRepoSyncPolicy::ManualPushOnly,
+            clone_depth: None,
+            required_disk_mb: 1,
+            storage_tags: vec![],
+        };
+
+        // Initial checkout with blank work_branch follows base_ref ("master").
+        let c1 = svc
+            .checkout_data_repo(
+                "WS-KEEP-AHEAD",
+                None,
+                &pds,
+                Some("stale-override"),
+                None,
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(c1.data_repo_branch, "master");
+        assert_eq!(c1.head_sha.as_deref(), Some(v1_sha.as_str()));
+
+        let data_dir = std::path::PathBuf::from(&c1.active_data_dir);
+        // Peer pushes v2 -> clean local master behind remote fast-forwards on checkout_data_repo(..., None).
+        std::fs::write(peer.join("data.txt"), "v2\n").unwrap();
+        svc.run_git(&peer, &[], &["add", "-A"]).await.unwrap();
+        svc.run_git(&peer, &[], &["commit", "-m", "v2"])
+            .await
+            .unwrap();
+        svc.run_git(&peer, &[], &["push", "origin", "master"])
+            .await
+            .unwrap();
+        let v2_sha = svc.read_head_sha(&peer).await.unwrap();
+
+        let c2 = svc
+            .checkout_data_repo("WS-KEEP-AHEAD", None, &pds, None, None, &[])
+            .await
+            .unwrap();
+        assert_eq!(c2.head_sha.as_deref(), Some(v2_sha.as_str()));
+
+        // Local unpushed commit v3 + dirty WIP must NOT be rewound by stale expected_sha=v1_sha or wiped.
+        std::fs::write(data_dir.join("data.txt"), "v3\n").unwrap();
+        svc.run_git(&data_dir, &[], &["add", "-A"]).await.unwrap();
+        svc.run_git(&data_dir, &[], &["commit", "-m", "v3-local"])
+            .await
+            .unwrap();
+        let v3_sha = svc.read_head_sha(&data_dir).await.unwrap();
+        std::fs::write(data_dir.join("wip.txt"), "keep-me\n").unwrap();
+
+        let c3 = svc
+            .checkout_data_repo("WS-KEEP-AHEAD", None, &pds, None, Some(&v1_sha), &[])
+            .await
+            .unwrap();
+        assert_eq!(c3.head_sha.as_deref(), Some(v3_sha.as_str()));
+        assert_eq!(c3.dirty_count, 1);
+        assert_eq!(
+            std::fs::read_to_string(data_dir.join("wip.txt")).unwrap(),
+            "keep-me\n"
+        );
+
+        let c4 = svc
+            .checkout_data_repo("WS-KEEP-AHEAD", None, &pds, None, None, &[])
+            .await
+            .unwrap();
+        assert_eq!(c4.head_sha.as_deref(), Some(v3_sha.as_str()));
+        assert_eq!(c4.dirty_count, 1);
+    }
+
+    #[tokio::test]
+    async fn push_data_repo_rejects_detached_head_and_temporary_branch_mismatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("remote.git");
+        let peer = tmp.path().join("peer");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&peer).unwrap();
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().join("wsroot").to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        svc.run_git(&bare, &[], &["init", "--bare"]).await.unwrap();
+        svc.run_git(&peer, &[], &["init"]).await.unwrap();
+        svc.configure_git_repo_identity(&peer).await.unwrap();
+        std::fs::write(peer.join("README.md"), "init\n").unwrap();
+        svc.run_git(&peer, &[], &["add", "-A"]).await.unwrap();
+        svc.run_git(&peer, &[], &["commit", "-m", "init"])
+            .await
+            .unwrap();
+        svc.run_git(&peer, &[], &["branch", "-M", "master"])
+            .await
+            .unwrap();
+        svc.run_git(
+            &peer,
+            &[],
+            &["remote", "add", "origin", &bare.to_string_lossy()],
+        )
+        .await
+        .unwrap();
+        svc.run_git(&peer, &[], &["push", "-u", "origin", "master"])
+            .await
+            .unwrap();
+
+        let pds = ProcessDataStoreConfig {
+            enabled: true,
+            git_repo_url: bare.to_string_lossy().to_string(),
+            base_ref: "master".into(),
+            work_branch: None,
+            credential_ref: None,
+            sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+            clone_depth: None,
+            required_disk_mb: 1,
+            storage_tags: vec![],
+        };
+        let co = svc
+            .checkout_data_repo("WS-PUSH-GUARD", None, &pds, None, None, &[])
+            .await
+            .unwrap();
+        let data_dir = std::path::PathBuf::from(&co.active_data_dir);
+
+        // Temporary branch must be rejected instead of pushing temp commits onto master.
+        svc.run_git(&data_dir, &[], &["checkout", "-b", "tmp/debug"])
+            .await
+            .unwrap();
+        std::fs::write(data_dir.join("tmp.txt"), "debug\n").unwrap();
+        let push_req = PushDataRepoRequest {
+            workspace_id: "WS-PUSH-GUARD".into(),
+            work_dir: None,
+            epoch: 1,
+            instance_token: String::new(),
+            process_data_store: pds.clone(),
+            message: Some("push check".into()),
+        };
+        let err_temp = svc.push_data_repo_now(&push_req).await.unwrap_err();
+        assert!(matches!(err_temp, TaskFlowError::InvalidRequest(_)));
+
+        // Detached HEAD must also be rejected.
+        svc.run_git(&data_dir, &[], &["checkout", "--detach", "HEAD"])
+            .await
+            .unwrap();
+        let err_detach = svc.push_data_repo_now(&push_req).await.unwrap_err();
+        assert!(matches!(err_detach, TaskFlowError::InvalidRequest(_)));
+
+        // Switching back to master and cleaning up the temporary branch allows push to succeed.
+        svc.run_git(&data_dir, &[], &["checkout", "master"])
+            .await
+            .unwrap();
+        svc.run_git(&data_dir, &[], &["branch", "-D", "tmp/debug"])
+            .await
+            .unwrap();
+        let pushed = svc.push_data_repo_now(&push_req).await.unwrap();
+        assert_eq!(pushed.data_repo_branch, "master");
+    }
+
+    #[tokio::test]
+    async fn push_data_repo_rejects_unborn_branch_mismatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("remote.git");
+        std::fs::create_dir_all(&bare).unwrap();
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().join("wsroot").to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        svc.run_git(&bare, &[], &["init", "--bare"]).await.unwrap();
+
+        let data_dir = svc
+            .workspace_root()
+            .join(".workdata")
+            .join("WS-UNBORN-GUARD");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        svc.run_git(&data_dir, &[], &["init", "-b", "main"])
+            .await
+            .unwrap();
+        std::fs::write(data_dir.join("seed.txt"), "hello\n").unwrap();
+
+        let pds = ProcessDataStoreConfig {
+            enabled: true,
+            git_repo_url: bare.to_string_lossy().to_string(),
+            base_ref: "master".into(),
+            work_branch: None,
+            credential_ref: None,
+            sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+            clone_depth: None,
+            required_disk_mb: 1,
+            storage_tags: vec![],
+        };
+        let err = svc
+            .push_data_repo_now(&PushDataRepoRequest {
+                workspace_id: "WS-UNBORN-GUARD".into(),
+                work_dir: None,
+                epoch: 1,
+                instance_token: String::new(),
+                process_data_store: pds,
+                message: Some("unborn push".into()),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TaskFlowError::InvalidRequest(_)));
+        // Unborn repo must NOT have committed on main before failing.
+        assert!(svc.read_head_sha(&data_dir).await.is_none());
     }
 
     #[test]
