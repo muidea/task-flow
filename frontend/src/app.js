@@ -250,6 +250,7 @@ const state = {
   includePrereleases: null,
   overview: null,
   nodes: [],
+  nodesLoaded: false,
   workspaces: [],
   allWorkspaces: [],
   migrations: [],
@@ -1889,7 +1890,8 @@ async function refreshData() {
     ]);
 
     state.overview = overview;
-    state.nodes = nodes;
+    state.nodes = Array.isArray(nodes) ? nodes : [];
+    state.nodesLoaded = true;
     state.workspaces = workspaces;
     state.allWorkspaces = allWorkspaces;
     state.migrations = migrations;
@@ -3650,15 +3652,43 @@ function clearConsolePendingAttachments() {
   renderConsoleComposerAttachments();
 }
 
+function evaluateNodeOnlineForAttach(node, assignedNodeId, nodesLoaded = true) {
+  if (!node) {
+    if (!nodesLoaded) {
+      return { ok: true, reason: '' };
+    }
+    return {
+      ok: false,
+      reason: `托管节点 ${assignedNodeId} 未在节点列表中找到或已下线，无法上传附件至节点临时目录`,
+    };
+  }
+  const adminStatus = node.admin_status;
+  const healthStatus = node.health_status;
+  if (adminStatus === 'ONLINE' && healthStatus === 'HEALTHY') {
+    return { ok: true, reason: '' };
+  }
+  const admLabel = ADMIN_META[adminStatus]?.label || adminStatus || '未知';
+  const hlthLabel = HEALTH_META[healthStatus]?.label || healthStatus || '未知';
+  const statusPair = `${adminStatus || 'UNKNOWN'}/${healthStatus || 'UNKNOWN'}`;
+  const detail =
+    adminStatus !== 'ONLINE'
+      ? `当前${admLabel} (${statusPair})`
+      : `当前状态${hlthLabel} (${statusPair})`;
+  return {
+    ok: false,
+    reason: `托管节点 ${assignedNodeId} ${detail}，无法上传附件至节点临时目录`,
+  };
+}
+
 function getConsoleAttachCapability() {
   const lc = state.liveConsole;
   if (!lc?.open || lc.channel === 'pty') {
     return { ok: false, reason: '当前终端模式不支持附件，请切回 ACP 对话模式' };
   }
-  if (lc.wsStatus === 'MIGRATING') {
+  const w = getConsoleWorkspace();
+  if (lc.wsStatus === 'MIGRATING' || w?.status === 'MIGRATING') {
     return { ok: false, reason: '工作区正在迁移中，暂不可上传附件' };
   }
-  const w = getConsoleWorkspace();
   if (!w?.assigned_node_id || w.status === 'UNBOUND') {
     return {
       ok: false,
@@ -3666,17 +3696,15 @@ function getConsoleAttachCapability() {
     };
   }
   const node = (state.nodes || []).find(n => n.node_id === w.assigned_node_id);
-  if (node && node.status !== 'ONLINE') {
-    return {
-      ok: false,
-      reason: `托管节点 ${w.assigned_node_id} 当前离线 (${node.status})，无法上传附件至节点临时目录`,
-    };
-  }
-  return { ok: true, reason: '' };
+  return evaluateNodeOnlineForAttach(node, w.assigned_node_id, state.nodesLoaded);
 }
 
 function addConsolePendingFiles(fileList) {
   const lc = state.liveConsole;
+  if (lc._uploadingAttachments) {
+    toast('附件正在上传中，请稍候再添加新文件', true);
+    return;
+  }
   const cap = getConsoleAttachCapability();
   if (!cap.ok) {
     toast(cap.reason, true);
@@ -5981,11 +6009,21 @@ function renderWorkspaceConsoleControls() {
     const attachCap = getConsoleAttachCapability();
     const attachBtn = document.getElementById('wc-composer-attach-btn');
     if (attachBtn) {
+      const uploading = Boolean(lc._uploadingAttachments);
+      const interactiveAttach = attachCap.ok && !uploading;
       attachBtn.classList.remove('hidden');
-      attachBtn.disabled = !attachCap.ok || Boolean(lc._uploadingAttachments);
-      attachBtn.title = attachCap.ok
-        ? '附加图片或文件（也可直接粘贴截图或拖拽文件到输入框）'
-        : attachCap.reason;
+      attachBtn.disabled = uploading;
+      attachBtn.setAttribute('aria-disabled', String(!interactiveAttach));
+      attachBtn.classList.toggle('opacity-45', !interactiveAttach);
+      attachBtn.classList.toggle('cursor-not-allowed', !interactiveAttach);
+      attachBtn.classList.toggle('hover:bg-indigo-50', interactiveAttach);
+      attachBtn.classList.toggle('hover:border-indigo-300', interactiveAttach);
+      attachBtn.classList.toggle('hover:text-indigo-700', interactiveAttach);
+      attachBtn.title = uploading
+        ? '正在上传附件...'
+        : attachCap.ok
+          ? '附加图片或文件（也可直接粘贴截图或拖拽文件到输入框）'
+          : attachCap.reason;
     }
     if (inpEl) {
       inpEl.disabled = isMigrating;
@@ -7584,12 +7622,19 @@ async function openLiveConsole(wsId, opts = {}) {
   window.scrollTo({ top: 0, behavior: 'smooth' });
   loadWorkspaceGitStatus(wsId, { refreshRemote: false, scope: 'all', silent: true });
 
-  const [detailRes, snapRes, wsResRes] = await Promise.allSettled([
+  const needsNodes = !state.nodesLoaded;
+  const [detailRes, snapRes, wsResRes, nodesRes] = await Promise.allSettled([
     api.getWorkspaceDetail(wsId),
     api.getWorkspaceRuntime(wsId, 200),
     api.getWorkspaceResources(wsId),
+    ...(needsNodes ? [api.getNodes()] : []),
   ]);
   if (state.liveConsole.wsId !== wsId || !state.liveConsole.open) return;
+
+  if (needsNodes && nodesRes?.status === 'fulfilled' && Array.isArray(nodesRes.value)) {
+    state.nodes = nodesRes.value;
+    state.nodesLoaded = true;
+  }
 
   const detail = detailRes.status === 'fulfilled' ? detailRes.value : null;
   const snap = snapRes.status === 'fulfilled' ? snapRes.value : null;
@@ -10340,7 +10385,7 @@ document.getElementById('wc-pty-size')?.addEventListener('change', async e => {
         uploadedRefs = [...uploadedRefs, ...freshRefs];
       } catch (err) {
         const msg = String(err?.message || '');
-        if (/not bound|unbound|offline|node/i.test(msg)) {
+        if (/not bound to a running node|workspace .* is unbound/i.test(msg)) {
           toast('工作区尚未绑定在线节点，请先发送首条文本指令拉起节点后再附带图片/文件', true);
         } else {
           toast(`上传对话附件失败: ${msg}`, true);

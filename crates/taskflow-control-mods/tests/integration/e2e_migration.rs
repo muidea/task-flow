@@ -7392,3 +7392,496 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .shutdown_checked(ShutdownOptions::default())
         .await;
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_workspace_chat_attachments_upload_online_offline_and_turn_delivery() {
+    use taskflow_proto::{
+        PatchNodeRequest, SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse,
+        UploadChatAttachmentsResponse, WorkspaceSessionHistoryResponse,
+    };
+
+    fn build_att_multipart(boundary: &str, files: &[(&str, &str, &[u8])]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (filename, content_type, bytes) in files {
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(bytes);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        body
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let ctrl_root = tmp.path().join("control");
+    let ws_a = tmp.path().join("ws-a");
+    let scratch_a = tmp.path().join("scratch-a");
+    std::fs::create_dir_all(&ws_a).unwrap();
+    std::fs::create_dir_all(&scratch_a).unwrap();
+
+    let mock_script = tmp.path().join("mock_acp_attachments.py");
+    std::fs::write(
+        &mock_script,
+        r#"import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+sess_seq = 0
+for raw in iter(sys.stdin.readline, ""):
+    raw = raw.strip()
+    if not raw:
+        continue
+    req = json.loads(raw)
+    method = req.get("method")
+    rid = req.get("id")
+    params = req.get("params", {})
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "mock-acp-att", "version": "1.0.0"},
+                "agentCapabilities": {
+                    "loadSession": False,
+                    "promptCapabilities": {"image": True, "embeddedContext": True}
+                }
+            }
+        })
+    elif method == "session/new":
+        sess_seq += 1
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": f"mock-att-{sess_seq}"}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        prompt_items = params.get("prompt", [])
+        parts = []
+        for item in prompt_items:
+            t = item.get("type")
+            if t == "text":
+                parts.append(item.get("text", ""))
+            elif t == "image":
+                parts.append("[IMG:" + item.get("mimeType", "") + "]")
+            elif t == "resource":
+                res = item.get("resource", {})
+                parts.append("[RES:" + res.get("uri", "") + "]")
+        summary = " ".join(parts)
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"ATT_OK:{summary}"}
+                }
+            }
+        })
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+    elif rid is not None:
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+"#,
+    )
+    .unwrap();
+
+    let script_toml_path = toml_path(&mock_script);
+    let profiles_a = format!(
+        r#"
+[[modules.session-supervisor.config.agent_profiles]]
+id = "mock-acp"
+name = "Mock ACP Attachments"
+command = "python3"
+args = ["-u", "{script_toml_path}"]
+default_permission_mode = "AUTO_IN_WORKSPACE"
+"#
+    );
+
+    let admin_tok = "att-admin";
+    let (ctrl_handle, ctrl_url) = start_control(&ctrl_root, Some(admin_tok), None).await;
+    let (agent_a, _url_a) = start_agent_with_acp(
+        "node-a",
+        &ws_a,
+        &scratch_a,
+        &ctrl_url,
+        None,
+        false,
+        &profiles_a,
+    )
+    .await;
+
+    let client = no_proxy_client();
+    wait_nodes_healthy(&client, &ctrl_url, Some(admin_tok), &["node-a"]).await;
+
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(admin_tok)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "Chat Attachments E2E WS".into(),
+            owner_group: "dev".into(),
+            common_goal: "Verify chat attachment upload when node is ONLINE vs DRAINING vs OFFLINE"
+                .into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: Default::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some("att-proj".into()),
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 1) UNBOUND workspace cannot accept chat attachments and explains why.
+    let boundary = "----E2EAttBoundary01";
+    let unbound_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/chat-attachments",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(build_att_multipart(
+            boundary,
+            &[("note.txt", "text/plain", b"unbound check")],
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unbound_resp.status(), reqwest::StatusCode::CONFLICT);
+    let unbound_body = unbound_resp.text().await.unwrap();
+    assert!(
+        unbound_body.contains("not bound to a running node"),
+        "expected unbound reason in 409 body, got: {unbound_body}"
+    );
+
+    // 2) Bind workspace via an initial ACP turn on node-a and verify /api/v1/nodes schema.
+    let t1_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "hello bind".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("mock-acp".into()),
+            permission_mode: None,
+            model: None,
+            thought_level: None,
+            target_node_id: Some("node-a".into()),
+            idempotency_key: Some("att-bind-turn-1".into()),
+            attachments: Vec::new(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        t1_resp.status().is_success(),
+        "initial bind turn failed: {}",
+        t1_resp.status()
+    );
+    let t1: SubmitWorkspaceTurnResponse = t1_resp.json().await.unwrap();
+
+    let mut bound_idle = false;
+    for _ in 0..200 {
+        let d: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.workspace.assigned_node_id.as_deref() == Some("node-a")
+            && d.workspace.status != WorkspaceStatus::Active
+            && d.items.iter().any(|i| {
+                i.item_id == t1.item_id
+                    && matches!(
+                        i.status,
+                        TaskItemStatus::SessionIdle | TaskItemStatus::Completed
+                    )
+            })
+        {
+            bound_idle = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(bound_idle, "workspace must bind to node-a and settle idle");
+
+    let nodes_raw: Vec<Value> = client
+        .get(format!("{ctrl_url}/api/v1/nodes"))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let node_a_json = nodes_raw
+        .iter()
+        .find(|n| n.get("node_id").and_then(Value::as_str) == Some("node-a"))
+        .expect("node-a must exist in /api/v1/nodes");
+    assert_eq!(
+        node_a_json.get("admin_status").and_then(Value::as_str),
+        Some("ONLINE")
+    );
+    assert_eq!(
+        node_a_json.get("health_status").and_then(Value::as_str),
+        Some("HEALTHY")
+    );
+    assert!(
+        node_a_json.get("status").is_none(),
+        "WorkerNodeView JSON must not expose a legacy top-level `status` field: {node_a_json}"
+    );
+
+    // 3) ONLINE + HEALTHY upload succeeds and writes files under node tmp/chat-attachments/.
+    let txt_bytes = b"console attachment upload check\n";
+    let png_bytes: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01];
+    let up_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/chat-attachments",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(build_att_multipart(
+            boundary,
+            &[
+                ("report.txt", "text/plain", txt_bytes),
+                ("shot.png", "image/png", png_bytes),
+            ],
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status(), reqwest::StatusCode::CREATED);
+    let up: UploadChatAttachmentsResponse = up_resp.json().await.unwrap();
+    assert_eq!(up.workspace_id, ws.workspace_id);
+    assert_eq!(up.attachments.len(), 2);
+
+    let ws_tmp_root = scratch_a.join("workspaces").join(&ws.workspace_id);
+    for att in &up.attachments {
+        let on_disk = ws_tmp_root.join(&att.rel_path);
+        assert!(
+            on_disk.is_file(),
+            "uploaded attachment missing on disk: {}",
+            on_disk.display()
+        );
+        let stored = std::fs::read(&on_disk).unwrap();
+        match att.filename.as_str() {
+            "report.txt" => assert_eq!(stored.as_slice(), txt_bytes, "report.txt content mismatch"),
+            "shot.png" => assert_eq!(stored.as_slice(), png_bytes, "shot.png content mismatch"),
+            other => panic!("unexpected attachment filename stored on disk: {other}"),
+        }
+    }
+
+    // 4) Deliver uploaded attachments in ACP turn #2 and verify turn completes.
+    let t2_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "inspect attached files".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("mock-acp".into()),
+            permission_mode: None,
+            model: None,
+            thought_level: None,
+            target_node_id: Some("node-a".into()),
+            idempotency_key: Some("att-turn-2".into()),
+            attachments: up.attachments.clone(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        t2_resp.status().is_success(),
+        "attachment turn #2 submit failed: {}",
+        t2_resp.status()
+    );
+
+    let mut att_delivered = false;
+    for _ in 0..100 {
+        let hist: WorkspaceSessionHistoryResponse = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/sessions/main/history",
+                ws.workspace_id
+            ))
+            .bearer_auth(admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if hist.events.iter().any(|e| {
+            let s = e.payload.to_string();
+            s.contains("ATT_OK")
+                && s.contains("report.txt")
+                && s.contains("shot.png")
+                && s.contains("[IMG:image/png]")
+                && s.contains("[RES:")
+        }) {
+            att_delivered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(
+        att_delivered,
+        "Turn #2 must deliver uploaded chat attachments and emit ATT_OK in history"
+    );
+
+    // 5) DRAINING node rejects upload with explicit admin_status=DRAINING error.
+    client
+        .patch(format!("{ctrl_url}/api/v1/nodes/node-a"))
+        .bearer_auth(admin_tok)
+        .json(&PatchNodeRequest {
+            admin_status: Some(NodeAdminStatus::Draining),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let draining_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/chat-attachments",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(build_att_multipart(
+            boundary,
+            &[("draining.txt", "text/plain", b"draining check")],
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(draining_resp.status(), reqwest::StatusCode::CONFLICT);
+    let draining_body = draining_resp.text().await.unwrap();
+    assert!(
+        draining_body.contains("is not online") && draining_body.contains("admin_status=DRAINING"),
+        "expected draining reason in 409 body, got: {draining_body}"
+    );
+
+    // 6) Recover node back to ONLINE -> upload succeeds again.
+    client
+        .patch(format!("{ctrl_url}/api/v1/nodes/node-a"))
+        .bearer_auth(admin_tok)
+        .json(&PatchNodeRequest {
+            admin_status: Some(NodeAdminStatus::Online),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    wait_nodes_healthy(&client, &ctrl_url, Some(admin_tok), &["node-a"]).await;
+
+    let recovered_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/chat-attachments",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(build_att_multipart(
+            boundary,
+            &[("recovered.txt", "text/plain", b"recovered ok")],
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(recovered_resp.status(), reqwest::StatusCode::CREATED);
+
+    // 7) Shut down agent_a first so heartbeats do not auto-flip OFFLINE back to ONLINE,
+    // then mark node-a OFFLINE and verify upload rejects with explicit admin_status=OFFLINE.
+    let _ = agent_a.shutdown_checked(ShutdownOptions::default()).await;
+    client
+        .patch(format!("{ctrl_url}/api/v1/nodes/node-a"))
+        .bearer_auth(admin_tok)
+        .json(&PatchNodeRequest {
+            admin_status: Some(NodeAdminStatus::Offline),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let offline_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/chat-attachments",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(build_att_multipart(
+            boundary,
+            &[("offline.txt", "text/plain", b"offline check")],
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(offline_resp.status(), reqwest::StatusCode::CONFLICT);
+    let offline_body = offline_resp.text().await.unwrap();
+    assert!(
+        offline_body.contains("is not online") && offline_body.contains("admin_status=OFFLINE"),
+        "expected offline reason in 409 body, got: {offline_body}"
+    );
+
+    let _ = ctrl_handle
+        .shutdown_checked(ShutdownOptions::default())
+        .await;
+}

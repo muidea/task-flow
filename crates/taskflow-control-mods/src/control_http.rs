@@ -1800,6 +1800,7 @@ async fn resolve_workspace_file_target(
         None => None,
     };
     let can_live = ws.status != WorkspaceStatus::Migrating
+        && ws.status != WorkspaceStatus::Unbound
         && node.as_ref().is_some_and(|n| {
             n.node.admin_status == NodeAdminStatus::Online
                 && n.node.health_status == NodeHealthStatus::Healthy
@@ -4998,6 +4999,43 @@ async fn post_reclaim_workspace_subsessions(
     Ok(Json(res))
 }
 
+fn format_chat_attachment_unavailable_reason(
+    ws: &Workspace,
+    node: Option<&WorkerNodeView>,
+) -> String {
+    if ws.status == WorkspaceStatus::Migrating {
+        return format!(
+            "workspace '{}' is currently migrating; wait for migration completion before uploading chat attachments",
+            ws.workspace_id
+        );
+    }
+    if ws.status == WorkspaceStatus::Unbound || ws.assigned_node_id.is_none() {
+        return format!(
+            "workspace '{}' is not bound to a running node; send a text turn or bind a node before uploading chat attachments",
+            ws.workspace_id
+        );
+    }
+    let nid = ws.assigned_node_id.as_deref().unwrap_or("");
+    let Some(n) = node else {
+        return format!(
+            "hosted node '{nid}' for workspace '{}' was not found or is offline",
+            ws.workspace_id
+        );
+    };
+    if n.node.admin_status != NodeAdminStatus::Online {
+        return format!(
+            "hosted node '{nid}' is not online (admin_status={}, health_status={}); cannot upload chat attachments",
+            n.node.admin_status.as_str(),
+            n.node.health_status.as_str(),
+        );
+    }
+    format!(
+        "hosted node '{nid}' is unhealthy (admin_status={}, health_status={}); cannot upload chat attachments",
+        n.node.admin_status.as_str(),
+        n.node.health_status.as_str(),
+    )
+}
+
 async fn post_upload_workspace_chat_attachments(
     State(s): State<HttpState>,
     headers: HeaderMap,
@@ -5019,6 +5057,20 @@ async fn post_upload_workspace_chat_attachments(
         )
         .into());
     }
+    let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
+    if !can_live {
+        return Err(
+            TaskFlowError::Conflict(format_chat_attachment_unavailable_reason(
+                &ws,
+                node.as_ref(),
+            ))
+            .into(),
+        );
+    }
+    let Some(ref n) = node else {
+        return Err(TaskFlowError::Conflict("workspace node unavailable".into()).into());
+    };
+
     let form = crate::draft_http::parse_multipart_form_data(ct, &body)?;
     if form.files.is_empty() {
         return Err(
@@ -5054,17 +5106,6 @@ async fn post_upload_workspace_chat_attachments(
             content_base64: BASE64.encode(&part.data),
         });
     }
-
-    let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
-    if !can_live {
-        return Err(TaskFlowError::Conflict(
-            "workspace must be bound to an online healthy non-migrating node before uploading chat attachments".into(),
-        )
-        .into());
-    }
-    let Some(ref n) = node else {
-        return Err(TaskFlowError::Conflict("workspace node unavailable".into()).into());
-    };
     let agent_req = AgentUploadChatAttachmentsRequest {
         workspace_id: ws.workspace_id.clone(),
         work_dir: Some(ws.work_dir.clone()),
@@ -6830,5 +6871,139 @@ mod tests {
                 assert!(text.contains(pat), "{label} missing {pat}");
             }
         }
+    }
+
+    #[test]
+    fn format_chat_attachment_unavailable_reason_distinguishes_all_states() {
+        use super::format_chat_attachment_unavailable_reason;
+        use taskflow_proto::{
+            GitRepoSource, HostInfo, InteractionTimeoutPolicy, NodeAdminStatus, NodeHealthStatus,
+            TaskPriority, WorkerNode, WorkerNodeView, Workspace, WorkspaceRetentionPolicy,
+            WorkspaceStatus,
+        };
+
+        let make_ws = |status: WorkspaceStatus, node_id: Option<&str>| Workspace {
+            workspace_id: "WS-ATT-TEST".into(),
+            name: "test".into(),
+            work_dir: "WS-ATT-TEST".into(),
+            owner_group: "core".into(),
+            common_goal: "goal".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            status,
+            assigned_node_id: node_id.map(str::to_string),
+            current_epoch: 1,
+            instance_token: None,
+            context_revision: 1,
+            head_state_id: None,
+            head_commit_sha: None,
+            context_digest_sha256: None,
+            process_data_store: None,
+            active_data_dir: None,
+            data_repo_branch: None,
+            data_repo_head_sha: None,
+            data_repo_dirty_count: 0,
+            data_disk_used_mb: 0,
+            node_synced_commit_sha: None,
+            resource_bundle_digest: None,
+            node_synced_resource_digest: None,
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            active_task_id: None,
+            active_item_id: None,
+            pending_interaction: None,
+            last_error: None,
+            runtime_seq: 0,
+            version: 1,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let make_node =
+            |admin_status: NodeAdminStatus, health_status: NodeHealthStatus| WorkerNodeView {
+                node: WorkerNode {
+                    node_id: "node-1".into(),
+                    name: "Node 1".into(),
+                    endpoint: "http://127.0.0.1:8082".into(),
+                    zone: "default".into(),
+                    capability_tags: vec![],
+                    max_slots: 4,
+                    cpu_usage_pct: 1.0,
+                    mem_usage_pct: 10.0,
+                    disk_total_mb: 102400,
+                    disk_used_mb: 1024,
+                    admin_status,
+                    health_status,
+                    last_report_seq: 1,
+                    last_heartbeat_at: None,
+                    created_at: String::new(),
+                    host_info: HostInfo::default(),
+                },
+                used_slots: 0,
+                reserved_slots: 0,
+                available_slots: 4,
+                disk_free_mb: 101376,
+                hosted_workspace_count: 1,
+                busy_workspace_count: 0,
+            };
+
+        let migrating = make_ws(WorkspaceStatus::Migrating, Some("node-1"));
+        assert!(
+            format_chat_attachment_unavailable_reason(&migrating, None).contains("migrating"),
+            "migrating workspace reason"
+        );
+
+        let unbound = make_ws(WorkspaceStatus::Unbound, None);
+        assert!(
+            format_chat_attachment_unavailable_reason(&unbound, None)
+                .contains("not bound to a running node"),
+            "unbound workspace reason"
+        );
+
+        let hosted = make_ws(WorkspaceStatus::Idle, Some("node-1"));
+        let missing = format_chat_attachment_unavailable_reason(&hosted, None);
+        assert!(
+            missing.contains("node-1") && missing.contains("was not found or is offline"),
+            "missing node reason: {missing}"
+        );
+
+        let offline = make_node(NodeAdminStatus::Offline, NodeHealthStatus::Healthy);
+        let offline_msg = format_chat_attachment_unavailable_reason(&hosted, Some(&offline));
+        assert!(
+            offline_msg.contains("is not online") && offline_msg.contains("admin_status=OFFLINE"),
+            "offline node reason: {offline_msg}"
+        );
+
+        let draining = make_node(NodeAdminStatus::Draining, NodeHealthStatus::Healthy);
+        let draining_msg = format_chat_attachment_unavailable_reason(&hosted, Some(&draining));
+        assert!(
+            draining_msg.contains("is not online")
+                && draining_msg.contains("admin_status=DRAINING"),
+            "draining node reason: {draining_msg}"
+        );
+
+        let suspect = make_node(NodeAdminStatus::Online, NodeHealthStatus::Suspect);
+        let suspect_msg = format_chat_attachment_unavailable_reason(&hosted, Some(&suspect));
+        assert!(
+            suspect_msg.contains("is unhealthy") && suspect_msg.contains("health_status=SUSPECT"),
+            "suspect node reason: {suspect_msg}"
+        );
+
+        let unreachable = make_node(NodeAdminStatus::Online, NodeHealthStatus::Unreachable);
+        let unreachable_msg =
+            format_chat_attachment_unavailable_reason(&hosted, Some(&unreachable));
+        assert!(
+            unreachable_msg.contains("is unhealthy")
+                && unreachable_msg.contains("health_status=UNREACHABLE"),
+            "unreachable node reason: {unreachable_msg}"
+        );
     }
 }
