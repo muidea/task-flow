@@ -423,6 +423,8 @@ pub struct AcpDriverConfig {
     pub agent_name: Option<String>,
     #[serde(default)]
     pub attachments: Vec<TurnAttachmentRef>,
+    #[serde(default)]
+    pub system_context: Option<String>,
 }
 
 fn default_acp_profile_id() -> String {
@@ -442,6 +444,7 @@ impl Default for AcpDriverConfig {
             thought_level: None,
             agent_name: None,
             attachments: Vec::new(),
+            system_context: None,
         }
     }
 }
@@ -1075,6 +1078,8 @@ pub enum WorkspaceInputPayload {
         thought_level: Option<String>,
         #[serde(default)]
         attachments: Vec<TurnAttachmentRef>,
+        #[serde(default)]
+        system_context: Option<String>,
     },
     CompleteSessionTurn {
         session_key: String,
@@ -1082,6 +1087,10 @@ pub enum WorkspaceInputPayload {
     },
     CloseSession {
         session_key: String,
+        #[serde(default)]
+        purge: bool,
+        #[serde(default)]
+        reclaim_record: Option<Value>,
     },
     SetSessionConfigOption {
         session_key: String,

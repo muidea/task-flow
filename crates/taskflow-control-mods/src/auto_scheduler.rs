@@ -1,9 +1,9 @@
 use crate::{
     messages::{
         MigrationExecuteMsg, NodeHealthChangedEvent, WorkspaceDispatchNextMsg,
-        WorkspaceSchedulableEvent, extract_payload,
+        WorkspaceReclaimSubsessionsMsg, WorkspaceSchedulableEvent, extract_payload,
     },
-    state_ledger::CONTROL_WORKSPACES_DISPATCH_NEXT,
+    state_ledger::{CONTROL_WORKSPACES_DISPATCH_NEXT, CONTROL_WORKSPACES_RECLAIM_SUBSESSIONS},
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use modorch::{prelude::*, *};
@@ -143,6 +143,10 @@ impl Module for AutoSchedulerModule {
         }
         let hub = ctx.event_hub.clone();
         let period = std::time::Duration::from_secs(self.config.scan_interval_secs.max(2));
+        let subsession_reclaim_cooldowns = Arc::new(std::sync::Mutex::new(HashMap::<
+            String,
+            DateTime<Utc>,
+        >::new()));
         self.scan_timer = Some(ctx.tasks.interval(
             IntervalSpec {
                 period,
@@ -151,6 +155,7 @@ impl Module for AutoSchedulerModule {
             Arc::new(move |_cancel| {
                 let repo_handle = repo_handle.clone();
                 let hub = hub.clone();
+                let reclaim_cooldowns = subsession_reclaim_cooldowns.clone();
                 Box::pin(async move {
                     let Ok(lease) = repo_handle.acquire() else {
                         return Ok(());
@@ -196,6 +201,49 @@ impl Module for AutoSchedulerModule {
                                     PublishPolicy::DropNewest,
                                 );
                             }
+                        }
+                    }
+                    // Periodically drive pending ephemeral `draft-*` sub-session main
+                    // reclamation and physical cleanup across restarts/transient failures.
+                    if let Ok(pending_ws_ids) =
+                        lease.list_workspaces_with_pending_subsession_work().await
+                        && !pending_ws_ids.is_empty()
+                    {
+                        let now = Utc::now();
+                        let to_dispatch: Vec<String> = {
+                            let mut guard =
+                                reclaim_cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.retain(|_, until| *until > now);
+                            let mut out = Vec::new();
+                            for ws_id in pending_ws_ids {
+                                if !guard.contains_key(&ws_id) {
+                                    guard.insert(
+                                        ws_id.clone(),
+                                        now + ChronoDuration::seconds(
+                                            IDLE_DISPATCH_RECOVERY_COOLDOWN_SECS,
+                                        ),
+                                    );
+                                    out.push(ws_id);
+                                }
+                            }
+                            out
+                        };
+                        for ws_id in to_dispatch {
+                            let _ = hub.command(
+                                CONTROL_WORKSPACES_RECLAIM_SUBSESSIONS,
+                                Destination::Component(ComponentRef::module("state-ledger")),
+                                WorkspaceReclaimSubsessionsMsg {
+                                    workspace_id: ws_id.clone(),
+                                    draft_ids: None,
+                                    include_idle_acp_sessions: false,
+                                    sweep_legacy_closed: false,
+                                    destroy_only: false,
+                                },
+                                MessageOptions {
+                                    lane_key: Some(format!("reclaim:{ws_id}")),
+                                    ..Default::default()
+                                },
+                            );
                         }
                     }
                     Ok(())

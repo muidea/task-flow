@@ -233,6 +233,13 @@ export class TaskFlowApiClient {
     });
   }
 
+  reclaimWorkspaceSubsessions(wsId, payload = {}) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/subsessions/reclaim`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
   uploadWorkspaceChatAttachments(wsId, formData) {
     return this._requestRawForm(`/workspaces/${encodeURIComponent(wsId)}/chat-attachments`, formData, 'POST');
   }

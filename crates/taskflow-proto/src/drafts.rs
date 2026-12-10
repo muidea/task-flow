@@ -232,6 +232,50 @@ impl DraftDispatchMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SubsessionReclaimStatus {
+    Active,
+    PendingMainReclaim,
+    MainReclaiming,
+    Reclaimed,
+    Destroyed,
+    ReclaimFailed,
+}
+
+impl SubsessionReclaimStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Active => "ACTIVE",
+            Self::PendingMainReclaim => "PENDING_MAIN_RECLAIM",
+            Self::MainReclaiming => "MAIN_RECLAIMING",
+            Self::Reclaimed => "RECLAIMED",
+            Self::Destroyed => "DESTROYED",
+            Self::ReclaimFailed => "RECLAIM_FAILED",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "ACTIVE" => Some(Self::Active),
+            "PENDING_MAIN_RECLAIM" => Some(Self::PendingMainReclaim),
+            "MAIN_RECLAIMING" => Some(Self::MainReclaiming),
+            "RECLAIMED" => Some(Self::Reclaimed),
+            "DESTROYED" => Some(Self::Destroyed),
+            "RECLAIM_FAILED" => Some(Self::ReclaimFailed),
+            _ => None,
+        }
+    }
+}
+
+/// Returns true when `session_key` identifies an ephemeral derived draft sub-session (`draft-*`).
+pub fn is_ephemeral_draft_session_key(session_key: &str) -> bool {
+    session_key
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("draft-")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum AttachmentHandoverStatus {
@@ -313,6 +357,10 @@ pub struct DraftExecutionSnapshot {
     pub item_deleted: bool,
     #[serde(default)]
     pub session_key: Option<String>,
+    #[serde(default)]
+    pub subsession_reclaim_status: Option<SubsessionReclaimStatus>,
+    #[serde(default)]
+    pub main_review_summary: Option<String>,
     #[serde(default)]
     pub last_error: Option<String>,
     #[serde(default)]
@@ -412,6 +460,16 @@ pub struct DraftEntry {
     pub last_review_note: Option<String>,
     #[serde(default)]
     pub last_reviewed_at: Option<String>,
+    #[serde(default)]
+    pub subsession_reclaim_status: Option<SubsessionReclaimStatus>,
+    #[serde(default)]
+    pub subsession_reclaimed_at: Option<String>,
+    #[serde(default)]
+    pub subsession_destroyed_at: Option<String>,
+    #[serde(default)]
+    pub main_review_item_id: Option<String>,
+    #[serde(default)]
+    pub main_review_summary: Option<String>,
     #[serde(default)]
     pub execution: Option<DraftExecutionSnapshot>,
 

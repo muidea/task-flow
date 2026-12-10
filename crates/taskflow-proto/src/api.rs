@@ -541,7 +541,43 @@ pub struct WorkspaceLinkedDraftSummary {
     pub dispatched_session_key: Option<String>,
     #[serde(default)]
     pub outcome_preview: Option<String>,
+    #[serde(default)]
+    pub subsession_reclaim_status: Option<crate::drafts::SubsessionReclaimStatus>,
+    #[serde(default)]
+    pub subsession_reclaimed_at: Option<String>,
+    #[serde(default)]
+    pub subsession_destroyed_at: Option<String>,
+    #[serde(default)]
+    pub main_review_summary: Option<String>,
+    #[serde(default)]
+    pub item_status: Option<crate::model::TaskItemStatus>,
+    #[serde(default)]
+    pub last_review_status: Option<String>,
+    #[serde(default)]
+    pub last_review_note: Option<String>,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ReclaimWorkspaceSubsessionsRequest {
+    #[serde(default)]
+    pub draft_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub include_idle_acp_sessions: Option<bool>,
+    #[serde(default)]
+    pub sweep_legacy_closed: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReclaimWorkspaceSubsessionsResponse {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub triggered_main_reclaim_draft_ids: Vec<String>,
+    #[serde(default)]
+    pub swept_destroyed_session_keys: Vec<String>,
+    #[serde(default)]
+    pub main_review_item_id: Option<String>,
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

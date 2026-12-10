@@ -3128,36 +3128,185 @@ impl GitWorkspaceService {
         })
     }
 
-    pub async fn activate_workspace(
-        &self,
-        req: &ActivateWorkspaceRequest,
-    ) -> TaskFlowResult<CheckoutWorkspaceOutput> {
-        let lock = self.lock_for_workspace(&req.workspace_id).await;
-        let _guard = lock.lock().await;
+    fn is_transient_git_remote_error(err: &TaskFlowError) -> bool {
+        if is_git_auth_error(err) {
+            return true;
+        }
+        let lower = err.to_string().to_ascii_lowercase();
+        lower.contains("timed out after")
+            || lower.contains("connection refused")
+            || lower.contains("failed to connect")
+            || lower.contains("could not resolve")
+            || lower.contains("unable to access")
+            || lower.contains("connection reset")
+            || lower.contains("connection was reset")
+            || lower.contains("the remote end hung up")
+            || lower.contains("early eof")
+            || lower.contains("rpc failed")
+            || lower.contains("recv failure")
+            || lower.contains("broken pipe")
+            || lower.contains("unexpected disconnect")
+            || lower.contains("502")
+            || lower.contains("503")
+            || lower.contains("504")
+            || lower.contains("429")
+            || lower.contains("signal: 15")
+            || lower.contains("sigterm")
+    }
 
-        let dir = self.workspace_dir(&req.workspace_id, req.runtime_spec.work_dir.as_deref());
-        // Clean previous epoch leftovers on this fixed path before fresh checkout.
+    async fn fetch_origin_propagate_transient(
+        &self,
+        dir: &Path,
+        auth: &[(&str, String)],
+        refspec: &str,
+    ) -> TaskFlowResult<()> {
+        if let Err(err) = self.run_git(dir, auth, &["fetch", "origin", refspec]).await
+            && Self::is_transient_git_remote_error(&err)
+        {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    async fn configure_workspace_git_identity(&self, dir: &Path) -> TaskFlowResult<()> {
+        // Enforce deterministic line endings across Windows & Linux/WSL.
+        self.run_git(dir, &[], &["config", "core.autocrlf", "false"])
+            .await?;
+        self.run_git(dir, &[], &["config", "core.quotepath", "false"])
+            .await?;
+        self.run_git(dir, &[], &["config", "user.name", &self.git_user_name])
+            .await?;
+        self.run_git(dir, &[], &["config", "user.email", &self.git_user_email])
+            .await?;
+        Ok(())
+    }
+
+    async fn try_reuse_existing_workspace_repo(
+        &self,
+        dir: &Path,
+        repo_url: &str,
+        auth: &[(&str, String)],
+        source_branch: Option<&str>,
+    ) -> TaskFlowResult<bool> {
+        if !dir.join(".git").exists() {
+            return Ok(false);
+        }
+        let Ok(inside) = self
+            .run_git(dir, &[], &["rev-parse", "--is-inside-work-tree"])
+            .await
+        else {
+            return Ok(false);
+        };
+        if inside != "true" {
+            return Ok(false);
+        }
+        // An aborted clone (e.g. killed before receiving any pack) leaves `.git` with 0 objects.
+        let Ok(head_any) = self
+            .run_git(dir, &[], &["rev-list", "--all", "-n", "1"])
+            .await
+        else {
+            return Ok(false);
+        };
+        if head_any.trim().is_empty() {
+            return Ok(false);
+        }
+
+        if self
+            .run_git(dir, &[], &["remote", "get-url", "origin"])
+            .await
+            .is_ok()
+        {
+            if self
+                .run_git(dir, &[], &["remote", "set-url", "origin", repo_url])
+                .await
+                .is_err()
+            {
+                return Ok(false);
+            }
+        } else if self
+            .run_git(dir, &[], &["remote", "add", "origin", repo_url])
+            .await
+            .is_err()
+        {
+            return Ok(false);
+        }
+
+        if self.configure_workspace_git_identity(dir).await.is_err() {
+            return Ok(false);
+        }
+        if self
+            .run_git(dir, &[], &["rev-parse", "--verify", "HEAD"])
+            .await
+            .is_ok()
+            && self.run_git(dir, &[], &["reset", "--hard"]).await.is_err()
+        {
+            return Ok(false);
+        }
+        if self.run_git(dir, &[], &["clean", "-ffdx"]).await.is_err() {
+            return Ok(false);
+        }
+
+        if let Err(err) = self
+            .run_git(
+                dir,
+                auth,
+                &[
+                    "fetch",
+                    "--prune",
+                    "origin",
+                    "+refs/heads/*:refs/remotes/origin/*",
+                ],
+            )
+            .await
+        {
+            if Self::is_transient_git_remote_error(&err) {
+                return Err(err);
+            }
+            return Ok(false);
+        }
+
+        if let Some(src_branch) = source_branch.map(str::trim).filter(|s| !s.is_empty()) {
+            let remote_ref = format!("refs/remotes/origin/{src_branch}");
+            if self
+                .run_git(dir, &[], &["rev-parse", "--verify", &remote_ref])
+                .await
+                .is_err()
+            {
+                let refspec = format!("+refs/heads/{src_branch}:refs/remotes/origin/{src_branch}");
+                self.fetch_origin_propagate_transient(dir, auth, &refspec)
+                    .await?;
+            }
+        }
+
+        Ok(true)
+    }
+
+    async fn fresh_clone_workspace_dir(
+        &self,
+        dir: &Path,
+        repo_url: &str,
+        auth: &[(&str, String)],
+        mode: MigrationMode,
+        workspace_id: &str,
+    ) -> TaskFlowResult<()> {
         if dir.exists() {
-            tokio::fs::remove_dir_all(&dir).await.map_err(|e| {
+            tokio::fs::remove_dir_all(dir).await.map_err(|e| {
                 TaskFlowError::GitSyncFailed(format!("clean fixed active dir failed: {e}"))
             })?;
         }
-        tokio::fs::create_dir_all(&dir)
+        tokio::fs::create_dir_all(dir)
             .await
             .map_err(|e| TaskFlowError::GitSyncFailed(format!("create active dir failed: {e}")))?;
 
-        let repo_url = &req.runtime_spec.git_repo_url;
-        let auth = Self::git_auth_env(repo_url, req.scoped_git_token.as_deref());
         let dir_str = dir.to_string_lossy().to_string();
-        let cache = self.cache_dir(&req.workspace_id);
-
+        let cache = self.cache_dir(workspace_id);
         let mut cloned = false;
-        if cache.join("HEAD").exists() && req.mode != MigrationMode::ColdTakeover {
+        if cache.join("HEAD").exists() && mode != MigrationMode::ColdTakeover {
             let cache_str = cache.to_string_lossy().to_string();
             match self
                 .run_git(
                     self.workspace_root(),
-                    &auth,
+                    auth,
                     &[
                         "clone",
                         "--no-checkout",
@@ -3174,17 +3323,17 @@ impl GitWorkspaceService {
             {
                 Ok(_) => cloned = dir.join(".git").exists(),
                 Err(err) => {
-                    if err.to_string().contains("timed out after") {
+                    if Self::is_transient_git_remote_error(&err) {
                         return Err(err);
                     }
                     if dir.exists() {
-                        tokio::fs::remove_dir_all(&dir).await.map_err(|e| {
+                        tokio::fs::remove_dir_all(dir).await.map_err(|e| {
                             TaskFlowError::GitSyncFailed(format!(
                                 "clean failed reference clone dir: {e}"
                             ))
                         })?;
                     }
-                    tokio::fs::create_dir_all(&dir).await.map_err(|e| {
+                    tokio::fs::create_dir_all(dir).await.map_err(|e| {
                         TaskFlowError::GitSyncFailed(format!("recreate active dir failed: {e}"))
                     })?;
                 }
@@ -3194,7 +3343,7 @@ impl GitWorkspaceService {
             let parent = dir.parent().unwrap_or(&self.workspace_root);
             self.run_git(
                 parent,
-                &auth,
+                auth,
                 &[
                     "clone",
                     "--no-checkout",
@@ -3208,51 +3357,110 @@ impl GitWorkspaceService {
             .await?;
         }
 
-        // Enforce deterministic line endings across Windows & Linux/WSL.
-        self.run_git(&dir, &[], &["config", "core.autocrlf", "false"])
-            .await?;
-        self.run_git(&dir, &[], &["config", "core.quotepath", "false"])
-            .await?;
-        self.run_git(&dir, &[], &["config", "user.name", &self.git_user_name])
-            .await?;
-        self.run_git(&dir, &[], &["config", "user.email", &self.git_user_email])
-            .await?;
+        self.configure_workspace_git_identity(dir).await?;
+        Ok(())
+    }
 
-        let branch = format!("ws/{}/epoch-{}", req.workspace_id, req.new_epoch);
+    async fn checkout_workspace_branch(
+        &self,
+        dir: &Path,
+        auth: &[(&str, String)],
+        req: &ActivateWorkspaceRequest,
+        branch: &str,
+    ) -> TaskFlowResult<()> {
         let has_sealed_commit = req.checkout_sha.as_deref().is_some_and(|s| !s.is_empty());
-
         if has_sealed_commit {
             let sha = req.checkout_sha.as_deref().unwrap();
-            let _ = self
-                .run_git(
-                    &dir,
-                    &auth,
-                    &["fetch", "origin", "+refs/heads/*:refs/remotes/origin/*"],
+            let obj_spec = format!("{sha}^{{commit}}");
+            if self
+                .run_git(dir, &[], &["cat-file", "-e", &obj_spec])
+                .await
+                .is_err()
+            {
+                self.fetch_origin_propagate_transient(
+                    dir,
+                    auth,
+                    "+refs/heads/*:refs/remotes/origin/*",
                 )
-                .await;
-            if let Some(ref src_branch) = req.source_branch {
-                let refspec = format!("refs/heads/{src_branch}:refs/remotes/origin/{src_branch}");
-                let _ = self
-                    .run_git(&dir, &auth, &["fetch", "origin", &refspec])
-                    .await;
+                .await?;
+                if let Some(src_branch) = req
+                    .source_branch
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let refspec =
+                        format!("+refs/heads/{src_branch}:refs/remotes/origin/{src_branch}");
+                    self.fetch_origin_propagate_transient(dir, auth, &refspec)
+                        .await?;
+                }
             }
-            self.run_git(&dir, &[], &["checkout", "-B", &branch, sha])
+            self.run_git(dir, &[], &["checkout", "-f", "-B", branch, sha])
                 .await?;
         } else {
             let base_ref = &req.runtime_spec.git_base_ref;
             let origin_ref = format!("origin/{base_ref}");
             if self
-                .run_git(&dir, &[], &["checkout", "-B", &branch, &origin_ref])
+                .run_git(dir, &[], &["checkout", "-f", "-B", branch, &origin_ref])
                 .await
                 .is_err()
                 && self
-                    .run_git(&dir, &[], &["checkout", "-B", &branch, base_ref])
+                    .run_git(dir, &[], &["checkout", "-f", "-B", branch, base_ref])
                     .await
                     .is_err()
             {
                 // Empty initial repository: ensure orphan branch with initial `.taskflow/context.json`.
-                self.run_git(&dir, &[], &["checkout", "--orphan", &branch])
+                self.run_git(dir, &[], &["checkout", "--orphan", branch])
                     .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn activate_workspace(
+        &self,
+        req: &ActivateWorkspaceRequest,
+    ) -> TaskFlowResult<CheckoutWorkspaceOutput> {
+        let lock = self.lock_for_workspace(&req.workspace_id).await;
+        let _guard = lock.lock().await;
+
+        let dir = self.workspace_dir(&req.workspace_id, req.runtime_spec.work_dir.as_deref());
+        let repo_url = &req.runtime_spec.git_repo_url;
+        let auth = Self::git_auth_env(repo_url, req.scoped_git_token.as_deref());
+        let branch = format!("ws/{}/epoch-{}", req.workspace_id, req.new_epoch);
+
+        let mut reused_in_place = false;
+        if req.mode != MigrationMode::ColdTakeover && dir.join(".git").exists() {
+            reused_in_place = self
+                .try_reuse_existing_workspace_repo(
+                    &dir,
+                    repo_url,
+                    &auth,
+                    req.source_branch.as_deref(),
+                )
+                .await?;
+        }
+        if !reused_in_place {
+            self.fresh_clone_workspace_dir(&dir, repo_url, &auth, req.mode, &req.workspace_id)
+                .await?;
+        }
+
+        if let Err(err) = self
+            .checkout_workspace_branch(&dir, &auth, req, &branch)
+            .await
+        {
+            if reused_in_place && !Self::is_transient_git_remote_error(&err) {
+                tracing::warn!(
+                    workspace_id = %req.workspace_id,
+                    error = %err,
+                    "in-place workspace git reuse checkout failed; falling back to clean clone"
+                );
+                self.fresh_clone_workspace_dir(&dir, repo_url, &auth, req.mode, &req.workspace_id)
+                    .await?;
+                self.checkout_workspace_branch(&dir, &auth, req, &branch)
+                    .await?;
+            } else {
+                return Err(err);
             }
         }
 
@@ -6302,6 +6510,253 @@ mod tests {
         assert!(
             populated >= 4,
             "expected >= 4 MB after background refresh, got {populated}"
+        );
+    }
+
+    #[tokio::test]
+    async fn activate_workspace_reuses_existing_git_repo_and_recovers_empty_git() {
+        use std::process::Command;
+        use taskflow_proto::{
+            ActivateWorkspaceRequest, MigrationMode, WorkspaceContextFile,
+            WorkspaceRetentionPolicy, WorkspaceRuntimeSpec,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bare_repo = tmp.path().join("remote.git");
+        assert!(
+            Command::new("git")
+                .args(["init", "--bare", bare_repo.to_str().unwrap()])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let seed = tmp.path().join("seed");
+        fs::create_dir_all(seed.join(".taskflow")).unwrap();
+        let ctx1 = WorkspaceContextFile {
+            schema_version: "2.0".into(),
+            workspace_id: "WS-REUSE-1".into(),
+            epoch: 1,
+            context_revision: 1,
+            common_goal: "reuse test".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            shared_facts: serde_json::json!({}),
+            completed_task_refs: Default::default(),
+            active_execution: None,
+            retained_files_hashes: Default::default(),
+            process_data_anchor: None,
+            updated_at: "2026-12-10T00:00:00Z".into(),
+        };
+        fs::write(
+            seed.join(".taskflow/context.json"),
+            serde_json::to_vec_pretty(&ctx1).unwrap(),
+        )
+        .unwrap();
+        fs::write(seed.join("note.txt"), "v1\n").unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.name", "tester"],
+            vec!["config", "user.email", "tester@example.com"],
+            vec!["config", "core.autocrlf", "false"],
+            vec!["add", "-A"],
+            vec!["commit", "-m", "commit 1"],
+            vec![
+                "push",
+                bare_repo.to_str().unwrap(),
+                "HEAD:refs/heads/ws/WS-REUSE-1/epoch-1",
+            ],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&seed)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let sha1 = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&seed)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().join("agent-root").to_string_lossy().to_string(),
+            ..Default::default()
+        });
+
+        let make_req = |epoch: i64, sha: String, mode: MigrationMode| ActivateWorkspaceRequest {
+            workspace_id: "WS-REUSE-1".into(),
+            new_epoch: epoch,
+            instance_token: format!("tok-{epoch}"),
+            checkout_sha: Some(sha),
+            expected_context_revision: None,
+            expected_context_digest: None,
+            source_branch: Some(format!("ws/WS-REUSE-1/epoch-{epoch}")),
+            mode,
+            runtime_spec: WorkspaceRuntimeSpec {
+                name: "Reuse WS".into(),
+                work_dir: None,
+                common_goal: "reuse test".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_repo_url: bare_repo.to_string_lossy().to_string(),
+                git_base_ref: "main".into(),
+                disk_quota_mb: 256,
+                default_input_timeout: Default::default(),
+                allow_auto_plan_mutation: false,
+                active_task: None,
+                active_item: None,
+                completed_task_refs: Default::default(),
+                process_data_store: None,
+                expected_data_branch: None,
+                expected_data_sha: None,
+                default_acp_model: None,
+                default_acp_thought_level: None,
+            },
+            scoped_git_token: None,
+            resolved_resources: None,
+        };
+
+        // 1) Initial activation clones into ws_dir; drop a sentinel file inside `.git/` to verify reuse.
+        let out1 = svc
+            .activate_workspace(&make_req(1, sha1.clone(), MigrationMode::LiveCheckpoint))
+            .await
+            .unwrap();
+        assert_eq!(out1.checked_out_sha, sha1);
+        let sentinel = out1.workspace_dir.join(".git/taskflow-reuse-sentinel");
+        fs::write(&sentinel, b"keep-me").unwrap();
+        // Also leave dirty & untracked files in worktree; reuse must clean them.
+        fs::write(out1.workspace_dir.join("note.txt"), "dirty\n").unwrap();
+        fs::write(out1.workspace_dir.join("untracked.tmp"), "junk").unwrap();
+
+        // Advance remote with epoch-2 commit.
+        fs::write(seed.join("note.txt"), "v2\n").unwrap();
+        for args in [
+            vec!["add", "-A"],
+            vec!["commit", "-m", "commit 2"],
+            vec![
+                "push",
+                bare_repo.to_str().unwrap(),
+                "HEAD:refs/heads/ws/WS-REUSE-1/epoch-2",
+            ],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&seed)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let sha2 = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&seed)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        // 2) Reactivation reuses `.git` in-place (sentinel preserved) and wipes dirty/untracked worktree files.
+        let out2 = svc
+            .activate_workspace(&make_req(2, sha2.clone(), MigrationMode::LiveCheckpoint))
+            .await
+            .unwrap();
+        assert_eq!(out2.checked_out_sha, sha2);
+        assert!(
+            sentinel.exists(),
+            "in-place reuse must preserve existing .git directory without full re-clone"
+        );
+        assert_eq!(
+            fs::read_to_string(out2.workspace_dir.join("note.txt")).unwrap(),
+            "v2\n"
+        );
+        assert!(!out2.workspace_dir.join("untracked.tmp").exists());
+
+        // 3) Simulate an aborted empty `.git/` (0 commits); activate_workspace must recover via clean clone.
+        fs::remove_dir_all(&out2.workspace_dir).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", out2.workspace_dir.to_str().unwrap()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let out3 = svc
+            .activate_workspace(&make_req(2, sha2.clone(), MigrationMode::LiveCheckpoint))
+            .await
+            .unwrap();
+        assert_eq!(out3.checked_out_sha, sha2);
+        assert_eq!(
+            fs::read_to_string(out3.workspace_dir.join("note.txt")).unwrap(),
+            "v2\n"
+        );
+
+        // 4) Unborn HEAD with downloaded objects (from `--no-checkout` clone) must be reused in-place.
+        fs::remove_dir_all(&out2.workspace_dir).unwrap();
+        assert!(
+            Command::new("git")
+                .args([
+                    "clone",
+                    "--no-checkout",
+                    bare_repo.to_str().unwrap(),
+                    out2.workspace_dir.to_str().unwrap(),
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        // Point HEAD at an unborn branch while remote tracking refs still exist.
+        assert!(
+            Command::new("git")
+                .args(["symbolic-ref", "HEAD", "refs/heads/unborn-branch"])
+                .current_dir(&out2.workspace_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(&sentinel, b"keep-unborn-head").unwrap();
+        let out_unborn = svc
+            .activate_workspace(&make_req(2, sha2.clone(), MigrationMode::LiveCheckpoint))
+            .await
+            .unwrap();
+        assert_eq!(out_unborn.checked_out_sha, sha2);
+        assert!(
+            sentinel.exists(),
+            "in-place reuse must tolerate unborn HEAD when objects exist"
+        );
+
+        // 5) Transient curl/EOF errors must be recognized so transient drops never wipe `.git`.
+        assert!(GitWorkspaceService::is_transient_git_remote_error(
+            &TaskFlowError::GitSyncFailed(
+                "error: RPC failed; curl 56 Recv failure: Connection was reset".into()
+            )
+        ));
+        assert!(GitWorkspaceService::is_transient_git_remote_error(
+            &TaskFlowError::GitSyncFailed("fatal: the remote end hung up unexpectedly".into())
+        ));
+
+        // 6) ColdTakeover forces clean re-clone (sentinel gone).
+        fs::write(&sentinel, b"drop-on-cold").unwrap();
+        let out4 = svc
+            .activate_workspace(&make_req(2, sha2.clone(), MigrationMode::ColdTakeover))
+            .await
+            .unwrap();
+        assert_eq!(out4.checked_out_sha, sha2);
+        assert!(
+            !sentinel.exists(),
+            "ColdTakeover must perform a clean re-clone"
         );
     }
 }

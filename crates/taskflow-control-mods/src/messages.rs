@@ -111,6 +111,15 @@ pub struct MigrationExecuteMsg {
 }
 
 #[derive(Debug, Clone)]
+pub struct WorkspaceReclaimSubsessionsMsg {
+    pub workspace_id: String,
+    pub draft_ids: Option<Vec<String>>,
+    pub include_idle_acp_sessions: bool,
+    pub sweep_legacy_closed: bool,
+    pub destroy_only: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct MigrationGcMsg(pub CompletedMigrationGc);
 
 #[derive(Clone, Default)]

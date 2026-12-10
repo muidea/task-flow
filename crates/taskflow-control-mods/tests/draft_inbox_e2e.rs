@@ -2250,8 +2250,28 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         if it_a.status == TaskItemStatus::Completed
             && d_cur.status == DraftStatus::Dispatched
             && d_cur.execution.as_ref().map(|e| e.summary_state.as_str()) == Some("AWAITING_REVIEW")
+            && d_cur.subsession_reclaim_status
+                == Some(taskflow_proto::SubsessionReclaimStatus::Destroyed)
         {
-            break;
+            let det_ready: taskflow_proto::WorkspaceDetailResponse = client
+                .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+                .bearer_auth(adm)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let main_idle = det_ready
+                .items
+                .iter()
+                .find(|i| i.item_id == main_turn.item_id)
+                .is_some_and(|i| i.status == TaskItemStatus::SessionIdle);
+            if main_idle {
+                break;
+            }
         }
         if tokio::time::Instant::now() >= deadline {
             let det: taskflow_proto::WorkspaceDetailResponse = client
@@ -2988,6 +3008,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         if it.status == TaskItemStatus::Completed
             && d_cur.status == DraftStatus::Dispatched
             && d_cur.execution.as_ref().map(|e| e.summary_state.as_str()) == Some("AWAITING_REVIEW")
+            && d_cur.subsession_reclaim_status
+                == Some(taskflow_proto::SubsessionReclaimStatus::Destroyed)
         {
             let cfg = it.acp_driver_config().unwrap();
             assert_eq!(cfg.session_key.as_deref(), Some(migrated_sk));
@@ -3055,8 +3077,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             .contains_key(&legacy_item_id)
     );
 
-    // Completed SingleTurn draft session must be reclaimed immediately from live runtime sessions
-    // while keeping "main" active and preserving its history with SessionClosed.
+    // Completed SingleTurn draft session must be reclaimed by main and automatically destroyed
+    // from live runtime sessions and persisted session storage while keeping "main" intact.
     let runtime_after_single_turn: taskflow_proto::HostedWorkspaceSnapshot = client
         .get(format!(
             "{ctrl_url}/api/v1/workspaces/{}/runtime",
@@ -3083,10 +3105,10 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             .sessions
             .iter()
             .any(|s| s.session_key == migrated_sk),
-        "completed SingleTurn session '{migrated_sk}' must be reclaimed from runtime sessions: {:?}",
+        "completed SingleTurn session '{migrated_sk}' must be destroyed from runtime sessions: {:?}",
         runtime_after_single_turn.sessions
     );
-    let draft_hist: taskflow_proto::WorkspaceSessionHistoryResponse = client
+    let draft_hist_resp = client
         .get(format!(
             "{ctrl_url}/api/v1/workspaces/{}/sessions/{migrated_sk}/history",
             ws.workspace_id
@@ -3094,19 +3116,16 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .bearer_auth(adm)
         .send()
         .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
         .unwrap();
-    assert!(
-        draft_hist
-            .events
-            .iter()
-            .any(|ev| ev.kind == taskflow_proto::SessionUpdateKind::SessionClosed),
-        "SingleTurn session history should record SessionClosed"
-    );
+    if draft_hist_resp.status().is_success() {
+        let draft_hist: taskflow_proto::WorkspaceSessionHistoryResponse =
+            draft_hist_resp.json().await.unwrap();
+        assert!(
+            draft_hist.events.is_empty(),
+            "destroyed ephemeral session '{migrated_sk}' must not retain history events: {:?}",
+            draft_hist.events
+        );
+    }
 
     tokio::time::sleep(Duration::from_millis(300)).await;
 
@@ -3259,8 +3278,28 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         if it.status == TaskItemStatus::Completed
             && d_cur.status == DraftStatus::Dispatched
             && d_cur.execution.as_ref().map(|e| e.summary_state.as_str()) == Some("AWAITING_REVIEW")
+            && d_cur.subsession_reclaim_status
+                == Some(taskflow_proto::SubsessionReclaimStatus::Destroyed)
         {
-            break;
+            let det_ready: taskflow_proto::WorkspaceDetailResponse = client
+                .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+                .bearer_auth(adm)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let main_idle = det_ready
+                .items
+                .iter()
+                .find(|i| i.item_id == main_turn.item_id)
+                .is_some_and(|i| i.status == TaskItemStatus::SessionIdle);
+            if main_idle {
+                break;
+            }
         }
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -3985,6 +4024,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             && d_cur.last_review_status.as_deref() == Some("PASSED")
             && d_cur.execution.as_ref().and_then(|e| e.item_status)
                 == Some(TaskItemStatus::Completed)
+            && d_cur.subsession_reclaim_status
+                == Some(taskflow_proto::SubsessionReclaimStatus::Destroyed)
         {
             assert_eq!(d_cur.status, DraftStatus::Dispatched);
             assert_eq!(
@@ -4374,6 +4415,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                 .as_ref()
                 .and_then(|e| e.outcome_preview.as_deref())
                 .is_some()
+            && d_cur.subsession_reclaim_status
+                == Some(taskflow_proto::SubsessionReclaimStatus::Destroyed)
         {
             assert_eq!(d_cur.status, DraftStatus::Dispatched);
             let det: taskflow_proto::WorkspaceDetailResponse = client
@@ -4907,5 +4950,1187 @@ async fn e2e_async_draft_reedit_workspace_auto_rematch_and_reroute() {
         "target workspace must contain exact re-handed-over attachment content: {ws_b_file:?}"
     );
 
+    shutdown_app(ctrl_h).await;
+}
+
+#[tokio::test]
+async fn e2e_draft_subsession_main_auto_detect_review_reclaim_and_auto_destroy() {
+    use taskflow_proto::{
+        CompleteDraftRequest, DraftSource, DraftStatus, FollowupDraftRequest,
+        FollowupDraftResponse, ReclaimWorkspaceSubsessionsRequest,
+        ReclaimWorkspaceSubsessionsResponse, SubmitWorkspaceTurnRequest,
+        SubmitWorkspaceTurnResponse, SubsessionReclaimStatus, TaskItem, TaskItemStatus,
+        TriggerDraftResponse, Workspace, WorkspaceInputCommand, WorkspaceInputPayload,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ctrl_root = tmp.path().join("control");
+    let node_ws = tmp.path().join("node-ws");
+    let node_scratch = tmp.path().join("node-scratch");
+    let mock_script = tmp.path().join("mock_subsess_acp.py");
+    let prompt_log = tmp.path().join("mock_prompts.jsonl");
+
+    let script_code = format!(
+        r#"#!/usr/bin/env python3
+import sys, json
+
+LOG_PATH = {log_path:?}
+
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+sid_counter = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}})
+    elif method == "session/new":
+        sid_counter += 1
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": f"mock-sub-sid-{{sid_counter}}"}}}})
+    elif method == "session/load":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        blocks = params.get("prompt") or []
+        text = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps({{"sid": sid, "text": text}}, ensure_ascii=False) + "\n")
+        if "自动触发主会话（main）进行产物验收" in text:
+            reply = "已完成派生任务产物验收，已核对 outcome JSON 并整理工作区上下文结论。"
+        else:
+            reply = f"SUBSESSION_DONE: {{text[:90]}}"
+        send({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": sid,
+                "update": {{
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {{"type": "text", "text": reply}}
+                }}
+            }}
+        }})
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+"#,
+        log_path = prompt_log.to_string_lossy().to_string()
+    );
+    std::fs::write(&mock_script, script_code).unwrap();
+
+    let profiles_toml = format!(
+        r#"
+[[modules.session-supervisor.config.agent_profiles]]
+id = "mock-acp"
+name = "Mock ACP"
+command = "python3"
+args = ["-u", "{}"]
+default_permission_mode = "AUTO_IN_WORKSPACE"
+"#,
+        toml_path(&mock_script)
+    );
+
+    let adm = "adm-subsess";
+    let cls = "cls-subsess";
+    let (ctrl_h, ctrl_url) = start_control(&ctrl_root, Some(adm), Some(cls)).await;
+    let (agent_h, _) = start_agent(
+        "node-subsess",
+        &node_ws,
+        &node_scratch,
+        &ctrl_url,
+        Some(cls),
+        &profiles_toml,
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_for_node(&client, &ctrl_url, adm, "node-subsess").await;
+
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "ws-subsession-reclaim".into(),
+            owner_group: "core".into(),
+            common_goal: "verify main auto-detection, review/reclaim, and ephemeral auto-destroy"
+                .into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ord: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-subsess".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "tester".into(),
+            reason: "bind".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord.order_id).await;
+
+    // 1) Initialize "main" primary session.
+    let main_turn: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "初始化主会话上下文".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("mock-acp".into()),
+            permission_mode: None,
+            model: None,
+            thought_level: None,
+            target_node_id: None,
+            idempotency_key: Some("turn-subsess-main-1".into()),
+            attachments: Vec::new(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let it: TaskItem = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+                ws.workspace_id, main_turn.task_id
+            ))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .json::<Vec<TaskItem>>()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|i| i.item_id == main_turn.item_id)
+            .unwrap();
+        if it.status == TaskItemStatus::SessionIdle {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+
+    // 2) Dispatch Draft A (queued without immediate execution first) so "main" auto-detection
+    //    injects live sub-session status context without polluting clean history.
+    let draft_a: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "RAW_SECRET_MARKER_DO_NOT_POLLUTE 实现衍生功能A 并交付报告".into(),
+            source: Some(DraftSource::WebQuick),
+            title: Some("衍生任务A".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Note),
+            tags: None,
+            priority: Some(TaskPriority::P1),
+            auto_triage: Some(false),
+            async_triage: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let disp_a: DispatchDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/dispatch",
+            draft_a.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&DispatchDraftRequest {
+            workspace_id: ws.workspace_id.clone(),
+            mode: DraftDispatchMode::WorkTask,
+            existing_task_id: None,
+            task_name: Some("衍生任务A执行".into()),
+            agent_profile: Some("mock-acp".into()),
+            session_target: None,
+            trigger_immediately: Some(false),
+            handover_attachments: Some(true),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sk_a = disp_a.draft.dispatched_session_key.clone().unwrap();
+    let task_a_id = disp_a.created_task_id.clone().unwrap();
+    let item_a_id = disp_a.created_item_id.clone().unwrap();
+    assert!(sk_a.starts_with("draft-"));
+
+    // Send a "main" turn while Draft A exists in non-destroyed state; verify transient detection.
+    let main_detect_prompt = "请汇报当前工作区主会话与子会话情况";
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: main_detect_prompt.into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("mock-acp".into()),
+            permission_mode: None,
+            model: None,
+            thought_level: None,
+            target_node_id: None,
+            idempotency_key: Some("turn-subsess-main-detect".into()),
+            attachments: Vec::new(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let det: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if det
+            .items
+            .iter()
+            .find(|i| i.item_id == main_turn.item_id)
+            .is_some_and(|i| i.status == TaskItemStatus::SessionIdle)
+            && std::fs::read_to_string(&prompt_log)
+                .unwrap_or_default()
+                .contains(main_detect_prompt)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    let prompt_log_str = std::fs::read_to_string(&prompt_log).unwrap();
+    let detect_line = prompt_log_str
+        .lines()
+        .find(|l| l.contains(main_detect_prompt))
+        .expect("main detect prompt logged");
+    assert!(
+        detect_line.contains("[TaskFlow 派生子会话状态自动感知]") && detect_line.contains(&sk_a),
+        "main turn must automatically receive active sub-session status context: {detect_line}"
+    );
+    assert!(
+        !detect_line.contains("RAW_SECRET_MARKER_DO_NOT_POLLUTE"),
+        "main sub-session status injection must not embed raw draft content verbatim: {detect_line}"
+    );
+
+    let main_hist_clean: taskflow_proto::WorkspaceSessionHistoryResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/sessions/main/history",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let detect_user_ev = main_hist_clean
+        .events
+        .iter()
+        .find(|ev| {
+            ev.kind == taskflow_proto::SessionUpdateKind::UserPrompt
+                && ev.payload.get("prompt").and_then(Value::as_str) == Some(main_detect_prompt)
+        })
+        .expect("detect prompt recorded cleanly in payload.prompt");
+    assert!(
+        detect_user_ev
+            .payload
+            .get("prompt")
+            .and_then(Value::as_str)
+            .is_some_and(|p| !p.contains("[TaskFlow 派生子会话状态自动感知]")),
+        "user prompt field must remain clean: {:?}",
+        detect_user_ev
+    );
+    assert!(
+        detect_user_ev
+            .payload
+            .get("injected_context")
+            .and_then(Value::as_str)
+            .is_some_and(|c| c.contains("[TaskFlow 派生子会话状态自动感知]")
+                && c.contains(&sk_a)
+                && !c.contains("RAW_SECRET_MARKER_DO_NOT_POLLUTE")),
+        "injected_context field must preserve transient sub-session status without leaking raw draft content: {:?}",
+        detect_user_ev
+    );
+
+    // 3) Trigger Draft A execution; verify full chain:
+    //    draft-a Completed -> main automatic review & organization -> main SessionIdle ->
+    //    auto-destroy of draft-a on disk, Git HEAD, runtime, and draft metadata.
+    let trig_a: TriggerDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/trigger",
+            draft_a.draft_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(trig_a.dispatch_state, "DISPATCHED");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let d_a_final: DraftEntry = loop {
+        let d_cur: DraftEntry = client
+            .get(format!("{ctrl_url}/api/v1/drafts/{}", draft_a.draft_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d_cur.subsession_reclaim_status == Some(SubsessionReclaimStatus::Destroyed) {
+            break d_cur;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for automatic main reclaim & subsession auto-destroy (reclaim={:?}, exec={:?})",
+            d_cur.subsession_reclaim_status,
+            d_cur.execution
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    };
+
+    assert_eq!(
+        d_a_final.status,
+        DraftStatus::Dispatched,
+        "Scheme B must keep DraftEntry.status DISPATCHED (AWAITING_REVIEW) until human completion"
+    );
+    assert!(d_a_final.subsession_reclaimed_at.is_some());
+    assert!(d_a_final.subsession_destroyed_at.is_some());
+    assert_eq!(
+        d_a_final.main_review_item_id.as_deref(),
+        Some(main_turn.item_id.as_str())
+    );
+    assert!(
+        d_a_final
+            .main_review_summary
+            .as_deref()
+            .is_some_and(|s| s.contains("已完成派生任务产物验收")),
+        "main review summary should capture main's verification & reclamation conclusion: {:?}",
+        d_a_final.main_review_summary
+    );
+    assert_eq!(
+        d_a_final
+            .execution
+            .as_ref()
+            .and_then(|e| e.subsession_reclaim_status),
+        Some(SubsessionReclaimStatus::Destroyed)
+    );
+
+    let all_prompts_after = std::fs::read_to_string(&prompt_log).unwrap();
+    assert!(
+        all_prompts_after.lines().any(|l| {
+            l.contains(&draft_a.draft_id)
+                && l.contains(&format!(".taskflow/outcomes/{task_a_id}.json"))
+                && l.contains("验收")
+                && !l.contains("RAW_SECRET_MARKER_DO_NOT_POLLUTE")
+        }),
+        "main must have automatically executed deliverable review & organization prompt for draft A"
+    );
+
+    // Physical destruction on Agent disk: draft-a files gone, main files preserved.
+    let agent_sess_dir = node_ws
+        .join("workspaces")
+        .join(&ws.workspace_id)
+        .join(".taskflow/sessions");
+    assert!(
+        agent_sess_dir.join("main.meta.json").exists(),
+        "main.meta.json must remain in {:?}",
+        agent_sess_dir
+    );
+    assert!(
+        !agent_sess_dir.join(format!("{sk_a}.meta.json")).exists(),
+        "ephemeral {sk_a}.meta.json must be deleted from Agent disk"
+    );
+    assert!(
+        !agent_sess_dir.join(format!("{sk_a}.jsonl")).exists(),
+        "ephemeral {sk_a}.jsonl must be deleted from Agent disk"
+    );
+
+    // Git HEAD & context.json check via bare repo in BuiltinGit:
+    let bare_repo = ctrl_root
+        .join("git-repos")
+        .join(format!("{}.git", ws.workspace_id));
+    let ws_latest: Workspace = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .json::<WorkspaceDetailResponse>()
+        .await
+        .unwrap()
+        .workspace;
+    let head_sha = ws_latest
+        .head_commit_sha
+        .as_deref()
+        .expect("workspace head_commit_sha present");
+    let tree_out = std::process::Command::new("git")
+        .args(["ls-tree", "-r", "--name-only", head_sha])
+        .current_dir(&bare_repo)
+        .output()
+        .unwrap();
+    assert!(tree_out.status.success());
+    let tree_files = String::from_utf8(tree_out.stdout).unwrap();
+    assert!(
+        tree_files.contains(".taskflow/sessions/main.meta.json"),
+        "main.meta.json must remain in Git HEAD: {tree_files}"
+    );
+    assert!(
+        !tree_files.contains(&format!(".taskflow/sessions/{sk_a}.meta.json"))
+            && !tree_files.contains(&format!(".taskflow/sessions/{sk_a}.jsonl")),
+        "ephemeral {sk_a} session files must be absent from BuiltinGit HEAD: {tree_files}"
+    );
+
+    let ctx_out = std::process::Command::new("git")
+        .args(["show", &format!("{head_sha}:.taskflow/context.json")])
+        .current_dir(&bare_repo)
+        .output()
+        .unwrap();
+    assert!(ctx_out.status.success());
+    let ctx_json: Value = serde_json::from_slice(&ctx_out.stdout).unwrap();
+    let reclaimed_obj = ctx_json["shared_facts"]["reclaimed_subsessions"]
+        .as_object()
+        .expect("shared_facts.reclaimed_subsessions populated");
+    assert!(
+        reclaimed_obj
+            .get(&sk_a)
+            .is_some_and(|r| r["draft_id"] == draft_a.draft_id && r["session_key"] == sk_a),
+        "context.json shared_facts must record reclaimed sub-session metadata: {ctx_json}"
+    );
+
+    // Runtime & WorkspaceDetail checks:
+    let rt_after: taskflow_proto::HostedWorkspaceSnapshot = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/runtime",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(rt_after.sessions.iter().any(|s| s.session_key == "main"));
+    assert!(
+        rt_after
+            .sessions
+            .iter()
+            .all(|s| !s.session_key.starts_with("draft-")),
+        "destroyed draft-* sub-sessions must not remain in runtime: {:?}",
+        rt_after.sessions
+    );
+    let _ = item_a_id;
+
+    // 4) CloseSession { session_key: "main", purge: true } must be rejected with 400.
+    let ws_now = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .json::<WorkspaceDetailResponse>()
+        .await
+        .unwrap()
+        .workspace;
+    let reject_main_purge = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/input",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&WorkspaceInputCommand {
+            expected_epoch: ws_now.current_epoch,
+            idempotency_key: "reject-purge-main".into(),
+            payload: WorkspaceInputPayload::CloseSession {
+                session_key: "main".into(),
+                purge: true,
+                reclaim_record: None,
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reject_main_purge.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(agent_sess_dir.join("main.meta.json").exists());
+
+    // 5) Followup on Draft A spawns a new round key, then completing Draft A keeps it DESTROYED.
+    let fu_a: FollowupDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/followup",
+            draft_a.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&FollowupDraftRequest {
+            instruction: Some("补充一次快速回归验证".into()),
+            include_unchecked_action_items: Some(false),
+            agent_profile: Some("mock-acp".into()),
+            trigger_immediately: Some(true),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sk_a_r1 = fu_a.session_key.clone();
+    assert_ne!(sk_a_r1, sk_a);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let d_cur: DraftEntry = client
+            .get(format!("{ctrl_url}/api/v1/drafts/{}", draft_a.draft_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d_cur.dispatched_session_key.as_deref() == Some(sk_a_r1.as_str())
+            && d_cur.subsession_reclaim_status == Some(SubsessionReclaimStatus::Destroyed)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for followup round reclaim+destroy: {:?}",
+            d_cur.subsession_reclaim_status
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    assert!(!agent_sess_dir.join(format!("{sk_a_r1}.meta.json")).exists());
+
+    // Manual reclaim endpoint should succeed idempotently.
+    let manual_reclaim: ReclaimWorkspaceSubsessionsResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions/reclaim",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&ReclaimWorkspaceSubsessionsRequest {
+            draft_ids: None,
+            include_idle_acp_sessions: Some(true),
+            sweep_legacy_closed: Some(true),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        matches!(manual_reclaim.status.as_str(), "NOOP" | "SWEPT_ONLY"),
+        "unexpected manual reclaim status after all ephemeral sessions destroyed: {:?}",
+        manual_reclaim
+    );
+
+    // Complete Draft A and Reopen + Delete check.
+    let completed_a: DraftEntry = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/complete",
+            draft_a.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&CompleteDraftRequest {
+            resolution_summary: Some("全部验收完成".into()),
+            complete_acp_session: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(completed_a.status, DraftStatus::Completed);
+
+    // 6) ACP_TURN draft: idle ACP session promoted via complete_draft -> physically purged.
+    let draft_acp: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "ACP_TURN 临时子会话销毁测试".into(),
+            source: Some(DraftSource::WebQuick),
+            title: Some("ACP 临时子会话".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Note),
+            tags: None,
+            priority: Some(TaskPriority::P2),
+            auto_triage: Some(false),
+            async_triage: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let disp_acp: DispatchDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/dispatch",
+            draft_acp.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&DispatchDraftRequest {
+            workspace_id: ws.workspace_id.clone(),
+            mode: DraftDispatchMode::AcpTurn,
+            existing_task_id: None,
+            task_name: None,
+            agent_profile: Some("mock-acp".into()),
+            session_target: None,
+            trigger_immediately: Some(true),
+            handover_attachments: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sk_acp = disp_acp.draft.dispatched_session_key.clone().unwrap();
+    assert!(sk_acp.starts_with("draft-"));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let d_cur: DraftEntry = client
+            .get(format!("{ctrl_url}/api/v1/drafts/{}", draft_acp.draft_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d_cur.execution.as_ref().and_then(|e| e.item_status) == Some(TaskItemStatus::SessionIdle)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    let completed_acp: DraftEntry = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/complete",
+            draft_acp.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&CompleteDraftRequest {
+            resolution_summary: Some("ACP 子会话结束收口".into()),
+            complete_acp_session: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(completed_acp.status, DraftStatus::Completed);
+    assert_eq!(
+        completed_acp.subsession_reclaim_status,
+        Some(SubsessionReclaimStatus::Destroyed)
+    );
+    assert!(!agent_sess_dir.join(format!("{sk_acp}.meta.json")).exists());
+    assert!(!agent_sess_dir.join(format!("{sk_acp}.jsonl")).exists());
+    assert!(agent_sess_dir.join("main.meta.json").exists());
+
+    // 7) Regression: DELETE on DISPATCHED draft returns 409 and MUST NOT destroy its active draft-* subsession;
+    //    manual POST /subsessions/reclaim with an online idle draft-* subsession must complete without 10s lane deadlock
+    //    and advance head_commit_sha.
+    let draft_guard: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "DELETE 保护与手动 reclaim 无死锁回归测试".into(),
+            source: Some(DraftSource::WebQuick),
+            title: Some("Guard & Fast Reclaim".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Note),
+            tags: None,
+            priority: Some(TaskPriority::P2),
+            auto_triage: Some(false),
+            async_triage: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let disp_guard: DispatchDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/dispatch",
+            draft_guard.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&DispatchDraftRequest {
+            workspace_id: ws.workspace_id.clone(),
+            mode: DraftDispatchMode::AcpTurn,
+            existing_task_id: None,
+            task_name: None,
+            agent_profile: Some("mock-acp".into()),
+            session_target: None,
+            trigger_immediately: Some(true),
+            handover_attachments: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sk_guard = disp_guard.draft.dispatched_session_key.clone().unwrap();
+    assert!(sk_guard.starts_with("draft-"));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let d_cur: DraftEntry = client
+            .get(format!("{ctrl_url}/api/v1/drafts/{}", draft_guard.draft_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d_cur.execution.as_ref().and_then(|e| e.item_status) == Some(TaskItemStatus::SessionIdle)
+            && agent_sess_dir
+                .join(format!("{sk_guard}.meta.json"))
+                .exists()
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    let del_dispatched_resp = client
+        .delete(format!("{ctrl_url}/api/v1/drafts/{}", draft_guard.draft_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_dispatched_resp.status(), reqwest::StatusCode::CONFLICT);
+    assert!(
+        agent_sess_dir
+            .join(format!("{sk_guard}.meta.json"))
+            .exists(),
+        "rejected DELETE on DISPATCHED draft must not destroy its sub-session"
+    );
+
+    let head_before_manual_reclaim = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .json::<WorkspaceDetailResponse>()
+        .await
+        .unwrap()
+        .workspace
+        .head_commit_sha;
+
+    let t_reclaim_start = tokio::time::Instant::now();
+    let trigger_guard_reclaim: ReclaimWorkspaceSubsessionsResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions/reclaim",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&ReclaimWorkspaceSubsessionsRequest {
+            draft_ids: Some(vec![draft_guard.draft_id.clone()]),
+            include_idle_acp_sessions: Some(true),
+            sweep_legacy_closed: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        trigger_guard_reclaim.triggered_main_reclaim_draft_ids,
+        vec![draft_guard.draft_id.clone()]
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let d_cur: DraftEntry = client
+            .get(format!("{ctrl_url}/api/v1/drafts/{}", draft_guard.draft_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d_cur.subsession_reclaim_status == Some(SubsessionReclaimStatus::Destroyed) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for draft_guard reclaim+destroy: {:?}",
+            d_cur.subsession_reclaim_status
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(
+        t_reclaim_start.elapsed() < Duration::from_secs(8),
+        "reclaim+destroy took too long (possible lane deadlock): {:?}",
+        t_reclaim_start.elapsed()
+    );
+    assert!(
+        !agent_sess_dir
+            .join(format!("{sk_guard}.meta.json"))
+            .exists()
+    );
+    let head_after_manual_reclaim = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .json::<WorkspaceDetailResponse>()
+        .await
+        .unwrap()
+        .workspace
+        .head_commit_sha;
+    assert_ne!(
+        head_after_manual_reclaim, head_before_manual_reclaim,
+        "online subsession purge must commit updated head_commit_sha to Control"
+    );
+
+    // 8) Regression: Reopen a DISPATCHED draft destroys its subsession and marks DESTROYED cleanly.
+    let draft_reopen: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "Reopen 销毁子会话回归测试".into(),
+            source: Some(DraftSource::WebQuick),
+            title: Some("Reopen Purge E2E".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Note),
+            tags: None,
+            priority: Some(TaskPriority::P2),
+            auto_triage: Some(false),
+            async_triage: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let disp_reopen: DispatchDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/dispatch",
+            draft_reopen.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&DispatchDraftRequest {
+            workspace_id: ws.workspace_id.clone(),
+            mode: DraftDispatchMode::AcpTurn,
+            existing_task_id: None,
+            task_name: None,
+            agent_profile: Some("mock-acp".into()),
+            session_target: None,
+            trigger_immediately: Some(true),
+            handover_attachments: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sk_reopen = disp_reopen.draft.dispatched_session_key.clone().unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let d_cur: DraftEntry = client
+            .get(format!(
+                "{ctrl_url}/api/v1/drafts/{}",
+                draft_reopen.draft_id
+            ))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d_cur.execution.as_ref().and_then(|e| e.item_status) == Some(TaskItemStatus::SessionIdle)
+            && agent_sess_dir
+                .join(format!("{sk_reopen}.meta.json"))
+                .exists()
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    let reopened: DraftEntry = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/reopen",
+            draft_reopen.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&taskflow_proto::ReopenDraftRequest {
+            reason: Some("test reopen subsession cleanup".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reopened.status, DraftStatus::Triaged);
+    assert_eq!(
+        reopened.subsession_reclaim_status,
+        Some(SubsessionReclaimStatus::Destroyed)
+    );
+    assert!(
+        !agent_sess_dir
+            .join(format!("{sk_reopen}.meta.json"))
+            .exists()
+    );
+    assert!(!agent_sess_dir.join(format!("{sk_reopen}.jsonl")).exists());
+
+    // Manual reclaim right after reopen must return NOOP quickly (no lingering pending work, no lane deadlock).
+    let after_reopen_reclaim: ReclaimWorkspaceSubsessionsResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions/reclaim",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&ReclaimWorkspaceSubsessionsRequest::default())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_reopen_reclaim.status, "NOOP");
+
+    // 9) Regression (P0-1): Direct synchronous online purge inside POST /subsessions/reclaim
+    //    must not deadlock on ws_id lane when Agent calls back to state/commit.
+    let orphan_turn: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "orphan draft- session turn for sweep deadlock check".into(),
+            session_key: Some("draft-orphan-sweep".into()),
+            agent_profile: Some("mock-acp".into()),
+            permission_mode: Some(taskflow_proto::AcpPermissionMode::AutoInWorkspace),
+            model: None,
+            thought_level: None,
+            target_node_id: None,
+            idempotency_key: None,
+            attachments: Vec::new(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let det: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let done = det
+            .items
+            .iter()
+            .find(|i| i.item_id == orphan_turn.item_id)
+            .is_some_and(|i| i.status == TaskItemStatus::SessionIdle);
+        if done && agent_sess_dir.join("draft-orphan-sweep.meta.json").exists() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    let head_before_sweep = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .json::<WorkspaceDetailResponse>()
+        .await
+        .unwrap()
+        .workspace
+        .head_commit_sha;
+
+    let t_sweep_start = tokio::time::Instant::now();
+    let sweep_resp: ReclaimWorkspaceSubsessionsResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions/reclaim",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&ReclaimWorkspaceSubsessionsRequest {
+            draft_ids: None,
+            include_idle_acp_sessions: Some(false),
+            sweep_legacy_closed: Some(true),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sweep_elapsed = t_sweep_start.elapsed();
+    assert!(
+        sweep_elapsed < Duration::from_secs(5),
+        "synchronous online purge inside POST /subsessions/reclaim hit lane deadlock: {sweep_elapsed:?}"
+    );
+    assert!(
+        sweep_resp
+            .swept_destroyed_session_keys
+            .contains(&"draft-orphan-sweep".to_string()),
+        "expected draft-orphan-sweep in swept_destroyed_session_keys: {sweep_resp:?}"
+    );
+    assert!(!agent_sess_dir.join("draft-orphan-sweep.meta.json").exists());
+    let head_after_sweep = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .json::<WorkspaceDetailResponse>()
+        .await
+        .unwrap()
+        .workspace
+        .head_commit_sha;
+    assert_ne!(
+        head_after_sweep, head_before_sweep,
+        "online sweep purge must synchronously commit updated head_commit_sha without timing out"
+    );
+
+    shutdown_app(agent_h).await;
     shutdown_app(ctrl_h).await;
 }

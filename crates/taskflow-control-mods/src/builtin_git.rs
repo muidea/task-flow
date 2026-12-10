@@ -30,7 +30,9 @@ use taskflow_proto::{
     normalize_and_validate_dir_path, normalize_and_validate_editable_workspace_path,
     normalize_and_validate_seed_path, reject_reserved_dir_as_file_path, validate_seed_files_batch,
 };
-use tokio::sync::{Mutex, RwLock};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
+use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
@@ -231,6 +233,9 @@ pub enum WorkspaceFileOp {
         path: String,
         recursive: bool,
     },
+    PurgeEphemeralSession {
+        session_key: String,
+    },
 }
 
 pub struct BuiltinGitService {
@@ -351,6 +356,14 @@ impl BuiltinGitService {
         if !head.exists() {
             fs::write(&head, b"ref: refs/heads/main\n")
                 .map_err(|e| TaskFlowError::Internal(format!("write HEAD: {e}")))?;
+        }
+        let config_path = repo.join("config");
+        if !config_path.exists() {
+            fs::write(
+                &config_path,
+                b"[core]\n\trepositoryformatversion = 0\n\tfilemode = false\n\tbare = true\n",
+            )
+            .map_err(|e| TaskFlowError::Internal(format!("write config: {e}")))?;
         }
         Ok(())
     }
@@ -597,7 +610,7 @@ impl BuiltinGitService {
         }
 
         let ws_lock = self.workspace_lock(&clean_ws).await;
-        let _guard = ws_lock.lock().await;
+        let guard = ws_lock.lock_owned().await;
         let repo = match self.repo_path(&clean_ws) {
             Ok(r) => r,
             Err(e) => return plain_err(StatusCode::BAD_REQUEST, &e.to_string()),
@@ -611,32 +624,201 @@ impl BuiltinGitService {
             Err(e) => return plain_err(StatusCode::BAD_REQUEST, &e.to_string()),
         };
 
-        let mut resp_bytes = Vec::new();
         if !saw_done || wants.is_empty() {
+            let mut resp_bytes = Vec::new();
             write_pkt_line(&mut resp_bytes, b"NAK\n");
             return ok_git_response("application/x-git-upload-pack-result", resp_bytes);
         }
 
-        let pack = match Self::build_pack_for_wants(&repo, &wants, &haves) {
-            Ok(p) => p,
-            Err(e) => return plain_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        let sideband_max_chunk = sideband_max_chunk_from_caps(&caps);
+        let guard = if haves.is_empty() {
+            match Self::try_native_git_upload_pack_stream(repo.clone(), payload, guard).await {
+                Ok(resp) => return resp,
+                Err(returned_guard) => returned_guard,
+            }
+        } else {
+            guard
         };
 
-        write_pkt_line(&mut resp_bytes, b"NAK\n");
-        let use_sideband = caps.contains("side-band-64k") || caps.contains("side-band");
-        if use_sideband {
-            for chunk in pack.chunks(65500) {
-                let mut pkt = Vec::with_capacity(1 + chunk.len());
-                pkt.push(1);
-                pkt.extend_from_slice(chunk);
-                write_pkt_line(&mut resp_bytes, &pkt);
-            }
-            resp_bytes.extend_from_slice(b"0000");
-        } else {
-            resp_bytes.extend_from_slice(&pack);
-        }
+        Self::spawn_rust_upload_pack_stream(repo, wants, haves, sideband_max_chunk, guard)
+    }
 
-        ok_git_response("application/x-git-upload-pack-result", resp_bytes)
+    async fn try_native_git_upload_pack_stream(
+        repo: PathBuf,
+        payload: Vec<u8>,
+        guard: OwnedMutexGuard<()>,
+    ) -> Result<Response, OwnedMutexGuard<()>> {
+        let mut cmd = tokio::process::Command::new("git");
+        cmd.arg("-c")
+            .arg("safe.directory=*")
+            .arg("-c")
+            .arg("uploadpack.allowAnySHA1InWant=true")
+            .arg("-c")
+            .arg("pack.windowMemory=64m")
+            .arg("-c")
+            .arg("pack.threads=1")
+            .arg("upload-pack")
+            .arg("--stateless-rpc")
+            .arg(&repo)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::debug!(error = %e, "native git upload-pack unavailable; falling back to builtin stream");
+                return Err(guard);
+            }
+        };
+
+        let Some(mut stdin) = child.stdin.take() else {
+            return Err(guard);
+        };
+        let Some(mut stdout) = child.stdout.take() else {
+            return Err(guard);
+        };
+
+        // Feed stdin asynchronously so large have-lists never deadlock against stdout buffering.
+        tokio::spawn(async move {
+            let _ = stdin.write_all(&payload).await;
+            let _ = stdin.shutdown().await;
+        });
+
+        let mut first_buf = vec![0u8; 65536];
+        let first_n = match stdout.read(&mut first_buf).await {
+            Ok(n) if n > 0 => n,
+            Ok(_) => {
+                let _ = child.wait().await;
+                tracing::debug!(
+                    "native git upload-pack produced empty stdout; falling back to builtin stream"
+                );
+                return Err(guard);
+            }
+            Err(e) => {
+                let _ = child.kill().await;
+                tracing::debug!(error = %e, "native git upload-pack stdout read failed; falling back to builtin stream");
+                return Err(guard);
+            }
+        };
+        first_buf.truncate(first_n);
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+        tokio::spawn(async move {
+            let _guard = guard;
+            let mut child = child;
+            if tx.send(Ok(Bytes::from(first_buf))).await.is_err() {
+                let _ = child.kill().await;
+                return;
+            }
+            let mut buf = vec![0u8; 65536];
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => {
+                        let _ = child.kill().await;
+                        break;
+                    }
+                    res = stdout.read(&mut buf) => {
+                        match res {
+                            Ok(0) => {
+                                let _ = child.wait().await;
+                                break;
+                            }
+                            Ok(n) => {
+                                if tx
+                                    .send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                                    .await
+                                    .is_err()
+                                {
+                                    let _ = child.kill().await;
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.send(Err(e)).await;
+                                let _ = child.kill().await;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(ok_git_stream_response(
+            "application/x-git-upload-pack-result",
+            rx,
+        ))
+    }
+
+    fn spawn_rust_upload_pack_stream(
+        repo: PathBuf,
+        wants: Vec<String>,
+        haves: HashSet<String>,
+        sideband_max_chunk: Option<usize>,
+        guard: OwnedMutexGuard<()>,
+    ) -> Response {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let oids =
+                match Self::collect_reachable_object_oids(&repo, &wants, &haves, || tx.is_closed())
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if !tx.is_closed() {
+                            let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
+                        }
+                        return;
+                    }
+                };
+
+            let mut nak = Vec::new();
+            write_pkt_line(&mut nak, b"NAK\n");
+            if tx.blocking_send(Ok(Bytes::from(nak))).is_err() {
+                return;
+            }
+
+            let mut writer = SidebandPackWriter::new(tx.clone(), sideband_max_chunk);
+            let mut pack_hdr = Vec::with_capacity(12);
+            pack_hdr.extend_from_slice(b"PACK");
+            pack_hdr.extend_from_slice(&2u32.to_be_bytes());
+            pack_hdr.extend_from_slice(&(oids.len() as u32).to_be_bytes());
+            if writer.write_all(&pack_hdr).is_err() {
+                return;
+            }
+
+            for oid in oids {
+                if tx.is_closed() {
+                    return;
+                }
+                let (kind, data) = match Self::read_loose_object(&repo, &oid) {
+                    Ok(obj) => obj,
+                    Err(e) => {
+                        let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
+                        return;
+                    }
+                };
+                let mut obj_hdr = Vec::with_capacity(10);
+                encode_pack_obj_header(&mut obj_hdr, kind.pack_type_id(), data.len());
+                if writer.write_all(&obj_hdr).is_err() {
+                    return;
+                }
+                let mut encoder = ZlibEncoder::new(&mut writer, Compression::default());
+                if encoder.write_all(&data).is_err() || encoder.finish().is_err() {
+                    return;
+                }
+            }
+
+            let _ = writer.finish_with_trailer();
+        });
+
+        ok_git_stream_response("application/x-git-upload-pack-result", rx)
     }
 
     pub async fn handle_receive_pack(
@@ -664,87 +846,98 @@ impl BuiltinGitService {
         }
 
         let ws_lock = self.workspace_lock(&clean_ws).await;
-        let _guard = ws_lock.lock().await;
+        let guard = ws_lock.lock_owned().await;
         let repo = match self.repo_path(&clean_ws) {
             Ok(r) => r,
             Err(e) => return plain_err(StatusCode::BAD_REQUEST, &e.to_string()),
         };
-        if let Err(e) = Self::init_bare_repo_on_disk(&repo) {
-            return plain_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-        }
 
-        let (commands, caps, pack_slice) = match parse_receive_pack_request(&payload) {
-            Ok(v) => v,
-            Err(e) => return plain_err(StatusCode::BAD_REQUEST, &e.to_string()),
-        };
-
-        let unpack_res = if pack_slice.starts_with(b"PACK") {
-            Self::unpack_packfile_into_repo(&repo, pack_slice)
-        } else {
-            Ok(0)
-        };
-
-        let mut report = Vec::new();
-        let report_status = caps.contains("report-status");
-
-        match unpack_res {
-            Ok(_) => {
-                if report_status {
-                    write_pkt_line(&mut report, b"unpack ok\n");
-                }
-                for cmd in &commands {
-                    match Self::apply_ref_command(&repo, cmd) {
-                        Ok(()) => {
-                            if report_status {
-                                write_pkt_line(
-                                    &mut report,
-                                    format!("ok {}\n", cmd.refname).as_bytes(),
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            if report_status {
-                                write_pkt_line(
-                                    &mut report,
-                                    format!("ng {} {}\n", cmd.refname, e).as_bytes(),
-                                );
-                            }
-                        }
-                    }
-                }
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            if let Err(e) = Self::init_bare_repo_on_disk(&repo) {
+                return plain_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
             }
-            Err(e) => {
-                if report_status {
-                    write_pkt_line(&mut report, format!("unpack {}\n", e).as_bytes());
+
+            let (commands, caps, pack_slice) = match parse_receive_pack_request(&payload) {
+                Ok(v) => v,
+                Err(e) => return plain_err(StatusCode::BAD_REQUEST, &e.to_string()),
+            };
+
+            let unpack_res = if pack_slice.starts_with(b"PACK") {
+                Self::unpack_packfile_into_repo(&repo, pack_slice)
+            } else {
+                Ok(0)
+            };
+
+            let mut report = Vec::new();
+            let report_status = caps.contains("report-status");
+
+            match unpack_res {
+                Ok(_) => {
+                    if report_status {
+                        write_pkt_line(&mut report, b"unpack ok\n");
+                    }
                     for cmd in &commands {
-                        write_pkt_line(
-                            &mut report,
-                            format!("ng {} unpack failed\n", cmd.refname).as_bytes(),
-                        );
+                        match Self::apply_ref_command(&repo, cmd) {
+                            Ok(()) => {
+                                if report_status {
+                                    write_pkt_line(
+                                        &mut report,
+                                        format!("ok {}\n", cmd.refname).as_bytes(),
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                if report_status {
+                                    write_pkt_line(
+                                        &mut report,
+                                        format!("ng {} {}\n", cmd.refname, e).as_bytes(),
+                                    );
+                                }
+                            }
+                        }
                     }
-                } else {
-                    return plain_err(StatusCode::BAD_REQUEST, &e.to_string());
+                }
+                Err(e) => {
+                    if report_status {
+                        write_pkt_line(&mut report, format!("unpack {}\n", e).as_bytes());
+                        for cmd in &commands {
+                            write_pkt_line(
+                                &mut report,
+                                format!("ng {} unpack failed\n", cmd.refname).as_bytes(),
+                            );
+                        }
+                    } else {
+                        return plain_err(StatusCode::BAD_REQUEST, &e.to_string());
+                    }
                 }
             }
-        }
 
-        if report_status {
-            report.extend_from_slice(b"0000");
-        }
-
-        if caps.contains("side-band-64k") || caps.contains("side-band") {
-            let mut muxed = Vec::new();
-            if !report.is_empty() {
-                let mut pkt = Vec::with_capacity(1 + report.len());
-                pkt.push(1);
-                pkt.extend_from_slice(&report);
-                write_pkt_line(&mut muxed, &pkt);
+            if report_status {
+                report.extend_from_slice(b"0000");
             }
-            muxed.extend_from_slice(b"0000");
-            return ok_git_response("application/x-git-receive-pack-result", muxed);
-        }
 
-        ok_git_response("application/x-git-receive-pack-result", report)
+            if caps.contains("side-band-64k") || caps.contains("side-band") {
+                let mut muxed = Vec::new();
+                if !report.is_empty() {
+                    let mut pkt = Vec::with_capacity(1 + report.len());
+                    pkt.push(1);
+                    pkt.extend_from_slice(&report);
+                    write_pkt_line(&mut muxed, &pkt);
+                }
+                muxed.extend_from_slice(b"0000");
+                return ok_git_response("application/x-git-receive-pack-result", muxed);
+            }
+
+            ok_git_response("application/x-git-receive-pack-result", report)
+        })
+        .await
+        .unwrap_or_else(|e| {
+            plain_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("receive-pack worker failed: {e}"),
+            )
+        })
     }
 
     // -------------------------------------------------------------------------
@@ -1291,6 +1484,23 @@ impl BuiltinGitService {
                             files.remove(&k);
                             modes.remove(&k);
                             changed_paths.push(k);
+                        }
+                    }
+                }
+                WorkspaceFileOp::PurgeEphemeralSession { session_key } => {
+                    let clean_sk = taskflow_proto::sanitize_session_key(session_key);
+                    if !taskflow_proto::is_ephemeral_draft_session_key(&clean_sk) {
+                        return Err(TaskFlowError::InvalidRequest(format!(
+                            "refusing to purge non-ephemeral session '{clean_sk}'"
+                        )));
+                    }
+                    for rel in [
+                        format!(".taskflow/sessions/{clean_sk}.meta.json"),
+                        format!(".taskflow/sessions/{clean_sk}.jsonl"),
+                    ] {
+                        if files.remove(&rel).is_some() {
+                            modes.remove(&rel);
+                            changed_paths.push(rel);
                         }
                     }
                 }
@@ -2145,14 +2355,22 @@ impl BuiltinGitService {
         })
     }
 
-    fn collect_reachable_objects(
+    fn collect_reachable_object_oids(
         repo: &Path,
         roots: &[String],
         stop_at: &HashSet<String>,
-    ) -> TaskFlowResult<Vec<(String, GitObjKind, Vec<u8>)>> {
+        cancel_check: impl Fn() -> bool,
+    ) -> TaskFlowResult<Vec<String>> {
         let mut excluded = HashSet::new();
         let mut stop_queue: VecDeque<String> = stop_at.iter().cloned().collect();
+        let mut step = 0usize;
         while let Some(oid) = stop_queue.pop_front() {
+            step = step.wrapping_add(1);
+            if step % 64 == 0 && cancel_check() {
+                return Err(TaskFlowError::GitSyncFailed(
+                    "upload-pack cancelled by client".into(),
+                ));
+            }
             if !excluded.insert(oid.clone()) {
                 continue;
             }
@@ -2172,21 +2390,40 @@ impl BuiltinGitService {
                     }
                     GitObjKind::Tree => {
                         if let Ok(entries) = Self::parse_tree_entries(&data) {
-                            for (_, _, child_oid) in entries {
-                                stop_queue.push_back(child_oid);
+                            for (mode, _, child_oid) in entries {
+                                if mode == "40000" || mode == "040000" {
+                                    stop_queue.push_back(child_oid);
+                                } else if mode != "160000" {
+                                    excluded.insert(child_oid);
+                                }
                             }
                         }
                     }
-                    _ => {}
+                    GitObjKind::Tag => {
+                        let text = String::from_utf8_lossy(&data);
+                        for line in text.lines() {
+                            if let Some(obj) = line.strip_prefix("object ") {
+                                stop_queue.push_back(obj.trim().to_string());
+                                break;
+                            }
+                        }
+                    }
+                    GitObjKind::Blob => {}
                 }
             }
         }
 
         let mut seen = HashSet::new();
         let mut queue: VecDeque<String> = roots.iter().cloned().collect();
-        let mut result = Vec::new();
+        let mut oids = Vec::new();
 
         while let Some(oid) = queue.pop_front() {
+            step = step.wrapping_add(1);
+            if step % 64 == 0 && cancel_check() {
+                return Err(TaskFlowError::GitSyncFailed(
+                    "upload-pack cancelled by client".into(),
+                ));
+            }
             if excluded.contains(&oid) || !seen.insert(oid.clone()) {
                 continue;
             }
@@ -2205,8 +2442,15 @@ impl BuiltinGitService {
                     }
                 }
                 GitObjKind::Tree => {
-                    for (_, _, child_oid) in Self::parse_tree_entries(&data)? {
-                        queue.push_back(child_oid);
+                    for (mode, _, child_oid) in Self::parse_tree_entries(&data)? {
+                        if mode == "40000" || mode == "040000" {
+                            queue.push_back(child_oid);
+                        } else if mode != "160000"
+                            && !excluded.contains(&child_oid)
+                            && seen.insert(child_oid.clone())
+                        {
+                            oids.push(child_oid);
+                        }
                     }
                 }
                 GitObjKind::Tag => {
@@ -2220,40 +2464,10 @@ impl BuiltinGitService {
                 }
                 GitObjKind::Blob => {}
             }
-            result.push((oid, kind, data));
+            oids.push(oid);
         }
 
-        Ok(result)
-    }
-
-    fn build_pack_for_wants(
-        repo: &Path,
-        wants: &[String],
-        haves: &HashSet<String>,
-    ) -> TaskFlowResult<Vec<u8>> {
-        let objects = Self::collect_reachable_objects(repo, wants, haves)?;
-        let mut pack = Vec::new();
-        pack.extend_from_slice(b"PACK");
-        pack.extend_from_slice(&2u32.to_be_bytes());
-        pack.extend_from_slice(&(objects.len() as u32).to_be_bytes());
-
-        for (_oid, kind, data) in &objects {
-            encode_pack_obj_header(&mut pack, kind.pack_type_id(), data.len());
-            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-            encoder
-                .write_all(data)
-                .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-            let compressed = encoder
-                .finish()
-                .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-            pack.extend_from_slice(&compressed);
-        }
-
-        let mut hasher = Sha1::new();
-        hasher.update(&pack);
-        let trailer = hasher.finalize();
-        pack.extend_from_slice(&trailer);
-        Ok(pack)
+        Ok(oids)
     }
 
     fn unpack_packfile_into_repo(repo: &Path, pack: &[u8]) -> TaskFlowResult<usize> {
@@ -2284,10 +2498,8 @@ impl BuiltinGitService {
             Ref { base_oid: String, delta: Vec<u8> },
         }
 
-        let mut resolved_by_offset: HashMap<usize, (GitObjKind, String, Vec<u8>)> =
-            HashMap::with_capacity(count);
-        let mut resolved_by_oid: HashMap<String, (GitObjKind, Vec<u8>)> =
-            HashMap::with_capacity(count);
+        let mut offset_to_oid: HashMap<usize, String> = HashMap::with_capacity(count);
+        let mut base_cache = PackBaseCache::new(8 * 1024 * 1024, 64);
         let mut pending: Vec<(usize, PendingDelta)> = Vec::new();
 
         let mut pos = 12usize;
@@ -2329,8 +2541,8 @@ impl BuiltinGitService {
                     let (consumed, data) = inflate_pack_entry(&pack[pos..body_end], size)?;
                     pos += consumed;
                     let oid = Self::write_loose_object(repo, kind, &data)?;
-                    resolved_by_offset.insert(entry_offset, (kind, oid.clone(), data.clone()));
-                    resolved_by_oid.insert(oid, (kind, data));
+                    offset_to_oid.insert(entry_offset, oid.clone());
+                    base_cache.insert(oid, kind, data);
                 }
                 6 => {
                     // OFS_DELTA negative offset encoding
@@ -2380,31 +2592,26 @@ impl BuiltinGitService {
             for (entry_offset, item) in pending {
                 match &item {
                     PendingDelta::Ofs { base_offset, delta } => {
-                        if let Some((kind, _base_oid, base_bytes)) =
-                            resolved_by_offset.get(base_offset).cloned()
-                        {
+                        let base_resolved = offset_to_oid
+                            .get(base_offset)
+                            .cloned()
+                            .and_then(|oid| base_cache.get_or_load(repo, &oid));
+                        if let Some((kind, base_bytes)) = base_resolved {
                             let data = apply_git_delta(&base_bytes, delta)?;
                             let oid = Self::write_loose_object(repo, kind, &data)?;
-                            resolved_by_offset
-                                .insert(entry_offset, (kind, oid.clone(), data.clone()));
-                            resolved_by_oid.insert(oid, (kind, data));
+                            offset_to_oid.insert(entry_offset, oid.clone());
+                            base_cache.insert(oid, kind, data);
                             progressed = true;
                         } else {
                             next_pending.push((entry_offset, item));
                         }
                     }
                     PendingDelta::Ref { base_oid, delta } => {
-                        let base_resolved = if let Some(hit) = resolved_by_oid.get(base_oid) {
-                            Some(hit.clone())
-                        } else {
-                            Self::read_loose_object(repo, base_oid).ok()
-                        };
-                        if let Some((kind, base_bytes)) = base_resolved {
+                        if let Some((kind, base_bytes)) = base_cache.get_or_load(repo, base_oid) {
                             let data = apply_git_delta(&base_bytes, delta)?;
                             let oid = Self::write_loose_object(repo, kind, &data)?;
-                            resolved_by_offset
-                                .insert(entry_offset, (kind, oid.clone(), data.clone()));
-                            resolved_by_oid.insert(oid, (kind, data));
+                            offset_to_oid.insert(entry_offset, oid.clone());
+                            base_cache.insert(oid, kind, data);
                             progressed = true;
                         } else {
                             next_pending.push((entry_offset, item));
@@ -2421,6 +2628,157 @@ impl BuiltinGitService {
         }
 
         Ok(count)
+    }
+}
+
+struct PackBaseCache {
+    entries: HashMap<String, (GitObjKind, Vec<u8>)>,
+    order: VecDeque<(String, usize)>,
+    total_bytes: usize,
+    max_bytes: usize,
+    max_entries: usize,
+}
+
+impl PackBaseCache {
+    fn new(max_bytes: usize, max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+            max_bytes,
+            max_entries,
+        }
+    }
+
+    fn insert(&mut self, oid: String, kind: GitObjKind, data: Vec<u8>) {
+        let len = data.len();
+        if self.entries.contains_key(&oid) || len > self.max_bytes / 2 {
+            return;
+        }
+        while !self.order.is_empty()
+            && (self.total_bytes + len > self.max_bytes || self.order.len() >= self.max_entries)
+        {
+            if let Some((old_oid, old_len)) = self.order.pop_front() {
+                self.entries.remove(&old_oid);
+                self.total_bytes = self.total_bytes.saturating_sub(old_len);
+            }
+        }
+        self.total_bytes += len;
+        self.order.push_back((oid.clone(), len));
+        self.entries.insert(oid, (kind, data));
+    }
+
+    fn get_or_load(&mut self, repo: &Path, oid: &str) -> Option<(GitObjKind, Vec<u8>)> {
+        if let Some(hit) = self.entries.get(oid) {
+            return Some(hit.clone());
+        }
+        let loaded = BuiltinGitService::read_loose_object(repo, oid).ok()?;
+        self.insert(oid.to_string(), loaded.0, loaded.1.clone());
+        Some(loaded)
+    }
+}
+
+fn sideband_max_chunk_from_caps(caps: &HashSet<String>) -> Option<usize> {
+    if caps.contains("side-band-64k") {
+        Some(65500)
+    } else if caps.contains("side-band") {
+        Some(995)
+    } else {
+        None
+    }
+}
+
+struct SidebandPackWriter {
+    tx: tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+    hasher: Sha1,
+    use_sideband: bool,
+    max_chunk: usize,
+    buf: Vec<u8>,
+}
+
+impl SidebandPackWriter {
+    fn new(
+        tx: tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+        sideband_max_chunk: Option<usize>,
+    ) -> Self {
+        let max_chunk = sideband_max_chunk
+            .map(|m| m.clamp(1, 65500))
+            .unwrap_or(65500);
+        Self {
+            tx,
+            hasher: Sha1::new(),
+            use_sideband: sideband_max_chunk.is_some(),
+            max_chunk,
+            buf: Vec::with_capacity(max_chunk),
+        }
+    }
+
+    fn emit_chunk(&self, slice: &[u8]) -> std::io::Result<()> {
+        if slice.is_empty() {
+            return Ok(());
+        }
+        let bytes = if self.use_sideband {
+            let mut pkt = Vec::with_capacity(5 + slice.len());
+            let total = slice.len() + 5;
+            pkt.extend_from_slice(format!("{total:04x}").as_bytes());
+            pkt.push(1);
+            pkt.extend_from_slice(slice);
+            Bytes::from(pkt)
+        } else {
+            Bytes::copy_from_slice(slice)
+        };
+        self.tx
+            .blocking_send(Ok(bytes))
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "client disconnected"))
+    }
+
+    fn push_raw(&mut self, mut data: &[u8], hash: bool) -> std::io::Result<()> {
+        if hash {
+            self.hasher.update(data);
+        }
+        while !data.is_empty() {
+            if self.buf.is_empty() && data.len() >= self.max_chunk {
+                self.emit_chunk(&data[..self.max_chunk])?;
+                data = &data[self.max_chunk..];
+                continue;
+            }
+            let take = (self.max_chunk - self.buf.len()).min(data.len());
+            self.buf.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            if self.buf.len() >= self.max_chunk {
+                self.emit_chunk(&self.buf)?;
+                self.buf.clear();
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_with_trailer(mut self) -> std::io::Result<()> {
+        let trailer = self.hasher.clone().finalize();
+        self.push_raw(&trailer, false)?;
+        if !self.buf.is_empty() {
+            self.emit_chunk(&self.buf)?;
+            self.buf.clear();
+        }
+        if self.use_sideband {
+            self.tx
+                .blocking_send(Ok(Bytes::from_static(b"0000")))
+                .map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "client disconnected")
+                })?;
+        }
+        Ok(())
+    }
+}
+
+impl Write for SidebandPackWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.push_raw(buf, true)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -2887,6 +3245,20 @@ fn probe_local_ip_toward(target_host: &str) -> Option<String> {
 
 fn ok_git_response(content_type: &str, body: Vec<u8>) -> Response {
     let mut resp = Response::new(axum::body::Body::from(body));
+    *resp.status_mut() = StatusCode::OK;
+    if let Ok(hv) = HeaderValue::from_str(content_type) {
+        resp.headers_mut().insert(header::CONTENT_TYPE, hv);
+    }
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    resp
+}
+
+fn ok_git_stream_response(
+    content_type: &str,
+    rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
+) -> Response {
+    let mut resp = Response::new(axum::body::Body::from_stream(ReceiverStream::new(rx)));
     *resp.status_mut() = StatusCode::OK;
     if let Ok(hv) = HeaderValue::from_str(content_type) {
         resp.headers_mut().insert(header::CONTENT_TYPE, hv);
@@ -3649,5 +4021,368 @@ mod tests {
                 Some("a".repeat(40))
             )
         );
+    }
+
+    #[tokio::test]
+    async fn purge_ephemeral_session_removes_draft_files_and_rejects_main() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = BuiltinGitService::new(BuiltinGitConfig {
+            repos_dir: tmp.path().join("repos").to_string_lossy().to_string(),
+            keep_recent_epochs: 2,
+            default_token_ttl_secs: 3600,
+            max_pack_size_bytes: 256 * 1024 * 1024,
+        })
+        .unwrap();
+        svc.ensure_repo("WS-PURGE-GIT").await.unwrap();
+
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(src_dir.join(".taskflow/sessions")).unwrap();
+        fs::write(
+            src_dir.join(".taskflow/sessions/main.meta.json"),
+            b"{\"session_key\":\"main\",\"closed\":false}",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join(".taskflow/sessions/draft-xyz123.meta.json"),
+            b"{\"session_key\":\"draft-xyz123\",\"closed\":true}",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join(".taskflow/sessions/draft-xyz123.jsonl"),
+            b"{\"seq\":1}\n",
+        )
+        .unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.name", "tester"],
+            vec!["config", "user.email", "tester@example.com"],
+            vec!["add", "-A"],
+            vec!["commit", "-m", "seed sessions"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&src_dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let bare = tmp.path().join("repos/WS-PURGE-GIT.git");
+        assert!(
+            Command::new("git")
+                .args([
+                    "push",
+                    bare.to_str().unwrap(),
+                    "HEAD:refs/heads/ws/WS-PURGE-GIT/epoch-1",
+                ])
+                .current_dir(&src_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let head_sha = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&src_dir)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        let rej = svc
+            .mutate_workspace_files_extended(
+                "WS-PURGE-GIT",
+                "ws/WS-PURGE-GIT/epoch-1",
+                Some(&head_sha),
+                1,
+                2,
+                "goal",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                &[WorkspaceFileOp::PurgeEphemeralSession {
+                    session_key: "main".into(),
+                }],
+                "reject main purge",
+            )
+            .await;
+        assert!(matches!(rej, Err(TaskFlowError::InvalidRequest(_))));
+
+        let (out, changed) = svc
+            .mutate_workspace_files_extended(
+                "WS-PURGE-GIT",
+                "ws/WS-PURGE-GIT/epoch-1",
+                Some(&head_sha),
+                1,
+                2,
+                "goal",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                &[WorkspaceFileOp::PurgeEphemeralSession {
+                    session_key: "draft-xyz123".into(),
+                }],
+                "purge draft-xyz123",
+            )
+            .await
+            .expect("purge draft-xyz123 must succeed");
+        assert_eq!(
+            changed,
+            vec![
+                ".taskflow/sessions/draft-xyz123.jsonl",
+                ".taskflow/sessions/draft-xyz123.meta.json",
+            ]
+        );
+        assert!(
+            svc.read_file_at_commit(
+                "WS-PURGE-GIT",
+                &out.commit_sha,
+                ".taskflow/sessions/draft-xyz123.meta.json"
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            svc.read_file_at_commit(
+                "WS-PURGE-GIT",
+                &out.commit_sha,
+                ".taskflow/sessions/draft-xyz123.jsonl"
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            svc.read_file_at_commit(
+                "WS-PURGE-GIT",
+                &out.commit_sha,
+                ".taskflow/sessions/main.meta.json"
+            )
+            .await
+            .unwrap()
+            .is_some(),
+            "main session file must remain intact"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rust_streaming_upload_pack_serves_clone_fetch_and_cancels_cleanly() {
+        use axum::body::to_bytes;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = Arc::new(
+            BuiltinGitService::new(BuiltinGitConfig {
+                repos_dir: tmp.path().join("repos").to_string_lossy().to_string(),
+                keep_recent_epochs: 2,
+                default_token_ttl_secs: 3600,
+                max_pack_size_bytes: 256 * 1024 * 1024,
+            })
+            .unwrap(),
+        );
+        svc.ensure_repo("WS-STREAM-1").await.unwrap();
+
+        // Seed multi-file commits with >65KB payload so SidebandPackWriter exercises multi-chunk framing.
+        let large_blob = "0123456789abcdef".repeat(6000); // ~96 KiB
+        let (c1, _) = svc
+            .mutate_workspace_files_extended(
+                "WS-STREAM-1",
+                "ws/WS-STREAM-1/epoch-1",
+                None,
+                1,
+                1,
+                "stream goal",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                &[
+                    WorkspaceFileOp::Upsert {
+                        path: "docs/large.txt".into(),
+                        content: large_blob.clone(),
+                        base_sha256: None,
+                    },
+                    WorkspaceFileOp::Upsert {
+                        path: "notes/a.txt".into(),
+                        content: "v1".into(),
+                        base_sha256: None,
+                    },
+                ],
+                "seed commit 1",
+            )
+            .await
+            .unwrap();
+        let (c2, _) = svc
+            .mutate_workspace_files_extended(
+                "WS-STREAM-1",
+                "ws/WS-STREAM-1/epoch-2",
+                Some(&c1.commit_sha),
+                2,
+                2,
+                "stream goal",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                &[WorkspaceFileOp::Upsert {
+                    path: "notes/a.txt".into(),
+                    content: "v2".into(),
+                    base_sha256: None,
+                }],
+                "seed commit 2",
+            )
+            .await
+            .unwrap();
+
+        // Start a test Smart HTTP server that bypasses native git and exercises `spawn_rust_upload_pack_stream` directly.
+        async fn rust_upload_pack_ep(
+            State(git): State<Arc<BuiltinGitService>>,
+            AxumPath(ws_repo): AxumPath<String>,
+            headers: HeaderMap,
+            body: Bytes,
+        ) -> Response {
+            if let Err(err) = git.verify_token(&ws_repo, &headers).await {
+                return unauthorized_git_response(&err.to_string());
+            }
+            let clean_ws = BuiltinGitService::validate_workspace_id(&ws_repo)
+                .unwrap()
+                .to_string();
+            let payload = maybe_gunzip(&headers, &body).unwrap();
+            let ws_lock = git.workspace_lock(&clean_ws).await;
+            let guard = ws_lock.lock_owned().await;
+            let repo = git.repo_path(&clean_ws).unwrap();
+            let (wants, haves, caps, saw_done) = parse_upload_pack_request(&payload).unwrap();
+            if !saw_done || wants.is_empty() {
+                let mut resp = Vec::new();
+                write_pkt_line(&mut resp, b"NAK\n");
+                return ok_git_response("application/x-git-upload-pack-result", resp);
+            }
+            let sideband_max_chunk = sideband_max_chunk_from_caps(&caps);
+            BuiltinGitService::spawn_rust_upload_pack_stream(
+                repo,
+                wants,
+                haves,
+                sideband_max_chunk,
+                guard,
+            )
+        }
+
+        let app = Router::new()
+            .route("/git/{ws_repo}/info/refs", get(info_refs_ep))
+            .route("/git/{ws_repo}/git-upload-pack", post(rust_upload_pack_ep))
+            .with_state(svc.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tok = svc
+            .issue_scoped_token("WS-STREAM-1", "node-1", 2, Some(300))
+            .await;
+        let auth_hdr = format!("http.extraHeader=Authorization: Bearer {tok}");
+        let url = format!("http://{addr}/git/WS-STREAM-1.git");
+        let git_no_proxy = || {
+            let mut c = Command::new("git");
+            c.stdin(std::process::Stdio::null())
+                .env_remove("http_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("https_proxy")
+                .env_remove("HTTPS_PROXY")
+                .env("NO_PROXY", "*")
+                .env("no_proxy", "*")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GCM_INTERACTIVE", "never")
+                .env("GIT_ASKPASS", "");
+            c
+        };
+
+        let clone_dir = tmp.path().join("cloned-rust-stream");
+        let clone_out = git_no_proxy()
+            .args([
+                "-c",
+                &auth_hdr,
+                "clone",
+                "--branch",
+                "ws/WS-STREAM-1/epoch-1",
+                &url,
+                clone_dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            clone_out.status.success(),
+            "rust stream clone failed: {}",
+            String::from_utf8_lossy(&clone_out.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(clone_dir.join("docs/large.txt")).unwrap(),
+            large_blob
+        );
+
+        // Incremental fetch of epoch-2 (with epoch-1 as `have`) must succeed and update notes/a.txt.
+        let fetch_out = git_no_proxy()
+            .args(["-c", &auth_hdr, "fetch", "origin", "ws/WS-STREAM-1/epoch-2"])
+            .current_dir(&clone_dir)
+            .output()
+            .unwrap();
+        assert!(
+            fetch_out.status.success(),
+            "rust stream fetch failed: {}",
+            String::from_utf8_lossy(&fetch_out.stderr)
+        );
+        assert!(
+            Command::new("git")
+                .args(["checkout", &c2.commit_sha])
+                .current_dir(&clone_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            fs::read_to_string(clone_dir.join("notes/a.txt")).unwrap(),
+            "v2"
+        );
+
+        // Early cancellation: dropping the streaming Body must release ws_lock promptly.
+        let repo = svc.repo_path("WS-STREAM-1").unwrap();
+        let ws_lock = svc.workspace_lock("WS-STREAM-1").await;
+        let guard = ws_lock.clone().lock_owned().await;
+        let resp = BuiltinGitService::spawn_rust_upload_pack_stream(
+            repo,
+            vec![c2.commit_sha.clone()],
+            HashSet::new(),
+            Some(65500),
+            guard,
+        );
+        drop(resp);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ws_lock.lock())
+            .await
+            .expect("ws_lock must be released promptly when streaming response is dropped");
+
+        // Sanity check full stream bytes and legacy `side-band` (<=1000B pkt-line) framing.
+        let guard2 = ws_lock.lock_owned().await;
+        let resp2 = BuiltinGitService::spawn_rust_upload_pack_stream(
+            svc.repo_path("WS-STREAM-1").unwrap(),
+            vec![c2.commit_sha],
+            HashSet::new(),
+            Some(995),
+            guard2,
+        );
+        let bytes = to_bytes(resp2.into_body(), 16 * 1024 * 1024).await.unwrap();
+        assert!(bytes.starts_with(b"0008NAK\n"));
+        assert!(bytes.ends_with(b"0000"));
+        let mut cursor = 8usize;
+        while cursor + 4 <= bytes.len() {
+            let hdr = std::str::from_utf8(&bytes[cursor..cursor + 4]).unwrap();
+            if hdr == "0000" {
+                cursor += 4;
+                break;
+            }
+            let pkt_len = usize::from_str_radix(hdr, 16).unwrap();
+            assert!(
+                pkt_len <= 1000,
+                "legacy side-band pkt-line must be <= 1000 bytes, got {pkt_len}"
+            );
+            assert_eq!(bytes[cursor + 4], 1);
+            cursor += pkt_len;
+        }
+        assert_eq!(cursor, bytes.len());
+
+        server.abort();
     }
 }

@@ -5394,3 +5394,601 @@ async fn workspace_acp_defaults_create_patch_clear_and_orchestrator_normalizatio
     assert_eq!(main_cfg_cleared.model, None);
     assert_eq!(main_cfg_cleared.thought_level, None);
 }
+
+#[tokio::test]
+async fn draft_subsession_lifecycle_state_machine_and_recovery() {
+    use taskflow_proto::{
+        DraftDispatchMode, DraftDomain, DraftKind, DraftSource, DraftStatus,
+        SubsessionReclaimStatus,
+    };
+    use taskflow_storage::{CreateDraftRecord, DraftDispatchRecord};
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+
+    let d_passed = repo
+        .create_draft(CreateDraftRecord {
+            draft_id: None,
+            raw_content: "已通过自动核验的派生草案".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some("Passed Subsession Draft".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Note),
+            tags: vec![],
+            priority: None,
+            initial_locked_fields: None,
+        })
+        .await
+        .unwrap();
+    repo.mark_draft_dispatched(DraftDispatchRecord {
+        draft_id: d_passed.draft_id.clone(),
+        dispatched_mode: DraftDispatchMode::WorkTask,
+        workspace_id: "ws-sub".into(),
+        task_id: Some("tsk-a".into()),
+        item_id: Some("item-a".into()),
+        session_key: Some("draft-a".into()),
+        commit_sha: None,
+        attachment_updates: vec![],
+    })
+    .await
+    .unwrap();
+    repo.record_draft_review_result(
+        &d_passed.draft_id,
+        "item-a",
+        "PASSED",
+        Some("auto review ok"),
+    )
+    .await
+    .unwrap();
+
+    let d_plain = repo
+        .create_draft(CreateDraftRecord {
+            draft_id: None,
+            raw_content: "未配置自动核验的派生草案".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some("Plain Subsession Draft".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Note),
+            tags: vec![],
+            priority: None,
+            initial_locked_fields: None,
+        })
+        .await
+        .unwrap();
+    repo.mark_draft_dispatched(DraftDispatchRecord {
+        draft_id: d_plain.draft_id.clone(),
+        dispatched_mode: DraftDispatchMode::WorkTask,
+        workspace_id: "ws-sub".into(),
+        task_id: Some("tsk-b".into()),
+        item_id: Some("item-b".into()),
+        session_key: Some("draft-b".into()),
+        commit_sha: None,
+        attachment_updates: vec![],
+    })
+    .await
+    .unwrap();
+
+    assert!(
+        !repo
+            .mark_draft_subsession_pending_reclaim(&d_passed.draft_id, "wrong-item")
+            .await
+            .unwrap()
+    );
+    assert!(
+        repo.mark_draft_subsession_pending_reclaim(&d_passed.draft_id, "item-a")
+            .await
+            .unwrap()
+    );
+    assert!(
+        repo.mark_draft_subsession_pending_reclaim(&d_plain.draft_id, "item-b")
+            .await
+            .unwrap()
+    );
+
+    let pending_ws = repo
+        .list_workspaces_with_pending_subsession_work()
+        .await
+        .unwrap();
+    assert_eq!(pending_ws, vec!["ws-sub".to_string()]);
+
+    let claimed_one = repo
+        .claim_pending_main_reclaim_drafts("ws-sub", Some(std::slice::from_ref(&d_passed.draft_id)))
+        .await
+        .unwrap();
+    assert_eq!(claimed_one.len(), 1);
+    assert_eq!(claimed_one[0].draft_id, d_passed.draft_id);
+    assert_eq!(
+        claimed_one[0].subsession_reclaim_status,
+        Some(SubsessionReclaimStatus::MainReclaiming)
+    );
+
+    let claimed_two = repo
+        .claim_pending_main_reclaim_drafts("ws-sub", None)
+        .await
+        .unwrap();
+    assert_eq!(claimed_two.len(), 1);
+    assert_eq!(claimed_two[0].draft_id, d_plain.draft_id);
+
+    repo.rollback_main_reclaim_to_pending(std::slice::from_ref(&d_plain.draft_id))
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.get_draft(&d_plain.draft_id)
+            .await
+            .unwrap()
+            .subsession_reclaim_status,
+        Some(SubsessionReclaimStatus::PendingMainReclaim)
+    );
+
+    repo.set_drafts_main_review_item_id(std::slice::from_ref(&d_passed.draft_id), "main-item-1")
+        .await
+        .unwrap();
+    let reclaimed = repo
+        .complete_main_subsession_reclaim(
+            "ws-sub",
+            "main-item-1",
+            Some("main verified and organized deliverables"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reclaimed.len(), 1);
+    assert_eq!(
+        reclaimed[0].subsession_reclaim_status,
+        Some(SubsessionReclaimStatus::Reclaimed)
+    );
+    assert!(reclaimed[0].subsession_reclaimed_at.is_some());
+    assert_eq!(
+        reclaimed[0].main_review_summary.as_deref(),
+        Some("main verified and organized deliverables")
+    );
+    assert_eq!(
+        reclaimed[0].last_review_status.as_deref(),
+        Some("PASSED"),
+        "existing auto-review PASSED verdict must be preserved"
+    );
+    assert_eq!(
+        reclaimed[0].last_review_note.as_deref(),
+        Some("auto review ok")
+    );
+
+    let claimed_plain = repo
+        .claim_pending_main_reclaim_drafts("ws-sub", None)
+        .await
+        .unwrap();
+    assert_eq!(claimed_plain.len(), 1);
+    repo.set_drafts_main_review_item_id(std::slice::from_ref(&d_plain.draft_id), "main-item-2")
+        .await
+        .unwrap();
+    let reclaimed_plain = repo
+        .complete_main_subsession_reclaim("ws-sub", "main-item-2", Some("plain accepted"))
+        .await
+        .unwrap();
+    assert_eq!(
+        reclaimed_plain[0].last_review_status.as_deref(),
+        Some("MAIN_REVIEWED"),
+        "unset last_review_status should populate MAIN_REVIEWED"
+    );
+
+    let destroyable = repo
+        .list_drafts_needing_subsession_destroy("ws-sub")
+        .await
+        .unwrap();
+    assert_eq!(destroyable.len(), 2);
+
+    assert!(
+        repo.mark_draft_subsession_destroyed(&d_passed.draft_id, Some("draft-a"))
+            .await
+            .unwrap()
+    );
+    let d_passed_after = repo.get_draft(&d_passed.draft_id).await.unwrap();
+    assert_eq!(
+        d_passed_after.subsession_reclaim_status,
+        Some(SubsessionReclaimStatus::Destroyed)
+    );
+    assert!(d_passed_after.subsession_destroyed_at.is_some());
+    assert_eq!(d_passed_after.status, DraftStatus::Dispatched);
+
+    assert_eq!(
+        repo.mark_draft_subsession_destroyed_by_session_key("ws-sub", "main")
+            .await
+            .unwrap(),
+        0,
+        "main session key must never be marked destroyed"
+    );
+    assert_eq!(
+        repo.mark_draft_subsession_destroyed_by_session_key("ws-sub", "draft-b")
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        repo.list_workspace_active_subsession_drafts("ws-sub")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Fail reclaim transitions to RECLAIM_FAILED and stops pending auto-retry.
+    let d_fail = repo
+        .create_draft(CreateDraftRecord {
+            draft_id: None,
+            raw_content: "回收失败测试".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some("Fail Reclaim Draft".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Note),
+            tags: vec![],
+            priority: None,
+            initial_locked_fields: None,
+        })
+        .await
+        .unwrap();
+    repo.mark_draft_dispatched(DraftDispatchRecord {
+        draft_id: d_fail.draft_id.clone(),
+        dispatched_mode: DraftDispatchMode::WorkTask,
+        workspace_id: "ws-sub".into(),
+        task_id: Some("tsk-fail".into()),
+        item_id: Some("item-fail".into()),
+        session_key: Some("draft-fail".into()),
+        commit_sha: None,
+        attachment_updates: vec![],
+    })
+    .await
+    .unwrap();
+    repo.mark_draft_subsession_pending_reclaim(&d_fail.draft_id, "item-fail")
+        .await
+        .unwrap();
+    repo.claim_pending_main_reclaim_drafts("ws-sub", None)
+        .await
+        .unwrap();
+    repo.set_drafts_main_review_item_id(std::slice::from_ref(&d_fail.draft_id), "main-item-fail")
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.fail_main_subsession_reclaim("ws-sub", "main-item-fail", "simulated error")
+            .await
+            .unwrap(),
+        1
+    );
+    let d_fail_after = repo.get_draft(&d_fail.draft_id).await.unwrap();
+    assert_eq!(
+        d_fail_after.subsession_reclaim_status,
+        Some(SubsessionReclaimStatus::ReclaimFailed)
+    );
+    assert!(
+        repo.list_workspaces_with_pending_subsession_work()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Stale MAIN_RECLAIMING recovery rolls back to PENDING_MAIN_RECLAIM.
+    let d_stale = repo
+        .create_draft(CreateDraftRecord {
+            draft_id: None,
+            raw_content: "超时恢复测试".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some("Stale Reclaim Draft".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Note),
+            tags: vec![],
+            priority: None,
+            initial_locked_fields: None,
+        })
+        .await
+        .unwrap();
+    repo.mark_draft_dispatched(DraftDispatchRecord {
+        draft_id: d_stale.draft_id.clone(),
+        dispatched_mode: DraftDispatchMode::WorkTask,
+        workspace_id: "ws-sub".into(),
+        task_id: Some("tsk-stale".into()),
+        item_id: Some("item-stale".into()),
+        session_key: Some("draft-stale".into()),
+        commit_sha: None,
+        attachment_updates: vec![],
+    })
+    .await
+    .unwrap();
+    repo.mark_draft_subsession_pending_reclaim(&d_stale.draft_id, "item-stale")
+        .await
+        .unwrap();
+    repo.claim_pending_main_reclaim_drafts("ws-sub", None)
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert_eq!(
+        repo.recover_stale_main_reclaiming_drafts("ws-sub", 1)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        repo.get_draft(&d_stale.draft_id)
+            .await
+            .unwrap()
+            .subsession_reclaim_status,
+        Some(SubsessionReclaimStatus::PendingMainReclaim)
+    );
+}
+
+#[tokio::test]
+async fn draft_subsession_reopen_followup_main_and_idle_running_helpers() {
+    use taskflow_proto::{
+        DraftDispatchMode, DraftDomain, DraftKind, DraftSource, DraftStatus,
+        SubsessionReclaimStatus,
+    };
+    use taskflow_storage::{CreateDraftRecord, DraftDispatchRecord};
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+
+    // 1. Followup onto "main" clears subsession_reclaim_status; followup onto "draft-*" sets Active.
+    let d_fu = repo
+        .create_draft(CreateDraftRecord {
+            draft_id: None,
+            raw_content: "补充执行会话切换测试".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some("Followup Session Switch".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Note),
+            tags: vec![],
+            priority: None,
+            initial_locked_fields: None,
+        })
+        .await
+        .unwrap();
+    repo.mark_draft_dispatched(DraftDispatchRecord {
+        draft_id: d_fu.draft_id.clone(),
+        dispatched_mode: DraftDispatchMode::WorkTask,
+        workspace_id: "ws-fu".into(),
+        task_id: Some("tsk-fu".into()),
+        item_id: Some("itm-fu-1".into()),
+        session_key: Some("draft-fu-1".into()),
+        commit_sha: None,
+        attachment_updates: vec![],
+    })
+    .await
+    .unwrap();
+    let d_fu_main = repo
+        .record_draft_followup(
+            &d_fu.draft_id,
+            Some("itm-fu-1"),
+            "tsk-fu",
+            "itm-fu-2",
+            "main",
+            Some("MANUAL_FOLLOWUP"),
+            Some("run in main"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        d_fu_main.subsession_reclaim_status, None,
+        "followup into main must clear ephemeral subsession_reclaim_status"
+    );
+    let d_fu_draft = repo
+        .record_draft_followup(
+            &d_fu.draft_id,
+            Some("itm-fu-2"),
+            "tsk-fu",
+            "itm-fu-3",
+            "draft-fu-2",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        d_fu_draft.subsession_reclaim_status,
+        Some(SubsessionReclaimStatus::Active)
+    );
+
+    // 2. Reopening from MAIN_RECLAIMING removes it from active subsessions, retries physical destroy,
+    //    and leaves pending work empty once destroyed (even with mixed-case/padded session key).
+    let d_reopen = repo
+        .create_draft(CreateDraftRecord {
+            draft_id: None,
+            raw_content: "Reopen 清理状态测试".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some("Reopen Cleanup Draft".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Note),
+            tags: vec![],
+            priority: None,
+            initial_locked_fields: None,
+        })
+        .await
+        .unwrap();
+    repo.mark_draft_dispatched(DraftDispatchRecord {
+        draft_id: d_reopen.draft_id.clone(),
+        dispatched_mode: DraftDispatchMode::WorkTask,
+        workspace_id: "ws-reopen-sub".into(),
+        task_id: Some("tsk-r".into()),
+        item_id: Some("itm-r".into()),
+        session_key: Some("draft-reopen1".into()),
+        commit_sha: None,
+        attachment_updates: vec![],
+    })
+    .await
+    .unwrap();
+    repo.mark_draft_subsession_pending_reclaim(&d_reopen.draft_id, "itm-r")
+        .await
+        .unwrap();
+    repo.claim_pending_main_reclaim_drafts("ws-reopen-sub", None)
+        .await
+        .unwrap();
+    repo.set_drafts_main_review_item_id(std::slice::from_ref(&d_reopen.draft_id), "main-itm-r")
+        .await
+        .unwrap();
+
+    let reopened = repo.reopen_draft(&d_reopen.draft_id).await.unwrap();
+    assert_eq!(reopened.status, DraftStatus::Triaged);
+    assert_eq!(reopened.subsession_reclaim_status, None);
+    assert_eq!(reopened.main_review_item_id, None);
+    assert!(
+        repo.list_workspace_active_subsession_drafts("ws-reopen-sub")
+            .await
+            .unwrap()
+            .is_empty(),
+        "reopened TRIAGED draft must not appear in active subsession context"
+    );
+    assert_eq!(
+        repo.list_drafts_needing_subsession_destroy("ws-reopen-sub")
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "reopened draft with un-destroyed draft-* session must still be queued for physical sweep"
+    );
+    assert_eq!(
+        repo.list_workspaces_with_pending_subsession_work()
+            .await
+            .unwrap(),
+        vec!["ws-reopen-sub".to_string()]
+    );
+    assert!(
+        repo.mark_draft_subsession_destroyed(&d_reopen.draft_id, Some("  DRAFT-REOPEN1  "))
+            .await
+            .unwrap(),
+        "case-insensitive trimmed session key should match"
+    );
+    assert!(
+        repo.list_workspaces_with_pending_subsession_work()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // 3. mark_session_idle_item_running & revert_running_item_to_session_idle helpers.
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("node-idle-run".into()),
+        name: "Idle Run Node".into(),
+        endpoint: "http://127.0.0.1:19999".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["acp:agy".into()],
+        max_slots: 2,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo {
+            os_family: "linux".into(),
+            ..Default::default()
+        }),
+    })
+    .await
+    .unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("ws-idle-run".into()),
+                name: "Idle Run Helper".into(),
+                owner_group: "default".into(),
+                common_goal: "test".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-idle-run".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "test".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord.order_id,
+            Some("node-idle-run"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    let tok = ws.instance_token.clone().unwrap();
+    let (task, item, _) = repo
+        .ensure_session_turn_item(
+            &ws.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "hello",
+        )
+        .await
+        .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok,
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item.item_id.clone()),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(50),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            disk_quota_exceeded: false,
+            last_error: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        repo.mark_session_idle_item_running(&ws.workspace_id, &item.item_id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        repo.get_task_item(&item.item_id).await.unwrap().status,
+        TaskItemStatus::Running
+    );
+    assert!(
+        !repo
+            .mark_session_idle_item_running(&ws.workspace_id, &item.item_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        repo.revert_running_item_to_session_idle(&ws.workspace_id, &item.item_id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        repo.get_task_item(&item.item_id).await.unwrap().status,
+        TaskItemStatus::SessionIdle
+    );
+}

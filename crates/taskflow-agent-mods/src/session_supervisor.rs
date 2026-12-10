@@ -536,6 +536,7 @@ pub struct HostedWorkspaceRuntime {
     session_summaries: BTreeMap<String, HostedSessionSummary>,
     active_acp_turn: Option<ActiveAcpTurn>,
     pending_acp_permissions: HashMap<String, PendingAcpPermission>,
+    pending_ephemeral_purge_commit: bool,
 }
 
 impl HostedWorkspaceRuntime {
@@ -1338,6 +1339,7 @@ async fn activate_workspace_session(
         session_summaries: BTreeMap::new(),
         active_acp_turn: None,
         pending_acp_permissions: HashMap::new(),
+        pending_ephemeral_purge_commit: false,
     }));
 
     {
@@ -3415,6 +3417,7 @@ async fn handle_workspace_input(
             model,
             thought_level,
             attachments,
+            system_context,
         } => {
             handle_acp_send_turn(
                 &rt,
@@ -3433,6 +3436,7 @@ async fn handle_workspace_input(
                 model.as_deref(),
                 thought_level.as_deref(),
                 attachments,
+                system_context.as_deref(),
             )
             .await
         }
@@ -3453,7 +3457,11 @@ async fn handle_workspace_input(
             )
             .await
         }
-        WorkspaceInputPayload::CloseSession { session_key } => {
+        WorkspaceInputPayload::CloseSession {
+            session_key,
+            purge,
+            reclaim_record,
+        } => {
             handle_acp_close_session(
                 &rt,
                 git_handle,
@@ -3463,6 +3471,8 @@ async fn handle_workspace_input(
                 workspace_id,
                 &cmd,
                 session_key,
+                *purge,
+                reclaim_record.clone(),
             )
             .await
         }
@@ -4214,6 +4224,7 @@ async fn recover_workspace_after_restart(
         session_summaries,
         active_acp_turn: None,
         pending_acp_permissions: HashMap::new(),
+        pending_ephemeral_purge_commit: false,
         last_ipc_outcome: None,
     }));
 
@@ -4621,7 +4632,8 @@ fn strip_injected_prompt_preamble(raw: &str) -> &str {
     let trimmed = raw.trim_start();
     let has_preamble = trimmed.starts_with("[TaskFlow Directory Layout]")
         || trimmed.starts_with("[Shared Resources & Credentials]")
-        || trimmed.starts_with("[TaskFlow Migrated Session Resume Context]");
+        || trimmed.starts_with("[TaskFlow Migrated Session Resume Context]")
+        || trimmed.starts_with("[TaskFlow 派生子会话");
     if !has_preamble {
         return raw;
     }
@@ -4978,64 +4990,67 @@ async fn ensure_persistent_acp_session(
     let mut persisted_model: Option<String> = None;
     let mut persisted_thought_level: Option<String> = None;
 
-    let acp_session_res: TaskFlowResult<AcpSessionOpenResult> =
-        if let Ok(meta_bytes) = tokio::fs::read(&meta_path).await {
-            if let Ok(meta) = serde_json::from_slice::<PersistedSessionMeta>(&meta_bytes) {
-                prior_turn_count = meta.turn_count;
-                if !meta.closed {
-                    persisted_model = meta
-                        .current_model
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    persisted_thought_level = meta
-                        .current_thought_level
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                }
-                let persisted_fallback_meta = AcpSessionRuntimeMeta {
-                    model_id: meta.current_model.clone(),
-                    model_name: meta.current_model_name.clone(),
-                    model_config_id: None,
-                    thought_level: meta.current_thought_level.clone(),
-                    thought_level_name: meta.current_thought_level_name.clone(),
-                    thought_level_config_id: None,
-                    available_models: meta.available_models.clone(),
-                    available_thought_levels: meta.available_thought_levels.clone(),
-                };
-                let resumed =
-                    if !meta.closed && (_init_info.resume_session || _init_info.load_session) {
-                        client
-                            .session_resume_or_load_detailed(
-                                &meta.acp_session_id,
-                                _init_info.resume_session,
-                                _init_info.load_session,
-                            )
-                            .await
-                            .ok()
-                    } else {
-                        None
-                    };
-                if let Some(mut opened) = resumed {
-                    if opened.runtime_meta.is_empty() {
-                        opened
-                            .runtime_meta
-                            .merge_fallback_from(&persisted_fallback_meta);
-                    }
-                    Ok(opened)
-                } else {
-                    bootstrap_context = load_session_bootstrap_summary(&jsonl_path).await;
-                    client.session_new_detailed().await
-                }
+    let acp_session_res: TaskFlowResult<AcpSessionOpenResult> = if let Ok(meta_bytes) =
+        tokio::fs::read(&meta_path).await
+    {
+        if let Ok(meta) = serde_json::from_slice::<PersistedSessionMeta>(&meta_bytes) {
+            prior_turn_count = meta.turn_count;
+            if !meta.closed {
+                persisted_model = meta
+                    .current_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                persisted_thought_level = meta
+                    .current_thought_level
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+            let persisted_fallback_meta = AcpSessionRuntimeMeta {
+                model_id: meta.current_model.clone(),
+                model_name: meta.current_model_name.clone(),
+                model_config_id: None,
+                thought_level: meta.current_thought_level.clone(),
+                thought_level_name: meta.current_thought_level_name.clone(),
+                thought_level_config_id: None,
+                available_models: meta.available_models.clone(),
+                available_thought_levels: meta.available_thought_levels.clone(),
+            };
+            let resumed = if !meta.closed && (_init_info.resume_session || _init_info.load_session)
+            {
+                client
+                    .session_resume_or_load_detailed(
+                        &meta.acp_session_id,
+                        _init_info.resume_session,
+                        _init_info.load_session,
+                    )
+                    .await
+                    .ok()
             } else {
+                None
+            };
+            if let Some(mut opened) = resumed {
+                if opened.runtime_meta.is_empty() {
+                    opened
+                        .runtime_meta
+                        .merge_fallback_from(&persisted_fallback_meta);
+                }
+                Ok(opened)
+            } else {
+                if !taskflow_proto::is_ephemeral_draft_session_key(session_key) || !meta.closed {
+                    bootstrap_context = load_session_bootstrap_summary(&jsonl_path).await;
+                }
                 client.session_new_detailed().await
             }
         } else {
             client.session_new_detailed().await
-        };
+        }
+    } else {
+        client.session_new_detailed().await
+    };
     let AcpSessionOpenResult {
         session_id: acp_session_id,
         available_modes,
@@ -5816,34 +5831,46 @@ async fn launch_acp_turn(
                 None
             };
             let raw_user_prompt = prompt_text.clone();
-            let (effective_prompt, injected_context) = match (bootstrap, data_dir_hint) {
-                (Some(ctx), Some(hint)) => {
-                    let sys = format!(
-                        "{hint}\n\n[TaskFlow Migrated Session Resume Context]\nPrevious session transcript summary:\n{ctx}"
-                    );
-                    (
-                        format!("{sys}\n\n[Current Instruction]\n{prompt_text}"),
-                        Some(sys),
-                    )
-                }
-                (Some(ctx), None) => {
-                    let sys = format!(
-                        "[TaskFlow Migrated Session Resume Context]\nPrevious session transcript summary:\n{ctx}"
-                    );
-                    (
-                        format!("{sys}\n\n[Current Instruction]\n{prompt_text}"),
-                        Some(sys),
-                    )
-                }
-                (None, Some(hint)) => (
-                    format!("{hint}\n\n[Current Instruction]\n{prompt_text}"),
-                    Some(hint),
-                ),
-                (None, None) => (prompt_text, None),
+            let item_system_context = resolve_acp_item_config(&item)
+                .system_context
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let mut ctx_sections: Vec<String> = Vec::new();
+            if let Some(hint) = data_dir_hint {
+                ctx_sections.push(hint);
+            }
+            if let Some(sys_ctx) = item_system_context.as_ref() {
+                ctx_sections.push(sys_ctx.clone());
+            }
+            if let Some(ctx) = bootstrap {
+                ctx_sections.push(format!(
+                    "[TaskFlow Migrated Session Resume Context]\nPrevious session transcript summary:\n{ctx}"
+                ));
+            }
+            let (effective_prompt, injected_context) = if ctx_sections.is_empty() {
+                (prompt_text, None)
+            } else {
+                let sys = ctx_sections.join("\n\n");
+                (
+                    format!("{sys}\n\n[Current Instruction]\n{prompt_text}"),
+                    Some(sys),
+                )
             };
 
             let turn_index_opt = {
                 let mut g = rt.lock().await;
+                if item_system_context.is_some()
+                    && let Some(active_item) = g.active_item.as_mut()
+                {
+                    let mut c = resolve_acp_item_config(active_item);
+                    if c.system_context.take().is_some()
+                        && let Ok(val) = serde_json::to_value(&c)
+                    {
+                        active_item.driver_config = Some(val);
+                    }
+                }
                 let active_ok = g.epoch == epoch
                     && g.active_acp_turn
                         .as_ref()
@@ -6936,6 +6963,11 @@ async fn commit_acp_turn_outcome(
         .await
         {
             tracing::warn!(workspace_id = %ws_id, item_id = %item_id, error = %err, "post ACP turn state commit failed");
+        } else {
+            let mut g = rt.lock().await;
+            if g.epoch == epoch && g.instance_token == instance_token {
+                g.pending_ephemeral_purge_commit = false;
+            }
         }
     } else if let Err(e) = checkpoint_res {
         tracing::warn!(workspace_id = %ws_id, item_id = %item_id, error = %e, "ACP checkpoint_push failed");
@@ -7111,6 +7143,7 @@ async fn handle_acp_send_turn(
     model: Option<&str>,
     thought_level: Option<&str>,
     attachments: &[TurnAttachmentRef],
+    system_context: Option<&str>,
 ) -> TaskFlowResult<WorkspaceInputAck> {
     if prompt.trim().is_empty() && attachments.is_empty() {
         return Err(TaskFlowError::InvalidRequest(
@@ -7168,6 +7201,10 @@ async fn handle_acp_send_turn(
             cfg.thought_level = Some(tl.to_string());
         }
         cfg.attachments = attachments.to_vec();
+        cfg.system_context = system_context
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         (task, item, cfg, g.epoch)
     };
 
@@ -7589,6 +7626,76 @@ async fn handle_acp_set_session_config_option(
     })
 }
 
+async fn purge_ephemeral_session_files(workspace_dir: &Path, session_key: &str) -> bool {
+    let (sessions_dir, meta_path, jsonl_path) = session_files_paths(workspace_dir, session_key);
+    let safe_key = sanitize_session_key(session_key);
+    let mut removed = false;
+    for path in [&meta_path, &jsonl_path] {
+        if tokio::fs::try_exists(path).await.unwrap_or(false)
+            && tokio::fs::remove_file(path).await.is_ok()
+        {
+            removed = true;
+        }
+    }
+    let tmp_prefix = format!("{safe_key}.");
+    if let Ok(mut entries) = tokio::fs::read_dir(&sessions_dir).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let p = entry.path();
+            if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                && name.starts_with(&tmp_prefix)
+                && name.ends_with(".tmp")
+                && tokio::fs::remove_file(&p).await.is_ok()
+            {
+                removed = true;
+            }
+        }
+    }
+    removed
+}
+
+fn merge_reclaimed_subsession_fact(
+    shared_facts: &mut Value,
+    session_key: &str,
+    record: Value,
+) -> bool {
+    if !shared_facts.is_object() {
+        *shared_facts = json!({});
+    }
+    let Some(root_obj) = shared_facts.as_object_mut() else {
+        return false;
+    };
+    let entry = root_obj
+        .entry("reclaimed_subsessions".to_string())
+        .or_insert_with(|| json!({}));
+    if !entry.is_object() {
+        *entry = json!({});
+    }
+    let Some(sub_map) = entry.as_object_mut() else {
+        return false;
+    };
+    let changed = sub_map.get(session_key) != Some(&record);
+    sub_map.insert(session_key.to_string(), record);
+    if sub_map.len() > 30 {
+        let mut keyed: Vec<(String, String)> = sub_map
+            .iter()
+            .map(|(k, v)| {
+                let ts = v
+                    .get("destroyed_at")
+                    .or_else(|| v.get("reclaimed_at"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                (k.clone(), ts)
+            })
+            .collect();
+        keyed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (old_k, _) in keyed.into_iter().skip(30) {
+            sub_map.remove(&old_k);
+        }
+    }
+    changed
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn finalize_reclaimed_acp_session(
     workspace_id: &str,
@@ -7600,12 +7707,31 @@ async fn finalize_reclaimed_acp_session(
     reclaimed_sess: Option<PersistentAcpSession>,
     force_emit_closed: bool,
     reason: &str,
-) {
+    purge_files: bool,
+) -> bool {
     let now_str = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let (_, meta_path, jsonl_path) = session_files_paths(workspace_dir, session_key);
     let mut closed_turn_count = reclaimed_sess.as_ref().map(|s| s.turn_count).unwrap_or(0);
     let mut state_transitioned = force_emit_closed;
-    if let Some(sess) = reclaimed_sess {
+    let mut changed = false;
+
+    if purge_files {
+        if let Some(sess) = reclaimed_sess {
+            changed = true;
+            state_transitioned = true;
+            sess.client.terminate().await;
+        } else if let Ok(raw) = tokio::fs::read(&meta_path).await
+            && let Ok(meta) = serde_json::from_slice::<PersistedSessionMeta>(&raw)
+        {
+            closed_turn_count = meta.turn_count;
+        }
+        let removed_files = purge_ephemeral_session_files(workspace_dir, session_key).await;
+        if removed_files {
+            changed = true;
+            state_transitioned = true;
+        }
+    } else if let Some(sess) = reclaimed_sess {
+        changed = true;
         state_transitioned = true;
         sess.client.terminate().await;
         let meta = PersistedSessionMeta {
@@ -7628,6 +7754,7 @@ async fn finalize_reclaimed_acp_session(
     {
         closed_turn_count = meta.turn_count;
         if !meta.closed {
+            changed = true;
             state_transitioned = true;
             meta.closed = true;
             meta.updated_at = now_str.clone();
@@ -7636,7 +7763,7 @@ async fn finalize_reclaimed_acp_session(
     }
 
     if !state_transitioned {
-        return;
+        return changed;
     }
 
     let mut closed_rec = SessionUpdateRecord {
@@ -7650,13 +7777,141 @@ async fn finalize_reclaimed_acp_session(
         payload: json!({
             "reason": reason,
             "turn_count": closed_turn_count,
+            "destroyed": purge_files,
         }),
         timestamp: now_str,
     };
     let seq = ring.lock().unwrap().push_session_update(closed_rec.clone());
     closed_rec.seq = seq;
-    if let Ok(val) = serde_json::to_value(&closed_rec) {
+    if !purge_files && let Ok(val) = serde_json::to_value(&closed_rec) {
         append_session_jsonl(&jsonl_path, &val).await;
+    }
+    changed
+}
+
+async fn commit_ephemeral_session_purge_checkpoint(
+    rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
+    git_handle: &ServiceHandle<GitWorkspaceService>,
+    http: &reqwest::Client,
+    config: &SessionSupervisorConfig,
+    ws_id: &str,
+    expected_epoch: i64,
+    instance_token: &str,
+) -> TaskFlowResult<()> {
+    let (rev, facts_snapshot, retention, goal, repo_url, git_tok, ws_dir_ckpt) = {
+        let mut g = rt.lock().await;
+        if g.epoch != expected_epoch
+            || g.instance_token != instance_token
+            || g.has_active_execution()
+            || g.git_repo_url.trim().is_empty()
+        {
+            return Ok(());
+        }
+        g.context_revision += 1;
+        let rev = g.context_revision;
+        let facts_snapshot = g.shared_facts_pending.clone();
+        let retention = g.retention_policy.clone();
+        let goal = g.common_goal.clone();
+        let repo_url = g.git_repo_url.clone();
+        let git_tok = g.scoped_git_token.clone();
+        let ws_dir_ckpt = g.workspace_dir.clone();
+        let _ =
+            write_runtime_state_atomic(&ws_dir_ckpt, &g.runtime_state_file(&config.node_id)).await;
+        (
+            rev,
+            facts_snapshot,
+            retention,
+            goal,
+            repo_url,
+            git_tok,
+            ws_dir_ckpt,
+        )
+    };
+
+    let git_lease = git_handle.acquire().map_err(|e| {
+        TaskFlowError::Internal(format!(
+            "git service unavailable during ephemeral session purge: {e}"
+        ))
+    })?;
+    let anchor_for_ckpt = refresh_live_data_anchor_for_checkpoint(rt, &git_lease).await;
+    match checkpoint_push_with_token_refresh(
+        rt,
+        &git_lease,
+        http,
+        config,
+        ws_id,
+        &ws_dir_ckpt,
+        expected_epoch,
+        instance_token,
+        rev,
+        &goal,
+        &retention,
+        Some(&facts_snapshot),
+        None,
+        None,
+        anchor_for_ckpt,
+        CommitReason::IdleSuspend,
+        repo_url,
+        git_tok,
+    )
+    .await
+    {
+        Ok(ckpt) => {
+            let (cursor, dbranch, dsha) = {
+                let mut g = rt.lock().await;
+                g.local_head_sha = Some(ckpt.git_commit_sha.clone());
+                g.synced_commit_sha = Some(ckpt.git_commit_sha.clone());
+                g.context_revision = g.context_revision.max(ckpt.context_file.context_revision);
+                (
+                    g.session_cursor.clone(),
+                    g.data_repo_branch.clone(),
+                    g.data_repo_head_sha.clone(),
+                )
+            };
+            if let Err(err) = post_workspace_state_commit(
+                http,
+                config,
+                ws_id,
+                expected_epoch,
+                ckpt.context_file.context_revision,
+                instance_token,
+                None,
+                None,
+                cursor,
+                CommitReason::IdleSuspend,
+                &ckpt,
+                None,
+                None,
+                None,
+                None,
+                dbranch,
+                dsha,
+            )
+            .await
+            {
+                tracing::warn!(
+                    workspace_id = %ws_id,
+                    error = %err,
+                    "ephemeral session purge state commit failed"
+                );
+                return Err(err);
+            }
+            {
+                let mut g = rt.lock().await;
+                if g.epoch == expected_epoch && g.instance_token == instance_token {
+                    g.pending_ephemeral_purge_commit = false;
+                }
+            }
+            Ok(())
+        }
+        Err(err) => {
+            tracing::warn!(
+                workspace_id = %ws_id,
+                error = %err,
+                "ephemeral session purge checkpoint_push failed"
+            );
+            Err(err)
+        }
     }
 }
 
@@ -7670,9 +7925,27 @@ async fn handle_acp_close_session(
     workspace_id: &str,
     cmd: &WorkspaceInputCommand,
     session_key: &str,
+    purge: bool,
+    reclaim_record: Option<Value>,
 ) -> TaskFlowResult<WorkspaceInputAck> {
     let clean_sk = sanitize_session_key(session_key);
-    let (epoch, instance_token, workspace_dir, ring, reclaimed_sess, closed_active_item) = {
+    if purge && !taskflow_proto::is_ephemeral_draft_session_key(&clean_sk) {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "cannot purge non-ephemeral ACP session '{clean_sk}'"
+        )));
+    }
+    let (
+        epoch,
+        instance_token,
+        workspace_dir,
+        ring,
+        reclaimed_sess,
+        closed_active_item,
+        facts_changed,
+        prev_pending_purge_commit,
+        has_active_exec,
+        has_git_repo,
+    ) = {
         let mut g = rt.lock().await;
         if let Some(ack) = check_epoch_and_dedup(&mut g, workspace_id, cmd, false)? {
             return Ok(ack);
@@ -7687,6 +7960,19 @@ async fn handle_acp_close_session(
         }
         g.session_summaries.remove(&clean_sk);
         let reclaimed_sess = g.sessions.remove(&clean_sk);
+
+        let facts_changed = if purge && let Some(mut rec) = reclaim_record {
+            let redactor = g.ring.lock().unwrap().redactor();
+            redactor.redact_json_value(&mut rec);
+            merge_reclaimed_subsession_fact(&mut g.shared_facts_pending, &clean_sk, rec)
+        } else {
+            false
+        };
+        let has_git_repo = !g.git_repo_url.trim().is_empty();
+        let prev_pending_purge_commit = g.pending_ephemeral_purge_commit;
+        if purge && has_git_repo && facts_changed {
+            g.pending_ephemeral_purge_commit = true;
+        }
 
         let mut closed_active_item: Option<(String, String, Value)> = None;
         if !g.has_active_execution()
@@ -7712,7 +7998,7 @@ async fn handle_acp_close_session(
             );
             let outcome = json!({
                 "driver": "ACP_AGENT",
-                "status": "closed_session",
+                "status": if purge { "destroyed_session" } else { "closed_session" },
                 "item_id": active_item.item_id,
                 "session_key": clean_sk,
             });
@@ -7726,6 +8012,10 @@ async fn handle_acp_close_session(
             g.ring.clone(),
             reclaimed_sess,
             closed_active_item,
+            facts_changed,
+            prev_pending_purge_commit,
+            g.has_active_execution(),
+            has_git_repo,
         )
     };
 
@@ -7733,7 +8023,12 @@ async fn handle_acp_close_session(
         .as_ref()
         .map(|(tid, iid, _)| (tid.as_str(), iid.as_str()))
         .unwrap_or(("", ""));
-    finalize_reclaimed_acp_session(
+    let close_reason = if purge {
+        "reclaimed_and_destroyed"
+    } else {
+        "session_closed"
+    };
+    let changed = finalize_reclaimed_acp_session(
         workspace_id,
         &workspace_dir,
         &ring,
@@ -7742,9 +8037,17 @@ async fn handle_acp_close_session(
         evt_item_id,
         reclaimed_sess,
         closed_active_item.is_some(),
-        "session_closed",
+        close_reason,
+        purge,
     )
     .await;
+
+    if purge && has_git_repo && changed {
+        let mut g = rt.lock().await;
+        if g.epoch == epoch && g.instance_token == instance_token {
+            g.pending_ephemeral_purge_commit = true;
+        }
+    }
 
     if let Some((task_id, item_id, outcome_val)) = closed_active_item {
         commit_acp_turn_outcome(
@@ -7766,6 +8069,21 @@ async fn handle_acp_close_session(
             true,
         )
         .await;
+    } else if purge
+        && (changed || facts_changed || prev_pending_purge_commit)
+        && !has_active_exec
+        && has_git_repo
+    {
+        commit_ephemeral_session_purge_checkpoint(
+            rt,
+            git_handle,
+            http,
+            config,
+            workspace_id,
+            epoch,
+            &instance_token,
+        )
+        .await?;
     }
 
     Ok(WorkspaceInputAck {
@@ -7878,6 +8196,9 @@ async fn reap_idle_acp_sessions(
             .or(entry.bg_linked_item.as_ref())
             .map(|(t, i)| (t.as_str(), i.as_str()))
             .unwrap_or(("", ""));
+        let purge_orphan = entry.session_key.starts_with("draft-")
+            && entry.closed_active.is_none()
+            && entry.bg_linked_item.is_none();
         finalize_reclaimed_acp_session(
             &entry.workspace_id,
             &entry.workspace_dir,
@@ -7887,7 +8208,12 @@ async fn reap_idle_acp_sessions(
             iid,
             Some(entry.sess),
             true,
-            "idle_ttl_reclaimed",
+            if purge_orphan {
+                "idle_ttl_destroyed"
+            } else {
+                "idle_ttl_reclaimed"
+            },
+            purge_orphan,
         )
         .await;
         if let Some((task_id, item_id)) = entry.closed_active {
@@ -8553,6 +8879,7 @@ while True:
             session_summaries: BTreeMap::new(),
             active_acp_turn: None,
             pending_acp_permissions: HashMap::new(),
+            pending_ephemeral_purge_commit: false,
         }));
         let workspaces: WorkspaceMap = Arc::new(RwLock::new(HashMap::from([(
             ws_id.to_string(),
@@ -8802,6 +9129,7 @@ while True:
                 model: None,
                 thought_level: None,
                 attachments: Vec::new(),
+                system_context: None,
             },
         };
         let bad_res = handle_acp_send_turn(
@@ -8821,6 +9149,7 @@ while True:
             None,
             None,
             &[],
+            None,
         )
         .await;
         assert!(
@@ -8863,6 +9192,7 @@ while True:
                 model: None,
                 thought_level: None,
                 attachments: Vec::new(),
+                system_context: None,
             },
         };
         let ok_ack = handle_acp_send_turn(
@@ -8882,6 +9212,7 @@ while True:
             None,
             None,
             &[],
+            None,
         )
         .await
         .expect("SendTurn with valid profile must succeed");
@@ -9564,6 +9895,8 @@ for line in sys.stdin:
             idempotency_key: "cmd-close-draft-a".to_string(),
             payload: WorkspaceInputPayload::CloseSession {
                 session_key: "draft-abc123".to_string(),
+                purge: false,
+                reclaim_record: None,
             },
         };
         let ack = handle_acp_close_session(
@@ -9575,6 +9908,8 @@ for line in sys.stdin:
             "WS-RECLAIM-1",
             &close_cmd,
             "draft-abc123",
+            false,
+            None,
         )
         .await
         .expect("CloseSession on background draft-* must succeed");
@@ -9607,6 +9942,8 @@ for line in sys.stdin:
             idempotency_key: "cmd-close-draft-a-repeat".to_string(),
             payload: WorkspaceInputPayload::CloseSession {
                 session_key: "draft-abc123".to_string(),
+                purge: false,
+                reclaim_record: None,
             },
         };
         let ack_repeat = handle_acp_close_session(
@@ -9618,6 +9955,8 @@ for line in sys.stdin:
             "WS-RECLAIM-1",
             &repeat_close_cmd,
             "draft-abc123",
+            false,
+            None,
         )
         .await
         .expect("repeated CloseSession must succeed idempotently");
@@ -9638,6 +9977,8 @@ for line in sys.stdin:
             idempotency_key: "cmd-close-ghost".to_string(),
             payload: WorkspaceInputPayload::CloseSession {
                 session_key: "draft-never-existed".to_string(),
+                purge: false,
+                reclaim_record: None,
             },
         };
         let ack_ghost = handle_acp_close_session(
@@ -9649,6 +9990,8 @@ for line in sys.stdin:
             "WS-RECLAIM-1",
             &ghost_close_cmd,
             "draft-never-existed",
+            false,
+            None,
         )
         .await
         .expect("CloseSession on missing session must succeed as no-op");
@@ -10145,6 +10488,432 @@ while True:
             let mut g = rt.lock().await;
             stop_active_run(&mut g, StopReason::Fenced).await;
         }
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[tokio::test]
+    async fn acp_close_session_purge_destroys_draft_files_and_records_reclaim_fact() {
+        use super::{handle_acp_close_session, session_files_paths};
+        use serde_json::Value;
+        use taskflow_proto::{SessionUpdateKind, TaskFlowError};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = ws_root.join("workspaces").join("WS-PURGE-1");
+        std::fs::create_dir_all(ws_dir.join(".taskflow")).unwrap();
+
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let (py_bin, script_path) = write_mock_acp_script(tmp.path());
+        let profile_registry = build_mock_profile_registry(&py_bin, &script_path, &ws_dir).await;
+
+        let (task, item_a) = make_test_task_and_item(
+            "WS-PURGE-1",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".to_string(),
+                session_key: Some("draft-purge1".to_string()),
+                session_mode: SessionMode::MultiTurn,
+                prompt: "draft purge test".to_string(),
+                ..Default::default()
+            },
+        );
+        let (rt, workspaces) = make_test_runtime(
+            "WS-PURGE-1",
+            &ws_dir,
+            Some(task.clone()),
+            Some(item_a.clone()),
+            WorkspaceStatus::Idle,
+        );
+        let mut sub = rt
+            .lock()
+            .await
+            .ring
+            .lock()
+            .unwrap()
+            .subscribe_with_backfill(0);
+
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-purge".to_string(),
+            control_url: "http://127.0.0.1:1".to_string(),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+
+        launch_acp_turn(
+            rt.clone(),
+            workspaces.clone(),
+            deps.git_handle.clone(),
+            deps.tasks.clone(),
+            http.clone(),
+            deps.hub.clone(),
+            cfg.clone(),
+            profile_registry,
+            task,
+            item_a,
+            "draft-purge1".to_string(),
+            "mock-acp".to_string(),
+            AcpPermissionMode::AutoInWorkspace,
+            SessionMode::MultiTurn,
+            "draft purge test".to_string(),
+        )
+        .await
+        .expect("draft-purge1 turn should start");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut done = false;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(ConsoleStreamEvent::SessionUpdate { update })) =
+                tokio::time::timeout_at(deadline, sub.rx.recv()).await
+                && update.kind == SessionUpdateKind::TurnCompleted
+                && update.session_key == "draft-purge1"
+            {
+                done = true;
+                break;
+            }
+        }
+        assert!(done, "draft-purge1 turn must complete");
+
+        let (_, meta_path, jsonl_path) = session_files_paths(&ws_dir, "draft-purge1");
+        assert!(meta_path.exists(), "meta.json must exist before purge");
+        assert!(jsonl_path.exists(), "jsonl must exist before purge");
+
+        // Purging primary "main" session must be rejected cleanly.
+        let main_purge_cmd = WorkspaceInputCommand {
+            expected_epoch: 1,
+            idempotency_key: "cmd-purge-main".to_string(),
+            payload: WorkspaceInputPayload::CloseSession {
+                session_key: "main".to_string(),
+                purge: true,
+                reclaim_record: None,
+            },
+        };
+        let main_res = handle_acp_close_session(
+            &rt,
+            &deps.git_handle,
+            &http,
+            &deps.hub,
+            &cfg,
+            "WS-PURGE-1",
+            &main_purge_cmd,
+            "main",
+            true,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(main_res, Err(TaskFlowError::InvalidRequest(_))),
+            "purging main must return InvalidRequest: {main_res:?}"
+        );
+
+        // Purging ephemeral draft-purge1 physically deletes files, records shared_facts, and broadcasts destroyed=true.
+        let record = json!({
+            "draft_id": "DRF-20261210-PURGE1",
+            "session_key": "draft-purge1",
+            "reason": "main_context_reclaimed",
+            "destroyed_at": "2026-12-10T01:00:00Z",
+        });
+        let purge_cmd = WorkspaceInputCommand {
+            expected_epoch: 1,
+            idempotency_key: "cmd-purge-draft-1".to_string(),
+            payload: WorkspaceInputPayload::CloseSession {
+                session_key: "draft-purge1".to_string(),
+                purge: true,
+                reclaim_record: Some(record.clone()),
+            },
+        };
+        let ack = handle_acp_close_session(
+            &rt,
+            &deps.git_handle,
+            &http,
+            &deps.hub,
+            &cfg,
+            "WS-PURGE-1",
+            &purge_cmd,
+            "draft-purge1",
+            true,
+            Some(record.clone()),
+        )
+        .await
+        .expect("purge CloseSession on draft-* must succeed");
+        assert!(ack.accepted);
+
+        assert!(
+            !meta_path.exists(),
+            "draft-purge1.meta.json must be physically deleted"
+        );
+        assert!(
+            !jsonl_path.exists(),
+            "draft-purge1.jsonl must be physically deleted and never recreated"
+        );
+        {
+            let g = rt.lock().await;
+            assert!(!g.sessions.contains_key("draft-purge1"));
+            assert!(!g.session_summaries.contains_key("draft-purge1"));
+            assert_eq!(
+                g.shared_facts_pending["reclaimed_subsessions"]["draft-purge1"],
+                record
+            );
+        }
+
+        let mut saw_destroyed_event = false;
+        while let Ok(ev) = sub.rx.try_recv() {
+            if let ConsoleStreamEvent::SessionUpdate { update } = ev
+                && update.kind == SessionUpdateKind::SessionClosed
+                && update.session_key == "draft-purge1"
+                && update.payload.get("destroyed").and_then(Value::as_bool) == Some(true)
+            {
+                saw_destroyed_event = true;
+            }
+        }
+        assert!(
+            saw_destroyed_event,
+            "SSE ring must emit SessionClosed with destroyed=true"
+        );
+
+        // Repeated purge CloseSession with a different idempotency_key must remain idempotent and not recreate files.
+        let repeat_cmd = WorkspaceInputCommand {
+            expected_epoch: 1,
+            idempotency_key: "cmd-purge-draft-2".to_string(),
+            payload: WorkspaceInputPayload::CloseSession {
+                session_key: "draft-purge1".to_string(),
+                purge: true,
+                reclaim_record: Some(record),
+            },
+        };
+        let repeat_ack = handle_acp_close_session(
+            &rt,
+            &deps.git_handle,
+            &http,
+            &deps.hub,
+            &cfg,
+            "WS-PURGE-1",
+            &repeat_cmd,
+            "draft-purge1",
+            true,
+            None,
+        )
+        .await
+        .expect("repeat purge CloseSession must succeed idempotently");
+        assert!(repeat_ack.accepted);
+        assert!(!meta_path.exists());
+        assert!(!jsonl_path.exists());
+
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[tokio::test]
+    async fn acp_close_session_purge_retry_commits_after_transient_checkpoint_failure() {
+        use super::{handle_acp_close_session, session_files_paths};
+        use axum::{Router, extract::State, http::StatusCode, routing::post};
+        use std::process::Command;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let bare_repo = tmp.path().join("remote.git");
+        assert!(
+            Command::new("git")
+                .args(["init", "--bare", bare_repo.to_str().unwrap()])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let ws_id = "WS-PURGE-RETRY";
+        let ws_dir = ws_root.join("workspaces").join(ws_id);
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        for args in [
+            vec!["init", "-b", "ws/WS-PURGE-RETRY/epoch-1"],
+            vec!["config", "user.name", "tester"],
+            vec!["config", "user.email", "tester@example.com"],
+            vec!["config", "core.autocrlf", "false"],
+            vec!["remote", "add", "origin", bare_repo.to_str().unwrap()],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&ws_dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        std::fs::create_dir_all(ws_dir.join(".taskflow")).unwrap();
+        std::fs::write(ws_dir.join(".taskflow/keep.txt"), "seed\n").unwrap();
+        for args in [
+            vec!["add", "-A"],
+            vec!["commit", "-m", "seed"],
+            vec![
+                "push",
+                "origin",
+                "HEAD:refs/heads/ws/WS-PURGE-RETRY/epoch-1",
+            ],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&ws_dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        #[derive(Clone)]
+        struct MockState {
+            fail_next: Arc<AtomicBool>,
+            calls: Arc<AtomicUsize>,
+        }
+        async fn mock_state_commit(State(st): State<MockState>) -> (StatusCode, String) {
+            st.calls.fetch_add(1, Ordering::SeqCst);
+            if st.fail_next.load(Ordering::SeqCst) {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "transient state-commit error".to_string(),
+                )
+            } else {
+                (StatusCode::OK, "{}".to_string())
+            }
+        }
+        let state = MockState {
+            fail_next: Arc::new(AtomicBool::new(true)),
+            calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let router = Router::new()
+            .route(
+                "/internal/v1/workspaces/{ws_id}/states",
+                post(mock_state_commit),
+            )
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let (rt, _) = make_test_runtime(ws_id, &ws_dir, None, None, WorkspaceStatus::Idle);
+        {
+            let mut g = rt.lock().await;
+            g.git_repo_url = bare_repo.to_string_lossy().to_string();
+        }
+        let (_, meta_path, jsonl_path) = session_files_paths(&ws_dir, "draft-retry1");
+        std::fs::create_dir_all(meta_path.parent().unwrap()).unwrap();
+        std::fs::write(&meta_path, b"{\"closed\":false}").unwrap();
+        std::fs::write(&jsonl_path, b"{}\n").unwrap();
+
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-retry".to_string(),
+            control_url: format!("http://{addr}"),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        let record = json!({
+            "draft_id": "DRF-20261210-RETRY1",
+            "session_key": "draft-retry1",
+            "destroyed_reason": "complete",
+        });
+
+        // 1) First purge deletes files & updates shared_facts_pending, then fails at state-commit.
+        let cmd1 = WorkspaceInputCommand {
+            expected_epoch: 1,
+            idempotency_key: "cmd-retry-1".to_string(),
+            payload: WorkspaceInputPayload::CloseSession {
+                session_key: "draft-retry1".to_string(),
+                purge: true,
+                reclaim_record: Some(record.clone()),
+            },
+        };
+        let res1 = handle_acp_close_session(
+            &rt,
+            &deps.git_handle,
+            &http,
+            &deps.hub,
+            &cfg,
+            ws_id,
+            &cmd1,
+            "draft-retry1",
+            true,
+            Some(record.clone()),
+        )
+        .await;
+        assert!(
+            res1.is_err(),
+            "first call must propagate state-commit failure"
+        );
+        assert_eq!(state.calls.load(Ordering::SeqCst), 1);
+        assert!(!meta_path.exists());
+        assert!(!jsonl_path.exists());
+        assert!(rt.lock().await.pending_ephemeral_purge_commit);
+
+        // 2) Recover Control and retry with the same record: even though files are already gone and
+        //    shared_facts_pending already contains `record`, pending_ephemeral_purge_commit ensures commit runs.
+        state.fail_next.store(false, Ordering::SeqCst);
+        let cmd2 = WorkspaceInputCommand {
+            expected_epoch: 1,
+            idempotency_key: "cmd-retry-2".to_string(),
+            payload: WorkspaceInputPayload::CloseSession {
+                session_key: "draft-retry1".to_string(),
+                purge: true,
+                reclaim_record: Some(record.clone()),
+            },
+        };
+        let ack2 = handle_acp_close_session(
+            &rt,
+            &deps.git_handle,
+            &http,
+            &deps.hub,
+            &cfg,
+            ws_id,
+            &cmd2,
+            "draft-retry1",
+            true,
+            Some(record.clone()),
+        )
+        .await
+        .expect("retry purge CloseSession must commit and succeed");
+        assert!(ack2.accepted);
+        assert_eq!(state.calls.load(Ordering::SeqCst), 2);
+        assert!(!rt.lock().await.pending_ephemeral_purge_commit);
+
+        // 3) Subsequent noop retry does not re-commit once pending_ephemeral_purge_commit is cleared.
+        let cmd3 = WorkspaceInputCommand {
+            expected_epoch: 1,
+            idempotency_key: "cmd-retry-3".to_string(),
+            payload: WorkspaceInputPayload::CloseSession {
+                session_key: "draft-retry1".to_string(),
+                purge: true,
+                reclaim_record: Some(record),
+            },
+        };
+        let ack3 = handle_acp_close_session(
+            &rt,
+            &deps.git_handle,
+            &http,
+            &deps.hub,
+            &cfg,
+            ws_id,
+            &cmd3,
+            "draft-retry1",
+            true,
+            None,
+        )
+        .await
+        .expect("third noop purge CloseSession must succeed");
+        assert!(ack3.accepted);
+        assert_eq!(state.calls.load(Ordering::SeqCst), 2);
+
+        server.abort();
         let _ = app.shutdown_checked(ShutdownOptions::default()).await;
     }
 }

@@ -44,11 +44,12 @@ use taskflow_proto::{
     PatchDraftIngestTokenRequest, PatchDraftRequest, PatchTaskItemRequest, RematchDraftsMode,
     RematchDraftsRequest, RematchDraftsResponse, ReopenDraftRequest, RerouteDraftRequest,
     RerouteDraftResponse, RetriageDraftRequest, SessionMode, SubmitWorkspaceTurnRequest,
-    TaskFlowError, TaskFlowResult, TaskItemAction, TaskItemActionRequest, TaskItemStatus,
-    TaskPriority, TestDraftTriageSettingsResponse, TriggerDraftResponse,
+    SubsessionReclaimStatus, TaskFlowError, TaskFlowResult, TaskItemAction, TaskItemActionRequest,
+    TaskItemStatus, TaskPriority, TestDraftTriageSettingsResponse, TriggerDraftResponse,
     UpdateDraftCleanupSettingsRequest, UpdateDraftTriageSettingsRequest, UpdateRole,
     WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceListQuery,
-    WorkspaceStatus, build_content_disposition_attachment, sanitize_attachment_filename,
+    WorkspaceStatus, build_content_disposition_attachment, is_ephemeral_draft_session_key,
+    sanitize_attachment_filename,
     topics::{CONTROL_ITEMS_ACTION, WORKSPACE_SCHEDULABLE},
 };
 use taskflow_storage::{
@@ -1094,7 +1095,7 @@ async fn patch_draft(
         && let Some(d) = prev.as_ref()
         && d.dispatched_session_key
             .as_deref()
-            .is_some_and(|sk| sk.trim().starts_with("draft-"))
+            .is_some_and(is_ephemeral_draft_session_key)
     {
         reclaim_draft_subsession_best_effort(&s, &lease, d, "archive").await;
     }
@@ -1132,7 +1133,15 @@ async fn delete_draft(
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let prev = lease.get_draft(&draft_id).await.ok();
     let rel_paths = lease.delete_draft(&draft_id).await?;
+    if let Some(d) = prev.as_ref()
+        && d.dispatched_session_key
+            .as_deref()
+            .is_some_and(is_ephemeral_draft_session_key)
+    {
+        reclaim_draft_subsession_best_effort(&s, &lease, d, "delete").await;
+    }
     remove_local_attachments(&s.draft_attachments_dir, &rel_paths);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2110,7 +2119,7 @@ async fn reroute_draft(
     if draft
         .dispatched_session_key
         .as_deref()
-        .is_some_and(|sk| sk.trim().starts_with("draft-"))
+        .is_some_and(is_ephemeral_draft_session_key)
     {
         reclaim_draft_subsession_best_effort(&s, &lease, &draft, "reroute").await;
     }
@@ -2806,6 +2815,7 @@ async fn followup_draft(
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
 
     let trigger_now = req.trigger_immediately.unwrap_or(true);
+    let prev_draft = lease.get_draft(&draft_id).await.ok();
     let manual_note = req
         .instruction
         .as_deref()
@@ -2826,6 +2836,41 @@ async fn followup_draft(
         },
     )
     .await?;
+
+    if let Some(prev) = prev_draft.as_ref()
+        && let Some(prev_sk) = prev.dispatched_session_key.as_deref().map(str::trim)
+        && is_ephemeral_draft_session_key(prev_sk)
+        && prev_sk != created.session_key.trim()
+        && let Some(prev_ws) = prev.dispatched_workspace_id.as_deref()
+    {
+        if let Err(err) = crate::subsession_lifecycle::destroy_ephemeral_draft_subsession(
+            &s.repo_handle,
+            Some(&s.git_handle),
+            &s.int_http,
+            &s.cluster_token,
+            prev_ws,
+            prev_sk,
+            None,
+            Some(json!({
+                "draft_id": prev.draft_id,
+                "title": prev.title,
+                "session_key": prev_sk,
+                "superseded_by_session_key": created.session_key,
+                "destroyed_reason": "followup_superseded",
+            })),
+            false,
+        )
+        .await
+        {
+            tracing::warn!(
+                draft_id = %prev.draft_id,
+                old_session_key = %prev_sk,
+                new_session_key = %created.session_key,
+                error = %err,
+                "best-effort purge of superseded followup sub-session failed"
+            );
+        }
+    }
 
     let dispatch_state = if !trigger_now {
         "QUEUED".to_string()
@@ -2904,6 +2949,52 @@ async fn reclaim_draft_subsession_best_effort(
         .clone()
         .filter(|k| !k.trim().is_empty())
         .unwrap_or_else(|| "main".to_string());
+    if is_ephemeral_draft_session_key(&session_key) {
+        if draft.subsession_reclaim_status == Some(SubsessionReclaimStatus::Destroyed) {
+            return;
+        }
+        let mark_destroyed = matches!(
+            reason,
+            "complete" | "archive" | "reopen" | "batch-complete" | "batch-archive" | "batch-reopen"
+        );
+        let reclaim_record = json!({
+            "draft_id": draft.draft_id,
+            "title": draft.title,
+            "session_key": session_key,
+            "task_id": draft.dispatched_task_id,
+            "item_id": draft.dispatched_item_id,
+            "main_review_summary": draft.main_review_summary,
+            "destroyed_reason": reason,
+        });
+        if let Err(err) = crate::subsession_lifecycle::destroy_ephemeral_draft_subsession(
+            &s.repo_handle,
+            Some(&s.git_handle),
+            &s.int_http,
+            &s.cluster_token,
+            ws_id,
+            &session_key,
+            if mark_destroyed {
+                Some(draft.draft_id.as_str())
+            } else {
+                None
+            },
+            Some(reclaim_record),
+            false,
+        )
+        .await
+        {
+            tracing::warn!(
+                draft_id = %draft.draft_id,
+                workspace_id = %ws_id,
+                session_key = %session_key,
+                reason,
+                error = %err,
+                "best-effort purge of ephemeral draft sub-session failed"
+            );
+        }
+        return;
+    }
+
     let Ok(ws) = lease.get_workspace(ws_id).await else {
         return;
     };
@@ -2922,6 +3013,8 @@ async fn reclaim_draft_subsession_best_effort(
         ),
         payload: WorkspaceInputPayload::CloseSession {
             session_key: session_key.clone(),
+            purge: false,
+            reclaim_record: None,
         },
     };
     match s.external.request::<_, Value>(
@@ -2999,7 +3092,7 @@ async fn complete_draft(
     let is_isolated_draft_session = draft
         .dispatched_session_key
         .as_deref()
-        .is_some_and(|k| k.trim().starts_with("draft-"));
+        .is_some_and(is_ephemeral_draft_session_key);
     let should_reclaim = req
         .complete_acp_session
         .unwrap_or(is_isolated_draft_session);
@@ -3029,7 +3122,18 @@ async fn reopen_draft(
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    let updated = lease.reopen_draft(&draft_id).await?;
+    let prev = lease.get_draft(&draft_id).await.ok();
+    let mut updated = lease.reopen_draft(&draft_id).await?;
+    if let Some(d) = prev.as_ref()
+        && d.dispatched_session_key
+            .as_deref()
+            .is_some_and(is_ephemeral_draft_session_key)
+    {
+        reclaim_draft_subsession_best_effort(&s, &lease, d, "reopen").await;
+        if let Ok(latest) = lease.get_draft(&draft_id).await {
+            updated = latest;
+        }
+    }
     if let Some(reason) = body
         .and_then(|b| b.0.reason)
         .map(|r| r.trim().to_string())
@@ -3087,7 +3191,7 @@ async fn batch_draft_action(
                         if let Some(d) = prev.as_ref()
                             && d.dispatched_session_key
                                 .as_deref()
-                                .is_some_and(|sk| sk.trim().starts_with("draft-"))
+                                .is_some_and(is_ephemeral_draft_session_key)
                         {
                             reclaim_draft_subsession_best_effort(&s, &lease, d, "batch-complete")
                                 .await;
@@ -3134,7 +3238,7 @@ async fn batch_draft_action(
                         if let Some(d) = prev.as_ref()
                             && d.dispatched_session_key
                                 .as_deref()
-                                .is_some_and(|sk| sk.trim().starts_with("draft-"))
+                                .is_some_and(is_ephemeral_draft_session_key)
                         {
                             reclaim_draft_subsession_best_effort(&s, &lease, d, "batch-archive")
                                 .await;
@@ -3147,13 +3251,26 @@ async fn batch_draft_action(
                     }),
                 }
             }
-            DraftBatchAction::Reopen => match lease.reopen_draft(&id).await {
-                Ok(_) => resp.succeeded_ids.push(id),
-                Err(e) => resp.skipped.push(BatchDraftSkippedItem {
-                    draft_id: id,
-                    reason: e.to_string(),
-                }),
-            },
+            DraftBatchAction::Reopen => {
+                let prev = lease.get_draft(&id).await.ok();
+                match lease.reopen_draft(&id).await {
+                    Ok(_) => {
+                        if let Some(d) = prev.as_ref()
+                            && d.dispatched_session_key
+                                .as_deref()
+                                .is_some_and(is_ephemeral_draft_session_key)
+                        {
+                            reclaim_draft_subsession_best_effort(&s, &lease, d, "batch-reopen")
+                                .await;
+                        }
+                        resp.succeeded_ids.push(id);
+                    }
+                    Err(e) => resp.skipped.push(BatchDraftSkippedItem {
+                        draft_id: id,
+                        reason: e.to_string(),
+                    }),
+                }
+            }
             DraftBatchAction::Delete => {
                 let draft = match lease.get_draft(&id).await {
                     Ok(d) => d,
@@ -3171,6 +3288,13 @@ async fn batch_draft_action(
                         reason: "推进中草案受保护，请先完成或退回后再删除".into(),
                     });
                     continue;
+                }
+                if draft
+                    .dispatched_session_key
+                    .as_deref()
+                    .is_some_and(is_ephemeral_draft_session_key)
+                {
+                    reclaim_draft_subsession_best_effort(&s, &lease, &draft, "batch-delete").await;
                 }
                 let local_count = draft
                     .attachments

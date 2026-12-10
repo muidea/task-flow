@@ -3,14 +3,15 @@ use crate::{
     messages::{
         MigrationExecuteMsg, TaskItemActionMsg, WorkspaceActionMsg, WorkspaceContextMutateMsg,
         WorkspaceCreateMsg, WorkspaceDeleteMsg, WorkspaceDispatchNextMsg, WorkspaceHandoverMsg,
-        WorkspaceProposalsMsg, WorkspaceReportMsg, WorkspaceSchedulableEvent,
-        WorkspaceStateCommitMsg, decode_agent_http_error, extract_payload, reply_result,
+        WorkspaceProposalsMsg, WorkspaceReclaimSubsessionsMsg, WorkspaceReportMsg,
+        WorkspaceSchedulableEvent, WorkspaceStateCommitMsg, decode_agent_http_error,
+        extract_payload, reply_result,
     },
 };
 use modorch::{prelude::*, *};
 use serde::Deserialize;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     num::NonZeroUsize,
     sync::{Arc, Mutex},
     time::Duration,
@@ -33,6 +34,8 @@ pub const CONTROL_WORKSPACES_CREATE: &str = "control/workspaces/create/v1";
 pub const CONTROL_WORKSPACES_DELETE: &str = "control/workspaces/delete/v1";
 pub const CONTROL_WORKSPACES_DISPATCH_NEXT: &str = "control/workspaces/dispatch-next/v1";
 pub const CONTROL_WORKSPACES_CONTEXT_MUTATE: &str = "control/workspaces/context-mutate/v1";
+pub const CONTROL_WORKSPACES_RECLAIM_SUBSESSIONS: &str =
+    "control/workspaces/reclaim-subsessions/v1";
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct StateLedgerConfig {
@@ -73,6 +76,7 @@ impl ModuleFactory for StateLedgerFactory {
             git_handle: None,
             tasks: None,
             deferred_dispatches: Arc::new(Mutex::new(HashMap::new())),
+            inflight_reclaims: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             http: reqwest::Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(15))
@@ -88,6 +92,7 @@ pub struct StateLedgerModule {
     git_handle: Option<ServiceHandle<BuiltinGitService>>,
     tasks: Option<TaskScheduler>,
     deferred_dispatches: Arc<Mutex<HashMap<String, VecDeque<String>>>>,
+    inflight_reclaims: Arc<tokio::sync::Mutex<HashSet<String>>>,
     http: reqwest::Client,
 }
 
@@ -135,6 +140,7 @@ impl Module for StateLedgerModule {
         let http = self.http.clone();
         let git_handle = self.git_handle.clone();
         let deferred_dispatches = self.deferred_dispatches.clone();
+        let inflight_reclaims = self.inflight_reclaims.clone();
         let cfg = self.config.clone();
         let target = ComponentRef::module("state-ledger");
         Ok(Some(HandlerRegistration::Dynamic {
@@ -146,6 +152,7 @@ impl Module for StateLedgerModule {
                     git_handle: git_handle.clone(),
                     tasks: tasks.clone(),
                     deferred_dispatches: deferred_dispatches.clone(),
+                    inflight_reclaims: inflight_reclaims.clone(),
                     http: http.clone(),
                     config: cfg.clone(),
                 }) as Box<dyn SerialHandler>)
@@ -160,7 +167,8 @@ impl Module for StateLedgerModule {
                 SubscriptionSpec::new(206, target.clone(), CONTROL_ITEMS_ACTION),
                 SubscriptionSpec::new(207, target.clone(), CONTROL_PROPOSALS_SUBMIT),
                 SubscriptionSpec::new(208, target.clone(), CONTROL_WORKSPACES_DISPATCH_NEXT),
-                SubscriptionSpec::new(209, target, CONTROL_WORKSPACES_CONTEXT_MUTATE),
+                SubscriptionSpec::new(209, target.clone(), CONTROL_WORKSPACES_CONTEXT_MUTATE),
+                SubscriptionSpec::new(210, target, CONTROL_WORKSPACES_RECLAIM_SUBSESSIONS),
             ],
         }))
     }
@@ -169,7 +177,7 @@ impl Module for StateLedgerModule {
 type DeferredDispatchMap = Arc<Mutex<HashMap<String, VecDeque<String>>>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DispatchAttempt {
+pub(crate) enum DispatchAttempt {
     Dispatched,
     IdleOrSkipped,
     Busy,
@@ -205,6 +213,7 @@ struct StateLedgerHandler {
     git_handle: Option<ServiceHandle<BuiltinGitService>>,
     tasks: TaskScheduler,
     deferred_dispatches: DeferredDispatchMap,
+    inflight_reclaims: Arc<tokio::sync::Mutex<HashSet<String>>>,
     http: reqwest::Client,
     config: StateLedgerConfig,
 }
@@ -936,33 +945,44 @@ impl SerialHandler for StateLedgerHandler {
                     .is_some_and(|s| s.is_satisfied_dependency());
                 let item_session_idle =
                     msg.req.item_status == Some(taskflow_proto::TaskItemStatus::SessionIdle);
+                let item_terminal_fail = msg
+                    .req
+                    .item_status
+                    .is_some_and(|s| matches!(s, TaskItemStatus::Failed | TaskItemStatus::Skipped));
                 let res = lease
                     .commit_authoritative_state(&msg.workspace_id, msg.req.clone())
                     .await;
-                if res.is_ok() && (item_done || item_session_idle) {
+                if res.is_ok() && (item_done || item_session_idle || item_terminal_fail) {
                     let mut deferred_pref = None;
-                    while let Some(cand) = self.pop_deferred_dispatch(&msg.workspace_id) {
-                        if lease.get_task_item(&cand).await.is_ok_and(|it| {
-                            matches!(
-                                it.status,
-                                taskflow_proto::TaskItemStatus::Pending
-                                    | taskflow_proto::TaskItemStatus::Ready
-                            )
-                        }) {
-                            deferred_pref = Some(cand);
-                            break;
+                    if item_done || item_session_idle {
+                        while let Some(cand) = self.pop_deferred_dispatch(&msg.workspace_id) {
+                            if lease.get_task_item(&cand).await.is_ok_and(|it| {
+                                matches!(
+                                    it.status,
+                                    taskflow_proto::TaskItemStatus::Pending
+                                        | taskflow_proto::TaskItemStatus::Ready
+                                )
+                            }) {
+                                deferred_pref = Some(cand);
+                                break;
+                            }
                         }
                     }
-                    if item_done || deferred_pref.is_some() {
-                        let repo_handle = self.repo_handle.clone();
-                        let git_handle = self.git_handle.clone();
-                        let deferred_dispatches = self.deferred_dispatches.clone();
-                        let http = self.http.clone();
-                        let cluster_token = self.config.cluster_token.clone();
-                        let advertise_url = self.config.control_advertise_url.clone();
-                        let ws_id = msg.workspace_id.clone();
-                        let only_preferred = !item_done;
-                        let _ = self.tasks.spawn(move |_cancel| async move {
+                    let repo_handle = self.repo_handle.clone();
+                    let git_handle = self.git_handle.clone();
+                    let deferred_dispatches = self.deferred_dispatches.clone();
+                    let inflight_reclaims = self.inflight_reclaims.clone();
+                    let http = self.http.clone();
+                    let cluster_token = self.config.cluster_token.clone();
+                    let advertise_url = self.config.control_advertise_url.clone();
+                    let ws_id = msg.workspace_id.clone();
+                    let only_preferred = !item_done;
+                    let req_item_status = msg.req.item_status;
+                    let req_trigger_item_id = msg.req.trigger_item_id.clone();
+                    let req_structured_outcome = msg.req.structured_outcome.clone();
+                    let req_item_error = msg.req.item_error.clone();
+                    let _ = self.tasks.spawn(move |_cancel| async move {
+                        if item_done || deferred_pref.is_some() {
                             let res = dispatch_next_runnable_item_inner(
                                 &repo_handle,
                                 git_handle.as_ref(),
@@ -987,21 +1007,12 @@ impl SerialHandler for StateLedgerHandler {
                                     true,
                                 );
                             }
-                            Ok(())
-                        });
-                    }
-                    if msg.req.item_status == Some(TaskItemStatus::Completed)
-                        && let Some(completed_item_id) = msg.req.trigger_item_id.clone()
-                    {
-                        let repo_handle = self.repo_handle.clone();
-                        let git_handle = self.git_handle.clone();
-                        let deferred_dispatches = self.deferred_dispatches.clone();
-                        let http = self.http.clone();
-                        let cluster_token = self.config.cluster_token.clone();
-                        let advertise_url = self.config.control_advertise_url.clone();
-                        let ws_id = msg.workspace_id.clone();
-                        let _ = self.tasks.spawn(move |_cancel| async move {
-                            maybe_auto_review_and_followup_draft(
+                        }
+                        let mut triggered_followup = false;
+                        if req_item_status == Some(TaskItemStatus::Completed)
+                            && let Some(ref completed_item_id) = req_trigger_item_id
+                        {
+                            triggered_followup = maybe_auto_review_and_followup_draft(
                                 &repo_handle,
                                 git_handle.as_ref(),
                                 &deferred_dispatches,
@@ -1009,12 +1020,31 @@ impl SerialHandler for StateLedgerHandler {
                                 &cluster_token,
                                 advertise_url.as_deref(),
                                 &ws_id,
-                                &completed_item_id,
+                                completed_item_id,
                             )
                             .await;
-                            Ok(())
-                        });
-                    }
+                        }
+                        if !triggered_followup
+                            && let (Some(st), Some(ref trigger_item_id)) =
+                                (req_item_status, req_trigger_item_id)
+                        {
+                            crate::subsession_lifecycle::handle_post_commit_subsession_lifecycle(
+                                &repo_handle,
+                                git_handle.as_ref(),
+                                &http,
+                                &cluster_token,
+                                advertise_url.as_deref(),
+                                &inflight_reclaims,
+                                &ws_id,
+                                trigger_item_id,
+                                st,
+                                req_structured_outcome.as_ref(),
+                                req_item_error.as_deref(),
+                            )
+                            .await;
+                        }
+                        Ok(())
+                    });
                 }
                 reply_result(res)
             }
@@ -1073,7 +1103,55 @@ impl SerialHandler for StateLedgerHandler {
                             },
                         );
                     }
+                    if let (Some(item_id), Some(st)) =
+                        (msg.req.active_item_id.clone(), msg.req.item_status)
+                        && matches!(
+                            st,
+                            TaskItemStatus::Completed
+                                | TaskItemStatus::Failed
+                                | TaskItemStatus::Skipped
+                        )
+                    {
+                        let repo_handle = self.repo_handle.clone();
+                        let git_handle = self.git_handle.clone();
+                        let inflight_reclaims = self.inflight_reclaims.clone();
+                        let http = self.http.clone();
+                        let cluster_token = self.config.cluster_token.clone();
+                        let advertise_url = self.config.control_advertise_url.clone();
+                        let ws_id = ws.workspace_id.clone();
+                        let last_error = msg.req.last_error.clone();
+                        let _ = self.tasks.spawn(move |_cancel| async move {
+                            crate::subsession_lifecycle::handle_report_item_status_subsession_lifecycle(
+                                &repo_handle,
+                                git_handle.as_ref(),
+                                &http,
+                                &cluster_token,
+                                advertise_url.as_deref(),
+                                &inflight_reclaims,
+                                &ws_id,
+                                &item_id,
+                                st,
+                                last_error.as_deref(),
+                            )
+                            .await;
+                            Ok(())
+                        });
+                    }
                 }
+                reply_result(res)
+            }
+            CONTROL_WORKSPACES_RECLAIM_SUBSESSIONS => {
+                let msg = extract_payload::<WorkspaceReclaimSubsessionsMsg>(&message)?;
+                let res = crate::subsession_lifecycle::reclaim_workspace_subsessions_inner(
+                    &self.repo_handle,
+                    self.git_handle.as_ref(),
+                    &self.http,
+                    &self.config.cluster_token,
+                    self.config.control_advertise_url.as_deref(),
+                    &self.inflight_reclaims,
+                    (*msg).clone(),
+                )
+                .await;
                 reply_result(res)
             }
             CONTROL_WORKSPACES_DISPATCH_NEXT => {
@@ -1151,7 +1229,7 @@ impl SerialHandler for StateLedgerHandler {
     }
 }
 
-async fn resolve_git_activation_source_async(
+pub(crate) async fn resolve_git_activation_source_async(
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
     git_source: &GitRepoSource,
     workspace_id: &str,
@@ -1183,7 +1261,7 @@ async fn resolve_git_activation_source_async(
     }
 }
 
-async fn sync_pending_workspace_edits_if_needed(
+pub(crate) async fn sync_pending_workspace_edits_if_needed(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
     http: &reqwest::Client,
@@ -1263,7 +1341,7 @@ async fn sync_pending_workspace_edits_if_needed(
     }
 }
 
-async fn sync_pending_workspace_resources_if_needed(
+pub(crate) async fn sync_pending_workspace_resources_if_needed(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     http: &reqwest::Client,
     cluster_token: &str,
@@ -1316,7 +1394,7 @@ async fn dispatch_next_runnable_item(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn dispatch_next_runnable_item_inner(
+pub(crate) async fn dispatch_next_runnable_item_inner(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
     http: &reqwest::Client,
@@ -1489,7 +1567,7 @@ async fn rollback_resume_to_paused(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn reactivate_fenced_workspace(
+pub(crate) async fn reactivate_fenced_workspace(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     http: &reqwest::Client,
     cluster_token: &str,
@@ -1684,7 +1762,7 @@ async fn send_ok(builder: reqwest::RequestBuilder, url: &str) -> Result<(), Stri
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn maybe_auto_review_and_followup_draft(
+pub(crate) async fn maybe_auto_review_and_followup_draft(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
     deferred_dispatches: &DeferredDispatchMap,
@@ -1693,32 +1771,32 @@ async fn maybe_auto_review_and_followup_draft(
     control_advertise_url: Option<&str>,
     workspace_id: &str,
     completed_item_id: &str,
-) {
+) -> bool {
     let Ok(lease) = repo_handle.acquire() else {
-        return;
+        return false;
     };
     let Ok(Some(draft)) = lease
         .find_dispatched_draft_by_item(workspace_id, completed_item_id)
         .await
     else {
-        return;
+        return false;
     };
     if draft.status != DraftStatus::Dispatched
         || draft.dispatched_mode != Some(DraftDispatchMode::WorkTask)
     {
-        return;
+        return false;
     }
     let Ok(settings) = lease.get_draft_triage_settings().await else {
-        return;
+        return false;
     };
     if !settings.auto_review_enabled {
-        return;
+        return false;
     }
     let Ok(completed_item) = lease.get_task_item(completed_item_id).await else {
-        return;
+        return false;
     };
     if completed_item.status != TaskItemStatus::Completed {
-        return;
+        return false;
     }
 
     let verdict = crate::draft_triage::review_completed_draft_execution(
@@ -1738,7 +1816,7 @@ async fn maybe_auto_review_and_followup_draft(
                 Some(&verdict.summary),
             )
             .await;
-        return;
+        return false;
     }
 
     let max_rounds = settings.auto_review_max_followups.clamp(1, 3);
@@ -1755,18 +1833,18 @@ async fn maybe_auto_review_and_followup_draft(
                 Some(&note),
             )
             .await;
-        return;
+        return false;
     }
 
     // Re-verify the draft is still pointing at the exact same completed item before creating a
     // follow-up, avoiding races with concurrent manual acceptance, reopen, or manual follow-up.
     let Ok(latest_draft) = lease.get_draft(&draft.draft_id).await else {
-        return;
+        return false;
     };
     if latest_draft.status != DraftStatus::Dispatched
         || latest_draft.dispatched_item_id.as_deref() != Some(completed_item_id)
     {
-        return;
+        return false;
     }
 
     let note = format!("[{}] {}", verdict.provider, verdict.summary);
@@ -1816,6 +1894,7 @@ async fn maybe_auto_review_and_followup_draft(
                     false,
                 );
             }
+            true
         }
         Err(err) => {
             tracing::warn!(
@@ -1835,6 +1914,7 @@ async fn maybe_auto_review_and_followup_draft(
                     )),
                 )
                 .await;
+            false
         }
     }
 }

@@ -12,9 +12,10 @@ use taskflow_proto::{
     DraftDispatchMode, DraftDomain, DraftEntry, DraftExecutionSnapshot, DraftIngestTokenSummary,
     DraftKind, DraftListCounts, DraftListQuery, DraftListResponse, DraftMatchCandidate,
     DraftSource, DraftStatus, DraftTriageMode, DraftTriageSettings, DraftTriageStatus,
-    MergeDraftsRequest, PatchDraftIngestTokenRequest, PatchDraftRequest, TaskFlowError,
-    TaskFlowResult, TaskItemStatus, TaskPriority, TaskStatus, UpdateDraftCleanupSettingsRequest,
-    UpdateDraftTriageSettingsRequest, WorkspaceStatus,
+    MergeDraftsRequest, PatchDraftIngestTokenRequest, PatchDraftRequest, SubsessionReclaimStatus,
+    TaskFlowError, TaskFlowResult, TaskItemStatus, TaskPriority, TaskStatus,
+    UpdateDraftCleanupSettingsRequest, UpdateDraftTriageSettingsRequest, WorkspaceStatus,
+    is_ephemeral_draft_session_key,
 };
 use uuid::Uuid;
 
@@ -156,6 +157,11 @@ struct DraftEntryRow {
     last_review_status: Option<String>,
     last_review_note: Option<String>,
     last_reviewed_at: Option<String>,
+    subsession_reclaim_status: Option<String>,
+    subsession_reclaimed_at: Option<String>,
+    subsession_destroyed_at: Option<String>,
+    main_review_item_id: Option<String>,
+    main_review_summary: Option<String>,
     created_at: String,
     updated_at: String,
 }
@@ -280,6 +286,14 @@ impl DraftEntryRow {
             last_review_status: self.last_review_status,
             last_review_note: self.last_review_note,
             last_reviewed_at: self.last_reviewed_at,
+            subsession_reclaim_status: self
+                .subsession_reclaim_status
+                .as_deref()
+                .and_then(SubsessionReclaimStatus::parse),
+            subsession_reclaimed_at: self.subsession_reclaimed_at,
+            subsession_destroyed_at: self.subsession_destroyed_at,
+            main_review_item_id: self.main_review_item_id,
+            main_review_summary: self.main_review_summary,
             execution: None,
             attachments,
             created_at: self.created_at,
@@ -456,6 +470,8 @@ const DRAFT_ENTRY_SELECT: &str = r#"
            dispatched_session_key, dispatched_commit_sha, dispatched_at, dispatch_history_json,
            completed_at, completed_by, resolution_summary, reopen_count,
            followup_count, last_review_status, last_review_note, last_reviewed_at,
+           subsession_reclaim_status, subsession_reclaimed_at, subsession_destroyed_at,
+           main_review_item_id, main_review_summary,
            created_at, updated_at
     FROM draft_entries
 "#;
@@ -948,6 +964,8 @@ async fn enrich_draft_executions_conn(
             item_progress_pct,
             item_deleted,
             session_key: e.dispatched_session_key.clone(),
+            subsession_reclaim_status: e.subsession_reclaim_status,
+            main_review_summary: e.main_review_summary.clone(),
             last_error,
             outcome_preview,
             summary_state,
@@ -2207,6 +2225,11 @@ impl TaskFlowRepo {
                 dispatched_commit_sha = NULL,
                 dispatched_at = NULL,
                 dispatch_history_json = ?,
+                subsession_reclaim_status = NULL,
+                subsession_reclaimed_at = NULL,
+                subsession_destroyed_at = NULL,
+                main_review_item_id = NULL,
+                main_review_summary = NULL,
                 reopen_count = reopen_count + 1,
                 updated_at = ?
             WHERE draft_id = ?
@@ -2913,6 +2936,11 @@ impl TaskFlowRepo {
         }
 
         let now = now_utc_str();
+        let initial_reclaim_status = input
+            .session_key
+            .as_deref()
+            .filter(|sk| is_ephemeral_draft_session_key(sk))
+            .map(|_| SubsessionReclaimStatus::Active.as_str().to_string());
         let upd_res = sqlx::query(
             r#"
             UPDATE draft_entries
@@ -2931,6 +2959,11 @@ impl TaskFlowRepo {
                 last_review_status = NULL,
                 last_review_note = NULL,
                 last_reviewed_at = NULL,
+                subsession_reclaim_status = ?,
+                subsession_reclaimed_at = NULL,
+                subsession_destroyed_at = NULL,
+                main_review_item_id = NULL,
+                main_review_summary = NULL,
                 updated_at = ?
             WHERE draft_id = ? AND status NOT IN ('DISPATCHED', 'MERGED', 'COMPLETED')
             "#,
@@ -2942,6 +2975,7 @@ impl TaskFlowRepo {
         .bind(&input.session_key)
         .bind(&input.commit_sha)
         .bind(&now)
+        .bind(&initial_reclaim_status)
         .bind(&now)
         .bind(&input.draft_id)
         .execute(&mut *tx)
@@ -3082,17 +3116,31 @@ impl TaskFlowRepo {
         enrich_draft_executions_conn(&mut tx, &mut entries).await?;
         Ok(entries
             .into_iter()
-            .map(|d| taskflow_proto::WorkspaceLinkedDraftSummary {
-                draft_id: d.draft_id,
-                title: d.title.or_else(|| {
-                    let s = d.raw_content.trim();
-                    (!s.is_empty()).then(|| truncate_chars(s, 80))
-                }),
-                status: d.status,
-                dispatched_item_id: d.dispatched_item_id,
-                dispatched_session_key: d.dispatched_session_key,
-                outcome_preview: d.execution.and_then(|ex| ex.outcome_preview),
-                updated_at: d.updated_at,
+            .map(|d| {
+                let item_status = d.execution.as_ref().and_then(|ex| ex.item_status);
+                let outcome_preview = d
+                    .execution
+                    .as_ref()
+                    .and_then(|ex| ex.outcome_preview.clone());
+                taskflow_proto::WorkspaceLinkedDraftSummary {
+                    draft_id: d.draft_id,
+                    title: d.title.or_else(|| {
+                        let s = d.raw_content.trim();
+                        (!s.is_empty()).then(|| truncate_chars(s, 80))
+                    }),
+                    status: d.status,
+                    dispatched_item_id: d.dispatched_item_id,
+                    dispatched_session_key: d.dispatched_session_key,
+                    outcome_preview,
+                    subsession_reclaim_status: d.subsession_reclaim_status,
+                    subsession_reclaimed_at: d.subsession_reclaimed_at,
+                    subsession_destroyed_at: d.subsession_destroyed_at,
+                    main_review_summary: d.main_review_summary,
+                    item_status,
+                    last_review_status: d.last_review_status,
+                    last_review_note: d.last_review_note,
+                    updated_at: d.updated_at,
+                }
             })
             .collect())
     }
@@ -3141,6 +3189,8 @@ impl TaskFlowRepo {
             .map(|s| truncate_chars(s, 1000));
         let clean_status = review_status.map(str::trim).filter(|s| !s.is_empty());
         let expected = expected_item_id.map(str::trim).filter(|s| !s.is_empty());
+        let initial_reclaim_status = is_ephemeral_draft_session_key(new_session_key)
+            .then(|| SubsessionReclaimStatus::Active.as_str().to_string());
 
         let res = if let Some(status_val) = clean_status {
             sqlx::query(
@@ -3153,6 +3203,11 @@ impl TaskFlowRepo {
                     last_review_status = ?,
                     last_review_note = ?,
                     last_reviewed_at = ?,
+                    subsession_reclaim_status = ?,
+                    subsession_reclaimed_at = NULL,
+                    subsession_destroyed_at = NULL,
+                    main_review_item_id = NULL,
+                    main_review_summary = NULL,
                     updated_at = ?
                 WHERE draft_id = ?
                   AND status = 'DISPATCHED'
@@ -3165,6 +3220,7 @@ impl TaskFlowRepo {
             .bind(status_val)
             .bind(&clean_note)
             .bind(&now)
+            .bind(&initial_reclaim_status)
             .bind(&now)
             .bind(draft_id)
             .bind(expected)
@@ -3180,6 +3236,11 @@ impl TaskFlowRepo {
                     dispatched_item_id = ?,
                     dispatched_session_key = ?,
                     followup_count = followup_count + 1,
+                    subsession_reclaim_status = ?,
+                    subsession_reclaimed_at = NULL,
+                    subsession_destroyed_at = NULL,
+                    main_review_item_id = NULL,
+                    main_review_summary = NULL,
                     updated_at = ?
                 WHERE draft_id = ?
                   AND status = 'DISPATCHED'
@@ -3189,6 +3250,7 @@ impl TaskFlowRepo {
             .bind(task_id)
             .bind(new_item_id)
             .bind(new_session_key)
+            .bind(&initial_reclaim_status)
             .bind(&now)
             .bind(draft_id)
             .bind(expected)
@@ -3742,6 +3804,11 @@ impl TaskFlowRepo {
             SET status = 'TRIAGED',
                 completed_at = NULL,
                 completed_by = NULL,
+                subsession_reclaim_status = CASE
+                    WHEN subsession_reclaim_status = 'DESTROYED' THEN 'DESTROYED'
+                    ELSE NULL
+                END,
+                main_review_item_id = NULL,
                 reopen_count = reopen_count + ?,
                 updated_at = ?
             WHERE draft_id = ?
@@ -3971,6 +4038,525 @@ impl TaskFlowRepo {
         let out = saved.into_model()?;
         tx.commit().await.map_err(db_err)?;
         Ok(out)
+    }
+
+    pub async fn mark_draft_subsession_pending_reclaim(
+        &self,
+        draft_id: &str,
+        expected_item_id: &str,
+    ) -> TaskFlowResult<bool> {
+        let mut tx = self.begin_write().await?;
+        let now = now_utc_str();
+        let res = sqlx::query(
+            r#"
+            UPDATE draft_entries
+            SET subsession_reclaim_status = 'PENDING_MAIN_RECLAIM',
+                updated_at = ?
+            WHERE draft_id = ?
+              AND status = 'DISPATCHED'
+              AND dispatched_item_id = ?
+              AND LOWER(TRIM(COALESCE(dispatched_session_key, ''))) LIKE 'draft-%'
+              AND (subsession_reclaim_status IS NULL OR subsession_reclaim_status IN ('ACTIVE', 'RECLAIM_FAILED'))
+            "#,
+        )
+        .bind(&now)
+        .bind(draft_id)
+        .bind(expected_item_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    pub async fn mark_dispatched_drafts_pending_reclaim_by_session_key(
+        &self,
+        workspace_id: &str,
+        session_key: &str,
+    ) -> TaskFlowResult<Vec<String>> {
+        let clean_sk = session_key.trim().to_ascii_lowercase();
+        if !is_ephemeral_draft_session_key(&clean_sk) {
+            return Ok(Vec::new());
+        }
+        let mut tx = self.begin_write().await?;
+        let rows: Vec<(String,)> = sqlx::query_as(
+            r#"
+            SELECT draft_id
+            FROM draft_entries
+            WHERE dispatched_workspace_id = ?
+              AND status = 'DISPATCHED'
+              AND LOWER(TRIM(COALESCE(dispatched_session_key, ''))) = ?
+              AND (subsession_reclaim_status IS NULL OR subsession_reclaim_status IN ('ACTIVE', 'RECLAIM_FAILED'))
+            "#,
+        )
+        .bind(workspace_id)
+        .bind(&clean_sk)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = now_utc_str();
+        let mut ids = Vec::with_capacity(rows.len());
+        for (draft_id,) in rows {
+            let res = sqlx::query(
+                r#"
+                UPDATE draft_entries
+                SET subsession_reclaim_status = 'PENDING_MAIN_RECLAIM',
+                    updated_at = ?
+                WHERE draft_id = ?
+                  AND status = 'DISPATCHED'
+                  AND (subsession_reclaim_status IS NULL OR subsession_reclaim_status IN ('ACTIVE', 'RECLAIM_FAILED'))
+                "#,
+            )
+            .bind(&now)
+            .bind(&draft_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if res.rows_affected() == 1 {
+                ids.push(draft_id);
+            }
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(ids)
+    }
+
+    pub async fn list_workspace_subsessions_for_reclaim(
+        &self,
+        workspace_id: &str,
+    ) -> TaskFlowResult<Vec<DraftEntry>> {
+        let mut tx = self.begin_read().await?;
+        let rows: Vec<DraftEntryRow> = sqlx::query_as(&format!(
+            "{DRAFT_ENTRY_SELECT} WHERE dispatched_workspace_id = ? AND status = 'DISPATCHED' AND subsession_reclaim_status = 'PENDING_MAIN_RECLAIM' AND LOWER(TRIM(COALESCE(dispatched_session_key, ''))) LIKE 'draft-%' ORDER BY updated_at ASC, draft_id ASC"
+        ))
+        .bind(workspace_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<String> = rows.iter().map(|r| r.draft_id.clone()).collect();
+        let mut att_map = fetch_attachments_map_conn(&mut tx, &ids).await?;
+        let mut entries = Vec::with_capacity(rows.len());
+        for r in rows {
+            let atts = att_map.remove(&r.draft_id).unwrap_or_default();
+            entries.push(r.into_model(atts)?);
+        }
+        enrich_draft_executions_conn(&mut tx, &mut entries).await?;
+        Ok(entries)
+    }
+
+    pub async fn claim_pending_main_reclaim_drafts(
+        &self,
+        workspace_id: &str,
+        draft_ids: Option<&[String]>,
+    ) -> TaskFlowResult<Vec<DraftEntry>> {
+        let mut tx = self.begin_write().await?;
+        let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+            "SELECT draft_id FROM draft_entries WHERE dispatched_workspace_id = ",
+        );
+        qb.push_bind(workspace_id);
+        qb.push(" AND status = 'DISPATCHED' AND subsession_reclaim_status = 'PENDING_MAIN_RECLAIM' AND LOWER(TRIM(COALESCE(dispatched_session_key, ''))) LIKE 'draft-%'");
+        if let Some(ids) = draft_ids {
+            let clean_ids = normalize_string_list(ids.to_vec());
+            if clean_ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            qb.push(" AND draft_id IN (");
+            {
+                let mut sep = qb.separated(", ");
+                for id in clean_ids {
+                    sep.push_bind(id);
+                }
+            }
+            qb.push(")");
+        }
+        qb.push(" ORDER BY updated_at ASC, draft_id ASC");
+        let candidate_rows: Vec<(String,)> = qb
+            .build_query_as()
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        if candidate_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let now = now_utc_str();
+        let mut claimed_ids = Vec::new();
+        for (draft_id,) in candidate_rows {
+            let res = sqlx::query(
+                r#"
+                UPDATE draft_entries
+                SET subsession_reclaim_status = 'MAIN_RECLAIMING',
+                    updated_at = ?
+                WHERE draft_id = ?
+                  AND dispatched_workspace_id = ?
+                  AND status = 'DISPATCHED'
+                  AND subsession_reclaim_status = 'PENDING_MAIN_RECLAIM'
+                "#,
+            )
+            .bind(&now)
+            .bind(&draft_id)
+            .bind(workspace_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if res.rows_affected() == 1 {
+                claimed_ids.push(draft_id);
+            }
+        }
+        if claimed_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut entries = Vec::with_capacity(claimed_ids.len());
+        for did in &claimed_ids {
+            entries.push(get_draft_conn(&mut tx, did).await?);
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(entries)
+    }
+
+    pub async fn set_drafts_main_review_item_id(
+        &self,
+        draft_ids: &[String],
+        main_item_id: &str,
+    ) -> TaskFlowResult<()> {
+        if draft_ids.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.begin_write().await?;
+        let now = now_utc_str();
+        for chunk in draft_ids.chunks(200) {
+            let mut qb: QueryBuilder<'_, Sqlite> =
+                QueryBuilder::new("UPDATE draft_entries SET main_review_item_id = ");
+            qb.push_bind(main_item_id);
+            qb.push(", updated_at = ");
+            qb.push_bind(&now);
+            qb.push(" WHERE subsession_reclaim_status = 'MAIN_RECLAIMING' AND draft_id IN (");
+            {
+                let mut sep = qb.separated(", ");
+                for id in chunk {
+                    sep.push_bind(id);
+                }
+            }
+            qb.push(")");
+            qb.build().execute(&mut *tx).await.map_err(db_err)?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn rollback_main_reclaim_to_pending(
+        &self,
+        draft_ids: &[String],
+    ) -> TaskFlowResult<()> {
+        if draft_ids.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.begin_write().await?;
+        let now = now_utc_str();
+        for chunk in draft_ids.chunks(200) {
+            let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+                "UPDATE draft_entries SET subsession_reclaim_status = 'PENDING_MAIN_RECLAIM', main_review_item_id = NULL, updated_at = ",
+            );
+            qb.push_bind(&now);
+            qb.push(" WHERE subsession_reclaim_status = 'MAIN_RECLAIMING' AND draft_id IN (");
+            {
+                let mut sep = qb.separated(", ");
+                for id in chunk {
+                    sep.push_bind(id);
+                }
+            }
+            qb.push(")");
+            qb.build().execute(&mut *tx).await.map_err(db_err)?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn recover_stale_main_reclaiming_drafts(
+        &self,
+        workspace_id: &str,
+        stale_after_secs: i64,
+    ) -> TaskFlowResult<u64> {
+        let mut tx = self.begin_write().await?;
+        let now = now_utc_str();
+        let cutoff = (Utc::now() - chrono::Duration::seconds(stale_after_secs.max(1)))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let res = sqlx::query(
+            r#"
+            UPDATE draft_entries
+            SET subsession_reclaim_status = 'PENDING_MAIN_RECLAIM',
+                main_review_item_id = NULL,
+                updated_at = ?
+            WHERE dispatched_workspace_id = ?
+              AND status = 'DISPATCHED'
+              AND subsession_reclaim_status = 'MAIN_RECLAIMING'
+              AND updated_at <= ?
+            "#,
+        )
+        .bind(&now)
+        .bind(workspace_id)
+        .bind(&cutoff)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn complete_main_subsession_reclaim(
+        &self,
+        workspace_id: &str,
+        main_item_id: &str,
+        summary: Option<&str>,
+    ) -> TaskFlowResult<Vec<DraftEntry>> {
+        let mut tx = self.begin_write().await?;
+        let rows: Vec<(String,)> = sqlx::query_as(
+            r#"
+            SELECT draft_id
+            FROM draft_entries
+            WHERE dispatched_workspace_id = ?
+              AND subsession_reclaim_status = 'MAIN_RECLAIMING'
+              AND main_review_item_id = ?
+            ORDER BY updated_at ASC, draft_id ASC
+            "#,
+        )
+        .bind(workspace_id)
+        .bind(main_item_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = now_utc_str();
+        let clean_summary = summary
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(s, 1500));
+        let mut updated_ids = Vec::with_capacity(rows.len());
+        for (draft_id,) in rows {
+            let res = sqlx::query(
+                r#"
+                UPDATE draft_entries
+                SET subsession_reclaim_status = 'RECLAIMED',
+                    subsession_reclaimed_at = ?,
+                    main_review_summary = ?,
+                    last_review_status = COALESCE(NULLIF(TRIM(last_review_status), ''), 'MAIN_REVIEWED'),
+                    last_review_note = COALESCE(NULLIF(TRIM(last_review_note), ''), ?),
+                    last_reviewed_at = COALESCE(last_reviewed_at, ?),
+                    updated_at = ?
+                WHERE draft_id = ?
+                  AND dispatched_workspace_id = ?
+                  AND subsession_reclaim_status = 'MAIN_RECLAIMING'
+                  AND main_review_item_id = ?
+                "#,
+            )
+            .bind(&now)
+            .bind(&clean_summary)
+            .bind(&clean_summary)
+            .bind(&now)
+            .bind(&now)
+            .bind(&draft_id)
+            .bind(workspace_id)
+            .bind(main_item_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if res.rows_affected() == 1 {
+                updated_ids.push(draft_id);
+            }
+        }
+        let mut out = Vec::with_capacity(updated_ids.len());
+        for did in &updated_ids {
+            out.push(get_draft_conn(&mut tx, did).await?);
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(out)
+    }
+
+    pub async fn fail_main_subsession_reclaim(
+        &self,
+        workspace_id: &str,
+        main_item_id: &str,
+        err_note: &str,
+    ) -> TaskFlowResult<u64> {
+        let mut tx = self.begin_write().await?;
+        let now = now_utc_str();
+        let clean_err = truncate_chars(err_note.trim(), 1000);
+        let res = sqlx::query(
+            r#"
+            UPDATE draft_entries
+            SET subsession_reclaim_status = 'RECLAIM_FAILED',
+                main_review_summary = ?,
+                updated_at = ?
+            WHERE dispatched_workspace_id = ?
+              AND subsession_reclaim_status = 'MAIN_RECLAIMING'
+              AND main_review_item_id = ?
+            "#,
+        )
+        .bind(&clean_err)
+        .bind(&now)
+        .bind(workspace_id)
+        .bind(main_item_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn mark_draft_subsession_destroyed(
+        &self,
+        draft_id: &str,
+        expected_session_key: Option<&str>,
+    ) -> TaskFlowResult<bool> {
+        let mut tx = self.begin_write().await?;
+        let now = now_utc_str();
+        let clean_expected = expected_session_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        let res = sqlx::query(
+            r#"
+            UPDATE draft_entries
+            SET subsession_reclaim_status = 'DESTROYED',
+                subsession_destroyed_at = COALESCE(subsession_destroyed_at, ?),
+                updated_at = ?
+            WHERE draft_id = ?
+              AND (? IS NULL OR LOWER(TRIM(COALESCE(dispatched_session_key, ''))) = ?)
+            "#,
+        )
+        .bind(&now)
+        .bind(&now)
+        .bind(draft_id)
+        .bind(&clean_expected)
+        .bind(&clean_expected)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    pub async fn mark_draft_subsession_destroyed_by_session_key(
+        &self,
+        workspace_id: &str,
+        session_key: &str,
+    ) -> TaskFlowResult<u64> {
+        let clean_sk = session_key.trim().to_ascii_lowercase();
+        if !is_ephemeral_draft_session_key(&clean_sk) {
+            return Ok(0);
+        }
+        let mut tx = self.begin_write().await?;
+        let now = now_utc_str();
+        let res = sqlx::query(
+            r#"
+            UPDATE draft_entries
+            SET subsession_reclaim_status = 'DESTROYED',
+                subsession_destroyed_at = COALESCE(subsession_destroyed_at, ?),
+                updated_at = ?
+            WHERE dispatched_workspace_id = ?
+              AND LOWER(TRIM(COALESCE(dispatched_session_key, ''))) = ?
+              AND (subsession_reclaim_status IS NULL OR subsession_reclaim_status != 'DESTROYED')
+            "#,
+        )
+        .bind(&now)
+        .bind(&now)
+        .bind(workspace_id)
+        .bind(&clean_sk)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn list_drafts_needing_subsession_destroy(
+        &self,
+        workspace_id: &str,
+    ) -> TaskFlowResult<Vec<DraftEntry>> {
+        let mut tx = self.begin_read().await?;
+        let rows: Vec<DraftEntryRow> = sqlx::query_as(&format!(
+            "{DRAFT_ENTRY_SELECT} WHERE dispatched_workspace_id = ? AND LOWER(TRIM(COALESCE(dispatched_session_key, ''))) LIKE 'draft-%' AND ((status = 'DISPATCHED' AND subsession_reclaim_status = 'RECLAIMED') OR (status IN ('COMPLETED', 'ARCHIVED', 'MERGED', 'TRIAGED') AND (subsession_reclaim_status IS NULL OR subsession_reclaim_status != 'DESTROYED'))) ORDER BY updated_at ASC, draft_id ASC"
+        ))
+        .bind(workspace_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<String> = rows.iter().map(|r| r.draft_id.clone()).collect();
+        let mut att_map = fetch_attachments_map_conn(&mut tx, &ids).await?;
+        let mut entries = Vec::with_capacity(rows.len());
+        for r in rows {
+            let atts = att_map.remove(&r.draft_id).unwrap_or_default();
+            entries.push(r.into_model(atts)?);
+        }
+        enrich_draft_executions_conn(&mut tx, &mut entries).await?;
+        Ok(entries)
+    }
+
+    pub async fn list_workspace_active_subsession_drafts(
+        &self,
+        workspace_id: &str,
+    ) -> TaskFlowResult<Vec<DraftEntry>> {
+        let mut tx = self.begin_read().await?;
+        let rows: Vec<DraftEntryRow> = sqlx::query_as(&format!(
+            "{DRAFT_ENTRY_SELECT} WHERE dispatched_workspace_id = ? AND status = 'DISPATCHED' AND LOWER(TRIM(COALESCE(dispatched_session_key, ''))) LIKE 'draft-%' AND (subsession_reclaim_status IS NULL OR subsession_reclaim_status != 'DESTROYED') ORDER BY updated_at DESC, draft_id DESC"
+        ))
+        .bind(workspace_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<String> = rows.iter().map(|r| r.draft_id.clone()).collect();
+        let mut att_map = fetch_attachments_map_conn(&mut tx, &ids).await?;
+        let mut entries = Vec::with_capacity(rows.len());
+        for r in rows {
+            let atts = att_map.remove(&r.draft_id).unwrap_or_default();
+            entries.push(r.into_model(atts)?);
+        }
+        enrich_draft_executions_conn(&mut tx, &mut entries).await?;
+        Ok(entries)
+    }
+
+    pub async fn list_workspaces_with_pending_subsession_work(
+        &self,
+    ) -> TaskFlowResult<Vec<String>> {
+        let mut tx = self.begin_read().await?;
+        let rows: Vec<(String,)> = sqlx::query_as(
+            r#"
+            SELECT DISTINCT dispatched_workspace_id
+            FROM draft_entries
+            WHERE dispatched_workspace_id IS NOT NULL
+              AND TRIM(dispatched_workspace_id) != ''
+              AND LOWER(TRIM(COALESCE(dispatched_session_key, ''))) LIKE 'draft-%'
+              AND (
+                    (
+                        status = 'DISPATCHED'
+                        AND subsession_reclaim_status IN ('PENDING_MAIN_RECLAIM', 'MAIN_RECLAIMING', 'RECLAIMED')
+                    )
+                    OR (
+                        status IN ('COMPLETED', 'ARCHIVED', 'MERGED', 'TRIAGED')
+                        AND (subsession_reclaim_status IS NULL OR subsession_reclaim_status != 'DESTROYED')
+                    )
+                  )
+            ORDER BY dispatched_workspace_id ASC
+            "#,
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        Ok(rows.into_iter().map(|(w,)| w).collect())
     }
 }
 

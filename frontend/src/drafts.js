@@ -61,9 +61,19 @@ const COMPLETED_BY_LABELS = {
 
 const REVIEW_STATUS_META = {
   PASSED: { label: '自动核验通过', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+  MAIN_REVIEWED: { label: 'main 已验收整理', cls: 'bg-teal-50 text-teal-800 border-teal-200' },
   GAPS_FOUND: { label: '核验发现遗漏', cls: 'bg-amber-50 text-amber-800 border-amber-300' },
   AUTO_FOLLOWUP_TRIGGERED: { label: '已自动补充执行', cls: 'bg-sky-50 text-sky-700 border-sky-200' },
   MANUAL_FOLLOWUP: { label: '已发起补充执行', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+};
+
+const SUBSESSION_RECLAIM_META = {
+  ACTIVE: { label: '临时子会话运行中', cls: 'bg-sky-50 text-sky-700 border-sky-200' },
+  PENDING_MAIN_RECLAIM: { label: '待 main 验收回收', cls: 'bg-amber-50 text-amber-800 border-amber-200' },
+  MAIN_RECLAIMING: { label: 'main 验收回收中', cls: 'bg-indigo-50 text-indigo-800 border-indigo-200' },
+  RECLAIMED: { label: 'main 已回收·待销毁', cls: 'bg-teal-50 text-teal-800 border-teal-200' },
+  DESTROYED: { label: '临时子会话已自动销毁', cls: 'bg-slate-100 text-slate-600 border-slate-200' },
+  RECLAIM_FAILED: { label: 'main 验收回收失败', cls: 'bg-rose-50 text-rose-800 border-rose-200' },
 };
 
 const SOURCE_LABELS = {
@@ -466,7 +476,14 @@ export function initDraftsModule(ctx) {
           ? ex.task_progress_pct
           : null;
     const wsId = d.dispatched_workspace_id || '';
-    const sessionKey = ex.session_key || d.dispatched_session_key || '';
+    const rawSessionKey = ex.session_key || d.dispatched_session_key || '';
+    const subDestroyed =
+      Boolean(rawSessionKey.trim().toLowerCase().startsWith('draft-')) &&
+      (d.subsession_reclaim_status === 'DESTROYED' || ex.subsession_reclaim_status === 'DESTROYED');
+    const sessionKey = subDestroyed ? 'main' : rawSessionKey;
+    const reclaimMeta = d.subsession_reclaim_status
+      ? SUBSESSION_RECLAIM_META[d.subsession_reclaim_status]
+      : null;
     const filePath = d.dispatched_commit_sha ? `drafts/${d.draft_id}/DRAFT.md` : '';
 
     let bgCls = 'bg-teal-50/70 border-teal-200';
@@ -498,6 +515,10 @@ export function initDraftsModule(ctx) {
       d.last_review_note && (summaryState === 'AWAITING_REVIEW' || d.last_review_status === 'GAPS_FOUND' || d.last_review_status === 'AUTO_FOLLOWUP_TRIGGERED')
         ? `<div class="w-full mt-1 px-2.5 py-1 rounded-lg ${d.last_review_status === 'GAPS_FOUND' ? 'bg-amber-50 border border-amber-200 text-amber-900' : 'bg-white/80 border border-slate-200 text-slate-600'} text-[11px] line-clamp-2"><span class="font-semibold">核验说明：</span>${esc(d.last_review_note)}</div>`
         : '';
+    const mainSummaryText = d.main_review_summary || ex.main_review_summary || '';
+    const mainSummaryLine = mainSummaryText
+      ? `<div class="w-full mt-1 px-2.5 py-1 rounded-lg bg-teal-50/70 border border-teal-200 text-teal-900 text-[11px] line-clamp-2"><span class="font-semibold">main 验收回收结论：</span>${esc(mainSummaryText)}</div>`
+      : '';
 
     let actionBtns = '';
     if (summaryState === 'AWAITING_INPUT') {
@@ -506,7 +527,11 @@ export function initDraftsModule(ctx) {
         ${wsId ? `<button type="button" data-draft-act="jump-console" data-ws-id="${esc(wsId)}" data-session-key="${esc(sessionKey)}" class="px-3 py-1 rounded-lg bg-violet-600 hover:bg-violet-700 text-white font-semibold shadow-sm">立即去响应 ↗</button>` : ''}
       `;
     } else if (summaryState === 'AWAITING_REVIEW') {
-      const consoleLabel = ex.item_status === 'SESSION_IDLE' ? '继续对话 ↗' : '查看结果 ↗';
+      const consoleLabel = subDestroyed
+        ? '在 main 查看 ↗'
+        : ex.item_status === 'SESSION_IDLE'
+          ? '继续对话 ↗'
+          : '查看结果 ↗';
       const canFollowup = Boolean(wsId) && ex.item_status !== 'SESSION_IDLE';
       actionBtns = `
         <button type="button" data-draft-act="open-detail" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-white hover:bg-indigo-100 text-indigo-800 font-medium">详情</button>
@@ -555,14 +580,16 @@ export function initDraftsModule(ctx) {
             </span>
             ${d.followup_count > 0 ? `<span class="px-1.5 py-0.5 rounded-full bg-sky-100 text-sky-800 border border-sky-200 text-[10px] font-semibold">补充第 ${d.followup_count} 轮</span>` : ''}
             ${reviewMeta ? `<span class="px-1.5 py-0.5 rounded-full border text-[10px] font-semibold ${reviewMeta.cls}">${esc(reviewMeta.label)}</span>` : ''}
+            ${reclaimMeta ? `<span class="px-1.5 py-0.5 rounded-full border text-[10px] font-semibold ${reclaimMeta.cls}">${esc(reclaimMeta.label)}</span>` : ''}
             <span class="px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-700 font-semibold">→ ${esc(wsName)}</span>
             ${d.dispatched_task_id ? `<code class="badge-mono px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px]">${esc(d.dispatched_task_id)}</code>` : ''}
-            ${sessionKey ? `<code class="badge-mono px-1.5 py-0.5 rounded bg-white border border-indigo-200 text-indigo-700 text-[10px]">session:${esc(sessionKey)}</code>` : ''}
+            ${rawSessionKey && !subDestroyed ? `<code class="badge-mono px-1.5 py-0.5 rounded bg-white border border-indigo-200 text-indigo-700 text-[10px]">session:${esc(rawSessionKey)}</code>` : ''}
             ${d.dispatched_mode === 'NEW_WORKSPACE_PREFILL' ? `<span class="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] text-slate-600">新建工作区联动</span>` : ''}
           </div>
           <div class="flex flex-wrap items-center gap-1.5">${actionBtns}</div>
         </div>
         ${detailLine}
+        ${mainSummaryLine}
         ${reviewNoteLine}
       </div>
     `;
@@ -1107,7 +1134,14 @@ export function initDraftsModule(ctx) {
       wsList.find(w => w.workspace_id === wsId)?.name ||
       wsId ||
       '--';
-    const sessionKey = ex?.session_key || d.dispatched_session_key || '';
+    const rawSessionKey = ex?.session_key || d.dispatched_session_key || '';
+    const subDestroyed =
+      Boolean(rawSessionKey.trim().toLowerCase().startsWith('draft-')) &&
+      (d.subsession_reclaim_status === 'DESTROYED' || ex?.subsession_reclaim_status === 'DESTROYED');
+    const sessionKey = subDestroyed ? 'main' : rawSessionKey;
+    const reclaimMeta = d.subsession_reclaim_status
+      ? SUBSESSION_RECLAIM_META[d.subsession_reclaim_status]
+      : null;
     const filePath = d.dispatched_commit_sha ? `drafts/${d.draft_id}/DRAFT.md` : '';
 
     if (d.status === 'COMPLETED') {
@@ -1140,6 +1174,7 @@ export function initDraftsModule(ctx) {
             </span>
             ${d.followup_count > 0 ? `<span class="px-1.5 py-0.5 rounded-full bg-sky-100 text-sky-800 border border-sky-200 text-[10px] font-semibold">补充第 ${d.followup_count} 轮</span>` : ''}
             ${reviewMeta ? `<span class="px-1.5 py-0.5 rounded-full border text-[10px] font-semibold ${reviewMeta.cls}">${esc(reviewMeta.label)}</span>` : ''}
+            ${reclaimMeta ? `<span class="px-1.5 py-0.5 rounded-full border text-[10px] font-semibold ${reclaimMeta.cls}">${esc(reclaimMeta.label)}</span>` : ''}
             <span class="font-bold text-slate-800">→ ${esc(wsName)}</span>
             ${d.dispatched_task_id ? `<code class="badge-mono px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px]">${esc(d.dispatched_task_id)}</code>` : ''}
             ${d.dispatched_item_id ? `<code class="badge-mono px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px]">${esc(d.dispatched_item_id)}</code>` : ''}
@@ -1153,6 +1188,7 @@ export function initDraftsModule(ctx) {
         ${ex?.last_error ? `<div class="p-2 rounded-lg bg-rose-50 border border-rose-200 text-rose-800">${esc(ex.last_error)}</div>` : ''}
         ${ex?.outcome_preview ? `<div class="p-2 rounded-lg bg-white border border-indigo-200 text-slate-700"><span class="font-semibold text-indigo-700">${ex?.item_status === 'SESSION_IDLE' ? '最新回复摘要：' : '执行结果摘要：'}</span>${esc(ex.outcome_preview)}</div>` : ''}
         ${d.last_review_note ? `<div class="p-2 rounded-lg ${d.last_review_status === 'GAPS_FOUND' ? 'bg-amber-50 border border-amber-200 text-amber-900' : 'bg-white border border-slate-200 text-slate-600'}"><span class="font-semibold">核验说明：</span>${esc(d.last_review_note)}</div>` : ''}
+        ${d.main_review_summary || ex?.main_review_summary ? `<div class="p-2 rounded-lg bg-teal-50/70 border border-teal-200 text-teal-900"><span class="font-semibold">main 验收回收结论：</span>${esc(d.main_review_summary || ex?.main_review_summary)}${d.subsession_destroyed_at ? ` <span class="text-[10.5px] text-teal-700">（临时子会话已于 ${esc(fmtShortTime(d.subsession_destroyed_at))} 自动销毁）</span>` : ''}</div>` : ''}
       </div>
     `;
   }
@@ -1414,13 +1450,19 @@ export function initDraftsModule(ctx) {
     const footEl = document.getElementById('draft-detail-foot');
     if (footEl) {
       const wsId = d.dispatched_workspace_id || '';
-      const sessionKey = d.execution?.session_key || d.dispatched_session_key || '';
+      const rawSessionKey = d.execution?.session_key || d.dispatched_session_key || '';
+      const subDestroyed =
+        Boolean(rawSessionKey.trim().toLowerCase().startsWith('draft-')) &&
+        (d.subsession_reclaim_status === 'DESTROYED' ||
+          d.execution?.subsession_reclaim_status === 'DESTROYED');
+      const sessionKey = subDestroyed ? 'main' : rawSessionKey;
       const filePath = d.dispatched_commit_sha ? `drafts/${d.draft_id}/DRAFT.md` : '';
 
       if (d.status === 'DISPATCHED') {
         const summarySt = d.execution?.summary_state || 'QUEUED';
-        const consoleLabel =
-          summarySt === 'AWAITING_REVIEW' && d.execution?.item_status !== 'SESSION_IDLE'
+        const consoleLabel = subDestroyed
+          ? '在 main 查看 ↗'
+          : summarySt === 'AWAITING_REVIEW' && d.execution?.item_status !== 'SESSION_IDLE'
             ? '查看结果 ↗'
             : '进入控制台 ↗';
         const canFollowup =

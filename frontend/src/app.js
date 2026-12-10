@@ -4205,6 +4205,9 @@ function ingestSessionUpdate(rec, opts = {}) {
   }
   if (kind === 'SESSION_CLOSED') {
     bucket.closed = true;
+    if (payload?.destroyed === true) {
+      bucket.destroyed = true;
+    }
     const turnIdx = Number(rec.turn_index || 0);
     const existingTurn = turnIdx > 0 ? bucket.turns[turnIdx] || null : null;
     if (existingTurn) {
@@ -4920,6 +4923,7 @@ function applyFetchedConsoleState(wsId, detail, snap) {
   if (snap) {
     lc.snapshot = snap;
   }
+  pruneDestroyedEphemeralSubSessions(lc);
 
   const detailWsStatus = detail?.workspace?.status || '';
   const detailHasRunningAcp = Boolean(
@@ -5764,10 +5768,24 @@ function renderWorkspaceConsoleControls() {
         if (!acpItemsByKey.has(sk)) acpItemsByKey.set(sk, []);
         acpItemsByKey.get(sk).push(it);
       });
+    const draftBySessionKey = new Map();
+    const draftByItemObj = new Map();
+    (Array.isArray(lc.detail?.linked_drafts) ? lc.detail.linked_drafts : []).forEach(d => {
+      if (d.dispatched_item_id) draftByItemObj.set(d.dispatched_item_id, d);
+      const sk = String(d.dispatched_session_key || '').trim();
+      if (sk && !draftBySessionKey.has(sk)) draftBySessionKey.set(sk, d);
+    });
     const isClosedSession = k => {
       if (liveSessKeys.has(k)) return false;
       const bucket = lc.turnsBySession[k];
       const list = acpItemsByKey.get(k) || [];
+      const linkedDraft =
+        list.map(it => draftByItemObj.get(it.item_id)).find(Boolean) ||
+        draftBySessionKey.get(k) ||
+        null;
+      if (isDestroyedEphemeralSubSession(k, linkedDraft, null, list, bucket)) {
+        return true;
+      }
       const hasNonTerminalItem = list.some(it =>
         !['COMPLETED', 'FAILED', 'SKIPPED'].includes(it.status)
       );
@@ -5778,6 +5796,15 @@ function renderWorkspaceConsoleControls() {
     const activeKeys = [];
     const closedKeys = [];
     lc.sessionKeys.forEach(k => {
+      const list = acpItemsByKey.get(k) || [];
+      const linkedDraft =
+        list.map(it => draftByItemObj.get(it.item_id)).find(Boolean) ||
+        draftBySessionKey.get(k) ||
+        null;
+      const liveSess = liveSessKeys.has(k) ? { session_key: k } : null;
+      if (isDestroyedEphemeralSubSession(k, linkedDraft, liveSess, list, lc.turnsBySession[k])) {
+        return;
+      }
       if (isClosedSession(k)) closedKeys.push(k);
       else activeKeys.push(k);
     });
@@ -6617,6 +6644,85 @@ async function switchConsoleSession(sessionKey) {
   renderConsoleSubSessionsBar();
 }
 
+function isEphemeralDraftSessionKey(sk) {
+  return String(sk || '').trim().toLowerCase().startsWith('draft-');
+}
+
+function isDestroyedEphemeralSubSession(sk, linkedDraft, liveSess, itemsForKey, bucket) {
+  if (!sk || sk === 'main' || !isEphemeralDraftSessionKey(sk)) return false;
+  if (linkedDraft?.subsession_reclaim_status === 'DESTROYED' || bucket?.destroyed) return true;
+  if (liveSess) return false;
+  const list = Array.isArray(itemsForKey) ? itemsForKey : [];
+  const hasLiveOrQueued = list.some(it =>
+    ['RUNNING', 'AWAITING_INPUT', 'SESSION_IDLE', 'READY', 'PENDING', 'PAUSED'].includes(it.status)
+  );
+  if (hasLiveOrQueued) return false;
+  if (!linkedDraft) return true;
+  if (['COMPLETED', 'ARCHIVED', 'MERGED'].includes(linkedDraft.status)) return true;
+  return false;
+}
+
+function pruneDestroyedEphemeralSubSessions(lc) {
+  if (!lc?.open || !lc.wsId) return;
+  const items = Array.isArray(lc.detail?.items) ? lc.detail.items : [];
+  const linkedDrafts = Array.isArray(lc.detail?.linked_drafts) ? lc.detail.linked_drafts : [];
+  const liveSessions = Array.isArray(lc.snapshot?.sessions) ? lc.snapshot.sessions : [];
+  const liveByKey = new Map();
+  liveSessions.forEach(s => {
+    const sk = String(s?.session_key || '').trim();
+    if (sk) liveByKey.set(sk, s);
+  });
+  const draftByItemObj = new Map();
+  const draftBySessionKey = new Map();
+  linkedDrafts.forEach(d => {
+    if (d.dispatched_item_id) draftByItemObj.set(d.dispatched_item_id, d);
+    const sk = String(d.dispatched_session_key || '').trim();
+    if (sk && !draftBySessionKey.has(sk)) draftBySessionKey.set(sk, d);
+  });
+  const itemsByKey = new Map();
+  items
+    .filter(it => it.driver_mode === 'ACP_AGENT')
+    .forEach(it => {
+      const sk = String(it.driver_config?.session_key || 'main').trim() || 'main';
+      if (!itemsByKey.has(sk)) itemsByKey.set(sk, []);
+      itemsByKey.get(sk).push(it);
+    });
+
+  const nextKeys = [];
+  let activeWasDestroyed = false;
+  const currentKeys = Array.isArray(lc.sessionKeys) ? lc.sessionKeys : ['main'];
+  currentKeys.forEach(sk => {
+    if (!sk) return;
+    if (sk === 'main') {
+      if (!nextKeys.includes('main')) nextKeys.push('main');
+      return;
+    }
+    const list = itemsByKey.get(sk) || [];
+    const linkedDraft =
+      list.map(it => draftByItemObj.get(it.item_id)).find(Boolean) ||
+      draftBySessionKey.get(sk) ||
+      null;
+    const liveSess = liveByKey.get(sk) || null;
+    const bucket = lc.turnsBySession?.[sk] || null;
+    if (isDestroyedEphemeralSubSession(sk, linkedDraft, liveSess, list, bucket)) {
+      if (lc.turnsBySession && lc.turnsBySession[sk]) {
+        delete lc.turnsBySession[sk];
+      }
+      if (lc.sessionKey === sk) {
+        activeWasDestroyed = true;
+      }
+      return;
+    }
+    if (!nextKeys.includes(sk)) nextKeys.push(sk);
+  });
+  if (!nextKeys.includes('main')) nextKeys.unshift('main');
+  lc.sessionKeys = nextKeys;
+  if (activeWasDestroyed) {
+    toast('临时子会话已完成验收回收并自动销毁，已切换回 main 主会话');
+    void switchConsoleSession('main');
+  }
+}
+
 function collectWorkspaceSubSessions() {
   const lc = state.liveConsole;
   if (!lc.open || !lc.wsId) return [];
@@ -6671,6 +6777,9 @@ function collectWorkspaceSubSessions() {
       (latestItem && draftByItemObj.get(latestItem.item_id)) ||
       draftBySessionKey.get(sk) ||
       null;
+    if (isDestroyedEphemeralSubSession(sk, linkedDraft, liveSess, list, bucket)) {
+      return;
+    }
     const draftId =
       linkedDraft?.draft_id ||
       (latestItem ? String(draftByItem[latestItem.item_id] || '').trim() : '') ||
@@ -6740,6 +6849,8 @@ function collectWorkspaceSubSessions() {
       isDraft,
       draftId,
       draftStatus: linkedDraft?.status || '',
+      reclaimStatus: linkedDraft?.subsession_reclaim_status || '',
+      mainReviewSummary: linkedDraft?.main_review_summary || '',
       title,
       latestItem,
       itemStatus: itemSt,
@@ -6811,6 +6922,16 @@ function renderConsoleSubSessionsBar() {
         return '<span class="px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-500 border border-slate-200">已回收</span>';
     }
   };
+  const RECLAIM_BADGE_MAP = {
+    PENDING_MAIN_RECLAIM:
+      '<span class="px-1.5 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 text-[10px] font-semibold">待 main 验收回收</span>',
+    MAIN_RECLAIMING:
+      '<span class="px-1.5 py-0.5 rounded-full bg-indigo-50 text-indigo-800 border border-indigo-200 text-[10px] font-semibold">main 验收回收中</span>',
+    RECLAIMED:
+      '<span class="px-1.5 py-0.5 rounded-full bg-teal-50 text-teal-800 border border-teal-200 text-[10px] font-semibold">已回收待销毁</span>',
+    RECLAIM_FAILED:
+      '<span class="px-1.5 py-0.5 rounded-full bg-rose-50 text-rose-800 border border-rose-200 text-[10px] font-semibold">回收失败</span>',
+  };
 
   const statusById = new Map(
     (Array.isArray(lc.detail?.items) ? lc.detail.items : []).map(it => [it.item_id, it.status])
@@ -6843,6 +6964,7 @@ function renderConsoleSubSessionsBar() {
           <span class="font-semibold text-slate-800 truncate max-w-[180px]" title="${esc(r.title)}">${esc(r.title)}</span>
           <code class="badge-mono text-[10px] text-slate-500">${esc(r.sessionKey)}</code>
           ${badgeForState(r)}
+          ${RECLAIM_BADGE_MAP[r.reclaimStatus] || ''}
           ${r.modelName ? `<span class="badge-mono text-[10px] text-indigo-700 bg-indigo-50 px-1 rounded">${esc(r.modelName)}</span>` : ''}
           ${r.turnCount ? `<span class="text-[10px] text-slate-500">${r.turnCount} 轮</span>` : ''}
           ${previewTxt ? `<span class="text-[10px] text-slate-500 truncate max-w-[180px]" title="${esc(r.outcomePreview)}">· ${esc(previewTxt)}</span>` : ''}
@@ -6901,6 +7023,11 @@ function renderConsoleSubSessionsBar() {
           ${
             idleLiveRows.length > 0 && lc.interactive
               ? `<button type="button" data-subsess-act="reclaim-all" class="px-2 py-0.5 rounded-md border border-cyan-300 bg-white hover:bg-cyan-50 text-cyan-900 font-semibold text-[10px]">回收全部空闲 (${idleLiveRows.length})</button>`
+              : ''
+          }
+          ${
+            lc.interactive
+              ? '<button type="button" data-subsess-act="trigger-main-reclaim" class="px-2 py-0.5 rounded-md border border-indigo-300 bg-white hover:bg-indigo-100 text-indigo-800 font-semibold text-[10px]" title="触发 main 主会话验收并清理已完成或失效的临时子会话">触发 main 验收回收</button>'
               : ''
           }
           ${
@@ -9524,18 +9651,52 @@ document.getElementById('wc-subsessions-bar')?.addEventListener('click', async e
     }
     return;
   }
+  if (act === 'trigger-main-reclaim') {
+    if (!lc.wsId || !ensureLiveConsoleInteractive()) return;
+    btn.disabled = true;
+    try {
+      const resp = await api.reclaimWorkspaceSubsessions(lc.wsId, {
+        include_idle_acp_sessions: true,
+        sweep_legacy_closed: true,
+      });
+      const triggered = Array.isArray(resp?.triggered_main_reclaim_draft_ids)
+        ? resp.triggered_main_reclaim_draft_ids.length
+        : 0;
+      const swept = Array.isArray(resp?.swept_destroyed_session_keys)
+        ? resp.swept_destroyed_session_keys.length
+        : 0;
+      toast(
+        triggered > 0 || swept > 0
+          ? `已触发 main 验收 ${triggered} 项，清理临时子会话 ${swept} 个`
+          : `子会话回收检查完成（${resp?.status || 'NOOP'}）`
+      );
+      refreshConsoleDetailAsync(lc.wsId);
+      renderConsoleSubSessionsBar();
+    } catch (err) {
+      toast(`触发 main 验收回收失败：${err.message}`, true);
+    } finally {
+      btn.disabled = false;
+    }
+    return;
+  }
   if (act === 'reclaim') {
     const sk = btn.getAttribute('data-session-key') || '';
     if (!sk || !ensureLiveConsoleInteractive()) return;
+    const isEphemeral = isEphemeralDraftSessionKey(sk);
     btn.disabled = true;
     try {
-      await sendConsoleCommand({ action: 'CLOSE_SESSION', session_key: sk });
+      await sendConsoleCommand({ action: 'CLOSE_SESSION', session_key: sk, purge: isEphemeral });
       const b = lc.turnsBySession?.[sk];
       if (b) b.closed = true;
+      if (isEphemeral) {
+        if (lc.turnsBySession && lc.turnsBySession[sk]) delete lc.turnsBySession[sk];
+        if (Array.isArray(lc.sessionKeys)) lc.sessionKeys = lc.sessionKeys.filter(k => k !== sk);
+        if (lc.sessionKey === sk) await switchConsoleSession('main');
+      }
       if (Array.isArray(lc.snapshot?.sessions)) {
         lc.snapshot.sessions = lc.snapshot.sessions.filter(s => s.session_key !== sk);
       }
-      toast(`已回收子会话 ${sk} 的运行进程`);
+      toast(isEphemeral ? `已销毁临时子会话 ${sk}` : `已回收子会话 ${sk} 的运行进程`);
       renderWorkspaceConsoleControls();
       renderConsoleSubSessionsBar();
       scheduleSubSessionDetailRefresh(lc.wsId);
@@ -9552,17 +9713,25 @@ document.getElementById('wc-subsessions-bar')?.addEventListener('click', async e
     if (!idleRows.length) return;
     btn.disabled = true;
     let okCount = 0;
+    let activeRemoved = false;
     for (const r of idleRows) {
+      const isEphemeral = isEphemeralDraftSessionKey(r.sessionKey);
       try {
-        await sendConsoleCommand({ action: 'CLOSE_SESSION', session_key: r.sessionKey });
+        await sendConsoleCommand({ action: 'CLOSE_SESSION', session_key: r.sessionKey, purge: isEphemeral });
         const b = lc.turnsBySession?.[r.sessionKey];
         if (b) b.closed = true;
+        if (isEphemeral) {
+          if (lc.turnsBySession && lc.turnsBySession[r.sessionKey]) delete lc.turnsBySession[r.sessionKey];
+          if (Array.isArray(lc.sessionKeys)) lc.sessionKeys = lc.sessionKeys.filter(k => k !== r.sessionKey);
+          if (lc.sessionKey === r.sessionKey) activeRemoved = true;
+        }
         if (Array.isArray(lc.snapshot?.sessions)) {
           lc.snapshot.sessions = lc.snapshot.sessions.filter(s => s.session_key !== r.sessionKey);
         }
         okCount++;
       } catch (_) {}
     }
+    if (activeRemoved) await switchConsoleSession('main');
     toast(okCount > 0 ? `已回收 ${okCount} 个空闲子会话进程` : '无可回收的空闲子会话', okCount === 0);
     renderWorkspaceConsoleControls();
     renderConsoleSubSessionsBar();
@@ -9605,6 +9774,11 @@ document.getElementById('wc-subsessions-bar')?.addEventListener('click', async e
       if (sk) {
         const b = lc.turnsBySession?.[sk];
         if (b) b.closed = true;
+        if (isEphemeralDraftSessionKey(sk)) {
+          if (lc.turnsBySession && lc.turnsBySession[sk]) delete lc.turnsBySession[sk];
+          if (Array.isArray(lc.sessionKeys)) lc.sessionKeys = lc.sessionKeys.filter(k => k !== sk);
+          if (lc.sessionKey === sk) await switchConsoleSession('main');
+        }
         if (Array.isArray(lc.snapshot?.sessions)) {
           lc.snapshot.sessions = lc.snapshot.sessions.filter(s => s.session_key !== sk);
         }

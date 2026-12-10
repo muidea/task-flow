@@ -3558,6 +3558,7 @@ impl TaskFlowRepo {
             cfg.permission_mode = permission_mode;
             cfg.prompt = prompt_trimmed.to_string();
             cfg.attachments = attachments.to_vec();
+            cfg.system_context = None;
             if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
                 cfg.model = Some(m.to_string());
                 if m.to_ascii_lowercase().contains("orchestrator")
@@ -3672,6 +3673,7 @@ impl TaskFlowRepo {
                 .map(str::to_string),
             agent_name: None,
             attachments: attachments.to_vec(),
+            system_context: None,
         };
         let cfg_json = serde_json::to_string(&cfg).map_err(|e| {
             TaskFlowError::Internal(format!("serialize ACP driver_config failed: {e}"))
@@ -3706,6 +3708,72 @@ impl TaskFlowRepo {
         let task = self.get_work_task(&task_id).await?;
         let item = self.get_task_item(&item_id).await?;
         Ok((task, item, false))
+    }
+
+    /// Transitions a reused `SESSION_IDLE` ACP item to `RUNNING` before dispatching a new turn
+    /// so concurrent reconcilers do not mistake the previous turn's `SESSION_IDLE` for completion.
+    pub async fn mark_session_idle_item_running(
+        &self,
+        workspace_id: &str,
+        item_id: &str,
+    ) -> TaskFlowResult<bool> {
+        let mut tx = self.begin_write().await?;
+        let now = now_utc_str();
+        let res = sqlx::query(
+            r#"
+            UPDATE task_items
+            SET status = 'RUNNING',
+                updated_at = ?
+            WHERE item_id = ?
+              AND workspace_id = ?
+              AND status = 'SESSION_IDLE'
+            "#,
+        )
+        .bind(&now)
+        .bind(item_id)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let changed = res.rows_affected() == 1;
+        if changed {
+            self.recompute_rollup_tx(&mut tx, workspace_id).await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(changed)
+    }
+
+    /// Reverts a `RUNNING` ACP item back to `SESSION_IDLE` when pre-marked turn dispatch fails
+    /// before reaching the worker node.
+    pub async fn revert_running_item_to_session_idle(
+        &self,
+        workspace_id: &str,
+        item_id: &str,
+    ) -> TaskFlowResult<bool> {
+        let mut tx = self.begin_write().await?;
+        let now = now_utc_str();
+        let res = sqlx::query(
+            r#"
+            UPDATE task_items
+            SET status = 'SESSION_IDLE',
+                updated_at = ?
+            WHERE item_id = ?
+              AND workspace_id = ?
+              AND status = 'RUNNING'
+            "#,
+        )
+        .bind(&now)
+        .bind(item_id)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let changed = res.rows_affected() == 1;
+        if changed {
+            self.recompute_rollup_tx(&mut tx, workspace_id).await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(changed)
     }
 
     /// Marks any `SESSION_IDLE` ACP items belonging to `(workspace_id, session_key)` as `COMPLETED`

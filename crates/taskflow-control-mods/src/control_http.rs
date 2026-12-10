@@ -8,12 +8,13 @@ use crate::{
     messages::{
         MigrationExecuteMsg, NodeHeartbeatMsg, NodePatchMsg, NodeRegisterMsg, RuntimeHealthSlot,
         TaskItemActionMsg, WorkspaceActionMsg, WorkspaceContextMutateMsg, WorkspaceCreateMsg,
-        WorkspaceDeleteMsg, WorkspaceDispatchNextMsg, WorkspaceProposalsMsg, WorkspaceReportMsg,
-        WorkspaceSchedulableEvent, WorkspaceStateCommitMsg, decode_reply, map_hub_err,
+        WorkspaceDeleteMsg, WorkspaceDispatchNextMsg, WorkspaceProposalsMsg,
+        WorkspaceReclaimSubsessionsMsg, WorkspaceReportMsg, WorkspaceSchedulableEvent,
+        WorkspaceStateCommitMsg, decode_reply, map_hub_err,
     },
     state_ledger::{
         CONTROL_WORKSPACES_CONTEXT_MUTATE, CONTROL_WORKSPACES_CREATE, CONTROL_WORKSPACES_DELETE,
-        CONTROL_WORKSPACES_DISPATCH_NEXT,
+        CONTROL_WORKSPACES_DISPATCH_NEXT, CONTROL_WORKSPACES_RECLAIM_SUBSESSIONS,
     },
     update_coordinator::{UpdateCoordinator, UpdateCoordinatorConfig},
 };
@@ -52,9 +53,10 @@ use taskflow_proto::{
     PatchCredentialRequest, PatchNodeRequest, PatchSharedResourceRequest, PatchTaskItemRequest,
     PatchWorkTaskRequest, PatchWorkspaceRequest, PreviewWorkspaceResourcesRequest,
     ProcessDataStoreConfig, PushDataRepoRequest, PushDataRepoResponse,
-    PutWorkspaceFileContentRequest, PutWorkspaceResourcesRequest, RefreshDataRepoRequest,
-    RefreshDataRepoResponse, ReleaseManifest, RenameWorkspaceFileRequest, RepoGitStatus,
-    ReportWorkspaceStatusRequest, RotateCredentialRequest, RotateCredentialResponse,
+    PutWorkspaceFileContentRequest, PutWorkspaceResourcesRequest,
+    ReclaimWorkspaceSubsessionsRequest, ReclaimWorkspaceSubsessionsResponse,
+    RefreshDataRepoRequest, RefreshDataRepoResponse, ReleaseManifest, RenameWorkspaceFileRequest,
+    RepoGitStatus, ReportWorkspaceStatusRequest, RotateCredentialRequest, RotateCredentialResponse,
     RuntimeSnapshotQuery, SessionUpdateRecord, SharedResource, SharedResourceListQuery,
     SharedResourceMutationResponse, SharedResourceReferencesResponse, StreamTicketResponse,
     SubmitProposalsRequest, SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse,
@@ -72,7 +74,7 @@ use taskflow_proto::{
     WorkspaceListQuery, WorkspaceRecoveryContextResponse, WorkspaceResourcesView,
     WorkspaceSessionHistoryResponse, WorkspaceStatus, WorkspaceTmpStatsResponse,
     build_content_disposition_attachment, classify_workspace_file_zone,
-    decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
+    decode_bounded_utf8_preview, detect_is_binary, guess_mime_type, is_ephemeral_draft_session_key,
     normalize_and_validate_dir_path, normalize_and_validate_workspace_file_path,
     resolve_preview_mode_and_limit, sanitize_git_url_for_display, sanitize_session_key,
     topics::{
@@ -649,6 +651,10 @@ fn build_router(state: HttpState) -> Router {
         .route(
             "/api/v1/workspaces/{ws_id}/turns",
             post(post_submit_workspace_turn),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/subsessions/reclaim",
+            post(post_reclaim_workspace_subsessions),
         )
         .route(
             "/api/v1/workspaces/{ws_id}/sessions/{session_key}/history",
@@ -3936,8 +3942,19 @@ async fn post_workspace_input(
     Json(cmd): Json<WorkspaceInputCommand>,
 ) -> Result<Json<WorkspaceInputAck>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
-    let close_session_key = match &cmd.payload {
-        WorkspaceInputPayload::CloseSession { session_key } => Some(session_key.clone()),
+    let close_session_info = match &cmd.payload {
+        WorkspaceInputPayload::CloseSession {
+            session_key, purge, ..
+        } => {
+            if *purge && !is_ephemeral_draft_session_key(&sanitize_session_key(session_key)) {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "refusing to purge non-ephemeral session '{}'",
+                    sanitize_session_key(session_key)
+                ))
+                .into());
+            }
+            Some((session_key.clone(), *purge))
+        }
         _ => None,
     };
     let config_option_change = match &cmd.payload {
@@ -3968,10 +3985,15 @@ async fn post_workspace_input(
     if ack.accepted
         && let Ok(lease) = s.repo_handle.acquire()
     {
-        if let Some(ref sk) = close_session_key {
+        if let Some((ref sk, purge)) = close_session_info {
             let _ = lease
                 .complete_session_idle_items_for_session(&ws_id, sk)
                 .await;
+            if purge && is_ephemeral_draft_session_key(&sanitize_session_key(sk)) {
+                let _ = lease
+                    .mark_draft_subsession_destroyed_by_session_key(&ws_id, sk)
+                    .await;
+            }
         }
         if let Some((ref sk, ref cid, ref val)) = config_option_change {
             let _ = lease
@@ -4044,6 +4066,37 @@ async fn post_submit_workspace_turn(
 ) -> Result<Json<SubmitWorkspaceTurnResponse>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
     submit_workspace_turn_inner(&s, ws_id, req).await.map(Json)
+}
+
+async fn post_reclaim_workspace_subsessions(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    body: Option<Json<ReclaimWorkspaceSubsessionsRequest>>,
+) -> Result<Json<ReclaimWorkspaceSubsessionsResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let h = s
+        .external
+        .request::<_, Value>(
+            CONTROL_WORKSPACES_RECLAIM_SUBSESSIONS,
+            Destination::Component(ComponentRef::module("state-ledger")),
+            WorkspaceReclaimSubsessionsMsg {
+                workspace_id: ws_id.clone(),
+                draft_ids: req.draft_ids,
+                include_idle_acp_sessions: req.include_idle_acp_sessions.unwrap_or(false),
+                sweep_legacy_closed: req.sweep_legacy_closed.unwrap_or(false),
+                destroy_only: false,
+            },
+            MessageOptions {
+                lane_key: Some(format!("reclaim:{ws_id}")),
+                ..Default::default()
+            },
+        )
+        .map_err(map_hub_err)?;
+    let reply = h.wait(Duration::from_secs(60)).await.map_err(map_hub_err)?;
+    let res: ReclaimWorkspaceSubsessionsResponse = decode_reply(reply)?;
+    Ok(Json(res))
 }
 
 async fn post_upload_workspace_chat_attachments(
@@ -4292,6 +4345,15 @@ pub(crate) async fn submit_workspace_turn_inner(
         .await?;
     let ws = lease.get_workspace(&ws_id).await?;
 
+    let main_system_context = if session_key == "main" {
+        crate::subsession_lifecycle::build_workspace_subsession_status_context(&lease, &ws_id)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+
     let needs_start_or_resume = ws.status == WorkspaceStatus::Unbound
         || ws.assigned_node_id.is_none()
         || matches!(
@@ -4311,6 +4373,7 @@ pub(crate) async fn submit_workspace_turn_inner(
             cfg.permission_mode = permission_mode;
             cfg.prompt = prompt_trimmed.clone();
             cfg.attachments = attachments.clone();
+            cfg.system_context = main_system_context.clone();
             if let Some(ref m) = req_model {
                 cfg.model = Some(m.clone());
                 if m.to_ascii_lowercase().contains("orchestrator") && req_thought_level.is_none() {
@@ -4338,6 +4401,20 @@ pub(crate) async fn submit_workspace_turn_inner(
                     .apply_task_item_action(&updated_item.item_id, TaskItemAction::Resume, None)
                     .await;
             }
+        } else if let Some(ref sys_ctx) = main_system_context {
+            let mut cfg = updated_item
+                .acp_driver_config()
+                .unwrap_or_else(taskflow_proto::AcpDriverConfig::default);
+            cfg.system_context = Some(sys_ctx.clone());
+            updated_item = lease
+                .patch_task_item(
+                    &updated_item.item_id,
+                    PatchTaskItemRequest {
+                        driver_config: serde_json::to_value(&cfg).ok(),
+                        ..Default::default()
+                    },
+                )
+                .await?;
         }
         let ws = lease.get_workspace(&ws_id).await?;
 
@@ -4420,6 +4497,7 @@ pub(crate) async fn submit_workspace_turn_inner(
         cfg.permission_mode = permission_mode;
         cfg.prompt = prompt_trimmed.clone();
         cfg.attachments = attachments.clone();
+        cfg.system_context = main_system_context.clone();
         if let Some(ref m) = req_model {
             cfg.model = Some(m.clone());
             if m.to_ascii_lowercase().contains("orchestrator") && req_thought_level.is_none() {
@@ -4479,6 +4557,7 @@ pub(crate) async fn submit_workspace_turn_inner(
                 model: req_model.clone(),
                 thought_level: req_thought_level.clone(),
                 attachments: attachments.clone(),
+                system_context: main_system_context.clone(),
             },
         };
         let input_res: Result<WorkspaceInputAck, AppHttpError> =
@@ -4539,6 +4618,23 @@ pub(crate) async fn submit_workspace_turn_inner(
         }
     }
 
+    let mut dispatch_item = item;
+    if let Some(ref sys_ctx) = main_system_context {
+        let mut cfg = dispatch_item
+            .acp_driver_config()
+            .unwrap_or_else(taskflow_proto::AcpDriverConfig::default);
+        cfg.system_context = Some(sys_ctx.clone());
+        dispatch_item = lease
+            .patch_task_item(
+                &dispatch_item.item_id,
+                PatchTaskItemRequest {
+                    driver_config: serde_json::to_value(&cfg).ok(),
+                    ..Default::default()
+                },
+            )
+            .await?;
+    }
+
     let h = s
         .external
         .request::<_, Value>(
@@ -4546,7 +4642,7 @@ pub(crate) async fn submit_workspace_turn_inner(
             Destination::Component(ComponentRef::module("state-ledger")),
             WorkspaceDispatchNextMsg {
                 workspace_id: ws_id.clone(),
-                preferred_item_id: Some(item.item_id.clone()),
+                preferred_item_id: Some(dispatch_item.item_id.clone()),
             },
             MessageOptions {
                 lane_key: Some(ws_id.clone()),
@@ -4563,7 +4659,7 @@ pub(crate) async fn submit_workspace_turn_inner(
     Ok(SubmitWorkspaceTurnResponse {
         workspace_id: ws_id,
         task_id: task.task_id,
-        item_id: item.item_id,
+        item_id: dispatch_item.item_id,
         session_key,
         dispatched_action: "DISPATCH_ITEM".to_string(),
         epoch: ws.current_epoch,
