@@ -80,7 +80,7 @@ impl ModuleFactory for StateLedgerFactory {
             dispatch_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             http: reqwest::Client::builder()
                 .no_proxy()
-                .timeout(Duration::from_secs(15))
+                .timeout(Duration::from_secs(30))
                 .build()
                 .map_err(|e| FrameworkError::InvalidConfig(e.to_string()))?,
         }))
@@ -1568,7 +1568,7 @@ pub(crate) async fn dispatch_next_runnable_item_inner(
         item,
     };
     let url = format!("{ep}/agent/v1/workspaces/{workspace_id}/items/execute");
-    let mut builder = http.post(&url).json(&req);
+    let mut builder = http.post(&url).timeout(Duration::from_secs(30)).json(&req);
     if !cluster_token.trim().is_empty() {
         builder = builder.header("X-TaskFlow-Cluster-Token", cluster_token.trim());
     }

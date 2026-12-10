@@ -197,6 +197,7 @@ export function initDraftsModule(ctx) {
     rerouteSubmitting: false,
     detailDirty: false,
     detailPendingUpdate: null,
+    listReqSeq: 0,
   };
 
   const QC_DRAFT_STORAGE_KEY = 'taskflow_qc_draft_text_v1';
@@ -384,12 +385,14 @@ export function initDraftsModule(ctx) {
 
   async function refreshDraftsBadge() {
     try {
+      const seq = ++ds.listReqSeq;
       const onDraftsTab = state.activeTab === 'drafts';
       const query = onDraftsTab ? buildListQuery() : { limit: 1 };
       const [resp, cfg] = await Promise.all([
         api.listDrafts(query),
         api.getDraftTriageSettings().catch(() => ds.triageSettings),
       ]);
+      if (seq !== ds.listReqSeq) return;
       ds.counts = resp.counts || ds.counts;
       ds.staleMatchCount = Number(resp.stale_match_count || 0);
       ds.workspaceCatalogRev = Number(resp.workspace_catalog_rev || ds.workspaceCatalogRev || 1);
@@ -435,10 +438,12 @@ export function initDraftsModule(ctx) {
 
   async function loadDraftsView() {
     try {
+      const seq = ++ds.listReqSeq;
       const [resp, cfg] = await Promise.all([
         api.listDrafts(buildListQuery()),
         api.getDraftTriageSettings().catch(() => ds.triageSettings),
       ]);
+      if (seq !== ds.listReqSeq) return;
       ds.entries = resp.entries || [];
       ds.counts = resp.counts || ds.counts;
       ds.staleMatchCount = Number(resp.stale_match_count || 0);
@@ -2242,14 +2247,30 @@ export function initDraftsModule(ctx) {
       closeModal('draft-dispatch-modal');
       closeModal('draft-detail-drawer');
       ds.selectedIds.delete(d.draft_id);
-      toast(`分派成功（${resp.node_sync_state}）${resp.handover_dir ? ` · 已交接至 ${resp.handover_dir}` : ''}`);
+      if (resp.dispatch_warning) {
+        toast(
+          `已分派进入推进中（${resp.node_sync_state}），但即时执行提示：${resp.dispatch_warning}`,
+          true
+        );
+      } else {
+        toast(`分派成功（${resp.node_sync_state}）${resp.handover_dir ? ` · 已交接至 ${resp.handover_dir}` : ''}`);
+      }
       await Promise.all([loadDraftsView(), refreshData()]);
       if (jumpConsole && wsId && typeof openLiveConsole === 'function') {
         const sk = resp.draft?.dispatched_session_key || undefined;
         await openLiveConsole(wsId, sk ? { channel: 'acp', sessionKey: sk } : {});
       }
     } catch (err) {
-      toast(`正式分派失败: ${err.message}`, true);
+      const fresh = await api.getDraft(d.draft_id).catch(() => null);
+      await Promise.all([loadDraftsView(), refreshData()]).catch(() => {});
+      if (fresh && fresh.status === 'DISPATCHED') {
+        closeModal('draft-dispatch-modal');
+        closeModal('draft-detail-drawer');
+        ds.selectedIds.delete(d.draft_id);
+        toast(`请求响应异常（${err.message}），但服务端已完成分派并进入推进中`, true);
+      } else {
+        toast(`正式分派失败: ${err.message}`, true);
+      }
     } finally {
       if (btn) btn.disabled = false;
     }
@@ -2385,7 +2406,11 @@ export function initDraftsModule(ctx) {
       });
       closeModal('draft-reroute-modal');
       closeModal('draft-detail-drawer');
-      toast(`已成功改派至工作区 ${targetWsId}`);
+      if (resp.dispatch_warning) {
+        toast(`已改派至工作区 ${targetWsId}，但即时执行提示：${resp.dispatch_warning}`, true);
+      } else {
+        toast(`已成功改派至工作区 ${targetWsId}`);
+      }
       await Promise.all([loadDraftsView(), refreshData()]);
       if (ds.activeDraft?.draft_id === d.draft_id) {
         ds.activeDraft = resp.draft;
@@ -2409,6 +2434,7 @@ export function initDraftsModule(ctx) {
         toast('旧工作区任务正在运行，请先勾选中断确认后再点击改派', true);
       } else {
         toast(`改派失败: ${msg}`, true);
+        await Promise.all([loadDraftsView(), refreshData()]).catch(() => {});
       }
     } finally {
       ds.rerouteSubmitting = false;

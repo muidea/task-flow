@@ -147,6 +147,7 @@ impl Module for AutoSchedulerModule {
             String,
             DateTime<Utc>,
         >::new()));
+        let last_consistency_audit = Arc::new(std::sync::Mutex::new(Option::<DateTime<Utc>>::None));
         self.scan_timer = Some(ctx.tasks.interval(
             IntervalSpec {
                 period,
@@ -156,10 +157,44 @@ impl Module for AutoSchedulerModule {
                 let repo_handle = repo_handle.clone();
                 let hub = hub.clone();
                 let reclaim_cooldowns = subsession_reclaim_cooldowns.clone();
+                let last_audit = last_consistency_audit.clone();
                 Box::pin(async move {
                     let Ok(lease) = repo_handle.acquire() else {
                         return Ok(());
                     };
+                    let should_audit_consistency = {
+                        let now = Utc::now();
+                        let mut guard = last_audit.lock().unwrap_or_else(|e| e.into_inner());
+                        let due = guard.is_none_or(|ts| now - ts >= ChronoDuration::seconds(30));
+                        if due {
+                            *guard = Some(now);
+                        }
+                        due
+                    };
+                    if should_audit_consistency {
+                        match lease
+                            .audit_and_reconcile_orphaned_draft_dispatches(true)
+                            .await
+                        {
+                            Ok(report) if report.anomalies_repaired > 0 => {
+                                tracing::warn!(
+                                    event = "draft_dispatch_consistency_repaired",
+                                    source = "auto_scheduler_periodic",
+                                    checked = report.checked_undispatched_drafts,
+                                    found = report.anomalies_found,
+                                    repaired = report.anomalies_repaired,
+                                    "periodic audit repaired orphaned draft dispatch(es)"
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                tracing::debug!(
+                                    error = %err,
+                                    "periodic draft dispatch consistency audit skipped"
+                                );
+                            }
+                        }
+                    }
                     if let Ok(unbound) = lease
                         .list_workspaces(&WorkspaceListQuery {
                             status: Some("UNBOUND".to_string()),
@@ -340,7 +375,7 @@ impl SerialHandler for AutoSchedulerHandler {
                             preferred_item_id: Some(next_item.item_id),
                         },
                         MessageOptions {
-                            lane_key: Some(ws.workspace_id),
+                            lane_key: Some(format!("dispatch:{}", ws.workspace_id)),
                             ..Default::default()
                         },
                     );

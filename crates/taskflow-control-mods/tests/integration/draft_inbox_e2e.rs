@@ -6123,3 +6123,889 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     shutdown_app(agent_h).await;
     shutdown_app(ctrl_h).await;
 }
+
+#[tokio::test]
+async fn e2e_draft_dispatch_transaction_consistency_and_reconcile() {
+    use axum::extract::Path as AxumPath;
+    use axum::http::StatusCode;
+    use std::sync::Mutex as StdMutex;
+    use taskflow_proto::{
+        AcpPermissionMode, ActivateWorkspaceRequest, ActivateWorkspaceResponse, CreateNodeRequest,
+        CreateTaskItemRequest, CreateWorkTaskRequest, DraftDispatchConsistencyReport, DraftStatus,
+        ExecutionDriverMode, HostedWorkspaceReport, NodeHeartbeatRequest, PrefetchWorkspaceRequest,
+        PrefetchWorkspaceResponse, SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse,
+        SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse, TaskItemStatus, Workspace,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let ctrl_root = dir.path().join("ctrl");
+    let node_ws = dir.path().join("agent-ws");
+    let node_scratch = dir.path().join("agent-scratch");
+    let mock_script = dir.path().join("mock_consistency_acp.py");
+
+    let script_code = r#"#!/usr/bin/env python3
+import sys, json, time
+
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+sid_counter = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method == "session/new":
+        sid_counter += 1
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": f"mock-cons-sid-{sid_counter}", "configOptions": []}})
+    elif method == "session/load":
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        blocks = params.get("prompt") or []
+        text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        if "SLOW_TURN_3000MS" in text:
+            time.sleep(2.5)
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"CONS-ACK: {text[:80]}"}
+                }
+            }
+        })
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#;
+    std::fs::write(&mock_script, script_code).unwrap();
+
+    let profiles_toml = format!(
+        r#"
+[[modules.session-supervisor.config.agent_profiles]]
+id = "mock-acp"
+name = "Mock ACP"
+command = "python3"
+args = ["-u", "{}"]
+default_permission_mode = "AUTO_IN_WORKSPACE"
+"#,
+        toml_path(&mock_script)
+    );
+
+    let adm = "adm-cons-e2e";
+    let cls = "cls-cons-e2e";
+    let (ctrl_h, ctrl_url) = start_control(&ctrl_root, Some(adm), Some(cls)).await;
+    let client = no_proxy_client();
+
+    // ------------------------------------------------------------------
+    // Scenario A: Post-commit agent /items/execute RPC 500 error MUST NOT
+    // leave ACP_TURN draft pending or roll back DISPATCHED state.
+    // ------------------------------------------------------------------
+    let mock_reports: Arc<StdMutex<Vec<HostedWorkspaceReport>>> =
+        Arc::new(StdMutex::new(Vec::new()));
+    let reports_prefetch = Arc::clone(&mock_reports);
+    let reports_activate = Arc::clone(&mock_reports);
+    let reports_sync = Arc::clone(&mock_reports);
+
+    let mock_router = Router::new()
+        .route(
+            "/agent/v1/workspaces/prefetch",
+            post(move |Json(req): Json<PrefetchWorkspaceRequest>| {
+                let _ = &reports_prefetch;
+                async move {
+                    Json(PrefetchWorkspaceResponse {
+                        workspace_id: req.workspace_id,
+                        fetched_sha: req.target_sha,
+                        duration_ms: 1,
+                        selected_data_root: None,
+                        fetched_data_sha: None,
+                    })
+                }
+            }),
+        )
+        .route(
+            "/agent/v1/workspaces/activate",
+            post(move |Json(req): Json<ActivateWorkspaceRequest>| {
+                let state = Arc::clone(&reports_activate);
+                async move {
+                    let sha = req.checkout_sha.unwrap_or_else(|| "0".repeat(40));
+                    let rev = req.expected_context_revision.unwrap_or(1);
+                    let digest = req
+                        .expected_context_digest
+                        .unwrap_or_else(|| "0".repeat(64));
+                    let branch = req.source_branch.unwrap_or_else(|| "main".into());
+                    let mut guard = state.lock().unwrap();
+                    guard.retain(|w| w.workspace_id != req.workspace_id);
+                    guard.push(HostedWorkspaceReport {
+                        workspace_id: req.workspace_id.clone(),
+                        epoch: req.new_epoch,
+                        instance_token: req.instance_token.clone(),
+                        status: WorkspaceStatus::Idle,
+                        active_item_id: None,
+                        local_context_revision: rev,
+                        local_head_sha: Some(sha.clone()),
+                        has_active_execution: false,
+                        synced_commit_sha: Some(sha.clone()),
+                        ..Default::default()
+                    });
+                    Json(ActivateWorkspaceResponse {
+                        workspace_id: req.workspace_id,
+                        epoch: req.new_epoch,
+                        git_branch: branch,
+                        checked_out_sha: sha,
+                        context_digest_sha256: digest,
+                        context_revision: rev,
+                        status: WorkspaceStatus::Idle,
+                        pid: None,
+                        active_data_dir: None,
+                        data_repo_branch: None,
+                        checked_out_data_sha: None,
+                        data_repo_dirty_count: 0,
+                        data_disk_used_mb: 0,
+                    })
+                }
+            }),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/sync-files",
+            post(
+                move |AxumPath(ws_id): AxumPath<String>,
+                      Json(req): Json<SyncWorkspaceFilesRequest>| {
+                    let state = Arc::clone(&reports_sync);
+                    async move {
+                        let mut guard = state.lock().unwrap();
+                        if let Some(entry) = guard.iter_mut().find(|w| w.workspace_id == ws_id) {
+                            entry.local_head_sha = Some(req.target_commit_sha.clone());
+                            entry.synced_commit_sha = Some(req.target_commit_sha.clone());
+                            entry.local_context_revision = req.target_context_revision;
+                        }
+                        Json(SyncWorkspaceFilesResponse {
+                            workspace_id: ws_id,
+                            epoch: req.epoch,
+                            synced_commit_sha: req.target_commit_sha,
+                            context_digest_sha256: "0".repeat(64),
+                            conflict_paths: Vec::new(),
+                            conflicts: Vec::new(),
+                        })
+                    }
+                },
+            ),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/items/execute",
+            post(|| async move {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({
+                        "code": "INTERNAL",
+                        "message": "simulated post-commit agent execute RPC failure"
+                    })),
+                )
+            }),
+        );
+
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_server_h = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    client
+        .post(format!("{ctrl_url}/internal/v1/nodes"))
+        .header("X-TaskFlow-Cluster-Token", cls)
+        .json(&CreateNodeRequest {
+            node_id: Some("node-mock-rpc".into()),
+            name: "node-mock-rpc".into(),
+            endpoint: format!("http://{mock_addr}"),
+            zone: "AZ-Mock".into(),
+            capability_tags: vec!["acp:mock-acp".into(), "acp:agy".into()],
+            max_slots: 4,
+            disk_total_mb: 10240,
+            disk_used_mb: 100,
+            host_info: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let mock_hb_stop = Arc::new(AtomicBool::new(false));
+    let hb_stop_flag = Arc::clone(&mock_hb_stop);
+    let hb_reports = Arc::clone(&mock_reports);
+    let hb_client = client.clone();
+    let hb_ctrl_url = ctrl_url.clone();
+    let mock_hb_h = tokio::spawn(async move {
+        let mut seq = 1i64;
+        while !hb_stop_flag.load(Ordering::Relaxed) {
+            let snapshot = hb_reports.lock().unwrap().clone();
+            let _ = hb_client
+                .post(format!(
+                    "{hb_ctrl_url}/internal/v1/nodes/node-mock-rpc/heartbeat"
+                ))
+                .header("X-TaskFlow-Cluster-Token", cls)
+                .json(&NodeHeartbeatRequest {
+                    report_seq: seq,
+                    cpu_usage_pct: 5.0,
+                    mem_usage_pct: 10.0,
+                    disk_total_mb: 10240,
+                    disk_used_mb: 100,
+                    hosted_workspaces: snapshot,
+                    host_info: None,
+                })
+                .send()
+                .await;
+            seq += 1;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    wait_for_node(&client, &ctrl_url, adm, "node-mock-rpc").await;
+
+    let ws_mock: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: Some("ws-cons-mock".into()),
+            name: "Consistency Mock WS".into(),
+            owner_group: "platform".into(),
+            common_goal: "Verify ACP dispatch consistency under post-commit RPC failure".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some("ws-cons-mock".into()),
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ord_mock: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws_mock.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-mock-rpc".into()),
+            mode: MigrationMode::ColdTakeover,
+            operator: "e2e".into(),
+            reason: "bind mock rpc ws".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord_mock.order_id).await;
+
+    let d_mock_rpc: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "Scenario A: ACP dispatch survives agent execute 500".into(),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Todo),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let resp_a_raw = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/dispatch",
+            d_mock_rpc.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&DispatchDraftRequest {
+            workspace_id: ws_mock.workspace_id.clone(),
+            mode: DraftDispatchMode::AcpTurn,
+            existing_task_id: None,
+            task_name: None,
+            agent_profile: Some("mock-acp".into()),
+            session_target: Some("isolated".into()),
+            trigger_immediately: Some(true),
+            handover_attachments: Some(true),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp_a_raw.status(),
+        reqwest::StatusCode::OK,
+        "post-commit agent execute RPC failure must still commit DISPATCHED and return 200 with dispatch_warning"
+    );
+    let resp_a: DispatchDraftResponse = resp_a_raw.json().await.unwrap();
+    assert_eq!(resp_a.draft.status, DraftStatus::Dispatched);
+    assert!(resp_a.created_task_id.is_some());
+    assert!(resp_a.created_item_id.is_some());
+    assert!(
+        resp_a
+            .draft
+            .dispatched_session_key
+            .as_deref()
+            .is_some_and(|s| s.starts_with("draft-")),
+        "expected draft-* session key, got {:?}",
+        resp_a.draft.dispatched_session_key
+    );
+    assert!(
+        resp_a.dispatch_warning.is_some(),
+        "expected non-empty dispatch_warning after /items/execute 500"
+    );
+
+    let d_mock_persisted: DraftEntry = client
+        .get(format!("{ctrl_url}/api/v1/drafts/{}", d_mock_rpc.draft_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(d_mock_persisted.status, DraftStatus::Dispatched);
+
+    let cons_after_a: DraftDispatchConsistencyReport = client
+        .get(format!("{ctrl_url}/api/v1/drafts/consistency"))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cons_after_a.anomalies_found, 0);
+
+    mock_hb_stop.store(true, Ordering::Relaxed);
+    let _ = mock_hb_h.await;
+    mock_server_h.abort();
+
+    // ------------------------------------------------------------------
+    // Scenario B: Busy target preflight rejects ACP_TURN with 409 BEFORE
+    // Git handover or DB mutation (no orphan handover commit / TaskItem).
+    // ------------------------------------------------------------------
+    let (agent_h, _) = start_agent(
+        "node-cons-real",
+        &node_ws,
+        &node_scratch,
+        &ctrl_url,
+        Some(cls),
+        &profiles_toml,
+    )
+    .await;
+    wait_for_node(&client, &ctrl_url, adm, "node-cons-real").await;
+
+    let ws_real: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: Some("ws-cons-real".into()),
+            name: "Consistency Real WS".into(),
+            owner_group: "platform".into(),
+            common_goal: "Verify preflight rejection, runtime reconcile & startup recovery".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some("ws-cons-real".into()),
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ord_real: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws_real.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-cons-real".into()),
+            mode: MigrationMode::ColdTakeover,
+            operator: "e2e".into(),
+            reason: "bind real cons ws".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord_real.order_id).await;
+
+    let main_turn: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws_real.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "SLOW_TURN_3000MS occupy main session".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("mock-acp".into()),
+            permission_mode: None,
+            model: None,
+            thought_level: None,
+            target_node_id: None,
+            idempotency_key: Some("cons-slow-main-1".into()),
+            attachments: Vec::new(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let deadline_run = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut det_before_busy: WorkspaceDetailResponse;
+    loop {
+        det_before_busy = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}",
+                ws_real.workspace_id
+            ))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if det_before_busy
+            .items
+            .iter()
+            .any(|i| i.item_id == main_turn.item_id && i.status == TaskItemStatus::Running)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline_run,
+            "timed out waiting for main turn to enter RUNNING"
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+
+    let head_before_busy = det_before_busy.workspace.head_commit_sha.clone();
+    let items_before_busy = det_before_busy.items.len();
+
+    let d_busy: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "Scenario B: busy workspace ACP_TURN preflight rejection".into(),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Todo),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let resp_busy = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/dispatch",
+            d_busy.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&DispatchDraftRequest {
+            workspace_id: ws_real.workspace_id.clone(),
+            mode: DraftDispatchMode::AcpTurn,
+            existing_task_id: None,
+            task_name: None,
+            agent_profile: Some("mock-acp".into()),
+            session_target: Some("isolated".into()),
+            trigger_immediately: Some(true),
+            handover_attachments: Some(true),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp_busy.status(),
+        reqwest::StatusCode::CONFLICT,
+        "busy target preflight must reject ACP_TURN dispatch with 409 Conflict"
+    );
+
+    let d_busy_after: DraftEntry = client
+        .get(format!("{ctrl_url}/api/v1/drafts/{}", d_busy.draft_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            d_busy_after.status,
+            DraftStatus::Captured | DraftStatus::Triaged
+        ),
+        "expected undispatched pending status after 409 preflight rejection, got {:?}",
+        d_busy_after.status
+    );
+    assert!(d_busy_after.dispatched_item_id.is_none());
+    assert!(d_busy_after.dispatched_workspace_id.is_none());
+
+    let det_during_busy: WorkspaceDetailResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}",
+            ws_real.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        det_during_busy.workspace.head_commit_sha, head_before_busy,
+        "preflight rejection must prevent orphan Git handover commits"
+    );
+    assert_eq!(
+        det_during_busy.items.len(),
+        items_before_busy,
+        "preflight rejection must prevent orphan TaskItem creation"
+    );
+
+    let deadline_idle = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let det: WorkspaceDetailResponse = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}",
+                ws_real.workspace_id
+            ))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if det
+            .items
+            .iter()
+            .any(|i| i.item_id == main_turn.item_id && i.status == TaskItemStatus::SessionIdle)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline_idle,
+            "timed out waiting for main turn to finish"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    // ------------------------------------------------------------------
+    // Scenario C: Inject orphaned WorkTask + TaskItem while draft stays
+    // CAPTURED -> GET /consistency detects 1 (no mutate) -> POST /reconcile
+    // repairs draft to DISPATCHED.
+    // ------------------------------------------------------------------
+    let d_orphan_rt: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "Scenario C: runtime orphan consistency repair".into(),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Todo),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let db_url = format!("sqlite://{}", toml_path(&ctrl_root.join("control.db")));
+    let direct_repo = taskflow_storage::TaskFlowRepo::connect(&db_url)
+        .await
+        .unwrap();
+    let wt_orphan = direct_repo
+        .create_work_task(
+            &ws_real.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: None,
+                name: "Injected Orphan WT".into(),
+                goal_description: "consistency test".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({ "source_draft_id": d_orphan_rt.draft_id }),
+            },
+        )
+        .await
+        .unwrap();
+    let item_orphan = direct_repo
+        .create_task_item(
+            &ws_real.workspace_id,
+            &wt_orphan.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: None,
+                name: "Injected Orphan Item".into(),
+                depends_on: vec![],
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::StructuredIpc,
+                driver_config: Some(json!({
+                    "session_key": "draft-orphanrt",
+                    "session_mode": "SINGLE_TURN",
+                    "prompt": format!("【来自 L0 临时草案 {} 的正式分派】\nruntime test", d_orphan_rt.draft_id),
+                })),
+                exec_command: "echo orphan".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    direct_repo.close().await;
+
+    let audit_rt: DraftDispatchConsistencyReport = client
+        .get(format!("{ctrl_url}/api/v1/drafts/consistency"))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(audit_rt.anomalies_found, 1);
+    assert_eq!(audit_rt.anomalies_repaired, 0);
+    assert_eq!(audit_rt.anomalies[0].draft_id, d_orphan_rt.draft_id);
+    assert_eq!(audit_rt.anomalies[0].item_id, item_orphan.item_id);
+
+    let d_still_pending: DraftEntry = client
+        .get(format!("{ctrl_url}/api/v1/drafts/{}", d_orphan_rt.draft_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            d_still_pending.status,
+            DraftStatus::Captured | DraftStatus::Triaged
+        ),
+        "expected read-only consistency audit not to mutate pending draft status, got {:?}",
+        d_still_pending.status
+    );
+
+    let reconcile_rt: DraftDispatchConsistencyReport = client
+        .post(format!("{ctrl_url}/api/v1/drafts/consistency/reconcile"))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reconcile_rt.anomalies_found, 1);
+    assert_eq!(reconcile_rt.anomalies_repaired, 1);
+    assert!(reconcile_rt.anomalies[0].repaired);
+
+    let d_repaired_rt: DraftEntry = client
+        .get(format!("{ctrl_url}/api/v1/drafts/{}", d_orphan_rt.draft_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(d_repaired_rt.status, DraftStatus::Dispatched);
+    assert_eq!(
+        d_repaired_rt.dispatched_item_id.as_deref(),
+        Some(item_orphan.item_id.as_str())
+    );
+    assert_eq!(
+        d_repaired_rt.dispatched_task_id.as_deref(),
+        Some(wt_orphan.task_id.as_str())
+    );
+
+    // ------------------------------------------------------------------
+    // Scenario D: Control restart automatically reconciles orphaned
+    // AcpTurn item on startup via ControlHttpModule::activate_ingress.
+    // ------------------------------------------------------------------
+    let d_startup_acp: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "Scenario D: startup ACP orphan self-healing".into(),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Todo),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    shutdown_app(agent_h).await;
+    shutdown_app(ctrl_h).await;
+
+    let direct_repo2 = taskflow_storage::TaskFlowRepo::connect(&db_url)
+        .await
+        .unwrap();
+    let (acp_task, acp_item, _) = direct_repo2
+        .ensure_session_turn_item_with_options(
+            &ws_real.workspace_id,
+            "draft-startupacp",
+            "mock-acp",
+            AcpPermissionMode::AutoInWorkspace,
+            &format!(
+                "【来自 L0 临时草案 {} 的正式分派】\nstartup consistency test",
+                d_startup_acp.draft_id
+            ),
+            None,
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+    direct_repo2.close().await;
+
+    let (ctrl_h2, ctrl_url2) = start_control(&ctrl_root, Some(adm), Some(cls)).await;
+    let d_healed_startup: DraftEntry = client
+        .get(format!(
+            "{ctrl_url2}/api/v1/drafts/{}",
+            d_startup_acp.draft_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(d_healed_startup.status, DraftStatus::Dispatched);
+    assert_eq!(
+        d_healed_startup.dispatched_mode,
+        Some(DraftDispatchMode::AcpTurn)
+    );
+    assert_eq!(
+        d_healed_startup.dispatched_task_id.as_deref(),
+        Some(acp_task.task_id.as_str())
+    );
+    assert_eq!(
+        d_healed_startup.dispatched_item_id.as_deref(),
+        Some(acp_item.item_id.as_str())
+    );
+    assert_eq!(
+        d_healed_startup.dispatched_session_key.as_deref(),
+        Some("draft-startupacp")
+    );
+
+    let cons_after_startup: DraftDispatchConsistencyReport = client
+        .get(format!("{ctrl_url2}/api/v1/drafts/consistency"))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cons_after_startup.anomalies_found, 0);
+
+    shutdown_app(ctrl_h2).await;
+}

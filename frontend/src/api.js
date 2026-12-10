@@ -924,4 +924,15 @@ export class TaskFlowApiClient {
       method: 'DELETE',
     });
   }
+
+  getDraftConsistency() {
+    return this._request('/drafts/consistency');
+  }
+
+  reconcileDraftConsistency() {
+    return this._request('/drafts/consistency/reconcile', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }
 }

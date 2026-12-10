@@ -462,6 +462,11 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn map_err(e: FrameworkError) -> TaskFlowError {
+    if matches!(e, FrameworkError::CanceledBeforeStart(_)) {
+        return TaskFlowError::Conflict(format!(
+            "workspace is busy with another operation; please retry shortly ({e})"
+        ));
+    }
     if matches!(e, FrameworkError::Indeterminate(_)) {
         return TaskFlowError::Internal(format!(
             "agent hub timeout ({e}): operation may still be running in background; check git/network speed or retry shortly"
@@ -675,7 +680,7 @@ async fn post_execute_item(
         )
         .map_err(map_err)?;
     let reply = handle
-        .wait(Duration::from_secs(15))
+        .wait(Duration::from_secs(30))
         .await
         .map_err(map_err)?;
     Ok(Json(decode_reply(reply)?))
@@ -698,7 +703,7 @@ async fn get_runtime(
                 tail_lines: q.tail_lines.clamp(1, 2000),
             },
             MessageOptions {
-                lane_key: Some(ws_id),
+                lane_key: Some(format!("read:{ws_id}")),
                 ..Default::default()
             },
         )
@@ -742,7 +747,7 @@ async fn get_stream(
                 since_seq,
             },
             MessageOptions {
-                lane_key: Some(ws_id),
+                lane_key: Some(format!("read:{ws_id}")),
                 ..Default::default()
             },
         )
@@ -834,12 +839,13 @@ async fn post_input(
         WorkspaceInputPayload::CloseSession { .. }
             | WorkspaceInputPayload::CompleteSessionTurn { .. }
     );
+    let is_send_turn = matches!(cmd.payload, WorkspaceInputPayload::SendTurn { .. });
     let lane_key = if is_lifecycle_close {
         format!("input-lifecycle:{ws_id}")
     } else {
         ws_id.clone()
     };
-    let wait_timeout = if is_lifecycle_close {
+    let wait_timeout = if is_lifecycle_close || is_send_turn {
         Duration::from_secs(30)
     } else {
         Duration::from_secs(15)
@@ -1171,7 +1177,7 @@ async fn post_sync_workspace_files(
             Destination::Component(ComponentRef::module("session-supervisor")),
             WorkspaceSyncFilesMsg(req),
             MessageOptions {
-                lane_key: Some(ws_id),
+                lane_key: Some(format!("sync:{ws_id}")),
                 ..Default::default()
             },
         )
@@ -1200,7 +1206,7 @@ async fn post_sync_workspace_resources(
             Destination::Component(ComponentRef::module("session-supervisor")),
             WorkspaceSyncResourcesMsg(req),
             MessageOptions {
-                lane_key: Some(ws_id),
+                lane_key: Some(format!("sync:{ws_id}")),
                 ..Default::default()
             },
         )
@@ -1229,7 +1235,7 @@ async fn post_push_data_repo(
             Destination::Component(ComponentRef::module("session-supervisor")),
             WorkspacePushDataRepoMsg(req),
             MessageOptions {
-                lane_key: Some(ws_id),
+                lane_key: Some(format!("data-repo:{ws_id}")),
                 ..Default::default()
             },
         )
@@ -1258,7 +1264,7 @@ async fn post_refresh_data_repo(
             Destination::Component(ComponentRef::module("session-supervisor")),
             WorkspaceRefreshDataRepoMsg(req),
             MessageOptions {
-                lane_key: Some(ws_id),
+                lane_key: Some(format!("data-repo:{ws_id}")),
                 ..Default::default()
             },
         )
@@ -1287,13 +1293,13 @@ async fn post_sync_data_repo_config(
             Destination::Component(ComponentRef::module("session-supervisor")),
             WorkspaceSyncDataRepoConfigMsg(req),
             MessageOptions {
-                lane_key: Some(ws_id),
+                lane_key: Some(format!("data-repo:{ws_id}")),
                 ..Default::default()
             },
         )
         .map_err(map_err)?;
     let reply = handle
-        .wait(Duration::from_secs(15))
+        .wait(Duration::from_secs(30))
         .await
         .map_err(map_err)?;
     Ok(Json(decode_reply(reply)?))
@@ -1483,4 +1489,23 @@ async fn get_workspace_file_download(
         .header(header::CACHE_CONTROL, "no-store")
         .body(Body::from_stream(stream))
         .map_err(|e| TaskFlowError::Internal(format!("build download response failed: {e}")).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::map_err;
+    use modorch::FrameworkError;
+    use taskflow_proto::TaskFlowError;
+
+    #[test]
+    fn map_err_converts_canceled_before_start_to_conflict() {
+        let mapped = map_err(FrameworkError::CanceledBeforeStart(861));
+        assert!(matches!(mapped, TaskFlowError::Conflict(_)));
+        assert_eq!(mapped.http_status(), 409);
+        assert!(mapped.to_string().contains("861"));
+
+        let indet = map_err(FrameworkError::Indeterminate(862));
+        assert!(matches!(indet, TaskFlowError::Internal(_)));
+        assert_eq!(indet.http_status(), 500);
+    }
 }

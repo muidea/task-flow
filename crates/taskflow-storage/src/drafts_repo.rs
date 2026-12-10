@@ -2,19 +2,23 @@ use crate::repo::{TaskFlowRepo, db_err, now_utc_str};
 use chrono::Utc;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{FromRow, QueryBuilder, Sqlite, SqliteConnection};
 use std::collections::{HashMap, HashSet};
 use taskflow_proto::{
-    AttachmentHandoverStatus, CreateDraftIngestTokenRequest, CreateDraftIngestTokenResponse,
-    DraftAttachment, DraftCleanupPreviewResponse, DraftCleanupRequest, DraftCleanupResponse,
-    DraftCleanupSample, DraftCleanupSettings, DraftCleanupStatusBreakdown, DraftDispatchAudit,
-    DraftDispatchMode, DraftDomain, DraftEntry, DraftExecutionSnapshot, DraftIngestTokenSummary,
-    DraftKind, DraftListCounts, DraftListQuery, DraftListResponse, DraftMatchCandidate,
-    DraftSource, DraftStatus, DraftTriageMode, DraftTriageSettings, DraftTriageStatus,
-    MergeDraftsRequest, PatchDraftIngestTokenRequest, PatchDraftRequest, SubsessionReclaimStatus,
-    TaskFlowError, TaskFlowResult, TaskItemStatus, TaskPriority, TaskStatus,
-    UpdateDraftCleanupSettingsRequest, UpdateDraftTriageSettingsRequest, WorkspaceStatus,
+    AcpDriverConfig, AcpPermissionMode, AttachmentHandoverStatus, CreateDraftIngestTokenRequest,
+    CreateDraftIngestTokenResponse, CreateTaskItemRequest, CreateWorkTaskRequest, DraftAttachment,
+    DraftCleanupPreviewResponse, DraftCleanupRequest, DraftCleanupResponse, DraftCleanupSample,
+    DraftCleanupSettings, DraftCleanupStatusBreakdown, DraftDispatchAudit,
+    DraftDispatchConsistencyReport, DraftDispatchMode, DraftDomain, DraftEntry,
+    DraftExecutionSnapshot, DraftIngestTokenSummary, DraftKind, DraftListCounts, DraftListQuery,
+    DraftListResponse, DraftMatchCandidate, DraftSource, DraftStatus, DraftTriageMode,
+    DraftTriageSettings, DraftTriageStatus, MergeDraftsRequest, OrphanedDraftDispatchAnomaly,
+    PatchDraftIngestTokenRequest, PatchDraftRequest, PatchTaskItemRequest, SessionMode,
+    SubsessionReclaimStatus, TaskFlowError, TaskFlowResult, TaskItem, TaskItemAction,
+    TaskItemStatus, TaskPriority, TaskStatus, TurnAttachmentRef, UpdateDraftCleanupSettingsRequest,
+    UpdateDraftTriageSettingsRequest, WorkTask, Workspace, WorkspaceStatus,
     is_ephemeral_draft_session_key,
 };
 use uuid::Uuid;
@@ -91,6 +95,76 @@ pub struct DraftDispatchRecord {
     pub session_key: Option<String>,
     pub commit_sha: Option<String>,
     pub attachment_updates: Vec<AttachmentHandoverUpdate>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AtomicWorkTaskDraftDispatch {
+    pub draft_id: String,
+    pub dispatched_mode: DraftDispatchMode,
+    pub workspace_id: String,
+    pub existing_task_id: Option<String>,
+    pub create_task_req: Option<CreateWorkTaskRequest>,
+    pub create_item_req: CreateTaskItemRequest,
+    pub session_key: Option<String>,
+    pub commit_sha: Option<String>,
+    pub attachment_updates: Vec<AttachmentHandoverUpdate>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AtomicDraftDispatchResult {
+    pub draft: DraftEntry,
+    pub workspace: Workspace,
+    pub task: WorkTask,
+    pub item: TaskItem,
+    pub cleanup_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AtomicAcpTurnDraftDispatch {
+    pub draft_id: String,
+    pub workspace_id: String,
+    pub session_key: String,
+    pub agent_profile: String,
+    pub permission_mode: AcpPermissionMode,
+    pub prompt: String,
+    pub model: Option<String>,
+    pub thought_level: Option<String>,
+    pub attachments: Vec<TurnAttachmentRef>,
+    pub main_system_context: Option<String>,
+    pub commit_sha: Option<String>,
+    pub attachment_updates: Vec<AttachmentHandoverUpdate>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AtomicAcpTurnDispatchResult {
+    pub draft: DraftEntry,
+    pub workspace: Workspace,
+    pub task: WorkTask,
+    pub item: TaskItem,
+    pub reused_idle: bool,
+    pub needs_start_or_resume: bool,
+    pub cleanup_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AtomicDraftFollowupInput {
+    pub draft_id: String,
+    pub expected_item_id: Option<String>,
+    pub workspace_id: String,
+    pub existing_task_id: Option<String>,
+    pub create_task_req: Option<CreateWorkTaskRequest>,
+    pub create_item_req: CreateTaskItemRequest,
+    pub session_key: String,
+    pub review_status: Option<String>,
+    pub review_note: Option<String>,
+    pub supersede_failed_item_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AtomicDraftFollowupResult {
+    pub draft: DraftEntry,
+    pub task_id: String,
+    pub item: TaskItem,
 }
 
 #[derive(Debug, Clone)]
@@ -2906,140 +2980,306 @@ impl TaskFlowRepo {
         input: DraftDispatchRecord,
     ) -> TaskFlowResult<(DraftEntry, Vec<String>)> {
         let mut tx = self.begin_write().await?;
-        let row: Option<(String,)> =
-            sqlx::query_as("SELECT status FROM draft_entries WHERE draft_id = ?")
-                .bind(&input.draft_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db_err)?;
-        let Some((status_raw,)) = row else {
-            return Err(TaskFlowError::NotFound(format!(
-                "draft '{}' not found",
-                input.draft_id
-            )));
-        };
-        let status = DraftStatus::parse(&status_raw).ok_or_else(|| {
-            TaskFlowError::Internal(format!(
-                "invalid draft status '{}' on '{}'",
-                status_raw, input.draft_id
-            ))
-        })?;
-        if matches!(
-            status,
-            DraftStatus::Dispatched | DraftStatus::Merged | DraftStatus::Completed
-        ) {
+        let res = apply_mark_draft_dispatched_tx(&mut tx, input).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(res)
+    }
+
+    /// Atomically create the target `WorkTask` (if not appending) + `TaskItem`, mark the draft
+    /// `DISPATCHED`, update attachment handover rows, and recompute workspace rollups in a single
+    /// SQLite write transaction.
+    pub async fn dispatch_draft_work_task_atomic(
+        &self,
+        input: AtomicWorkTaskDraftDispatch,
+    ) -> TaskFlowResult<AtomicDraftDispatchResult> {
+        let mut tx = self.begin_write().await?;
+        ensure_draft_dispatchable_tx(&mut tx, &input.draft_id).await?;
+
+        let ws_before = Self::get_workspace_tx(&mut tx, &input.workspace_id).await?;
+        if ws_before.status == WorkspaceStatus::Migrating {
             return Err(TaskFlowError::Conflict(format!(
-                "draft '{}' is already {}",
-                input.draft_id,
-                status.as_str()
+                "workspace '{}' is currently migrating; dispatch rejected",
+                ws_before.workspace_id
             )));
         }
 
-        let now = now_utc_str();
-        let initial_reclaim_status = input
-            .session_key
+        let task = if let Some(ref existing_tid) = input
+            .existing_task_id
             .as_deref()
-            .filter(|sk| is_ephemeral_draft_session_key(sk))
-            .map(|_| SubsessionReclaimStatus::Active.as_str().to_string());
-        let upd_res = sqlx::query(
-            r#"
-            UPDATE draft_entries
-            SET status = 'DISPATCHED',
-                dispatched_mode = ?,
-                dispatched_workspace_id = ?,
-                dispatched_task_id = ?,
-                dispatched_item_id = ?,
-                dispatched_session_key = ?,
-                dispatched_commit_sha = ?,
-                dispatched_at = ?,
-                completed_at = NULL,
-                completed_by = NULL,
-                resolution_summary = NULL,
-                followup_count = 0,
-                last_review_status = NULL,
-                last_review_note = NULL,
-                last_reviewed_at = NULL,
-                subsession_reclaim_status = ?,
-                subsession_reclaimed_at = NULL,
-                subsession_destroyed_at = NULL,
-                main_review_item_id = NULL,
-                main_review_summary = NULL,
-                updated_at = ?
-            WHERE draft_id = ? AND status NOT IN ('DISPATCHED', 'MERGED', 'COMPLETED')
-            "#,
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let wt = Self::get_work_task_tx(&mut tx, existing_tid).await?;
+            if wt.workspace_id != ws_before.workspace_id {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "existing_task_id '{existing_tid}' does not belong to workspace '{}'",
+                    ws_before.workspace_id
+                )));
+            }
+            wt
+        } else {
+            let task_req = input.create_task_req.ok_or_else(|| {
+                TaskFlowError::Internal(
+                    "create_task_req is required when existing_task_id is omitted".into(),
+                )
+            })?;
+            self.create_work_task_tx(&mut tx, &input.workspace_id, task_req)
+                .await?
+        };
+
+        let created_item = self
+            .create_task_item_tx(
+                &mut tx,
+                &input.workspace_id,
+                &task.task_id,
+                input.create_item_req,
+            )
+            .await?;
+
+        let (_, cleanup_paths) = apply_mark_draft_dispatched_tx(
+            &mut tx,
+            DraftDispatchRecord {
+                draft_id: input.draft_id.clone(),
+                dispatched_mode: input.dispatched_mode,
+                workspace_id: input.workspace_id.clone(),
+                task_id: Some(task.task_id.clone()),
+                item_id: Some(created_item.item_id.clone()),
+                session_key: input.session_key,
+                commit_sha: input.commit_sha,
+                attachment_updates: input.attachment_updates,
+            },
         )
-        .bind(input.dispatched_mode.as_str())
-        .bind(&input.workspace_id)
-        .bind(&input.task_id)
-        .bind(&input.item_id)
-        .bind(&input.session_key)
-        .bind(&input.commit_sha)
-        .bind(&now)
-        .bind(&initial_reclaim_status)
-        .bind(&now)
-        .bind(&input.draft_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        if upd_res.rows_affected() != 1 {
-            return Err(TaskFlowError::Conflict(format!(
-                "draft '{}' status changed concurrently during dispatch",
-                input.draft_id
-            )));
-        }
+        .await?;
 
-        let mut cleanup_paths = Vec::new();
-        for upd in input.attachment_updates {
-            let row: Option<(Option<String>,)> = sqlx::query_as(
-                "SELECT storage_rel_path FROM draft_attachments WHERE draft_id = ? AND attachment_id = ?",
-            )
-            .bind(&input.draft_id)
-            .bind(&upd.attachment_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db_err)?;
-            let Some((maybe_rel,)) = row else {
-                return Err(TaskFlowError::NotFound(format!(
-                    "attachment '{}' missing on draft '{}' during handover",
-                    upd.attachment_id, input.draft_id
-                )));
-            };
-            let clear_local = upd.handover_status == AttachmentHandoverStatus::HandedOver;
-            if clear_local && let Some(rel) = maybe_rel {
-                cleanup_paths.push(rel);
-            }
-            let att_res = sqlx::query(
-                r#"
-                UPDATE draft_attachments
-                SET handover_status = ?,
-                    handover_workspace_id = ?,
-                    handover_rel_path = ?,
-                    handover_commit_sha = ?,
-                    storage_rel_path = CASE WHEN ? THEN NULL ELSE storage_rel_path END
-                WHERE draft_id = ? AND attachment_id = ?
-                "#,
-            )
-            .bind(upd.handover_status.as_str())
-            .bind(&upd.handover_workspace_id)
-            .bind(&upd.handover_rel_path)
-            .bind(&upd.handover_commit_sha)
-            .bind(clear_local)
-            .bind(&input.draft_id)
-            .bind(&upd.attachment_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-            if att_res.rows_affected() != 1 {
-                return Err(TaskFlowError::NotFound(format!(
-                    "attachment '{}' on draft '{}' missing during handover update",
-                    upd.attachment_id, input.draft_id
-                )));
-            }
-        }
+        self.recompute_rollup_tx(&mut tx, &input.workspace_id)
+            .await?;
 
+        let workspace = Self::get_workspace_tx(&mut tx, &input.workspace_id).await?;
+        let task = Self::get_work_task_tx(&mut tx, &task.task_id).await?;
+        let item = Self::get_item_tx(&mut tx, &created_item.item_id).await?;
         let draft = get_draft_conn(&mut tx, &input.draft_id).await?;
         tx.commit().await.map_err(db_err)?;
-        Ok((draft, cleanup_paths))
+
+        Ok(AtomicDraftDispatchResult {
+            draft,
+            workspace,
+            task,
+            item,
+            cleanup_paths,
+        })
+    }
+
+    /// Atomically prepare/reuse the ACP session `TaskItem`, apply driver config & `system_context`
+    /// patches, mark the draft `DISPATCHED`, update attachment handover rows, and recompute rollups
+    /// in a single SQLite write transaction BEFORE any remote Agent RPC runs.
+    pub async fn dispatch_draft_acp_turn_atomic(
+        &self,
+        input: AtomicAcpTurnDraftDispatch,
+    ) -> TaskFlowResult<AtomicAcpTurnDispatchResult> {
+        let mut tx = self.begin_write().await?;
+        ensure_draft_dispatchable_tx(&mut tx, &input.draft_id).await?;
+
+        let ws_before = Self::get_workspace_tx(&mut tx, &input.workspace_id).await?;
+        if ws_before.status == WorkspaceStatus::Migrating {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace '{}' is currently migrating; dispatch rejected",
+                ws_before.workspace_id
+            )));
+        }
+
+        let (ws_after_ensure, task, mut item, reused_idle) = self
+            .ensure_session_turn_item_tx(
+                &mut tx,
+                &input.workspace_id,
+                &input.session_key,
+                &input.agent_profile,
+                input.permission_mode,
+                &input.prompt,
+                input.model.as_deref(),
+                input.thought_level.as_deref(),
+                &input.attachments,
+            )
+            .await?;
+
+        let needs_start_or_resume = ws_after_ensure.status == WorkspaceStatus::Unbound
+            || ws_after_ensure.assigned_node_id.is_none()
+            || matches!(
+                ws_after_ensure.status,
+                WorkspaceStatus::Paused | WorkspaceStatus::Blocked
+            );
+
+        let prompt_trimmed = input.prompt.trim().to_string();
+        if reused_idle {
+            let mut cfg = item.acp_driver_config().unwrap_or_default();
+            cfg.agent_profile = input.agent_profile.clone();
+            cfg.session_key = Some(input.session_key.clone());
+            cfg.permission_mode = input.permission_mode;
+            cfg.prompt = prompt_trimmed.clone();
+            cfg.attachments = input.attachments.clone();
+            cfg.system_context = input.main_system_context.clone();
+            if let Some(ref m) = input.model {
+                cfg.model = Some(m.clone());
+                if m.to_ascii_lowercase().contains("orchestrator") && input.thought_level.is_none()
+                {
+                    cfg.thought_level = None;
+                }
+            }
+            if let Some(ref tl) = input.thought_level {
+                cfg.thought_level = Some(tl.clone());
+            }
+            item = self
+                .patch_task_item_tx(
+                    &mut tx,
+                    &item.item_id,
+                    PatchTaskItemRequest {
+                        driver_config: serde_json::to_value(&cfg).ok(),
+                        exec_command: Some(prompt_trimmed),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            if needs_start_or_resume && item.status == TaskItemStatus::SessionIdle {
+                let _ = self
+                    .apply_task_item_action_tx(&mut tx, &item.item_id, TaskItemAction::Pause, None)
+                    .await;
+                if let Ok(resumed) = self
+                    .apply_task_item_action_tx(&mut tx, &item.item_id, TaskItemAction::Resume, None)
+                    .await
+                {
+                    item = resumed;
+                }
+            }
+        } else if let Some(ref sys_ctx) = input.main_system_context {
+            let mut cfg = item.acp_driver_config().unwrap_or_default();
+            cfg.system_context = Some(sys_ctx.clone());
+            item = self
+                .patch_task_item_tx(
+                    &mut tx,
+                    &item.item_id,
+                    PatchTaskItemRequest {
+                        driver_config: serde_json::to_value(&cfg).ok(),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+        }
+
+        let (_, cleanup_paths) = apply_mark_draft_dispatched_tx(
+            &mut tx,
+            DraftDispatchRecord {
+                draft_id: input.draft_id.clone(),
+                dispatched_mode: DraftDispatchMode::AcpTurn,
+                workspace_id: input.workspace_id.clone(),
+                task_id: Some(task.task_id.clone()),
+                item_id: Some(item.item_id.clone()),
+                session_key: Some(input.session_key.clone()),
+                commit_sha: input.commit_sha,
+                attachment_updates: input.attachment_updates,
+            },
+        )
+        .await?;
+
+        self.recompute_rollup_tx(&mut tx, &input.workspace_id)
+            .await?;
+
+        let workspace = Self::get_workspace_tx(&mut tx, &input.workspace_id).await?;
+        let task = Self::get_work_task_tx(&mut tx, &task.task_id).await?;
+        let item = Self::get_item_tx(&mut tx, &item.item_id).await?;
+        let draft = get_draft_conn(&mut tx, &input.draft_id).await?;
+        tx.commit().await.map_err(db_err)?;
+
+        Ok(AtomicAcpTurnDispatchResult {
+            draft,
+            workspace,
+            task,
+            item,
+            reused_idle,
+            needs_start_or_resume,
+            cleanup_paths,
+        })
+    }
+
+    /// Atomically create a follow-up `TaskItem` (and optional `WorkTask`), switch the draft's
+    /// linked item with optimistic CAS, optionally skip a superseded `FAILED` item, and recompute
+    /// workspace rollups in a single SQLite write transaction.
+    pub async fn create_draft_followup_atomic(
+        &self,
+        input: AtomicDraftFollowupInput,
+    ) -> TaskFlowResult<AtomicDraftFollowupResult> {
+        let mut tx = self.begin_write().await?;
+
+        let task_id = if let Some(tid) = input
+            .existing_task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Ok(wt) = Self::get_work_task_tx(&mut tx, tid).await
+            && wt.workspace_id == input.workspace_id
+        {
+            wt.task_id
+        } else {
+            let task_req = input.create_task_req.ok_or_else(|| {
+                TaskFlowError::Internal(
+                    "create_task_req is required when existing_task_id is missing".into(),
+                )
+            })?;
+            self.create_work_task_tx(&mut tx, &input.workspace_id, task_req)
+                .await?
+                .task_id
+        };
+
+        let created_item = self
+            .create_task_item_tx(
+                &mut tx,
+                &input.workspace_id,
+                &task_id,
+                input.create_item_req,
+            )
+            .await?;
+
+        record_draft_followup_tx(
+            &mut tx,
+            &input.draft_id,
+            input.expected_item_id.as_deref(),
+            &task_id,
+            &created_item.item_id,
+            &input.session_key,
+            input.review_status.as_deref(),
+            input.review_note.as_deref(),
+        )
+        .await?;
+
+        if let Some(ref prev_id) = input.supersede_failed_item_id
+            && let Ok(pi) = Self::get_item_tx(&mut tx, prev_id).await
+            && pi.status == TaskItemStatus::Failed
+            && let Err(err) = self
+                .apply_task_item_action_tx(
+                    &mut tx,
+                    prev_id,
+                    TaskItemAction::Skip,
+                    Some("superseded by draft follow-up"),
+                )
+                .await
+        {
+            tracing::warn!(
+                draft_id = %input.draft_id,
+                superseded_item_id = %prev_id,
+                error = %err,
+                "failed to auto-skip superseded FAILED item during atomic draft follow-up"
+            );
+        }
+
+        self.recompute_rollup_tx(&mut tx, &input.workspace_id)
+            .await?;
+        let item = Self::get_item_tx(&mut tx, &created_item.item_id).await?;
+        let draft = get_draft_conn(&mut tx, &input.draft_id).await?;
+        tx.commit().await.map_err(db_err)?;
+
+        Ok(AtomicDraftFollowupResult {
+            draft,
+            task_id,
+            item,
+        })
     }
 
     pub async fn update_draft_dispatched_session_key(
@@ -3182,89 +3422,17 @@ impl TaskFlowRepo {
         review_note: Option<&str>,
     ) -> TaskFlowResult<DraftEntry> {
         let mut tx = self.begin_write().await?;
-        let now = now_utc_str();
-        let clean_note = review_note
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| truncate_chars(s, 1000));
-        let clean_status = review_status.map(str::trim).filter(|s| !s.is_empty());
-        let expected = expected_item_id.map(str::trim).filter(|s| !s.is_empty());
-        let initial_reclaim_status = is_ephemeral_draft_session_key(new_session_key)
-            .then(|| SubsessionReclaimStatus::Active.as_str().to_string());
-
-        let res = if let Some(status_val) = clean_status {
-            sqlx::query(
-                r#"
-                UPDATE draft_entries
-                SET dispatched_task_id = ?,
-                    dispatched_item_id = ?,
-                    dispatched_session_key = ?,
-                    followup_count = followup_count + 1,
-                    last_review_status = ?,
-                    last_review_note = ?,
-                    last_reviewed_at = ?,
-                    subsession_reclaim_status = ?,
-                    subsession_reclaimed_at = NULL,
-                    subsession_destroyed_at = NULL,
-                    main_review_item_id = NULL,
-                    main_review_summary = NULL,
-                    updated_at = ?
-                WHERE draft_id = ?
-                  AND status = 'DISPATCHED'
-                  AND (? IS NULL OR dispatched_item_id = ?)
-                "#,
-            )
-            .bind(task_id)
-            .bind(new_item_id)
-            .bind(new_session_key)
-            .bind(status_val)
-            .bind(&clean_note)
-            .bind(&now)
-            .bind(&initial_reclaim_status)
-            .bind(&now)
-            .bind(draft_id)
-            .bind(expected)
-            .bind(expected)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?
-        } else {
-            sqlx::query(
-                r#"
-                UPDATE draft_entries
-                SET dispatched_task_id = ?,
-                    dispatched_item_id = ?,
-                    dispatched_session_key = ?,
-                    followup_count = followup_count + 1,
-                    subsession_reclaim_status = ?,
-                    subsession_reclaimed_at = NULL,
-                    subsession_destroyed_at = NULL,
-                    main_review_item_id = NULL,
-                    main_review_summary = NULL,
-                    updated_at = ?
-                WHERE draft_id = ?
-                  AND status = 'DISPATCHED'
-                  AND (? IS NULL OR dispatched_item_id = ?)
-                "#,
-            )
-            .bind(task_id)
-            .bind(new_item_id)
-            .bind(new_session_key)
-            .bind(&initial_reclaim_status)
-            .bind(&now)
-            .bind(draft_id)
-            .bind(expected)
-            .bind(expected)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?
-        };
-        if res.rows_affected() == 0 {
-            return Err(TaskFlowError::Conflict(format!(
-                "draft '{draft_id}' changed status or linked item concurrently during follow-up"
-            )));
-        }
-        let updated = get_draft_conn(&mut tx, draft_id).await?;
+        let updated = record_draft_followup_tx(
+            &mut tx,
+            draft_id,
+            expected_item_id,
+            task_id,
+            new_item_id,
+            new_session_key,
+            review_status,
+            review_note,
+        )
+        .await?;
         tx.commit().await.map_err(db_err)?;
         Ok(updated)
     }
@@ -4558,6 +4726,600 @@ impl TaskFlowRepo {
         .map_err(db_err)?;
         Ok(rows.into_iter().map(|(w,)| w).collect())
     }
+
+    /// Scan for orphaned draft dispatches where a draft remains in `CAPTURED` or `TRIAGED` with
+    /// `dispatched_item_id IS NULL` even though a workspace `WorkTask` / `TaskItem` has already
+    /// been created (and possibly spawned/executed) for that draft.
+    ///
+    /// When `repair` is `true`, safely advances verified orphaned drafts into `DISPATCHED` in an
+    /// atomic write transaction and marks any already-completed ephemeral `draft-*` sub-session
+    /// items as `PENDING_MAIN_RECLAIM`.
+    pub async fn audit_and_reconcile_orphaned_draft_dispatches(
+        &self,
+        repair: bool,
+    ) -> TaskFlowResult<DraftDispatchConsistencyReport> {
+        let mut rtx = self.begin_read().await?;
+        let (checked_count, candidates) = scan_orphaned_draft_dispatches_conn(&mut rtx).await?;
+        drop(rtx);
+
+        if candidates.is_empty() {
+            return Ok(DraftDispatchConsistencyReport {
+                checked_undispatched_drafts: checked_count,
+                anomalies_found: 0,
+                anomalies_repaired: 0,
+                anomalies: Vec::new(),
+            });
+        }
+
+        if !repair {
+            let anomalies: Vec<OrphanedDraftDispatchAnomaly> = candidates
+                .into_iter()
+                .map(|c| c.into_anomaly(false))
+                .collect();
+            return Ok(DraftDispatchConsistencyReport {
+                checked_undispatched_drafts: checked_count,
+                anomalies_found: anomalies.len() as u64,
+                anomalies_repaired: 0,
+                anomalies,
+            });
+        }
+
+        let mut wtx = self.begin_write().await?;
+        let (checked_write, verified_candidates) =
+            scan_orphaned_draft_dispatches_conn(&mut wtx).await?;
+        let mut repaired_count = 0u64;
+        let mut anomalies = Vec::with_capacity(verified_candidates.len());
+        let now = now_utc_str();
+
+        for cand in verified_candidates {
+            let mark_res = apply_mark_draft_dispatched_tx(
+                &mut wtx,
+                DraftDispatchRecord {
+                    draft_id: cand.draft_id.clone(),
+                    dispatched_mode: cand.inferred_mode,
+                    workspace_id: cand.workspace_id.clone(),
+                    task_id: Some(cand.task_id.clone()),
+                    item_id: Some(cand.item_id.clone()),
+                    session_key: cand.session_key.clone(),
+                    commit_sha: None,
+                    attachment_updates: Vec::new(),
+                },
+            )
+            .await;
+
+            match mark_res {
+                Ok(_) => {
+                    if cand.inferred_mode == DraftDispatchMode::WorkTask
+                        && cand.item_status == TaskItemStatus::Completed
+                        && cand
+                            .session_key
+                            .as_deref()
+                            .is_some_and(is_ephemeral_draft_session_key)
+                    {
+                        let _ = sqlx::query(
+                            r#"
+                            UPDATE draft_entries
+                            SET subsession_reclaim_status = 'PENDING_MAIN_RECLAIM',
+                                updated_at = ?
+                            WHERE draft_id = ?
+                              AND status = 'DISPATCHED'
+                              AND (subsession_reclaim_status IS NULL OR subsession_reclaim_status = 'ACTIVE')
+                            "#,
+                        )
+                        .bind(&now)
+                        .bind(&cand.draft_id)
+                        .execute(&mut *wtx)
+                        .await;
+                    }
+                    repaired_count += 1;
+                    anomalies.push(cand.into_anomaly(true));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        draft_id = %cand.draft_id,
+                        item_id = %cand.item_id,
+                        error = %err,
+                        "skipping orphaned draft dispatch repair due to concurrent modification"
+                    );
+                    anomalies.push(cand.into_anomaly(false));
+                }
+            }
+        }
+
+        wtx.commit().await.map_err(db_err)?;
+
+        Ok(DraftDispatchConsistencyReport {
+            checked_undispatched_drafts: checked_write,
+            anomalies_found: anomalies.len() as u64,
+            anomalies_repaired: repaired_count,
+            anomalies,
+        })
+    }
+}
+
+async fn ensure_draft_dispatchable_tx(
+    conn: &mut SqliteConnection,
+    draft_id: &str,
+) -> TaskFlowResult<()> {
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT status FROM draft_entries WHERE draft_id = ?")
+            .bind(draft_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(db_err)?;
+    let Some((status_raw,)) = row else {
+        return Err(TaskFlowError::NotFound(format!(
+            "draft '{draft_id}' not found"
+        )));
+    };
+    let status = DraftStatus::parse(&status_raw).ok_or_else(|| {
+        TaskFlowError::Internal(format!(
+            "invalid draft status '{status_raw}' on '{draft_id}'"
+        ))
+    })?;
+    if matches!(
+        status,
+        DraftStatus::Dispatched | DraftStatus::Merged | DraftStatus::Completed
+    ) {
+        return Err(TaskFlowError::Conflict(format!(
+            "draft '{draft_id}' is already {}",
+            status.as_str()
+        )));
+    }
+    Ok(())
+}
+
+async fn apply_mark_draft_dispatched_tx(
+    conn: &mut SqliteConnection,
+    input: DraftDispatchRecord,
+) -> TaskFlowResult<(DraftEntry, Vec<String>)> {
+    ensure_draft_dispatchable_tx(conn, &input.draft_id).await?;
+
+    let now = now_utc_str();
+    let initial_reclaim_status = input
+        .session_key
+        .as_deref()
+        .filter(|sk| is_ephemeral_draft_session_key(sk))
+        .map(|_| SubsessionReclaimStatus::Active.as_str().to_string());
+    let upd_res = sqlx::query(
+        r#"
+        UPDATE draft_entries
+        SET status = 'DISPATCHED',
+            dispatched_mode = ?,
+            dispatched_workspace_id = ?,
+            dispatched_task_id = ?,
+            dispatched_item_id = ?,
+            dispatched_session_key = ?,
+            dispatched_commit_sha = ?,
+            dispatched_at = ?,
+            completed_at = NULL,
+            completed_by = NULL,
+            resolution_summary = NULL,
+            followup_count = 0,
+            last_review_status = NULL,
+            last_review_note = NULL,
+            last_reviewed_at = NULL,
+            subsession_reclaim_status = ?,
+            subsession_reclaimed_at = NULL,
+            subsession_destroyed_at = NULL,
+            main_review_item_id = NULL,
+            main_review_summary = NULL,
+            updated_at = ?
+        WHERE draft_id = ? AND status NOT IN ('DISPATCHED', 'MERGED', 'COMPLETED')
+        "#,
+    )
+    .bind(input.dispatched_mode.as_str())
+    .bind(&input.workspace_id)
+    .bind(&input.task_id)
+    .bind(&input.item_id)
+    .bind(&input.session_key)
+    .bind(&input.commit_sha)
+    .bind(&now)
+    .bind(&initial_reclaim_status)
+    .bind(&now)
+    .bind(&input.draft_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    if upd_res.rows_affected() != 1 {
+        return Err(TaskFlowError::Conflict(format!(
+            "draft '{}' status changed concurrently during dispatch",
+            input.draft_id
+        )));
+    }
+
+    let mut cleanup_paths = Vec::new();
+    for upd in input.attachment_updates {
+        let row: Option<(Option<String>,)> = sqlx::query_as(
+            "SELECT storage_rel_path FROM draft_attachments WHERE draft_id = ? AND attachment_id = ?",
+        )
+        .bind(&input.draft_id)
+        .bind(&upd.attachment_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        let Some((maybe_rel,)) = row else {
+            return Err(TaskFlowError::NotFound(format!(
+                "attachment '{}' missing on draft '{}' during handover",
+                upd.attachment_id, input.draft_id
+            )));
+        };
+        let clear_local = upd.handover_status == AttachmentHandoverStatus::HandedOver;
+        if clear_local && let Some(rel) = maybe_rel {
+            cleanup_paths.push(rel);
+        }
+        let att_res = sqlx::query(
+            r#"
+            UPDATE draft_attachments
+            SET handover_status = ?,
+                handover_workspace_id = ?,
+                handover_rel_path = ?,
+                handover_commit_sha = ?,
+                storage_rel_path = CASE WHEN ? THEN NULL ELSE storage_rel_path END
+            WHERE draft_id = ? AND attachment_id = ?
+            "#,
+        )
+        .bind(upd.handover_status.as_str())
+        .bind(&upd.handover_workspace_id)
+        .bind(&upd.handover_rel_path)
+        .bind(&upd.handover_commit_sha)
+        .bind(clear_local)
+        .bind(&input.draft_id)
+        .bind(&upd.attachment_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        if att_res.rows_affected() != 1 {
+            return Err(TaskFlowError::NotFound(format!(
+                "attachment '{}' on draft '{}' missing during handover update",
+                upd.attachment_id, input.draft_id
+            )));
+        }
+    }
+
+    let draft = get_draft_conn(conn, &input.draft_id).await?;
+    Ok((draft, cleanup_paths))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_draft_followup_tx(
+    conn: &mut SqliteConnection,
+    draft_id: &str,
+    expected_item_id: Option<&str>,
+    task_id: &str,
+    new_item_id: &str,
+    new_session_key: &str,
+    review_status: Option<&str>,
+    review_note: Option<&str>,
+) -> TaskFlowResult<DraftEntry> {
+    let now = now_utc_str();
+    let clean_note = review_note
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(s, 1000));
+    let clean_status = review_status.map(str::trim).filter(|s| !s.is_empty());
+    let expected = expected_item_id.map(str::trim).filter(|s| !s.is_empty());
+    let initial_reclaim_status = is_ephemeral_draft_session_key(new_session_key)
+        .then(|| SubsessionReclaimStatus::Active.as_str().to_string());
+
+    let res = if let Some(status_val) = clean_status {
+        sqlx::query(
+            r#"
+            UPDATE draft_entries
+            SET dispatched_task_id = ?,
+                dispatched_item_id = ?,
+                dispatched_session_key = ?,
+                followup_count = followup_count + 1,
+                last_review_status = ?,
+                last_review_note = ?,
+                last_reviewed_at = ?,
+                subsession_reclaim_status = ?,
+                subsession_reclaimed_at = NULL,
+                subsession_destroyed_at = NULL,
+                main_review_item_id = NULL,
+                main_review_summary = NULL,
+                updated_at = ?
+            WHERE draft_id = ?
+              AND status = 'DISPATCHED'
+              AND (? IS NULL OR dispatched_item_id = ?)
+            "#,
+        )
+        .bind(task_id)
+        .bind(new_item_id)
+        .bind(new_session_key)
+        .bind(status_val)
+        .bind(&clean_note)
+        .bind(&now)
+        .bind(&initial_reclaim_status)
+        .bind(&now)
+        .bind(draft_id)
+        .bind(expected)
+        .bind(expected)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?
+    } else {
+        sqlx::query(
+            r#"
+            UPDATE draft_entries
+            SET dispatched_task_id = ?,
+                dispatched_item_id = ?,
+                dispatched_session_key = ?,
+                followup_count = followup_count + 1,
+                subsession_reclaim_status = ?,
+                subsession_reclaimed_at = NULL,
+                subsession_destroyed_at = NULL,
+                main_review_item_id = NULL,
+                main_review_summary = NULL,
+                updated_at = ?
+            WHERE draft_id = ?
+              AND status = 'DISPATCHED'
+              AND (? IS NULL OR dispatched_item_id = ?)
+            "#,
+        )
+        .bind(task_id)
+        .bind(new_item_id)
+        .bind(new_session_key)
+        .bind(&initial_reclaim_status)
+        .bind(&now)
+        .bind(draft_id)
+        .bind(expected)
+        .bind(expected)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?
+    };
+    if res.rows_affected() == 0 {
+        return Err(TaskFlowError::Conflict(format!(
+            "draft '{draft_id}' changed status or linked item concurrently during follow-up"
+        )));
+    }
+    get_draft_conn(conn, draft_id).await
+}
+
+#[derive(FromRow)]
+struct UndispatchedDraftAuditRow {
+    draft_id: String,
+    status: String,
+    dispatch_history_json: String,
+    reopen_count: i64,
+    updated_at: String,
+}
+
+#[derive(FromRow)]
+struct CandidateOrphanItemRow {
+    item_id: String,
+    task_id: String,
+    workspace_id: String,
+    item_status: String,
+    driver_config_json: Option<String>,
+    exec_command: String,
+    item_updated_at: String,
+    task_name: String,
+    task_params_json: String,
+}
+
+struct OrphanedDraftDispatchCandidate {
+    draft_id: String,
+    draft_status: DraftStatus,
+    workspace_id: String,
+    task_id: String,
+    item_id: String,
+    item_status: TaskItemStatus,
+    session_key: Option<String>,
+    inferred_mode: DraftDispatchMode,
+    reason: String,
+}
+
+impl OrphanedDraftDispatchCandidate {
+    fn into_anomaly(self, repaired: bool) -> OrphanedDraftDispatchAnomaly {
+        OrphanedDraftDispatchAnomaly {
+            draft_id: self.draft_id,
+            draft_status: self.draft_status,
+            workspace_id: self.workspace_id,
+            task_id: self.task_id,
+            item_id: self.item_id,
+            item_status: self.item_status,
+            session_key: self.session_key,
+            inferred_mode: self.inferred_mode,
+            reason: self.reason,
+            repaired,
+        }
+    }
+}
+
+fn item_status_priority_rank(status: TaskItemStatus) -> u8 {
+    match status {
+        TaskItemStatus::Running | TaskItemStatus::AwaitingInput => 6,
+        TaskItemStatus::SessionIdle => 5,
+        TaskItemStatus::Completed => 4,
+        TaskItemStatus::Ready => 3,
+        TaskItemStatus::Pending => 2,
+        TaskItemStatus::Paused | TaskItemStatus::Failed => 1,
+        TaskItemStatus::Skipped => 0,
+    }
+}
+
+fn contains_draft_dispatch_marker(text: &str, draft_id: &str) -> bool {
+    let marker = format!("【来自 L0 临时草案 {draft_id} 的正式分派】");
+    text.contains(&marker)
+}
+
+async fn scan_orphaned_draft_dispatches_conn(
+    conn: &mut SqliteConnection,
+) -> TaskFlowResult<(u64, Vec<OrphanedDraftDispatchCandidate>)> {
+    let drafts: Vec<UndispatchedDraftAuditRow> = sqlx::query_as(
+        r#"
+        SELECT draft_id, status, dispatch_history_json, reopen_count, updated_at
+        FROM draft_entries
+        WHERE status IN ('CAPTURED', 'TRIAGED')
+          AND (dispatched_item_id IS NULL OR TRIM(dispatched_item_id) = '')
+        ORDER BY updated_at DESC, draft_id DESC
+        "#,
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+
+    let checked_count = drafts.len() as u64;
+    if drafts.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+
+    let items: Vec<CandidateOrphanItemRow> = sqlx::query_as(
+        r#"
+        SELECT i.item_id, i.task_id, i.workspace_id, i.status AS item_status,
+               i.driver_config_json, i.exec_command, i.updated_at AS item_updated_at,
+               t.name AS task_name, t.task_params_json
+        FROM task_items i
+        JOIN work_tasks t ON t.task_id = i.task_id
+        WHERE i.status != 'SKIPPED'
+          AND NOT EXISTS (
+              SELECT 1 FROM draft_entries d2
+              WHERE d2.dispatched_item_id = i.item_id
+                AND d2.status = 'DISPATCHED'
+          )
+          AND (
+              t.task_params_json LIKE '%source_draft_id%'
+              OR i.driver_config_json LIKE '%来自 L0 临时草案%'
+              OR i.exec_command LIKE '%来自 L0 临时草案%'
+          )
+        ORDER BY i.updated_at DESC, i.item_id DESC
+        "#,
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+
+    if items.is_empty() {
+        return Ok((checked_count, Vec::new()));
+    }
+
+    struct ParsedItem<'a> {
+        row: &'a CandidateOrphanItemRow,
+        status: TaskItemStatus,
+        source_draft_id: Option<String>,
+        acp_cfg: Option<AcpDriverConfig>,
+    }
+
+    let parsed_items: Vec<ParsedItem<'_>> = items
+        .iter()
+        .filter_map(|row| {
+            let status = TaskItemStatus::parse(&row.item_status)?;
+            let source_draft_id = serde_json::from_str::<Value>(&row.task_params_json)
+                .ok()
+                .and_then(|v| {
+                    v.get("source_draft_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+            let acp_cfg = row
+                .driver_config_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<AcpDriverConfig>(s).ok());
+            Some(ParsedItem {
+                row,
+                status,
+                source_draft_id,
+                acp_cfg,
+            })
+        })
+        .collect();
+
+    let mut out = Vec::new();
+    for d in drafts {
+        let Some(draft_status) = DraftStatus::parse(&d.status) else {
+            continue;
+        };
+        let history_items: HashSet<String> =
+            serde_json::from_str::<Vec<DraftDispatchAudit>>(&d.dispatch_history_json)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|h| h.from_item_id)
+                .collect();
+
+        let mut best_match: Option<(u8, &str, &ParsedItem<'_>, &'static str)> = None;
+        for cand in &parsed_items {
+            if history_items.contains(&cand.row.item_id) {
+                continue;
+            }
+            if d.reopen_count > 0
+                && !matches!(
+                    cand.status,
+                    TaskItemStatus::Running | TaskItemStatus::AwaitingInput
+                )
+                && cand.row.item_updated_at.as_str() < d.updated_at.as_str()
+            {
+                continue;
+            }
+
+            let matched_by_prompt = cand
+                .acp_cfg
+                .as_ref()
+                .is_some_and(|cfg| contains_draft_dispatch_marker(&cfg.prompt, &d.draft_id))
+                || contains_draft_dispatch_marker(&cand.row.exec_command, &d.draft_id);
+            let matched_by_task_param =
+                cand.source_draft_id.as_deref() == Some(d.draft_id.as_str());
+            if !matched_by_prompt && !matched_by_task_param {
+                continue;
+            }
+
+            let reason = if matched_by_prompt && matched_by_task_param {
+                "matched task_params.source_draft_id and item dispatch prompt marker"
+            } else if matched_by_prompt {
+                "matched item dispatch prompt marker"
+            } else {
+                "matched work_tasks.task_params.source_draft_id"
+            };
+            let rank = item_status_priority_rank(cand.status);
+            let replace = match best_match {
+                None => true,
+                Some((cur_rank, cur_ts, _, _)) => {
+                    rank > cur_rank
+                        || (rank == cur_rank && cand.row.item_updated_at.as_str() > cur_ts)
+                }
+            };
+            if replace {
+                best_match = Some((rank, cand.row.item_updated_at.as_str(), cand, reason));
+            }
+        }
+
+        if let Some((_, _, cand, reason)) = best_match {
+            let is_multi_turn_session = cand
+                .acp_cfg
+                .as_ref()
+                .is_some_and(|cfg| cfg.session_mode == SessionMode::MultiTurn)
+                || cand.row.task_name == "ACP 常会话任务";
+            let inferred_mode = if is_multi_turn_session {
+                DraftDispatchMode::AcpTurn
+            } else {
+                DraftDispatchMode::WorkTask
+            };
+            let session_key = cand
+                .acp_cfg
+                .as_ref()
+                .and_then(|cfg| cfg.session_key.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            out.push(OrphanedDraftDispatchCandidate {
+                draft_id: d.draft_id,
+                draft_status,
+                workspace_id: cand.row.workspace_id.clone(),
+                task_id: cand.row.task_id.clone(),
+                item_id: cand.row.item_id.clone(),
+                item_status: cand.status,
+                session_key,
+                inferred_mode,
+                reason: reason.to_string(),
+            });
+        }
+    }
+
+    Ok((checked_count, out))
 }
 
 struct DraftCleanupPlan {

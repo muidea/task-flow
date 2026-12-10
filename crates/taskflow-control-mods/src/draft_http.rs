@@ -2,7 +2,8 @@ use crate::{
     builtin_git::WorkspaceFileOp,
     control_http::{
         AppHttpError, HttpState, check_admin_auth, commit_and_maybe_dispatch_workspace_files,
-        notify_task_item_created_preferring, submit_workspace_turn_inner,
+        execute_prepared_workspace_turn, notify_task_item_created_preferring,
+        prepare_workspace_turn_preflight,
     },
     draft_triage::{execute_draft_triage, run_l1_rules_triage, test_triage_settings},
     hosting_proxy::{HOSTING_PROXY_INPUT, ProxyInputMsg},
@@ -37,22 +38,24 @@ use taskflow_proto::{
     CreateDraftIngestTokenResponse, CreateDraftRequest, CreateTaskItemRequest,
     CreateWorkTaskRequest, DispatchDraftRequest, DispatchDraftResponse, DraftAttachment,
     DraftBatchAction, DraftCleanupPreviewResponse, DraftCleanupRequest, DraftCleanupResponse,
-    DraftCleanupSettings, DraftDispatchAudit, DraftDispatchMode, DraftDomain, DraftEntry,
-    DraftKind, DraftListQuery, DraftListResponse, DraftSource, DraftStatus, DraftTriageSettings,
-    ExecutionDriverMode, FollowupDraftRequest, FollowupDraftResponse, GitRepoSource,
-    IngestDraftRequest, IngestDraftResponse, MergeDraftsRequest, NodeHealthStatus,
-    PatchDraftIngestTokenRequest, PatchDraftRequest, PatchTaskItemRequest, RematchDraftsMode,
-    RematchDraftsRequest, RematchDraftsResponse, ReopenDraftRequest, RerouteDraftRequest,
-    RerouteDraftResponse, RetriageDraftRequest, SessionMode, SubmitWorkspaceTurnRequest,
-    SubsessionReclaimStatus, TaskFlowError, TaskFlowResult, TaskItemAction, TaskItemActionRequest,
-    TaskItemStatus, TaskPriority, TestDraftTriageSettingsResponse, TriggerDraftResponse,
-    UpdateDraftCleanupSettingsRequest, UpdateDraftTriageSettingsRequest, UpdateRole,
-    WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceListQuery,
-    WorkspaceStatus, build_content_disposition_attachment, is_ephemeral_draft_session_key,
+    DraftCleanupSettings, DraftDispatchAudit, DraftDispatchConsistencyReport, DraftDispatchMode,
+    DraftDomain, DraftEntry, DraftKind, DraftListQuery, DraftListResponse, DraftSource,
+    DraftStatus, DraftTriageSettings, ExecutionDriverMode, FollowupDraftRequest,
+    FollowupDraftResponse, GitRepoSource, IngestDraftRequest, IngestDraftResponse,
+    MergeDraftsRequest, NodeHealthStatus, PatchDraftIngestTokenRequest, PatchDraftRequest,
+    PatchTaskItemRequest, RematchDraftsMode, RematchDraftsRequest, RematchDraftsResponse,
+    ReopenDraftRequest, RerouteDraftRequest, RerouteDraftResponse, RetriageDraftRequest,
+    SessionMode, SubmitWorkspaceTurnRequest, SubsessionReclaimStatus, TaskFlowError,
+    TaskFlowResult, TaskItemAction, TaskItemActionRequest, TaskItemStatus, TaskPriority,
+    TestDraftTriageSettingsResponse, TriggerDraftResponse, UpdateDraftCleanupSettingsRequest,
+    UpdateDraftTriageSettingsRequest, UpdateRole, WorkspaceInputAck, WorkspaceInputCommand,
+    WorkspaceInputPayload, WorkspaceListQuery, WorkspaceStatus,
+    build_content_disposition_attachment, is_ephemeral_draft_session_key,
     sanitize_attachment_filename,
     topics::{CONTROL_ITEMS_ACTION, WORKSPACE_SCHEDULABLE},
 };
 use taskflow_storage::{
+    AtomicAcpTurnDraftDispatch, AtomicDraftFollowupInput, AtomicWorkTaskDraftDispatch,
     AttachmentHandoverUpdate, CreateDraftRecord, DraftDispatchRecord, MAX_DRAFT_ATTACHMENTS_COUNT,
     MAX_DRAFT_ATTACHMENTS_TOTAL_BYTES_U64, MAX_DRAFT_RAW_CONTENT_BYTES, NewDraftAttachmentRecord,
     TaskFlowRepo,
@@ -96,6 +99,11 @@ pub(crate) fn draft_routes() -> Router<HttpState> {
         .route("/api/v1/drafts/merge", post(merge_drafts))
         .route("/api/v1/drafts/batch", post(batch_draft_action))
         .route("/api/v1/drafts/rematch", post(rematch_drafts))
+        .route("/api/v1/drafts/consistency", get(get_draft_consistency))
+        .route(
+            "/api/v1/drafts/consistency/reconcile",
+            post(reconcile_draft_consistency),
+        )
         .route(
             "/api/v1/drafts/cleanup/preview",
             post(preview_cleanup_drafts),
@@ -163,6 +171,41 @@ impl Drop for DispatchDraftGuard {
             });
         }
     }
+}
+
+async fn acquire_sorted_draft_guards(
+    set: Arc<Mutex<HashSet<String>>>,
+    draft_ids: &[String],
+) -> TaskFlowResult<Vec<DispatchDraftGuard>> {
+    let mut ids: Vec<String> = draft_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    ids.sort();
+    ids.dedup();
+
+    let mut g = set.lock().await;
+    for id in &ids {
+        if g.contains(id) {
+            return Err(TaskFlowError::Conflict(format!(
+                "draft '{id}' dispatch is already in progress"
+            )));
+        }
+    }
+    for id in &ids {
+        g.insert(id.clone());
+    }
+    drop(g);
+
+    Ok(ids
+        .into_iter()
+        .map(|draft_id| DispatchDraftGuard {
+            set: set.clone(),
+            draft_id,
+        })
+        .collect())
 }
 
 struct IngestInflightGuard {
@@ -1078,6 +1121,8 @@ async fn patch_draft(
     Json(req): Json<PatchDraftRequest>,
 ) -> Result<Json<DraftEntry>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
+    let _dispatch_guard =
+        DispatchDraftGuard::acquire(s.dispatching_drafts.clone(), &draft_id).await?;
     let archiving = req.status == Some(DraftStatus::Archived);
     let trigger_retriage = req.retriage.unwrap_or(false);
     let async_triage = req.async_triage.unwrap_or(true);
@@ -1129,6 +1174,8 @@ async fn delete_draft(
     Path(draft_id): Path<String>,
 ) -> Result<StatusCode, AppHttpError> {
     check_admin_auth(&s, &headers)?;
+    let _dispatch_guard =
+        DispatchDraftGuard::acquire(s.dispatching_drafts.clone(), &draft_id).await?;
     let lease = s
         .repo_handle
         .acquire()
@@ -1185,6 +1232,8 @@ async fn upload_draft_attachments(
     body: Bytes,
 ) -> Result<(StatusCode, Json<Vec<DraftAttachment>>), AppHttpError> {
     check_admin_auth(&s, &headers)?;
+    let _dispatch_guard =
+        DispatchDraftGuard::acquire(s.dispatching_drafts.clone(), &draft_id).await?;
     let lease = s
         .repo_handle
         .acquire()
@@ -1337,6 +1386,8 @@ async fn delete_draft_attachment(
     Path((draft_id, att_id)): Path<(String, String)>,
 ) -> Result<StatusCode, AppHttpError> {
     check_admin_auth(&s, &headers)?;
+    let _dispatch_guard =
+        DispatchDraftGuard::acquire(s.dispatching_drafts.clone(), &draft_id).await?;
     let lease = s
         .repo_handle
         .acquire()
@@ -1353,6 +1404,8 @@ async fn merge_drafts(
     Json(req): Json<MergeDraftsRequest>,
 ) -> Result<(StatusCode, Json<DraftEntry>), AppHttpError> {
     check_admin_auth(&s, &headers)?;
+    let _merge_guards =
+        acquire_sorted_draft_guards(s.dispatching_drafts.clone(), &req.draft_ids).await?;
     let lease = s
         .repo_handle
         .acquire()
@@ -1475,6 +1528,7 @@ async fn dispatch_draft_inner(
             handover_dir: None,
             handover_commit_sha: None,
             node_sync_state: "KEPT_NOTE".to_string(),
+            dispatch_warning: None,
         });
     }
 
@@ -1487,6 +1541,7 @@ async fn dispatch_draft_inner(
             handover_dir: None,
             handover_commit_sha: None,
             node_sync_state: "PREFILL_ONLY".to_string(),
+            dispatch_warning: None,
         });
     }
 
@@ -1542,6 +1597,49 @@ async fn dispatch_draft_inner(
         ))
         .into());
     }
+
+    let agent_profile = req
+        .agent_profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("agy")
+        .to_string();
+    let short = draft
+        .draft_id
+        .rsplit('-')
+        .next()
+        .unwrap_or("draft")
+        .to_ascii_lowercase();
+    let session_key = if req.session_target.as_deref() == Some("main") {
+        "main".to_string()
+    } else {
+        format!("draft-{short}")
+    };
+
+    let acp_preflight = if req.mode == DraftDispatchMode::AcpTurn {
+        let placeholder_prompt = build_dispatched_prompt(&draft, &[], &[]);
+        Some(
+            prepare_workspace_turn_preflight(
+                &lease,
+                &ws.workspace_id,
+                &SubmitWorkspaceTurnRequest {
+                    prompt: placeholder_prompt,
+                    session_key: Some(session_key.clone()),
+                    agent_profile: Some(agent_profile.clone()),
+                    permission_mode: None,
+                    model: None,
+                    thought_level: None,
+                    target_node_id: None,
+                    idempotency_key: None,
+                    attachments: Vec::new(),
+                },
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
 
     let mut handover_rel_paths = Vec::new();
     let mut retained_filenames = Vec::new();
@@ -1709,52 +1807,168 @@ async fn dispatch_draft_inner(
     }
 
     let prompt = build_dispatched_prompt(&draft, &handover_rel_paths, &retained_filenames);
-    let agent_profile = req
-        .agent_profile
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .unwrap_or("agy")
-        .to_string();
 
-    let (created_task_id, created_item_id, dispatched_session_key) = match req.mode {
-        DraftDispatchMode::NewWorkspacePrefill => (None, None, None),
+    match req.mode {
+        DraftDispatchMode::NewWorkspacePrefill => {
+            let (updated_draft, cleanup_paths) = lease
+                .mark_draft_dispatched(DraftDispatchRecord {
+                    draft_id: draft.draft_id.clone(),
+                    dispatched_mode: req.mode,
+                    workspace_id: ws.workspace_id.clone(),
+                    task_id: None,
+                    item_id: None,
+                    session_key: None,
+                    commit_sha: handover_commit_sha.clone(),
+                    attachment_updates,
+                })
+                .await?;
+            remove_local_attachments(&s.draft_attachments_dir, &cleanup_paths);
+            tracing::info!(
+                event = "draft_dispatch_committed",
+                mode = "NEW_WORKSPACE_PREFILL",
+                draft_id = %draft.draft_id,
+                workspace_id = %ws.workspace_id,
+                node_sync_state = %node_sync_state,
+                handover_commit_sha = ?handover_commit_sha,
+                "draft dispatch committed atomically"
+            );
+            Ok(DispatchDraftResponse {
+                draft: updated_draft,
+                created_task_id: None,
+                created_item_id: None,
+                handover_dir,
+                handover_commit_sha,
+                node_sync_state,
+                dispatch_warning: None,
+            })
+        }
         DraftDispatchMode::AcpTurn => {
-            let short = draft
-                .draft_id
-                .rsplit('-')
-                .next()
-                .unwrap_or("draft")
-                .to_ascii_lowercase();
-            let session_key = if req.session_target.as_deref() == Some("main") {
-                "main".to_string()
+            let mut preflight = acp_preflight.ok_or_else(|| {
+                TaskFlowError::Internal("missing ACP turn preflight state".into())
+            })?;
+            preflight.prompt_trimmed = prompt.trim().to_string();
+
+            let main_system_context = if preflight.session_key == "main" {
+                crate::subsession_lifecycle::build_workspace_subsession_status_context(
+                    &lease,
+                    &ws.workspace_id,
+                )
+                .await
+                .ok()
+                .flatten()
             } else {
-                format!("draft-{short}")
+                None
             };
-            let turn_resp = submit_workspace_turn_inner(
+
+            let atomic = lease
+                .dispatch_draft_acp_turn_atomic(AtomicAcpTurnDraftDispatch {
+                    draft_id: draft.draft_id.clone(),
+                    workspace_id: ws.workspace_id.clone(),
+                    session_key: preflight.session_key.clone(),
+                    agent_profile: preflight.agent_profile.clone(),
+                    permission_mode: preflight.permission_mode,
+                    prompt: preflight.prompt_trimmed.clone(),
+                    model: preflight.req_model.clone(),
+                    thought_level: preflight.req_thought_level.clone(),
+                    attachments: preflight.attachments.clone(),
+                    main_system_context: main_system_context.clone(),
+                    commit_sha: handover_commit_sha.clone(),
+                    attachment_updates,
+                })
+                .await?;
+            remove_local_attachments(&s.draft_attachments_dir, &atomic.cleanup_paths);
+
+            tracing::info!(
+                event = "draft_dispatch_committed",
+                mode = "ACP_TURN",
+                draft_id = %draft.draft_id,
+                workspace_id = %ws.workspace_id,
+                task_id = %atomic.task.task_id,
+                item_id = %atomic.item.item_id,
+                session_key = %preflight.session_key,
+                reused_idle = atomic.reused_idle,
+                needs_start_or_resume = atomic.needs_start_or_resume,
+                node_sync_state = %node_sync_state,
+                handover_commit_sha = ?handover_commit_sha,
+                "draft ACP_TURN dispatch committed atomically before live execution RPC"
+            );
+
+            let exec_res = execute_prepared_workspace_turn(
                 s,
-                ws.workspace_id.clone(),
-                SubmitWorkspaceTurnRequest {
-                    prompt,
-                    session_key: Some(session_key.clone()),
-                    agent_profile: Some(agent_profile),
-                    permission_mode: None,
-                    model: None,
-                    thought_level: None,
-                    target_node_id: None,
-                    idempotency_key: Some(format!(
-                        "draft-dispatch-{}-r{}",
-                        draft.draft_id, draft.reopen_count
-                    )),
-                    attachments: Vec::new(),
-                },
+                &lease,
+                &atomic.workspace,
+                &atomic.task,
+                &atomic.item,
+                atomic.reused_idle,
+                atomic.needs_start_or_resume,
+                &preflight,
+                Some(format!(
+                    "draft-dispatch-{}-r{}",
+                    draft.draft_id, draft.reopen_count
+                )),
+                main_system_context,
             )
-            .await?;
-            (
-                Some(turn_resp.task_id),
-                Some(turn_resp.item_id),
-                Some(turn_resp.session_key),
-            )
+            .await;
+
+            let dispatch_warning = match exec_res {
+                Ok(_) => None,
+                Err(err) => {
+                    let already_picked_up = if atomic.reused_idle && !atomic.needs_start_or_resume {
+                        lease
+                            .get_task_item(&atomic.item.item_id)
+                            .await
+                            .is_ok_and(|it| {
+                                matches!(
+                                    it.status,
+                                    TaskItemStatus::Running
+                                        | TaskItemStatus::AwaitingInput
+                                        | TaskItemStatus::Completed
+                                ) || it.updated_at != atomic.item.updated_at
+                            })
+                    } else {
+                        item_already_dispatched(&lease, &atomic.item.item_id).await
+                    };
+                    if already_picked_up {
+                        tracing::info!(
+                            event = "draft_dispatch_exec_confirmed_after_rpc_err",
+                            draft_id = %draft.draft_id,
+                            workspace_id = %ws.workspace_id,
+                            task_id = %atomic.task.task_id,
+                            item_id = %atomic.item.item_id,
+                            session_key = %preflight.session_key,
+                            rpc_error = %err.0,
+                            "live ACP execution already progressed despite RPC error"
+                        );
+                        None
+                    } else {
+                        tracing::warn!(
+                            event = "draft_dispatch_exec_deferred",
+                            draft_id = %draft.draft_id,
+                            workspace_id = %ws.workspace_id,
+                            task_id = %atomic.task.task_id,
+                            item_id = %atomic.item.item_id,
+                            session_key = %preflight.session_key,
+                            error = %err.0,
+                            "draft already marked DISPATCHED; live ACP execution deferred after RPC failure/timeout"
+                        );
+                        Some(err.0.to_string())
+                    }
+                }
+            };
+
+            let updated_draft = lease
+                .get_draft(&draft.draft_id)
+                .await
+                .unwrap_or(atomic.draft);
+            Ok(DispatchDraftResponse {
+                draft: updated_draft,
+                created_task_id: Some(atomic.task.task_id),
+                created_item_id: Some(atomic.item.item_id),
+                handover_dir,
+                handover_commit_sha,
+                node_sync_state,
+                dispatch_warning,
+            })
         }
         _ => {
             let task_name = req
@@ -1765,42 +1979,25 @@ async fn dispatch_draft_inner(
                 .map(str::to_string)
                 .or_else(|| draft.title.clone())
                 .unwrap_or_else(|| format!("草案任务 {}", draft.draft_id));
-            let task_id = if let Some(tid) = validated_existing_task_id {
-                tid
+            let create_task_req = if validated_existing_task_id.is_some() {
+                None
             } else {
-                let wt = lease
-                    .create_work_task(
-                        &ws.workspace_id,
-                        CreateWorkTaskRequest {
-                            task_id: None,
-                            seq_order: None,
-                            name: task_name.clone(),
-                            goal_description: draft
-                                .organized_summary
-                                .clone()
-                                .unwrap_or_else(|| draft.raw_content.chars().take(240).collect()),
-                            priority: draft.priority.unwrap_or(TaskPriority::P2),
-                            task_params: json!({
-                                "source_draft_id": draft.draft_id,
-                                "handover_dir": handover_dir,
-                            }),
-                        },
-                    )
-                    .await?;
-                wt.task_id
+                Some(CreateWorkTaskRequest {
+                    task_id: None,
+                    seq_order: None,
+                    name: task_name.clone(),
+                    goal_description: draft
+                        .organized_summary
+                        .clone()
+                        .unwrap_or_else(|| draft.raw_content.chars().take(240).collect()),
+                    priority: draft.priority.unwrap_or(TaskPriority::P2),
+                    task_params: json!({
+                        "source_draft_id": draft.draft_id,
+                        "handover_dir": handover_dir,
+                    }),
+                })
             };
 
-            let short = draft
-                .draft_id
-                .rsplit('-')
-                .next()
-                .unwrap_or("draft")
-                .to_ascii_lowercase();
-            let session_key = if req.session_target.as_deref() == Some("main") {
-                "main".to_string()
-            } else {
-                format!("draft-{short}")
-            };
             let trigger_now = req.trigger_immediately.unwrap_or(true);
             let mut driver_cfg = json!({
                 "agent_profile": agent_profile,
@@ -1814,63 +2011,71 @@ async fn dispatch_draft_inner(
                     map.insert("auto_dispatch".to_string(), Value::Bool(false));
                 }
             }
-            let item = lease
-                .create_task_item(
-                    &ws.workspace_id,
-                    &task_id,
-                    CreateTaskItemRequest {
-                        item_id: None,
-                        step_index: None,
-                        name: task_name,
-                        depends_on: vec![],
-                        exec_type: "PROCESS".to_string(),
-                        driver_mode: ExecutionDriverMode::AcpAgent,
-                        driver_config: Some(driver_cfg),
-                        exec_command: String::new(),
-                        quiesce_hook_cmd: None,
-                        env_overrides: Default::default(),
-                        resumable: true,
-                        cross_platform: true,
-                    },
-                )
+            let create_item_req = CreateTaskItemRequest {
+                item_id: None,
+                step_index: None,
+                name: task_name,
+                depends_on: vec![],
+                exec_type: "PROCESS".to_string(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(driver_cfg),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            };
+
+            let atomic = lease
+                .dispatch_draft_work_task_atomic(AtomicWorkTaskDraftDispatch {
+                    draft_id: draft.draft_id.clone(),
+                    dispatched_mode: req.mode,
+                    workspace_id: ws.workspace_id.clone(),
+                    existing_task_id: validated_existing_task_id,
+                    create_task_req,
+                    create_item_req,
+                    session_key: Some(session_key.clone()),
+                    commit_sha: handover_commit_sha.clone(),
+                    attachment_updates,
+                })
                 .await?;
-            (Some(task_id), Some(item.item_id), Some(session_key))
+            remove_local_attachments(&s.draft_attachments_dir, &atomic.cleanup_paths);
+
+            tracing::info!(
+                event = "draft_dispatch_committed",
+                mode = %req.mode.as_str(),
+                draft_id = %draft.draft_id,
+                workspace_id = %ws.workspace_id,
+                task_id = %atomic.task.task_id,
+                item_id = %atomic.item.item_id,
+                session_key = %session_key,
+                node_sync_state = %node_sync_state,
+                handover_commit_sha = ?handover_commit_sha,
+                "draft dispatch committed atomically"
+            );
+
+            if trigger_now
+                && !has_sync_conflicts
+                && let Ok(latest_ws) = lease.get_workspace(&ws.workspace_id).await
+            {
+                notify_task_item_created_preferring(
+                    s,
+                    &latest_ws,
+                    Some(atomic.item.item_id.clone()),
+                );
+            }
+
+            Ok(DispatchDraftResponse {
+                draft: atomic.draft,
+                created_task_id: Some(atomic.task.task_id),
+                created_item_id: Some(atomic.item.item_id),
+                handover_dir,
+                handover_commit_sha,
+                node_sync_state,
+                dispatch_warning: None,
+            })
         }
-    };
-
-    let (updated_draft, cleanup_paths) = lease
-        .mark_draft_dispatched(DraftDispatchRecord {
-            draft_id: draft.draft_id.clone(),
-            dispatched_mode: req.mode,
-            workspace_id: ws.workspace_id.clone(),
-            task_id: created_task_id.clone(),
-            item_id: created_item_id.clone(),
-            session_key: dispatched_session_key,
-            commit_sha: handover_commit_sha.clone(),
-            attachment_updates,
-        })
-        .await?;
-    remove_local_attachments(&s.draft_attachments_dir, &cleanup_paths);
-
-    if !matches!(
-        req.mode,
-        DraftDispatchMode::NewWorkspacePrefill | DraftDispatchMode::AcpTurn
-    ) && req.trigger_immediately.unwrap_or(true)
-        && !has_sync_conflicts
-        && let Some(ref item_id) = created_item_id
-        && let Ok(latest_ws) = lease.get_workspace(&ws.workspace_id).await
-    {
-        notify_task_item_created_preferring(s, &latest_ws, Some(item_id.clone()));
     }
-
-    Ok(DispatchDraftResponse {
-        draft: updated_draft,
-        created_task_id,
-        created_item_id,
-        handover_dir,
-        handover_commit_sha,
-        node_sync_state,
-    })
 }
 
 async fn rematch_drafts(
@@ -2018,6 +2223,43 @@ async fn reroute_draft(
             target_ws.workspace_id
         ))
         .into());
+    }
+    if req.mode == DraftDispatchMode::AcpTurn {
+        let short = draft
+            .draft_id
+            .rsplit('-')
+            .next()
+            .unwrap_or("draft")
+            .to_ascii_lowercase();
+        let reroute_sk = if req.session_target.as_deref() == Some("main") {
+            "main".to_string()
+        } else {
+            format!("draft-{short}")
+        };
+        let reroute_profile = req
+            .agent_profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("agy")
+            .to_string();
+        let placeholder_prompt = build_dispatched_prompt(&draft, &[], &[]);
+        let _ = prepare_workspace_turn_preflight(
+            &lease,
+            &target_ws.workspace_id,
+            &SubmitWorkspaceTurnRequest {
+                prompt: placeholder_prompt,
+                session_key: Some(reroute_sk),
+                agent_profile: Some(reroute_profile),
+                permission_mode: None,
+                model: None,
+                thought_level: None,
+                target_node_id: None,
+                idempotency_key: None,
+                attachments: Vec::new(),
+            },
+        )
+        .await?;
     }
     let old_ws_id = draft.dispatched_workspace_id.clone().unwrap_or_default();
 
@@ -2185,6 +2427,7 @@ async fn reroute_draft(
         created_item_id: dispatched.created_item_id,
         created_session_key,
         handover_commit_sha: dispatched.handover_commit_sha,
+        dispatch_warning: dispatched.dispatch_warning,
     }))
 }
 
@@ -2667,31 +2910,30 @@ pub(crate) async fn create_draft_followup_item(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| format!("草案任务 {}", draft.draft_id));
-    let task_id = if let Some(ref tid) = draft.dispatched_task_id
+    let existing_task_id = if let Some(ref tid) = draft.dispatched_task_id
         && !tid.trim().is_empty()
         && repo.get_work_task(tid).await.is_ok()
     {
-        tid.clone()
+        Some(tid.clone())
     } else {
-        let wt = repo
-            .create_work_task(
-                &ws_id,
-                CreateWorkTaskRequest {
-                    task_id: None,
-                    seq_order: None,
-                    name: base_title.clone(),
-                    goal_description: draft
-                        .organized_summary
-                        .clone()
-                        .unwrap_or_else(|| draft.raw_content.chars().take(240).collect()),
-                    priority: draft.priority.unwrap_or(TaskPriority::P2),
-                    task_params: json!({
-                        "source_draft_id": draft.draft_id,
-                    }),
-                },
-            )
-            .await?;
-        wt.task_id
+        None
+    };
+    let create_task_req = if existing_task_id.is_some() {
+        None
+    } else {
+        Some(CreateWorkTaskRequest {
+            task_id: None,
+            seq_order: None,
+            name: base_title.clone(),
+            goal_description: draft
+                .organized_summary
+                .clone()
+                .unwrap_or_else(|| draft.raw_content.chars().take(240).collect()),
+            priority: draft.priority.unwrap_or(TaskPriority::P2),
+            task_params: json!({
+                "source_draft_id": draft.draft_id,
+            }),
+        })
     };
 
     let agent_profile = agent_profile_override
@@ -2738,74 +2980,50 @@ pub(crate) async fn create_draft_followup_item(
         }
     }
 
-    let item = repo
-        .create_task_item(
-            &ws_id,
-            &task_id,
-            CreateTaskItemRequest {
-                item_id: None,
-                step_index: None,
-                name: format!("{base_title}（补充第 {next_round} 轮）"),
-                depends_on: vec![],
-                exec_type: "PROCESS".to_string(),
-                driver_mode: ExecutionDriverMode::AcpAgent,
-                driver_config: Some(driver_cfg),
-                exec_command: String::new(),
-                quiesce_hook_cmd: None,
-                env_overrides: Default::default(),
-                resumable: true,
-                cross_platform: true,
-            },
-        )
-        .await?;
+    let create_item_req = CreateTaskItemRequest {
+        item_id: None,
+        step_index: None,
+        name: format!("{base_title}（补充第 {next_round} 轮）"),
+        depends_on: vec![],
+        exec_type: "PROCESS".to_string(),
+        driver_mode: ExecutionDriverMode::AcpAgent,
+        driver_config: Some(driver_cfg),
+        exec_command: String::new(),
+        quiesce_hook_cmd: None,
+        env_overrides: Default::default(),
+        resumable: true,
+        cross_platform: true,
+    };
 
     let cas_expected_item = expected_item_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or(draft.dispatched_item_id.as_deref());
-    if let Err(err) = repo
-        .record_draft_followup(
-            &draft.draft_id,
-            cas_expected_item,
-            &task_id,
-            &item.item_id,
-            &session_key,
-            review_status,
-            review_note,
-        )
-        .await
-    {
-        // Roll back the newly inserted follow-up item so a concurrent acceptance / reopen /
-        // follow-up never leaves an orphaned READY item behind in the workspace.
-        let _ = repo.delete_task_item(&item.item_id).await;
-        return Err(err);
-    }
+        .or(draft.dispatched_item_id.as_deref())
+        .map(str::to_string);
+    let supersede_failed_item_id = prev_item
+        .as_ref()
+        .filter(|pi| pi.status == TaskItemStatus::Failed)
+        .map(|pi| pi.item_id.clone());
 
-    // If the superseded previous item had FAILED (locking the workspace in BLOCKED), skip it
-    // after the draft atomically switched to the new follow-up item so the workspace unblocks
-    // and can immediately dispatch the follow-up.
-    if let Some(ref pi) = prev_item
-        && pi.status == TaskItemStatus::Failed
-        && let Err(err) = repo
-            .apply_task_item_action(
-                &pi.item_id,
-                TaskItemAction::Skip,
-                Some("superseded by draft follow-up"),
-            )
-            .await
-    {
-        tracing::warn!(
-            draft_id = %draft.draft_id,
-            superseded_item_id = %pi.item_id,
-            error = %err,
-            "failed to skip superseded FAILED item during draft follow-up"
-        );
-    }
+    let atomic = repo
+        .create_draft_followup_atomic(AtomicDraftFollowupInput {
+            draft_id: draft.draft_id.clone(),
+            expected_item_id: cas_expected_item,
+            workspace_id: ws_id.clone(),
+            existing_task_id,
+            create_task_req,
+            create_item_req,
+            session_key: session_key.clone(),
+            review_status: review_status.map(str::to_string),
+            review_note: review_note.map(str::to_string),
+            supersede_failed_item_id,
+        })
+        .await?;
 
     Ok(CreatedDraftFollowup {
         workspace_id: ws_id,
-        task_id,
-        item_id: item.item_id,
+        task_id: atomic.task_id,
+        item_id: atomic.item.item_id,
         session_key,
         followup_round: next_round,
     })
@@ -3106,6 +3324,8 @@ async fn complete_draft(
     body: Option<Json<CompleteDraftRequest>>,
 ) -> Result<Json<DraftEntry>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
+    let _dispatch_guard =
+        DispatchDraftGuard::acquire(s.dispatching_drafts.clone(), &draft_id).await?;
     let req = body.map(|b| b.0).unwrap_or_default();
     let lease = s
         .repo_handle
@@ -3152,6 +3372,8 @@ async fn reopen_draft(
     body: Option<Json<ReopenDraftRequest>>,
 ) -> Result<Json<DraftEntry>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
+    let _dispatch_guard =
+        DispatchDraftGuard::acquire(s.dispatching_drafts.clone(), &draft_id).await?;
     let lease = s
         .repo_handle
         .acquire()
@@ -3214,6 +3436,17 @@ async fn batch_draft_action(
 
     let mut resp = BatchDraftActionResponse::default();
     for id in unique_ids {
+        let _dispatch_guard =
+            match DispatchDraftGuard::acquire(s.dispatching_drafts.clone(), &id).await {
+                Ok(g) => g,
+                Err(err) => {
+                    resp.skipped.push(BatchDraftSkippedItem {
+                        draft_id: id,
+                        reason: err.to_string(),
+                    });
+                    continue;
+                }
+            };
         match req.action {
             DraftBatchAction::Complete => {
                 let prev = lease.get_draft(&id).await.ok();
@@ -3368,6 +3601,46 @@ async fn batch_draft_action(
     }
 
     Ok(Json(resp))
+}
+
+async fn get_draft_consistency(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+) -> Result<Json<DraftDispatchConsistencyReport>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let report = lease
+        .audit_and_reconcile_orphaned_draft_dispatches(false)
+        .await?;
+    Ok(Json(report))
+}
+
+async fn reconcile_draft_consistency(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+) -> Result<Json<DraftDispatchConsistencyReport>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let report = lease
+        .audit_and_reconcile_orphaned_draft_dispatches(true)
+        .await?;
+    if report.anomalies_repaired > 0 {
+        tracing::warn!(
+            event = "draft_dispatch_consistency_repaired",
+            source = "manual_reconcile",
+            checked = report.checked_undispatched_drafts,
+            found = report.anomalies_found,
+            repaired = report.anomalies_repaired,
+            "manual consistency reconcile repaired orphaned draft dispatch(es)"
+        );
+    }
+    Ok(Json(report))
 }
 
 async fn preview_cleanup_drafts(

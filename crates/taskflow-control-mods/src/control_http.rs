@@ -38,8 +38,8 @@ use std::{
     time::Duration,
 };
 use taskflow_proto::{
-    AgentUploadChatAttachmentItem, AgentUploadChatAttachmentsRequest, ApiErrorBody,
-    AuthoritativeWorkspaceState, BatchNodeUpdateRequest, BatchNodeUpdateResponse,
+    AcpPermissionMode, AgentUploadChatAttachmentItem, AgentUploadChatAttachmentsRequest,
+    ApiErrorBody, AuthoritativeWorkspaceState, BatchNodeUpdateRequest, BatchNodeUpdateResponse,
     BatchWorkspaceFilesRequest, CleanWorkspaceTmpResponse, ClusterAgentProfileView,
     ClusterAgentProfilesResponse, CommitReason, CommitWorkspaceStateRequest, ContextInspectorQuery,
     ContextInspectorResponse, CreateCredentialRequest, CreateNodeRequest,
@@ -63,14 +63,14 @@ use taskflow_proto::{
     SyncDataRepoConfigRequest, SyncDataRepoConfigResponse, SyncWorkspaceFilesRequest,
     SyncWorkspaceFilesResponse, SyncWorkspaceResourcesApiRequest, TaskFlowError, TaskItem,
     TaskItemAction, TaskItemActionRequest, TaskItemStatus, TriggerControlUpdateRequest,
-    TriggerNodeUpdateRequest, UpdateCheckRequest, UpdateJob, UpdateRole, UpdateStatusResponse,
-    UploadChatAttachmentsResponse, UpsertWorkspaceContextFilesRequest, WorkTask, WorkerNodeView,
-    Workspace, WorkspaceAction, WorkspaceActionRequest, WorkspaceContextFile,
-    WorkspaceDetailResponse, WorkspaceFileConflictResponse, WorkspaceFileContentQuery,
-    WorkspaceFileContentResponse, WorkspaceFileDownloadQuery, WorkspaceFileEntry,
-    WorkspaceFileMutationResponse, WorkspaceFileScope, WorkspaceFileSearchQuery,
-    WorkspaceFileSearchResponse, WorkspaceFileSource, WorkspaceFileTreeQuery,
-    WorkspaceFileTreeResponse, WorkspaceFileZone, WorkspaceGitStatusQuery,
+    TriggerNodeUpdateRequest, TurnAttachmentRef, UpdateCheckRequest, UpdateJob, UpdateRole,
+    UpdateStatusResponse, UploadChatAttachmentsResponse, UpsertWorkspaceContextFilesRequest,
+    WorkTask, WorkerNodeView, Workspace, WorkspaceAction, WorkspaceActionRequest,
+    WorkspaceContextFile, WorkspaceDetailResponse, WorkspaceFileConflictResponse,
+    WorkspaceFileContentQuery, WorkspaceFileContentResponse, WorkspaceFileDownloadQuery,
+    WorkspaceFileEntry, WorkspaceFileMutationResponse, WorkspaceFileScope,
+    WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
+    WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceFileZone, WorkspaceGitStatusQuery,
     WorkspaceGitStatusResponse, WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload,
     WorkspaceListQuery, WorkspaceRecoveryContextResponse, WorkspaceResourcesView,
     WorkspaceSessionHistoryResponse, WorkspaceStatus, WorkspaceTmpStatsResponse,
@@ -379,6 +379,30 @@ impl Module for ControlHttpModule {
             self.config.cluster_token.trim().to_string(),
             2,
         );
+        if let Ok(lease) = repo_handle.acquire() {
+            match lease
+                .audit_and_reconcile_orphaned_draft_dispatches(true)
+                .await
+            {
+                Ok(report) if report.anomalies_repaired > 0 => {
+                    tracing::warn!(
+                        event = "draft_dispatch_consistency_repaired",
+                        source = "control_startup",
+                        checked = report.checked_undispatched_drafts,
+                        found = report.anomalies_found,
+                        repaired = report.anomalies_repaired,
+                        "repaired orphaned draft dispatches on control startup"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "startup orphaned draft dispatch consistency check failed"
+                    );
+                }
+            }
+        }
         let recovered_triages = triage_coord.recover_pending_on_startup().await;
         if recovered_triages > 0 {
             tracing::info!(
@@ -3121,6 +3145,7 @@ async fn sync_workspace_files_to_node(
         &node.node.endpoint,
         &url_path,
     )
+    .timeout(Duration::from_secs(30))
     .json(&req)
     .send()
     .await
@@ -3823,7 +3848,7 @@ async fn post_workspace_action(
                 preferred_item_id: None,
             },
             MessageOptions {
-                lane_key: Some(ws_id),
+                lane_key: Some(format!("action:{ws_id}")),
                 ..Default::default()
             },
         )
@@ -4241,11 +4266,23 @@ async fn post_upload_workspace_chat_attachments(
     Ok((StatusCode::CREATED, Json(parsed)))
 }
 
-pub(crate) async fn submit_workspace_turn_inner(
-    s: &HttpState,
-    ws_id: String,
-    req: SubmitWorkspaceTurnRequest,
-) -> Result<SubmitWorkspaceTurnResponse, AppHttpError> {
+pub(crate) struct PreparedWorkspaceTurnPreflight {
+    pub(crate) session_key: String,
+    pub(crate) agent_profile: String,
+    pub(crate) permission_mode: AcpPermissionMode,
+    pub(crate) prompt_trimmed: String,
+    pub(crate) req_model: Option<String>,
+    pub(crate) req_thought_level: Option<String>,
+    pub(crate) attachments: Vec<TurnAttachmentRef>,
+    pub(crate) target_change: bool,
+    pub(crate) preselected_target_node: Option<String>,
+}
+
+pub(crate) async fn prepare_workspace_turn_preflight(
+    lease: &TaskFlowRepo,
+    ws_id: &str,
+    req: &SubmitWorkspaceTurnRequest,
+) -> Result<PreparedWorkspaceTurnPreflight, AppHttpError> {
     let prompt_trimmed = req.prompt.trim().to_string();
     let attachments = req.attachments.clone();
     if prompt_trimmed.is_empty() && attachments.is_empty() {
@@ -4276,11 +4313,7 @@ pub(crate) async fn submit_workspace_turn_inner(
         .filter(|v| !v.is_empty())
         .map(str::to_string);
 
-    let lease = s
-        .repo_handle
-        .acquire()
-        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    let initial_ws = lease.get_workspace(&ws_id).await?;
+    let initial_ws = lease.get_workspace(ws_id).await?;
     let req_model = req_model.or_else(|| {
         initial_ws
             .default_acp_model
@@ -4315,6 +4348,24 @@ pub(crate) async fn submit_workspace_turn_inner(
             TaskFlowError::Conflict(format!("workspace {ws_id} is currently migrating")).into(),
         );
     }
+    if let Some(active_item) = lease
+        .list_workspace_items(ws_id)
+        .await?
+        .into_iter()
+        .find(|it| {
+            matches!(
+                it.status,
+                TaskItemStatus::Running | TaskItemStatus::AwaitingInput
+            )
+        })
+    {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace {ws_id} already has active item {} in {:?}",
+            active_item.item_id, active_item.status
+        ))
+        .into());
+    }
+
     let target_change = req
         .target_node_id
         .as_deref()
@@ -4381,94 +4432,41 @@ pub(crate) async fn submit_workspace_turn_inner(
         }
     }
 
-    let (task, item, reused_idle) = lease
-        .ensure_session_turn_item_with_options(
-            &ws_id,
-            &session_key,
-            &agent_profile,
-            permission_mode,
-            &prompt_trimmed,
-            req_model.as_deref(),
-            req_thought_level.as_deref(),
-            &attachments,
-        )
-        .await?;
-    let ws = lease.get_workspace(&ws_id).await?;
+    Ok(PreparedWorkspaceTurnPreflight {
+        session_key,
+        agent_profile,
+        permission_mode,
+        prompt_trimmed,
+        req_model,
+        req_thought_level,
+        attachments,
+        target_change,
+        preselected_target_node,
+    })
+}
 
-    let main_system_context = if session_key == "main" {
-        crate::subsession_lifecycle::build_workspace_subsession_status_context(&lease, &ws_id)
-            .await
-            .ok()
-            .flatten()
-    } else {
-        None
-    };
-
-    let needs_start_or_resume = ws.status == WorkspaceStatus::Unbound
-        || ws.assigned_node_id.is_none()
-        || matches!(
-            ws.status,
-            WorkspaceStatus::Paused | WorkspaceStatus::Blocked
-        )
-        || target_change;
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_prepared_workspace_turn(
+    s: &HttpState,
+    lease: &TaskFlowRepo,
+    ws: &Workspace,
+    task: &WorkTask,
+    item: &TaskItem,
+    reused_idle: bool,
+    needs_start_or_resume: bool,
+    preflight: &PreparedWorkspaceTurnPreflight,
+    idempotency_key: Option<String>,
+    main_system_context: Option<String>,
+) -> Result<SubmitWorkspaceTurnResponse, AppHttpError> {
+    let ws_id = ws.workspace_id.clone();
+    let session_key = preflight.session_key.clone();
 
     if needs_start_or_resume {
-        let mut updated_item = item.clone();
-        if reused_idle {
-            let mut cfg = item
-                .acp_driver_config()
-                .unwrap_or_else(taskflow_proto::AcpDriverConfig::default);
-            cfg.agent_profile = agent_profile.clone();
-            cfg.session_key = Some(session_key.clone());
-            cfg.permission_mode = permission_mode;
-            cfg.prompt = prompt_trimmed.clone();
-            cfg.attachments = attachments.clone();
-            cfg.system_context = main_system_context.clone();
-            if let Some(ref m) = req_model {
-                cfg.model = Some(m.clone());
-                if m.to_ascii_lowercase().contains("orchestrator") && req_thought_level.is_none() {
-                    cfg.thought_level = None;
-                }
-            }
-            if let Some(ref tl) = req_thought_level {
-                cfg.thought_level = Some(tl.clone());
-            }
-            updated_item = lease
-                .patch_task_item(
-                    &item.item_id,
-                    PatchTaskItemRequest {
-                        driver_config: serde_json::to_value(&cfg).ok(),
-                        exec_command: Some(prompt_trimmed.clone()),
-                        ..Default::default()
-                    },
-                )
-                .await?;
-            if updated_item.status == TaskItemStatus::SessionIdle {
-                let _ = lease
-                    .apply_task_item_action(&updated_item.item_id, TaskItemAction::Pause, None)
-                    .await;
-                let _ = lease
-                    .apply_task_item_action(&updated_item.item_id, TaskItemAction::Resume, None)
-                    .await;
-            }
-        } else if let Some(ref sys_ctx) = main_system_context {
-            let mut cfg = updated_item
-                .acp_driver_config()
-                .unwrap_or_else(taskflow_proto::AcpDriverConfig::default);
-            cfg.system_context = Some(sys_ctx.clone());
-            updated_item = lease
-                .patch_task_item(
-                    &updated_item.item_id,
-                    PatchTaskItemRequest {
-                        driver_config: serde_json::to_value(&cfg).ok(),
-                        ..Default::default()
-                    },
-                )
-                .await?;
-        }
-        let ws = lease.get_workspace(&ws_id).await?;
-
-        let epoch = if let Some(target) = preselected_target_node {
+        let epoch = if let Some(ref target) = preflight.preselected_target_node
+            && (preflight.target_change
+                || ws.assigned_node_id.is_none()
+                || ws.status == WorkspaceStatus::Unbound)
+        {
             let h = s
                 .external
                 .request::<_, Value>(
@@ -4477,13 +4475,13 @@ pub(crate) async fn submit_workspace_turn_inner(
                     MigrationExecuteMsg {
                         workspace_id: ws_id.clone(),
                         req: MigrateWorkspaceRequest {
-                            target_node_id: Some(target),
+                            target_node_id: Some(target.clone()),
                             mode: MigrationMode::LiveCheckpoint,
                             operator: "user".into(),
                             reason: "submit ACP turn on target node".into(),
                             force_takeover: false,
                         },
-                        preferred_item_id: Some(updated_item.item_id.clone()),
+                        preferred_item_id: Some(item.item_id.clone()),
                     },
                     MessageOptions {
                         lane_key: Some(ws_id.clone()),
@@ -4491,7 +4489,7 @@ pub(crate) async fn submit_workspace_turn_inner(
                     },
                 )
                 .map_err(map_hub_err)?;
-            let reply = h.wait(Duration::from_secs(15)).await.map_err(map_hub_err)?;
+            let reply = h.wait(Duration::from_secs(30)).await.map_err(map_hub_err)?;
             let _order: MigrationOrder = decode_reply(reply)?;
             lease.get_workspace(&ws_id).await?.current_epoch
         } else {
@@ -4512,10 +4510,10 @@ pub(crate) async fn submit_workspace_turn_inner(
                             expected_version: None,
                             reason: Some("submit ACP turn".into()),
                         },
-                        preferred_item_id: Some(updated_item.item_id.clone()),
+                        preferred_item_id: Some(item.item_id.clone()),
                     },
                     MessageOptions {
-                        lane_key: Some(ws_id.clone()),
+                        lane_key: Some(format!("action:{ws_id}")),
                         ..Default::default()
                     },
                 )
@@ -4530,8 +4528,8 @@ pub(crate) async fn submit_workspace_turn_inner(
 
         return Ok(SubmitWorkspaceTurnResponse {
             workspace_id: ws_id,
-            task_id: task.task_id,
-            item_id: updated_item.item_id,
+            task_id: task.task_id.clone(),
+            item_id: item.item_id.clone(),
             session_key,
             dispatched_action: "START_OR_RESUME".to_string(),
             epoch,
@@ -4539,35 +4537,6 @@ pub(crate) async fn submit_workspace_turn_inner(
     }
 
     if reused_idle {
-        let mut cfg = item
-            .acp_driver_config()
-            .unwrap_or_else(taskflow_proto::AcpDriverConfig::default);
-        cfg.agent_profile = agent_profile.clone();
-        cfg.session_key = Some(session_key.clone());
-        cfg.permission_mode = permission_mode;
-        cfg.prompt = prompt_trimmed.clone();
-        cfg.attachments = attachments.clone();
-        cfg.system_context = main_system_context.clone();
-        if let Some(ref m) = req_model {
-            cfg.model = Some(m.clone());
-            if m.to_ascii_lowercase().contains("orchestrator") && req_thought_level.is_none() {
-                cfg.thought_level = None;
-            }
-        }
-        if let Some(ref tl) = req_thought_level {
-            cfg.thought_level = Some(tl.clone());
-        }
-        let updated_item = lease
-            .patch_task_item(
-                &item.item_id,
-                PatchTaskItemRequest {
-                    driver_config: serde_json::to_value(&cfg).ok(),
-                    exec_command: Some(prompt_trimmed.clone()),
-                    ..Default::default()
-                },
-            )
-            .await?;
-
         if ws.resource_bundle_digest != ws.node_synced_resource_digest
             && let Some(ref node_id) = ws.assigned_node_id
             && let Ok(node_view) = lease.get_node(node_id).await
@@ -4578,10 +4547,10 @@ pub(crate) async fn submit_workspace_turn_inner(
                 && node_view.node.admin_status != NodeAdminStatus::Offline
                 && node_view.node.health_status != NodeHealthStatus::Unreachable
                 && let Err(err) = crate::resource_sync::sync_workspace_resources_to_node(
-                    &lease,
+                    lease,
                     &s.int_http,
                     &s.cluster_token,
-                    &ws,
+                    ws,
                     ep,
                 )
                 .await
@@ -4594,20 +4563,19 @@ pub(crate) async fn submit_workspace_turn_inner(
             }
         }
 
-        let idem = req
-            .idempotency_key
-            .unwrap_or_else(|| format!("turn-{}", uuid::Uuid::new_v4().simple()));
+        let idem =
+            idempotency_key.unwrap_or_else(|| format!("turn-{}", uuid::Uuid::new_v4().simple()));
         let cmd = WorkspaceInputCommand {
             expected_epoch: ws.current_epoch,
             idempotency_key: idem,
             payload: WorkspaceInputPayload::SendTurn {
                 session_key: session_key.clone(),
-                item_id: Some(updated_item.item_id.clone()),
-                prompt: prompt_trimmed.clone(),
-                model: req_model.clone(),
-                thought_level: req_thought_level.clone(),
-                attachments: attachments.clone(),
-                system_context: main_system_context.clone(),
+                item_id: Some(item.item_id.clone()),
+                prompt: preflight.prompt_trimmed.clone(),
+                model: preflight.req_model.clone(),
+                thought_level: preflight.req_thought_level.clone(),
+                attachments: preflight.attachments.clone(),
+                system_context: main_system_context,
             },
         };
         let input_res: Result<WorkspaceInputAck, AppHttpError> =
@@ -4620,7 +4588,7 @@ pub(crate) async fn submit_workspace_turn_inner(
                 },
                 MessageOptions::default(),
             ) {
-                Ok(h) => match h.wait(Duration::from_secs(15)).await {
+                Ok(h) => match h.wait(Duration::from_secs(30)).await {
                     Ok(reply) => decode_reply::<WorkspaceInputAck>(reply).map_err(AppHttpError),
                     Err(e) => Err(AppHttpError(map_hub_err(e))),
                 },
@@ -4631,8 +4599,8 @@ pub(crate) async fn submit_workspace_turn_inner(
             Ok(_) => {
                 return Ok(SubmitWorkspaceTurnResponse {
                     workspace_id: ws_id,
-                    task_id: task.task_id,
-                    item_id: updated_item.item_id,
+                    task_id: task.task_id.clone(),
+                    item_id: item.item_id.clone(),
                     session_key,
                     dispatched_action: "SEND_TURN".to_string(),
                     epoch: ws.current_epoch,
@@ -4640,12 +4608,11 @@ pub(crate) async fn submit_workspace_turn_inner(
             }
             Err(AppHttpError(TaskFlowError::Conflict(_)))
             | Err(AppHttpError(TaskFlowError::NotFound(_))) => {
-                // Handled below via execute fallback.
-                fallback_execute_acp_turn(s, &lease, &ws, &task, &updated_item).await?;
+                fallback_execute_acp_turn(s, lease, ws, task, item).await?;
                 return Ok(SubmitWorkspaceTurnResponse {
                     workspace_id: ws_id,
-                    task_id: task.task_id,
-                    item_id: updated_item.item_id,
+                    task_id: task.task_id.clone(),
+                    item_id: item.item_id.clone(),
                     session_key,
                     dispatched_action: "SEND_TURN".to_string(),
                     epoch: ws.current_epoch,
@@ -4654,11 +4621,11 @@ pub(crate) async fn submit_workspace_turn_inner(
             Err(AppHttpError(TaskFlowError::EpochFenced(ref msg)))
                 if msg.contains("no active") || msg.contains("not hosted") =>
             {
-                fallback_execute_acp_turn(s, &lease, &ws, &task, &updated_item).await?;
+                fallback_execute_acp_turn(s, lease, ws, task, item).await?;
                 return Ok(SubmitWorkspaceTurnResponse {
                     workspace_id: ws_id,
-                    task_id: task.task_id,
-                    item_id: updated_item.item_id,
+                    task_id: task.task_id.clone(),
+                    item_id: item.item_id.clone(),
                     session_key,
                     dispatched_action: "SEND_TURN".to_string(),
                     epoch: ws.current_epoch,
@@ -4668,23 +4635,6 @@ pub(crate) async fn submit_workspace_turn_inner(
         }
     }
 
-    let mut dispatch_item = item;
-    if let Some(ref sys_ctx) = main_system_context {
-        let mut cfg = dispatch_item
-            .acp_driver_config()
-            .unwrap_or_else(taskflow_proto::AcpDriverConfig::default);
-        cfg.system_context = Some(sys_ctx.clone());
-        dispatch_item = lease
-            .patch_task_item(
-                &dispatch_item.item_id,
-                PatchTaskItemRequest {
-                    driver_config: serde_json::to_value(&cfg).ok(),
-                    ..Default::default()
-                },
-            )
-            .await?;
-    }
-
     let h = s
         .external
         .request::<_, Value>(
@@ -4692,7 +4642,7 @@ pub(crate) async fn submit_workspace_turn_inner(
             Destination::Component(ComponentRef::module("state-ledger")),
             WorkspaceDispatchNextMsg {
                 workspace_id: ws_id.clone(),
-                preferred_item_id: Some(dispatch_item.item_id.clone()),
+                preferred_item_id: Some(item.item_id.clone()),
             },
             MessageOptions {
                 lane_key: Some(format!("dispatch:{ws_id}")),
@@ -4708,12 +4658,176 @@ pub(crate) async fn submit_workspace_turn_inner(
 
     Ok(SubmitWorkspaceTurnResponse {
         workspace_id: ws_id,
-        task_id: task.task_id,
-        item_id: dispatch_item.item_id,
+        task_id: task.task_id.clone(),
+        item_id: item.item_id.clone(),
         session_key,
         dispatched_action: "DISPATCH_ITEM".to_string(),
         epoch: ws.current_epoch,
     })
+}
+
+pub(crate) async fn submit_workspace_turn_inner(
+    s: &HttpState,
+    ws_id: String,
+    req: SubmitWorkspaceTurnRequest,
+) -> Result<SubmitWorkspaceTurnResponse, AppHttpError> {
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let preflight = prepare_workspace_turn_preflight(&lease, &ws_id, &req).await?;
+
+    let (task, item, reused_idle) = lease
+        .ensure_session_turn_item_with_options(
+            &ws_id,
+            &preflight.session_key,
+            &preflight.agent_profile,
+            preflight.permission_mode,
+            &preflight.prompt_trimmed,
+            preflight.req_model.as_deref(),
+            preflight.req_thought_level.as_deref(),
+            &preflight.attachments,
+        )
+        .await?;
+    let ws = lease.get_workspace(&ws_id).await?;
+
+    let main_system_context = if preflight.session_key == "main" {
+        crate::subsession_lifecycle::build_workspace_subsession_status_context(&lease, &ws_id)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+
+    let needs_start_or_resume = ws.status == WorkspaceStatus::Unbound
+        || ws.assigned_node_id.is_none()
+        || matches!(
+            ws.status,
+            WorkspaceStatus::Paused | WorkspaceStatus::Blocked
+        )
+        || preflight.target_change;
+
+    let mut updated_item = item;
+    if needs_start_or_resume {
+        if reused_idle {
+            let mut cfg = updated_item
+                .acp_driver_config()
+                .unwrap_or_else(taskflow_proto::AcpDriverConfig::default);
+            cfg.agent_profile = preflight.agent_profile.clone();
+            cfg.session_key = Some(preflight.session_key.clone());
+            cfg.permission_mode = preflight.permission_mode;
+            cfg.prompt = preflight.prompt_trimmed.clone();
+            cfg.attachments = preflight.attachments.clone();
+            cfg.system_context = main_system_context.clone();
+            if let Some(ref m) = preflight.req_model {
+                cfg.model = Some(m.clone());
+                if m.to_ascii_lowercase().contains("orchestrator")
+                    && preflight.req_thought_level.is_none()
+                {
+                    cfg.thought_level = None;
+                }
+            }
+            if let Some(ref tl) = preflight.req_thought_level {
+                cfg.thought_level = Some(tl.clone());
+            }
+            updated_item = lease
+                .patch_task_item(
+                    &updated_item.item_id,
+                    PatchTaskItemRequest {
+                        driver_config: serde_json::to_value(&cfg).ok(),
+                        exec_command: Some(preflight.prompt_trimmed.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            if updated_item.status == TaskItemStatus::SessionIdle {
+                let _ = lease
+                    .apply_task_item_action(&updated_item.item_id, TaskItemAction::Pause, None)
+                    .await;
+                if let Ok(resumed) = lease
+                    .apply_task_item_action(&updated_item.item_id, TaskItemAction::Resume, None)
+                    .await
+                {
+                    updated_item = resumed;
+                }
+            }
+        } else if let Some(ref sys_ctx) = main_system_context {
+            let mut cfg = updated_item
+                .acp_driver_config()
+                .unwrap_or_else(taskflow_proto::AcpDriverConfig::default);
+            cfg.system_context = Some(sys_ctx.clone());
+            updated_item = lease
+                .patch_task_item(
+                    &updated_item.item_id,
+                    PatchTaskItemRequest {
+                        driver_config: serde_json::to_value(&cfg).ok(),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+        }
+    } else if reused_idle {
+        let mut cfg = updated_item
+            .acp_driver_config()
+            .unwrap_or_else(taskflow_proto::AcpDriverConfig::default);
+        cfg.agent_profile = preflight.agent_profile.clone();
+        cfg.session_key = Some(preflight.session_key.clone());
+        cfg.permission_mode = preflight.permission_mode;
+        cfg.prompt = preflight.prompt_trimmed.clone();
+        cfg.attachments = preflight.attachments.clone();
+        cfg.system_context = main_system_context.clone();
+        if let Some(ref m) = preflight.req_model {
+            cfg.model = Some(m.clone());
+            if m.to_ascii_lowercase().contains("orchestrator")
+                && preflight.req_thought_level.is_none()
+            {
+                cfg.thought_level = None;
+            }
+        }
+        if let Some(ref tl) = preflight.req_thought_level {
+            cfg.thought_level = Some(tl.clone());
+        }
+        updated_item = lease
+            .patch_task_item(
+                &updated_item.item_id,
+                PatchTaskItemRequest {
+                    driver_config: serde_json::to_value(&cfg).ok(),
+                    exec_command: Some(preflight.prompt_trimmed.clone()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+    } else if let Some(ref sys_ctx) = main_system_context {
+        let mut cfg = updated_item
+            .acp_driver_config()
+            .unwrap_or_else(taskflow_proto::AcpDriverConfig::default);
+        cfg.system_context = Some(sys_ctx.clone());
+        updated_item = lease
+            .patch_task_item(
+                &updated_item.item_id,
+                PatchTaskItemRequest {
+                    driver_config: serde_json::to_value(&cfg).ok(),
+                    ..Default::default()
+                },
+            )
+            .await?;
+    }
+
+    let ws = lease.get_workspace(&ws_id).await?;
+    execute_prepared_workspace_turn(
+        s,
+        &lease,
+        &ws,
+        &task,
+        &updated_item,
+        reused_idle,
+        needs_start_or_resume,
+        &preflight,
+        req.idempotency_key,
+        main_system_context,
+    )
+    .await
 }
 
 async fn fallback_execute_acp_turn(
@@ -4739,7 +4853,11 @@ async fn fallback_execute_acp_turn(
         task: task.clone(),
         item: updated_item.clone(),
     };
-    let mut b = s.int_http.post(&exec_url).json(&exec_req);
+    let mut b = s
+        .int_http
+        .post(&exec_url)
+        .timeout(Duration::from_secs(30))
+        .json(&exec_req);
     if !s.cluster_token.trim().is_empty() {
         b = b.header("X-TaskFlow-Cluster-Token", s.cluster_token.trim());
     }
@@ -4771,7 +4889,7 @@ async fn fallback_execute_acp_turn(
                     preferred_item_id: Some(updated_item.item_id.clone()),
                 },
                 MessageOptions {
-                    lane_key: Some(ws.workspace_id.clone()),
+                    lane_key: Some(format!("action:{}", ws.workspace_id)),
                     ..Default::default()
                 },
             )

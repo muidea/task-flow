@@ -6187,3 +6187,1454 @@ async fn draft_subsession_reopen_followup_main_and_idle_running_helpers() {
         TaskItemStatus::SessionIdle
     );
 }
+
+#[tokio::test]
+async fn report_workspace_status_only_bumps_version_on_state_change() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("node-ver-test".into()),
+        name: "node-ver-test".into(),
+        endpoint: "http://127.0.0.1:19998".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["acp:agy".into()],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo {
+            os_family: "linux".into(),
+            ..Default::default()
+        }),
+    })
+    .await
+    .unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("ws-ver-test".into()),
+                name: "Version Churn Guard".into(),
+                owner_group: "default".into(),
+                common_goal: "test".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-ver-test".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "test".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws_bound, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord.order_id,
+            Some("node-ver-test"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    let tok = ws_bound.instance_token.clone().unwrap();
+
+    let (task, item, _) = repo
+        .ensure_session_turn_item(
+            &ws.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "hello",
+        )
+        .await
+        .unwrap();
+
+    // First ACTIVE transition bumps version.
+    let ws_active = repo
+        .report_workspace_status(
+            &ws.workspace_id,
+            ReportWorkspaceStatusRequest {
+                epoch: ws_bound.current_epoch,
+                instance_token: tok.clone(),
+                status: Some(WorkspaceStatus::Active),
+                active_task_id: Some(task.task_id.clone()),
+                active_item_id: Some(item.item_id.clone()),
+                item_status: Some(TaskItemStatus::Running),
+                item_progress_pct: Some(10),
+                pending_interaction: None,
+                clear_pending_interaction: false,
+                disk_quota_exceeded: false,
+                last_error: None,
+            },
+        )
+        .await
+        .unwrap();
+    let v_active = ws_active.version;
+
+    // Telemetry-only progress update while still ACTIVE must NOT bump version.
+    let ws_tele = repo
+        .report_workspace_status(
+            &ws.workspace_id,
+            ReportWorkspaceStatusRequest {
+                epoch: ws_active.current_epoch,
+                instance_token: tok.clone(),
+                status: Some(WorkspaceStatus::Active),
+                active_task_id: Some(task.task_id.clone()),
+                active_item_id: Some(item.item_id.clone()),
+                item_status: None,
+                item_progress_pct: Some(42),
+                pending_interaction: None,
+                clear_pending_interaction: false,
+                disk_quota_exceeded: false,
+                last_error: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws_tele.version, v_active);
+
+    // State/error transition (`Blocked` + error) MUST bump version.
+    let ws_blocked = repo
+        .report_workspace_status(
+            &ws.workspace_id,
+            ReportWorkspaceStatusRequest {
+                epoch: ws_active.current_epoch,
+                instance_token: tok,
+                status: Some(WorkspaceStatus::Blocked),
+                active_task_id: Some(task.task_id),
+                active_item_id: Some(item.item_id),
+                item_status: Some(TaskItemStatus::Failed),
+                item_progress_pct: Some(42),
+                pending_interaction: None,
+                clear_pending_interaction: false,
+                disk_quota_exceeded: false,
+                last_error: Some("boom".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws_blocked.version, v_active + 1);
+
+    let err = repo
+        .apply_workspace_action(
+            &ws.workspace_id,
+            WorkspaceAction::Resume,
+            Some(v_active),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, taskflow_proto::TaskFlowError::Conflict(_)));
+
+    let resumed = repo
+        .apply_workspace_action(
+            &ws.workspace_id,
+            WorkspaceAction::Resume,
+            Some(v_active + 1),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed.status, WorkspaceStatus::Idle);
+    assert!(resumed.last_error.is_none());
+}
+
+#[tokio::test]
+async fn draft_dispatch_work_task_atomic_commits_and_rolls_back_cleanly() {
+    use taskflow_proto::{
+        AttachmentHandoverStatus, DraftDispatchMode, DraftDomain, DraftKind, DraftSource,
+        DraftStatus, SubsessionReclaimStatus,
+    };
+    use taskflow_storage::{
+        AtomicWorkTaskDraftDispatch, AttachmentHandoverUpdate, CreateDraftRecord,
+        DraftDispatchRecord, NewDraftAttachmentRecord,
+    };
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("ws-wt-atomic".into()),
+                name: "WorkTask Atomic".into(),
+                owner_group: "default".into(),
+                common_goal: "test".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let draft = repo
+        .create_draft(CreateDraftRecord {
+            draft_id: Some("DRF-WT-ATOMIC-1".into()),
+            raw_content: "原子派发测试".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some("原子派发".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Todo),
+            tags: vec![],
+            priority: Some(TaskPriority::P2),
+            initial_locked_fields: None,
+        })
+        .await
+        .unwrap();
+    let att = repo
+        .add_draft_attachment(NewDraftAttachmentRecord {
+            attachment_id: None,
+            draft_id: draft.draft_id.clone(),
+            original_filename: "spec.md".into(),
+            mime_type: "text/markdown".into(),
+            size_bytes: 128,
+            sha256: sha256_hex('a'),
+            storage_rel_path: format!("{}/spec.md", draft.draft_id),
+        })
+        .await
+        .unwrap();
+
+    // 1. Missing attachment update mid-transaction MUST roll back work_tasks & task_items completely.
+    let err = repo
+        .dispatch_draft_work_task_atomic(AtomicWorkTaskDraftDispatch {
+            draft_id: draft.draft_id.clone(),
+            dispatched_mode: DraftDispatchMode::WorkTask,
+            workspace_id: ws.workspace_id.clone(),
+            existing_task_id: None,
+            create_task_req: Some(CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: None,
+                name: "Will Rollback".into(),
+                goal_description: "test".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({ "source_draft_id": draft.draft_id }),
+            }),
+            create_item_req: CreateTaskItemRequest {
+                item_id: None,
+                step_index: None,
+                name: "Will Rollback Item".into(),
+                depends_on: vec![],
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "agent_profile": "agy",
+                    "session_key": "draft-1",
+                    "session_mode": "SINGLE_TURN",
+                    "prompt": "【来自 L0 临时草案 DRF-WT-ATOMIC-1 的正式分派】",
+                })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+            session_key: Some("draft-1".into()),
+            commit_sha: Some(sha1_hex('1')),
+            attachment_updates: vec![AttachmentHandoverUpdate {
+                attachment_id: "ATT-MISSING".into(),
+                handover_status: AttachmentHandoverStatus::HandedOver,
+                handover_workspace_id: Some(ws.workspace_id.clone()),
+                handover_rel_path: Some("drafts/DRF-WT-ATOMIC-1/missing.md".into()),
+                handover_commit_sha: Some(sha1_hex('1')),
+            }],
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TaskFlowError::NotFound(_)));
+    assert!(
+        repo.list_work_tasks(&ws.workspace_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        repo.list_workspace_items(&ws.workspace_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        repo.get_draft(&draft.draft_id).await.unwrap().status,
+        DraftStatus::Captured
+    );
+
+    // 2. Migrating workspace MUST reject and create 0 tasks/items.
+    repo.set_workspace_status(&ws.workspace_id, WorkspaceStatus::Migrating, None)
+        .await
+        .unwrap();
+    let err_mig = repo
+        .dispatch_draft_work_task_atomic(AtomicWorkTaskDraftDispatch {
+            draft_id: draft.draft_id.clone(),
+            dispatched_mode: DraftDispatchMode::WorkTask,
+            workspace_id: ws.workspace_id.clone(),
+            existing_task_id: None,
+            create_task_req: Some(CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: None,
+                name: "Migrating Reject".into(),
+                goal_description: "test".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({ "source_draft_id": draft.draft_id }),
+            }),
+            create_item_req: CreateTaskItemRequest {
+                item_id: None,
+                step_index: None,
+                name: "Migrating Reject Item".into(),
+                depends_on: vec![],
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "agent_profile": "agy",
+                    "session_key": "draft-1",
+                    "session_mode": "SINGLE_TURN",
+                    "prompt": "【来自 L0 临时草案 DRF-WT-ATOMIC-1 的正式分派】",
+                })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+            session_key: Some("draft-1".into()),
+            commit_sha: None,
+            attachment_updates: vec![],
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err_mig, TaskFlowError::Conflict(_)));
+    assert!(
+        repo.list_work_tasks(&ws.workspace_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        repo.list_workspace_items(&ws.workspace_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    repo.set_workspace_status(&ws.workspace_id, WorkspaceStatus::Unbound, None)
+        .await
+        .unwrap();
+
+    // 3. Happy path commits WorkTask, READY TaskItem, DISPATCHED draft, and HANDED_OVER attachment atomically.
+    let res = repo
+        .dispatch_draft_work_task_atomic(AtomicWorkTaskDraftDispatch {
+            draft_id: draft.draft_id.clone(),
+            dispatched_mode: DraftDispatchMode::WorkTask,
+            workspace_id: ws.workspace_id.clone(),
+            existing_task_id: None,
+            create_task_req: Some(CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: None,
+                name: "Atomic Success".into(),
+                goal_description: "test".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({ "source_draft_id": draft.draft_id }),
+            }),
+            create_item_req: CreateTaskItemRequest {
+                item_id: None,
+                step_index: None,
+                name: "Atomic Success Item".into(),
+                depends_on: vec![],
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "agent_profile": "agy",
+                    "session_key": "draft-1",
+                    "session_mode": "SINGLE_TURN",
+                    "prompt": "【来自 L0 临时草案 DRF-WT-ATOMIC-1 的正式分派】",
+                })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+            session_key: Some("draft-1".into()),
+            commit_sha: Some(sha1_hex('2')),
+            attachment_updates: vec![AttachmentHandoverUpdate {
+                attachment_id: att.attachment_id.clone(),
+                handover_status: AttachmentHandoverStatus::HandedOver,
+                handover_workspace_id: Some(ws.workspace_id.clone()),
+                handover_rel_path: Some("drafts/DRF-WT-ATOMIC-1/spec.md".into()),
+                handover_commit_sha: Some(sha1_hex('2')),
+            }],
+        })
+        .await
+        .unwrap();
+    assert_eq!(res.draft.status, DraftStatus::Dispatched);
+    assert_eq!(res.item.status, TaskItemStatus::Ready);
+    assert_eq!(
+        res.draft.dispatched_item_id.as_deref(),
+        Some(res.item.item_id.as_str())
+    );
+    assert_eq!(
+        res.draft.subsession_reclaim_status,
+        Some(SubsessionReclaimStatus::Active)
+    );
+    assert_eq!(
+        res.cleanup_paths,
+        vec![format!("{}/spec.md", draft.draft_id)]
+    );
+    assert_eq!(
+        res.draft.attachments[0].handover_status,
+        AttachmentHandoverStatus::HandedOver
+    );
+
+    // 4. Already-dispatched draft on second draft_id check -> rejected cleanly, duplicate dispatch impossible.
+    let err_dup = repo
+        .mark_draft_dispatched(DraftDispatchRecord {
+            draft_id: draft.draft_id.clone(),
+            dispatched_mode: DraftDispatchMode::WorkTask,
+            workspace_id: ws.workspace_id.clone(),
+            task_id: None,
+            item_id: None,
+            session_key: None,
+            commit_sha: None,
+            attachment_updates: vec![],
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err_dup, TaskFlowError::Conflict(_)));
+}
+
+#[tokio::test]
+async fn draft_dispatch_acp_turn_atomic_commits_and_rolls_back_cleanly() {
+    use taskflow_proto::{
+        AttachmentHandoverStatus, DraftDispatchMode, DraftDomain, DraftKind, DraftSource,
+        DraftStatus,
+    };
+    use taskflow_storage::{
+        AtomicAcpTurnDraftDispatch, AttachmentHandoverUpdate, CreateDraftRecord,
+        NewDraftAttachmentRecord,
+    };
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("node-acp-atomic".into()),
+        name: "Node ACP".into(),
+        endpoint: "sim://node-acp-atomic".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["acp:agy".into()],
+        max_slots: 4,
+        disk_total_mb: 10000,
+        disk_used_mb: 100,
+        host_info: None,
+    })
+    .await
+    .unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("ws-acp-atomic".into()),
+                name: "ACP Atomic".into(),
+                owner_group: "default".into(),
+                common_goal: "test".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-acp-atomic".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "test".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord.order_id,
+            Some("node-acp-atomic"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    let tok = ws.instance_token.clone().unwrap();
+
+    // 1. Missing attachment rolls back newly created ACP work_task + task_item.
+    let d1 = repo
+        .create_draft(CreateDraftRecord {
+            draft_id: Some("DRF-ACP-A1".into()),
+            raw_content: "acp turn 1".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some("ACP 1".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Todo),
+            tags: vec![],
+            priority: Some(TaskPriority::P2),
+            initial_locked_fields: None,
+        })
+        .await
+        .unwrap();
+    let err_att = repo
+        .dispatch_draft_acp_turn_atomic(AtomicAcpTurnDraftDispatch {
+            draft_id: d1.draft_id.clone(),
+            workspace_id: ws.workspace_id.clone(),
+            session_key: "draft-a1".into(),
+            agent_profile: "agy".into(),
+            permission_mode: AcpPermissionMode::AutoInWorkspace,
+            prompt: "【来自 L0 临时草案 DRF-ACP-A1 的正式分派】".into(),
+            model: None,
+            thought_level: None,
+            attachments: vec![],
+            main_system_context: None,
+            commit_sha: None,
+            attachment_updates: vec![AttachmentHandoverUpdate {
+                attachment_id: "ATT-NONEXISTENT".into(),
+                handover_status: AttachmentHandoverStatus::HandedOver,
+                handover_workspace_id: Some(ws.workspace_id.clone()),
+                handover_rel_path: Some("drafts/DRF-ACP-A1/x.txt".into()),
+                handover_commit_sha: None,
+            }],
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err_att, TaskFlowError::NotFound(_)));
+    assert!(
+        repo.list_work_tasks(&ws.workspace_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        repo.list_workspace_items(&ws.workspace_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        repo.get_draft(&d1.draft_id).await.unwrap().status,
+        DraftStatus::Captured
+    );
+
+    // 2. Fresh isolated `draft-*` atomic dispatch succeeds.
+    let att1 = repo
+        .add_draft_attachment(NewDraftAttachmentRecord {
+            attachment_id: None,
+            draft_id: d1.draft_id.clone(),
+            original_filename: "notes.txt".into(),
+            mime_type: "text/plain".into(),
+            size_bytes: 32,
+            sha256: sha256_hex('n'),
+            storage_rel_path: format!("{}/notes.txt", d1.draft_id),
+        })
+        .await
+        .unwrap();
+    let res1 = repo
+        .dispatch_draft_acp_turn_atomic(AtomicAcpTurnDraftDispatch {
+            draft_id: d1.draft_id.clone(),
+            workspace_id: ws.workspace_id.clone(),
+            session_key: "draft-a1".into(),
+            agent_profile: "agy".into(),
+            permission_mode: AcpPermissionMode::AutoInWorkspace,
+            prompt: "【来自 L0 临时草案 DRF-ACP-A1 的正式分派】".into(),
+            model: None,
+            thought_level: None,
+            attachments: vec![],
+            main_system_context: None,
+            commit_sha: Some(sha1_hex('a')),
+            attachment_updates: vec![AttachmentHandoverUpdate {
+                attachment_id: att1.attachment_id.clone(),
+                handover_status: AttachmentHandoverStatus::HandedOver,
+                handover_workspace_id: Some(ws.workspace_id.clone()),
+                handover_rel_path: Some("drafts/DRF-ACP-A1/notes.txt".into()),
+                handover_commit_sha: Some(sha1_hex('a')),
+            }],
+        })
+        .await
+        .unwrap();
+    assert_eq!(res1.draft.status, DraftStatus::Dispatched);
+    assert_eq!(res1.draft.dispatched_mode, Some(DraftDispatchMode::AcpTurn));
+    assert_eq!(res1.item.status, TaskItemStatus::Ready);
+    assert!(!res1.reused_idle);
+    assert!(!res1.needs_start_or_resume);
+    assert_eq!(
+        res1.cleanup_paths,
+        vec![format!("{}/notes.txt", d1.draft_id)]
+    );
+
+    // 3. When an item is actively RUNNING, ACP_TURN atomic dispatch rejects cleanly without mutating the draft.
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Active),
+            active_task_id: Some(res1.task.task_id.clone()),
+            active_item_id: Some(res1.item.item_id.clone()),
+            item_status: Some(TaskItemStatus::Running),
+            item_progress_pct: Some(25),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            disk_quota_exceeded: false,
+            last_error: None,
+        },
+    )
+    .await
+    .unwrap();
+    let d2 = repo
+        .create_draft(CreateDraftRecord {
+            draft_id: Some("DRF-ACP-A2".into()),
+            raw_content: "acp busy test".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some("ACP Busy".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Todo),
+            tags: vec![],
+            priority: Some(TaskPriority::P2),
+            initial_locked_fields: None,
+        })
+        .await
+        .unwrap();
+    let err_busy = repo
+        .dispatch_draft_acp_turn_atomic(AtomicAcpTurnDraftDispatch {
+            draft_id: d2.draft_id.clone(),
+            workspace_id: ws.workspace_id.clone(),
+            session_key: "draft-a2".into(),
+            agent_profile: "agy".into(),
+            permission_mode: AcpPermissionMode::AutoInWorkspace,
+            prompt: "【来自 L0 临时草案 DRF-ACP-A2 的正式分派】".into(),
+            model: None,
+            thought_level: None,
+            attachments: vec![],
+            main_system_context: None,
+            commit_sha: None,
+            attachment_updates: vec![],
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err_busy, TaskFlowError::Conflict(_)));
+    assert_eq!(
+        repo.get_draft(&d2.draft_id).await.unwrap().status,
+        DraftStatus::Captured
+    );
+
+    // 4. Transition `draft-a1` to SESSION_IDLE; reusing `main` or `draft-a1` via atomic dispatch preserves SessionIdle when Idle and resets to Ready when Paused.
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            context_revision: 1,
+            git_branch: "ws/ws-acp-atomic/epoch-1".into(),
+            git_commit_sha: sha1_hex('b'),
+            context_digest_sha256: sha256_hex('b'),
+            trigger_task_id: Some(res1.task.task_id.clone()),
+            trigger_item_id: Some(res1.item.item_id.clone()),
+            active_item_cursor: Default::default(),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("node-acp-atomic".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(100),
+            structured_outcome: None,
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+        },
+    )
+    .await
+    .unwrap();
+    repo.reopen_draft(&d1.draft_id).await.unwrap();
+    let res_reused_idle = repo
+        .dispatch_draft_acp_turn_atomic(AtomicAcpTurnDraftDispatch {
+            draft_id: d1.draft_id.clone(),
+            workspace_id: ws.workspace_id.clone(),
+            session_key: "draft-a1".into(),
+            agent_profile: "agy".into(),
+            permission_mode: AcpPermissionMode::AutoInWorkspace,
+            prompt: "【来自 L0 临时草案 DRF-ACP-A1 的正式分派】reused on idle".into(),
+            model: None,
+            thought_level: None,
+            attachments: vec![],
+            main_system_context: None,
+            commit_sha: None,
+            attachment_updates: vec![],
+        })
+        .await
+        .unwrap();
+    assert!(res_reused_idle.reused_idle);
+    assert!(!res_reused_idle.needs_start_or_resume);
+    assert_eq!(res_reused_idle.item.item_id, res1.item.item_id);
+    assert_eq!(res_reused_idle.item.status, TaskItemStatus::SessionIdle);
+
+    // Pause workspace and reuse `draft-a1` -> item must atomically transition SessionIdle -> Ready inside tx.
+    repo.apply_workspace_action(&ws.workspace_id, WorkspaceAction::Pause, None, None)
+        .await
+        .unwrap();
+    repo.reopen_draft(&d1.draft_id).await.unwrap();
+    let res_reused_paused = repo
+        .dispatch_draft_acp_turn_atomic(AtomicAcpTurnDraftDispatch {
+            draft_id: d1.draft_id.clone(),
+            workspace_id: ws.workspace_id.clone(),
+            session_key: "draft-a1".into(),
+            agent_profile: "agy".into(),
+            permission_mode: AcpPermissionMode::AutoInWorkspace,
+            prompt: "【来自 L0 临时草案 DRF-ACP-A1 的正式分派】reused on paused".into(),
+            model: None,
+            thought_level: None,
+            attachments: vec![],
+            main_system_context: None,
+            commit_sha: None,
+            attachment_updates: vec![],
+        })
+        .await
+        .unwrap();
+    assert!(res_reused_paused.reused_idle);
+    assert!(res_reused_paused.needs_start_or_resume);
+    assert_eq!(res_reused_paused.item.status, TaskItemStatus::Ready);
+}
+
+#[tokio::test]
+async fn draft_followup_atomic_rolls_back_on_cas_mismatch() {
+    use taskflow_proto::{DraftDispatchMode, DraftDomain, DraftKind, DraftSource, DraftStatus};
+    use taskflow_storage::{
+        AtomicDraftFollowupInput, AtomicWorkTaskDraftDispatch, CreateDraftRecord,
+    };
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("ws-fu-atomic".into()),
+                name: "Followup Atomic".into(),
+                owner_group: "default".into(),
+                common_goal: "test".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let draft = repo
+        .create_draft(CreateDraftRecord {
+            draft_id: Some("DRF-FU-ATOMIC".into()),
+            raw_content: "followup test".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some("Followup".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Todo),
+            tags: vec![],
+            priority: Some(TaskPriority::P2),
+            initial_locked_fields: None,
+        })
+        .await
+        .unwrap();
+    let disp = repo
+        .dispatch_draft_work_task_atomic(AtomicWorkTaskDraftDispatch {
+            draft_id: draft.draft_id.clone(),
+            dispatched_mode: DraftDispatchMode::WorkTask,
+            workspace_id: ws.workspace_id.clone(),
+            existing_task_id: None,
+            create_task_req: Some(CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: None,
+                name: "Followup Base".into(),
+                goal_description: "test".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({ "source_draft_id": draft.draft_id }),
+            }),
+            create_item_req: CreateTaskItemRequest {
+                item_id: None,
+                step_index: None,
+                name: "Base Item".into(),
+                depends_on: vec![],
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "agent_profile": "agy",
+                    "session_key": "draft-fu",
+                    "session_mode": "SINGLE_TURN",
+                    "prompt": "【来自 L0 临时草案 DRF-FU-ATOMIC 的正式分派】",
+                })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+            session_key: Some("draft-fu".into()),
+            commit_sha: None,
+            attachment_updates: vec![],
+        })
+        .await
+        .unwrap();
+
+    // CAS mismatch on expected_item_id MUST roll back the newly inserted follow-up item.
+    let err = repo
+        .create_draft_followup_atomic(AtomicDraftFollowupInput {
+            draft_id: draft.draft_id.clone(),
+            expected_item_id: Some("ITM-STALE-ITEM".into()),
+            workspace_id: ws.workspace_id.clone(),
+            existing_task_id: Some(disp.task.task_id.clone()),
+            create_task_req: None,
+            create_item_req: CreateTaskItemRequest {
+                item_id: None,
+                step_index: None,
+                name: "Orphan Followup Should Rollback".into(),
+                depends_on: vec![],
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "agent_profile": "agy",
+                    "session_key": "draft-fu-r1",
+                    "session_mode": "SINGLE_TURN",
+                    "prompt": "followup round 1",
+                })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+            session_key: "draft-fu-r1".into(),
+            review_status: Some("MANUAL_FOLLOWUP".into()),
+            review_note: Some("note".into()),
+            supersede_failed_item_id: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TaskFlowError::Conflict(_)));
+    let items_after_err = repo.list_workspace_items(&ws.workspace_id).await.unwrap();
+    assert_eq!(items_after_err.len(), 1);
+    assert_eq!(items_after_err[0].item_id, disp.item.item_id);
+
+    // Valid follow-up commits atomically.
+    let ok_res = repo
+        .create_draft_followup_atomic(AtomicDraftFollowupInput {
+            draft_id: draft.draft_id.clone(),
+            expected_item_id: Some(disp.item.item_id.clone()),
+            workspace_id: ws.workspace_id.clone(),
+            existing_task_id: Some(disp.task.task_id.clone()),
+            create_task_req: None,
+            create_item_req: CreateTaskItemRequest {
+                item_id: None,
+                step_index: None,
+                name: "Followup Round 1".into(),
+                depends_on: vec![],
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "agent_profile": "agy",
+                    "session_key": "draft-fu-r1",
+                    "session_mode": "SINGLE_TURN",
+                    "prompt": "followup round 1",
+                })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+            session_key: "draft-fu-r1".into(),
+            review_status: Some("MANUAL_FOLLOWUP".into()),
+            review_note: Some("note".into()),
+            supersede_failed_item_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(ok_res.draft.status, DraftStatus::Dispatched);
+    assert_eq!(ok_res.draft.followup_count, 1);
+    assert_eq!(
+        ok_res.draft.dispatched_item_id.as_deref(),
+        Some(ok_res.item.item_id.as_str())
+    );
+    assert_eq!(
+        repo.list_workspace_items(&ws.workspace_id)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn draft_dispatch_consistency_audit_and_reconcile_repairs_orphans_without_false_positives() {
+    use taskflow_proto::{
+        DraftDispatchAudit, DraftDispatchMode, DraftDomain, DraftKind, DraftSource, DraftStatus,
+        SubsessionReclaimStatus,
+    };
+    use taskflow_storage::{CreateDraftRecord, DraftDispatchRecord};
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("node-recon".into()),
+        name: "Node Recon".into(),
+        endpoint: "sim://node-recon".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["acp:agy".into()],
+        max_slots: 4,
+        disk_total_mb: 10000,
+        disk_used_mb: 100,
+        host_info: None,
+    })
+    .await
+    .unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("ws-recon".into()),
+                name: "Reconcile WS".into(),
+                owner_group: "default".into(),
+                common_goal: "test".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::default(),
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-recon".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "test".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord.order_id,
+            Some("node-recon"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    let tok = ws.instance_token.clone().unwrap();
+
+    // Orphan 1: WorkTask draft stuck in CAPTURED/TRIAGED with a COMPLETED ephemeral `draft-*` item.
+    let d_orphan_wt = repo
+        .create_draft(CreateDraftRecord {
+            draft_id: Some("DRF-ORPHAN-WT".into()),
+            raw_content: "orphan wt".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some("Orphan WT".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Issue),
+            tags: vec![],
+            priority: Some(TaskPriority::P1),
+            initial_locked_fields: None,
+        })
+        .await
+        .unwrap();
+    let wt_orphan = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: None,
+                name: "Orphan WT".into(),
+                goal_description: "test".into(),
+                priority: TaskPriority::P1,
+                task_params: json!({ "source_draft_id": d_orphan_wt.draft_id }),
+            },
+        )
+        .await
+        .unwrap();
+    let item_orphan_wt = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &wt_orphan.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: None,
+                name: "Orphan WT Item".into(),
+                depends_on: vec![],
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "agent_profile": "agy",
+                    "session_key": "draft-orphanwt",
+                    "session_mode": "SINGLE_TURN",
+                    "prompt": format!("【来自 L0 临时草案 {} 的正式分派】\n正文", d_orphan_wt.draft_id),
+                })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            context_revision: 1,
+            git_branch: "ws/ws-recon/epoch-1".into(),
+            git_commit_sha: sha1_hex('c'),
+            context_digest_sha256: sha256_hex('c'),
+            trigger_task_id: Some(wt_orphan.task_id.clone()),
+            trigger_item_id: Some(item_orphan_wt.item_id.clone()),
+            active_item_cursor: Default::default(),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("node-recon".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            structured_outcome: None,
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Orphan 2: AcpTurn draft whose `ensure_session_turn_item_with_options` committed but draft was not marked DISPATCHED.
+    let d_orphan_acp = repo
+        .create_draft(CreateDraftRecord {
+            draft_id: Some("DRF-ORPHAN-ACP".into()),
+            raw_content: "orphan acp".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some("Orphan ACP".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Todo),
+            tags: vec![],
+            priority: Some(TaskPriority::P2),
+            initial_locked_fields: None,
+        })
+        .await
+        .unwrap();
+    let (acp_task, acp_item, _) = repo
+        .ensure_session_turn_item_with_options(
+            &ws.workspace_id,
+            "draft-orphanacp",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            &format!(
+                "【来自 L0 临时草案 {} 的正式分派】\n正文",
+                d_orphan_acp.draft_id
+            ),
+            None,
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Active),
+            active_task_id: Some(acp_task.task_id.clone()),
+            active_item_id: Some(acp_item.item_id.clone()),
+            item_status: Some(TaskItemStatus::Running),
+            item_progress_pct: Some(30),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            disk_quota_exceeded: false,
+            last_error: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Negative control 1: Reopened draft (retains dispatched_item_id, status = TRIAGED) MUST NOT be auto-re-dispatched.
+    let d_reopened = repo
+        .create_draft(CreateDraftRecord {
+            draft_id: Some("DRF-NEG-REOPENED".into()),
+            raw_content: "reopened".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some("Neg Reopened".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Note),
+            tags: vec![],
+            priority: Some(TaskPriority::P2),
+            initial_locked_fields: None,
+        })
+        .await
+        .unwrap();
+    let wt_reopen = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: None,
+                name: "Neg Reopen".into(),
+                goal_description: "test".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({ "source_draft_id": d_reopened.draft_id }),
+            },
+        )
+        .await
+        .unwrap();
+    let it_reopen = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &wt_reopen.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: None,
+                name: "Neg Reopen Item".into(),
+                depends_on: vec![],
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "agent_profile": "agy",
+                    "session_key": "draft-negreopen",
+                    "session_mode": "SINGLE_TURN",
+                    "prompt": format!("【来自 L0 临时草案 {} 的正式分派】", d_reopened.draft_id),
+                })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    repo.mark_draft_dispatched(DraftDispatchRecord {
+        draft_id: d_reopened.draft_id.clone(),
+        dispatched_mode: DraftDispatchMode::WorkTask,
+        workspace_id: ws.workspace_id.clone(),
+        task_id: Some(wt_reopen.task_id),
+        item_id: Some(it_reopen.item_id),
+        session_key: Some("draft-negreopen".into()),
+        commit_sha: None,
+        attachment_updates: vec![],
+    })
+    .await
+    .unwrap();
+    repo.reopen_draft(&d_reopened.draft_id).await.unwrap();
+
+    // Negative control 2: Draft prepared for reroute whose old item is in `dispatch_history` MUST NOT match that old item.
+    let d_rerouted = repo
+        .create_draft(CreateDraftRecord {
+            draft_id: Some("DRF-NEG-REROUTE".into()),
+            raw_content: "reroute".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some("Neg Reroute".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Note),
+            tags: vec![],
+            priority: Some(TaskPriority::P2),
+            initial_locked_fields: None,
+        })
+        .await
+        .unwrap();
+    let wt_rr = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: None,
+                name: "Neg RR".into(),
+                goal_description: "test".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({ "source_draft_id": d_rerouted.draft_id }),
+            },
+        )
+        .await
+        .unwrap();
+    let it_rr = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &wt_rr.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: None,
+                name: "Neg RR Item".into(),
+                depends_on: vec![],
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "agent_profile": "agy",
+                    "session_key": "draft-negrr",
+                    "session_mode": "SINGLE_TURN",
+                    "prompt": format!("【来自 L0 临时草案 {} 的正式分派】", d_rerouted.draft_id),
+                })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    repo.mark_draft_dispatched(DraftDispatchRecord {
+        draft_id: d_rerouted.draft_id.clone(),
+        dispatched_mode: DraftDispatchMode::WorkTask,
+        workspace_id: ws.workspace_id.clone(),
+        task_id: Some(wt_rr.task_id.clone()),
+        item_id: Some(it_rr.item_id.clone()),
+        session_key: Some("draft-negrr".into()),
+        commit_sha: None,
+        attachment_updates: vec![],
+    })
+    .await
+    .unwrap();
+    repo.prepare_draft_for_reroute(
+        &d_rerouted.draft_id,
+        DraftDispatchAudit {
+            from_workspace_id: ws.workspace_id.clone(),
+            to_workspace_id: ws.workspace_id.clone(),
+            from_task_id: Some(wt_rr.task_id),
+            from_item_id: Some(it_rr.item_id),
+            from_session_key: Some("draft-negrr".into()),
+            reason: Some("reroute mid-flight".into()),
+            rerouted_at: "2026-12-10T00:00:00Z".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Negative control 3: SKIPPED item matching a CAPTURED draft MUST NOT match.
+    let d_skipped = repo
+        .create_draft(CreateDraftRecord {
+            draft_id: Some("DRF-NEG-SKIP".into()),
+            raw_content: "skip".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some("Neg Skip".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Note),
+            tags: vec![],
+            priority: Some(TaskPriority::P2),
+            initial_locked_fields: None,
+        })
+        .await
+        .unwrap();
+    let wt_skip = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: None,
+                name: "Neg Skip".into(),
+                goal_description: "test".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({ "source_draft_id": d_skipped.draft_id }),
+            },
+        )
+        .await
+        .unwrap();
+    let it_skip = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &wt_skip.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: None,
+                name: "Neg Skip Item".into(),
+                depends_on: vec![],
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "agent_profile": "agy",
+                    "session_key": "draft-negskip",
+                    "session_mode": "SINGLE_TURN",
+                    "prompt": format!("【来自 L0 临时草案 {} 的正式分派】", d_skipped.draft_id),
+                })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    repo.apply_task_item_action(&it_skip.item_id, TaskItemAction::Skip, Some("cancelled"))
+        .await
+        .unwrap();
+
+    // Read-only audit detects exactly the 2 real orphans without mutating them.
+    let audit = repo
+        .audit_and_reconcile_orphaned_draft_dispatches(false)
+        .await
+        .unwrap();
+    assert_eq!(audit.anomalies_found, 2);
+    assert_eq!(audit.anomalies_repaired, 0);
+    assert!(audit.anomalies.iter().all(|a| !a.repaired));
+    assert_eq!(
+        repo.get_draft(&d_orphan_wt.draft_id).await.unwrap().status,
+        DraftStatus::Captured
+    );
+    assert_eq!(
+        repo.get_draft(&d_orphan_acp.draft_id).await.unwrap().status,
+        DraftStatus::Captured
+    );
+
+    // Repair mode advances the 2 orphans and leaves all 3 negative controls untouched.
+    let repaired = repo
+        .audit_and_reconcile_orphaned_draft_dispatches(true)
+        .await
+        .unwrap();
+    assert_eq!(repaired.anomalies_found, 2);
+    assert_eq!(repaired.anomalies_repaired, 2);
+
+    let wt_after = repo.get_draft(&d_orphan_wt.draft_id).await.unwrap();
+    assert_eq!(wt_after.status, DraftStatus::Dispatched);
+    assert_eq!(wt_after.dispatched_mode, Some(DraftDispatchMode::WorkTask));
+    assert_eq!(
+        wt_after.dispatched_item_id.as_deref(),
+        Some(item_orphan_wt.item_id.as_str())
+    );
+    assert_eq!(
+        wt_after.subsession_reclaim_status,
+        Some(SubsessionReclaimStatus::PendingMainReclaim)
+    );
+
+    let acp_after = repo.get_draft(&d_orphan_acp.draft_id).await.unwrap();
+    assert_eq!(acp_after.status, DraftStatus::Dispatched);
+    assert_eq!(acp_after.dispatched_mode, Some(DraftDispatchMode::AcpTurn));
+    assert_eq!(
+        acp_after.dispatched_item_id.as_deref(),
+        Some(acp_item.item_id.as_str())
+    );
+    assert_eq!(
+        acp_after.dispatched_session_key.as_deref(),
+        Some("draft-orphanacp")
+    );
+    assert_eq!(
+        acp_after.subsession_reclaim_status,
+        Some(SubsessionReclaimStatus::Active)
+    );
+
+    assert_eq!(
+        repo.get_draft(&d_reopened.draft_id).await.unwrap().status,
+        DraftStatus::Triaged
+    );
+    assert_eq!(
+        repo.get_draft(&d_rerouted.draft_id).await.unwrap().status,
+        DraftStatus::Triaged
+    );
+    assert_eq!(
+        repo.get_draft(&d_skipped.draft_id).await.unwrap().status,
+        DraftStatus::Captured
+    );
+
+    let clean_audit = repo
+        .audit_and_reconcile_orphaned_draft_dispatches(false)
+        .await
+        .unwrap();
+    assert_eq!(clean_audit.anomalies_found, 0);
+}

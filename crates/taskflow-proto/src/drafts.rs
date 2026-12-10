@@ -954,6 +954,8 @@ pub struct RerouteDraftResponse {
     pub created_session_key: Option<String>,
     #[serde(default)]
     pub handover_commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -987,6 +989,32 @@ pub struct DispatchDraftResponse {
     #[serde(default)]
     pub handover_commit_sha: Option<String>,
     pub node_sync_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OrphanedDraftDispatchAnomaly {
+    pub draft_id: String,
+    pub draft_status: DraftStatus,
+    pub workspace_id: String,
+    pub task_id: String,
+    pub item_id: String,
+    pub item_status: TaskItemStatus,
+    #[serde(default)]
+    pub session_key: Option<String>,
+    pub inferred_mode: DraftDispatchMode,
+    pub reason: String,
+    pub repaired: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct DraftDispatchConsistencyReport {
+    pub checked_undispatched_drafts: u64,
+    pub anomalies_found: u64,
+    pub anomalies_repaired: u64,
+    #[serde(default)]
+    pub anomalies: Vec<OrphanedDraftDispatchAnomaly>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

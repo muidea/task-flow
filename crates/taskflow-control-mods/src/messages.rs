@@ -244,6 +244,16 @@ pub fn decode_agent_http_error(
 }
 
 pub fn map_hub_err(err: FrameworkError) -> TaskFlowError {
+    if matches!(err, FrameworkError::CanceledBeforeStart(_)) {
+        return TaskFlowError::Conflict(format!(
+            "workspace is busy with another operation; please retry shortly ({err})"
+        ));
+    }
+    if matches!(err, FrameworkError::Indeterminate(_)) {
+        return TaskFlowError::Internal(format!(
+            "orchestration timeout ({err}): operation may still be running in background; please retry shortly"
+        ));
+    }
     TaskFlowError::Internal(format!("internal orchestration error: {err}"))
 }
 
@@ -251,4 +261,23 @@ pub fn extract_payload<T: Send + Sync + 'static>(
     msg: &MessageEnvelope,
 ) -> modorch::FrameworkResult<Arc<T>> {
     msg.payload::<T>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::map_hub_err;
+    use modorch::FrameworkError;
+    use taskflow_proto::TaskFlowError;
+
+    #[test]
+    fn map_hub_err_converts_canceled_before_start_to_conflict() {
+        let mapped = map_hub_err(FrameworkError::CanceledBeforeStart(861));
+        assert!(matches!(mapped, TaskFlowError::Conflict(_)));
+        assert_eq!(mapped.http_status(), 409);
+        assert!(mapped.to_string().contains("861"));
+
+        let indet = map_hub_err(FrameworkError::Indeterminate(862));
+        assert!(matches!(indet, TaskFlowError::Internal(_)));
+        assert_eq!(indet.http_status(), 500);
+    }
 }

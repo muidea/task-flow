@@ -264,7 +264,7 @@ impl HostingProxyService {
     pub fn new(config: HostingProxyConfig) -> Result<Self, String> {
         let http = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| e.to_string())?;
         let stream_http = reqwest::Client::builder()

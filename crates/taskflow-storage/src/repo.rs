@@ -1441,6 +1441,20 @@ impl TaskFlowRepo {
             .into_model()
     }
 
+    pub(crate) async fn get_workspace_tx(
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        workspace_id: &str,
+    ) -> TaskFlowResult<Workspace> {
+        let row: Option<WorkspaceRow> =
+            sqlx::query_as(&format!("{WORKSPACE_SELECT} WHERE workspace_id = ?"))
+                .bind(workspace_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(db_err)?;
+        row.ok_or_else(|| TaskFlowError::NotFound(format!("workspace {workspace_id} not found")))?
+            .into_model()
+    }
+
     fn normalize_workspace_acp_defaults(
         model: Option<String>,
         thought_level: Option<String>,
@@ -2260,17 +2274,19 @@ impl TaskFlowRepo {
         req: ReportWorkspaceStatusRequest,
     ) -> TaskFlowResult<Workspace> {
         let mut tx = self.begin_write().await?;
-        let row: Option<(i64, Option<String>, String)> = sqlx::query_as(
-            "SELECT current_epoch, instance_token, status FROM workspaces WHERE workspace_id = ?",
+        type ReportWorkspaceRow = (i64, Option<String>, String, Option<String>, Option<String>);
+        let row: Option<ReportWorkspaceRow> = sqlx::query_as(
+            "SELECT current_epoch, instance_token, status, pending_interaction_json, last_error FROM workspaces WHERE workspace_id = ?",
         )
         .bind(workspace_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?;
 
-        let (current_epoch, instance_token, status_str) = row.ok_or_else(|| {
-            TaskFlowError::NotFound(format!("workspace {workspace_id} not found"))
-        })?;
+        let (current_epoch, instance_token, status_str, cur_pending_json, cur_last_error) = row
+            .ok_or_else(|| {
+                TaskFlowError::NotFound(format!("workspace {workspace_id} not found"))
+            })?;
 
         if req.epoch != current_epoch {
             return Err(TaskFlowError::EpochFenced(format!(
@@ -2292,11 +2308,11 @@ impl TaskFlowRepo {
 
         let next_status =
             if status_str == "COMPLETED" && req.status == Some(WorkspaceStatus::Active) {
-                status_str
+                status_str.clone()
             } else {
                 req.status
                     .map(|s| s.as_str().to_string())
-                    .unwrap_or(status_str)
+                    .unwrap_or_else(|| status_str.clone())
             };
         let err_msg = if req.disk_quota_exceeded && req.last_error.is_none() {
             Some("workspace disk quota exceeded".to_string())
@@ -2405,6 +2421,20 @@ impl TaskFlowRepo {
             req.active_item_id.as_deref()
         };
 
+        let next_pending_json = match &pending_json_update {
+            Some(v) => v.clone(),
+            None => cur_pending_json.clone(),
+        };
+        let next_last_error = err_msg.clone().or_else(|| cur_last_error.clone());
+        let version_delta: i64 = if next_status != status_str
+            || next_pending_json != cur_pending_json
+            || next_last_error != cur_last_error
+        {
+            1
+        } else {
+            0
+        };
+
         if let Some(pi_opt) = pending_json_update {
             sqlx::query(
                 r#"
@@ -2415,7 +2445,7 @@ impl TaskFlowRepo {
                     pending_interaction_json = ?,
                     last_error = COALESCE(?, last_error),
                     updated_at = ?,
-                    version = version + 1
+                    version = version + ?
                 WHERE workspace_id = ?
                 "#,
             )
@@ -2425,6 +2455,7 @@ impl TaskFlowRepo {
             .bind(pi_opt)
             .bind(&err_msg)
             .bind(&now)
+            .bind(version_delta)
             .bind(workspace_id)
             .execute(&mut *tx)
             .await
@@ -2438,7 +2469,7 @@ impl TaskFlowRepo {
                     active_item_id = COALESCE(?, active_item_id),
                     last_error = COALESCE(?, last_error),
                     updated_at = ?,
-                    version = version + 1
+                    version = version + ?
                 WHERE workspace_id = ?
                 "#,
             )
@@ -2447,6 +2478,7 @@ impl TaskFlowRepo {
             .bind(ws_active_item_bind)
             .bind(&err_msg)
             .bind(&now)
+            .bind(version_delta)
             .bind(workspace_id)
             .execute(&mut *tx)
             .await
@@ -2557,8 +2589,30 @@ impl TaskFlowRepo {
             .into_model()
     }
 
-    pub async fn create_work_task(
+    pub(crate) async fn get_work_task_tx(
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        task_id: &str,
+    ) -> TaskFlowResult<WorkTask> {
+        let row: Option<WorkTaskRow> = sqlx::query_as(
+            r#"
+            SELECT task_id, workspace_id, seq_order, name, goal_description,
+                   priority, status, progress_pct, task_params_json,
+                   created_at, updated_at, completed_at
+            FROM work_tasks
+            WHERE task_id = ?
+            "#,
+        )
+        .bind(task_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        row.ok_or_else(|| TaskFlowError::NotFound(format!("work_task {task_id} not found")))?
+            .into_model()
+    }
+
+    pub(crate) async fn create_work_task_tx(
         &self,
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
         workspace_id: &str,
         req: CreateWorkTaskRequest,
     ) -> TaskFlowResult<WorkTask> {
@@ -2567,12 +2621,12 @@ impl TaskFlowRepo {
                 "work_task name is required".into(),
             ));
         }
-        let _ = self.get_workspace(workspace_id).await?;
+        let _ = Self::get_workspace_tx(tx, workspace_id).await?;
         let max_seq: (i64,) = sqlx::query_as(
             "SELECT COALESCE(MAX(seq_order), 0) FROM work_tasks WHERE workspace_id = ?",
         )
         .bind(workspace_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **tx)
         .await
         .map_err(db_err)?;
         let seq_order = req.seq_order.unwrap_or((max_seq.0 + 1) as u32);
@@ -2602,11 +2656,22 @@ impl TaskFlowRepo {
         .bind(&params_json)
         .bind(&now)
         .bind(&now)
-        .execute(&self.pool)
+        .execute(&mut **tx)
         .await
         .map_err(db_err)?;
 
-        self.get_work_task(&task_id).await
+        Self::get_work_task_tx(tx, &task_id).await
+    }
+
+    pub async fn create_work_task(
+        &self,
+        workspace_id: &str,
+        req: CreateWorkTaskRequest,
+    ) -> TaskFlowResult<WorkTask> {
+        let mut tx = self.begin_write().await?;
+        let task = self.create_work_task_tx(&mut tx, workspace_id, req).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(task)
     }
 
     pub async fn patch_work_task(
@@ -2723,8 +2788,9 @@ impl TaskFlowRepo {
             .into_model()
     }
 
-    pub async fn create_task_item(
+    pub(crate) async fn create_task_item_tx(
         &self,
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
         workspace_id: &str,
         task_id: &str,
         req: CreateTaskItemRequest,
@@ -2741,11 +2807,10 @@ impl TaskFlowRepo {
             ));
         }
 
-        let mut tx = self.begin_write().await?;
         let task_ws: Option<(String,)> =
             sqlx::query_as("SELECT workspace_id FROM work_tasks WHERE task_id = ?")
                 .bind(task_id)
-                .fetch_optional(&mut *tx)
+                .fetch_optional(&mut **tx)
                 .await
                 .map_err(db_err)?;
         let (owner_ws,) = task_ws
@@ -2759,7 +2824,7 @@ impl TaskFlowRepo {
         let max_step: (i64,) =
             sqlx::query_as("SELECT COALESCE(MAX(step_index), 0) FROM task_items WHERE task_id = ?")
                 .bind(task_id)
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut **tx)
                 .await
                 .map_err(db_err)?;
         let step_index = req.step_index.unwrap_or((max_step.0 + 1) as u32);
@@ -2770,8 +2835,7 @@ impl TaskFlowRepo {
             )
         });
 
-        Self::validate_item_dependencies_tx(&mut tx, workspace_id, &item_id, &req.depends_on)
-            .await?;
+        Self::validate_item_dependencies_tx(tx, workspace_id, &item_id, &req.depends_on).await?;
 
         let deps_json = serde_json::to_string(&req.depends_on).unwrap_or_else(|_| "[]".into());
         let env_json = serde_json::to_string(&req.env_overrides).unwrap_or_else(|_| "{}".into());
@@ -2805,22 +2869,35 @@ impl TaskFlowRepo {
         .bind(if req.resumable { 1 } else { 0 })
         .bind(if req.cross_platform { 1 } else { 0 })
         .bind(&now)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(db_err)?;
 
-        self.recompute_rollup_tx(&mut tx, workspace_id).await?;
-        tx.commit().await.map_err(db_err)?;
-        self.get_task_item(&item_id).await
+        Self::get_item_tx(tx, &item_id).await
     }
 
-    pub async fn patch_task_item(
+    pub async fn create_task_item(
         &self,
+        workspace_id: &str,
+        task_id: &str,
+        req: CreateTaskItemRequest,
+    ) -> TaskFlowResult<TaskItem> {
+        let mut tx = self.begin_write().await?;
+        let item = self
+            .create_task_item_tx(&mut tx, workspace_id, task_id, req)
+            .await?;
+        self.recompute_rollup_tx(&mut tx, workspace_id).await?;
+        tx.commit().await.map_err(db_err)?;
+        self.get_task_item(&item.item_id).await
+    }
+
+    pub(crate) async fn patch_task_item_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
         item_id: &str,
         req: PatchTaskItemRequest,
     ) -> TaskFlowResult<TaskItem> {
-        let mut tx = self.begin_write().await?;
-        let item = Self::get_item_tx(&mut tx, item_id).await?;
+        let item = Self::get_item_tx(tx, item_id).await?;
         if matches!(
             item.status,
             TaskItemStatus::Running | TaskItemStatus::AwaitingInput
@@ -2831,8 +2908,7 @@ impl TaskFlowRepo {
         }
 
         let depends_on = req.depends_on.unwrap_or(item.depends_on);
-        Self::validate_item_dependencies_tx(&mut tx, &item.workspace_id, item_id, &depends_on)
-            .await?;
+        Self::validate_item_dependencies_tx(tx, &item.workspace_id, item_id, &depends_on).await?;
 
         let step_index = req.step_index.unwrap_or(item.step_index);
         let name = req.name.unwrap_or(item.name);
@@ -2869,10 +2945,20 @@ impl TaskFlowRepo {
         .bind(if cross_platform { 1 } else { 0 })
         .bind(&now)
         .bind(item_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(db_err)?;
 
+        Self::get_item_tx(tx, item_id).await
+    }
+
+    pub async fn patch_task_item(
+        &self,
+        item_id: &str,
+        req: PatchTaskItemRequest,
+    ) -> TaskFlowResult<TaskItem> {
+        let mut tx = self.begin_write().await?;
+        let item = self.patch_task_item_tx(&mut tx, item_id, req).await?;
         self.recompute_rollup_tx(&mut tx, &item.workspace_id)
             .await?;
         tx.commit().await.map_err(db_err)?;
@@ -2901,14 +2987,14 @@ impl TaskFlowRepo {
         Ok(())
     }
 
-    pub async fn apply_task_item_action(
+    pub(crate) async fn apply_task_item_action_tx(
         &self,
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
         item_id: &str,
         action: TaskItemAction,
         reason: Option<&str>,
     ) -> TaskFlowResult<TaskItem> {
-        let mut tx = self.begin_write().await?;
-        let item = Self::get_item_tx(&mut tx, item_id).await?;
+        let item = Self::get_item_tx(tx, item_id).await?;
 
         let target_status = match (item.status, action) {
             (
@@ -2991,7 +3077,7 @@ impl TaskFlowRepo {
             .bind(&cfg_json)
             .bind(&now)
             .bind(item_id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(db_err)?;
         } else {
@@ -3012,15 +3098,27 @@ impl TaskFlowRepo {
             .bind(&completed_at)
             .bind(&now)
             .bind(item_id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(db_err)?;
         }
 
-        self.recompute_rollup_tx(&mut tx, &item.workspace_id)
+        self.recompute_rollup_tx(tx, &item.workspace_id).await?;
+        Self::get_item_tx(tx, item_id).await
+    }
+
+    pub async fn apply_task_item_action(
+        &self,
+        item_id: &str,
+        action: TaskItemAction,
+        reason: Option<&str>,
+    ) -> TaskFlowResult<TaskItem> {
+        let mut tx = self.begin_write().await?;
+        let item = self
+            .apply_task_item_action_tx(&mut tx, item_id, action, reason)
             .await?;
         tx.commit().await.map_err(db_err)?;
-        self.get_task_item(item_id).await
+        Ok(item)
     }
 
     pub async fn accept_proposed_items(
@@ -3424,8 +3522,9 @@ impl TaskFlowRepo {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn ensure_session_turn_item_with_options(
+    pub(crate) async fn ensure_session_turn_item_tx(
         &self,
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
         workspace_id: &str,
         session_key: &str,
         agent_profile: &str,
@@ -3434,7 +3533,7 @@ impl TaskFlowRepo {
         model: Option<&str>,
         thought_level: Option<&str>,
         attachments: &[taskflow_proto::TurnAttachmentRef],
-    ) -> TaskFlowResult<(WorkTask, TaskItem, bool)> {
+    ) -> TaskFlowResult<(Workspace, WorkTask, TaskItem, bool)> {
         let prompt_trimmed = prompt.trim();
         if prompt_trimmed.is_empty() && attachments.is_empty() {
             return Err(TaskFlowError::InvalidRequest(
@@ -3448,16 +3547,7 @@ impl TaskFlowRepo {
             agent_profile.trim().to_string()
         };
 
-        let mut tx = self.begin_write().await?;
-        let ws_row: Option<WorkspaceRow> =
-            sqlx::query_as(&format!("{WORKSPACE_SELECT} WHERE workspace_id = ?"))
-                .bind(workspace_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db_err)?;
-        let ws = ws_row
-            .ok_or_else(|| TaskFlowError::NotFound(format!("workspace {workspace_id} not found")))?
-            .into_model()?;
+        let ws = Self::get_workspace_tx(tx, workspace_id).await?;
 
         let item_rows: Vec<TaskItemRow> = sqlx::query_as(
             r#"
@@ -3471,7 +3561,7 @@ impl TaskFlowRepo {
             "#,
         )
         .bind(workspace_id)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut **tx)
         .await
         .map_err(db_err)?;
 
@@ -3494,7 +3584,7 @@ impl TaskFlowRepo {
             "#,
         )
         .bind(workspace_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(db_err)?;
         let existing_session_task_id = existing_task.as_ref().map(|r| r.task_id.as_str());
@@ -3537,26 +3627,8 @@ impl TaskFlowRepo {
         }
 
         if let Some(it) = session_idle_match {
-            let t_row: Option<WorkTaskRow> = sqlx::query_as(
-                r#"
-                SELECT task_id, workspace_id, seq_order, name, goal_description,
-                       priority, status, progress_pct, task_params_json,
-                       created_at, updated_at, completed_at
-                FROM work_tasks
-                WHERE task_id = ?
-                "#,
-            )
-            .bind(&it.task_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db_err)?;
-            let task = t_row
-                .ok_or_else(|| {
-                    TaskFlowError::NotFound(format!("work_task {} not found", it.task_id))
-                })?
-                .into_model()?;
-            tx.commit().await.map_err(db_err)?;
-            return Ok((task, it.clone(), true));
+            let task = Self::get_work_task_tx(tx, &it.task_id).await?;
+            return Ok((ws, task, it.clone(), true));
         }
 
         let now = now_utc_str();
@@ -3601,7 +3673,7 @@ impl TaskFlowRepo {
             .bind(prompt_trimmed)
             .bind(&now)
             .bind(&it.item_id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(db_err)?;
             if it.status == TaskItemStatus::Failed && ws.status == WorkspaceStatus::Blocked {
@@ -3610,16 +3682,16 @@ impl TaskFlowRepo {
                 )
                 .bind(&now)
                 .bind(workspace_id)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await
                 .map_err(db_err)?;
             }
-            self.recompute_rollup_tx(&mut tx, workspace_id).await?;
-            tx.commit().await.map_err(db_err)?;
+            self.recompute_rollup_tx(tx, workspace_id).await?;
 
-            let task = self.get_work_task(&it.task_id).await?;
-            let updated_item = self.get_task_item(&it.item_id).await?;
-            return Ok((task, updated_item, false));
+            let ws_latest = Self::get_workspace_tx(tx, workspace_id).await?;
+            let task = Self::get_work_task_tx(tx, &it.task_id).await?;
+            let updated_item = Self::get_item_tx(tx, &it.item_id).await?;
+            return Ok((ws_latest, task, updated_item, false));
         }
 
         let task_id = if let Some(row) = existing_task {
@@ -3629,7 +3701,7 @@ impl TaskFlowRepo {
                 "SELECT COALESCE(MAX(seq_order), 0) FROM work_tasks WHERE workspace_id = ?",
             )
             .bind(workspace_id)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await
             .map_err(db_err)?;
             let tid = format!(
@@ -3649,7 +3721,7 @@ impl TaskFlowRepo {
             .bind((max_seq.0 + 1) as i32)
             .bind(&now)
             .bind(&now)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(db_err)?;
             tid
@@ -3658,7 +3730,7 @@ impl TaskFlowRepo {
         let max_step: (i64,) =
             sqlx::query_as("SELECT COALESCE(MAX(step_index), 0) FROM task_items WHERE task_id = ?")
                 .bind(&task_id)
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut **tx)
                 .await
                 .map_err(db_err)?;
         let item_id = format!(
@@ -3707,16 +3779,46 @@ impl TaskFlowRepo {
         .bind(&cfg_json)
         .bind(prompt_trimmed)
         .bind(&now)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(db_err)?;
 
-        self.recompute_rollup_tx(&mut tx, workspace_id).await?;
-        tx.commit().await.map_err(db_err)?;
+        self.recompute_rollup_tx(tx, workspace_id).await?;
 
-        let task = self.get_work_task(&task_id).await?;
-        let item = self.get_task_item(&item_id).await?;
-        Ok((task, item, false))
+        let ws_latest = Self::get_workspace_tx(tx, workspace_id).await?;
+        let task = Self::get_work_task_tx(tx, &task_id).await?;
+        let item = Self::get_item_tx(tx, &item_id).await?;
+        Ok((ws_latest, task, item, false))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ensure_session_turn_item_with_options(
+        &self,
+        workspace_id: &str,
+        session_key: &str,
+        agent_profile: &str,
+        permission_mode: AcpPermissionMode,
+        prompt: &str,
+        model: Option<&str>,
+        thought_level: Option<&str>,
+        attachments: &[taskflow_proto::TurnAttachmentRef],
+    ) -> TaskFlowResult<(WorkTask, TaskItem, bool)> {
+        let mut tx = self.begin_write().await?;
+        let (_, task, item, reused_idle) = self
+            .ensure_session_turn_item_tx(
+                &mut tx,
+                workspace_id,
+                session_key,
+                agent_profile,
+                permission_mode,
+                prompt,
+                model,
+                thought_level,
+                attachments,
+            )
+            .await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok((task, item, reused_idle))
     }
 
     /// Transitions a reused `SESSION_IDLE` ACP item to `RUNNING` before dispatching a new turn
@@ -3968,7 +4070,7 @@ impl TaskFlowRepo {
         }))
     }
 
-    async fn get_item_tx(
+    pub(crate) async fn get_item_tx(
         tx: &mut sqlx::Transaction<'_, Sqlite>,
         item_id: &str,
     ) -> TaskFlowResult<TaskItem> {
@@ -3990,7 +4092,7 @@ impl TaskFlowRepo {
             .into_model()
     }
 
-    async fn validate_item_dependencies_tx(
+    pub(crate) async fn validate_item_dependencies_tx(
         tx: &mut sqlx::Transaction<'_, Sqlite>,
         workspace_id: &str,
         item_id: &str,
@@ -4056,7 +4158,7 @@ impl TaskFlowRepo {
         Ok(())
     }
 
-    async fn recompute_rollup_tx(
+    pub(crate) async fn recompute_rollup_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, Sqlite>,
         workspace_id: &str,
