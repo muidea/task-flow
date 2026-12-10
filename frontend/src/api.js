@@ -482,6 +482,12 @@ export class TaskFlowApiClient {
     });
   }
 
+  normalizeWorkspaceDataRepoBranch(wsId) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/data-repo/normalize-branch`, {
+      method: 'POST',
+    });
+  }
+
   getWorkspaceTmpStats(wsId) {
     return this._request(`/workspaces/${encodeURIComponent(wsId)}/tmp/stats`);
   }

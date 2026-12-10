@@ -1489,7 +1489,7 @@ impl BuiltinGitService {
                 }
                 WorkspaceFileOp::PurgeEphemeralSession { session_key } => {
                     let clean_sk = taskflow_proto::sanitize_session_key(session_key);
-                    if !taskflow_proto::is_ephemeral_draft_session_key(&clean_sk) {
+                    if !taskflow_proto::is_ephemeral_subsession_key(&clean_sk) {
                         return Err(TaskFlowError::InvalidRequest(format!(
                             "refusing to purge non-ephemeral session '{clean_sk}'"
                         )));

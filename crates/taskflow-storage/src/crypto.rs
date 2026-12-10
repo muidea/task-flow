@@ -1,6 +1,7 @@
 use base64::{Engine as _, engine::general_purpose};
 use ring::{
     aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce, UnboundKey},
+    hmac,
     rand::{SecureRandom, SystemRandom},
 };
 use std::path::Path;
@@ -23,6 +24,26 @@ impl Drop for MasterKey {
 impl MasterKey {
     pub fn from_bytes(bytes: [u8; MASTER_KEY_LEN]) -> Self {
         Self { key: bytes }
+    }
+
+    /// Derives a workspace-scoped orchestrator bearer token using HMAC-SHA256 over the
+    /// workspace ID so `"main"` sessions can manage controlled sub-sessions within their own
+    /// workspace without possessing the cluster admin token.
+    pub fn derive_orchestrator_token(&self, workspace_id: &str) -> String {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &self.key);
+        let msg = format!("taskflow-orchestrator:v1:{workspace_id}");
+        let tag = hmac::sign(&key, msg.as_bytes());
+        general_purpose::URL_SAFE_NO_PAD.encode(tag.as_ref())
+    }
+
+    /// Verifies a workspace-scoped orchestrator token in constant time.
+    pub fn verify_orchestrator_token(&self, workspace_id: &str, candidate: &str) -> bool {
+        let Ok(sig_bytes) = general_purpose::URL_SAFE_NO_PAD.decode(candidate.trim()) else {
+            return false;
+        };
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &self.key);
+        let msg = format!("taskflow-orchestrator:v1:{workspace_id}");
+        hmac::verify(&key, msg.as_bytes(), &sig_bytes).is_ok()
     }
 
     pub fn load_for_database_url(database_url: &str) -> TaskFlowResult<Self> {

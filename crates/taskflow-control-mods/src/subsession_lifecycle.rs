@@ -4,12 +4,12 @@ use std::sync::Arc;
 use modorch::ServiceHandle;
 use serde_json::{Value, json};
 use taskflow_proto::{
-    AcpDriverConfig, AcpPermissionMode, CommitReason, DraftDispatchMode, DraftEntry, DraftStatus,
-    ExecuteWorkspaceItemRequest, ExecutionDriverMode, GitRepoSource, NodeAdminStatus,
-    NodeHealthStatus, PatchTaskItemRequest, ReclaimWorkspaceSubsessionsResponse, SessionMode,
-    SubsessionReclaimStatus, TaskFlowError, TaskFlowResult, TaskItemAction, TaskItemStatus,
-    UpdateRole, WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceStatus,
-    is_ephemeral_draft_session_key, sanitize_session_key,
+    AcpPermissionMode, CommitReason, DraftDispatchMode, DraftEntry, DraftStatus,
+    ExecuteWorkspaceItemRequest, ExecutionDriverMode, GitRepoSource, ManagedSubsessionStatus,
+    NodeAdminStatus, NodeHealthStatus, PatchTaskItemRequest, ReclaimWorkspaceSubsessionsResponse,
+    SessionMode, SubsessionReclaimStatus, TaskFlowError, TaskFlowResult, TaskItemAction,
+    TaskItemStatus, UpdateRole, WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload,
+    WorkspaceManagedSubsession, WorkspaceStatus, is_ephemeral_subsession_key, sanitize_session_key,
 };
 use taskflow_storage::TaskFlowRepo;
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -20,7 +20,7 @@ use crate::messages::{WorkspaceReclaimSubsessionsMsg, decode_agent_http_error};
 use crate::state_ledger::{
     DispatchAttempt, WorkspaceDispatchLocks, dispatch_next_runnable_item_inner,
     reactivate_fenced_workspace, resolve_git_activation_source_async,
-    sync_pending_workspace_resources_if_needed,
+    sync_pending_workspace_edits_if_needed, sync_pending_workspace_resources_if_needed,
 };
 
 pub(crate) type WorkspaceReclaimLocks = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
@@ -80,8 +80,7 @@ fn reclaim_status_label(status: Option<SubsessionReclaimStatus>) -> &'static str
 }
 
 /// Builds a transient `system_context` block informing the `"main"` session of active or
-/// pending-reclamation ephemeral `draft-*` sub-sessions without polluting clean chat history
-/// or embedding raw draft prompts verbatim.
+/// pending-reclamation sub-sessions (`sub-*` managed subsessions & legacy `draft-*`).
 pub(crate) async fn build_workspace_subsession_status_context(
     lease: &TaskFlowRepo,
     workspace_id: &str,
@@ -89,7 +88,14 @@ pub(crate) async fn build_workspace_subsession_status_context(
     let drafts = lease
         .list_workspace_active_subsession_drafts(workspace_id)
         .await?;
-    if drafts.is_empty() {
+    let managed = lease
+        .list_workspace_managed_subsessions(workspace_id)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| !matches!(s.status, ManagedSubsessionStatus::Destroyed))
+        .collect::<Vec<_>>();
+    if drafts.is_empty() && managed.is_empty() {
         return Ok(None);
     }
 
@@ -104,8 +110,34 @@ pub(crate) async fn build_workspace_subsession_status_context(
 
     let mut lines = vec![
         "[TaskFlow 派生子会话状态自动感知]".to_string(),
-        "以下为当前 workspace 尚未销毁的临时派生子会话状态与产物位置（`draft-*` 属于临时会话；验收并完成上下文回收后将被自动销毁）：".to_string(),
+        "以下为当前 workspace 尚未销毁的子会话状态与产物位置（完成后经 `main` 验收后自动销毁）："
+            .to_string(),
     ];
+
+    for sub in managed {
+        let it_opt = item_map.get(&sub.item_id);
+        let item_status = it_opt
+            .map(|it| format!("{:?}", it.status))
+            .unwrap_or_else(|| "Unknown".to_string());
+        let preview = it_opt
+            .and_then(|it| extract_outcome_preview(it.structured_outcome.as_ref()))
+            .or_else(|| sub.review_note.as_deref().map(|n| clip_preview(n, 300)))
+            .unwrap_or_else(|| "暂无摘要".to_string());
+        lines.push(format!(
+            "- subsession_id={} | title=\"{}\" | session_key={} | task_id={} | item_id={} | sub_status={} | item_status={} | rework_count={} | brief=subsessions/{}/BRIEF.md | outcome_file=.taskflow/outcomes/{}.json | preview=\"{}\"",
+            sub.subsession_id,
+            clip_preview(&sub.title, 80).replace('"', "'"),
+            sub.session_key,
+            sub.task_id,
+            sub.item_id,
+            sub.status.as_str(),
+            item_status,
+            sub.rework_count,
+            sub.subsession_id,
+            sub.task_id,
+            preview.replace('\n', " ").replace('"', "'"),
+        ));
+    }
 
     for d in drafts {
         let sk = d
@@ -286,7 +318,7 @@ pub(crate) async fn destroy_ephemeral_draft_subsession(
     mark_all_by_session_key: bool,
 ) -> TaskFlowResult<bool> {
     let clean_sk = sanitize_session_key(session_key);
-    if !is_ephemeral_draft_session_key(&clean_sk) {
+    if !is_ephemeral_subsession_key(&clean_sk) {
         return Ok(false);
     }
 
@@ -546,8 +578,16 @@ async fn collect_orphan_git_subsession_keys(
         .into_iter()
         .filter_map(|d| d.dispatched_session_key)
         .map(|sk| sanitize_session_key(&sk))
-        .filter(|sk| is_ephemeral_draft_session_key(sk))
+        .filter(|sk| is_ephemeral_subsession_key(sk))
         .collect();
+
+    if let Ok(managed_subs) = lease.list_workspace_managed_subsessions(workspace_id).await {
+        for sub in managed_subs {
+            if !matches!(sub.status, ManagedSubsessionStatus::Destroyed) {
+                keep_keys.insert(sanitize_session_key(&sub.session_key));
+            }
+        }
+    }
 
     let mut candidates = BTreeSet::new();
     if let Ok(ws_items) = lease.list_workspace_items(workspace_id).await {
@@ -557,7 +597,7 @@ async fn collect_orphan_git_subsession_keys(
                 && let Some(sk) = cfg.session_key
             {
                 let clean = sanitize_session_key(&sk);
-                if !is_ephemeral_draft_session_key(&clean) {
+                if !is_ephemeral_subsession_key(&clean) {
                     continue;
                 }
                 if matches!(
@@ -595,7 +635,7 @@ async fn collect_orphan_git_subsession_keys(
                 .or_else(|| rest.strip_suffix(".jsonl"));
             if let Some(raw) = sk_raw {
                 let clean = sanitize_session_key(raw);
-                if is_ephemeral_draft_session_key(&clean) && !keep_keys.contains(&clean) {
+                if is_ephemeral_subsession_key(&clean) && !keep_keys.contains(&clean) {
                     candidates.insert(clean);
                 }
             }
@@ -651,7 +691,7 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
             continue;
         };
         let clean_sk = sanitize_session_key(raw_sk);
-        if !is_ephemeral_draft_session_key(&clean_sk) {
+        if !is_ephemeral_subsession_key(&clean_sk) {
             continue;
         }
         let shared_active = active_drafts.iter().any(|other| {
@@ -985,18 +1025,95 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
         return Err(err);
     }
 
-    let mut cfg = item
-        .acp_driver_config()
-        .unwrap_or_else(AcpDriverConfig::default);
+    let wake_res = dispatch_prepared_main_turn(
+        repo_handle,
+        git_handle,
+        http,
+        cluster_token,
+        control_advertise_url,
+        dispatch_locks,
+        &msg.workspace_id,
+        node_id,
+        ep,
+        &task,
+        &item,
+        reused_idle,
+        &prompt,
+        sys_ctx.as_deref(),
+        "main-reclaim",
+    )
+    .await;
+
+    match wake_res {
+        Ok(MainWakeOutcome::Dispatched(review_item_id)) => {
+            Ok(ReclaimWorkspaceSubsessionsResponse {
+                workspace_id: msg.workspace_id,
+                triggered_main_reclaim_draft_ids: claimed_ids,
+                swept_destroyed_session_keys,
+                main_review_item_id: Some(review_item_id),
+                status: "MAIN_RECLAIM_TRIGGERED".to_string(),
+            })
+        }
+        Ok(MainWakeOutcome::Deferred(defer_status)) => {
+            if created_new_item && defer_status == "DEFERRED_WORKSPACE_BUSY" {
+                let _ = lease.delete_task_item(&item.item_id).await;
+            }
+            let _ = lease.rollback_main_reclaim_to_pending(&claimed_ids).await;
+            Ok(ReclaimWorkspaceSubsessionsResponse {
+                workspace_id: msg.workspace_id,
+                triggered_main_reclaim_draft_ids: Vec::new(),
+                swept_destroyed_session_keys,
+                main_review_item_id: None,
+                status: defer_status.to_string(),
+            })
+        }
+        Err(err) => {
+            if created_new_item && !reused_idle {
+                let _ = lease.delete_task_item(&item.item_id).await;
+            }
+            let _ = lease.rollback_main_reclaim_to_pending(&claimed_ids).await;
+            Err(err)
+        }
+    }
+}
+
+enum MainWakeOutcome {
+    Dispatched(String),
+    Deferred(&'static str),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_prepared_main_turn(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    http: &reqwest::Client,
+    cluster_token: &str,
+    control_advertise_url: Option<&str>,
+    dispatch_locks: &WorkspaceDispatchLocks,
+    workspace_id: &str,
+    node_id: &str,
+    ep: &str,
+    task: &taskflow_proto::WorkTask,
+    item: &taskflow_proto::TaskItem,
+    reused_idle: bool,
+    prompt: &str,
+    sys_ctx: Option<&str>,
+    idem_prefix: &str,
+) -> TaskFlowResult<MainWakeOutcome> {
+    let lease = repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+
+    let mut cfg = item.acp_driver_config().unwrap_or_default();
     cfg.session_key = Some("main".to_string());
-    cfg.prompt = prompt.clone();
-    cfg.system_context = sys_ctx.clone();
-    let updated_item = match lease
+    cfg.prompt = prompt.to_string();
+    cfg.system_context = sys_ctx.map(str::to_string);
+    let updated_item = lease
         .patch_task_item(
             &item.item_id,
             PatchTaskItemRequest {
                 driver_config: serde_json::to_value(&cfg).ok(),
-                exec_command: Some(prompt.clone()),
+                exec_command: Some(prompt.to_string()),
                 step_index: None,
                 depends_on: None,
                 name: None,
@@ -1007,31 +1124,24 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
                 cross_platform: None,
             },
         )
-        .await
-    {
-        Ok(it) => it,
-        Err(err) => {
-            if created_new_item {
-                let _ = lease.delete_task_item(&item.item_id).await;
-            }
-            let _ = lease.rollback_main_reclaim_to_pending(&claimed_ids).await;
-            return Err(err);
-        }
-    };
+        .await?;
 
-    let ws_latest = lease.get_workspace(&msg.workspace_id).await?;
+    let ws_latest = lease.get_workspace(workspace_id).await?;
     if reused_idle {
         if ep.starts_with("sim://") {
-            let _ = lease.rollback_main_reclaim_to_pending(&claimed_ids).await;
-            return Ok(ReclaimWorkspaceSubsessionsResponse {
-                workspace_id: msg.workspace_id,
-                triggered_main_reclaim_draft_ids: Vec::new(),
-                swept_destroyed_session_keys,
-                main_review_item_id: None,
-                status: "DEFERRED_NO_HEALTHY_NODE".to_string(),
-            });
+            return Ok(MainWakeOutcome::Deferred("DEFERRED_NO_HEALTHY_NODE"));
         }
 
+        sync_pending_workspace_edits_if_needed(
+            repo_handle,
+            git_handle,
+            http,
+            cluster_token,
+            control_advertise_url,
+            &ws_latest,
+            ep,
+        )
+        .await;
         sync_pending_workspace_resources_if_needed(
             repo_handle,
             http,
@@ -1042,25 +1152,25 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
         .await;
 
         let marked_running = lease
-            .mark_session_idle_item_running(&msg.workspace_id, &updated_item.item_id)
+            .mark_session_idle_item_running(workspace_id, &updated_item.item_id)
             .await
             .unwrap_or(false);
 
         let cmd = WorkspaceInputCommand {
             expected_epoch: ws_latest.current_epoch,
             idempotency_key: format!(
-                "main-reclaim-{}-{}",
+                "{idem_prefix}-{}-{}",
                 ws_latest.workspace_id,
                 Uuid::new_v4().simple()
             ),
             payload: WorkspaceInputPayload::SendTurn {
                 session_key: "main".to_string(),
                 item_id: Some(updated_item.item_id.clone()),
-                prompt: prompt.clone(),
+                prompt: prompt.to_string(),
                 model: cfg.model.clone(),
                 thought_level: cfg.thought_level.clone(),
                 attachments: Vec::new(),
-                system_context: sys_ctx.clone(),
+                system_context: sys_ctx.map(str::to_string),
             },
         };
         let input_url = format!("{ep}/agent/v1/workspaces/{}/input", ws_latest.workspace_id);
@@ -1090,12 +1200,11 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
                         if marked_running {
                             let _ = lease
                                 .revert_running_item_to_session_idle(
-                                    &msg.workspace_id,
+                                    workspace_id,
                                     &updated_item.item_id,
                                 )
                                 .await;
                         }
-                        let _ = lease.rollback_main_reclaim_to_pending(&claimed_ids).await;
                         return Err(err);
                     }
                 }
@@ -1103,13 +1212,9 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
             Err(e) => {
                 if marked_running {
                     let _ = lease
-                        .revert_running_item_to_session_idle(
-                            &msg.workspace_id,
-                            &updated_item.item_id,
-                        )
+                        .revert_running_item_to_session_idle(workspace_id, &updated_item.item_id)
                         .await;
                 }
-                let _ = lease.rollback_main_reclaim_to_pending(&claimed_ids).await;
                 return Err(TaskFlowError::GitSyncFailed(format!(
                     "agent SendTurn {input_url} failed: {e}"
                 )));
@@ -1154,10 +1259,11 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
                         ep,
                     )
                     .await;
-                    if let Err(err) = reactivate_fenced_workspace(
+                    reactivate_fenced_workspace(
                         repo_handle,
                         http,
                         cluster_token,
+                        control_advertise_url,
                         ep,
                         &ws_latest.workspace_id,
                         repo_url,
@@ -1165,11 +1271,7 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
                         scoped_tok,
                         Some(&updated_item.item_id),
                     )
-                    .await
-                    {
-                        let _ = lease.rollback_main_reclaim_to_pending(&claimed_ids).await;
-                        return Err(err);
-                    }
+                    .await?;
                 }
                 Ok(resp) => {
                     let st = resp.status();
@@ -1177,12 +1279,11 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
                     if marked_running {
                         let _ = lease
                             .revert_running_item_to_session_idle(
-                                &msg.workspace_id,
+                                workspace_id,
                                 &updated_item.item_id,
                             )
                             .await;
                     }
-                    let _ = lease.rollback_main_reclaim_to_pending(&claimed_ids).await;
                     return Err(decode_agent_http_error(
                         st,
                         &body,
@@ -1193,63 +1294,564 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
                     if marked_running {
                         let _ = lease
                             .revert_running_item_to_session_idle(
-                                &msg.workspace_id,
+                                workspace_id,
                                 &updated_item.item_id,
                             )
                             .await;
                     }
-                    let _ = lease.rollback_main_reclaim_to_pending(&claimed_ids).await;
                     return Err(TaskFlowError::GitSyncFailed(format!(
                         "agent execute {exec_url} failed: {e}"
                     )));
                 }
             }
         }
-    } else {
-        match dispatch_next_runnable_item_inner(
-            repo_handle,
-            git_handle,
-            dispatch_locks,
-            http,
-            cluster_token,
-            control_advertise_url,
-            &msg.workspace_id,
-            Some(&updated_item.item_id),
-            true,
-        )
-        .await
+        return Ok(MainWakeOutcome::Dispatched(updated_item.item_id));
+    }
+
+    match dispatch_next_runnable_item_inner(
+        repo_handle,
+        git_handle,
+        dispatch_locks,
+        http,
+        cluster_token,
+        control_advertise_url,
+        workspace_id,
+        Some(&updated_item.item_id),
+        true,
+    )
+    .await?
+    {
+        DispatchAttempt::Dispatched => Ok(MainWakeOutcome::Dispatched(updated_item.item_id)),
+        DispatchAttempt::Busy | DispatchAttempt::IdleOrSkipped => {
+            Ok(MainWakeOutcome::Deferred("DEFERRED_WORKSPACE_BUSY"))
+        }
+    }
+}
+
+/// Commits workspace file operations to `BuiltinManaged` Git with bounded CAS retries on
+/// `head_commit_sha` and dispatches sync to the hosted Agent if online and idle.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn commit_and_sync_workspace_ops_best_effort(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    http: &reqwest::Client,
+    cluster_token: &str,
+    control_advertise_url: Option<&str>,
+    workspace_id: &str,
+    ops: Vec<WorkspaceFileOp>,
+    commit_message: &str,
+    notify_agent: bool,
+) -> TaskFlowResult<Option<String>> {
+    if ops.is_empty() {
+        return Ok(None);
+    }
+    let Some(gh) = git_handle else {
+        return Ok(None);
+    };
+    let gl = gh
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let lease = repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+
+    let mut final_commit_sha = None;
+    let mut final_ws = None;
+    for attempt in 0..5u64 {
+        let ws = lease.get_workspace(workspace_id).await?;
+        let GitRepoSource::BuiltinManaged { ref base_ref } = ws.git_source else {
+            return Ok(None);
+        };
+        if ws.status == WorkspaceStatus::Migrating {
+            return Ok(None);
+        }
+        let branch = if ws.current_epoch > 0 {
+            format!("ws/{}/epoch-{}", ws.workspace_id, ws.current_epoch)
+        } else {
+            base_ref.clone()
+        };
+        let prev_oid = ws.head_commit_sha.clone();
+        let new_rev = ws.context_revision + 1;
+        let (out, changed_paths) = match gl
+            .mutate_workspace_files_extended(
+                &ws.workspace_id,
+                &branch,
+                prev_oid.as_deref(),
+                ws.current_epoch,
+                new_rev,
+                &ws.common_goal,
+                &ws.retention_policy,
+                &ops,
+                commit_message,
+            )
+            .await
         {
-            Ok(DispatchAttempt::Dispatched) => {}
-            Ok(DispatchAttempt::Busy | DispatchAttempt::IdleOrSkipped) => {
-                if created_new_item {
-                    let _ = lease.delete_task_item(&updated_item.item_id).await;
-                }
-                let _ = lease.rollback_main_reclaim_to_pending(&claimed_ids).await;
-                return Ok(ReclaimWorkspaceSubsessionsResponse {
-                    workspace_id: msg.workspace_id,
-                    triggered_main_reclaim_draft_ids: Vec::new(),
-                    swept_destroyed_session_keys,
-                    main_review_item_id: None,
-                    status: "DEFERRED_WORKSPACE_BUSY".to_string(),
-                });
+            Ok(v) => v,
+            Err(TaskFlowError::Conflict(_)) if attempt + 1 < 5 => {
+                tokio::time::sleep(std::time::Duration::from_millis(40 * (attempt + 1))).await;
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        if changed_paths.is_empty() {
+            let _ = gl
+                .rollback_branch_ref_if_matches(
+                    &ws.workspace_id,
+                    &out.git_branch,
+                    &out.commit_sha,
+                    prev_oid.as_deref(),
+                )
+                .await;
+            return Ok(None);
+        }
+        match lease
+            .record_workspace_file_commit(
+                &ws.workspace_id,
+                ws.current_epoch,
+                prev_oid.as_deref(),
+                out.context_revision,
+                &out.git_branch,
+                &out.commit_sha,
+                &out.context_digest_sha256,
+                CommitReason::PeriodicSafepoint,
+            )
+            .await
+        {
+            Ok(updated_ws) => {
+                final_commit_sha = Some(out.commit_sha);
+                final_ws = Some(updated_ws);
+                break;
+            }
+            Err(TaskFlowError::Conflict(_)) if attempt + 1 < 5 => {
+                let _ = gl
+                    .rollback_branch_ref_if_matches(
+                        &ws.workspace_id,
+                        &out.git_branch,
+                        &out.commit_sha,
+                        prev_oid.as_deref(),
+                    )
+                    .await;
+                tokio::time::sleep(std::time::Duration::from_millis(40 * (attempt + 1))).await;
+                continue;
             }
             Err(err) => {
-                if created_new_item {
-                    let _ = lease.delete_task_item(&updated_item.item_id).await;
-                }
-                let _ = lease.rollback_main_reclaim_to_pending(&claimed_ids).await;
+                let _ = gl
+                    .rollback_branch_ref_if_matches(
+                        &ws.workspace_id,
+                        &out.git_branch,
+                        &out.commit_sha,
+                        prev_oid.as_deref(),
+                    )
+                    .await;
                 return Err(err);
             }
         }
     }
 
-    Ok(ReclaimWorkspaceSubsessionsResponse {
-        workspace_id: msg.workspace_id,
-        triggered_main_reclaim_draft_ids: claimed_ids,
-        swept_destroyed_session_keys,
-        main_review_item_id: Some(updated_item.item_id),
-        status: "MAIN_RECLAIM_TRIGGERED".to_string(),
-    })
+    if notify_agent
+        && let Some(ref updated_ws) = final_ws
+        && !matches!(
+            updated_ws.status,
+            WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput | WorkspaceStatus::Migrating
+        )
+        && let Some(ref node_id) = updated_ws.assigned_node_id
+        && let Ok(nv) = lease.get_node(node_id).await
+        && nv.node.admin_status != NodeAdminStatus::Offline
+        && nv.node.health_status == NodeHealthStatus::Healthy
+    {
+        sync_pending_workspace_edits_if_needed(
+            repo_handle,
+            git_handle,
+            http,
+            cluster_token,
+            control_advertise_url,
+            updated_ws,
+            &nv.node.endpoint,
+        )
+        .await;
+    }
+
+    Ok(final_commit_sha)
+}
+
+fn upsert_draft_status_block(existing: &str, block: &str) -> String {
+    const START: &str = "<!-- taskflow:execution-status:start -->";
+    const END: &str = "<!-- taskflow:execution-status:end -->";
+    let fenced = format!("{START}\n{block}\n{END}");
+    if let Some(start_idx) = existing.find(START)
+        && let Some(end_rel) = existing[start_idx..].find(END)
+    {
+        let end_idx = start_idx + end_rel + END.len();
+        let mut out = String::with_capacity(existing.len() + fenced.len());
+        out.push_str(&existing[..start_idx]);
+        out.push_str(&fenced);
+        out.push_str(&existing[end_idx..]);
+        return out;
+    }
+    let mut out = existing.trim_end().to_string();
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    out.push_str(&fenced);
+    out.push('\n');
+    out
+}
+
+/// Refreshes `drafts/<DRF-ID>/DRAFT.md` with structured post-task execution status, outcome path,
+/// and data-repo commit SHA whenever a draft-linked task item finishes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn refresh_draft_handover_status_if_linked(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    http: &reqwest::Client,
+    cluster_token: &str,
+    control_advertise_url: Option<&str>,
+    workspace_id: &str,
+    trigger_item_id: &str,
+    item_status: TaskItemStatus,
+    structured_outcome: Option<&Value>,
+    item_error: Option<&str>,
+) {
+    let Ok(lease) = repo_handle.acquire() else {
+        return;
+    };
+    let Some(gh) = git_handle else {
+        return;
+    };
+    let Ok(gl) = gh.acquire() else {
+        return;
+    };
+    let Ok(Some(draft)) = lease
+        .find_dispatched_draft_by_item(workspace_id, trigger_item_id)
+        .await
+    else {
+        return;
+    };
+    let Ok(ws) = lease.get_workspace(workspace_id).await else {
+        return;
+    };
+    let GitRepoSource::BuiltinManaged { .. } = ws.git_source else {
+        return;
+    };
+    let Some(ref head_sha) = ws.head_commit_sha else {
+        return;
+    };
+    let md_path = format!("drafts/{}/DRAFT.md", draft.draft_id);
+    let Ok(Some(raw_bytes)) = gl
+        .read_file_at_commit(workspace_id, head_sha, &md_path)
+        .await
+    else {
+        return;
+    };
+    let existing = String::from_utf8_lossy(&raw_bytes).to_string();
+
+    let item_opt = lease.get_task_item(trigger_item_id).await.ok();
+    let task_id = draft
+        .dispatched_task_id
+        .as_deref()
+        .or_else(|| item_opt.as_ref().map(|i| i.task_id.as_str()))
+        .unwrap_or("-");
+    let session_key = draft.dispatched_session_key.as_deref().unwrap_or("main");
+    let preview = extract_outcome_preview(structured_outcome)
+        .or_else(|| {
+            item_opt
+                .as_ref()
+                .and_then(|it| extract_outcome_preview(it.structured_outcome.as_ref()))
+        })
+        .unwrap_or_default();
+    let data_branch = ws.data_repo_branch.as_deref().unwrap_or("-");
+    let data_sha = ws.data_repo_head_sha.as_deref().unwrap_or("-");
+    let err_line = item_error
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("- 最近错误：{}\n", clip_preview(s, 300)))
+        .unwrap_or_default();
+    let preview_line = if preview.is_empty() {
+        String::new()
+    } else {
+        format!("- 产出摘要：{}\n", preview.replace('\n', " "))
+    };
+    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let status_block = format!(
+        "## 最新执行状态\n\
+         - 执行项状态：{status:?}\n\
+         - 任务 / 执行项：{task_id} / {trigger_item_id}\n\
+         - 会话通道：{session_key}\n\
+         - Outcome 记录：`.taskflow/outcomes/{task_id}.json`\n\
+         - 数据仓库分支 / Commit：`{data_branch}` @ `{data_sha}`\n\
+         {err_line}{preview_line}- 更新时间：{now}",
+        status = item_status,
+    );
+    let updated = upsert_draft_status_block(&existing, &status_block);
+    if updated == existing {
+        return;
+    }
+
+    if let Err(err) = commit_and_sync_workspace_ops_best_effort(
+        repo_handle,
+        git_handle,
+        http,
+        cluster_token,
+        control_advertise_url,
+        workspace_id,
+        vec![WorkspaceFileOp::UpsertBytes {
+            path: md_path,
+            content: updated.into_bytes(),
+        }],
+        &format!("chore(taskflow): refresh draft {} status", draft.draft_id),
+        true,
+    )
+    .await
+    {
+        tracing::warn!(
+            workspace_id = %workspace_id,
+            draft_id = %draft.draft_id,
+            error = %err,
+            "best-effort DRAFT.md post-task refresh failed"
+        );
+    }
+}
+
+fn build_managed_subsession_review_prompt(
+    sub: &WorkspaceManagedSubsession,
+    item_opt: Option<&taskflow_proto::TaskItem>,
+    ws: &taskflow_proto::Workspace,
+) -> String {
+    let item_status = item_opt
+        .map(|it| format!("{:?}", it.status))
+        .unwrap_or_else(|| "UNKNOWN".to_string());
+    let last_error = item_opt
+        .and_then(|it| it.last_error.as_deref())
+        .or(sub.review_note.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let outcome_preview = item_opt
+        .and_then(|it| extract_outcome_preview(it.structured_outcome.as_ref()))
+        .unwrap_or_else(|| {
+            "请读取 `.taskflow/outcomes/<task_id>.json` 与工作区/数据目录产物核对详情".to_string()
+        });
+    let data_branch = ws.data_repo_branch.as_deref().unwrap_or("-");
+    let data_sha = ws.data_repo_head_sha.as_deref().unwrap_or("-");
+    let mut prompt = format!(
+        "[TaskFlow 受控子会话验收通知]\n\
+         你创建并委托的隔离子会话已完成本轮执行，请立即对其成果进行验收决策：\n\
+         - 子会话 ID：`{}`\n\
+         - 标题：{}\n\
+         - 目标：{}\n\
+         - 会话通道：`{}`（当前返工次数：{}）\n\
+         - 关联任务 / 执行项：`{}` / `{}`（执行状态：`{}`）\n\
+         - 任务说明文件：`subsessions/{}/BRIEF.md`\n\
+         - 执行结果文件：`.taskflow/outcomes/{}.json`\n\
+         - 数据仓库当前分支 / Commit：`{}` @ `{}`\n\
+         - 产出摘要：{}",
+        sub.subsession_id,
+        sub.title,
+        sub.goal,
+        sub.session_key,
+        sub.rework_count,
+        sub.task_id,
+        sub.item_id,
+        item_status,
+        sub.subsession_id,
+        sub.task_id,
+        data_branch,
+        data_sha,
+        outcome_preview.replace('\n', " "),
+    );
+    if let Some(err) = last_error {
+        prompt.push_str(&format!("\n- 执行异常信息：{}", clip_preview(err, 400)));
+    }
+    prompt.push_str(&format!(
+        "\n\n请核对实际产出后调用受控接口完成闭环决策：\n\
+         - 验收通过并销毁子会话：`POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/$TASKFLOW_WORKSPACE_ID/subsessions/{}/review`（Header: `X-TaskFlow-Orchestrator-Token: $TASKFLOW_ORCHESTRATOR_TOKEN`，Body: `{{\"decision\":\"ACCEPT\",\"note\":\"验收通过结论\"}}`）\n\
+         - 退回子会话继续收口：`POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/$TASKFLOW_WORKSPACE_ID/subsessions/{}/review`（Body: `{{\"decision\":\"REWORK\",\"note\":\"遗留问题说明\",\"rework_instruction\":\"具体修复与收口要求\"}}`）",
+        sub.subsession_id, sub.subsession_id,
+    ));
+    prompt
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn trigger_main_review_for_managed_subsessions(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    http: &reqwest::Client,
+    cluster_token: &str,
+    control_advertise_url: Option<&str>,
+    inflight_reclaims: &WorkspaceReclaimLocks,
+    dispatch_locks: &WorkspaceDispatchLocks,
+    workspace_id: &str,
+) {
+    let Some(_guard) = acquire_workspace_reclaim_lock(inflight_reclaims, workspace_id, false).await
+    else {
+        return;
+    };
+    let Ok(lease) = repo_handle.acquire() else {
+        return;
+    };
+    let pending = lease
+        .list_pending_review_managed_subsessions(workspace_id)
+        .await
+        .unwrap_or_default();
+    let Some(sub) = pending.into_iter().next() else {
+        return;
+    };
+
+    let Ok(mut ws) = lease.get_workspace(workspace_id).await else {
+        return;
+    };
+    if matches!(
+        ws.status,
+        WorkspaceStatus::Unbound | WorkspaceStatus::Migrating | WorkspaceStatus::Paused
+    ) {
+        return;
+    }
+    let Some(node_id) = ws.assigned_node_id.clone() else {
+        return;
+    };
+    if lease
+        .get_active_update_job(UpdateRole::Agent, &node_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return;
+    }
+    let Ok(node_view) = lease.get_node(&node_id).await else {
+        return;
+    };
+    let ep = node_view.node.endpoint.trim().trim_end_matches('/');
+    if ep.is_empty()
+        || node_view.node.admin_status == NodeAdminStatus::Offline
+        || node_view.node.health_status != NodeHealthStatus::Healthy
+    {
+        return;
+    }
+
+    let ws_items = lease
+        .list_workspace_items(workspace_id)
+        .await
+        .unwrap_or_default();
+    if ws_items.iter().any(|it| {
+        matches!(
+            it.status,
+            TaskItemStatus::Running | TaskItemStatus::AwaitingInput
+        )
+    }) {
+        return;
+    }
+    let sub_item = ws_items
+        .iter()
+        .find(|it| it.item_id == sub.item_id)
+        .cloned();
+
+    let agent_profile = ws_items
+        .iter()
+        .find_map(|it| {
+            let cfg = it.acp_driver_config()?;
+            if cfg.session_key.as_deref().unwrap_or("main") == "main" {
+                Some(cfg.agent_profile)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| "agy".to_string());
+
+    let prompt = build_managed_subsession_review_prompt(&sub, sub_item.as_ref(), &ws);
+    let sys_ctx = build_workspace_subsession_status_context(&lease, workspace_id)
+        .await
+        .ok()
+        .flatten();
+
+    let Ok((task, item, reused_idle)) = lease
+        .ensure_session_turn_item_with_options(
+            workspace_id,
+            "main",
+            &agent_profile,
+            AcpPermissionMode::AutoInWorkspace,
+            &prompt,
+            None,
+            None,
+            &[],
+        )
+        .await
+    else {
+        return;
+    };
+    let created_new_item = !reused_idle && !ws_items.iter().any(|it| it.item_id == item.item_id);
+
+    if !reused_idle
+        && ws.status == WorkspaceStatus::Blocked
+        && let Some(ref failed_it) = sub_item
+        && failed_it.status == TaskItemStatus::Failed
+    {
+        let has_other_failed = ws_items
+            .iter()
+            .any(|it| it.item_id != failed_it.item_id && it.status == TaskItemStatus::Failed);
+        if !has_other_failed {
+            let _ = lease
+                .apply_task_item_action(
+                    &failed_it.item_id,
+                    TaskItemAction::Skip,
+                    Some("managed subsession failure handed back to main review"),
+                )
+                .await;
+            ws = lease.get_workspace(workspace_id).await.unwrap_or(ws);
+        }
+    }
+
+    if !reused_idle && ws.status == WorkspaceStatus::Blocked {
+        if created_new_item {
+            let _ = lease.delete_task_item(&item.item_id).await;
+        }
+        return;
+    }
+
+    if let Ok(false) = lease
+        .mark_managed_subsession_reviewing(workspace_id, &sub.subsession_id, &item.item_id)
+        .await
+    {
+        if created_new_item {
+            let _ = lease.delete_task_item(&item.item_id).await;
+        }
+        return;
+    }
+
+    let wake_res = dispatch_prepared_main_turn(
+        repo_handle,
+        git_handle,
+        http,
+        cluster_token,
+        control_advertise_url,
+        dispatch_locks,
+        workspace_id,
+        &node_id,
+        ep,
+        &task,
+        &item,
+        reused_idle,
+        &prompt,
+        sys_ctx.as_deref(),
+        "sub-review",
+    )
+    .await;
+
+    match wake_res {
+        Ok(MainWakeOutcome::Dispatched(_)) => {}
+        Ok(MainWakeOutcome::Deferred(_)) | Err(_) => {
+            if created_new_item {
+                let _ = lease.delete_task_item(&item.item_id).await;
+            }
+            let _ = lease
+                .mark_managed_subsession_pending_review(
+                    workspace_id,
+                    &sub.subsession_id,
+                    &sub.item_id,
+                    None,
+                )
+                .await;
+        }
+    }
 }
 
 async fn draft_task_has_remaining_work(lease: &TaskFlowRepo, draft: &DraftEntry) -> bool {
@@ -1287,6 +1889,36 @@ pub(crate) async fn handle_post_commit_subsession_lifecycle(
         return;
     };
 
+    if let Ok(Some(sub)) = lease
+        .find_managed_subsession_by_item_id(workspace_id, trigger_item_id)
+        .await
+        && matches!(
+            item_status,
+            TaskItemStatus::Completed | TaskItemStatus::Failed | TaskItemStatus::Skipped
+        )
+    {
+        let _ = lease
+            .mark_managed_subsession_pending_review(
+                workspace_id,
+                &sub.subsession_id,
+                trigger_item_id,
+                item_error,
+            )
+            .await;
+        trigger_main_review_for_managed_subsessions(
+            repo_handle,
+            git_handle,
+            http,
+            cluster_token,
+            control_advertise_url,
+            inflight_reclaims,
+            dispatch_locks,
+            workspace_id,
+        )
+        .await;
+        return;
+    }
+
     if matches!(
         item_status,
         TaskItemStatus::Failed | TaskItemStatus::Skipped
@@ -1306,6 +1938,25 @@ pub(crate) async fn handle_post_commit_subsession_lifecycle(
         TaskItemStatus::Completed | TaskItemStatus::SessionIdle
     ) {
         return;
+    }
+
+    if !lease
+        .list_pending_review_managed_subsessions(workspace_id)
+        .await
+        .unwrap_or_default()
+        .is_empty()
+    {
+        trigger_main_review_for_managed_subsessions(
+            repo_handle,
+            git_handle,
+            http,
+            cluster_token,
+            control_advertise_url,
+            inflight_reclaims,
+            dispatch_locks,
+            workspace_id,
+        )
+        .await;
     }
 
     let mut summary = extract_outcome_preview(structured_outcome);
@@ -1334,7 +1985,7 @@ pub(crate) async fn handle_post_commit_subsession_lifecycle(
         && let Some(sk) = structured_outcome
             .and_then(|v| v.get("session_key"))
             .and_then(Value::as_str)
-            .filter(|s| is_ephemeral_draft_session_key(s))
+            .filter(|s| is_ephemeral_subsession_key(s))
     {
         let _ = lease
             .mark_draft_subsession_destroyed_by_session_key(workspace_id, sk)
@@ -1349,7 +2000,7 @@ pub(crate) async fn handle_post_commit_subsession_lifecycle(
         && draft
             .dispatched_session_key
             .as_deref()
-            .is_some_and(is_ephemeral_draft_session_key)
+            .is_some_and(is_ephemeral_subsession_key)
         && !draft_task_has_remaining_work(&lease, &draft).await
         && matches!(
             lease
@@ -1459,7 +2110,7 @@ pub(crate) async fn handle_report_item_status_subsession_lifecycle(
         && draft
             .dispatched_session_key
             .as_deref()
-            .is_some_and(is_ephemeral_draft_session_key)
+            .is_some_and(is_ephemeral_subsession_key)
         && matches!(
             lease
                 .mark_draft_subsession_pending_reclaim(&draft.draft_id, active_item_id)

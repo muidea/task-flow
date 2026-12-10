@@ -17,7 +17,8 @@ use crate::{
     },
     pty_driver::{ProcessHandle, RawProcessOutput, SpawnProcessSpec, build_tokio_shell_command},
     runtime_resources::{
-        RedactorStreamState, SecretRedactor, materialize_runtime_resources, wipe_runtime_resources,
+        RedactorStreamState, SecretRedactor, materialize_runtime_resources,
+        wipe_legacy_workspace_runtime_resources, wipe_runtime_resources,
     },
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -504,6 +505,7 @@ pub struct HostedWorkspaceRuntime {
     pub scoped_git_token: Option<String>,
     pub work_dir: Option<String>,
     pub workspace_dir: PathBuf,
+    pub tmp_dir: PathBuf,
     pub process_data_store: Option<ProcessDataStoreConfig>,
     pub active_data_dir: Option<PathBuf>,
     pub data_repo_branch: Option<String>,
@@ -514,6 +516,8 @@ pub struct HostedWorkspaceRuntime {
     pub synced_resource_digest: Option<String>,
     pub default_acp_model: Option<String>,
     pub default_acp_thought_level: Option<String>,
+    pub orchestrator_api_url: Option<String>,
+    pub orchestrator_token: Option<String>,
     pub resource_env_vars: BTreeMap<String, String>,
     pub context_revision: i64,
     pub status: WorkspaceStatus,
@@ -1224,12 +1228,14 @@ async fn activate_workspace_session(
     }
 
     let checkout = git_lease.activate_workspace(req).await?;
-    wipe_runtime_resources(&checkout.workspace_dir);
+    let tmp_dir = git_lease.workspace_tmp_dir(&req.workspace_id);
+    tokio::fs::create_dir_all(&tmp_dir)
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("create workspace tmp_dir failed: {e}")))?;
+    wipe_legacy_workspace_runtime_resources(&checkout.workspace_dir);
+    wipe_runtime_resources(&tmp_dir);
     let materialized_on_activate = if let Some(ref payload) = req.resolved_resources {
-        Some(materialize_runtime_resources(
-            &checkout.workspace_dir,
-            payload,
-        )?)
+        Some(materialize_runtime_resources(&tmp_dir, payload)?)
     } else {
         None
     };
@@ -1282,6 +1288,14 @@ async fn activate_workspace_session(
         WorkspaceStatus::Idle
     };
 
+    let initial_redactor = Arc::new(
+        materialized_on_activate
+            .as_ref()
+            .map(|m| m.redactor.as_ref().clone())
+            .unwrap_or_else(SecretRedactor::empty)
+            .with_orchestrator_token(req.runtime_spec.orchestrator_token.as_deref()),
+    );
+
     let rt = Arc::new(Mutex::new(HostedWorkspaceRuntime {
         workspace_id: req.workspace_id.clone(),
         name: req.runtime_spec.name.clone(),
@@ -1296,6 +1310,7 @@ async fn activate_workspace_session(
         scoped_git_token: req.scoped_git_token.clone(),
         work_dir: req.runtime_spec.work_dir.clone(),
         workspace_dir: checkout.workspace_dir.clone(),
+        tmp_dir,
         process_data_store: req.runtime_spec.process_data_store.clone(),
         active_data_dir: active_data_dir.clone(),
         data_repo_branch: data_repo_branch.clone(),
@@ -1308,6 +1323,8 @@ async fn activate_workspace_session(
             .and_then(|m| m.synced_digest.clone()),
         default_acp_model: req.runtime_spec.default_acp_model.clone(),
         default_acp_thought_level: req.runtime_spec.default_acp_thought_level.clone(),
+        orchestrator_api_url: req.runtime_spec.orchestrator_api_url.clone(),
+        orchestrator_token: req.runtime_spec.orchestrator_token.clone(),
         resource_env_vars: materialized_on_activate
             .as_ref()
             .map(|m| m.env_vars.clone())
@@ -1343,9 +1360,7 @@ async fn activate_workspace_session(
         last_activity_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         ring: Arc::new(StdMutex::new({
             let mut r = OutputRingBuffer::new(&req.workspace_id, DEFAULT_RING_CAPACITY_BYTES);
-            if let Some(ref mat) = materialized_on_activate {
-                r.set_redactor(mat.redactor.clone());
-            }
+            r.set_redactor(initial_redactor);
             r
         })),
         pending_redactor: None,
@@ -1413,13 +1428,13 @@ async fn activate_workspace_session(
 async fn inject_workspace_directory_env(
     env: &mut BTreeMap<String, String>,
     workspace_dir: &Path,
+    tmp_dir: &Path,
     active_data_dir: Option<&Path>,
     process_data_store: Option<&ProcessDataStoreConfig>,
     data_repo_branch: Option<&str>,
 ) -> TaskFlowResult<()> {
-    let ws_tmp_dir = workspace_dir.join("tmp");
     let ws_artifacts_dir = workspace_dir.join("artifacts");
-    tokio::fs::create_dir_all(&ws_tmp_dir)
+    tokio::fs::create_dir_all(tmp_dir)
         .await
         .map_err(|e| TaskFlowError::Internal(format!("create TASKFLOW_TMP_DIR failed: {e}")))?;
     tokio::fs::create_dir_all(&ws_artifacts_dir)
@@ -1433,7 +1448,7 @@ async fn inject_workspace_directory_env(
     );
     env.insert(
         "TASKFLOW_TMP_DIR".into(),
-        ws_tmp_dir.to_string_lossy().to_string(),
+        tmp_dir.to_string_lossy().to_string(),
     );
     env.insert(
         "TASKFLOW_ARTIFACTS_DIR".into(),
@@ -1494,7 +1509,7 @@ async fn handle_sync_workspace_resources(
             ))
         })?;
 
-    let ws_dir = {
+    let (ws_dir, tmp_dir, orch_tok_for_redact) = {
         let g = rt.lock().await;
         if g.epoch != req.epoch || g.instance_token != req.instance_token {
             return Err(TaskFlowError::EpochFenced(format!(
@@ -1502,11 +1517,20 @@ async fn handle_sync_workspace_resources(
                 req.workspace_id
             )));
         }
-        g.workspace_dir.clone()
+        (
+            g.workspace_dir.clone(),
+            g.tmp_dir.clone(),
+            g.orchestrator_token.clone(),
+        )
     };
 
-    let mat = materialize_runtime_resources(&ws_dir, &req.payload)?;
-    let rule_count = mat.redactor.rule_count();
+    wipe_legacy_workspace_runtime_resources(&ws_dir);
+    let mat = materialize_runtime_resources(&tmp_dir, &req.payload)?;
+    let eff_redactor = Arc::new(
+        mat.redactor
+            .with_orchestrator_token(orch_tok_for_redact.as_deref()),
+    );
+    let rule_count = eff_redactor.rule_count();
     let stale_sessions: Vec<PersistentAcpSession> = {
         let mut g = rt.lock().await;
         if g.epoch != req.epoch || g.instance_token != req.instance_token {
@@ -1520,17 +1544,17 @@ async fn handle_sync_workspace_resources(
         if g.active_run.is_some() || g.active_acp_turn.is_some() {
             let merged = Arc::new({
                 let old = g.ring.lock().unwrap().redactor();
-                old.merge(&mat.redactor)
+                old.merge(&eff_redactor)
             });
             g.ring.lock().unwrap().set_redactor(merged.clone());
             for sess in g.sessions.values() {
                 sess.client.set_redactor(merged.clone());
             }
-            g.pending_redactor = Some(mat.redactor);
+            g.pending_redactor = Some(eff_redactor);
             Vec::new()
         } else {
             g.pending_redactor = None;
-            g.ring.lock().unwrap().set_redactor(mat.redactor);
+            g.ring.lock().unwrap().set_redactor(eff_redactor);
             g.session_summaries.clear();
             g.sessions.drain().map(|(_, s)| s).collect()
         }
@@ -1555,17 +1579,20 @@ async fn handle_sync_workspace_files(
     config: &SessionSupervisorConfig,
     req: &SyncWorkspaceFilesRequest,
 ) -> TaskFlowResult<SyncWorkspaceFilesResponse> {
-    let rt = workspaces
-        .read()
-        .await
-        .get(&req.workspace_id)
-        .cloned()
-        .ok_or_else(|| {
-            TaskFlowError::NotFound(format!(
-                "workspace {} is not hosted on node",
-                req.workspace_id
-            ))
-        })?;
+    let rt_opt = workspaces.read().await.get(&req.workspace_id).cloned();
+    let Some(rt) = rt_opt else {
+        if git_lease
+            .resolve_existing_workspace_dir(&req.workspace_id, req.work_dir.as_deref())
+            .is_ok()
+            && !req.git_repo_url.trim().is_empty()
+        {
+            return git_lease.sync_workspace_files_live(req).await;
+        }
+        return Err(TaskFlowError::NotFound(format!(
+            "workspace {} is not hosted on node",
+            req.workspace_id
+        )));
+    };
 
     let (work_dir, repo_url, tok) = {
         let mut g = rt.lock().await;
@@ -1751,7 +1778,7 @@ async fn handle_sync_data_repo_config(
                 req.workspace_id
             ))
         })?;
-    let (active_data_dir, fallback_branch) = {
+    let (active_data_dir, fallback_branch, pds_for_sync) = {
         let mut g = rt.lock().await;
         if req.epoch > 0 && g.epoch != req.epoch {
             return Err(TaskFlowError::EpochFenced(format!(
@@ -1788,14 +1815,26 @@ async fn handle_sync_data_repo_config(
                 data_repo_dirty_count: 0,
             });
         }
-        (g.active_data_dir.clone(), fallback)
+        (
+            g.active_data_dir.clone(),
+            fallback,
+            g.process_data_store.clone(),
+        )
     };
     let live_state = if let Some(ref ddir) = active_data_dir {
-        Some(
-            git_lease
-                .inspect_data_repo_status(ddir, fallback_branch.as_deref())
-                .await,
-        )
+        if let Some(ref pds_cfg) = pds_for_sync {
+            Some(
+                git_lease
+                    .sync_data_repo_branch_and_cleanup(&req.workspace_id, ddir, pds_cfg)
+                    .await,
+            )
+        } else {
+            Some(
+                git_lease
+                    .inspect_data_repo_status(ddir, fallback_branch.as_deref())
+                    .await,
+            )
+        }
     } else {
         None
     };
@@ -1865,6 +1904,149 @@ async fn refresh_live_data_anchor_for_checkpoint(
         git_repo_url: sanitize_git_url_for_display(&pds.git_repo_url),
         data_repo_branch: branch,
         data_repo_head_sha: head_sha,
+    })
+}
+
+async fn archive_or_refresh_data_repo_for_task_checkpoint(
+    rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
+    git_lease: &GitWorkspaceService,
+    task_id: &str,
+    item_id: &str,
+    reason: CommitReason,
+) -> (Option<ProcessDataAnchor>, Option<String>) {
+    let (workspace_id, work_dir, pds_opt, active_data_dir) = {
+        let g = rt.lock().await;
+        (
+            g.workspace_id.clone(),
+            g.work_dir.clone(),
+            g.process_data_store.clone(),
+            g.active_data_dir.clone(),
+        )
+    };
+    let Some(pds) = pds_opt.filter(|c| c.enabled && !c.git_repo_url.trim().is_empty()) else {
+        return (None, None);
+    };
+    if active_data_dir.is_none() {
+        return (None, None);
+    }
+
+    if !matches!(
+        reason,
+        CommitReason::TaskOutcome | CommitReason::IdleSuspend
+    ) {
+        return (
+            refresh_live_data_anchor_for_checkpoint(rt, git_lease).await,
+            None,
+        );
+    }
+
+    let commit_msg =
+        format!("taskflow({workspace_id}): archive data changes for task {task_id} item {item_id}");
+    match git_lease
+        .archive_data_repo_on_task_complete(&workspace_id, work_dir.as_deref(), &pds, &commit_msg)
+        .await
+    {
+        Ok(res) => {
+            let disk_used_mb = if let Some(ref ddir) = active_data_dir {
+                git_lease
+                    .compute_dir_size_mb_bounded(
+                        ddir,
+                        Duration::from_secs(60),
+                        Duration::from_secs(3),
+                    )
+                    .await
+            } else {
+                0
+            };
+            let mut g = rt.lock().await;
+            g.data_repo_branch = Some(res.anchor.data_repo_branch.clone());
+            g.data_repo_head_sha = res.anchor.data_repo_head_sha.clone();
+            g.data_repo_dirty_count = res.dirty_count;
+            g.data_disk_used_mb = disk_used_mb;
+            if let Some(ref warn) = res.warning {
+                g.ring.lock().unwrap().push_system_note(format!(
+                    "data repo archive warning ({workspace_id}/{task_id}): {warn}"
+                ));
+            } else if res.auto_committed {
+                g.ring.lock().unwrap().push_system_note(format!(
+                    "data repo auto-archived on branch '{}' (pushed={})",
+                    res.anchor.data_repo_branch, res.pushed
+                ));
+            }
+            (Some(res.anchor), res.warning)
+        }
+        Err(err) => {
+            let warn = format!("data repo archive skipped: {err}");
+            tracing::warn!(
+                workspace_id = %workspace_id,
+                task_id = %task_id,
+                item_id = %item_id,
+                error = %err,
+                "archive_data_repo_on_task_complete failed; keeping workspace checkpoint"
+            );
+            {
+                let g = rt.lock().await;
+                g.ring.lock().unwrap().push_system_note(&warn);
+            }
+            let anchor = refresh_live_data_anchor_for_checkpoint(rt, git_lease).await;
+            (anchor, Some(warn))
+        }
+    }
+}
+
+fn attach_data_archive_metadata_to_outcome(
+    outcome_val: &mut Option<Value>,
+    anchor: Option<&ProcessDataAnchor>,
+    warning: Option<&str>,
+) {
+    let Some(Value::Object(map)) = outcome_val.as_mut() else {
+        return;
+    };
+    if let Some(a) = anchor {
+        map.insert(
+            "data_repo_branch".to_string(),
+            Value::String(a.data_repo_branch.clone()),
+        );
+        if let Some(ref sha) = a.data_repo_head_sha {
+            map.insert("data_repo_head_sha".to_string(), Value::String(sha.clone()));
+        }
+    }
+    if let Some(w) = warning {
+        map.insert(
+            "data_repo_archive_warning".to_string(),
+            Value::String(w.to_string()),
+        );
+    }
+}
+
+async fn build_running_safepoint_report(
+    rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
+    epoch: i64,
+    instance_token: &str,
+    task_id: &str,
+    item_id: &str,
+) -> Option<ReportWorkspaceStatusRequest> {
+    let g = rt.lock().await;
+    if g.epoch != epoch || g.instance_token != instance_token {
+        return None;
+    }
+    let item_status = g
+        .items_runtime_summary
+        .get(item_id)
+        .map(|(s, _)| *s)
+        .unwrap_or(TaskItemStatus::Running);
+    Some(ReportWorkspaceStatusRequest {
+        epoch,
+        instance_token: instance_token.to_string(),
+        status: Some(g.status),
+        active_task_id: Some(task_id.to_string()),
+        active_item_id: Some(item_id.to_string()),
+        item_status: Some(item_status),
+        item_progress_pct: Some(g.live_progress_pct),
+        pending_interaction: None,
+        clear_pending_interaction: false,
+        last_error: None,
+        disk_quota_exceeded: false,
     })
 }
 
@@ -1973,7 +2155,7 @@ async fn spawn_item_into_runtime(
         .map_err(|e| TaskFlowError::Internal(format!("create TASKFLOW_SCRATCH_DIR failed: {e}")))?;
     let outcome_patch_path = scratch_dir.join("outcome_patch.json");
 
-    let ws_tmp_dir = guard.workspace_dir.join("tmp");
+    let ws_tmp_dir = guard.tmp_dir.clone();
 
     let mut env = guard.resource_env_vars.clone();
     for (k, v) in &item.env_overrides {
@@ -1986,6 +2168,7 @@ async fn spawn_item_into_runtime(
     inject_workspace_directory_env(
         &mut env,
         &guard.workspace_dir,
+        &ws_tmp_dir,
         guard.active_data_dir.as_deref(),
         guard.process_data_store.as_ref(),
         guard.data_repo_branch.as_deref(),
@@ -2229,25 +2412,17 @@ async fn spawn_item_into_runtime(
                     .await;
                 }
                 _ = safepoint_tick.tick() => {
-                    let _ = post_workspace_status_report(
-                        &http,
-                        &config,
-                        &ws_id,
-                        ReportWorkspaceStatusRequest {
-                            epoch,
-                            instance_token: instance_token.clone(),
-                            status: None,
-                            active_task_id: Some(task.task_id.clone()),
-                            active_item_id: Some(item.item_id.clone()),
-                            item_status: None,
-                            item_progress_pct: Some(rt_clone.lock().await.live_progress_pct),
-                            pending_interaction: None,
-                            clear_pending_interaction: false,
-                            last_error: None,
-                            disk_quota_exceeded: false,
-                        },
+                    if let Some(report) = build_running_safepoint_report(
+                        &rt_clone,
+                        epoch,
+                        &instance_token,
+                        &task.task_id,
+                        &item.item_id,
                     )
-                    .await;
+                    .await
+                    {
+                        let _ = post_workspace_status_report(&http, &config, &ws_id, report).await;
+                    }
                 }
             }
         }
@@ -2366,6 +2541,24 @@ async fn spawn_item_into_runtime(
         };
 
         let _ckpt_guard = ckpt_lock.lock_owned().await;
+        let git_lease_opt = git_handle.acquire().ok();
+        let (anchor_for_ckpt, data_archive_warn) = if let Some(ref git_lease) = git_lease_opt {
+            archive_or_refresh_data_repo_for_task_checkpoint(
+                &rt_clone,
+                git_lease,
+                &task.task_id,
+                &item.item_id,
+                CommitReason::TaskOutcome,
+            )
+            .await
+        } else {
+            (None, None)
+        };
+        attach_data_archive_metadata_to_outcome(
+            &mut outcome_val,
+            anchor_for_ckpt.as_ref(),
+            data_archive_warn.as_deref(),
+        );
         let completed_outcome_ref = if let Some(ref outcome_doc) = outcome_val {
             GitWorkspaceService::write_task_outcome_atomic(
                 &workspace_dir,
@@ -2395,12 +2588,10 @@ async fn spawn_item_into_runtime(
             .await;
             drop(g);
 
-            if let Ok(git_lease) = git_handle.acquire() {
-                let anchor_for_ckpt =
-                    refresh_live_data_anchor_for_checkpoint(&rt_clone, &git_lease).await;
+            if let Some(ref git_lease) = git_lease_opt {
                 checkpoint_push_with_token_refresh(
                     &rt_clone,
-                    &git_lease,
+                    git_lease,
                     &http,
                     &config,
                     &ws_id,
@@ -3022,6 +3213,7 @@ async fn quiesce_workspace_inner(
         scratch_dir,
         patch_path,
         ws_dir_for_ckpt,
+        tmp_dir_for_quiesce,
         acp_sessions_to_close,
         ckpt_lock,
     ) = {
@@ -3103,6 +3295,7 @@ async fn quiesce_workspace_inner(
             scratch_dir,
             patch_path,
             g.workspace_dir.clone(),
+            g.tmp_dir.clone(),
             acp_sessions_to_close,
             g.checkpoint_commit_lock.clone(),
         )
@@ -3117,7 +3310,9 @@ async fn quiesce_workspace_inner(
     for sess in acp_sessions_to_close {
         sess.client.terminate().await;
     }
-    wipe_runtime_resources(&ws_dir_for_ckpt);
+    wipe_legacy_workspace_runtime_resources(&ws_dir_for_ckpt);
+    wipe_runtime_resources(&tmp_dir_for_quiesce);
+    let _ = tokio::fs::remove_dir_all(tmp_dir_for_quiesce.join("runs")).await;
     {
         let mut g = rt.lock().await;
         g.synced_resource_digest = None;
@@ -3428,10 +3623,12 @@ async fn fence_kill_workspace(
             }
         }
         let ws_dir = g.workspace_dir.clone();
+        let tmp_dir = g.tmp_dir.clone();
         workspaces.write().await.remove(workspace_id);
         stop_active_run(&mut g, StopReason::Fenced).await;
         drop(g);
-        wipe_runtime_resources(&ws_dir);
+        wipe_legacy_workspace_runtime_resources(&ws_dir);
+        wipe_runtime_resources(&tmp_dir);
         remove_runtime_state_file(&ws_dir).await;
         tracing::warn!(workspace_id = %workspace_id, "fenced and killed local workspace process tree");
     }
@@ -4117,6 +4314,8 @@ async fn recover_workspace_after_restart(
     let mut recovered_active_item: Option<TaskItem> = None;
     let mut recovered_process_data_store: Option<ProcessDataStoreConfig> = None;
     let mut recovered_resources: Option<taskflow_proto::ResolvedWorkspaceResourcesPayload> = None;
+    let mut recovered_orchestrator_token: Option<String> = None;
+    let tmp_dir = git_lease.workspace_tmp_dir(&rec.workspace_id);
 
     match fetch_recovery_context_with_retry(http, config, &rec.workspace_id).await {
         RecoveryContextFetch::NotFound => {
@@ -4124,7 +4323,8 @@ async fn recover_workspace_after_restart(
                 workspace_id = %rec.workspace_id,
                 "discarding recovery: workspace no longer exists on control"
             );
-            wipe_runtime_resources(ws_dir);
+            wipe_legacy_workspace_runtime_resources(ws_dir);
+            wipe_runtime_resources(&tmp_dir);
             remove_runtime_state_file(ws_dir).await;
             return;
         }
@@ -4140,7 +4340,8 @@ async fn recover_workspace_after_restart(
                     assigned = ?ctx_resp.assigned_node_id,
                     "discarding stale runtime_state.json recovery after fencing/reassignment"
                 );
-                wipe_runtime_resources(ws_dir);
+                wipe_legacy_workspace_runtime_resources(ws_dir);
+                wipe_runtime_resources(&tmp_dir);
                 remove_runtime_state_file(ws_dir).await;
                 return;
             }
@@ -4156,7 +4357,8 @@ async fn recover_workspace_after_restart(
                     control_status = ?ctx_resp.status,
                     "discarding recovery: workspace is already in non-active control status"
                 );
-                wipe_runtime_resources(ws_dir);
+                wipe_legacy_workspace_runtime_resources(ws_dir);
+                wipe_runtime_resources(&tmp_dir);
                 remove_runtime_state_file(ws_dir).await;
                 return;
             }
@@ -4172,6 +4374,7 @@ async fn recover_workspace_after_restart(
             recovered_active_item = ctx_resp.active_item;
             recovered_process_data_store = ctx_resp.process_data_store;
             recovered_resources = ctx_resp.resolved_resources;
+            recovered_orchestrator_token = ctx_resp.orchestrator_token;
         }
         RecoveryContextFetch::Unreachable => {}
     }
@@ -4189,7 +4392,8 @@ async fn recover_workspace_after_restart(
                     control_head = %exp_head,
                     "discarding warm reattach due to git HEAD mismatch; falling back to lazy reactivation"
                 );
-                wipe_runtime_resources(ws_dir);
+                wipe_legacy_workspace_runtime_resources(ws_dir);
+                wipe_runtime_resources(&tmp_dir);
                 remove_runtime_state_file(ws_dir).await;
                 return;
             }
@@ -4289,25 +4493,28 @@ async fn recover_workspace_after_restart(
             })
         });
 
-    wipe_runtime_resources(ws_dir);
-    let (rec_synced_digest, rec_env_vars) = if let Some(ref payload) = recovered_resources {
-        match materialize_runtime_resources(ws_dir, payload) {
-            Ok(mat) => {
-                ring.lock().unwrap().set_redactor(mat.redactor);
-                (mat.synced_digest, mat.env_vars)
+    let _ = tokio::fs::create_dir_all(&tmp_dir).await;
+    wipe_legacy_workspace_runtime_resources(ws_dir);
+    wipe_runtime_resources(&tmp_dir);
+    let (rec_synced_digest, rec_env_vars, base_redactor) =
+        if let Some(ref payload) = recovered_resources {
+            match materialize_runtime_resources(&tmp_dir, payload) {
+                Ok(mat) => (mat.synced_digest, mat.env_vars, mat.redactor),
+                Err(err) => {
+                    tracing::warn!(
+                        workspace_id = %rec.workspace_id,
+                        error = %err,
+                        "failed materializing runtime resources during restart recovery"
+                    );
+                    (None, BTreeMap::new(), Arc::new(SecretRedactor::empty()))
+                }
             }
-            Err(err) => {
-                tracing::warn!(
-                    workspace_id = %rec.workspace_id,
-                    error = %err,
-                    "failed materializing runtime resources during restart recovery"
-                );
-                (None, BTreeMap::new())
-            }
-        }
-    } else {
-        (None, BTreeMap::new())
-    };
+        } else {
+            (None, BTreeMap::new(), Arc::new(SecretRedactor::empty()))
+        };
+    let rec_redactor =
+        Arc::new(base_redactor.with_orchestrator_token(recovered_orchestrator_token.as_deref()));
+    ring.lock().unwrap().set_redactor(rec_redactor);
 
     let rt = Arc::new(Mutex::new(HostedWorkspaceRuntime {
         workspace_id: rec.workspace_id.clone(),
@@ -4331,6 +4538,7 @@ async fn recover_workspace_after_restart(
         scoped_git_token: recovered_git_token,
         work_dir: recovered_work_dir,
         workspace_dir: ws_dir.to_path_buf(),
+        tmp_dir,
         process_data_store: restored_pds,
         active_data_dir: recovered_data_dir,
         data_repo_branch: (!rec_data_branch.is_empty()).then_some(rec_data_branch),
@@ -4341,6 +4549,8 @@ async fn recover_workspace_after_restart(
         synced_resource_digest: rec_synced_digest,
         default_acp_model: None,
         default_acp_thought_level: None,
+        orchestrator_api_url: Some(config.control_url.trim_end_matches('/').to_string()),
+        orchestrator_token: recovered_orchestrator_token,
         resource_env_vars: rec_env_vars,
         context_revision: recovered_context_revision
             .unwrap_or(0)
@@ -5004,7 +5214,6 @@ struct EnsuredAcpSession {
     allow_always_keys: Arc<Mutex<HashSet<String>>>,
     bootstrap_context: Option<String>,
     reused_existing: bool,
-    prior_turn_count: u32,
     persisted_model: Option<String>,
     persisted_thought_level: Option<String>,
 }
@@ -5014,6 +5223,7 @@ async fn ensure_persistent_acp_session(
     rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
     profile_registry: &Arc<RwLock<AgentProfileRegistry>>,
     workspace_dir: &Path,
+    tmp_dir: &Path,
     active_data_dir: Option<&Path>,
     process_data_store: Option<&ProcessDataStoreConfig>,
     data_repo_branch: Option<&str>,
@@ -5022,6 +5232,9 @@ async fn ensure_persistent_acp_session(
     profile_id: &str,
     session_key: &str,
     explicit_proxy: Option<&str>,
+    default_control_url: &str,
+    orchestrator_api_url: Option<&str>,
+    orchestrator_token: Option<&str>,
     expected_epoch: i64,
 ) -> TaskFlowResult<EnsuredAcpSession> {
     let (active_matches, existing, resource_env_vars, current_resource_digest, current_redactor) = {
@@ -5037,7 +5250,6 @@ async fn ensure_persistent_acp_session(
                 s.client.clone(),
                 s.acp_session_id.clone(),
                 s.allow_always_keys.clone(),
-                s.turn_count,
             )
         });
         (
@@ -5054,9 +5266,7 @@ async fn ensure_persistent_acp_session(
         ));
     }
 
-    if let Some((existing_profile, existing_digest, client, acp_sid, allow_keys, existing_turns)) =
-        existing
-    {
+    if let Some((existing_profile, existing_digest, client, acp_sid, allow_keys)) = existing {
         if existing_profile == profile_id
             && existing_digest == current_resource_digest
             && client.is_alive().await
@@ -5068,7 +5278,6 @@ async fn ensure_persistent_acp_session(
                 allow_always_keys: allow_keys,
                 bootstrap_context: None,
                 reused_existing: true,
-                prior_turn_count: existing_turns,
                 persisted_model: None,
                 persisted_thought_level: None,
             });
@@ -5106,16 +5315,34 @@ async fn ensure_persistent_acp_session(
     inject_workspace_directory_env(
         &mut env,
         workspace_dir,
+        tmp_dir,
         active_data_dir,
         process_data_store,
         data_repo_branch,
     )
     .await?;
     env.insert("TASKFLOW_SESSION_KEY".into(), session_key.to_string());
-    let ws_tmp_str = workspace_dir.join("tmp").to_string_lossy().to_string();
+    let ws_tmp_str = tmp_dir.to_string_lossy().to_string();
     env.insert("TMPDIR".into(), ws_tmp_str.clone());
     env.insert("TEMP".into(), ws_tmp_str.clone());
     env.insert("TMP".into(), ws_tmp_str);
+    if session_key == "main" {
+        let ctrl_url = orchestrator_api_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default_control_url.trim_end_matches('/'));
+        if !ctrl_url.is_empty() {
+            env.insert("TASKFLOW_CONTROL_API_URL".into(), ctrl_url.to_string());
+        }
+        if let Some(tok) = orchestrator_token.map(str::trim).filter(|s| !s.is_empty()) {
+            env.insert("TASKFLOW_ORCHESTRATOR_TOKEN".into(), tok.to_string());
+        } else {
+            env.remove("TASKFLOW_ORCHESTRATOR_TOKEN");
+        }
+    } else {
+        env.remove("TASKFLOW_CONTROL_API_URL");
+        env.remove("TASKFLOW_ORCHESTRATOR_TOKEN");
+    }
     inject_acp_outbound_proxy_env(&mut env, explicit_proxy).await;
 
     let client = Arc::new(
@@ -5141,67 +5368,66 @@ async fn ensure_persistent_acp_session(
     let mut persisted_model: Option<String> = None;
     let mut persisted_thought_level: Option<String> = None;
 
-    let acp_session_res: TaskFlowResult<AcpSessionOpenResult> = if let Ok(meta_bytes) =
-        tokio::fs::read(&meta_path).await
-    {
-        if let Ok(meta) = serde_json::from_slice::<PersistedSessionMeta>(&meta_bytes) {
-            prior_turn_count = meta.turn_count;
-            if !meta.closed {
-                persisted_model = meta
-                    .current_model
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                persisted_thought_level = meta
-                    .current_thought_level
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-            }
-            let persisted_fallback_meta = AcpSessionRuntimeMeta {
-                model_id: meta.current_model.clone(),
-                model_name: meta.current_model_name.clone(),
-                model_config_id: None,
-                thought_level: meta.current_thought_level.clone(),
-                thought_level_name: meta.current_thought_level_name.clone(),
-                thought_level_config_id: None,
-                available_models: meta.available_models.clone(),
-                available_thought_levels: meta.available_thought_levels.clone(),
-            };
-            let resumed = if !meta.closed && (_init_info.resume_session || _init_info.load_session)
-            {
-                client
-                    .session_resume_or_load_detailed(
-                        &meta.acp_session_id,
-                        _init_info.resume_session,
-                        _init_info.load_session,
-                    )
-                    .await
-                    .ok()
-            } else {
-                None
-            };
-            if let Some(mut opened) = resumed {
-                if opened.runtime_meta.is_empty() {
-                    opened
-                        .runtime_meta
-                        .merge_fallback_from(&persisted_fallback_meta);
+    let acp_session_res: TaskFlowResult<AcpSessionOpenResult> =
+        if let Ok(meta_bytes) = tokio::fs::read(&meta_path).await {
+            if let Ok(meta) = serde_json::from_slice::<PersistedSessionMeta>(&meta_bytes) {
+                prior_turn_count = meta.turn_count;
+                if !meta.closed {
+                    persisted_model = meta
+                        .current_model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    persisted_thought_level = meta
+                        .current_thought_level
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
                 }
-                Ok(opened)
-            } else {
-                if !taskflow_proto::is_ephemeral_draft_session_key(session_key) || !meta.closed {
-                    bootstrap_context = load_session_bootstrap_summary(&jsonl_path).await;
+                let persisted_fallback_meta = AcpSessionRuntimeMeta {
+                    model_id: meta.current_model.clone(),
+                    model_name: meta.current_model_name.clone(),
+                    model_config_id: None,
+                    thought_level: meta.current_thought_level.clone(),
+                    thought_level_name: meta.current_thought_level_name.clone(),
+                    thought_level_config_id: None,
+                    available_models: meta.available_models.clone(),
+                    available_thought_levels: meta.available_thought_levels.clone(),
+                };
+                let resumed =
+                    if !meta.closed && (_init_info.resume_session || _init_info.load_session) {
+                        client
+                            .session_resume_or_load_detailed(
+                                &meta.acp_session_id,
+                                _init_info.resume_session,
+                                _init_info.load_session,
+                            )
+                            .await
+                            .ok()
+                    } else {
+                        None
+                    };
+                if let Some(mut opened) = resumed {
+                    if opened.runtime_meta.is_empty() {
+                        opened
+                            .runtime_meta
+                            .merge_fallback_from(&persisted_fallback_meta);
+                    }
+                    Ok(opened)
+                } else {
+                    if !taskflow_proto::is_ephemeral_subsession_key(session_key) || !meta.closed {
+                        bootstrap_context = load_session_bootstrap_summary(&jsonl_path).await;
+                    }
+                    client.session_new_detailed().await
                 }
+            } else {
                 client.session_new_detailed().await
             }
         } else {
             client.session_new_detailed().await
-        }
-    } else {
-        client.session_new_detailed().await
-    };
+        };
     let AcpSessionOpenResult {
         session_id: acp_session_id,
         available_modes,
@@ -5265,7 +5491,6 @@ async fn ensure_persistent_acp_session(
         allow_always_keys,
         bootstrap_context,
         reused_existing: false,
-        prior_turn_count,
         persisted_model,
         persisted_thought_level,
     })
@@ -5571,9 +5796,12 @@ async fn launch_acp_turn(
         epoch,
         instance_token,
         workspace_dir,
+        tmp_dir,
         active_data_dir,
         process_data_store,
         data_repo_branch,
+        orchestrator_api_url,
+        orchestrator_token,
         ring,
         default_timeout,
         turn_index,
@@ -5641,9 +5869,12 @@ async fn launch_acp_turn(
             g.epoch,
             g.instance_token.clone(),
             g.workspace_dir.clone(),
+            g.tmp_dir.clone(),
             g.active_data_dir.clone(),
             g.process_data_store.clone(),
             g.data_repo_branch.clone(),
+            g.orchestrator_api_url.clone(),
+            g.orchestrator_token.clone(),
             g.ring.clone(),
             g.default_input_timeout.clone(),
             t_idx,
@@ -5685,6 +5916,7 @@ async fn launch_acp_turn(
                     &rt,
                     &profile_registry,
                     &workspace_dir,
+                    &tmp_dir,
                     active_data_dir.as_deref(),
                     process_data_store.as_ref(),
                     data_repo_branch.as_deref(),
@@ -5693,6 +5925,9 @@ async fn launch_acp_turn(
                     &agent_profile,
                     &session_key,
                     config.acp_http_proxy.as_deref(),
+                    &config.control_url,
+                    orchestrator_api_url.as_deref(),
+                    orchestrator_token.as_deref(),
                     epoch,
                 );
                 tokio::pin!(sess_fut);
@@ -5721,7 +5956,6 @@ async fn launch_acp_turn(
                 allow_always_keys,
                 bootstrap_context: bootstrap,
                 reused_existing,
-                prior_turn_count,
                 persisted_model,
                 persisted_thought_level,
             } = match startup_res {
@@ -5965,7 +6199,7 @@ async fn launch_acp_turn(
             };
             let data_dir_hint = if turn_index == 1 || bootstrap.is_some() {
                 let mut sections = Vec::new();
-                let tmp_path = workspace_dir.join("tmp");
+                let tmp_path = &tmp_dir;
                 let art_path = workspace_dir.join("artifacts");
                 if let Some(ref ddir) = active_data_dir {
                     sections.push(format!(
@@ -5991,6 +6225,16 @@ async fn launch_acp_turn(
                         "[Shared Resources & Credentials]\n- Inspect $TASKFLOW_RESOURCES_FILE for attached servers, endpoints, configs, and credential env var names (use ssh -F \"$TASKFLOW_SSH_CONFIG\" <alias> for SSH hosts; private key files are chmod 0600 and blocked from raw file-read tools)."
                             .to_string(),
                     );
+                }
+                if session_key == "main"
+                    && orchestrator_token
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                {
+                    sections.push(format!(
+                        "[TaskFlow Controlled Subsession Orchestration]\n- Controlled isolated subsessions (`sub-*`) can ONLY be created, dispatched, and reviewed by you (`main`) via Control API (`$TASKFLOW_CONTROL_API_URL`, header `Authorization: Bearer $TASKFLOW_ORCHESTRATOR_TOKEN`):\n  * Create & execute: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions` with `{{\"title\":\"...\",\"goal\":\"...\",\"prompt\":\"...\",\"context_brief\":\"...\",\"context_files\":[...],\"agent_profile\":\"...\",\"model\":\"...\"}}` (writes `subsessions/<sub_id>/BRIEF.md` and dispatches serial item).\n  * List & status: `GET $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions`.\n  * Review outcome & accept/rework: `POST $TASKFLOW_CONTROL_API_URL/api/v1/workspaces/{}/subsessions/<sub_id>/review` with `{{\"decision\":\"ACCEPT\"|\"REWORK\",\"note\":\"...\",\"rework_instruction\":\"...\"}}` (`ACCEPT` immediately destroys the ephemeral `sub-*` session; `REWORK` schedules a follow-up item on the same `sub-*` session).\n- Keep all sub-session work scoped, review outputs in `subsessions/<sub_id>/`, and never leak runtime secrets.",
+                        ws_id, ws_id, ws_id
+                    ));
                 }
                 (!sections.is_empty()).then(|| sections.join("\n\n"))
             } else {
@@ -6342,6 +6586,7 @@ async fn launch_acp_turn(
             };
             let prompt_blocks = build_acp_prompt_blocks(
                 &workspace_dir,
+                &tmp_dir,
                 &effective_prompt,
                 &turn_attachments,
                 supports_image,
@@ -6563,25 +6808,17 @@ async fn launch_acp_turn(
                         check_interaction_timeout(&rt, &http, &config, &ws_id).await;
                     }
                     _ = safepoint_tick.tick() => {
-                        let _ = post_workspace_status_report(
-                            &http,
-                            &config,
-                            &ws_id,
-                            ReportWorkspaceStatusRequest {
-                                epoch,
-                                instance_token: instance_token.clone(),
-                                status: None,
-                                active_task_id: Some(task.task_id.clone()),
-                                active_item_id: Some(item.item_id.clone()),
-                                item_status: None,
-                                item_progress_pct: Some(rt.lock().await.live_progress_pct),
-                                pending_interaction: None,
-                                clear_pending_interaction: false,
-                                last_error: None,
-                                disk_quota_exceeded: false,
-                            },
+                        if let Some(report) = build_running_safepoint_report(
+                            &rt,
+                            epoch,
+                            &instance_token,
+                            &task.task_id,
+                            &item.item_id,
                         )
-                        .await;
+                        .await
+                        {
+                            let _ = post_workspace_status_report(&http, &config, &ws_id, report).await;
+                        }
                     }
                 }
             }
@@ -6651,9 +6888,8 @@ async fn launch_acp_turn(
             // Reclaim isolated one-shot SingleTurn sessions immediately, while preserving any
             // pre-existing shared persistent session (e.g. a SingleTurn item explicitly targeting
             // an active or historical multi-turn "main" chat).
-            let close_single_turn_session = session_mode == SessionMode::SingleTurn
-                && !reused_existing
-                && !(session_key == "main" && prior_turn_count > 0);
+            let close_single_turn_session =
+                session_mode == SessionMode::SingleTurn && !reused_existing && session_key != "main";
             let (
                 turn_count,
                 stop_reason_done,
@@ -7041,6 +7277,23 @@ async fn commit_acp_turn_outcome(
     };
 
     let _ckpt_guard = ckpt_lock.lock_owned().await;
+    let reason = if item_status == TaskItemStatus::SessionIdle {
+        CommitReason::IdleSuspend
+    } else {
+        CommitReason::TaskOutcome
+    };
+    let git_lease_opt = git_handle.acquire().ok();
+    let (anchor_for_ckpt, data_archive_warn) = if let Some(ref git_lease) = git_lease_opt {
+        archive_or_refresh_data_repo_for_task_checkpoint(rt, git_lease, task_id, item_id, reason)
+            .await
+    } else {
+        (None, None)
+    };
+    attach_data_archive_metadata_to_outcome(
+        &mut outcome_val,
+        anchor_for_ckpt.as_ref(),
+        data_archive_warn.as_deref(),
+    );
     let completed_outcome_ref = if let Some(ref outcome_doc) = outcome_val {
         GitWorkspaceService::write_task_outcome_atomic(&workspace_dir, task_id, outcome_doc)
             .await
@@ -7063,16 +7316,10 @@ async fn commit_acp_turn_outcome(
             write_runtime_state_atomic(&ws_dir_ckpt, &g.runtime_state_file(&config.node_id)).await;
         drop(g);
 
-        let reason = if item_status == TaskItemStatus::SessionIdle {
-            CommitReason::IdleSuspend
-        } else {
-            CommitReason::TaskOutcome
-        };
-        if let Ok(git_lease) = git_handle.acquire() {
-            let anchor_for_ckpt = refresh_live_data_anchor_for_checkpoint(rt, &git_lease).await;
+        if let Some(ref git_lease) = git_lease_opt {
             checkpoint_push_with_token_refresh(
                 rt,
-                &git_lease,
+                git_lease,
                 http,
                 config,
                 ws_id,
@@ -7177,6 +7424,7 @@ async fn commit_acp_turn_outcome(
 ///   any attachment on disk directly.
 async fn build_acp_prompt_blocks(
     workspace_dir: &Path,
+    tmp_dir: &Path,
     effective_prompt: &str,
     attachments: &[TurnAttachmentRef],
     supports_image: bool,
@@ -7194,16 +7442,29 @@ async fn build_acp_prompt_blocks(
 
     for att in attachments {
         let rel_norm = att.rel_path.trim().replace('\\', "/");
-        if !rel_norm.starts_with("tmp/chat-attachments/") || rel_norm.contains("..") {
+        if rel_norm.contains("..") {
             continue;
         }
+        let effective_rel = if rel_norm.starts_with("chat-attachments/") {
+            rel_norm.as_str()
+        } else if let Some(stripped) = rel_norm.strip_prefix("tmp/")
+            && stripped.starts_with("chat-attachments/")
+        {
+            stripped
+        } else {
+            continue;
+        };
         let Ok((resolved_rel, abs_path)) =
-            crate::git_workspace::resolve_workspace_path_contained(workspace_dir, &rel_norm)
+            crate::git_workspace::resolve_workspace_path_contained(tmp_dir, effective_rel)
         else {
             continue;
         };
-        if !resolved_rel.starts_with("tmp/chat-attachments/")
-            || crate::runtime_resources::is_blocked_runtime_secret_path(workspace_dir, &abs_path)
+        if !resolved_rel.starts_with("chat-attachments/")
+            || crate::runtime_resources::is_blocked_runtime_secret_path(
+                workspace_dir,
+                Some(tmp_dir),
+                &abs_path,
+            )
         {
             continue;
         }
@@ -7462,10 +7723,10 @@ async fn handle_acp_complete_session_turn(
         }
         let _ = session_key;
         let eff_sk = resolve_effective_session_key(&resolve_acp_item_config(&active_item), item_id);
-        // Isolated draft sessions (`draft-*`) have no cross-item reuse, so reclaim immediately.
+        // Isolated subsessions (`sub-*` or legacy `draft-*`) have no cross-item reuse, so reclaim immediately.
         // General persistent sessions (such as `"main"`) remain warm for cross-item DAG reuse
         // until reaped by `reap_idle_acp_sessions`.
-        let reclaim_session_now = eff_sk.starts_with("draft-");
+        let reclaim_session_now = taskflow_proto::is_ephemeral_subsession_key(&eff_sk);
         let reclaimed_sess = if reclaim_session_now {
             g.session_summaries.remove(&eff_sk);
             g.sessions.remove(&eff_sk)
@@ -8110,7 +8371,7 @@ async fn handle_acp_close_session(
     reclaim_record: Option<Value>,
 ) -> TaskFlowResult<WorkspaceInputAck> {
     let clean_sk = sanitize_session_key(session_key);
-    if purge && !taskflow_proto::is_ephemeral_draft_session_key(&clean_sk) {
+    if purge && !taskflow_proto::is_ephemeral_subsession_key(&clean_sk) {
         return Err(TaskFlowError::InvalidRequest(format!(
             "cannot purge non-ephemeral ACP session '{clean_sk}'"
         )));
@@ -8328,11 +8589,11 @@ async fn reap_idle_acp_sessions(
                 if running_key.as_deref() == Some(k.as_str()) {
                     return false;
                 }
-                let is_draft_subsession = k.starts_with("draft-");
-                if !is_draft_subsession && active_key.as_deref() == Some(k.as_str()) {
+                let is_ephemeral_sub = taskflow_proto::is_ephemeral_subsession_key(k);
+                if !is_ephemeral_sub && active_key.as_deref() == Some(k.as_str()) {
                     return false;
                 }
-                let eff_ttl = if is_draft_subsession {
+                let eff_ttl = if is_ephemeral_sub {
                     ttl_secs.min(300)
                 } else {
                     ttl_secs
@@ -8363,7 +8624,7 @@ async fn reap_idle_acp_sessions(
                         (TaskItemStatus::Completed, 100),
                     );
                     closed_active = Some((task_id, active_item.item_id));
-                } else if key.starts_with("draft-")
+                } else if taskflow_proto::is_ephemeral_subsession_key(&key)
                     && let Some(ref iid) = sess.last_item_id
                 {
                     let tid = sess.last_task_id.clone().unwrap_or_default();
@@ -8392,7 +8653,7 @@ async fn reap_idle_acp_sessions(
             .or(entry.bg_linked_item.as_ref())
             .map(|(t, i)| (t.as_str(), i.as_str()))
             .unwrap_or(("", ""));
-        let purge_orphan = entry.session_key.starts_with("draft-")
+        let purge_orphan = taskflow_proto::is_ephemeral_subsession_key(&entry.session_key)
             && entry.closed_active.is_none()
             && entry.bg_linked_item.is_none();
         finalize_reclaimed_acp_session(
@@ -9043,6 +9304,7 @@ while True:
             scoped_git_token: None,
             work_dir: None,
             workspace_dir: ws_dir.to_path_buf(),
+            tmp_dir: ws_dir.with_file_name(format!("{ws_id}-tmp")),
             process_data_store: None,
             active_data_dir: None,
             data_repo_branch: None,
@@ -9053,6 +9315,8 @@ while True:
             synced_resource_digest: None,
             default_acp_model: None,
             default_acp_thought_level: None,
+            orchestrator_api_url: None,
+            orchestrator_token: None,
             resource_env_vars: BTreeMap::new(),
             context_revision: 1,
             status,
@@ -10309,15 +10573,22 @@ for line in sys.stdin:
         assert!(
             resp.attachments[0]
                 .rel_path
-                .starts_with("tmp/chat-attachments/")
+                .starts_with("chat-attachments/")
         );
         assert!(!resp.attachments[0].rel_path.contains(".."));
 
         let ws_dir = svc.workspace_dir("WS-CHAT-ATT", None);
+        let tmp_dir = svc.workspace_tmp_dir("WS-CHAT-ATT");
         // 1) Vision + embedded context enabled -> text + image + resource blocks
-        let blocks_full =
-            build_acp_prompt_blocks(&ws_dir, "请排查截图和日志", &resp.attachments, true, true)
-                .await;
+        let blocks_full = build_acp_prompt_blocks(
+            &ws_dir,
+            &tmp_dir,
+            "请排查截图和日志",
+            &resp.attachments,
+            true,
+            true,
+        )
+        .await;
         assert_eq!(blocks_full.len(), 3);
         assert_eq!(blocks_full[0]["type"], "text");
         assert!(
@@ -10339,7 +10610,7 @@ for line in sys.stdin:
 
         // 2) Graceful degradation when prompt_image=false & embedded_context=false -> single text block with disk paths
         let blocks_degraded =
-            build_acp_prompt_blocks(&ws_dir, "", &resp.attachments, false, false).await;
+            build_acp_prompt_blocks(&ws_dir, &tmp_dir, "", &resp.attachments, false, false).await;
         assert_eq!(blocks_degraded.len(), 1);
         assert_eq!(blocks_degraded[0]["type"], "text");
         let txt = blocks_degraded[0]["text"].as_str().unwrap();
@@ -10352,17 +10623,26 @@ for line in sys.stdin:
     async fn build_acp_prompt_blocks_blocks_symlink_escape_to_runtime_secrets() {
         let tmp = tempfile::tempdir().unwrap();
         let ws_dir = tmp.path().join("ws");
-        let secret_dir = ws_dir.join(".taskflow/runtime/ssh");
+        let tmp_dir = tmp.path().join("scratch-ws-tmp");
+        let secret_dir = tmp_dir.join("runtime/ssh");
         std::fs::create_dir_all(&secret_dir).unwrap();
         let secret_file = secret_dir.join("prod.key");
         std::fs::write(&secret_file, "SUPER_SECRET_SSH_KEY_MATERIAL").unwrap();
 
-        let att_dir = ws_dir.join("tmp/chat-attachments/att-evil");
+        let att_dir = tmp_dir.join("chat-attachments/att-evil");
         std::fs::create_dir_all(&att_dir).unwrap();
         std::os::unix::fs::symlink(&secret_file, att_dir.join("leak.txt")).unwrap();
 
-        let evil_ref = taskflow_proto::TurnAttachmentRef {
+        let evil_new_ref = taskflow_proto::TurnAttachmentRef {
             attachment_id: "att-evil-1".into(),
+            filename: "leak.txt".into(),
+            mime_type: "text/plain".into(),
+            size_bytes: 29,
+            rel_path: "chat-attachments/att-evil/leak.txt".into(),
+            sha256: String::new(),
+        };
+        let evil_legacy_ref = taskflow_proto::TurnAttachmentRef {
+            attachment_id: "att-evil-2".into(),
             filename: "leak.txt".into(),
             mime_type: "text/plain".into(),
             size_bytes: 29,
@@ -10370,9 +10650,15 @@ for line in sys.stdin:
             sha256: String::new(),
         };
 
-        let blocks =
-            super::build_acp_prompt_blocks(&ws_dir, "read attachment", &[evil_ref], true, true)
-                .await;
+        let blocks = super::build_acp_prompt_blocks(
+            &ws_dir,
+            &tmp_dir,
+            "read attachment",
+            &[evil_new_ref, evil_legacy_ref],
+            true,
+            true,
+        )
+        .await;
         assert_eq!(blocks.len(), 1, "symlinked attachment must not be embedded");
         let dumped = serde_json::to_string(&blocks).unwrap();
         assert!(

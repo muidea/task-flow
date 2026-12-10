@@ -2153,11 +2153,7 @@ export function initDraftsModule(ctx) {
       }
       ${
         effectiveMode === 'ACP_TURN'
-          ? `<div><label class="block font-semibold text-slate-700 mb-1">目标会话通道</label>
-             <select id="disp-session-target" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
-               <option value="isolated">新建独立会话 (draft-${esc(d.draft_id.split('-').pop() || '1').toLowerCase()})</option>
-               <option value="main">主会话 (main)</option>
-             </select></div>`
+          ? `<div class="px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-[11px] text-slate-700">目标会话通道：<b class="text-slate-900">主会话 (main)</b> · 串行执行，不派生独立草案子会话</div>`
           : ''
       }
       ${
@@ -2240,7 +2236,7 @@ export function initDraftsModule(ctx) {
         mode,
         existing_task_id: document.getElementById('disp-existing-task')?.value || null,
         task_name: document.getElementById('disp-task-name')?.value?.trim() || null,
-        session_target: document.getElementById('disp-session-target')?.value || null,
+        session_target: 'main',
         trigger_immediately: triggerNow,
         handover_attachments: Boolean(document.getElementById('disp-handover-chk')?.checked),
       });

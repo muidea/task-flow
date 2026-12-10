@@ -620,8 +620,9 @@ async fn e2e_v2_workspace_sanitizer_sse_live_migration_and_bounce_back_gc() {
     assert!(snap.child_pid.is_some());
     assert!(ws_a.join("workspaces").join(&ws.workspace_id).exists());
     let epoch1_scratch = scratch_a
-        .join("runs")
+        .join("workspaces")
         .join(&ws.workspace_id)
+        .join("runs")
         .join(&item.item_id)
         .join("attempt-1");
     assert!(epoch1_scratch.exists());
@@ -2415,8 +2416,30 @@ async fn e2e_readonly_workspace_file_explorer_live_and_git_snapshot() {
         live_paths.contains(&"artifacts/payload.bin"),
         "{live_paths:?}"
     );
-    assert!(live_paths.contains(&"tmp/run.log"), "{live_paths:?}");
+    assert!(
+        !live_paths
+            .iter()
+            .any(|p| p == &"tmp" || p.starts_with("tmp/")),
+        "workspace scope must not contain physical tmp/: {live_paths:?}"
+    );
     assert!(!live_paths.iter().any(|p| p.starts_with(".git")));
+
+    let tmp_tree: WorkspaceFileTreeResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/tree?scope=tmp&include_hidden=false&source=auto",
+            ws.workspace_id
+        ))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tmp_tree.scope, taskflow_proto::WorkspaceFileScope::Tmp);
+    assert!(tmp_tree.can_live);
+    let tmp_paths: Vec<&str> = tmp_tree.entries.iter().map(|e| e.path.as_str()).collect();
+    assert!(tmp_paths.contains(&"run.log"), "{tmp_paths:?}");
 
     // Compare with source=git snapshot on Control: artifacts present, tmp/ excluded.
     let git_tree: WorkspaceFileTreeResponse = client
@@ -2436,10 +2459,10 @@ async fn e2e_readonly_workspace_file_explorer_live_and_git_snapshot() {
     assert!(git_paths.contains(&"artifacts/summary.md"), "{git_paths:?}");
     assert!(!git_paths.contains(&"tmp/run.log"), "{git_paths:?}");
 
-    // Bounded tail preview on tmp/run.log (> 1024 bytes).
+    // Bounded tail preview on scope=tmp run.log (> 1024 bytes).
     let tail_preview: WorkspaceFileContentResponse = client
         .get(format!(
-            "{ctrl_url}/api/v1/workspaces/{}/files/content?path=tmp/run.log&mode=tail&max_bytes=1024",
+            "{ctrl_url}/api/v1/workspaces/{}/files/content?scope=tmp&path=run.log&mode=tail&max_bytes=1024",
             ws.workspace_id
         ))
         .bearer_auth(admin_tok)
@@ -3060,7 +3083,9 @@ async fn e2e_paused_and_completed_workspace_input_and_migration_guards() {
             .json()
             .await
             .unwrap();
-        if d["workspace"]["status"] == json!("ACTIVE") {
+        if d["workspace"]["status"] == json!("ACTIVE")
+            && d["workspace"]["active_item_id"].is_string()
+        {
             r_ver = d["workspace"]["version"].as_i64().unwrap_or(0);
             break;
         }
@@ -5515,7 +5540,10 @@ async fn e2e_process_data_dir_migration_and_readonly_browsing() {
         .unwrap();
     let env_line = env_preview.content.unwrap_or_default();
     assert!(env_line.contains("node-a-data-fast"), "{env_line}");
-    assert!(env_line.contains("/tmp|"), "{env_line}");
+    assert!(
+        env_line.contains(&format!("scratch-a/workspaces/{}", ws.workspace_id)),
+        "{env_line}"
+    );
     assert!(env_line.contains("/artifacts"), "{env_line}");
 
     let data_root_tree: WorkspaceFileTreeResponse = client
@@ -5544,9 +5572,11 @@ async fn e2e_process_data_dir_migration_and_readonly_browsing() {
     );
     let summary = data_root_tree.data_repo_summary.expect("summary");
     assert_eq!(summary.branch, "feature/pds-test");
-    assert!(summary.dirty_count >= 1);
+    // Item 1 completed with AutoCommitPush, so data repo was auto-archived on task completion.
+    assert_eq!(summary.dirty_count, 0);
+    assert!(summary.head_sha.is_some());
 
-    // Explicit push from Control API works.
+    // Explicit push from Control API remains idempotent when already archived.
     let push_res: PushDataRepoResponse = client
         .post(format!(
             "{ctrl_url}/api/v1/workspaces/{}/data-repo/push",
@@ -5559,7 +5589,6 @@ async fn e2e_process_data_dir_migration_and_readonly_browsing() {
         .json()
         .await
         .unwrap();
-    assert!(push_res.pushed_changes);
     assert_eq!(push_res.dirty_count, 0);
 
     // Migrate to node-b -> process data recovered via remote Git into root_b_data!

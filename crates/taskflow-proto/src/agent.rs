@@ -100,6 +100,10 @@ pub struct WorkspaceRuntimeSpec {
     pub default_acp_model: Option<String>,
     #[serde(default)]
     pub default_acp_thought_level: Option<String>,
+    #[serde(default)]
+    pub orchestrator_api_url: Option<String>,
+    #[serde(default)]
+    pub orchestrator_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,6 +231,8 @@ pub struct WorkspaceRecoveryContextResponse {
     pub process_data_store: Option<ProcessDataStoreConfig>,
     #[serde(default)]
     pub resolved_resources: Option<crate::resources::ResolvedWorkspaceResourcesPayload>,
+    #[serde(default)]
+    pub orchestrator_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

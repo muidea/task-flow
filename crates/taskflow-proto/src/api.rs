@@ -926,6 +926,7 @@ pub enum WorkspaceFileScope {
     #[default]
     Workspace,
     Data,
+    Tmp,
 }
 
 impl WorkspaceFileScope {
@@ -933,6 +934,7 @@ impl WorkspaceFileScope {
         match self {
             Self::Workspace => "workspace",
             Self::Data => "data",
+            Self::Tmp => "tmp",
         }
     }
 }

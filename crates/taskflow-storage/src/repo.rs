@@ -727,6 +727,18 @@ impl TaskFlowRepo {
         self.pool.close().await;
     }
 
+    /// Derives a workspace-scoped orchestrator token so `"main"` sessions can manage
+    /// controlled sub-sessions inside their own workspace without cluster admin credentials.
+    pub fn derive_orchestrator_token(&self, workspace_id: &str) -> String {
+        self.master_key.derive_orchestrator_token(workspace_id)
+    }
+
+    /// Verifies a workspace-scoped orchestrator token in constant time.
+    pub fn verify_orchestrator_token(&self, workspace_id: &str, candidate: &str) -> bool {
+        self.master_key
+            .verify_orchestrator_token(workspace_id, candidate)
+    }
+
     // -------------------------------------------------------------------------
     // Worker Nodes & Heartbeat
     // -------------------------------------------------------------------------
@@ -1195,6 +1207,7 @@ impl TaskFlowRepo {
                 && current_epoch == report.epoch
                 && instance_token.as_deref() == Some(report.instance_token.as_str());
 
+            let mut just_completed_migration = false;
             if owner_match {
                 let active_order: Option<(String, Option<String>, i64)> = sqlx::query_as(
                     r#"
@@ -1211,6 +1224,7 @@ impl TaskFlowRepo {
                 .map_err(db_err)?;
 
                 if let Some((order_id, source_node_id, from_epoch)) = active_order {
+                    just_completed_migration = true;
                     sqlx::query(
                         "UPDATE migration_orders SET phase = 'SUCCEEDED', finished_at = ? WHERE order_id = ?",
                     )
@@ -1230,8 +1244,14 @@ impl TaskFlowRepo {
                 }
             }
 
-            let valid_owner =
-                owner_match && !matches!(status.as_str(), "UNBOUND" | "PAUSED" | "COMPLETED");
+            let completed_idle_owner = owner_match
+                && status == "COMPLETED"
+                && !just_completed_migration
+                && !report.has_active_execution
+                && report.status == WorkspaceStatus::Idle;
+            let valid_owner = owner_match
+                && (!matches!(status.as_str(), "UNBOUND" | "PAUSED" | "COMPLETED")
+                    || completed_idle_owner);
             if !valid_owner {
                 fenced_workspace_ids.push(report.workspace_id.clone());
                 continue;
@@ -1312,6 +1332,90 @@ impl TaskFlowRepo {
                 if has_inflight_migration.is_none() {
                     self.recompute_rollup_tx(&mut tx, &report.workspace_id)
                         .await?;
+                }
+            } else if status == "IDLE"
+                && report.has_active_execution
+                && report.status == WorkspaceStatus::Active
+            {
+                let has_inflight_migration: Option<(i64,)> = sqlx::query_as(
+                    r#"
+                    SELECT 1 FROM migration_orders
+                    WHERE workspace_id = ?
+                      AND phase IN ('PRE_FETCHING', 'QUIESCING_SOURCE', 'ACTIVATING_TARGET')
+                    LIMIT 1
+                    "#,
+                )
+                .bind(&report.workspace_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                if has_inflight_migration.is_none() {
+                    let active_item_id_trimmed = report
+                        .active_item_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let active_item_is_terminal = if let Some(active_iid) = active_item_id_trimmed {
+                        let item_status_row: Option<(String,)> = sqlx::query_as(
+                            "SELECT status FROM task_items WHERE item_id = ? AND workspace_id = ?",
+                        )
+                        .bind(active_iid)
+                        .bind(&report.workspace_id)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(db_err)?;
+                        item_status_row.is_some_and(|(s,)| {
+                            matches!(s.as_str(), "COMPLETED" | "FAILED" | "SKIPPED")
+                        })
+                    } else {
+                        false
+                    };
+                    if !active_item_is_terminal {
+                        if let Some(active_iid) = active_item_id_trimmed {
+                            let res = sqlx::query(
+                                r#"
+                                UPDATE task_items
+                                SET status = 'RUNNING',
+                                    started_at = COALESCE(started_at, ?),
+                                    updated_at = ?
+                                WHERE item_id = ?
+                                  AND workspace_id = ?
+                                  AND status IN ('READY', 'PENDING', 'SESSION_IDLE')
+                                "#,
+                            )
+                            .bind(&now)
+                            .bind(&now)
+                            .bind(active_iid)
+                            .bind(&report.workspace_id)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(db_err)?;
+                            if res.rows_affected() == 1 {
+                                sqlx::query(
+                                    "UPDATE workspaces SET active_item_id = ? WHERE workspace_id = ?",
+                                )
+                                .bind(active_iid)
+                                .bind(&report.workspace_id)
+                                .execute(&mut *tx)
+                                .await
+                                .map_err(db_err)?;
+                            }
+                        }
+                        self.recompute_rollup_tx(&mut tx, &report.workspace_id)
+                            .await?;
+                        sqlx::query(
+                            r#"
+                            UPDATE workspaces
+                            SET status = 'ACTIVE', updated_at = ?, version = version + 1
+                            WHERE workspace_id = ? AND status = 'IDLE'
+                            "#,
+                        )
+                        .bind(&now)
+                        .bind(&report.workspace_id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db_err)?;
+                    }
                 }
             }
         }
@@ -1993,6 +2097,12 @@ impl TaskFlowRepo {
                 "workspace {workspace_id} has active migration order {order_id}"
             )));
         }
+
+        sqlx::query("DELETE FROM workspace_managed_subsessions WHERE workspace_id = ?")
+            .bind(workspace_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
 
         sqlx::query("DELETE FROM workspaces WHERE workspace_id = ?")
             .bind(workspace_id)
@@ -3819,6 +3929,130 @@ impl TaskFlowRepo {
             .await?;
         tx.commit().await.map_err(db_err)?;
         Ok((task, item, reused_idle))
+    }
+
+    /// Transitions a `READY`/`PENDING` item to `RUNNING` immediately upon successful dispatch
+    /// so workspace status converges to `ACTIVE` without waiting for the Agent's fast status report.
+    pub async fn mark_item_dispatched_running(
+        &self,
+        workspace_id: &str,
+        item_id: &str,
+        expected_epoch: i64,
+    ) -> TaskFlowResult<bool> {
+        let mut tx = self.begin_write().await?;
+        let ws_row: Option<(i64, String)> =
+            sqlx::query_as("SELECT current_epoch, status FROM workspaces WHERE workspace_id = ?")
+                .bind(workspace_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let Some((cur_epoch, ws_status)) = ws_row else {
+            return Ok(false);
+        };
+        if cur_epoch != expected_epoch || !matches!(ws_status.as_str(), "IDLE" | "ACTIVE") {
+            return Ok(false);
+        }
+        let now = now_utc_str();
+        let res = sqlx::query(
+            r#"
+            UPDATE task_items
+            SET status = 'RUNNING',
+                started_at = COALESCE(started_at, ?),
+                updated_at = ?
+            WHERE item_id = ?
+              AND workspace_id = ?
+              AND status IN ('READY', 'PENDING')
+            "#,
+        )
+        .bind(&now)
+        .bind(&now)
+        .bind(item_id)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let changed = res.rows_affected() == 1;
+        if changed {
+            sqlx::query(
+                r#"
+                UPDATE workspaces
+                SET active_task_id = COALESCE((SELECT task_id FROM task_items WHERE item_id = ?), active_task_id),
+                    active_item_id = ?
+                WHERE workspace_id = ?
+                "#,
+            )
+            .bind(item_id)
+            .bind(item_id)
+            .bind(workspace_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            self.recompute_rollup_tx(&mut tx, workspace_id).await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(changed)
+    }
+
+    /// Clears legacy per-workspace `work_branch = taskflow/<workspace_id>` so `process_data_store`
+    /// converges on the single configured mainline `base_ref`.
+    pub async fn normalize_legacy_data_repo_branch(
+        &self,
+        workspace_id: &str,
+    ) -> TaskFlowResult<(Workspace, bool)> {
+        let mut tx = self.begin_write().await?;
+        let row: WorkspaceRow =
+            sqlx::query_as(&format!("{WORKSPACE_SELECT} WHERE workspace_id = ?"))
+                .bind(workspace_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?
+                .ok_or_else(|| {
+                    TaskFlowError::NotFound(format!("workspace {workspace_id} not found"))
+                })?;
+        let ws = row.into_model()?;
+        let Some(mut pds) = ws.process_data_store.clone() else {
+            return Ok((ws, false));
+        };
+        let work_br = pds.work_branch.as_deref().map(str::trim).unwrap_or("");
+        if !pds.enabled || !work_br.starts_with("taskflow/") {
+            return Ok((ws, false));
+        }
+        if matches!(
+            ws.status,
+            WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput | WorkspaceStatus::Migrating
+        ) {
+            return Err(TaskFlowError::Conflict(format!(
+                "cannot normalize legacy work_branch while workspace {workspace_id} is {:?}",
+                ws.status
+            )));
+        }
+        pds.work_branch = None;
+        if pds.base_ref.trim().is_empty() {
+            pds.base_ref = "main".to_string();
+        }
+        let next_branch = pds.effective_branch();
+        let data_store_json = serde_json::to_string(&pds).ok();
+        let now = now_utc_str();
+        sqlx::query(
+            r#"
+            UPDATE workspaces
+            SET process_data_store_json = ?,
+                data_repo_branch = COALESCE(?, data_repo_branch),
+                data_repo_head_sha = NULL,
+                updated_at = ?,
+                version = version + 1
+            WHERE workspace_id = ?
+            "#,
+        )
+        .bind(&data_store_json)
+        .bind(&next_branch)
+        .bind(&now)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok((self.get_workspace(workspace_id).await?, true))
     }
 
     /// Transitions a reused `SESSION_IDLE` ACP item to `RUNNING` before dispatching a new turn

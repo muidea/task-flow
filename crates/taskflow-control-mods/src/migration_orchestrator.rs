@@ -1018,13 +1018,12 @@ async fn activate_on_target(
         None
     };
 
-    let (active_task, active_item) = match lease
-        .next_runnable_item_preferring(&ws_after.workspace_id, preferred_item_id)
-        .await
-    {
-        Ok(Some((t, i))) => (Some(t), Some(i)),
-        _ => (None, None),
-    };
+    let (active_task, active_item) = crate::state_ledger::resolve_activation_runnable_item(
+        &lease,
+        &ws_after.workspace_id,
+        preferred_item_id,
+    )
+    .await;
 
     let source_branch = if updated_order.from_epoch > 0 {
         Some(format!(
@@ -1097,6 +1096,13 @@ async fn activate_on_target(
             },
             default_acp_model: ws_after.default_acp_model.clone(),
             default_acp_thought_level: ws_after.default_acp_thought_level.clone(),
+            orchestrator_api_url: config
+                .control_advertise_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .map(|u| u.trim_end_matches('/').to_string()),
+            orchestrator_token: Some(lease.derive_orchestrator_token(&ws_after.workspace_id)),
         },
         scoped_git_token: scoped_tok,
         resolved_resources,

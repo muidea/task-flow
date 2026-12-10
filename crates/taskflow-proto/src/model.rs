@@ -418,7 +418,7 @@ pub struct TurnAttachmentRef {
     pub filename: String,
     pub mime_type: String,
     pub size_bytes: u64,
-    /// Relative path under workspace dir, e.g. `tmp/chat-attachments/<upload_id>/<safe_name>`.
+    /// Relative path under workspace temp dir, e.g. `chat-attachments/<upload_id>/<safe_name>` (legacy `tmp/chat-attachments/...` also tolerated on read).
     pub rel_path: String,
     pub sha256: String,
 }

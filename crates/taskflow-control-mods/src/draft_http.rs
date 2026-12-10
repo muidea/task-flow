@@ -45,8 +45,8 @@ use taskflow_proto::{
     MergeDraftsRequest, NodeHealthStatus, PatchDraftIngestTokenRequest, PatchDraftRequest,
     PatchTaskItemRequest, RematchDraftsMode, RematchDraftsRequest, RematchDraftsResponse,
     ReopenDraftRequest, RerouteDraftRequest, RerouteDraftResponse, RetriageDraftRequest,
-    SessionMode, SubmitWorkspaceTurnRequest, SubsessionReclaimStatus, TaskFlowError,
-    TaskFlowResult, TaskItemAction, TaskItemActionRequest, TaskItemStatus, TaskPriority,
+    SubmitWorkspaceTurnRequest, SubsessionReclaimStatus, TaskFlowError, TaskFlowResult,
+    TaskItemAction, TaskItemActionRequest, TaskItemStatus, TaskPriority,
     TestDraftTriageSettingsResponse, TriggerDraftResponse, UpdateDraftCleanupSettingsRequest,
     UpdateDraftTriageSettingsRequest, UpdateRole, WorkspaceInputAck, WorkspaceInputCommand,
     WorkspaceInputPayload, WorkspaceListQuery, WorkspaceStatus,
@@ -1611,10 +1611,10 @@ async fn dispatch_draft_inner(
         .next()
         .unwrap_or("draft")
         .to_ascii_lowercase();
-    let session_key = if req.session_target.as_deref() == Some("main") {
-        "main".to_string()
-    } else {
+    let session_key = if req.session_target.as_deref() == Some("isolated") {
         format!("draft-{short}")
+    } else {
+        "main".to_string()
     };
 
     let acp_preflight = if req.mode == DraftDispatchMode::AcpTurn {
@@ -2231,10 +2231,10 @@ async fn reroute_draft(
             .next()
             .unwrap_or("draft")
             .to_ascii_lowercase();
-        let reroute_sk = if req.session_target.as_deref() == Some("main") {
-            "main".to_string()
-        } else {
+        let reroute_sk = if req.session_target.as_deref() == Some("isolated") {
             format!("draft-{short}")
+        } else {
+            "main".to_string()
         };
         let reroute_profile = req
             .agent_profile
@@ -2576,10 +2576,8 @@ async fn trigger_draft(
         }
     }
 
-    // Legacy rc.36 migration: WORK_TASK / APPEND_TASK items dispatched before rc.37 had
-    // dispatched_session_key = NULL and driver_config.session_key = "main". Migrate them to an
-    // isolated `draft-<short>` SINGLE_TURN session so they never collide with the interactive main chat.
-    let mut migrated_session_key = false;
+    // Normalize empty session key to `"main"` so all drafts run serially on the main session
+    // unless explicitly associated with an existing isolated session key.
     let mut effective_session_key = draft
         .dispatched_session_key
         .as_deref()
@@ -2589,17 +2587,21 @@ async fn trigger_draft(
 
     if item.driver_mode == ExecutionDriverMode::AcpAgent && effective_session_key.is_none() {
         let mut cfg = item.acp_driver_config().unwrap_or_default();
-        let current_sk = cfg.session_key.as_deref().map(str::trim).unwrap_or("main");
-        if current_sk.is_empty() || current_sk == "main" {
-            let short = draft
-                .draft_id
-                .rsplit('-')
-                .next()
-                .unwrap_or("draft")
-                .to_ascii_lowercase();
-            let isolated = format!("draft-{short}");
-            cfg.session_key = Some(isolated.clone());
-            cfg.session_mode = SessionMode::SingleTurn;
+        let resolved_sk = cfg
+            .session_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("main")
+            .to_string();
+        if cfg
+            .session_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .is_none()
+        {
+            cfg.session_key = Some(resolved_sk.clone());
             lease
                 .patch_task_item(
                     &item.item_id,
@@ -2609,18 +2611,11 @@ async fn trigger_draft(
                     },
                 )
                 .await?;
-            lease
-                .update_draft_dispatched_session_key(&draft.draft_id, &isolated)
-                .await?;
-            effective_session_key = Some(isolated);
-            migrated_session_key = true;
-        } else {
-            let existing = current_sk.to_string();
-            lease
-                .update_draft_dispatched_session_key(&draft.draft_id, &existing)
-                .await?;
-            effective_session_key = Some(existing);
         }
+        lease
+            .update_draft_dispatched_session_key(&draft.draft_id, &resolved_sk)
+            .await?;
+        effective_session_key = Some(resolved_sk);
     }
 
     lease.enable_task_item_auto_dispatch(&item.item_id).await?;
@@ -2709,7 +2704,7 @@ async fn trigger_draft(
         item_id: item.item_id,
         session_key: effective_session_key,
         dispatch_state,
-        migrated_session_key,
+        migrated_session_key: false,
     }))
 }
 
@@ -2947,13 +2942,7 @@ pub(crate) async fn create_draft_followup_item(
         })
         .unwrap_or_else(|| "agy".to_string());
 
-    let short = draft
-        .draft_id
-        .rsplit('-')
-        .next()
-        .unwrap_or("draft")
-        .to_ascii_lowercase();
-    let session_key = format!("draft-{short}-r{next_round}");
+    let session_key = "main".to_string();
     let prev_preview = draft
         .execution
         .as_ref()

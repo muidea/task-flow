@@ -1155,6 +1155,14 @@ function populateProcessDataStoreForm(prefix, pds, liveBranch = '', opts = {}) {
       noteEl.classList.add('hidden');
     }
   }
+  if (prefix === 'pm') {
+    const normBtn = document.getElementById('pm-pds-normalize-branch-btn');
+    if (normBtn) {
+      const showNorm = Boolean(enabled && !branchLocked && legacyWorkBranch.startsWith('taskflow/'));
+      normBtn.classList.toggle('hidden', !showNorm);
+      normBtn.disabled = false;
+    }
+  }
   const polEl = document.getElementById(`${prefix}-pds-policy`);
   if (polEl) polEl.value = pds?.sync_policy || 'AUTO_COMMIT_PUSH';
   const credEl = document.getElementById(`${prefix}-pds-cred`);
@@ -1371,7 +1379,7 @@ function syncHash() {
     nextHash = `#/workspaces/${encodeURIComponent(state.liveConsole.wsId)}/console`;
   } else if (state.activeTab === 'workspace-files' && typeof feState !== 'undefined' && feState.wsId) {
     const params = new URLSearchParams();
-    if (feState.scope === 'data') params.set('scope', 'data');
+    if (feState.scope === 'data' || feState.scope === 'tmp') params.set('scope', feState.scope);
     if (feState.selectedPath) params.set('path', feState.selectedPath);
     const qs = params.toString();
     nextHash = `#/workspaces/${encodeURIComponent(feState.wsId)}/files${qs ? `?${qs}` : ''}`;
@@ -6685,7 +6693,8 @@ async function switchConsoleSession(sessionKey) {
 }
 
 function isEphemeralDraftSessionKey(sk) {
-  return String(sk || '').trim().toLowerCase().startsWith('draft-');
+  const lower = String(sk || '').trim().toLowerCase();
+  return lower.startsWith('draft-') || lower.startsWith('sub-');
 }
 
 function isDestroyedEphemeralSubSession(sk, linkedDraft, liveSess, itemsForKey, bucket) {
@@ -6824,7 +6833,7 @@ function collectWorkspaceSubSessions() {
       linkedDraft?.draft_id ||
       (latestItem ? String(draftByItem[latestItem.item_id] || '').trim() : '') ||
       '';
-    const isDraft = sk.startsWith('draft-') || Boolean(draftId);
+    const isDraft = isEphemeralDraftSessionKey(sk) || Boolean(draftId);
     const itemSt = latestItem?.status || '';
     const liveSt = String(liveSess?.status || '').toUpperCase();
     const isRunning = itemSt === 'RUNNING' || liveSt === 'RUNNING';
@@ -11555,7 +11564,7 @@ const feState = {
 };
 
 function feEffectiveRequestSource() {
-  if (feState.scope === 'data') return 'live';
+  if (feState.scope === 'data' || feState.scope === 'tmp') return 'live';
   if (feState.treeData?.source === 'AGENT_LIVE') return 'live';
   if (feState.treeData?.source === 'CONTROL_GIT_SNAPSHOT') return 'git';
   return feState.requestedSource || 'auto';
@@ -11860,15 +11869,22 @@ function syncWorkspaceFilesHeaderMeta() {
   }
 
   const isDataScope = feState.scope === 'data';
+  const isTmpScope = feState.scope === 'tmp';
   const titleEl = document.getElementById('page-title');
   const subEl = document.getElementById('page-subtitle');
   if (titleEl) {
-    titleEl.textContent = `${isDataScope ? '中间数据只读浏览' : '工作区文件管理'} · ${w.name}`;
+    titleEl.textContent = isDataScope
+      ? `中间数据只读浏览 · ${w.name}`
+      : isTmpScope
+        ? `临时目录只读浏览 · ${w.name}`
+        : `工作区文件管理 · ${w.name}`;
   }
   if (subEl) {
     subEl.textContent = isDataScope
       ? `${w.workspace_id} · 中间数据目录 ${w.active_data_dir || '未分配'} · 节点 ${w.assigned_node_id || '待调度'}`
-      : `${w.workspace_id} · workspaces/${w.work_dir || w.workspace_id} · 节点 ${w.assigned_node_id || '待调度'} · Epoch ${w.current_epoch}`;
+      : isTmpScope
+        ? `${w.workspace_id} · 独立临时目录 tmp/${w.workspace_id} (只读实时) · 节点 ${w.assigned_node_id || '待调度'}`
+        : `${w.workspace_id} · workspaces/${w.work_dir || w.workspace_id} · 节点 ${w.assigned_node_id || '待调度'} · Epoch ${w.current_epoch}`;
   }
 
   const sm = WS_STATUS_META[w.status] || { label: w.status, badge: 'bg-slate-100 text-slate-700' };
@@ -11883,6 +11899,10 @@ function syncWorkspaceFilesHeaderMeta() {
     if (isDataScope) {
       modeBadge.className =
         'px-2 py-0.5 rounded-full border border-cyan-200 bg-cyan-50 text-cyan-800 text-[11px] font-semibold';
+      modeBadge.textContent = '只读';
+    } else if (isTmpScope) {
+      modeBadge.className =
+        'px-2 py-0.5 rounded-full border border-amber-200 bg-amber-50 text-amber-800 text-[11px] font-semibold';
       modeBadge.textContent = '只读';
     } else if (feCanEditWorkspaceFiles(w)) {
       modeBadge.className =
@@ -11929,7 +11949,9 @@ function syncWorkspaceFilesHeaderMeta() {
   if (relRootEl) {
     relRootEl.textContent = isDataScope
       ? `data_dir (${w.data_repo_branch || w.process_data_store?.work_branch || w.process_data_store?.base_ref || '--'})`
-      : `workspaces/${w.work_dir || w.workspace_id}`;
+      : isTmpScope
+        ? `tmp/${w.workspace_id}`
+        : `workspaces/${w.work_dir || w.workspace_id}`;
   }
 
   const metaSumEl = document.getElementById('fe-meta-summary');
@@ -11946,6 +11968,7 @@ function syncWorkspaceFilesHeaderMeta() {
 function feRenderStatusBanners(w, treeResp) {
   if (!w) return;
   const isDataScope = feState.scope === 'data';
+  const isTmpScope = feState.scope === 'tmp';
   const canLive = Boolean(treeResp?.can_live);
 
   const syncBanner = document.getElementById('fe-sync-banner');
@@ -11976,8 +11999,8 @@ function feRenderStatusBanners(w, treeResp) {
   const canRefreshRemote = Boolean(w.assigned_node_id && w.status !== 'MIGRATING');
 
   if (wsGitBar) {
-    wsGitBar.classList.toggle('hidden', isDataScope);
-    if (!isDataScope) {
+    wsGitBar.classList.toggle('hidden', isDataScope || isTmpScope);
+    if (!isDataScope && !isTmpScope) {
       const wsRepo = gs?.workspace_repo || null;
       const wsFallbackBranch =
         (w.git_source?.source || 'BUILTIN_MANAGED') === 'BUILTIN_MANAGED' && w.current_epoch > 0
@@ -12079,8 +12102,8 @@ async function openWorkspaceFilesView(wsId, opts = {}) {
   feRevokeSvgUrl();
   feState.open = true;
   feState.wsId = wsId;
-  feState.scope = opts.scope === 'data' ? 'data' : 'workspace';
-  feState.requestedSource = feState.scope === 'data' ? 'live' : 'auto';
+  feState.scope = opts.scope === 'data' ? 'data' : opts.scope === 'tmp' ? 'tmp' : 'workspace';
+  feState.requestedSource = feState.scope === 'data' || feState.scope === 'tmp' ? 'live' : 'auto';
   feState.hideIgnored = feState.scope === 'data';
   feState.search = '';
   feState.searchResults = null;
@@ -12573,6 +12596,7 @@ function renderWorkspaceFilesView() {
     work_dir: feState.wsId,
   };
   const isDataScope = feState.scope === 'data';
+  const isTmpScope = feState.scope === 'tmp';
   const canEditWs = feCanEditWorkspaceFiles(w);
 
   const card = document.getElementById('fe-main-card');
@@ -12615,7 +12639,7 @@ function renderWorkspaceFilesView() {
 
   const swWrap = document.getElementById('fe-source-switch-wrap');
   if (swWrap) {
-    swWrap.classList.toggle('hidden', isDataScope || !canLive);
+    swWrap.classList.toggle('hidden', isDataScope || isTmpScope || !canLive);
     swWrap.querySelectorAll('[data-fe-source]').forEach(btn => {
       const m = btn.getAttribute('data-fe-source');
       const active = (m === 'live' && isLive) || (m === 'git' && !isLive);
@@ -12636,13 +12660,13 @@ function renderWorkspaceFilesView() {
   if (banner) {
     if (feState.treeLoading && !treeResp) {
       banner.className = 'px-4 py-2 border-b border-slate-200 bg-slate-50 text-slate-600 text-[11px] flex items-center justify-between gap-2 shrink-0';
-      banner.innerHTML = `<span>正在加载${isDataScope ? '中间数据' : '工作区'}目录...</span>`;
+      banner.innerHTML = `<span>正在加载${isDataScope ? '中间数据' : isTmpScope ? '临时' : '工作区'}目录...</span>`;
     } else if (isUnavailable) {
       banner.className = 'px-4 py-2 border-b border-amber-200 bg-amber-50 text-amber-900 text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0';
-      banner.innerHTML = `<span>${esc(treeResp.notice || '承载节点不在线，中间数据目录暂不可实时浏览')}</span><span class="badge-mono">只读 · 远端恢复可用</span>`;
+      banner.innerHTML = `<span>${esc(treeResp.notice || (isTmpScope ? '承载节点不在线，临时目录暂不可实时浏览' : '承载节点不在线，中间数据目录暂不可实时浏览'))}</span><span class="badge-mono">${isTmpScope ? '仅节点在线可用' : '只读 · 远端恢复可用'}</span>`;
     } else if (isLive) {
-      banner.className = `px-4 py-2 border-b ${isDataScope ? 'border-cyan-200 bg-cyan-50/70 text-cyan-950' : 'border-emerald-200 bg-emerald-50/70 text-emerald-900'} text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0`;
-      banner.innerHTML = `<span>${esc(treeResp.notice || '实时读取节点目录')}</span><span class="badge-mono">${isDataScope ? '过程数据只读' : '在线可编辑 · 控制面分派'}</span>`;
+      banner.className = `px-4 py-2 border-b ${isDataScope ? 'border-cyan-200 bg-cyan-50/70 text-cyan-950' : isTmpScope ? 'border-amber-200 bg-amber-50/70 text-amber-950' : 'border-emerald-200 bg-emerald-50/70 text-emerald-900'} text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0`;
+      banner.innerHTML = `<span>${esc(treeResp.notice || '实时读取节点目录')}</span><span class="badge-mono">${isDataScope ? '过程数据只读' : isTmpScope ? '临时目录只读' : '在线可编辑 · 控制面分派'}</span>`;
     } else if (treeResp) {
       const shaShort = (treeResp.commit_sha || '--').slice(0, 8);
       banner.className = 'px-4 py-2 border-b border-amber-200 bg-amber-50 text-amber-900 text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0';
@@ -12657,11 +12681,16 @@ function renderWorkspaceFilesView() {
       jumpEl.innerHTML =
         `<button type="button" data-fe-jump="" class="px-2.5 py-1 rounded-full border font-semibold ${!feState.selectedPath ? 'border-cyan-400 bg-cyan-50 text-cyan-900' : 'border-slate-200 bg-white text-slate-700'}">过程数据根目录</button>` +
         `<span class="text-[11px] text-slate-500">已默认过滤 .git / 忽略构建目录（只读查看）</span>`;
+    } else if (isTmpScope) {
+      jumpEl.innerHTML =
+        `<button type="button" data-fe-jump="" class="px-2.5 py-1 rounded-full border font-semibold ${!feState.selectedPath ? 'border-amber-400 bg-amber-50 text-amber-900' : 'border-slate-200 bg-white text-slate-700'}">临时目录根目录</button>` +
+        `<button type="button" data-fe-jump="chat-attachments" class="px-2.5 py-1 rounded-full border font-semibold ${feState.selectedPath === 'chat-attachments' ? 'border-amber-400 bg-amber-50 text-amber-900' : 'border-slate-200 bg-white text-slate-700'}">chat-attachments/</button>` +
+        `<span class="text-[11px] text-slate-500">节点本地临时文件实时只读浏览（运行期私钥已隔离屏蔽）</span>`;
     } else {
       const jumpItems = [
         { path: '', label: '根目录' },
         { path: 'artifacts', label: 'artifacts/ 成果目录' },
-        { path: 'tmp', label: `tmp/ 临时目录 (${isLive ? '实时' : '仅在线'})`, dashed: !isLive },
+        { path: 'drafts', label: 'drafts/ 草案目录' },
         { path: '.taskflow', label: '.taskflow/ 上下文' },
       ];
       jumpEl.innerHTML = jumpItems
@@ -12780,7 +12809,7 @@ function renderWorkspaceFilesView() {
         const childCache = entry.is_dir ? feState.dirCache[entry.path] : null;
         const isSel = feState.selectedPath === entry.path;
         let tag = '';
-        if (feState.scope !== 'data' && entry.is_dir && depth === 0) {
+        if (feState.scope === 'workspace' && entry.is_dir && depth === 0) {
           if (entry.path === 'artifacts') tag = '<span class="px-1 rounded text-[9px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">Git</span>';
           else if (entry.path === 'drafts') tag = '<span class="px-1 rounded text-[9px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">Git</span>';
           else if (entry.path === 'tmp') tag = '<span class="px-1 rounded text-[9px] font-bold bg-amber-50 text-amber-800 border border-amber-200">本地</span>';
@@ -13153,6 +13182,31 @@ document.getElementById('cw-pds-enabled')?.addEventListener('change', e => {
 document.getElementById('pm-pds-enabled')?.addEventListener('change', e => {
   document.getElementById('pm-pds-fields')?.classList.toggle('hidden', !e.target.checked);
 });
+document.getElementById('pm-pds-normalize-branch-btn')?.addEventListener('click', async e => {
+  const wsId = state.patchWsId;
+  if (!wsId) return;
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  try {
+    const updatedWs = await api.normalizeWorkspaceDataRepoBranch(wsId);
+    await refreshData();
+    populateProcessDataStoreForm('pm', updatedWs.process_data_store, updatedWs.data_repo_branch, {
+      branchLocked: state.patchPdsBranchLocked,
+    });
+    state.patchHasLegacyPdsBranch = Boolean(
+      updatedWs.process_data_store?.enabled &&
+        (updatedWs.process_data_store?.work_branch || '').trim()
+    );
+    state.patchInitialPdsJson = JSON.stringify(
+      readProcessDataStoreForm('pm', updatedWs.process_data_store)
+    );
+    renderPatchDryRun();
+    toast('已将过程数据仓库分支归一至主线分支');
+  } catch (err) {
+    btn.disabled = false;
+    toast(`分支归一失败：${err.message}`, true);
+  }
+});
 
 document.getElementById('fe-ws-switcher')?.addEventListener('change', e => {
   const nextWsId = e.target.value;
@@ -13295,7 +13349,7 @@ document.addEventListener('click', async e => {
     if (nextScope && nextScope !== feState.scope) {
       feConfirmDiscardIfDirty(async () => {
         feState.scope = nextScope;
-        feState.requestedSource = nextScope === 'data' ? 'live' : 'auto';
+        feState.requestedSource = nextScope === 'data' || nextScope === 'tmp' ? 'live' : 'auto';
         feState.hideIgnored = nextScope === 'data';
         feState.editing = false;
         feState.selectedPath = '';
@@ -13641,7 +13695,12 @@ document.addEventListener('click', async e => {
   }
   if (e.target.id === 'fe-copy-path-btn') {
     const w = feCurrentWorkspace();
-    const prefix = feState.scope === 'data' ? (w?.active_data_dir || 'data_dir') : `workspaces/${w?.work_dir || feState.wsId}`;
+    const prefix =
+      feState.scope === 'data'
+        ? (w?.active_data_dir || 'data_dir')
+        : feState.scope === 'tmp'
+          ? `tmp/${w?.workspace_id || feState.wsId}`
+          : `workspaces/${w?.work_dir || feState.wsId}`;
     const rel = `${prefix}${feState.selectedPath ? `/${feState.selectedPath}` : ''}`;
     copyTextWithFallback(rel).then(
       () => toast(`已复制路径：${rel}`),
@@ -13654,7 +13713,13 @@ document.addEventListener('click', async e => {
       loadWorkspaceFilesTree({ preservePath: true }),
       loadWorkspaceGitStatus(feState.wsId, { refreshRemote: false, scope: 'all', silent: true }),
     ]);
-    toast(feState.scope === 'data' ? '已刷新中间数据目录' : '已刷新工作目录');
+    toast(
+      feState.scope === 'data'
+        ? '已刷新中间数据目录'
+        : feState.scope === 'tmp'
+          ? '已刷新临时目录'
+          : '已刷新工作目录'
+    );
     return;
   }
   if (e.target.id === 'fe-fullscreen-btn') {

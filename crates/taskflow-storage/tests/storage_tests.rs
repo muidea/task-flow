@@ -7638,3 +7638,481 @@ async fn draft_dispatch_consistency_audit_and_reconcile_repairs_orphans_without_
         .unwrap();
     assert_eq!(clean_audit.anomalies_found, 0);
 }
+
+#[tokio::test]
+async fn item_dispatched_running_heartbeat_reconcile_subsessions_and_branch_normalization() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("node-sync".into()),
+        name: "Sync Node".into(),
+        endpoint: "http://127.0.0.1:9099".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec![],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo::default()),
+    })
+    .await
+    .unwrap();
+
+    let (ws, created) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-SYNC-TEST".into()),
+                name: "Sync Test".into(),
+                owner_group: "default".into(),
+                work_dir: Some("sync-test".into()),
+                common_goal: "verify sync & subsessions".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                process_data_store: Some(ProcessDataStoreConfig {
+                    enabled: true,
+                    git_repo_url: "http://127.0.0.1/data.git".into(),
+                    base_ref: "master".into(),
+                    work_branch: Some("taskflow/WS-SYNC-TEST".into()),
+                    sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                    ..Default::default()
+                }),
+                assigned_node_id: None,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                required_slots: 1,
+                disk_quota_mb: 1024,
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                seed_files: vec![],
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                priority: TaskPriority::P2,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(created);
+
+    // 1) Legacy work_branch normalization clears `taskflow/*` onto configured mainline `master`.
+    let (norm_ws, changed) = repo
+        .normalize_legacy_data_repo_branch(&ws.workspace_id)
+        .await
+        .unwrap();
+    assert!(changed);
+    assert_eq!(
+        norm_ws
+            .process_data_store
+            .as_ref()
+            .and_then(|p| p.work_branch.as_deref()),
+        None
+    );
+
+    let order = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-sync".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "admin".into(),
+                reason: "bind for sync test".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &order.order_id,
+            Some("node-sync"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    repo.update_migration_phase(
+        &order.order_id,
+        MigrationPhase::Succeeded,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let tok = ws.instance_token.clone().unwrap();
+
+    let task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: None,
+                name: "Sync Task".into(),
+                goal_description: "goal".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: None,
+                name: "Run Item".into(),
+                depends_on: vec![],
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "agent_profile": "agy",
+                    "session_key": "main",
+                    "session_mode": "MULTI_TURN",
+                    "prompt": "do work",
+                })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    // 2) `mark_item_dispatched_running` immediately marks Idle -> Active and Ready -> Running.
+    assert!(
+        repo.mark_item_dispatched_running(&ws.workspace_id, &item.item_id, ws.current_epoch)
+            .await
+            .unwrap()
+    );
+    let ws_after_dispatch = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(ws_after_dispatch.status, WorkspaceStatus::Active);
+    assert_eq!(
+        ws_after_dispatch.active_item_id.as_deref(),
+        Some(item.item_id.as_str())
+    );
+    let item_after_dispatch = repo.get_task_item(&item.item_id).await.unwrap();
+    assert_eq!(item_after_dispatch.status, TaskItemStatus::Running);
+
+    // 3) Transition item/workspace to SessionIdle/IDLE, then verify heartbeat reconciles IDLE -> ACTIVE.
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item.item_id.clone()),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(50),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            disk_quota_exceeded: false,
+            last_error: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id).await.unwrap().status,
+        WorkspaceStatus::Idle
+    );
+
+    repo.record_heartbeat(
+        "node-sync",
+        NodeHeartbeatRequest {
+            report_seq: 1,
+            cpu_usage_pct: 5.0,
+            mem_usage_pct: 10.0,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            hosted_workspaces: vec![HostedWorkspaceReport {
+                workspace_id: ws.workspace_id.clone(),
+                epoch: ws.current_epoch,
+                instance_token: tok.clone(),
+                status: WorkspaceStatus::Active,
+                active_item_id: Some(item.item_id.clone()),
+                local_context_revision: 1,
+                local_head_sha: None,
+                has_active_execution: true,
+                ..Default::default()
+            }],
+            host_info: None,
+        },
+    )
+    .await
+    .unwrap();
+    let ws_reconciled = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(ws_reconciled.status, WorkspaceStatus::Active);
+
+    // 4) Controlled managed subsession CRUD & rework -> accept -> destroy lifecycle.
+    let sub = repo
+        .create_managed_subsession(taskflow_storage::CreateManagedSubsessionRecord {
+            subsession_id: "SUB-TEST-1".into(),
+            workspace_id: ws.workspace_id.clone(),
+            session_key: "sub-test1".into(),
+            parent_session_key: "main".into(),
+            title: "Sub Helper".into(),
+            goal: "verify subsession repo".into(),
+            context_brief: "subsessions/SUB-TEST-1/BRIEF.md".into(),
+            context_files: vec!["subsessions/SUB-TEST-1/BRIEF.md".into()],
+            task_id: task.task_id.clone(),
+            item_id: "ITM-SUB-1".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(sub.status, taskflow_proto::ManagedSubsessionStatus::Pending);
+    assert!(
+        repo.mark_managed_subsession_running(&ws.workspace_id, "SUB-TEST-1")
+            .await
+            .unwrap()
+    );
+    assert!(
+        repo.mark_managed_subsession_pending_review(
+            &ws.workspace_id,
+            "SUB-TEST-1",
+            "ITM-SUB-1",
+            Some("output ok"),
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        repo.mark_managed_subsession_reviewing(&ws.workspace_id, "SUB-TEST-1", "ITM-REV-1")
+            .await
+            .unwrap()
+    );
+    let reworked = repo
+        .record_managed_subsession_rework(
+            &ws.workspace_id,
+            "SUB-TEST-1",
+            "ITM-SUB-2",
+            Some("needs fixes"),
+            Some("fix edge case"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reworked.status,
+        taskflow_proto::ManagedSubsessionStatus::ReworkRequested
+    );
+    assert_eq!(reworked.rework_count, 1);
+    assert_eq!(
+        reworked.review_decision,
+        Some(taskflow_proto::ManagedSubsessionReviewDecision::Rework)
+    );
+
+    let accepted = repo
+        .mark_managed_subsession_accepted(&ws.workspace_id, "SUB-TEST-1", Some("LGTM"))
+        .await
+        .unwrap();
+    assert_eq!(
+        accepted.status,
+        taskflow_proto::ManagedSubsessionStatus::Accepted
+    );
+    let destroyed = repo
+        .mark_managed_subsession_destroyed(&ws.workspace_id, "SUB-TEST-1")
+        .await
+        .unwrap();
+    assert_eq!(
+        destroyed.status,
+        taskflow_proto::ManagedSubsessionStatus::Destroyed
+    );
+    assert!(destroyed.destroyed_at.is_some());
+
+    // 5) Heartbeat stale-guard on IDLE + non-fencing idle-owner guard on COMPLETED.
+    let sibling_item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(2),
+                depends_on: vec![item.item_id.clone()],
+                name: "Pending Sibling".into(),
+                exec_type: "ACP".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "agent_profile": "agy",
+                    "session_key": "main",
+                    "session_mode": "MULTI_TURN",
+                    "prompt": "follow up",
+                })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item.item_id.clone()),
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            disk_quota_exceeded: false,
+            last_error: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id).await.unwrap().status,
+        WorkspaceStatus::Idle
+    );
+
+    // Delayed heartbeat referencing the already-COMPLETED item must NOT revert IDLE -> ACTIVE.
+    repo.record_heartbeat(
+        "node-sync",
+        NodeHeartbeatRequest {
+            report_seq: 2,
+            cpu_usage_pct: 5.0,
+            mem_usage_pct: 10.0,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            hosted_workspaces: vec![HostedWorkspaceReport {
+                workspace_id: ws.workspace_id.clone(),
+                epoch: ws.current_epoch,
+                instance_token: tok.clone(),
+                status: WorkspaceStatus::Active,
+                active_item_id: Some(item.item_id.clone()),
+                local_context_revision: 1,
+                local_head_sha: None,
+                has_active_execution: true,
+                ..Default::default()
+            }],
+            host_info: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id).await.unwrap().status,
+        WorkspaceStatus::Idle
+    );
+
+    // Complete remaining item -> workspace COMPLETED; idle owner heartbeat must NOT be fenced.
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(sibling_item.item_id.clone()),
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            disk_quota_exceeded: false,
+            last_error: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id).await.unwrap().status,
+        WorkspaceStatus::Completed
+    );
+    let hb_completed_idle = repo
+        .record_heartbeat(
+            "node-sync",
+            NodeHeartbeatRequest {
+                report_seq: 3,
+                cpu_usage_pct: 2.0,
+                mem_usage_pct: 8.0,
+                disk_total_mb: 50000,
+                disk_used_mb: 1000,
+                hosted_workspaces: vec![HostedWorkspaceReport {
+                    workspace_id: ws.workspace_id.clone(),
+                    epoch: ws.current_epoch,
+                    instance_token: tok.clone(),
+                    status: WorkspaceStatus::Idle,
+                    active_item_id: None,
+                    local_context_revision: 1,
+                    local_head_sha: None,
+                    has_active_execution: false,
+                    ..Default::default()
+                }],
+                host_info: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        hb_completed_idle.response.fenced_workspace_ids.is_empty(),
+        "idle owner on COMPLETED workspace (without migration completion) must not be fenced: {:?}",
+        hb_completed_idle.response.fenced_workspace_ids
+    );
+
+    // Active report on a COMPLETED workspace must still be fenced.
+    let hb_completed_active = repo
+        .record_heartbeat(
+            "node-sync",
+            NodeHeartbeatRequest {
+                report_seq: 4,
+                cpu_usage_pct: 2.0,
+                mem_usage_pct: 8.0,
+                disk_total_mb: 50000,
+                disk_used_mb: 1000,
+                hosted_workspaces: vec![HostedWorkspaceReport {
+                    workspace_id: ws.workspace_id.clone(),
+                    epoch: ws.current_epoch,
+                    instance_token: tok,
+                    status: WorkspaceStatus::Active,
+                    active_item_id: None,
+                    local_context_revision: 1,
+                    local_head_sha: None,
+                    has_active_execution: true,
+                    ..Default::default()
+                }],
+                host_info: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        hb_completed_active.response.fenced_workspace_ids,
+        vec![ws.workspace_id.clone()],
+        "active execution report on COMPLETED workspace must be fenced"
+    );
+
+    // 6) Rework on an already-DESTROYED subsession returns Conflict, and delete_workspace cascades rows.
+    let rework_err = repo
+        .record_managed_subsession_rework(
+            &ws.workspace_id,
+            "SUB-TEST-1",
+            "ITM-ORPHAN",
+            Some("too late"),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(rework_err, taskflow_proto::TaskFlowError::Conflict(_)),
+        "expected Conflict when reworking DESTROYED subsession, got {rework_err:?}"
+    );
+    repo.delete_workspace(&ws.workspace_id).await.unwrap();
+    let remaining_subs = repo
+        .list_workspace_managed_subsessions(&ws.workspace_id)
+        .await
+        .unwrap();
+    assert!(
+        remaining_subs.is_empty(),
+        "delete_workspace must cascade-delete workspace_managed_subsessions, got {remaining_subs:?}"
+    );
+}

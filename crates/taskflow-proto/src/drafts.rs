@@ -276,6 +276,13 @@ pub fn is_ephemeral_draft_session_key(session_key: &str) -> bool {
         .starts_with("draft-")
 }
 
+/// Returns true when `session_key` identifies any ephemeral isolated sub-session (`sub-*` or
+/// legacy `draft-*`) managed separately from `"main"`.
+pub fn is_ephemeral_subsession_key(session_key: &str) -> bool {
+    let lower = session_key.trim().to_ascii_lowercase();
+    lower.starts_with("sub-") || lower.starts_with("draft-")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum AttachmentHandoverStatus {

@@ -635,6 +635,7 @@ impl SerialHandler for StateLedgerHandler {
                                                 &self.repo_handle,
                                                 &self.http,
                                                 &cluster_token,
+                                                self.config.control_advertise_url.as_deref(),
                                                 &ep,
                                                 &ws_id,
                                                 repo_url,
@@ -1077,6 +1078,20 @@ impl SerialHandler for StateLedgerHandler {
                             )
                             .await;
                         }
+                        let _ =
+                            crate::subsession_lifecycle::refresh_draft_handover_status_if_linked(
+                                &repo_handle,
+                                git_handle.as_ref(),
+                                &http,
+                                &cluster_token,
+                                advertise_url.as_deref(),
+                                &ws_id,
+                                req_trigger_item_id.as_deref().unwrap_or(""),
+                                req_item_status.unwrap_or(TaskItemStatus::Completed),
+                                req_structured_outcome.as_ref(),
+                                req_item_error.as_deref(),
+                            )
+                            .await;
                         if !triggered_followup
                             && let (Some(st), Some(ref trigger_item_id)) =
                                 (req_item_status, req_trigger_item_id)
@@ -1573,7 +1588,20 @@ pub(crate) async fn dispatch_next_runnable_item_inner(
         builder = builder.header("X-TaskFlow-Cluster-Token", cluster_token.trim());
     }
     match builder.send().await {
-        Ok(resp) if resp.status().is_success() => Ok(DispatchAttempt::Dispatched),
+        Ok(resp) if resp.status().is_success() => {
+            let _ = lease
+                .mark_item_dispatched_running(workspace_id, &req.item.item_id, ws.current_epoch)
+                .await;
+            if let Ok(Some(sub)) = lease
+                .find_managed_subsession_by_item_id(workspace_id, &req.item.item_id)
+                .await
+            {
+                let _ = lease
+                    .mark_managed_subsession_running(workspace_id, &sub.subsession_id)
+                    .await;
+            }
+            Ok(DispatchAttempt::Dispatched)
+        }
         Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
             let (repo_url, base_ref, scoped_tok) = resolve_git_activation_source_async(
                 git_handle,
@@ -1589,6 +1617,7 @@ pub(crate) async fn dispatch_next_runnable_item_inner(
                 repo_handle,
                 http,
                 cluster_token,
+                control_advertise_url,
                 &ep,
                 workspace_id,
                 repo_url,
@@ -1634,11 +1663,34 @@ async fn rollback_resume_to_paused(
     }
 }
 
+pub(crate) async fn resolve_activation_runnable_item(
+    lease: &TaskFlowRepo,
+    workspace_id: &str,
+    preferred_item_id: Option<&str>,
+) -> (
+    Option<taskflow_proto::WorkTask>,
+    Option<taskflow_proto::TaskItem>,
+) {
+    if let Some(pref_id) = preferred_item_id
+        && let Ok(Some((t, i))) = lease
+            .next_runnable_item_preferring(workspace_id, Some(pref_id))
+            .await
+        && (i.item_id == pref_id || i.is_auto_dispatch_enabled())
+    {
+        return (Some(t), Some(i));
+    }
+    match lease.next_auto_dispatchable_item(workspace_id).await {
+        Ok(Some((t, i))) => (Some(t), Some(i)),
+        _ => (None, None),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn reactivate_fenced_workspace(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     http: &reqwest::Client,
     cluster_token: &str,
+    control_advertise_url: Option<&str>,
     ep: &str,
     workspace_id: &str,
     git_repo_url: String,
@@ -1652,13 +1704,8 @@ pub(crate) async fn reactivate_fenced_workspace(
         ));
     };
     let ws = lease.get_workspace(workspace_id).await?;
-    let (active_task, active_item) = match lease
-        .next_runnable_item_preferring(workspace_id, preferred_item_id)
-        .await
-    {
-        Ok(Some((t, i))) => (Some(t), Some(i)),
-        _ => (None, None),
-    };
+    let (active_task, active_item) =
+        resolve_activation_runnable_item(&lease, workspace_id, preferred_item_id).await;
     let has_active_item = active_item.is_some();
     let mut completed_task_refs = std::collections::BTreeMap::new();
     if let Ok(all_tasks) = lease.list_work_tasks(workspace_id).await {
@@ -1723,6 +1770,11 @@ pub(crate) async fn reactivate_fenced_workspace(
             expected_data_sha: None,
             default_acp_model: ws.default_acp_model.clone(),
             default_acp_thought_level: ws.default_acp_thought_level.clone(),
+            orchestrator_api_url: control_advertise_url
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .map(|u| u.trim_end_matches('/').to_string()),
+            orchestrator_token: Some(lease.derive_orchestrator_token(&ws.workspace_id)),
         },
         scoped_git_token: effective_scoped_tok,
         resolved_resources,

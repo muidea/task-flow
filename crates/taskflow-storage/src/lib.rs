@@ -5,6 +5,7 @@ pub mod drafts_repo;
 pub mod initiator;
 pub mod repo;
 pub mod resources_repo;
+pub mod subsessions_repo;
 
 pub use crypto::MasterKey;
 pub use drafts_repo::{
@@ -19,3 +20,4 @@ pub use repo::{
     CompletedMigrationGc, HealthTransition, HeartbeatOutcome, TaskFlowRepo,
     node_satisfies_process_data_store,
 };
+pub use subsessions_repo::CreateManagedSubsessionRecord;

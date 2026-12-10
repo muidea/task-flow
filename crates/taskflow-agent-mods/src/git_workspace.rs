@@ -150,9 +150,19 @@ pub struct CheckpointPushOutput {
     pub workspace_stats: Value,
 }
 
+#[derive(Debug, Clone)]
+pub struct DataRepoArchiveResult {
+    pub anchor: ProcessDataAnchor,
+    pub auto_committed: bool,
+    pub pushed: bool,
+    pub dirty_count: u32,
+    pub warning: Option<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SanitizeStats {
     pub purged_ephemeral_count: u64,
+    pub purged_paths: Vec<String>,
     pub retained_files_hashes: BTreeMap<String, String>,
     pub retained_total_bytes: u64,
 }
@@ -259,6 +269,9 @@ impl WorkspaceSanitizer {
             if meta.file_type().is_symlink() {
                 remove_symlink_or_entry(&path)?;
                 stats.purged_ephemeral_count += 1;
+                if stats.purged_paths.len() < 50 {
+                    stats.purged_paths.push(rel);
+                }
                 continue;
             }
 
@@ -280,6 +293,8 @@ impl WorkspaceSanitizer {
                     && !rel.starts_with("tmp/")
                     && rel != "artifacts"
                     && rel != "drafts"
+                    && rel != "subsessions"
+                    && rel != "docs"
                     && fs::read_dir(&path).is_ok_and(|mut it| it.next().is_none())
                 {
                     let _ = fs::remove_dir(&path);
@@ -291,20 +306,23 @@ impl WorkspaceSanitizer {
                 continue;
             }
             if rel.starts_with("tmp/") {
-                // Agent-local persistent temporary files: kept untouched on disk, never synced to Git.
+                // Legacy Agent-local temporary dir: untouched during sanitization, cleaned by tmp clean.
                 continue;
             }
             if rel.starts_with(".taskflow/") {
                 // Unknown stray file under .taskflow/ gets purged.
                 let _ = fs::remove_file(&path);
                 stats.purged_ephemeral_count += 1;
+                if stats.purged_paths.len() < 50 {
+                    stats.purged_paths.push(rel);
+                }
                 continue;
             }
 
-            let is_default_artifact = rel.starts_with("artifacts/") || rel.starts_with("drafts/");
+            let is_default_retained = is_default_retained_workspace_path(&rel);
             let keep = if deny_set.is_match(&rel) {
                 false
-            } else if is_default_artifact {
+            } else if is_default_retained {
                 true
             } else {
                 allow_set.is_some_and(|allow| allow.is_match(&rel))
@@ -314,6 +332,9 @@ impl WorkspaceSanitizer {
                     TaskFlowError::GitSyncFailed(format!("purge ephemeral file '{rel}': {e}"))
                 })?;
                 stats.purged_ephemeral_count += 1;
+                if stats.purged_paths.len() < 50 {
+                    stats.purged_paths.push(rel);
+                }
                 continue;
             }
 
@@ -609,6 +630,17 @@ pub(crate) fn sanitize_git_error_summary_with_secrets(
         truncated.push_str("...");
         truncated
     }
+}
+
+fn is_default_retained_workspace_path(rel: &str) -> bool {
+    rel.starts_with("artifacts/")
+        || rel.starts_with("drafts/")
+        || rel.starts_with("subsessions/")
+        || rel.starts_with("docs/")
+        || Path::new(rel)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
 }
 
 fn is_allowed_taskflow_file(rel: &str) -> bool {
@@ -1297,10 +1329,26 @@ impl GitWorkspaceService {
         self.workspace_root.join(".cache").join(workspace_id)
     }
 
+    /// Physical node-local workspace temp dir (`$TASKFLOW_TMP_DIR`) outside `workspaces/<ws>/`.
+    pub fn workspace_tmp_dir(&self, workspace_id: &str) -> PathBuf {
+        let safe_ws =
+            validate_workspace_id_segment(workspace_id).unwrap_or_else(|_| "_invalid".to_string());
+        self.scratch_root.join("workspaces").join(safe_ws)
+    }
+
+    pub fn workspace_runtime_dir(&self, workspace_id: &str) -> PathBuf {
+        self.workspace_tmp_dir(workspace_id)
+            .join(crate::runtime_resources::RUNTIME_DIR_REL)
+    }
+
+    pub fn workspace_chat_attachments_dir(&self, workspace_id: &str) -> PathBuf {
+        self.workspace_tmp_dir(workspace_id)
+            .join("chat-attachments")
+    }
+
     pub fn scratch_attempt_dir(&self, workspace_id: &str, item_id: &str, attempt: u32) -> PathBuf {
-        self.scratch_root
+        self.workspace_tmp_dir(workspace_id)
             .join("runs")
-            .join(workspace_id)
             .join(item_id)
             .join(format!("attempt-{attempt}"))
     }
@@ -1941,6 +1989,9 @@ impl GitWorkspaceService {
             .await?;
         }
 
+        self.cleanup_merged_legacy_taskflow_branch(&data_dir, workspace_id, &branch)
+            .await;
+
         let (resolved_branch, head_sha, dirty_count, disk_used_mb) = self
             .inspect_data_repo_status_opts(&data_dir, Some(&branch), true)
             .await;
@@ -1952,6 +2003,119 @@ impl GitWorkspaceService {
             dirty_count,
             disk_used_mb,
         })
+    }
+
+    async fn cleanup_merged_legacy_taskflow_branch(
+        &self,
+        data_dir: &Path,
+        workspace_id: &str,
+        target_branch: &str,
+    ) {
+        let legacy_branch = format!("taskflow/{workspace_id}");
+        if target_branch.trim() == legacy_branch {
+            return;
+        }
+        let legacy_ref = format!("refs/heads/{legacy_branch}");
+        if self
+            .run_git(data_dir, &[], &["rev-parse", "--verify", &legacy_ref])
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let checked_out = self
+            .run_git(
+                data_dir,
+                &[],
+                &["symbolic-ref", "--quiet", "--short", "HEAD"],
+            )
+            .await
+            .ok()
+            .map(|s| s.trim().to_string());
+        if checked_out.as_deref() == Some(legacy_branch.as_str()) {
+            return;
+        }
+        match self
+            .run_git(data_dir, &[], &["branch", "-d", &legacy_branch])
+            .await
+        {
+            Ok(_) => {
+                tracing::info!(
+                    workspace_id = %workspace_id,
+                    legacy_branch = %legacy_branch,
+                    target_branch = %target_branch,
+                    "deleted merged legacy per-workspace data branch"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id = %workspace_id,
+                    legacy_branch = %legacy_branch,
+                    target_branch = %target_branch,
+                    error = %err,
+                    "preserving legacy data branch with unmerged commits; merge manually before deleting"
+                );
+            }
+        }
+    }
+
+    pub async fn sync_data_repo_branch_and_cleanup(
+        &self,
+        workspace_id: &str,
+        data_dir: &Path,
+        cfg: &ProcessDataStoreConfig,
+    ) -> (String, Option<String>, u32, u64) {
+        let lock = self.lock_for_workspace(workspace_id).await;
+        let _guard = lock.lock().await;
+        let target_branch = Self::effective_data_branch(cfg, None);
+        let dirty_count = self
+            .run_git(
+                data_dir,
+                &[],
+                &["--no-optional-locks", "status", "--porcelain"],
+            )
+            .await
+            .map(|out| out.lines().filter(|l| !l.trim().is_empty()).count() as u32)
+            .unwrap_or(0);
+        let live_branch = self
+            .run_git(
+                data_dir,
+                &[],
+                &["symbolic-ref", "--quiet", "--short", "HEAD"],
+            )
+            .await
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if dirty_count == 0 && live_branch.as_deref() != Some(target_branch.as_str()) {
+            let target_ref = format!("refs/heads/{target_branch}");
+            let origin_ref = format!("refs/remotes/origin/{target_branch}");
+            if self
+                .run_git(data_dir, &[], &["rev-parse", "--verify", &target_ref])
+                .await
+                .is_ok()
+            {
+                let _ = self
+                    .run_git(data_dir, &[], &["checkout", &target_branch])
+                    .await;
+            } else if self
+                .run_git(data_dir, &[], &["rev-parse", "--verify", &origin_ref])
+                .await
+                .is_ok()
+            {
+                let _ = self
+                    .run_git(
+                        data_dir,
+                        &[],
+                        &["checkout", "-B", &target_branch, &origin_ref],
+                    )
+                    .await;
+            }
+        }
+        self.cleanup_merged_legacy_taskflow_branch(data_dir, workspace_id, &target_branch)
+            .await;
+        self.inspect_data_repo_status_opts(data_dir, Some(&target_branch), true)
+            .await
     }
 
     pub async fn inspect_data_repo_status(
@@ -2155,6 +2319,78 @@ impl GitWorkspaceService {
             .commit_and_push_data_dir(&data_dir, cfg, &msg, true)
             .await?;
         Ok(out)
+    }
+
+    /// Auto-archives the workspace's `process_data_store` after task completion according to
+    /// `cfg.sync_policy`. Returns live `ProcessDataAnchor` plus an optional non-fatal warning
+    /// (e.g. if the repo is on a temporary branch/detached HEAD or offline push fails) so the
+    /// workspace `.taskflow/` checkpoint never loses completion state.
+    pub async fn archive_data_repo_on_task_complete(
+        &self,
+        workspace_id: &str,
+        work_dir: Option<&str>,
+        cfg: &ProcessDataStoreConfig,
+        commit_msg: &str,
+    ) -> TaskFlowResult<DataRepoArchiveResult> {
+        validate_process_data_store_config(cfg)?;
+        let lock = self.lock_for_workspace(workspace_id).await;
+        let _guard = lock.lock().await;
+        let data_dir = self.resolve_existing_data_dir(workspace_id, work_dir)?;
+        let target_branch = Self::effective_data_branch(cfg, None);
+
+        if cfg.sync_policy == DataRepoSyncPolicy::ManualPushOnly {
+            let (branch, head_sha, dirty_count, _) = self
+                .inspect_data_repo_status_opts(&data_dir, Some(&target_branch), false)
+                .await;
+            return Ok(DataRepoArchiveResult {
+                anchor: ProcessDataAnchor {
+                    git_repo_url: sanitize_git_url_for_display(&cfg.git_repo_url),
+                    data_repo_branch: branch,
+                    data_repo_head_sha: head_sha,
+                },
+                auto_committed: false,
+                pushed: false,
+                dirty_count,
+                warning: None,
+            });
+        }
+
+        match self
+            .commit_and_push_data_dir(&data_dir, cfg, commit_msg, false)
+            .await
+        {
+            Ok((out, pushed)) => {
+                self.invalidate_remote_probe_cache(workspace_id, Some(GitRepoScope::Data))
+                    .await;
+                Ok(DataRepoArchiveResult {
+                    anchor: ProcessDataAnchor {
+                        git_repo_url: sanitize_git_url_for_display(&cfg.git_repo_url),
+                        data_repo_branch: out.data_repo_branch,
+                        data_repo_head_sha: out.head_commit_sha,
+                    },
+                    auto_committed: out.auto_committed,
+                    pushed,
+                    dirty_count: out.dirty_count,
+                    warning: None,
+                })
+            }
+            Err(err) => {
+                let (branch, head_sha, dirty_count, _) = self
+                    .inspect_data_repo_status_opts(&data_dir, Some(&target_branch), false)
+                    .await;
+                Ok(DataRepoArchiveResult {
+                    anchor: ProcessDataAnchor {
+                        git_repo_url: sanitize_git_url_for_display(&cfg.git_repo_url),
+                        data_repo_branch: branch,
+                        data_repo_head_sha: head_sha,
+                    },
+                    auto_committed: false,
+                    pushed: false,
+                    dirty_count,
+                    warning: Some(err.to_string()),
+                })
+            }
+        }
     }
 
     pub async fn push_data_repo_now(
@@ -2421,42 +2657,116 @@ impl GitWorkspaceService {
         })
     }
 
+    fn is_protected_tmp_runtime_child(name: &std::ffi::OsStr) -> bool {
+        matches!(
+            name.to_str(),
+            Some("runtime" | "runtime.staging" | "runtime.old")
+        )
+    }
+
+    fn walk_tmp_stats_excluding_runtime(
+        dir: &Path,
+        skip_runtime_root_children: bool,
+        files: &mut u64,
+        dirs: &mut u64,
+        bytes: &mut u64,
+    ) {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        for ent in rd.flatten() {
+            if skip_runtime_root_children && Self::is_protected_tmp_runtime_child(&ent.file_name())
+            {
+                continue;
+            }
+            let p = ent.path();
+            let Ok(m) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if m.file_type().is_symlink() {
+                *files += 1;
+            } else if m.is_dir() {
+                *dirs += 1;
+                Self::walk_tmp_stats_excluding_runtime(&p, false, files, dirs, bytes);
+            } else {
+                *files += 1;
+                *bytes = bytes.saturating_add(m.len());
+            }
+        }
+    }
+
+    fn purge_tmp_children_excluding_runtime(
+        dir: &Path,
+        skip_runtime_root_children: bool,
+        files: &mut u64,
+        dirs: &mut u64,
+        bytes: &mut u64,
+    ) {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        for ent in rd.flatten() {
+            if skip_runtime_root_children && Self::is_protected_tmp_runtime_child(&ent.file_name())
+            {
+                continue;
+            }
+            let p = ent.path();
+            let Ok(m) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if m.file_type().is_symlink() {
+                if remove_symlink_or_entry(&p).is_ok() {
+                    *files += 1;
+                }
+            } else if m.is_dir() {
+                Self::purge_tmp_children_excluding_runtime(&p, false, files, dirs, bytes);
+                if fs::remove_dir(&p).is_ok() {
+                    *dirs += 1;
+                }
+            } else {
+                let sz = m.len();
+                if fs::remove_file(&p).is_ok() {
+                    *files += 1;
+                    *bytes = bytes.saturating_add(sz);
+                }
+            }
+        }
+    }
+
     pub fn inspect_workspace_tmp_stats(
         &self,
         workspace_id: &str,
         work_dir: Option<&str>,
     ) -> TaskFlowResult<WorkspaceTmpStatsResponse> {
         validate_workspace_id_segment(workspace_id)?;
-        let ws_dir = self.workspace_dir(workspace_id, work_dir);
-        let tmp_dir = ws_dir.join("tmp");
+        let isolated_tmp = self.workspace_tmp_dir(workspace_id);
+        let legacy_tmp = self.workspace_dir(workspace_id, work_dir).join("tmp");
         let mut file_count = 0u64;
         let mut dir_count = 0u64;
         let mut total_bytes = 0u64;
-        if let Ok(meta) = fs::symlink_metadata(&tmp_dir)
+        if let Ok(meta) = fs::symlink_metadata(&isolated_tmp)
             && !meta.file_type().is_symlink()
             && meta.is_dir()
         {
-            fn walk_stats(dir: &Path, files: &mut u64, dirs: &mut u64, bytes: &mut u64) {
-                let Ok(rd) = fs::read_dir(dir) else {
-                    return;
-                };
-                for ent in rd.flatten() {
-                    let p = ent.path();
-                    let Ok(m) = fs::symlink_metadata(&p) else {
-                        continue;
-                    };
-                    if m.file_type().is_symlink() {
-                        *files += 1;
-                    } else if m.is_dir() {
-                        *dirs += 1;
-                        walk_stats(&p, files, dirs, bytes);
-                    } else {
-                        *files += 1;
-                        *bytes = bytes.saturating_add(m.len());
-                    }
-                }
-            }
-            walk_stats(&tmp_dir, &mut file_count, &mut dir_count, &mut total_bytes);
+            Self::walk_tmp_stats_excluding_runtime(
+                &isolated_tmp,
+                true,
+                &mut file_count,
+                &mut dir_count,
+                &mut total_bytes,
+            );
+        }
+        if let Ok(meta) = fs::symlink_metadata(&legacy_tmp)
+            && !meta.file_type().is_symlink()
+            && meta.is_dir()
+        {
+            Self::walk_tmp_stats_excluding_runtime(
+                &legacy_tmp,
+                false,
+                &mut file_count,
+                &mut dir_count,
+                &mut total_bytes,
+            );
         }
         Ok(WorkspaceTmpStatsResponse {
             workspace_id: workspace_id.to_string(),
@@ -2472,48 +2782,37 @@ impl GitWorkspaceService {
         work_dir: Option<&str>,
     ) -> TaskFlowResult<CleanWorkspaceTmpResponse> {
         validate_workspace_id_segment(workspace_id)?;
-        let ws_dir = self.workspace_dir(workspace_id, work_dir);
-        let tmp_dir = ws_dir.join("tmp");
+        let isolated_tmp = self.workspace_tmp_dir(workspace_id);
+        let legacy_tmp = self.workspace_dir(workspace_id, work_dir).join("tmp");
         let mut removed_files = 0u64;
         let mut removed_dirs = 0u64;
         let mut freed_bytes = 0u64;
-        if let Ok(meta) = fs::symlink_metadata(&tmp_dir)
+        if let Ok(meta) = fs::symlink_metadata(&isolated_tmp)
             && !meta.file_type().is_symlink()
             && meta.is_dir()
         {
-            fn purge_children(dir: &Path, files: &mut u64, dirs: &mut u64, bytes: &mut u64) {
-                let Ok(rd) = fs::read_dir(dir) else {
-                    return;
-                };
-                for ent in rd.flatten() {
-                    let p = ent.path();
-                    let Ok(m) = fs::symlink_metadata(&p) else {
-                        continue;
-                    };
-                    if m.file_type().is_symlink() {
-                        if remove_symlink_or_entry(&p).is_ok() {
-                            *files += 1;
-                        }
-                    } else if m.is_dir() {
-                        purge_children(&p, files, dirs, bytes);
-                        if fs::remove_dir(&p).is_ok() {
-                            *dirs += 1;
-                        }
-                    } else {
-                        let sz = m.len();
-                        if fs::remove_file(&p).is_ok() {
-                            *files += 1;
-                            *bytes = bytes.saturating_add(sz);
-                        }
-                    }
-                }
-            }
-            purge_children(
-                &tmp_dir,
+            Self::purge_tmp_children_excluding_runtime(
+                &isolated_tmp,
+                true,
                 &mut removed_files,
                 &mut removed_dirs,
                 &mut freed_bytes,
             );
+        }
+        if let Ok(meta) = fs::symlink_metadata(&legacy_tmp)
+            && !meta.file_type().is_symlink()
+            && meta.is_dir()
+        {
+            Self::purge_tmp_children_excluding_runtime(
+                &legacy_tmp,
+                false,
+                &mut removed_files,
+                &mut removed_dirs,
+                &mut freed_bytes,
+            );
+            if fs::read_dir(&legacy_tmp).is_ok_and(|mut it| it.next().is_none()) {
+                let _ = fs::remove_dir(&legacy_tmp);
+            }
         }
         let after = self.inspect_workspace_tmp_stats(workspace_id, work_dir)?;
         Ok(CleanWorkspaceTmpResponse {
@@ -2546,8 +2845,7 @@ impl GitWorkspaceService {
             )));
         }
 
-        let ws_dir = self.workspace_dir(&req.workspace_id, req.work_dir.as_deref());
-        let tmp_dir = ws_dir.join("tmp");
+        let tmp_dir = self.workspace_tmp_dir(&req.workspace_id);
         if let Ok(meta) = fs::symlink_metadata(&tmp_dir)
             && (meta.file_type().is_symlink() || !meta.is_dir())
         {
@@ -2637,7 +2935,7 @@ impl GitWorkspaceService {
                     abs_path.display()
                 )));
             }
-            let rel_path = format!("tmp/chat-attachments/{upload_id}/{safe_name}");
+            let rel_path = format!("chat-attachments/{upload_id}/{safe_name}");
             refs.push(TurnAttachmentRef {
                 attachment_id: format!("{upload_id}-{}", idx + 1),
                 filename: safe_name,
@@ -3772,9 +4070,6 @@ impl GitWorkspaceService {
         tokio::fs::create_dir_all(dir.join(".taskflow").join("outcomes"))
             .await
             .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
-        tokio::fs::create_dir_all(dir.join("tmp"))
-            .await
-            .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
         tokio::fs::create_dir_all(dir.join("artifacts"))
             .await
             .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
@@ -4022,6 +4317,14 @@ impl GitWorkspaceService {
 
         // 1) Sanitize workspace first (symlink purge + retention whitelist + quota check).
         let mut sanitize_stats = WorkspaceSanitizer::enforce(&dir, retention_policy)?;
+        if sanitize_stats.purged_ephemeral_count > 0 {
+            tracing::info!(
+                workspace_id = %workspace_id,
+                purged = sanitize_stats.purged_ephemeral_count,
+                sample = ?sanitize_stats.purged_paths,
+                "WorkspaceSanitizer purged unretained workspace files"
+            );
+        }
 
         // 2) Merge authoritative `.taskflow/context.json`.
         let mut ctx_file = match Self::read_context_file(&dir).await {
@@ -4408,11 +4711,16 @@ impl GitWorkspaceService {
         }
         for dir in &dirs {
             if dir.exists() {
-                crate::runtime_resources::wipe_runtime_resources(dir);
+                crate::runtime_resources::wipe_legacy_workspace_runtime_resources(dir);
                 tokio::fs::remove_dir_all(dir).await.map_err(|e| {
                     TaskFlowError::Internal(format!("gc remove {:?} failed: {e}", dir))
                 })?;
             }
+        }
+        let isolated_tmp = self.workspace_tmp_dir(workspace_id);
+        if isolated_tmp.exists() {
+            crate::runtime_resources::wipe_runtime_resources(&isolated_tmp);
+            let _ = tokio::fs::remove_dir_all(&isolated_tmp).await;
         }
         let cache = self.cache_dir(workspace_id);
         if cache.exists() {
@@ -4535,6 +4843,15 @@ impl GitWorkspaceService {
                 self.resolve_existing_workspace_dir(workspace_id, work_dir)
             }
             WorkspaceFileScope::Data => self.resolve_existing_data_dir(workspace_id, work_dir),
+            WorkspaceFileScope::Tmp => {
+                let d = self.workspace_tmp_dir(workspace_id);
+                if !d.exists() {
+                    fs::create_dir_all(&d).map_err(|e| {
+                        TaskFlowError::Internal(format!("create workspace tmp_dir failed: {e}"))
+                    })?;
+                }
+                Ok(d)
+            }
         }
     }
 
@@ -4547,6 +4864,10 @@ impl GitWorkspaceService {
             WorkspaceFileScope::Data => {
                 let hidden = rel_path.split('/').any(|s| s.starts_with('.'));
                 (WorkspaceFileZone::ProcessData, hidden)
+            }
+            WorkspaceFileScope::Tmp => {
+                let hidden = rel_path.split('/').any(|s| s.starts_with('.'));
+                (WorkspaceFileZone::Tmp, hidden)
             }
         }
     }
@@ -4705,10 +5026,18 @@ impl GitWorkspaceService {
             } else {
                 format!("{clean_dir}/{name}")
             };
-            if scope == WorkspaceFileScope::Workspace
-                && (crate::runtime_resources::is_blocked_runtime_rel_path(&rel_path)
-                    || crate::runtime_resources::is_blocked_control_runtime_rel_path(&rel_path))
-            {
+            let blocked_runtime = match scope {
+                WorkspaceFileScope::Tmp => {
+                    crate::runtime_resources::is_blocked_tmp_runtime_rel_path(&rel_path)
+                        || crate::runtime_resources::is_blocked_control_runtime_rel_path(&rel_path)
+                }
+                WorkspaceFileScope::Workspace => {
+                    crate::runtime_resources::is_blocked_workspace_runtime_rel_path(&rel_path)
+                        || crate::runtime_resources::is_blocked_control_runtime_rel_path(&rel_path)
+                }
+                WorkspaceFileScope::Data => false,
+            };
+            if blocked_runtime {
                 continue;
             }
             let (zone, hidden) = Self::classify_scoped_entry(scope, &rel_path);
@@ -4879,10 +5208,22 @@ impl GitWorkspaceService {
                 } else {
                     format!("{rel_prefix}/{name}")
                 };
-                if scope == WorkspaceFileScope::Workspace
-                    && (crate::runtime_resources::is_blocked_runtime_rel_path(&rel_path)
-                        || crate::runtime_resources::is_blocked_control_runtime_rel_path(&rel_path))
-                {
+                let blocked_runtime = match scope {
+                    WorkspaceFileScope::Tmp => {
+                        crate::runtime_resources::is_blocked_tmp_runtime_rel_path(&rel_path)
+                            || crate::runtime_resources::is_blocked_control_runtime_rel_path(
+                                &rel_path,
+                            )
+                    }
+                    WorkspaceFileScope::Workspace => {
+                        crate::runtime_resources::is_blocked_workspace_runtime_rel_path(&rel_path)
+                            || crate::runtime_resources::is_blocked_control_runtime_rel_path(
+                                &rel_path,
+                            )
+                    }
+                    WorkspaceFileScope::Data => false,
+                };
+                if blocked_runtime {
                     continue;
                 }
                 let (zone, hidden) = Self::classify_scoped_entry(scope, &rel_path);
@@ -4990,7 +5331,7 @@ impl GitWorkspaceService {
                 } else {
                     format!("{rel_prefix}/{name}")
                 };
-                if crate::runtime_resources::is_blocked_runtime_rel_path(&rel_path)
+                if crate::runtime_resources::is_blocked_workspace_runtime_rel_path(&rel_path)
                     || crate::runtime_resources::is_blocked_control_runtime_rel_path(&rel_path)
                 {
                     continue;
@@ -5078,13 +5419,22 @@ impl GitWorkspaceService {
         const MAX_TEXT_HASH_BYTES: u64 = 1024 * 1024;
         let root_dir = self.resolve_scoped_root_dir(workspace_id, work_dir, scope)?;
         let (clean_rel, safe_path) = self.resolve_safe_file_path(&root_dir, rel_path)?;
-        if scope == WorkspaceFileScope::Workspace
-            && (crate::runtime_resources::is_blocked_runtime_secret_path(&root_dir, &safe_path)
-                || crate::runtime_resources::is_blocked_control_runtime_file(&root_dir, &safe_path))
-        {
-            return Err(TaskFlowError::InvalidRequest(
-                "access to runtime SSH private key or secret file is forbidden".to_string(),
-            ));
+        if matches!(
+            scope,
+            WorkspaceFileScope::Workspace | WorkspaceFileScope::Tmp
+        ) {
+            let ws_dir = self.workspace_dir(workspace_id, work_dir);
+            let tmp_dir = self.workspace_tmp_dir(workspace_id);
+            if crate::runtime_resources::is_blocked_runtime_secret_path(
+                &ws_dir,
+                Some(&tmp_dir),
+                &safe_path,
+            ) || crate::runtime_resources::is_blocked_control_runtime_file(&ws_dir, &safe_path)
+            {
+                return Err(TaskFlowError::InvalidRequest(
+                    "access to runtime SSH private key or secret file is forbidden".to_string(),
+                ));
+            }
         }
         let mut file = fs::File::open(&safe_path)
             .map_err(|e| TaskFlowError::Internal(format!("open '{clean_rel}' failed: {e}")))?;
@@ -5218,13 +5568,22 @@ impl GitWorkspaceService {
     ) -> TaskFlowResult<(fs::File, String, String)> {
         let root_dir = self.resolve_scoped_root_dir(workspace_id, work_dir, scope)?;
         let (clean_rel, safe_path) = self.resolve_safe_file_path(&root_dir, rel_path)?;
-        if scope == WorkspaceFileScope::Workspace
-            && (crate::runtime_resources::is_blocked_runtime_secret_path(&root_dir, &safe_path)
-                || crate::runtime_resources::is_blocked_control_runtime_file(&root_dir, &safe_path))
-        {
-            return Err(TaskFlowError::InvalidRequest(
-                "access to runtime SSH private key or secret file is forbidden".to_string(),
-            ));
+        if matches!(
+            scope,
+            WorkspaceFileScope::Workspace | WorkspaceFileScope::Tmp
+        ) {
+            let ws_dir = self.workspace_dir(workspace_id, work_dir);
+            let tmp_dir = self.workspace_tmp_dir(workspace_id);
+            if crate::runtime_resources::is_blocked_runtime_secret_path(
+                &ws_dir,
+                Some(&tmp_dir),
+                &safe_path,
+            ) || crate::runtime_resources::is_blocked_control_runtime_file(&ws_dir, &safe_path)
+            {
+                return Err(TaskFlowError::InvalidRequest(
+                    "access to runtime SSH private key or secret file is forbidden".to_string(),
+                ));
+            }
         }
         let file = fs::File::open(&safe_path)
             .map_err(|e| TaskFlowError::Internal(format!("open '{clean_rel}' failed: {e}")))?;
@@ -5272,7 +5631,7 @@ impl GitWorkspaceService {
         let Ok((_, safe_path)) = self.resolve_safe_file_path(ws_dir, rel_path) else {
             return (None, None);
         };
-        if crate::runtime_resources::is_blocked_runtime_secret_path(ws_dir, &safe_path)
+        if crate::runtime_resources::is_blocked_runtime_secret_path(ws_dir, None, &safe_path)
             || crate::runtime_resources::is_blocked_control_runtime_file(ws_dir, &safe_path)
         {
             return (None, None);
@@ -6451,37 +6810,43 @@ mod tests {
             ..Default::default()
         });
         let ws_dir = svc.workspace_dir("WS-SAN-DRAFTS", None);
+        let tmp_dir = svc.workspace_tmp_dir("WS-SAN-DRAFTS");
         std::fs::create_dir_all(ws_dir.join("drafts/DRF-1/attachments")).unwrap();
+        std::fs::create_dir_all(ws_dir.join("subsessions/SUB-1")).unwrap();
+        std::fs::create_dir_all(ws_dir.join("docs")).unwrap();
         std::fs::create_dir_all(ws_dir.join("artifacts")).unwrap();
-        std::fs::create_dir_all(ws_dir.join(".taskflow/runtime/ssh")).unwrap();
-        std::fs::create_dir_all(ws_dir.join("tmp/scratch")).unwrap();
+        std::fs::create_dir_all(tmp_dir.join("runtime/ssh")).unwrap();
+        std::fs::create_dir_all(tmp_dir.join("scratch")).unwrap();
         std::fs::write(ws_dir.join("drafts/DRF-1/DRAFT.md"), "# Draft\n").unwrap();
         std::fs::write(ws_dir.join("drafts/DRF-1/attachments/shot.png"), b"\x89PNG").unwrap();
+        std::fs::write(ws_dir.join("subsessions/SUB-1/BRIEF.md"), "# Brief\n").unwrap();
+        std::fs::write(ws_dir.join("docs/arch.txt"), "architecture").unwrap();
+        std::fs::write(ws_dir.join("README.md"), "# Readme\n").unwrap();
         std::fs::write(ws_dir.join("artifacts/out.txt"), "ok").unwrap();
-        std::fs::write(ws_dir.join(".taskflow/runtime/resources.json"), "{}").unwrap();
-        std::fs::write(ws_dir.join(".taskflow/runtime/ssh/k.key"), "secret").unwrap();
-        std::fs::write(ws_dir.join("tmp/scratch/temp.log"), "1234567890").unwrap();
+        std::fs::write(tmp_dir.join("runtime/resources.json"), "{}").unwrap();
+        std::fs::write(tmp_dir.join("runtime/ssh/k.key"), "secret").unwrap();
+        std::fs::write(tmp_dir.join("scratch/temp.log"), "1234567890").unwrap();
         std::fs::write(ws_dir.join("stray.txt"), "should purge").unwrap();
 
         let stats =
             WorkspaceSanitizer::enforce(&ws_dir, &WorkspaceRetentionPolicy::ContextOnly).unwrap();
         assert!(ws_dir.join("drafts/DRF-1/DRAFT.md").exists());
         assert!(ws_dir.join("drafts/DRF-1/attachments/shot.png").exists());
+        assert!(ws_dir.join("subsessions/SUB-1/BRIEF.md").exists());
+        assert!(ws_dir.join("docs/arch.txt").exists());
+        assert!(ws_dir.join("README.md").exists());
         assert!(ws_dir.join("artifacts/out.txt").exists());
-        assert!(ws_dir.join(".taskflow/runtime/resources.json").exists());
-        assert!(ws_dir.join(".taskflow/runtime/ssh/k.key").exists());
+        assert!(tmp_dir.join("runtime/resources.json").exists());
+        assert!(tmp_dir.join("runtime/ssh/k.key").exists());
         assert!(!ws_dir.join("stray.txt").exists());
-        assert!(
-            !stats
-                .retained_files_hashes
-                .keys()
-                .any(|k| k.starts_with(".taskflow/runtime"))
-        );
+        assert_eq!(stats.purged_paths, vec!["stray.txt"]);
         assert!(
             stats
                 .retained_files_hashes
                 .contains_key("drafts/DRF-1/attachments/shot.png")
         );
+        assert!(stats.retained_files_hashes.contains_key("docs/arch.txt"));
+        assert!(stats.retained_files_hashes.contains_key("README.md"));
 
         let tmp_stats = svc
             .inspect_workspace_tmp_stats("WS-SAN-DRAFTS", None)
@@ -6495,8 +6860,8 @@ mod tests {
         assert_eq!(cleaned.removed_dirs, 1);
         assert_eq!(cleaned.freed_bytes, 10);
         assert_eq!(cleaned.remaining_bytes, 0);
-        // Cleaning tmp/ must NOT touch .taskflow/runtime!
-        assert!(ws_dir.join(".taskflow/runtime/resources.json").exists());
+        // Cleaning tmp must NOT touch isolated runtime/!
+        assert!(tmp_dir.join("runtime/resources.json").exists());
     }
 
     #[tokio::test]
@@ -6889,8 +7254,8 @@ mod tests {
             workspace_root: tmp.path().to_string_lossy().to_string(),
             ..Default::default()
         });
-        let ws_dir = svc.workspace_dir("WS-ATT-SAFE", None);
-        std::fs::create_dir_all(ws_dir.join("tmp")).unwrap();
+        let tmp_dir = svc.workspace_tmp_dir("WS-ATT-SAFE");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
 
         // 1) Partial invalid payload (2nd file has bad base64) must fail BEFORE creating any upload directory.
         let err = svc
@@ -6913,7 +7278,7 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("invalid base64"));
         assert!(
-            !ws_dir.join("tmp/chat-attachments").exists(),
+            !tmp_dir.join("chat-attachments").exists(),
             "failed upload must not leave orphan chat-attachments directories"
         );
 
@@ -6922,7 +7287,7 @@ mod tests {
         {
             let outside = tmp.path().join("outside-target");
             std::fs::create_dir_all(&outside).unwrap();
-            std::os::unix::fs::symlink(&outside, ws_dir.join("tmp/chat-attachments")).unwrap();
+            std::os::unix::fs::symlink(&outside, tmp_dir.join("chat-attachments")).unwrap();
             let sym_err = svc
                 .save_chat_attachments(&AgentUploadChatAttachmentsRequest {
                     workspace_id: "WS-ATT-SAFE".into(),
@@ -7104,6 +7469,8 @@ mod tests {
                 expected_data_sha: None,
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                orchestrator_api_url: None,
+                orchestrator_token: None,
             },
             scoped_git_token: None,
             resolved_resources: None,
@@ -7473,6 +7840,215 @@ mod tests {
                 .await
                 .is_err(),
             "MERGE_HEAD must be cleared after commit"
+        );
+    }
+
+    #[test]
+    fn sanitizer_retains_docs_and_markdown_under_context_only_while_purging_clutter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws-doc-retain");
+        std::fs::create_dir_all(ws.join("docs/architecture")).unwrap();
+        std::fs::create_dir_all(ws.join("subsessions/SUB-1")).unwrap();
+        std::fs::create_dir_all(ws.join("drafts/DRF-1")).unwrap();
+        std::fs::create_dir_all(ws.join("artifacts/dist")).unwrap();
+        std::fs::create_dir_all(ws.join("random_dir")).unwrap();
+
+        std::fs::write(ws.join("README.md"), "# README\n").unwrap();
+        std::fs::write(ws.join("RELEASE_NOTES.MD"), "# Release\n").unwrap();
+        std::fs::write(ws.join("docs/architecture/spec.txt"), "spec").unwrap();
+        std::fs::write(ws.join("subsessions/SUB-1/BRIEF.md"), "brief").unwrap();
+        std::fs::write(ws.join("drafts/DRF-1/DRAFT.md"), "draft").unwrap();
+        std::fs::write(ws.join("artifacts/dist/build.json"), "{}").unwrap();
+        std::fs::write(ws.join("random_dir/debug.log"), "clutter").unwrap();
+        std::fs::write(ws.join("scratch.tmp"), "clutter").unwrap();
+
+        let stats =
+            WorkspaceSanitizer::enforce(&ws, &WorkspaceRetentionPolicy::ContextOnly).unwrap();
+        assert!(ws.join("README.md").exists());
+        assert!(ws.join("RELEASE_NOTES.MD").exists());
+        assert!(ws.join("docs/architecture/spec.txt").exists());
+        assert!(ws.join("subsessions/SUB-1/BRIEF.md").exists());
+        assert!(ws.join("drafts/DRF-1/DRAFT.md").exists());
+        assert!(ws.join("artifacts/dist/build.json").exists());
+        assert!(!ws.join("random_dir/debug.log").exists());
+        assert!(!ws.join("scratch.tmp").exists());
+        assert_eq!(stats.purged_ephemeral_count, 2);
+        assert!(
+            stats
+                .purged_paths
+                .contains(&"random_dir/debug.log".to_string())
+        );
+        assert!(stats.purged_paths.contains(&"scratch.tmp".to_string()));
+    }
+
+    #[tokio::test]
+    async fn task_complete_auto_archives_data_repo_and_warns_on_temp_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("remote.git");
+        let seed = tmp.path().join("seed");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&seed).unwrap();
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().join("wsroot").to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        svc.run_git(&bare, &[], &["init", "--bare", "-b", "main"])
+            .await
+            .unwrap();
+        svc.run_git(&seed, &[], &["init", "-b", "main"])
+            .await
+            .unwrap();
+        svc.configure_git_repo_identity(&seed).await.unwrap();
+        let bare_str = bare.to_string_lossy().to_string();
+        svc.run_git(&seed, &[], &["remote", "add", "origin", &bare_str])
+            .await
+            .unwrap();
+        std::fs::write(seed.join("lib.rs"), "pub fn base() {}\n").unwrap();
+        svc.run_git(&seed, &[], &["add", "-A"]).await.unwrap();
+        svc.run_git(&seed, &[], &["commit", "-m", "init"])
+            .await
+            .unwrap();
+        svc.run_git(&seed, &[], &["push", "-u", "origin", "main"])
+            .await
+            .unwrap();
+
+        let pds = ProcessDataStoreConfig {
+            enabled: true,
+            git_repo_url: bare_str.clone(),
+            base_ref: "main".into(),
+            work_branch: None,
+            sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+            ..Default::default()
+        };
+        let out = svc
+            .checkout_data_repo("WS-ARCH", None, &pds, None, None, &[])
+            .await
+            .unwrap();
+        let data_dir = out.active_data_dir;
+
+        // 1) Task completion on mainline branch auto-commits and pushes to origin/main.
+        std::fs::write(data_dir.join("feature.rs"), "pub fn f() -> u8 { 1 }\n").unwrap();
+        let res = svc
+            .archive_data_repo_on_task_complete(
+                "WS-ARCH",
+                None,
+                &pds,
+                "taskflow(WS-ARCH): archive task 1",
+            )
+            .await
+            .unwrap();
+        assert!(res.auto_committed);
+        assert!(res.pushed);
+        assert!(res.warning.is_none());
+        assert_eq!(res.anchor.data_repo_branch, "main");
+
+        svc.run_git(&seed, &[], &["pull", "--ff-only", "origin", "main"])
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(seed.join("feature.rs")).unwrap(),
+            "pub fn f() -> u8 { 1 }\n"
+        );
+
+        // 2) Switching to a temporary branch produces a non-fatal warning rather than mutating remote.
+        svc.run_git(&data_dir, &[], &["checkout", "-b", "temp-debug"])
+            .await
+            .unwrap();
+        std::fs::write(data_dir.join("debug.txt"), "wip\n").unwrap();
+        let warn_res = svc
+            .archive_data_repo_on_task_complete(
+                "WS-ARCH",
+                None,
+                &pds,
+                "taskflow(WS-ARCH): archive task 2",
+            )
+            .await
+            .unwrap();
+        assert!(!warn_res.pushed);
+        assert!(warn_res.warning.is_some());
+    }
+
+    #[tokio::test]
+    async fn checkout_data_repo_cleans_merged_legacy_taskflow_branch_and_preserves_unmerged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("remote.git");
+        let seed = tmp.path().join("seed");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&seed).unwrap();
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().join("wsroot").to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        svc.run_git(&bare, &[], &["init", "--bare", "-b", "main"])
+            .await
+            .unwrap();
+        svc.run_git(&seed, &[], &["init", "-b", "main"])
+            .await
+            .unwrap();
+        svc.configure_git_repo_identity(&seed).await.unwrap();
+        let bare_str = bare.to_string_lossy().to_string();
+        svc.run_git(&seed, &[], &["remote", "add", "origin", &bare_str])
+            .await
+            .unwrap();
+        std::fs::write(seed.join("app.txt"), "v1\n").unwrap();
+        svc.run_git(&seed, &[], &["add", "-A"]).await.unwrap();
+        svc.run_git(&seed, &[], &["commit", "-m", "v1"])
+            .await
+            .unwrap();
+        svc.run_git(&seed, &[], &["push", "-u", "origin", "main"])
+            .await
+            .unwrap();
+
+        let data_dir = svc.workspace_root().join(".workdata").join("WS-LEGACY-BR");
+        std::fs::create_dir_all(data_dir.parent().unwrap()).unwrap();
+        svc.run_git(
+            data_dir.parent().unwrap(),
+            &[],
+            &["clone", &bare_str, data_dir.to_string_lossy().as_ref()],
+        )
+        .await
+        .unwrap();
+        svc.configure_git_repo_identity(&data_dir).await.unwrap();
+
+        // Create both an already-merged taskflow/* branch and an unmerged taskflow/* branch.
+        svc.run_git(&data_dir, &[], &["branch", "taskflow/WS-LEGACY-BR"])
+            .await
+            .unwrap();
+        svc.run_git(&data_dir, &[], &["checkout", "-b", "taskflow/unmerged-wip"])
+            .await
+            .unwrap();
+        std::fs::write(data_dir.join("wip.txt"), "unmerged\n").unwrap();
+        svc.run_git(&data_dir, &[], &["add", "-A"]).await.unwrap();
+        svc.run_git(&data_dir, &[], &["commit", "-m", "wip"])
+            .await
+            .unwrap();
+
+        let pds = ProcessDataStoreConfig {
+            enabled: true,
+            git_repo_url: bare_str,
+            base_ref: "main".into(),
+            work_branch: None,
+            sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+            ..Default::default()
+        };
+        let out = svc
+            .checkout_data_repo("WS-LEGACY-BR", None, &pds, None, None, &[])
+            .await
+            .unwrap();
+        assert_eq!(out.data_repo_branch, "main");
+        let branches = svc
+            .run_git(&data_dir, &[], &["branch", "--list", "taskflow/*"])
+            .await
+            .unwrap();
+        assert!(
+            !branches.contains("taskflow/WS-LEGACY-BR"),
+            "merged legacy taskflow branch must be cleaned up"
+        );
+        assert!(
+            branches.contains("taskflow/unmerged-wip"),
+            "unmerged taskflow branch must never be force-deleted"
         );
     }
 }

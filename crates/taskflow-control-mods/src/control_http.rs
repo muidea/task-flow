@@ -42,13 +42,15 @@ use taskflow_proto::{
     ApiErrorBody, AuthoritativeWorkspaceState, BatchNodeUpdateRequest, BatchNodeUpdateResponse,
     BatchWorkspaceFilesRequest, CleanWorkspaceTmpResponse, ClusterAgentProfileView,
     ClusterAgentProfilesResponse, CommitReason, CommitWorkspaceStateRequest, ContextInspectorQuery,
-    ContextInspectorResponse, CreateCredentialRequest, CreateNodeRequest,
-    CreateSharedResourceRequest, CreateTaskItemRequest, CreateWorkTaskRequest,
-    CreateWorkspaceRequest, CredentialListQuery, CredentialReferencesResponse, CredentialSummary,
-    DataRepoStatusSummary, DeleteSharedResourceResponse, DeleteWorkspaceFileQuery,
-    DispatchWorkspaceFilesRequest, ExecuteWorkspaceItemRequest, GcWorkspaceRequest,
-    GitRemoteSyncState, GitRepoScope, GitRepoSource, GitStatusSource, HostedWorkspaceSnapshot,
-    HostingMode, MigrateWorkspaceRequest, MigrationMode, MigrationOrder, MkdirWorkspaceFileRequest,
+    ContextInspectorResponse, CreateCredentialRequest, CreateManagedSubsessionRequest,
+    CreateManagedSubsessionResponse, CreateNodeRequest, CreateSharedResourceRequest,
+    CreateTaskItemRequest, CreateWorkTaskRequest, CreateWorkspaceRequest, CredentialListQuery,
+    CredentialReferencesResponse, CredentialSummary, DataRepoStatusSummary,
+    DeleteSharedResourceResponse, DeleteWorkspaceFileQuery, DispatchWorkspaceFilesRequest,
+    ExecuteWorkspaceItemRequest, GcWorkspaceRequest, GitRemoteSyncState, GitRepoScope,
+    GitRepoSource, GitStatusSource, HostedWorkspaceSnapshot, HostingMode,
+    ListManagedSubsessionsResponse, ManagedSubsessionReviewDecision, ManagedSubsessionStatus,
+    MigrateWorkspaceRequest, MigrationMode, MigrationOrder, MkdirWorkspaceFileRequest,
     NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest, NodeHeartbeatResponse,
     PatchCredentialRequest, PatchNodeRequest, PatchSharedResourceRequest, PatchTaskItemRequest,
     PatchWorkTaskRequest, PatchWorkspaceRequest, PreviewWorkspaceResourcesRequest,
@@ -56,26 +58,27 @@ use taskflow_proto::{
     PutWorkspaceFileContentRequest, PutWorkspaceResourcesRequest,
     ReclaimWorkspaceSubsessionsRequest, ReclaimWorkspaceSubsessionsResponse,
     RefreshDataRepoRequest, RefreshDataRepoResponse, ReleaseManifest, RenameWorkspaceFileRequest,
-    RepoGitStatus, ReportWorkspaceStatusRequest, RotateCredentialRequest, RotateCredentialResponse,
+    RepoGitStatus, ReportWorkspaceStatusRequest, ReviewManagedSubsessionRequest,
+    ReviewManagedSubsessionResponse, RotateCredentialRequest, RotateCredentialResponse,
     RuntimeSnapshotQuery, SessionUpdateRecord, SharedResource, SharedResourceListQuery,
     SharedResourceMutationResponse, SharedResourceReferencesResponse, StreamTicketResponse,
     SubmitProposalsRequest, SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse,
     SyncDataRepoConfigRequest, SyncDataRepoConfigResponse, SyncWorkspaceFilesRequest,
     SyncWorkspaceFilesResponse, SyncWorkspaceResourcesApiRequest, TaskFlowError, TaskItem,
-    TaskItemAction, TaskItemActionRequest, TaskItemStatus, TriggerControlUpdateRequest,
-    TriggerNodeUpdateRequest, TurnAttachmentRef, UpdateCheckRequest, UpdateJob, UpdateRole,
-    UpdateStatusResponse, UploadChatAttachmentsResponse, UpsertWorkspaceContextFilesRequest,
-    WorkTask, WorkerNodeView, Workspace, WorkspaceAction, WorkspaceActionRequest,
-    WorkspaceContextFile, WorkspaceDetailResponse, WorkspaceFileConflictResponse,
-    WorkspaceFileContentQuery, WorkspaceFileContentResponse, WorkspaceFileDownloadQuery,
-    WorkspaceFileEntry, WorkspaceFileMutationResponse, WorkspaceFileScope,
-    WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
+    TaskItemAction, TaskItemActionRequest, TaskItemStatus, TaskPriority,
+    TriggerControlUpdateRequest, TriggerNodeUpdateRequest, TurnAttachmentRef, UpdateCheckRequest,
+    UpdateJob, UpdateRole, UpdateStatusResponse, UploadChatAttachmentsResponse,
+    UpsertWorkspaceContextFilesRequest, WorkTask, WorkerNodeView, Workspace, WorkspaceAction,
+    WorkspaceActionRequest, WorkspaceContextFile, WorkspaceDetailResponse,
+    WorkspaceFileConflictResponse, WorkspaceFileContentQuery, WorkspaceFileContentResponse,
+    WorkspaceFileDownloadQuery, WorkspaceFileEntry, WorkspaceFileMutationResponse,
+    WorkspaceFileScope, WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
     WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceFileZone, WorkspaceGitStatusQuery,
     WorkspaceGitStatusResponse, WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload,
     WorkspaceListQuery, WorkspaceRecoveryContextResponse, WorkspaceResourcesView,
     WorkspaceSessionHistoryResponse, WorkspaceStatus, WorkspaceTmpStatsResponse,
     build_content_disposition_attachment, classify_workspace_file_zone,
-    decode_bounded_utf8_preview, detect_is_binary, guess_mime_type, is_ephemeral_draft_session_key,
+    decode_bounded_utf8_preview, detect_is_binary, guess_mime_type, is_ephemeral_subsession_key,
     normalize_and_validate_dir_path, normalize_and_validate_workspace_file_path,
     resolve_preview_mode_and_limit, sanitize_git_url_for_display, sanitize_session_key,
     topics::{
@@ -633,6 +636,10 @@ fn build_router(state: HttpState) -> Router {
             post(post_refresh_workspace_data_repo),
         )
         .route(
+            "/api/v1/workspaces/{ws_id}/data-repo/normalize-branch",
+            post(post_normalize_workspace_data_repo_branch),
+        )
+        .route(
             "/api/v1/workspaces/{ws_id}/tmp/stats",
             get(get_workspace_tmp_stats),
         )
@@ -676,6 +683,14 @@ fn build_router(state: HttpState) -> Router {
         .route(
             "/api/v1/workspaces/{ws_id}/turns",
             post(post_submit_workspace_turn),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/subsessions",
+            get(list_managed_subsessions).post(create_managed_subsession),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/subsessions/{sub_id}/review",
+            post(review_managed_subsession),
         )
         .route(
             "/api/v1/workspaces/{ws_id}/subsessions/reclaim",
@@ -840,6 +855,43 @@ pub(crate) fn check_admin_auth(s: &HttpState, headers: &HeaderMap) -> Result<(),
         );
     }
     Ok(())
+}
+
+pub(crate) fn check_admin_or_orchestrator_auth(
+    s: &HttpState,
+    headers: &HeaderMap,
+    workspace_id: &str,
+) -> Result<(), AppHttpError> {
+    if check_admin_auth(s, headers).is_ok() {
+        return Ok(());
+    }
+    let header_tok = headers
+        .get("X-TaskFlow-Orchestrator-Token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let bearer_tok = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| {
+            let trimmed = raw.trim();
+            trimmed
+                .strip_prefix("Bearer ")
+                .or_else(|| trimmed.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    if let Ok(lease) = s.repo_handle.acquire() {
+        for cand in [header_tok, bearer_tok].into_iter().flatten() {
+            if lease.verify_orchestrator_token(workspace_id, cand) {
+                return Ok(());
+            }
+        }
+    }
+    Err(TaskFlowError::Unauthorized(
+        "invalid or missing admin Bearer token or workspace orchestrator token".into(),
+    )
+    .into())
 }
 
 fn check_cluster_auth(s: &HttpState, headers: &HeaderMap) -> Result<(), AppHttpError> {
@@ -2227,6 +2279,7 @@ fn scope_query_str(scope: WorkspaceFileScope) -> &'static str {
     match scope {
         WorkspaceFileScope::Workspace => "workspace",
         WorkspaceFileScope::Data => "data",
+        WorkspaceFileScope::Tmp => "tmp",
     }
 }
 
@@ -2650,6 +2703,79 @@ async fn get_workspace_files_tree(
         )));
     }
 
+    if q.scope == WorkspaceFileScope::Tmp {
+        let unavailable_tmp = |notice: String| WorkspaceFileTreeResponse {
+            workspace_id: ws.workspace_id.clone(),
+            work_dir: ws.work_dir.clone(),
+            scope: WorkspaceFileScope::Tmp,
+            dir: clean_dir.clone(),
+            source: WorkspaceFileSource::Unavailable,
+            can_live: false,
+            node_id: ws.assigned_node_id.clone(),
+            epoch: ws.current_epoch,
+            commit_sha: None,
+            root_display_path: String::new(),
+            notice: Some(notice),
+            entries: Vec::new(),
+            truncated: false,
+            total_in_dir: Some(0),
+            has_more: false,
+            next_offset: None,
+            data_repo_summary: None,
+        };
+        if !can_live || matches!(mode, FileProxyMode::GitOnly) {
+            return Ok(Json(unavailable_tmp(
+                "承载节点离线或未绑定，临时目录仅在工作区在线时实时可读。".to_string(),
+            )));
+        }
+        if let Some(ref n) = node {
+            let url_path = format!("/agent/v1/workspaces/{}/files/tree", ws.workspace_id);
+            let mut query = vec![
+                ("scope", "tmp".to_string()),
+                ("dir", clean_dir.clone()),
+                ("recursive", "false".to_string()),
+                ("include_hidden", q.include_hidden.to_string()),
+                ("work_dir", ws.work_dir.clone()),
+                ("limit", q.limit.unwrap_or(200).to_string()),
+                ("offset", q.offset.unwrap_or(0).to_string()),
+            ];
+            if let Some(hi) = q.hide_ignored {
+                query.push(("hide_ignored", hi.to_string()));
+            }
+            match fetch_agent_json_with_fallback::<WorkspaceFileTreeResponse>(
+                &s,
+                &n.node.endpoint,
+                &url_path,
+                &query,
+                true,
+            )
+            .await
+            {
+                AgentFetchOutcome::Ok(mut live) => {
+                    live.work_dir = ws.work_dir.clone();
+                    live.scope = WorkspaceFileScope::Tmp;
+                    live.can_live = true;
+                    live.node_id = ws.assigned_node_id.clone();
+                    live.epoch = ws.current_epoch;
+                    live.notice = Some(format!(
+                        "只读模式 · 节点 {} 实时读取隔离临时目录（不纳入 Git 同步与跨节点迁移）。",
+                        n.node.node_id
+                    ));
+                    return Ok(Json(live));
+                }
+                AgentFetchOutcome::Fallback(reason) => {
+                    return Ok(Json(unavailable_tmp(format!(
+                        "隔离临时目录暂不可访问（{reason}）。"
+                    ))));
+                }
+                AgentFetchOutcome::Fatal(err) => return Err(err),
+            }
+        }
+        return Ok(Json(unavailable_tmp(
+            "承载节点不可用，隔离临时目录暂不可浏览。".to_string(),
+        )));
+    }
+
     let mut fallback_reason = None;
     if !matches!(mode, FileProxyMode::GitOnly) {
         if !can_live {
@@ -2694,7 +2820,7 @@ async fn get_workspace_files_tree(
                     live.epoch = ws.current_epoch;
                     live.commit_sha = ws.head_commit_sha.clone();
                     live.notice = Some(format!(
-                        "已连接在线节点 {}：实时读取工作目录磁盘（包含未提交变更及本机 tmp/ 临时文件）。",
+                        "已连接在线节点 {}：实时读取工作目录磁盘（包含未提交变更；临时文件请切换至「临时目录」查看）。",
                         n.node.node_id
                     ));
                     return Ok(Json(live));
@@ -2810,6 +2936,13 @@ async fn get_workspace_files_search(
             )
             .into());
         }
+    } else if q.scope == WorkspaceFileScope::Tmp {
+        if !can_live || matches!(mode, FileProxyMode::GitOnly) {
+            return Err(TaskFlowError::Conflict(
+                "workspace is not bound to an online healthy node for searching tmp dir".into(),
+            )
+            .into());
+        }
     } else if !can_live && matches!(mode, FileProxyMode::LiveOnly) {
         return Err(TaskFlowError::Conflict(
             "workspace is not bound to an online healthy non-migrating node".into(),
@@ -2878,7 +3011,7 @@ fn reject_blocked_workspace_runtime_path(
     scope: WorkspaceFileScope,
     rel_path: &str,
 ) -> Result<(), AppHttpError> {
-    if scope != WorkspaceFileScope::Workspace {
+    if scope == WorkspaceFileScope::Data {
         return Ok(());
     }
     let clean = rel_path
@@ -2893,7 +3026,12 @@ fn reject_blocked_workspace_runtime_path(
         )
         .into());
     }
-    for base in [".taskflow/runtime", "tmp/.taskflow-runtime"] {
+    let bases: &[&str] = if scope == WorkspaceFileScope::Tmp {
+        &["runtime", ".taskflow/runtime", "tmp/.taskflow-runtime"]
+    } else {
+        &[".taskflow/runtime", "tmp/.taskflow-runtime"]
+    };
+    for base in bases {
         let staging = format!("{base}.staging");
         let old = format!("{base}.old");
         if clean == staging
@@ -2913,7 +3051,7 @@ fn reject_blocked_workspace_runtime_path(
                 )
                 .into());
             }
-        } else if clean == base || clean == format!("{base}/ssh") {
+        } else if clean == *base || clean == format!("{base}/ssh") {
             return Err(TaskFlowError::InvalidRequest(
                 "path is a runtime directory, not a regular file".into(),
             )
@@ -2949,6 +3087,13 @@ async fn get_workspace_file_content(
             )
             .into());
         }
+    } else if q.scope == WorkspaceFileScope::Tmp
+        && (!can_live || matches!(mode, FileProxyMode::GitOnly))
+    {
+        return Err(TaskFlowError::Conflict(
+            "workspace tmp directory is only readable live when workspace node is online".into(),
+        )
+        .into());
     }
 
     if !matches!(mode, FileProxyMode::GitOnly) {
@@ -3018,6 +3163,14 @@ async fn get_workspace_file_download(
             )
             .into());
         }
+    } else if q.scope == WorkspaceFileScope::Tmp
+        && (!can_live || matches!(mode, FileProxyMode::GitOnly))
+    {
+        return Err(TaskFlowError::Conflict(
+            "workspace tmp directory is only downloadable live when workspace node is online"
+                .into(),
+        )
+        .into());
     }
 
     if !matches!(mode, FileProxyMode::GitOnly) {
@@ -3090,7 +3243,9 @@ async fn get_workspace_file_download(
                     }
                 }
                 Err(e) => {
-                    if q.scope == WorkspaceFileScope::Data || !matches!(mode, FileProxyMode::Auto) {
+                    if q.scope != WorkspaceFileScope::Workspace
+                        || !matches!(mode, FileProxyMode::Auto)
+                    {
                         return Err(TaskFlowError::Internal(format!(
                             "agent download request failed: {e}"
                         ))
@@ -4020,7 +4175,7 @@ async fn post_workspace_input(
         WorkspaceInputPayload::CloseSession {
             session_key, purge, ..
         } => {
-            if *purge && !is_ephemeral_draft_session_key(&sanitize_session_key(session_key)) {
+            if *purge && !is_ephemeral_subsession_key(&sanitize_session_key(session_key)) {
                 return Err(TaskFlowError::InvalidRequest(format!(
                     "refusing to purge non-ephemeral session '{}'",
                     sanitize_session_key(session_key)
@@ -4063,7 +4218,7 @@ async fn post_workspace_input(
             let _ = lease
                 .complete_session_idle_items_for_session(&ws_id, sk)
                 .await;
-            if purge && is_ephemeral_draft_session_key(&sanitize_session_key(sk)) {
+            if purge && is_ephemeral_subsession_key(&sanitize_session_key(sk)) {
                 let _ = lease
                     .mark_draft_subsession_destroyed_by_session_key(&ws_id, sk)
                     .await;
@@ -4140,6 +4295,675 @@ async fn post_submit_workspace_turn(
 ) -> Result<Json<SubmitWorkspaceTurnResponse>, AppHttpError> {
     check_admin_auth(&s, &headers)?;
     submit_workspace_turn_inner(&s, ws_id, req).await.map(Json)
+}
+
+async fn list_managed_subsessions(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+) -> Result<Json<ListManagedSubsessionsResponse>, AppHttpError> {
+    check_admin_or_orchestrator_auth(&s, &headers, &ws_id)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let _ = lease.get_workspace(&ws_id).await?;
+    let subsessions = lease.list_workspace_managed_subsessions(&ws_id).await?;
+    Ok(Json(ListManagedSubsessionsResponse { subsessions }))
+}
+
+fn build_managed_subsession_brief_markdown(
+    subsession_id: &str,
+    session_key: &str,
+    title: &str,
+    goal: &str,
+    context_brief: &str,
+    context_files: &[String],
+    prompt: &str,
+) -> String {
+    let mut out = format!(
+        "# 受控子会话任务简报：{title}\n\n\
+         - 子会话 ID：`{subsession_id}`\n\
+         - 会话通道：`{session_key}`\n\
+         - 父会话：`main`\n\
+         - 目标：{goal}\n\n"
+    );
+    if !context_brief.trim().is_empty() {
+        out.push_str(&format!(
+            "## 背景与前置上下文\n\n{}\n\n",
+            context_brief.trim()
+        ));
+    }
+    if !context_files.is_empty() {
+        out.push_str("## 关联参考文件\n\n");
+        for f in context_files {
+            if !f.trim().is_empty() {
+                out.push_str(&format!("- `{}`\n", f.trim()));
+            }
+        }
+        out.push('\n');
+    }
+    out.push_str(&format!("## 执行指令\n\n{}\n", prompt.trim()));
+    out
+}
+
+async fn create_managed_subsession(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Json(req): Json<CreateManagedSubsessionRequest>,
+) -> Result<(StatusCode, Json<CreateManagedSubsessionResponse>), AppHttpError> {
+    check_admin_or_orchestrator_auth(&s, &headers, &ws_id)?;
+    let title = req.title.trim().to_string();
+    let goal = req.goal.trim().to_string();
+    let prompt_body = req.prompt.trim().to_string();
+    if title.is_empty() || goal.is_empty() || prompt_body.is_empty() {
+        return Err(TaskFlowError::InvalidRequest(
+            "title, goal, and prompt are required for controlled subsession creation".into(),
+        )
+        .into());
+    }
+
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let ws = lease.get_workspace(&ws_id).await?;
+    if matches!(
+        ws.status,
+        WorkspaceStatus::Migrating | WorkspaceStatus::Paused
+    ) {
+        return Err(TaskFlowError::Conflict(format!(
+            "workspace '{}' is {} and cannot create a controlled subsession",
+            ws.workspace_id,
+            ws.status.as_str()
+        ))
+        .into());
+    }
+
+    let subsession_id = format!(
+        "SUB-{}",
+        uuid::Uuid::new_v4().simple().to_string()[..8].to_uppercase()
+    );
+    let session_key = format!("sub-{}", subsession_id[4..].to_ascii_lowercase());
+    let brief_path = format!("subsessions/{subsession_id}/BRIEF.md");
+    let context_brief = req
+        .context_brief
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let brief_md = build_managed_subsession_brief_markdown(
+        &subsession_id,
+        &session_key,
+        &title,
+        &goal,
+        &context_brief,
+        &req.context_files,
+        &prompt_body,
+    );
+
+    if matches!(ws.git_source, GitRepoSource::BuiltinManaged { .. }) {
+        let _ = commit_and_maybe_dispatch_workspace_files(
+            &s,
+            &ws.workspace_id,
+            vec![WorkspaceFileOp::UpsertBytes {
+                path: brief_path.clone(),
+                content: brief_md.into_bytes(),
+            }],
+            None,
+            &format!("chore(taskflow): create controlled subsession {subsession_id} brief"),
+            true,
+        )
+        .await?;
+    }
+
+    let ws_items = lease.list_workspace_items(&ws_id).await.unwrap_or_default();
+    let agent_profile = req
+        .agent_profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            ws_items.iter().find_map(|it| {
+                let cfg = it.acp_driver_config()?;
+                if cfg.session_key.as_deref().unwrap_or("main") == "main" {
+                    Some(cfg.agent_profile)
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or_else(|| "agy".to_string());
+
+    let task = lease
+        .create_work_task(
+            &ws_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: None,
+                name: format!("[子会话 {subsession_id}] {title}"),
+                goal_description: goal.clone(),
+                priority: TaskPriority::P2,
+                task_params: serde_json::json!({
+                    "controlled_subsession_id": subsession_id,
+                    "parent_session_key": "main",
+                    "session_key": session_key,
+                    "brief_path": brief_path,
+                }),
+            },
+        )
+        .await?;
+
+    let mut sub_prompt = format!(
+        "[TaskFlow 受控隔离子会话 {subsession_id}]\n\
+         - 任务目标：{goal}\n\
+         - 上下文说明文件：`{brief_path}`"
+    );
+    if !context_brief.is_empty() {
+        sub_prompt.push_str(&format!("\n- 前置上下文：\n{context_brief}"));
+    }
+    if !req.context_files.is_empty() {
+        sub_prompt.push_str(&format!("\n- 参考文件：{}", req.context_files.join(", ")));
+    }
+    sub_prompt.push_str(&format!("\n\n[具体执行指令]\n{prompt_body}"));
+
+    let trigger_now = req.trigger_immediately.unwrap_or(true);
+    let mut driver_cfg = serde_json::json!({
+        "agent_profile": agent_profile,
+        "session_key": session_key,
+        "session_mode": "SINGLE_TURN",
+        "permission_mode": req.permission_mode.unwrap_or(AcpPermissionMode::AutoInWorkspace),
+        "prompt": sub_prompt,
+    });
+    if let Some(map) = driver_cfg.as_object_mut() {
+        let chosen_model = req
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .or_else(|| ws.default_acp_model.clone());
+        if let Some(m) = chosen_model {
+            map.insert("model".into(), Value::String(m));
+        }
+        let chosen_tl = req
+            .thought_level
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .or_else(|| ws.default_acp_thought_level.clone());
+        if let Some(tl) = chosen_tl {
+            map.insert("thought_level".into(), Value::String(tl));
+        }
+        if !trigger_now {
+            map.insert("auto_dispatch".into(), Value::Bool(false));
+        }
+    }
+
+    let item = lease
+        .create_task_item(
+            &ws_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: None,
+                name: title.clone(),
+                depends_on: Vec::new(),
+                exec_type: "PROCESS".to_string(),
+                driver_mode: taskflow_proto::ExecutionDriverMode::AcpAgent,
+                driver_config: Some(driver_cfg),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await?;
+
+    let subsession = lease
+        .create_managed_subsession(taskflow_storage::CreateManagedSubsessionRecord {
+            subsession_id: subsession_id.clone(),
+            workspace_id: ws_id.clone(),
+            session_key: session_key.clone(),
+            parent_session_key: "main".to_string(),
+            title,
+            goal,
+            context_brief,
+            context_files: req.context_files,
+            task_id: task.task_id,
+            item_id: item.item_id.clone(),
+        })
+        .await?;
+
+    let dispatch_state = if !trigger_now {
+        "QUEUED_MANUAL".to_string()
+    } else if ws.status == WorkspaceStatus::Unbound {
+        let _ = s.external.publish(
+            WORKSPACE_SCHEDULABLE,
+            Destination::Broadcast,
+            WorkspaceSchedulableEvent {
+                workspace_id: ws_id.clone(),
+            },
+            MessageOptions::default(),
+            PublishPolicy::DropNewest,
+        );
+        "SCHEDULING".to_string()
+    } else {
+        let h = s
+            .external
+            .request::<_, Value>(
+                CONTROL_WORKSPACES_DISPATCH_NEXT,
+                Destination::Component(ComponentRef::module("state-ledger")),
+                WorkspaceDispatchNextMsg {
+                    workspace_id: ws_id.clone(),
+                    preferred_item_id: Some(item.item_id.clone()),
+                },
+                MessageOptions {
+                    lane_key: Some(format!("dispatch:{ws_id}")),
+                    ..Default::default()
+                },
+            )
+            .map_err(map_hub_err)?;
+        let reply = h.wait(Duration::from_secs(30)).await.map_err(map_hub_err)?;
+        let val = decode_reply::<Value>(reply)?;
+        if val.get("deferred").and_then(Value::as_bool) == Some(true) {
+            "QUEUED_AFTER_CURRENT_TURN".to_string()
+        } else if val.get("dispatched").and_then(Value::as_bool) == Some(true) {
+            "DISPATCHED".to_string()
+        } else {
+            "QUEUED".to_string()
+        }
+    };
+
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateManagedSubsessionResponse {
+            subsession,
+            brief_path,
+            dispatch_state,
+        }),
+    ))
+}
+
+async fn review_managed_subsession(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path((ws_id, sub_id)): Path<(String, String)>,
+    Json(req): Json<ReviewManagedSubsessionRequest>,
+) -> Result<Json<ReviewManagedSubsessionResponse>, AppHttpError> {
+    check_admin_or_orchestrator_auth(&s, &headers, &ws_id)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let ws = lease.get_workspace(&ws_id).await?;
+    let sub = lease.get_managed_subsession(&ws_id, &sub_id).await?;
+
+    if sub.status == ManagedSubsessionStatus::Destroyed {
+        return match req.decision {
+            ManagedSubsessionReviewDecision::Accept => Ok(Json(ReviewManagedSubsessionResponse {
+                subsession: sub,
+                next_item_id: None,
+                destroyed: true,
+            })),
+            ManagedSubsessionReviewDecision::Rework => Err(TaskFlowError::Conflict(format!(
+                "controlled subsession '{sub_id}' is already DESTROYED"
+            ))
+            .into()),
+        };
+    }
+    if sub.status == ManagedSubsessionStatus::Accepted
+        && req.decision == ManagedSubsessionReviewDecision::Rework
+    {
+        return Err(TaskFlowError::Conflict(format!(
+            "controlled subsession '{sub_id}' is already ACCEPTED and cannot be reworked"
+        ))
+        .into());
+    }
+
+    let note = req
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+
+    match req.decision {
+        ManagedSubsessionReviewDecision::Accept => {
+            if matches!(ws.git_source, GitRepoSource::BuiltinManaged { .. }) {
+                let review_path = format!("subsessions/{sub_id}/REVIEW.md");
+                let review_md = format!(
+                    "# 受控子会话验收记录：{}\n\n\
+                     - 子会话 ID：`{}`\n\
+                     - 会话通道：`{}`\n\
+                     - 验收结论：`ACCEPT`\n\
+                     - 返工次数：{}\n\
+                     - 验收备注：{}\n\
+                     - 时间：{}\n",
+                    sub.title,
+                    sub.subsession_id,
+                    sub.session_key,
+                    sub.rework_count,
+                    note.as_deref().unwrap_or("验收通过"),
+                    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ"),
+                );
+                let _ = commit_and_maybe_dispatch_workspace_files(
+                    &s,
+                    &ws_id,
+                    vec![WorkspaceFileOp::UpsertBytes {
+                        path: review_path,
+                        content: review_md.into_bytes(),
+                    }],
+                    None,
+                    &format!("chore(taskflow): record subsession {sub_id} acceptance"),
+                    true,
+                )
+                .await;
+            }
+            if let Ok(prev_it) = lease.get_task_item(&sub.item_id).await
+                && prev_it.status == TaskItemStatus::Failed
+            {
+                let _ = lease
+                    .apply_task_item_action(
+                        &prev_it.item_id,
+                        TaskItemAction::Skip,
+                        Some("accepted and closed by main session"),
+                    )
+                    .await;
+            }
+            let _ = lease
+                .mark_managed_subsession_accepted(&ws_id, &sub_id, note.as_deref())
+                .await?;
+            let reclaim_rec = serde_json::json!({
+                "subsession_id": sub.subsession_id,
+                "title": sub.title,
+                "session_key": sub.session_key,
+                "decision": "ACCEPT",
+                "note": note,
+                "destroyed_reason": "main_accepted",
+            });
+            if let Err(err) = crate::subsession_lifecycle::destroy_ephemeral_draft_subsession(
+                &s.repo_handle,
+                Some(&s.git_handle),
+                &s.int_http,
+                &s.cluster_token,
+                &ws_id,
+                &sub.session_key,
+                None,
+                Some(reclaim_rec),
+                false,
+            )
+            .await
+            {
+                tracing::warn!(
+                    workspace_id = %ws_id,
+                    subsession_id = %sub_id,
+                    session_key = %sub.session_key,
+                    error = %err,
+                    "physical purge of accepted controlled subsession returned warning; marking DESTROYED"
+                );
+            }
+            let updated = lease
+                .mark_managed_subsession_destroyed(&ws_id, &sub_id)
+                .await?;
+            if let Ok(h) = s.external.request::<_, Value>(
+                CONTROL_WORKSPACES_DISPATCH_NEXT,
+                Destination::Component(ComponentRef::module("state-ledger")),
+                WorkspaceDispatchNextMsg {
+                    workspace_id: ws_id.clone(),
+                    preferred_item_id: None,
+                },
+                MessageOptions {
+                    lane_key: Some(format!("dispatch:{ws_id}")),
+                    ..Default::default()
+                },
+            ) {
+                tokio::spawn(async move {
+                    let _ = h.wait(Duration::from_secs(30)).await;
+                });
+            }
+            Ok(Json(ReviewManagedSubsessionResponse {
+                subsession: updated,
+                next_item_id: None,
+                destroyed: true,
+            }))
+        }
+        ManagedSubsessionReviewDecision::Rework => {
+            let instruction = req
+                .rework_instruction
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .or(note.as_deref())
+                .ok_or_else(|| {
+                    TaskFlowError::InvalidRequest(
+                        "rework_instruction or note is required when decision is REWORK".into(),
+                    )
+                })?
+                .to_string();
+
+            if let Some(patch) = req
+                .context_brief_patch
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                && matches!(ws.git_source, GitRepoSource::BuiltinManaged { .. })
+                && let Ok(gl) = s.git_handle.acquire()
+                && let Some(ref sha) = ws.head_commit_sha
+            {
+                let brief_path = format!("subsessions/{sub_id}/BRIEF.md");
+                if let Ok(Some(bytes)) = gl.read_file_at_commit(&ws_id, sha, &brief_path).await {
+                    let mut text = String::from_utf8_lossy(&bytes).to_string();
+                    text.push_str(&format!(
+                        "\n\n## 补充上下文（第 {} 次返工）\n\n{patch}\n",
+                        sub.rework_count + 1
+                    ));
+                    let _ = commit_and_maybe_dispatch_workspace_files(
+                        &s,
+                        &ws_id,
+                        vec![WorkspaceFileOp::UpsertBytes {
+                            path: brief_path,
+                            content: text.into_bytes(),
+                        }],
+                        None,
+                        &format!("chore(taskflow): append rework brief for {sub_id}"),
+                        true,
+                    )
+                    .await;
+                }
+            }
+
+            let prev_item = lease.get_task_item(&sub.item_id).await.ok();
+            if let Some(ref pi) = prev_item
+                && pi.status == TaskItemStatus::Failed
+            {
+                let _ = lease
+                    .apply_task_item_action(
+                        &pi.item_id,
+                        TaskItemAction::Skip,
+                        Some("superseded by main REWORK instruction"),
+                    )
+                    .await;
+            }
+
+            let prev_cfg = prev_item
+                .as_ref()
+                .and_then(|pi| pi.acp_driver_config())
+                .unwrap_or_default();
+            let rework_round = sub.rework_count + 1;
+            let rework_prompt = format!(
+                "[TaskFlow 受控子会话 {sub_id} · 第 {rework_round} 次返工指令]\n\
+                 - 原任务目标：{}\n\
+                 - 简报路径：`subsessions/{sub_id}/BRIEF.md`\n\
+                 - 主会话验收反馈：{}\n\n\
+                 [本轮修复与收口要求]\n{}\n",
+                sub.goal,
+                note.as_deref().unwrap_or("请按返工要求收口遗留项"),
+                instruction,
+            );
+            let mut driver_cfg = serde_json::json!({
+                "agent_profile": prev_cfg.agent_profile,
+                "session_key": sub.session_key,
+                "session_mode": "SINGLE_TURN",
+                "permission_mode": prev_cfg.permission_mode,
+                "prompt": rework_prompt,
+            });
+            if let Some(map) = driver_cfg.as_object_mut() {
+                if let Some(m) = prev_cfg.model.as_ref().or(ws.default_acp_model.as_ref()) {
+                    map.insert("model".into(), Value::String(m.clone()));
+                }
+                if let Some(tl) = prev_cfg
+                    .thought_level
+                    .as_ref()
+                    .or(ws.default_acp_thought_level.as_ref())
+                {
+                    map.insert("thought_level".into(), Value::String(tl.clone()));
+                }
+            }
+
+            let new_item = lease
+                .create_task_item(
+                    &ws_id,
+                    &sub.task_id,
+                    CreateTaskItemRequest {
+                        item_id: None,
+                        step_index: None,
+                        name: format!("{}（返工第 {} 轮）", sub.title, rework_round),
+                        depends_on: Vec::new(),
+                        exec_type: "PROCESS".to_string(),
+                        driver_mode: taskflow_proto::ExecutionDriverMode::AcpAgent,
+                        driver_config: Some(driver_cfg),
+                        exec_command: String::new(),
+                        quiesce_hook_cmd: None,
+                        env_overrides: Default::default(),
+                        resumable: true,
+                        cross_platform: true,
+                    },
+                )
+                .await?;
+
+            let updated = match lease
+                .record_managed_subsession_rework(
+                    &ws_id,
+                    &sub_id,
+                    &new_item.item_id,
+                    note.as_deref(),
+                    req.context_brief_patch.as_deref(),
+                )
+                .await
+            {
+                Ok(u) => u,
+                Err(err) => {
+                    let _ = lease.delete_task_item(&new_item.item_id).await;
+                    return Err(err.into());
+                }
+            };
+
+            if ws.status == WorkspaceStatus::Unbound {
+                let _ = s.external.publish(
+                    WORKSPACE_SCHEDULABLE,
+                    Destination::Broadcast,
+                    WorkspaceSchedulableEvent {
+                        workspace_id: ws_id.clone(),
+                    },
+                    MessageOptions::default(),
+                    PublishPolicy::DropNewest,
+                );
+            } else {
+                let h = s
+                    .external
+                    .request::<_, Value>(
+                        CONTROL_WORKSPACES_DISPATCH_NEXT,
+                        Destination::Component(ComponentRef::module("state-ledger")),
+                        WorkspaceDispatchNextMsg {
+                            workspace_id: ws_id.clone(),
+                            preferred_item_id: Some(new_item.item_id.clone()),
+                        },
+                        MessageOptions {
+                            lane_key: Some(format!("dispatch:{ws_id}")),
+                            ..Default::default()
+                        },
+                    )
+                    .map_err(map_hub_err)?;
+                tokio::spawn(async move {
+                    let _ = h.wait(Duration::from_secs(30)).await;
+                });
+            }
+
+            Ok(Json(ReviewManagedSubsessionResponse {
+                subsession: updated,
+                next_item_id: Some(new_item.item_id),
+                destroyed: false,
+            }))
+        }
+    }
+}
+
+async fn post_normalize_workspace_data_repo_branch(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+) -> Result<Json<Workspace>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let (mut updated, changed) = lease.normalize_legacy_data_repo_branch(&ws_id).await?;
+    if changed
+        && let Some(ref nid) = updated.assigned_node_id
+        && let Ok(node) = lease.get_node(nid).await
+        && node.node.admin_status != NodeAdminStatus::Offline
+        && node.node.health_status == NodeHealthStatus::Healthy
+    {
+        let resolved_pds = crate::resource_sync::resolve_workspace_pds_for_agent(
+            &lease,
+            updated.process_data_store.as_ref(),
+        )
+        .await;
+        let sync_req = SyncDataRepoConfigRequest {
+            workspace_id: updated.workspace_id.clone(),
+            epoch: updated.current_epoch,
+            instance_token: updated.instance_token.clone().unwrap_or_default(),
+            process_data_store: resolved_pds,
+        };
+        let url_path = format!(
+            "/agent/v1/workspaces/{}/data-repo/config",
+            updated.workspace_id
+        );
+        if let Ok(resp) = agent_files_post_with(
+            &s.int_http,
+            &s.cluster_token,
+            &node.node.endpoint,
+            &url_path,
+        )
+        .timeout(Duration::from_secs(5))
+        .json(&sync_req)
+        .send()
+        .await
+            && resp.status().is_success()
+            && let Ok(parsed) = resp.json::<SyncDataRepoConfigResponse>().await
+            && lease
+                .update_workspace_data_repo_state(
+                    &updated.workspace_id,
+                    None,
+                    parsed.data_repo_branch.as_deref(),
+                    parsed.data_repo_head_sha.as_deref(),
+                    parsed.data_repo_dirty_count,
+                    updated.data_disk_used_mb,
+                )
+                .await
+                .is_ok()
+            && let Ok(fresh) = lease.get_workspace(&updated.workspace_id).await
+        {
+            updated = fresh;
+        }
+    }
+    Ok(Json(updated))
 }
 
 async fn post_reclaim_workspace_subsessions(
@@ -4563,6 +5387,11 @@ pub(crate) async fn execute_prepared_workspace_turn(
             }
         }
 
+        let marked_running = lease
+            .mark_session_idle_item_running(&ws_id, &item.item_id)
+            .await
+            .unwrap_or(false);
+
         let idem =
             idempotency_key.unwrap_or_else(|| format!("turn-{}", uuid::Uuid::new_v4().simple()));
         let cmd = WorkspaceInputCommand {
@@ -4608,6 +5437,11 @@ pub(crate) async fn execute_prepared_workspace_turn(
             }
             Err(AppHttpError(TaskFlowError::Conflict(_)))
             | Err(AppHttpError(TaskFlowError::NotFound(_))) => {
+                if marked_running {
+                    let _ = lease
+                        .revert_running_item_to_session_idle(&ws_id, &item.item_id)
+                        .await;
+                }
                 fallback_execute_acp_turn(s, lease, ws, task, item).await?;
                 return Ok(SubmitWorkspaceTurnResponse {
                     workspace_id: ws_id,
@@ -4621,6 +5455,11 @@ pub(crate) async fn execute_prepared_workspace_turn(
             Err(AppHttpError(TaskFlowError::EpochFenced(ref msg)))
                 if msg.contains("no active") || msg.contains("not hosted") =>
             {
+                if marked_running {
+                    let _ = lease
+                        .revert_running_item_to_session_idle(&ws_id, &item.item_id)
+                        .await;
+                }
                 fallback_execute_acp_turn(s, lease, ws, task, item).await?;
                 return Ok(SubmitWorkspaceTurnResponse {
                     workspace_id: ws_id,
@@ -4631,7 +5470,14 @@ pub(crate) async fn execute_prepared_workspace_turn(
                     epoch: ws.current_epoch,
                 });
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                if marked_running {
+                    let _ = lease
+                        .revert_running_item_to_session_idle(&ws_id, &item.item_id)
+                        .await;
+                }
+                return Err(e);
+            }
         }
     }
 
@@ -4865,6 +5711,9 @@ async fn fallback_execute_acp_turn(
         TaskFlowError::Internal(format!("agent execute RPC {exec_url} failed: {e}"))
     })?;
     if resp.status().is_success() {
+        let _ = lease
+            .mark_item_dispatched_running(&ws.workspace_id, &updated_item.item_id, ws.current_epoch)
+            .await;
         return Ok(());
     }
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
@@ -5425,7 +6274,7 @@ async fn get_recovery_context(
     let head_commit_sha = ws.head_commit_sha.clone();
     let context_revision = ws.context_revision;
 
-    let (active_task, active_item, process_data_store, resolved_resources) = {
+    let (active_task, active_item, process_data_store, resolved_resources, orchestrator_token) = {
         let lease = s
             .repo_handle
             .acquire()
@@ -5465,7 +6314,15 @@ async fn get_recovery_context(
         } else {
             None
         };
-        (active_task, active_item, resolved_pds, resolved_res)
+        let orch_tok =
+            is_assigned_requester.then(|| lease.derive_orchestrator_token(&ws.workspace_id));
+        (
+            active_task,
+            active_item,
+            resolved_pds,
+            resolved_res,
+            orch_tok,
+        )
     };
 
     Ok(Json(WorkspaceRecoveryContextResponse {
@@ -5484,6 +6341,7 @@ async fn get_recovery_context(
         active_item,
         process_data_store,
         resolved_resources,
+        orchestrator_token,
     }))
 }
 

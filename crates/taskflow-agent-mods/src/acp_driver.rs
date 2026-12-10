@@ -259,15 +259,17 @@ impl AcpProcessClient {
                     cmd.env(key, val);
                 }
             }
-            for dir_key in [
-                "HOME",
-                "XDG_CONFIG_HOME",
-                "XDG_CACHE_HOME",
-                "TMPDIR",
-                "TEMP",
-                "TMP",
-            ] {
+            for dir_key in ["HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"] {
                 cmd.env(dir_key, workspace_dir);
+            }
+            let tmp_env_dir = env
+                .get("TASKFLOW_TMP_DIR")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| workspace_dir.to_path_buf());
+            for tmp_key in ["TMPDIR", "TEMP", "TMP"] {
+                cmd.env(tmp_key, &tmp_env_dir);
             }
             #[cfg(unix)]
             cmd.process_group(0);
@@ -1177,38 +1179,58 @@ fn parse_session_update(params: &Value) -> Option<AcpNotificationEvent> {
 const MAX_ACP_READ_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_MANAGED_TERMINALS: usize = 32;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcpPathRoot {
+    Workspace,
+    Data,
+    Tmp,
+}
+
+fn expand_acp_dir_var<'a>(
+    trimmed: &'a str,
+    ws_env: &BTreeMap<String, String>,
+) -> TaskFlowResult<std::borrow::Cow<'a, str>> {
+    for var_name in ["TASKFLOW_DATA_DIR", "TASKFLOW_TMP_DIR"] {
+        let braced = format!("${{{var_name}}}");
+        let bare = format!("${var_name}");
+        let rest_opt = trimmed
+            .strip_prefix(&braced)
+            .or_else(|| trimmed.strip_prefix(&bare));
+        if let Some(rest) = rest_opt
+            && (rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\'))
+        {
+            let dir_str = ws_env
+                .get(var_name)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    TaskFlowError::InvalidRequest(format!("{var_name} is not configured"))
+                })?;
+            let joined = if rest.is_empty() {
+                dir_str.to_string()
+            } else {
+                format!("{}{}", dir_str.trim_end_matches(['/', '\\']), rest)
+            };
+            return Ok(std::borrow::Cow::Owned(joined));
+        }
+    }
+    Ok(std::borrow::Cow::Borrowed(trimmed))
+}
+
 fn resolve_acp_path_contained(
     ws_dir: &Path,
     ws_env: &BTreeMap<String, String>,
     raw_path: &str,
     allow_root_itself: bool,
-) -> TaskFlowResult<(PathBuf, String, PathBuf, bool)> {
+) -> TaskFlowResult<(PathBuf, String, PathBuf, AcpPathRoot)> {
     let trimmed = raw_path.trim();
-    let effective_raw_cow: std::borrow::Cow<'_, str> = {
-        let rest_opt = trimmed
-            .strip_prefix("${TASKFLOW_DATA_DIR}")
-            .or_else(|| trimmed.strip_prefix("$TASKFLOW_DATA_DIR"));
-        if let Some(rest) = rest_opt
-            && (rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\'))
-        {
-            let data_dir_str = ws_env
-                .get("TASKFLOW_DATA_DIR")
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    TaskFlowError::InvalidRequest("TASKFLOW_DATA_DIR is not configured".into())
-                })?;
-            let joined = if rest.is_empty() {
-                data_dir_str.to_string()
-            } else {
-                format!("{}{}", data_dir_str.trim_end_matches(['/', '\\']), rest)
-            };
-            std::borrow::Cow::Owned(joined)
-        } else {
-            std::borrow::Cow::Borrowed(trimmed)
-        }
-    };
+    let effective_raw_cow = expand_acp_dir_var(trimmed, ws_env)?;
     let effective_raw = effective_raw_cow.as_ref();
+
+    let extra_roots: [(&str, AcpPathRoot); 2] = [
+        ("TASKFLOW_DATA_DIR", AcpPathRoot::Data),
+        ("TASKFLOW_TMP_DIR", AcpPathRoot::Tmp),
+    ];
 
     if allow_root_itself {
         if let (Ok(canon_ws), Ok(canon_target)) = (
@@ -1216,36 +1238,52 @@ fn resolve_acp_path_contained(
             std::fs::canonicalize(Path::new(effective_raw)),
         ) && canon_target == canon_ws
         {
-            return Ok((ws_dir.to_path_buf(), String::new(), canon_ws, true));
+            return Ok((
+                ws_dir.to_path_buf(),
+                String::new(),
+                canon_ws,
+                AcpPathRoot::Workspace,
+            ));
         }
-        if let Some(data_dir_str) = ws_env
-            .get("TASKFLOW_DATA_DIR")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-        {
-            let data_dir = Path::new(data_dir_str);
-            if let (Ok(canon_data), Ok(canon_target)) = (
-                std::fs::canonicalize(data_dir),
-                std::fs::canonicalize(Path::new(effective_raw)),
-            ) && canon_target == canon_data
+        for (var_name, root_kind) in extra_roots {
+            if let Some(dir_str) = ws_env
+                .get(var_name)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
             {
-                return Ok((data_dir.to_path_buf(), String::new(), canon_data, false));
+                let root_path = Path::new(dir_str);
+                if let (Ok(canon_root), Ok(canon_target)) = (
+                    std::fs::canonicalize(root_path),
+                    std::fs::canonicalize(Path::new(effective_raw)),
+                ) && canon_target == canon_root
+                {
+                    return Ok((
+                        root_path.to_path_buf(),
+                        String::new(),
+                        canon_root,
+                        root_kind,
+                    ));
+                }
             }
         }
     }
     match resolve_workspace_path_contained(ws_dir, effective_raw) {
-        Ok((clean, full)) => Ok((ws_dir.to_path_buf(), clean, full, true)),
+        Ok((clean, full)) => Ok((ws_dir.to_path_buf(), clean, full, AcpPathRoot::Workspace)),
         Err(ws_err) => {
-            if Path::new(effective_raw).is_absolute()
-                && let Some(data_dir_str) = ws_env
-                    .get("TASKFLOW_DATA_DIR")
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-            {
-                let data_dir = Path::new(data_dir_str);
-                if let Ok((clean, full)) = resolve_workspace_path_contained(data_dir, effective_raw)
-                {
-                    return Ok((data_dir.to_path_buf(), clean, full, false));
+            if Path::new(effective_raw).is_absolute() {
+                for (var_name, root_kind) in extra_roots {
+                    if let Some(dir_str) = ws_env
+                        .get(var_name)
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                    {
+                        let root_path = Path::new(dir_str);
+                        if let Ok((clean, full)) =
+                            resolve_workspace_path_contained(root_path, effective_raw)
+                        {
+                            return Ok((root_path.to_path_buf(), clean, full, root_kind));
+                        }
+                    }
                 }
             }
             Err(ws_err)
@@ -1262,6 +1300,11 @@ async fn handle_server_request(
     terminals: &TerminalMap,
     redactor: &SharedRedactor,
 ) -> Result<Value, (i64, String)> {
+    let tmp_dir_opt = ws_env
+        .get("TASKFLOW_TMP_DIR")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
     match method {
         "fs/read_text_file" => {
             let raw_path = params
@@ -1270,8 +1313,11 @@ async fn handle_server_request(
                 .ok_or((-32602, "missing 'path'".to_string()))?;
             let (_, clean, full, _) = resolve_acp_path_contained(ws_dir, ws_env, raw_path, false)
                 .map_err(|e| (-32001, e.to_string()))?;
-            if crate::runtime_resources::is_blocked_runtime_secret_path(ws_dir, &full)
-                || crate::runtime_resources::is_blocked_control_runtime_file(ws_dir, &full)
+            if crate::runtime_resources::is_blocked_runtime_secret_path(
+                ws_dir,
+                tmp_dir_opt.as_deref(),
+                &full,
+            ) || crate::runtime_resources::is_blocked_control_runtime_file(ws_dir, &full)
             {
                 return Err((
                     -32001,
@@ -1320,11 +1366,13 @@ async fn handle_server_request(
                 .get("content")
                 .and_then(|v| v.as_str())
                 .ok_or((-32602, "missing 'content'".to_string()))?;
-            let (root_dir, clean, full, is_ws_root) =
+            let (root_dir, clean, full, root_kind) =
                 resolve_acp_path_contained(ws_dir, ws_env, raw_path, false)
                     .map_err(|e| (-32001, e.to_string()))?;
             let clean_lower = clean.to_ascii_lowercase();
-            if is_ws_root && (clean_lower == ".taskflow" || clean_lower.starts_with(".taskflow/")) {
+            if root_kind == AcpPathRoot::Workspace
+                && (clean_lower == ".taskflow" || clean_lower.starts_with(".taskflow/"))
+            {
                 return Err((
                     -32001,
                     "writing to '.taskflow' control metadata is not permitted".to_string(),
@@ -1336,17 +1384,24 @@ async fn handle_server_request(
                     "writing to '.git' directory is not permitted".to_string(),
                 ));
             }
-            if is_ws_root
-                && (clean_lower == "tmp/.taskflow-runtime"
-                    || clean_lower.starts_with("tmp/.taskflow-runtime/")
-                    || clean_lower == "tmp/.taskflow-runtime.staging"
-                    || clean_lower.starts_with("tmp/.taskflow-runtime.staging/")
-                    || clean_lower == "tmp/.taskflow-runtime.old"
-                    || clean_lower.starts_with("tmp/.taskflow-runtime.old/"))
+            if (root_kind == AcpPathRoot::Tmp
+                && (clean_lower == "runtime"
+                    || clean_lower.starts_with("runtime/")
+                    || clean_lower == "runtime.staging"
+                    || clean_lower.starts_with("runtime.staging/")
+                    || clean_lower == "runtime.old"
+                    || clean_lower.starts_with("runtime.old/")))
+                || (root_kind == AcpPathRoot::Workspace
+                    && (clean_lower == "tmp/.taskflow-runtime"
+                        || clean_lower.starts_with("tmp/.taskflow-runtime/")
+                        || clean_lower == "tmp/.taskflow-runtime.staging"
+                        || clean_lower.starts_with("tmp/.taskflow-runtime.staging/")
+                        || clean_lower == "tmp/.taskflow-runtime.old"
+                        || clean_lower.starts_with("tmp/.taskflow-runtime.old/")))
             {
                 return Err((
                     -32001,
-                    "writing to 'tmp/.taskflow-runtime' is not permitted".to_string(),
+                    "writing to runtime resource directory is not permitted".to_string(),
                 ));
             }
             if let Some(parent) = full.parent() {
@@ -1895,36 +1950,57 @@ mod tests {
             data_dir.to_string_lossy().to_string(),
         );
 
-        let (_, clean_env, full_env, is_ws) =
+        let (_, clean_env, full_env, root_env) =
             resolve_acp_path_contained(&ws_dir, &env, "$TASKFLOW_DATA_DIR/src/main.rs", false)
                 .unwrap();
-        assert!(!is_ws);
+        assert_eq!(root_env, AcpPathRoot::Data);
         assert_eq!(clean_env, "src/main.rs");
         assert!(full_env.starts_with(std::fs::canonicalize(&data_dir).unwrap()));
 
-        let (_, _, full_abs, is_ws_abs) = resolve_acp_path_contained(
+        let (_, _, full_abs, root_abs) = resolve_acp_path_contained(
             &ws_dir,
             &env,
             &data_dir.join("src/main.rs").to_string_lossy(),
             false,
         )
         .unwrap();
-        assert!(!is_ws_abs);
+        assert_eq!(root_abs, AcpPathRoot::Data);
         assert_eq!(full_abs, full_env);
 
-        let (_, _, root_cwd, is_ws_root) =
+        let (_, _, root_cwd, root_kind_cwd) =
             resolve_acp_path_contained(&ws_dir, &env, "$TASKFLOW_DATA_DIR", true).unwrap();
-        assert!(!is_ws_root);
+        assert_eq!(root_kind_cwd, AcpPathRoot::Data);
         assert_eq!(root_cwd, std::fs::canonicalize(&data_dir).unwrap());
 
-        let (_, clean_tf, _, is_ws_tf) =
+        let (_, clean_tf, _, root_tf) =
             resolve_acp_path_contained(&ws_dir, &env, ".taskflow/context.json", false).unwrap();
-        assert!(is_ws_tf);
+        assert_eq!(root_tf, AcpPathRoot::Workspace);
         assert_eq!(clean_tf, ".taskflow/context.json");
+
+        let tmp_dir = tmp.path().join("tmp-isolated");
+        std::fs::create_dir_all(tmp_dir.join("chat-attachments/att-1")).unwrap();
+        env.insert(
+            "TASKFLOW_TMP_DIR".to_string(),
+            tmp_dir.to_string_lossy().to_string(),
+        );
+        let (_, clean_att, full_att, root_att) = resolve_acp_path_contained(
+            &ws_dir,
+            &env,
+            "$TASKFLOW_TMP_DIR/chat-attachments/att-1/img.png",
+            false,
+        )
+        .unwrap();
+        assert_eq!(root_att, AcpPathRoot::Tmp);
+        assert_eq!(clean_att, "chat-attachments/att-1/img.png");
+        assert!(full_att.starts_with(std::fs::canonicalize(&tmp_dir).unwrap()));
 
         assert!(resolve_acp_path_contained(&ws_dir, &env, "../escape.txt", false).is_err());
         assert!(
             resolve_acp_path_contained(&ws_dir, &env, "$TASKFLOW_DATA_DIR/../escape.txt", false)
+                .is_err()
+        );
+        assert!(
+            resolve_acp_path_contained(&ws_dir, &env, "$TASKFLOW_TMP_DIR/../escape.txt", false)
                 .is_err()
         );
     }
@@ -1932,13 +2008,15 @@ mod tests {
     #[tokio::test]
     async fn acp_read_text_file_blocks_runtime_ssh_keys_but_allows_manifest() {
         let dir = tempfile::tempdir().unwrap();
-        let ws_dir = dir.path().to_path_buf();
-        let ssh_dir = ws_dir.join(crate::runtime_resources::RUNTIME_SSH_DIR_REL);
+        let ws_dir = dir.path().join("ws");
+        let tmp_dir = dir.path().join("tmp");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let ssh_dir = tmp_dir.join(crate::runtime_resources::RUNTIME_SSH_DIR_REL);
         std::fs::create_dir_all(&ssh_dir).unwrap();
         std::fs::write(ssh_dir.join("prod_ssh.key"), "PRIVATE KEY SECRET").unwrap();
         std::fs::write(ssh_dir.join("config"), "Host prod\n  HostName 10.0.0.1\n").unwrap();
         std::fs::write(
-            ws_dir
+            tmp_dir
                 .join(crate::runtime_resources::RUNTIME_DIR_REL)
                 .join("resources.json"),
             "{}",
@@ -1947,14 +2025,18 @@ mod tests {
 
         let terminals = Arc::new(Mutex::new(HashMap::new()));
         let bridge_slot: BridgeSlot = Arc::new(tokio::sync::RwLock::new(None));
-        let ws_env = BTreeMap::new();
+        let mut ws_env = BTreeMap::new();
+        ws_env.insert(
+            "TASKFLOW_TMP_DIR".to_string(),
+            tmp_dir.to_string_lossy().to_string(),
+        );
         let redactor: SharedRedactor = Arc::new(std::sync::RwLock::new(Arc::new(
             crate::runtime_resources::SecretRedactor::empty(),
         )));
 
         let err = handle_server_request(
             "fs/read_text_file",
-            &json!({ "path": ".taskflow/runtime/ssh/prod_ssh.key" }),
+            &json!({ "path": "$TASKFLOW_TMP_DIR/runtime/ssh/prod_ssh.key" }),
             &ws_dir,
             &ws_env,
             &bridge_slot,
@@ -1967,7 +2049,7 @@ mod tests {
 
         let ok_manifest = handle_server_request(
             "fs/read_text_file",
-            &json!({ "path": ".taskflow/runtime/resources.json" }),
+            &json!({ "path": "$TASKFLOW_TMP_DIR/runtime/resources.json" }),
             &ws_dir,
             &ws_env,
             &bridge_slot,
@@ -1980,7 +2062,7 @@ mod tests {
 
         let ok_ssh_cfg = handle_server_request(
             "fs/read_text_file",
-            &json!({ "path": ".taskflow/runtime/ssh/config" }),
+            &json!({ "path": "$TASKFLOW_TMP_DIR/runtime/ssh/config" }),
             &ws_dir,
             &ws_env,
             &bridge_slot,

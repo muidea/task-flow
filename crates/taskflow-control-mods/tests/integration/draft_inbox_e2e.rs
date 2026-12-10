@@ -2188,7 +2188,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             existing_task_id: None,
             task_name: Some("Git hygiene check".into()),
             agent_profile: Some("mock-acp".into()),
-            session_target: None,
+            session_target: Some("isolated".into()),
             trigger_immediately: None,
             handover_attachments: Some(true),
         })
@@ -2957,21 +2957,14 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .unwrap();
 
     assert!(
-        trig_legacy.migrated_session_key,
-        "legacy rc.36 draft should auto-migrate session_key"
+        !trig_legacy.migrated_session_key,
+        "unified main routing must keep session_key=\"main\" without migrating to draft-*"
     );
     assert_eq!(trig_legacy.dispatch_state, "DISPATCHED");
-    let migrated_sk = trig_legacy
-        .session_key
-        .as_deref()
-        .expect("migrated session_key present");
-    assert!(
-        migrated_sk.starts_with("draft-"),
-        "expected draft-* isolated session, got {migrated_sk}"
-    );
+    assert_eq!(trig_legacy.session_key.as_deref(), Some("main"));
     assert_eq!(
         trig_legacy.draft.dispatched_session_key.as_deref(),
-        Some(migrated_sk)
+        Some("main")
     );
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -3008,11 +3001,9 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         if it.status == TaskItemStatus::Completed
             && d_cur.status == DraftStatus::Dispatched
             && d_cur.execution.as_ref().map(|e| e.summary_state.as_str()) == Some("AWAITING_REVIEW")
-            && d_cur.subsession_reclaim_status
-                == Some(taskflow_proto::SubsessionReclaimStatus::Destroyed)
         {
             let cfg = it.acp_driver_config().unwrap();
-            assert_eq!(cfg.session_key.as_deref(), Some(migrated_sk));
+            assert_eq!(cfg.session_key.as_deref(), Some("main"));
             assert_eq!(cfg.session_mode, SessionMode::SingleTurn);
             break;
         }
@@ -3104,28 +3095,28 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         !runtime_after_single_turn
             .sessions
             .iter()
-            .any(|s| s.session_key == migrated_sk),
-        "completed SingleTurn session '{migrated_sk}' must be destroyed from runtime sessions: {:?}",
+            .any(|s| s.session_key.starts_with("draft-")),
+        "unified main routing must not spawn isolated draft-* sessions: {:?}",
         runtime_after_single_turn.sessions
     );
-    let draft_hist_resp = client
+    let main_hist: taskflow_proto::WorkspaceSessionHistoryResponse = client
         .get(format!(
-            "{ctrl_url}/api/v1/workspaces/{}/sessions/{migrated_sk}/history",
+            "{ctrl_url}/api/v1/workspaces/{}/sessions/main/history",
             ws.workspace_id
         ))
         .bearer_auth(adm)
         .send()
         .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
         .unwrap();
-    if draft_hist_resp.status().is_success() {
-        let draft_hist: taskflow_proto::WorkspaceSessionHistoryResponse =
-            draft_hist_resp.json().await.unwrap();
-        assert!(
-            draft_hist.events.is_empty(),
-            "destroyed ephemeral session '{migrated_sk}' must not retain history events: {:?}",
-            draft_hist.events
-        );
-    }
+    assert!(
+        !main_hist.events.is_empty(),
+        "main session should retain persisted history events after draft trigger"
+    );
 
     tokio::time::sleep(Duration::from_millis(300)).await;
 
@@ -3277,9 +3268,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             .unwrap();
         if it.status == TaskItemStatus::Completed
             && d_cur.status == DraftStatus::Dispatched
+            && d_cur.dispatched_session_key.as_deref() == Some("main")
             && d_cur.execution.as_ref().map(|e| e.summary_state.as_str()) == Some("AWAITING_REVIEW")
-            && d_cur.subsession_reclaim_status
-                == Some(taskflow_proto::SubsessionReclaimStatus::Destroyed)
         {
             let det_ready: taskflow_proto::WorkspaceDetailResponse = client
                 .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
@@ -3845,7 +3835,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .unwrap();
     assert_eq!(fu_resp.followup_round, 1);
     assert_ne!(fu_resp.created_item_id, item1_id);
-    assert!(fu_resp.session_key.ends_with("-r1"));
+    assert_eq!(fu_resp.session_key, "main");
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
     loop {
@@ -4024,8 +4014,6 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             && d_cur.last_review_status.as_deref() == Some("PASSED")
             && d_cur.execution.as_ref().and_then(|e| e.item_status)
                 == Some(TaskItemStatus::Completed)
-            && d_cur.subsession_reclaim_status
-                == Some(taskflow_proto::SubsessionReclaimStatus::Destroyed)
         {
             assert_eq!(d_cur.status, DraftStatus::Dispatched);
             assert_eq!(
@@ -4415,8 +4403,6 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                 .as_ref()
                 .and_then(|e| e.outcome_preview.as_deref())
                 .is_some()
-            && d_cur.subsession_reclaim_status
-                == Some(taskflow_proto::SubsessionReclaimStatus::Destroyed)
         {
             assert_eq!(d_cur.status, DraftStatus::Dispatched);
             let det: taskflow_proto::WorkspaceDetailResponse = client
@@ -5202,7 +5188,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             existing_task_id: None,
             task_name: Some("衍生任务A执行".into()),
             agent_profile: Some("mock-acp".into()),
-            session_target: None,
+            session_target: Some("isolated".into()),
             trigger_immediately: Some(false),
             handover_attachments: Some(true),
         })
@@ -5538,7 +5524,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     assert_eq!(reject_main_purge.status(), reqwest::StatusCode::BAD_REQUEST);
     assert!(agent_sess_dir.join("main.meta.json").exists());
 
-    // 5) Followup on Draft A spawns a new round key, then completing Draft A keeps it DESTROYED.
+    // 5) Followup on Draft A routes serially onto `"main"` without spawning new draft-* subsessions.
     let fu_a: FollowupDraftResponse = client
         .post(format!(
             "{ctrl_url}/api/v1/drafts/{}/followup",
@@ -5560,6 +5546,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .await
         .unwrap();
     let sk_a_r1 = fu_a.session_key.clone();
+    assert_eq!(sk_a_r1, "main");
     assert_ne!(sk_a_r1, sk_a);
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -5573,19 +5560,22 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             .json()
             .await
             .unwrap();
-        if d_cur.dispatched_session_key.as_deref() == Some(sk_a_r1.as_str())
-            && d_cur.subsession_reclaim_status == Some(SubsessionReclaimStatus::Destroyed)
+        if d_cur.dispatched_item_id.as_deref() == Some(fu_a.created_item_id.as_str())
+            && d_cur.execution.as_ref().and_then(|e| e.item_status)
+                == Some(TaskItemStatus::Completed)
+            && d_cur.execution.as_ref().map(|e| e.summary_state.as_str()) == Some("AWAITING_REVIEW")
         {
             break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "timed out waiting for followup round reclaim+destroy: {:?}",
-            d_cur.subsession_reclaim_status
+            "timed out waiting for main followup round completion: {:?}",
+            d_cur.execution
         );
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
-    assert!(!agent_sess_dir.join(format!("{sk_a_r1}.meta.json")).exists());
+    assert!(agent_sess_dir.join("main.meta.json").exists());
+    assert!(!agent_sess_dir.join(format!("{sk_a}.meta.json")).exists());
 
     // Manual reclaim endpoint should succeed idempotently.
     let manual_reclaim: ReclaimWorkspaceSubsessionsResponse = client
@@ -5669,7 +5659,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             existing_task_id: None,
             task_name: None,
             agent_profile: Some("mock-acp".into()),
-            session_target: None,
+            session_target: Some("isolated".into()),
             trigger_immediately: Some(true),
             handover_attachments: Some(false),
         })
@@ -5767,7 +5757,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             existing_task_id: None,
             task_name: None,
             agent_profile: Some("mock-acp".into()),
-            session_target: None,
+            session_target: Some("isolated".into()),
             trigger_immediately: Some(true),
             handover_attachments: Some(false),
         })
@@ -5937,7 +5927,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             existing_task_id: None,
             task_name: None,
             agent_profile: Some("mock-acp".into()),
-            session_target: None,
+            session_target: Some("isolated".into()),
             trigger_immediately: Some(true),
             handover_attachments: Some(false),
         })
@@ -7008,4 +6998,1001 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     assert_eq!(cons_after_startup.anomalies_found, 0);
 
     shutdown_app(ctrl_h2).await;
+}
+
+fn write_mock_acp_profile_toml(dir: &Path, filename: &str) -> String {
+    let mock_script = dir.join(filename);
+    let script_code = r#"#!/usr/bin/env python3
+import sys, json, time
+
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+sid_counter = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method == "session/new":
+        sid_counter += 1
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "sessionId": f"mock-sid-{sid_counter}",
+                "configOptions": []
+            }
+        })
+    elif method == "session/load":
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        blocks = params.get("prompt") or []
+        text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        if "SLOW_TURN_1500MS" in text:
+            time.sleep(1.5)
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"ACK: {text[:80]}"}
+                }
+            }
+        })
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#;
+    std::fs::write(&mock_script, script_code).unwrap();
+    format!(
+        r#"
+[[modules.session-supervisor.config.agent_profiles]]
+id = "mock-acp"
+name = "Mock ACP"
+command = "python3"
+args = ["-u", "{}"]
+default_permission_mode = "AUTO_IN_WORKSPACE"
+"#,
+        toml_path(&mock_script)
+    )
+}
+
+#[tokio::test]
+async fn e2e_draft_dispatch_routes_to_main_marks_workspace_active_and_refreshes_draft_md() {
+    use taskflow_proto::{DraftStatus, TaskItemStatus, Workspace, WorkspaceFileContentResponse};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ctrl_root = tmp.path().join("control");
+    let node_ws = tmp.path().join("node-ws");
+    let node_scratch = tmp.path().join("node-scratch");
+    let profiles_toml = write_mock_acp_profile_toml(tmp.path(), "mock_main_draft_acp.py");
+
+    let adm = "adm-main-draft";
+    let cls = "cls-main-draft";
+    let (ctrl_h, ctrl_url) = start_control(&ctrl_root, Some(adm), Some(cls)).await;
+    let (agent_h, _) = start_agent(
+        "node-main-draft",
+        &node_ws,
+        &node_scratch,
+        &ctrl_url,
+        Some(cls),
+        &profiles_toml,
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_for_node(&client, &ctrl_url, adm, "node-main-draft").await;
+
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "ws-main-draft-routing".into(),
+            owner_group: "core".into(),
+            common_goal: "verify main dispatch, ACTIVE sync, and DRAFT.md refresh".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ord: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-main-draft".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "tester".into(),
+            reason: "bind".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord.order_id).await;
+
+    // Upload draft with attachment so `drafts/<DRF-ID>/DRAFT.md` is created on dispatch.
+    let boundary = "----E2EMainDraftBoundary42";
+    let mut mp_body = Vec::new();
+    mp_body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"raw_content\"\r\n\r\nSLOW_TURN_1500MS 执行主会话分派并刷新草案文档\r\n"
+        )
+        .as_bytes(),
+    );
+    mp_body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"spec.txt\"\r\nContent-Type: text/plain\r\n\r\nhandover context spec\n"
+        )
+        .as_bytes(),
+    );
+    mp_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let draft: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(mp_body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let disp: DispatchDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/dispatch",
+            draft.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&DispatchDraftRequest {
+            workspace_id: ws.workspace_id.clone(),
+            mode: DraftDispatchMode::WorkTask,
+            existing_task_id: None,
+            task_name: Some("主会话直达执行".into()),
+            agent_profile: Some("mock-acp".into()),
+            session_target: None,
+            trigger_immediately: Some(true),
+            handover_attachments: Some(true),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(disp.draft.dispatched_session_key.as_deref(), Some("main"));
+    let item_id = disp.created_item_id.clone().unwrap();
+
+    // During execution of the 1500ms turn, workspace must report ACTIVE (never stuck IDLE).
+    let mut observed_active = false;
+    let active_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < active_deadline {
+        let det: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if det.workspace.status == WorkspaceStatus::Active
+            && det.workspace.active_item_id.as_deref() == Some(item_id.as_str())
+        {
+            observed_active = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        observed_active,
+        "workspace must report ACTIVE with active_item_id={item_id} during main-session execution"
+    );
+
+    // Wait for completion and AWAITING_REVIEW.
+    let done_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let d_cur: DraftEntry = client
+            .get(format!("{ctrl_url}/api/v1/drafts/{}", draft.draft_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d_cur.status == DraftStatus::Dispatched
+            && d_cur.execution.as_ref().and_then(|e| e.item_status)
+                == Some(TaskItemStatus::Completed)
+            && d_cur.execution.as_ref().map(|e| e.summary_state.as_str()) == Some("AWAITING_REVIEW")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < done_deadline,
+            "timed out waiting for main-routed draft completion: {:?}",
+            d_cur.execution
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    // Verify `drafts/<DRF-ID>/DRAFT.md` was automatically refreshed with execution status block.
+    let md_path = format!("drafts/{}/DRAFT.md", draft.draft_id);
+    let md_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut refreshed_ok = false;
+    let mut last_md = String::new();
+    while tokio::time::Instant::now() < md_deadline {
+        let content_resp: WorkspaceFileContentResponse = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/files/content",
+                ws.workspace_id
+            ))
+            .bearer_auth(adm)
+            .query(&[("scope", "workspace"), ("path", md_path.as_str())])
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        last_md = content_resp.content.unwrap_or_default();
+        if last_md.contains("<!-- taskflow:execution-status:start -->")
+            && last_md.contains(&item_id)
+            && last_md.contains("Completed")
+        {
+            refreshed_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(
+        refreshed_ok,
+        "expected DRAFT.md to be auto-refreshed with post-task execution block; got:\n{last_md}"
+    );
+
+    shutdown_app(agent_h).await;
+    shutdown_app(ctrl_h).await;
+}
+
+#[tokio::test]
+async fn e2e_main_managed_controlled_subsession_brief_execute_rework_accept_and_destroy() {
+    use taskflow_proto::{
+        CreateManagedSubsessionRequest, CreateManagedSubsessionResponse,
+        ListManagedSubsessionsResponse, ManagedSubsessionReviewDecision, ManagedSubsessionStatus,
+        ReviewManagedSubsessionRequest, ReviewManagedSubsessionResponse,
+        SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse, Workspace,
+        WorkspaceFileContentResponse, WorkspaceRecoveryContextResponse,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ctrl_root = tmp.path().join("control");
+    let node_ws = tmp.path().join("node-ws");
+    let node_scratch = tmp.path().join("node-scratch");
+    let profiles_toml = write_mock_acp_profile_toml(tmp.path(), "mock_subsession_ctrl_acp.py");
+
+    let adm = "adm-ctrl-sub";
+    let cls = "cls-ctrl-sub";
+    let (ctrl_h, ctrl_url) = start_control(&ctrl_root, Some(adm), Some(cls)).await;
+    let (agent_h, _) = start_agent(
+        "node-ctrl-sub",
+        &node_ws,
+        &node_scratch,
+        &ctrl_url,
+        Some(cls),
+        &profiles_toml,
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_for_node(&client, &ctrl_url, adm, "node-ctrl-sub").await;
+
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "ws-ctrl-subsessions".into(),
+            owner_group: "core".into(),
+            common_goal: "verify main-orchestrated controlled subsessions".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ord: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-ctrl-sub".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "tester".into(),
+            reason: "bind".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord.order_id).await;
+
+    // Seed "main" session turn first so `main.meta.json` exists and settles IDLE.
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "seed main orchestrator session".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("mock-acp".into()),
+            permission_mode: None,
+            model: None,
+            thought_level: None,
+            target_node_id: None,
+            idempotency_key: Some("turn-seed-main-sub".into()),
+            attachments: Vec::new(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let agent_sess_dir = node_ws
+        .join("workspaces")
+        .join(&ws.workspace_id)
+        .join(".taskflow/sessions");
+    let seed_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let det: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if det.workspace.status == WorkspaceStatus::Idle
+            && agent_sess_dir.join("main.meta.json").exists()
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < seed_deadline);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    // Retrieve workspace-scoped orchestrator_token from recovery-context (cluster auth).
+    let ctx_resp: WorkspaceRecoveryContextResponse = client
+        .get(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/recovery-context",
+            ws.workspace_id
+        ))
+        .header("X-TaskFlow-Cluster-Token", cls)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let orch_tok = ctx_resp
+        .orchestrator_token
+        .expect("orchestrator_token must be provisioned");
+
+    // Wrong token must be rejected (401), valid orchestrator token succeeds.
+    let unauth_st = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions",
+            ws.workspace_id
+        ))
+        .bearer_auth("wrong-token")
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(unauth_st, reqwest::StatusCode::UNAUTHORIZED);
+
+    // Main creates & triggers controlled sub-* subsession.
+    let create_resp: CreateManagedSubsessionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions",
+            ws.workspace_id
+        ))
+        .bearer_auth(&orch_tok)
+        .json(&CreateManagedSubsessionRequest {
+            title: "Sub Helper Task".into(),
+            goal: "Inspect module and prepare summary".into(),
+            prompt: "Run controlled subsession check".into(),
+            context_brief: Some("# Task Brief\nInspect controlled boundaries.".into()),
+            context_files: vec![],
+            agent_profile: Some("mock-acp".into()),
+            model: None,
+            thought_level: None,
+            permission_mode: None,
+            trigger_immediately: Some(true),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sub_id = create_resp.subsession.subsession_id.clone();
+    let sub_sk = create_resp.subsession.session_key.clone();
+    let initial_item_id = create_resp.subsession.item_id.clone();
+    assert!(
+        sub_sk.starts_with("sub-"),
+        "controlled subsession key must start with sub-, got {sub_sk}"
+    );
+    assert_eq!(
+        create_resp.brief_path,
+        format!("subsessions/{sub_id}/BRIEF.md")
+    );
+
+    // BRIEF.md is readable via workspace files API.
+    let brief_content: WorkspaceFileContentResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/content",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .query(&[
+            ("scope", "workspace"),
+            ("path", create_resp.brief_path.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        brief_content
+            .content
+            .as_deref()
+            .unwrap_or("")
+            .contains("Inspect controlled boundaries.")
+    );
+
+    // Wait for sub-* item completion -> auto main review settled (workspace IDLE & PendingMainReview|Reviewing).
+    let wait_round1 = tokio::time::Instant::now() + Duration::from_secs(25);
+    loop {
+        let list: ListManagedSubsessionsResponse = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/subsessions",
+                ws.workspace_id
+            ))
+            .bearer_auth(&orch_tok)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let det: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let cur = list
+            .subsessions
+            .iter()
+            .find(|s| s.subsession_id == sub_id)
+            .unwrap();
+        if det.workspace.status == WorkspaceStatus::Idle
+            && matches!(
+                cur.status,
+                ManagedSubsessionStatus::PendingMainReview | ManagedSubsessionStatus::Reviewing
+            )
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < wait_round1,
+            "timed out waiting for subsession round 1 review settlement (sub={:?}, ws={:?})",
+            cur.status,
+            det.workspace.status
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Main requests REWORK on same controlled sub-* session.
+    let rework_resp: ReviewManagedSubsessionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions/{}/review",
+            ws.workspace_id, sub_id
+        ))
+        .bearer_auth(&orch_tok)
+        .json(&ReviewManagedSubsessionRequest {
+            decision: ManagedSubsessionReviewDecision::Rework,
+            note: Some("Please add edge verification".into()),
+            rework_instruction: Some("Execute additional edge check on controlled session".into()),
+            context_brief_patch: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rework_resp.subsession.rework_count, 1);
+    assert_eq!(rework_resp.subsession.session_key, sub_sk);
+    let rework_item_id = rework_resp.subsession.item_id.clone();
+    assert_ne!(rework_item_id, initial_item_id);
+
+    // Wait for rework item completion & main review settlement.
+    let wait_round2 = tokio::time::Instant::now() + Duration::from_secs(25);
+    loop {
+        let list: ListManagedSubsessionsResponse = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/subsessions",
+                ws.workspace_id
+            ))
+            .bearer_auth(&orch_tok)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let det: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let cur = list
+            .subsessions
+            .iter()
+            .find(|s| s.subsession_id == sub_id)
+            .unwrap();
+        if det.workspace.status == WorkspaceStatus::Idle
+            && cur.item_id == rework_item_id
+            && matches!(
+                cur.status,
+                ManagedSubsessionStatus::PendingMainReview | ManagedSubsessionStatus::Reviewing
+            )
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < wait_round2,
+            "timed out waiting for subsession rework settlement (sub={:?}, ws={:?})",
+            cur.status,
+            det.workspace.status
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Main ACCEPTS -> destroys ephemeral `sub-*` session files on Agent disk while preserving `main` and writing REVIEW.md.
+    let accept_resp: ReviewManagedSubsessionResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/subsessions/{}/review",
+            ws.workspace_id, sub_id
+        ))
+        .bearer_auth(&orch_tok)
+        .json(&ReviewManagedSubsessionRequest {
+            decision: ManagedSubsessionReviewDecision::Accept,
+            note: Some("Accepted cleanly after rework".into()),
+            rework_instruction: None,
+            context_brief_patch: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        accept_resp.subsession.status,
+        ManagedSubsessionStatus::Destroyed
+    );
+    assert!(accept_resp.subsession.destroyed_at.is_some());
+
+    let review_path = format!("subsessions/{sub_id}/REVIEW.md");
+    let review_doc: WorkspaceFileContentResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/content",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .query(&[("scope", "workspace"), ("path", review_path.as_str())])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        review_doc
+            .content
+            .as_deref()
+            .unwrap_or("")
+            .contains("Accepted cleanly after rework")
+    );
+
+    assert!(
+        !agent_sess_dir.join(format!("{sub_sk}.meta.json")).exists(),
+        "accepted controlled subsession meta.json must be purged on disk"
+    );
+    assert!(
+        !agent_sess_dir.join(format!("{sub_sk}.jsonl")).exists(),
+        "accepted controlled subsession jsonl must be purged on disk"
+    );
+    assert!(
+        agent_sess_dir.join("main.meta.json").exists(),
+        "main session must remain intact after subsession destruction"
+    );
+
+    shutdown_app(agent_h).await;
+    shutdown_app(ctrl_h).await;
+}
+
+#[tokio::test]
+async fn e2e_task_complete_auto_archives_process_data_store_on_mainline_branch() {
+    use std::process::Command as StdCommand;
+    use taskflow_proto::{
+        CreateTaskItemRequest, CreateWorkTaskRequest, DataRepoSyncPolicy, ExecutionDriverMode,
+        ProcessDataStoreConfig, TaskItemStatus, WorkTask, Workspace,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ctrl_root = tmp.path().join("control");
+    let node_ws = tmp.path().join("node-ws");
+    let node_scratch = tmp.path().join("node-scratch");
+    let data_bare = tmp.path().join("data-bare.git");
+    let data_seed = tmp.path().join("data-seed");
+
+    assert!(
+        StdCommand::new("git")
+            .args(["init", "--bare", "-b", "main", data_bare.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        StdCommand::new("git")
+            .args(["init", "-b", "main", data_seed.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(data_seed.join("README.md"), "# Data Repo\n").unwrap();
+    for args in [
+        vec!["config", "user.name", "TaskFlow Test"],
+        vec!["config", "user.email", "test@taskflow.local"],
+        vec!["add", "-A"],
+        vec!["commit", "-m", "initial data seed"],
+        vec!["push", data_bare.to_str().unwrap(), "HEAD:refs/heads/main"],
+    ] {
+        assert!(
+            StdCommand::new("git")
+                .args(&args)
+                .current_dir(&data_seed)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    let adm = "adm-data-archive";
+    let cls = "cls-data-archive";
+    let (ctrl_h, ctrl_url) = start_control(&ctrl_root, Some(adm), Some(cls)).await;
+    let (agent_h, _) = start_agent(
+        "node-data-archive",
+        &node_ws,
+        &node_scratch,
+        &ctrl_url,
+        Some(cls),
+        "",
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_for_node(&client, &ctrl_url, adm, "node-data-archive").await;
+
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "ws-auto-archive".into(),
+            owner_group: "core".into(),
+            common_goal: "verify task-complete auto archival on mainline branch".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: Some(ProcessDataStoreConfig {
+                enabled: true,
+                git_repo_url: data_bare.to_string_lossy().to_string(),
+                base_ref: "main".into(),
+                work_branch: Some("taskflow/legacy-branch".into()),
+                sync_policy: DataRepoSyncPolicy::AutoCommitPush,
+                ..Default::default()
+            }),
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Normalize legacy work_branch before bind.
+    let norm_ws: Workspace = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/data-repo/normalize-branch",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        norm_ws
+            .process_data_store
+            .as_ref()
+            .and_then(|p| p.work_branch.as_deref()),
+        None
+    );
+    assert_eq!(norm_ws.data_repo_branch.as_deref(), Some("main"));
+
+    let task: WorkTask = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateWorkTaskRequest {
+            task_id: None,
+            seq_order: None,
+            name: "Archive Data Task".into(),
+            goal_description: "write file in data dir and auto archive".into(),
+            priority: TaskPriority::P2,
+            task_params: json!({}),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let _item = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws.workspace_id, task.task_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(1),
+            depends_on: vec![],
+            name: "Deliver To Data Repo".into(),
+            exec_type: "PTY".into(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: None,
+            exec_command: "printf 'archived-ok\\n' > \"$TASKFLOW_DATA_DIR/delivered.txt\"".into(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: false,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let ord: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-data-archive".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "tester".into(),
+            reason: "execute archive task".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord.order_id).await;
+
+    let done_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let final_sha = loop {
+        let det: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if det
+            .items
+            .iter()
+            .any(|i| i.status == TaskItemStatus::Completed)
+            && det.workspace.data_repo_head_sha.is_some()
+        {
+            assert_eq!(det.workspace.data_repo_branch.as_deref(), Some("main"));
+            break det.workspace.data_repo_head_sha.unwrap();
+        }
+        assert!(
+            tokio::time::Instant::now() < done_deadline,
+            "timed out waiting for data archive task completion: {:?}",
+            det.items
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    };
+
+    let bare_head_out = StdCommand::new("git")
+        .args(["-C", data_bare.to_str().unwrap(), "rev-parse", "main"])
+        .output()
+        .unwrap();
+    assert!(bare_head_out.status.success());
+    let bare_head = String::from_utf8_lossy(&bare_head_out.stdout)
+        .trim()
+        .to_string();
+    assert_eq!(bare_head, final_sha);
+
+    let show_out = StdCommand::new("git")
+        .args([
+            "-C",
+            data_bare.to_str().unwrap(),
+            "show",
+            "main:delivered.txt",
+        ])
+        .output()
+        .unwrap();
+    assert!(show_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&show_out.stdout), "archived-ok\n");
+
+    shutdown_app(agent_h).await;
+    shutdown_app(ctrl_h).await;
 }

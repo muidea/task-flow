@@ -23,7 +23,7 @@ fn sanitizer_purges_ephemeral_and_symlinks_and_computes_deterministic_digest() {
     fs::write(dir.join(".taskflow/runtime_state.json"), r#"{"pid":123}"#).unwrap();
     fs::write(dir.join("deliverables/report.json"), r#"{"ok":true}"#).unwrap();
     fs::write(dir.join("deliverables/report.draft.json"), "draft").unwrap();
-    fs::write(dir.join("tmp_drafts/notes.md"), "ephemeral notes").unwrap();
+    fs::write(dir.join("tmp_drafts/scratch.log"), "ephemeral notes").unwrap();
 
     // Symlink must be purged regardless of allow_globs!
     #[cfg(unix)]
@@ -40,7 +40,7 @@ fn sanitizer_purges_ephemeral_and_symlinks_and_computes_deterministic_digest() {
     let stats = WorkspaceSanitizer::enforce(dir, &policy).unwrap();
     assert!(dir.join("deliverables/report.json").exists());
     assert!(!dir.join("deliverables/report.draft.json").exists());
-    assert!(!dir.join("tmp_drafts/notes.md").exists());
+    assert!(!dir.join("tmp_drafts/scratch.log").exists());
     assert!(!dir.join("tmp_drafts").exists());
     assert!(dir.join(".taskflow/context.json").exists());
     assert!(dir.join(".taskflow/runtime_state.json").exists());
@@ -998,6 +998,8 @@ async fn activate_workspace_accepts_legacy_two_line_gitignore_without_digest_mis
             expected_data_sha: None,
             default_acp_model: None,
             default_acp_thought_level: None,
+            orchestrator_api_url: None,
+            orchestrator_token: None,
         },
         scoped_git_token: None,
         resolved_resources: None,
@@ -1006,7 +1008,10 @@ async fn activate_workspace_accepts_legacy_two_line_gitignore_without_digest_mis
     let out = git_svc.activate_workspace(&req).await.unwrap();
     assert_eq!(out.checked_out_sha, head_sha);
     assert_eq!(out.context_digest_sha256, expected_digest);
-    assert!(out.workspace_dir.join("tmp").is_dir());
+    assert!(
+        !out.workspace_dir.join("tmp").exists(),
+        "workspace root must no longer materialize tmp/ directory physically"
+    );
     let gi = fs::read_to_string(out.workspace_dir.join(".gitignore")).unwrap();
     assert!(gi.lines().any(|l| l.trim() == "tmp/"));
 }
@@ -1255,12 +1260,16 @@ async fn data_roots_selection_lazy_dir_listing_search_and_file_sync_conflicts() 
             expected_data_sha: None,
             default_acp_model: None,
             default_acp_thought_level: None,
+            orchestrator_api_url: None,
+            orchestrator_token: None,
         },
         scoped_git_token: None,
         resolved_resources: None,
     };
     let act_out = svc.activate_workspace(&act).await.unwrap();
-    fs::write(act_out.workspace_dir.join("tmp/keep.txt"), b"ephemeral").unwrap();
+    let ws_tmp_dir = svc.workspace_tmp_dir("WS-DATA-1");
+    fs::create_dir_all(&ws_tmp_dir).unwrap();
+    fs::write(ws_tmp_dir.join("keep.txt"), b"ephemeral").unwrap();
 
     // Commit v2 on seed and push to bare repo.
     fs::write(seed.join("docs/plan.md"), b"v2-from-control\n").unwrap();
@@ -1352,7 +1361,7 @@ async fn data_roots_selection_lazy_dir_listing_search_and_file_sync_conflicts() 
         "v2-from-control\n"
     );
     assert_eq!(
-        fs::read_to_string(act_out.workspace_dir.join("tmp/keep.txt")).unwrap(),
+        fs::read_to_string(ws_tmp_dir.join("keep.txt")).unwrap(),
         "ephemeral"
     );
     assert_eq!(
@@ -1536,6 +1545,8 @@ async fn p0_traversal_symlink_large_gitignore_and_empty_remote_branch() {
                 expected_data_sha: None,
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                orchestrator_api_url: None,
+                orchestrator_token: None,
             },
             scoped_git_token: None,
             resolved_resources: None,

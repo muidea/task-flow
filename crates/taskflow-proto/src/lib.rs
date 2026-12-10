@@ -6,6 +6,7 @@ pub mod drafts;
 pub mod error;
 pub mod model;
 pub mod resources;
+pub mod subsessions;
 pub mod topics;
 pub mod update;
 
@@ -15,4 +16,5 @@ pub use drafts::*;
 pub use error::*;
 pub use model::*;
 pub use resources::*;
+pub use subsessions::*;
 pub use update::*;
