@@ -7892,6 +7892,11 @@ async fn e2e_task_complete_auto_archives_process_data_store_on_mainline_branch()
         .await
         .unwrap();
 
+    #[cfg(unix)]
+    let deliver_cmd = "printf 'archived-ok\\n' > \"$TASKFLOW_DATA_DIR/delivered.txt\"";
+    #[cfg(windows)]
+    let deliver_cmd = "echo archived-ok> \"%TASKFLOW_DATA_DIR%\\delivered.txt\"";
+
     let _item = client
         .post(format!(
             "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
@@ -7906,7 +7911,7 @@ async fn e2e_task_complete_auto_archives_process_data_store_on_mainline_branch()
             exec_type: "PTY".into(),
             driver_mode: ExecutionDriverMode::PtyConsole,
             driver_config: None,
-            exec_command: "printf 'archived-ok\\n' > \"$TASKFLOW_DATA_DIR/delivered.txt\"".into(),
+            exec_command: deliver_cmd.into(),
             quiesce_hook_cmd: None,
             env_overrides: Default::default(),
             resumable: false,
@@ -8004,7 +8009,10 @@ async fn e2e_task_complete_auto_archives_process_data_store_on_mainline_branch()
         .output()
         .unwrap();
     assert!(show_out.status.success());
-    assert_eq!(String::from_utf8_lossy(&show_out.stdout), "archived-ok\n");
+    assert_eq!(
+        String::from_utf8_lossy(&show_out.stdout).trim(),
+        "archived-ok"
+    );
 
     shutdown_app(agent_h).await;
     shutdown_app(ctrl_h).await;
