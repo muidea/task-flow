@@ -2432,13 +2432,15 @@ async fn trigger_draft(
             )
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
         let reply = handle
-            .wait(Duration::from_secs(15))
+            .wait(Duration::from_secs(60))
             .await
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
         let reply_val = decode_reply::<Value>(reply)?;
         if reply_val.get("deferred").and_then(Value::as_bool) == Some(true) {
             "QUEUED_FOR_NEXT_IDLE".to_string()
-        } else if reply_val.get("dispatched").and_then(Value::as_bool) == Some(true) {
+        } else if reply_val.get("dispatched").and_then(Value::as_bool) == Some(true)
+            || item_already_dispatched(&lease, &item.item_id).await
+        {
             "DISPATCHED".to_string()
         } else {
             return Err(TaskFlowError::Conflict(format!(
@@ -2466,6 +2468,15 @@ async fn trigger_draft(
         dispatch_state,
         migrated_session_key,
     }))
+}
+
+async fn item_already_dispatched(lease: &taskflow_storage::TaskFlowRepo, item_id: &str) -> bool {
+    lease.get_task_item(item_id).await.is_ok_and(|it| {
+        !matches!(
+            it.status,
+            TaskItemStatus::Pending | TaskItemStatus::Ready | TaskItemStatus::Paused
+        )
+    })
 }
 
 pub(crate) struct CreatedDraftFollowup {
@@ -2874,6 +2885,8 @@ async fn followup_draft(
 
     let dispatch_state = if !trigger_now {
         "QUEUED".to_string()
+    } else if item_already_dispatched(&lease, &created.item_id).await {
+        "DISPATCHED".to_string()
     } else {
         let latest_ws = lease.get_workspace(&created.workspace_id).await?;
         if latest_ws.status == WorkspaceStatus::Unbound {
@@ -2906,7 +2919,7 @@ async fn followup_draft(
                     },
                 )
                 .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-            match handle.wait(Duration::from_secs(15)).await {
+            match handle.wait(Duration::from_secs(60)).await {
                 Ok(reply) => match decode_reply::<Value>(reply) {
                     Ok(v) if v.get("deferred").and_then(Value::as_bool) == Some(true) => {
                         "QUEUED_FOR_NEXT_IDLE".to_string()
@@ -2914,10 +2927,18 @@ async fn followup_draft(
                     Ok(v) if v.get("dispatched").and_then(Value::as_bool) == Some(true) => {
                         "DISPATCHED".to_string()
                     }
+                    _ if item_already_dispatched(&lease, &created.item_id).await => {
+                        "DISPATCHED".to_string()
+                    }
                     _ => "QUEUED".to_string(),
                 },
+                Err(_) if item_already_dispatched(&lease, &created.item_id).await => {
+                    "DISPATCHED".to_string()
+                }
                 Err(_) => "QUEUED".to_string(),
             }
+        } else if item_already_dispatched(&lease, &created.item_id).await {
+            "DISPATCHED".to_string()
         } else {
             "QUEUED".to_string()
         }
