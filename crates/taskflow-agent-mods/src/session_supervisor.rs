@@ -539,6 +539,7 @@ pub struct HostedWorkspaceRuntime {
     active_acp_turn: Option<ActiveAcpTurn>,
     pending_acp_permissions: HashMap<String, PendingAcpPermission>,
     pending_ephemeral_purge_commit: bool,
+    checkpoint_commit_lock: Arc<Mutex<()>>,
 }
 
 impl HostedWorkspaceRuntime {
@@ -885,6 +886,7 @@ impl Module for SessionSupervisorModule {
         // Always spawn periodic reaper for idle persistent ACP sessions.
         {
             let reaper_workspaces = self.workspaces.clone();
+            let reaper_git_handle = git_handle.clone();
             let reaper_http = self.http.clone();
             let reaper_cfg = self.config.clone();
             let ttl_secs = self.config.session_idle_ttl_secs;
@@ -897,7 +899,7 @@ impl Module for SessionSupervisorModule {
                         tokio::select! {
                             _ = cancel.cancelled() => break,
                             _ = interval.tick() => {
-                                reap_idle_acp_sessions(&reaper_workspaces, &reaper_http, &reaper_cfg, ttl_secs).await;
+                                reap_idle_acp_sessions(&reaper_workspaces, &reaper_git_handle, &reaper_http, &reaper_cfg, ttl_secs).await;
                             }
                         }
                     }
@@ -1354,6 +1356,7 @@ async fn activate_workspace_session(
         active_acp_turn: None,
         pending_acp_permissions: HashMap::new(),
         pending_ephemeral_purge_commit: false,
+        checkpoint_commit_lock: Arc::new(Mutex::new(())),
     }));
 
     {
@@ -2324,19 +2327,7 @@ async fn spawn_item_into_runtime(
             "workspace item process exited"
         );
 
-        let completed_outcome_ref = if let Some(ref outcome_doc) = outcome_val {
-            GitWorkspaceService::write_task_outcome_atomic(
-                &workspace_dir,
-                &task.task_id,
-                outcome_doc,
-            )
-            .await
-            .ok()
-        } else {
-            None
-        };
-
-        let checkpoint_res = {
+        let ckpt_lock = {
             let mut g = rt_clone.lock().await;
             g.active_run.take();
             g.apply_pending_redactor_if_idle();
@@ -2350,16 +2341,9 @@ async fn spawn_item_into_runtime(
             } else {
                 g.status = WorkspaceStatus::Blocked;
             }
-            g.context_revision += 1;
-            let rev = g.context_revision;
             if let Some(ref fp) = facts_patch {
                 merge_value_inplace(&mut g.shared_facts_pending, fp);
             }
-            let facts_snapshot = g.shared_facts_pending.clone();
-            let retention = g.retention_policy.clone();
-            let goal = g.common_goal.clone();
-            let repo_url = g.git_repo_url.clone();
-            let git_tok = g.scoped_git_token.clone();
 
             {
                 let mut r = ring.lock().unwrap();
@@ -2378,7 +2362,31 @@ async fn spawn_item_into_runtime(
                     timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
                 });
             }
+            g.checkpoint_commit_lock.clone()
+        };
 
+        let _ckpt_guard = ckpt_lock.lock_owned().await;
+        let completed_outcome_ref = if let Some(ref outcome_doc) = outcome_val {
+            GitWorkspaceService::write_task_outcome_atomic(
+                &workspace_dir,
+                &task.task_id,
+                outcome_doc,
+            )
+            .await
+            .ok()
+        } else {
+            None
+        };
+
+        let checkpoint_res = {
+            let mut g = rt_clone.lock().await;
+            g.context_revision += 1;
+            let rev = g.context_revision;
+            let facts_snapshot = g.shared_facts_pending.clone();
+            let retention = g.retention_policy.clone();
+            let goal = g.common_goal.clone();
+            let repo_url = g.git_repo_url.clone();
+            let git_tok = g.scoped_git_token.clone();
             let ws_dir_for_ckpt = g.workspace_dir.clone();
             let _ = write_runtime_state_atomic(
                 &ws_dir_for_ckpt,
@@ -3009,29 +3017,13 @@ async fn quiesce_workspace_inner(
         })?;
 
     let (
-        epoch,
-        token,
-        next_rev,
-        common_goal,
-        retention,
-        repo_url,
-        git_tok,
-        facts,
-        active_exec,
         finished_rx,
+        acp_finished_rx,
         scratch_dir,
         patch_path,
-        active_task_id,
-        active_item_id,
-        item_pct,
-        session_cursor,
         ws_dir_for_ckpt,
-        acp_finished_rx,
         acp_sessions_to_close,
-        preserved_quiescent_status,
-        existing_head_sha,
-        work_dir_for_data,
-        effective_pds,
+        ckpt_lock,
     ) = {
         let mut g = rt.lock().await;
         if let Some(ep) = expected_epoch {
@@ -3052,10 +3044,6 @@ async fn quiesce_workspace_inner(
         if let Some(pds_override) = override_process_data_store {
             g.process_data_store = Some(pds_override.clone());
         }
-        let preserved_quiescent_status = (preserve_quiescent
-            && !g.is_busy_for_upgrade()
-            && matches!(g.status, WorkspaceStatus::Idle | WorkspaceStatus::Blocked))
-        .then_some(g.status);
 
         let mut finished_rx = None;
         let mut acp_finished_rx = None;
@@ -3109,55 +3097,14 @@ async fn quiesce_workspace_inner(
             Vec::new()
         };
 
-        g.context_revision += 1;
-        let active_exec = match (&g.active_task, &g.active_item) {
-            (Some(t), Some(i)) => Some(ActiveExecutionContext {
-                task_id: t.task_id.clone(),
-                item_id: i.item_id.clone(),
-                stage_name: g.active_stage_name.clone().unwrap_or_default(),
-                progress_pct: g.live_progress_pct,
-                session_cursor: g.session_cursor.clone(),
-                pending_interaction: sanitize_interaction_for_context(
-                    g.pending_interaction.as_ref(),
-                ),
-            }),
-            _ => None,
-        };
-
         (
-            g.epoch,
-            g.instance_token.clone(),
-            g.context_revision,
-            g.common_goal.clone(),
-            override_retention
-                .cloned()
-                .unwrap_or_else(|| g.retention_policy.clone()),
-            override_repo_url
-                .map(str::to_string)
-                .unwrap_or_else(|| g.git_repo_url.clone()),
-            override_scoped_token
-                .map(str::to_string)
-                .or_else(|| g.scoped_git_token.clone()),
-            g.shared_facts_pending.clone(),
-            active_exec,
             finished_rx,
+            acp_finished_rx,
             scratch_dir,
             patch_path,
-            g.active_task.as_ref().map(|t| t.task_id.clone()),
-            g.active_item.as_ref().map(|i| i.item_id.clone()),
-            g.live_progress_pct,
-            g.session_cursor.clone(),
             g.workspace_dir.clone(),
-            acp_finished_rx,
             acp_sessions_to_close,
-            preserved_quiescent_status,
-            g.local_head_sha.clone(),
-            g.work_dir
-                .clone()
-                .or_else(|| override_work_dir.map(str::to_string)),
-            override_process_data_store
-                .cloned()
-                .or_else(|| g.process_data_store.clone()),
+            g.checkpoint_commit_lock.clone(),
         )
     };
 
@@ -3177,26 +3124,110 @@ async fn quiesce_workspace_inner(
         g.resource_env_vars.clear();
     }
 
-    let facts = {
-        let mut g = rt.lock().await;
-        if let Some(ref ppath) = patch_path {
-            if let Some(mut patch) = read_json_if_exists(ppath).await {
-                let redactor = g.ring.lock().unwrap().redactor();
-                redactor.redact_json_value(&mut patch);
-                if let Some(fp) = patch.get("shared_facts") {
-                    merge_value_inplace(&mut g.shared_facts_pending, fp);
-                }
-            }
-        }
-        if g.shared_facts_pending.is_null() {
-            facts
-        } else {
-            g.shared_facts_pending.clone()
-        }
-    };
+    let mut patch_value = None;
+    if let Some(ref ppath) = patch_path {
+        patch_value = read_json_if_exists(ppath).await;
+    }
     if let Some(ref sdir) = scratch_dir {
         let _ = tokio::fs::remove_dir_all(sdir).await;
     }
+
+    // Acquire checkpoint_commit_lock ONLY after stopping active runs so exiting
+    // PTY/ACP monitors can finish and release their own checkpoint_commit_lock.
+    let _ckpt_guard = ckpt_lock.lock_owned().await;
+    let (
+        epoch,
+        token,
+        next_rev,
+        common_goal,
+        retention,
+        repo_url,
+        git_tok,
+        facts,
+        active_exec,
+        active_task_id,
+        active_item_id,
+        item_pct,
+        session_cursor,
+        ws_dir_for_ckpt,
+        preserved_quiescent_status,
+        existing_head_sha,
+        work_dir_for_data,
+        effective_pds,
+    ) = {
+        let mut g = rt.lock().await;
+        if let Some(ep) = expected_epoch
+            && g.epoch != ep
+        {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {workspace_id} is at epoch {}, expected {}",
+                g.epoch, ep
+            )));
+        }
+        if let Some(tok) = expected_token
+            && g.instance_token != tok
+        {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {workspace_id} token mismatch"
+            )));
+        }
+        if let Some(mut patch) = patch_value {
+            let redactor = g.ring.lock().unwrap().redactor();
+            redactor.redact_json_value(&mut patch);
+            if let Some(fp) = patch.get("shared_facts") {
+                merge_value_inplace(&mut g.shared_facts_pending, fp);
+            }
+        }
+        let preserved_quiescent_status = (preserve_quiescent
+            && !g.is_busy_for_upgrade()
+            && matches!(g.status, WorkspaceStatus::Idle | WorkspaceStatus::Blocked))
+        .then_some(g.status);
+        g.context_revision += 1;
+        let active_exec = match (&g.active_task, &g.active_item) {
+            (Some(t), Some(i)) => Some(ActiveExecutionContext {
+                task_id: t.task_id.clone(),
+                item_id: i.item_id.clone(),
+                stage_name: g.active_stage_name.clone().unwrap_or_default(),
+                progress_pct: g.live_progress_pct,
+                session_cursor: g.session_cursor.clone(),
+                pending_interaction: sanitize_interaction_for_context(
+                    g.pending_interaction.as_ref(),
+                ),
+            }),
+            _ => None,
+        };
+        let facts = g.shared_facts_pending.clone();
+        (
+            g.epoch,
+            g.instance_token.clone(),
+            g.context_revision,
+            g.common_goal.clone(),
+            override_retention
+                .cloned()
+                .unwrap_or_else(|| g.retention_policy.clone()),
+            override_repo_url
+                .map(str::to_string)
+                .unwrap_or_else(|| g.git_repo_url.clone()),
+            override_scoped_token
+                .map(str::to_string)
+                .or_else(|| g.scoped_git_token.clone()),
+            facts,
+            active_exec,
+            g.active_task.as_ref().map(|t| t.task_id.clone()),
+            g.active_item.as_ref().map(|i| i.item_id.clone()),
+            g.live_progress_pct,
+            g.session_cursor.clone(),
+            g.workspace_dir.clone(),
+            preserved_quiescent_status,
+            g.local_head_sha.clone(),
+            g.work_dir
+                .clone()
+                .or_else(|| override_work_dir.map(str::to_string)),
+            override_process_data_store
+                .cloned()
+                .or_else(|| g.process_data_store.clone()),
+        )
+    };
 
     if let Some(keep_st) = preserved_quiescent_status {
         if let Some(head_sha) = existing_head_sha.filter(|s| !s.is_empty()) {
@@ -3898,6 +3929,23 @@ async fn refresh_workspace_git_credentials(
     Some((ctx_resp.git_repo_url, ctx_resp.scoped_git_token))
 }
 
+fn is_transient_checkpoint_error(err: &TaskFlowError) -> bool {
+    if crate::git_workspace::is_git_auth_error(err) {
+        return false;
+    }
+    match err {
+        TaskFlowError::GitSyncFailed(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            !(lower.contains("symlink")
+                || lower.contains("dirty files remained")
+                || lower.contains("repository not found")
+                || lower.contains("not a git repository"))
+        }
+        TaskFlowError::Conflict(_) | TaskFlowError::Internal(_) => true,
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn checkpoint_push_with_token_refresh(
     rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
@@ -3919,7 +3967,7 @@ async fn checkpoint_push_with_token_refresh(
     initial_repo_url: String,
     initial_git_token: Option<String>,
 ) -> TaskFlowResult<CheckpointPushOutput> {
-    let (repo_url, git_tok) = if initial_repo_url.trim().is_empty() {
+    let (mut repo_url, mut git_tok) = if initial_repo_url.trim().is_empty() {
         refresh_workspace_git_credentials(rt, http, config, workspace_id, epoch, instance_token)
             .await
             .ok_or_else(|| {
@@ -3929,63 +3977,70 @@ async fn checkpoint_push_with_token_refresh(
         (initial_repo_url, initial_git_token)
     };
 
-    match git_lease
-        .checkpoint_push_with_anchor(
-            workspace_id,
-            workspace_dir,
-            epoch,
-            context_revision,
-            common_goal,
-            retention_policy,
-            shared_facts_patch,
-            completed_task_refs_patch,
-            active_execution.clone(),
-            process_data_anchor.clone(),
-            reason,
-            &repo_url,
-            git_tok.as_deref(),
-        )
-        .await
-    {
-        Ok(ckpt) => Ok(ckpt),
-        Err(err) if crate::git_workspace::is_git_auth_error(&err) => {
-            tracing::warn!(
-                workspace_id = %workspace_id,
-                epoch,
-                error = %err,
-                "checkpoint_push hit git auth error; refreshing scoped git credentials from control"
-            );
-            let Some((fresh_url, fresh_tok)) = refresh_workspace_git_credentials(
-                rt,
-                http,
-                config,
+    const TRANSIENT_BACKOFFS_MS: [u64; 2] = [100, 300];
+    let mut auth_refreshed = false;
+    let mut transient_attempts = 0usize;
+    loop {
+        match git_lease
+            .checkpoint_push_with_anchor(
                 workspace_id,
+                workspace_dir,
                 epoch,
-                instance_token,
+                context_revision,
+                common_goal,
+                retention_policy,
+                shared_facts_patch,
+                completed_task_refs_patch,
+                active_execution.clone(),
+                process_data_anchor.clone(),
+                reason,
+                &repo_url,
+                git_tok.as_deref(),
             )
             .await
-            else {
-                return Err(err);
-            };
-            git_lease
-                .checkpoint_push_with_anchor(
-                    workspace_id,
-                    workspace_dir,
+        {
+            Ok(ckpt) => return Ok(ckpt),
+            Err(err) if !auth_refreshed && crate::git_workspace::is_git_auth_error(&err) => {
+                tracing::warn!(
+                    workspace_id = %workspace_id,
                     epoch,
-                    context_revision,
-                    common_goal,
-                    retention_policy,
-                    shared_facts_patch,
-                    completed_task_refs_patch,
-                    active_execution,
-                    process_data_anchor,
-                    reason,
-                    &fresh_url,
-                    fresh_tok.as_deref(),
+                    error = %err,
+                    "checkpoint_push hit git auth error; refreshing scoped git credentials from control"
+                );
+                let Some((fresh_url, fresh_tok)) = refresh_workspace_git_credentials(
+                    rt,
+                    http,
+                    config,
+                    workspace_id,
+                    epoch,
+                    instance_token,
                 )
                 .await
+                else {
+                    return Err(err);
+                };
+                repo_url = fresh_url;
+                git_tok = fresh_tok;
+                auth_refreshed = true;
+            }
+            Err(err)
+                if is_transient_checkpoint_error(&err)
+                    && transient_attempts < TRANSIENT_BACKOFFS_MS.len() =>
+            {
+                let delay_ms = TRANSIENT_BACKOFFS_MS[transient_attempts];
+                transient_attempts += 1;
+                tracing::warn!(
+                    workspace_id = %workspace_id,
+                    epoch,
+                    attempt = transient_attempts,
+                    delay_ms,
+                    error = %err,
+                    "checkpoint_push hit transient error; backing off before retry"
+                );
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            Err(err) => return Err(err),
         }
-        Err(err) => Err(err),
     }
 }
 
@@ -4326,6 +4381,7 @@ async fn recover_workspace_after_restart(
         pending_acp_permissions: HashMap::new(),
         pending_ephemeral_purge_commit: false,
         last_ipc_outcome: None,
+        checkpoint_commit_lock: Arc::new(Mutex::new(())),
     }));
 
     workspaces
@@ -4509,18 +4565,10 @@ async fn write_runtime_state_atomic(
     workspace_dir: &Path,
     state: &WorkspaceRuntimeStateFile,
 ) -> TaskFlowResult<()> {
-    let tf = workspace_dir.join(".taskflow");
-    tokio::fs::create_dir_all(&tf)
-        .await
-        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    let tmp = tf.join("runtime_state.json.tmp");
-    let final_path = tf.join("runtime_state.json");
+    let final_path = workspace_dir.join(".taskflow").join("runtime_state.json");
     let bytes =
         serde_json::to_vec_pretty(state).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    tokio::fs::write(&tmp, &bytes)
-        .await
-        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    tokio::fs::rename(&tmp, &final_path)
+    crate::git_workspace::atomic_write_bytes(&final_path, &bytes)
         .await
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     Ok(())
@@ -4695,37 +4743,40 @@ fn session_files_paths(workspace_dir: &Path, session_key: &str) -> (PathBuf, Pat
 }
 
 async fn write_session_meta_atomic(meta_path: &Path, meta: &PersistedSessionMeta) {
-    static META_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let Ok(meta_bytes) = serde_json::to_vec_pretty(meta) else {
         return;
     };
-    let seq = META_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let fname = meta_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("session.meta.json");
-    let meta_tmp = meta_path.with_file_name(format!("{fname}.{}.{seq}.tmp", std::process::id()));
-    if tokio::fs::write(&meta_tmp, &meta_bytes).await.is_ok()
-        && tokio::fs::rename(&meta_tmp, meta_path).await.is_err()
-    {
-        let _ = tokio::fs::remove_file(&meta_tmp).await;
-    }
+    let _ = crate::git_workspace::atomic_write_bytes(meta_path, &meta_bytes).await;
 }
 
 async fn append_session_jsonl(jsonl_path: &Path, value: &Value) {
-    if let Ok(mut line) = serde_json::to_string(value) {
-        line.push('\n');
-        if let Ok(mut file) = tokio::fs::OpenOptions::new()
+    let Ok(mut line) = serde_json::to_string(value) else {
+        return;
+    };
+    line.push('\n');
+    const BACKOFFS_MS: [u64; 3] = [15, 30, 60];
+    let mut attempt = 0usize;
+    let mut file = loop {
+        match tokio::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(jsonl_path)
             .await
         {
-            use tokio::io::AsyncWriteExt;
-            let _ = file.write_all(line.as_bytes()).await;
-            let _ = file.flush().await;
+            Ok(f) => break f,
+            Err(err)
+                if crate::git_workspace::is_transient_fs_sharing_error(&err)
+                    && attempt < BACKOFFS_MS.len() =>
+            {
+                tokio::time::sleep(Duration::from_millis(BACKOFFS_MS[attempt])).await;
+                attempt += 1;
+            }
+            Err(_) => return,
         }
-    }
+    };
+    use tokio::io::AsyncWriteExt;
+    let _ = file.write_all(line.as_bytes()).await;
+    let _ = file.flush().await;
 }
 
 fn strip_injected_prompt_preamble(raw: &str) -> &str {
@@ -6973,7 +7024,7 @@ async fn commit_acp_turn_outcome(
         .await;
     }
 
-    {
+    let ckpt_lock = {
         let g = rt.lock().await;
         let r = g.ring.lock().unwrap();
         r.broadcast_control_event(ConsoleStreamEvent::StateChanged {
@@ -6986,8 +7037,10 @@ async fn commit_acp_turn_outcome(
             progress_pct: final_pct,
             timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         });
-    }
+        g.checkpoint_commit_lock.clone()
+    };
 
+    let _ckpt_guard = ckpt_lock.lock_owned().await;
     let completed_outcome_ref = if let Some(ref outcome_doc) = outcome_val {
         GitWorkspaceService::write_task_outcome_atomic(&workspace_dir, task_id, outcome_doc)
             .await
@@ -7813,6 +7866,7 @@ fn merge_reclaimed_subsession_fact(
 
 #[allow(clippy::too_many_arguments)]
 async fn finalize_reclaimed_acp_session(
+    git_handle: Option<&ServiceHandle<GitWorkspaceService>>,
     workspace_id: &str,
     workspace_dir: &Path,
     ring: &Arc<StdMutex<OutputRingBuffer>>,
@@ -7840,7 +7894,17 @@ async fn finalize_reclaimed_acp_session(
         {
             closed_turn_count = meta.turn_count;
         }
-        let removed_files = purge_ephemeral_session_files(workspace_dir, session_key).await;
+        let removed_files = {
+            let _ws_guard = if let Some(gh) = git_handle
+                && let Ok(git_lease) = gh.acquire()
+            {
+                let ws_lock = git_lease.lock_for_workspace(workspace_id).await;
+                Some(ws_lock.lock_owned().await)
+            } else {
+                None
+            };
+            purge_ephemeral_session_files(workspace_dir, session_key).await
+        };
         if removed_files {
             changed = true;
             state_transitioned = true;
@@ -7913,6 +7977,8 @@ async fn commit_ephemeral_session_purge_checkpoint(
     expected_epoch: i64,
     instance_token: &str,
 ) -> TaskFlowResult<()> {
+    let ckpt_lock = rt.lock().await.checkpoint_commit_lock.clone();
+    let _ckpt_guard = ckpt_lock.lock_owned().await;
     let (rev, facts_snapshot, retention, goal, repo_url, git_tok, ws_dir_ckpt) = {
         let mut g = rt.lock().await;
         if g.epoch != expected_epoch
@@ -8144,6 +8210,7 @@ async fn handle_acp_close_session(
         "session_closed"
     };
     let changed = finalize_reclaimed_acp_session(
+        Some(git_handle),
         workspace_id,
         &workspace_dir,
         &ring,
@@ -8211,6 +8278,7 @@ async fn handle_acp_close_session(
 
 async fn reap_idle_acp_sessions(
     workspaces: &WorkspaceMap,
+    git_handle: &ServiceHandle<GitWorkspaceService>,
     http: &reqwest::Client,
     config: &SessionSupervisorConfig,
     ttl_secs: u64,
@@ -8315,6 +8383,7 @@ async fn reap_idle_acp_sessions(
             && entry.closed_active.is_none()
             && entry.bg_linked_item.is_none();
         finalize_reclaimed_acp_session(
+            Some(git_handle),
             &entry.workspace_id,
             &entry.workspace_dir,
             &entry.ring,
@@ -8694,7 +8763,8 @@ mod tests {
     use super::{
         HostedWorkspaceRuntime, OutputRingBuffer, SessionSupervisorConfig, StopReason,
         WorkspaceMap, apply_resolved_proxy_env, drain_pending_process_output, handle_acp_send_turn,
-        launch_acp_turn, resolve_acp_permission_choice, stop_active_run,
+        is_transient_checkpoint_error, launch_acp_turn, resolve_acp_permission_choice,
+        stop_active_run,
     };
     use crate::pty_driver::RawProcessOutput;
     use crate::{
@@ -8717,9 +8787,9 @@ mod tests {
     use taskflow_proto::OutputStreamChannel;
     use taskflow_proto::{
         AcpDriverConfig, AcpPermissionMode, ConsoleStreamEvent, ExecutionDriverMode,
-        InteractionTimeoutPolicy, SessionMode, TaskItem, TaskItemStatus, TaskPriority, TaskStatus,
-        WorkTask, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceRetentionPolicy,
-        WorkspaceStatus,
+        InteractionTimeoutPolicy, SessionMode, TaskFlowError, TaskItem, TaskItemStatus,
+        TaskPriority, TaskStatus, WorkTask, WorkspaceInputCommand, WorkspaceInputPayload,
+        WorkspaceRetentionPolicy, WorkspaceStatus,
     };
     use tokio::sync::{Mutex, RwLock};
 
@@ -8995,6 +9065,7 @@ while True:
             active_acp_turn: None,
             pending_acp_permissions: HashMap::new(),
             pending_ephemeral_purge_commit: false,
+            checkpoint_commit_lock: Arc::new(Mutex::new(())),
         }));
         let workspaces: WorkspaceMap = Arc::new(RwLock::new(HashMap::from([(
             ws_id.to_string(),
@@ -10169,7 +10240,7 @@ for line in sys.stdin:
                 .expect("draft-ttl999 warm");
             s.last_used_at = chrono::Utc::now() - chrono::Duration::seconds(305);
         }
-        reap_idle_acp_sessions(&workspaces, &http, &cfg, 1800).await;
+        reap_idle_acp_sessions(&workspaces, &deps.git_handle, &http, &cfg, 1800).await;
 
         {
             let g = rt.lock().await;
@@ -11128,5 +11199,87 @@ while True:
         drop(g);
 
         let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[test]
+    fn transient_checkpoint_error_classifier_skips_permanent_and_auth_errors() {
+        assert!(!is_transient_checkpoint_error(
+            &TaskFlowError::InsufficientDisk("disk full".into())
+        ));
+        assert!(!is_transient_checkpoint_error(
+            &TaskFlowError::InvalidRequest("missing url".into())
+        ));
+        assert!(!is_transient_checkpoint_error(
+            &TaskFlowError::Unauthorized("bad token".into())
+        ));
+        assert!(!is_transient_checkpoint_error(&TaskFlowError::EpochFenced(
+            "stale epoch".into()
+        )));
+        assert!(!is_transient_checkpoint_error(
+            &TaskFlowError::GitSyncFailed("Authentication failed for repo".into())
+        ));
+        assert!(!is_transient_checkpoint_error(
+            &TaskFlowError::GitSyncFailed("symlink forbidden inside workspace".into())
+        ));
+        assert!(!is_transient_checkpoint_error(
+            &TaskFlowError::GitSyncFailed("dirty files remained after commit in WS-1".into())
+        ));
+        assert!(!is_transient_checkpoint_error(
+            &TaskFlowError::GitSyncFailed("repository not found".into())
+        ));
+        assert!(is_transient_checkpoint_error(
+            &TaskFlowError::GitSyncFailed("Unable to create '.git/index.lock': File exists".into())
+        ));
+        assert!(is_transient_checkpoint_error(&TaskFlowError::Conflict(
+            "concurrent push".into()
+        )));
+        assert!(is_transient_checkpoint_error(&TaskFlowError::Internal(
+            "sharing violation".into()
+        )));
+    }
+
+    #[tokio::test]
+    async fn checkpoint_commit_lock_serializes_revisions_in_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rt, _) =
+            make_test_runtime("WS-CKPT-SER", tmp.path(), None, None, WorkspaceStatus::Idle);
+        let log = Arc::new(tokio::sync::Mutex::new(Vec::<i64>::new()));
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let mut joins = Vec::new();
+        for _ in 0..8 {
+            let rt_c = rt.clone();
+            let log_c = log.clone();
+            let active_c = active.clone();
+            let peak_c = peak.clone();
+            joins.push(tokio::spawn(async move {
+                let ckpt_lock = rt_c.lock().await.checkpoint_commit_lock.clone();
+                let _guard = ckpt_lock.lock_owned().await;
+                let cur = active_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                peak_c.fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
+
+                let rev = {
+                    let mut g = rt_c.lock().await;
+                    g.context_revision += 1;
+                    g.context_revision
+                };
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                log_c.lock().await.push(rev);
+
+                active_c.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+        }
+        for j in joins {
+            j.await.unwrap();
+        }
+
+        assert_eq!(
+            peak.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "checkpoint critical section concurrency must be 1"
+        );
+        let recorded = log.lock().await.clone();
+        assert_eq!(recorded, vec![2, 3, 4, 5, 6, 7, 8, 9]);
     }
 }

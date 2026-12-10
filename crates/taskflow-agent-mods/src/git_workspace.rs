@@ -212,11 +212,23 @@ impl WorkspaceSanitizer {
         retained_count: &mut u32,
         stats: &mut SanitizeStats,
     ) -> TaskFlowResult<()> {
-        let entries = fs::read_dir(curr)
-            .map_err(|e| TaskFlowError::GitSyncFailed(format!("read dir {:?}: {e}", curr)))?;
+        let entries = match fs::read_dir(curr) {
+            Ok(rd) => rd,
+            Err(e) if curr != root && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(TaskFlowError::GitSyncFailed(format!(
+                    "read dir {:?}: {e}",
+                    curr
+                )));
+            }
+        };
 
         for entry in entries {
-            let entry = entry.map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
+            let entry = match entry {
+                Ok(ent) => ent,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(TaskFlowError::GitSyncFailed(e.to_string())),
+            };
             let path = entry.path();
             let rel = path
                 .strip_prefix(root)
@@ -232,8 +244,16 @@ impl WorkspaceSanitizer {
                 continue;
             }
 
-            let meta = fs::symlink_metadata(&path)
-                .map_err(|e| TaskFlowError::GitSyncFailed(format!("stat {:?}: {e}", path)))?;
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(TaskFlowError::GitSyncFailed(format!(
+                        "stat {:?}: {e}",
+                        path
+                    )));
+                }
+            };
 
             // Never permit symlinks inside Workspace (security boundary against host leakage).
             if meta.file_type().is_symlink() {
@@ -353,6 +373,46 @@ pub(crate) fn is_internal_taskflow_runtime_path(rel: &str) -> bool {
         || is_taskflow_runtime_dir_path(rel)
         || rel.starts_with(".taskflow/sessions/")
         || rel.starts_with(".taskflow/outcomes/")
+}
+
+pub(crate) fn is_transient_fs_sharing_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(32) | Some(5))
+}
+
+pub(crate) async fn atomic_write_bytes(final_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    if let Some(parent) = final_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let fname = final_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let tmp_path = final_path.with_file_name(format!("{fname}.{}.{seq}.tmp", std::process::id()));
+    if let Err(err) = tokio::fs::write(&tmp_path, bytes).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(err);
+    }
+
+    const BACKOFFS_MS: [u64; 4] = [15, 30, 60, 120];
+    let mut attempt = 0usize;
+    loop {
+        match tokio::fs::rename(&tmp_path, final_path).await {
+            Ok(()) => return Ok(()),
+            Err(err) if is_transient_fs_sharing_error(&err) && attempt < BACKOFFS_MS.len() => {
+                tokio::time::sleep(Duration::from_millis(BACKOFFS_MS[attempt])).await;
+                attempt += 1;
+            }
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(err);
+            }
+        }
+    }
 }
 
 fn resolved_pds_git_token(cfg: &ProcessDataStoreConfig) -> Option<&str> {
@@ -712,8 +772,15 @@ pub fn compute_context_digest(dir: &Path) -> TaskFlowResult<String> {
 
     let mut hasher = Sha256::new();
     for (rel, path) in entries {
-        let bytes = fs::read(&path)
-            .map_err(|e| TaskFlowError::GitSyncFailed(format!("hash file '{rel}': {e}")))?;
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(TaskFlowError::GitSyncFailed(format!(
+                    "hash file '{rel}': {e}"
+                )));
+            }
+        };
         hasher.update(rel.as_bytes());
         hasher.update([0u8]);
         hasher.update((bytes.len() as u64).to_be_bytes());
@@ -728,10 +795,22 @@ fn collect_digest_files(
     curr: &Path,
     out: &mut Vec<(String, PathBuf)>,
 ) -> TaskFlowResult<()> {
-    let rd = fs::read_dir(curr)
-        .map_err(|e| TaskFlowError::GitSyncFailed(format!("read dir {:?}: {e}", curr)))?;
+    let rd = match fs::read_dir(curr) {
+        Ok(r) => r,
+        Err(e) if curr != root && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(TaskFlowError::GitSyncFailed(format!(
+                "read dir {:?}: {e}",
+                curr
+            )));
+        }
+    };
     for entry in rd {
-        let entry = entry.map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
+        let entry = match entry {
+            Ok(ent) => ent,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(TaskFlowError::GitSyncFailed(e.to_string())),
+        };
         let path = entry.path();
         let rel = path
             .strip_prefix(root)
@@ -749,8 +828,16 @@ fn collect_digest_files(
         {
             continue;
         }
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|e| TaskFlowError::GitSyncFailed(format!("stat {:?}: {e}", path)))?;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(TaskFlowError::GitSyncFailed(format!(
+                    "stat {:?}: {e}",
+                    path
+                )));
+            }
+        };
         if meta.file_type().is_symlink() {
             continue;
         }
@@ -1218,7 +1305,7 @@ impl GitWorkspaceService {
             .join(format!("attempt-{attempt}"))
     }
 
-    async fn lock_for_workspace(&self, workspace_id: &str) -> Arc<Mutex<()>> {
+    pub(crate) async fn lock_for_workspace(&self, workspace_id: &str) -> Arc<Mutex<()>> {
         let mut map = self.workspace_locks.lock().await;
         map.entry(workspace_id.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
@@ -1730,7 +1817,11 @@ impl GitWorkspaceService {
             .filter(|s| !s.is_empty());
         let local_head = self.read_head_sha(&data_dir).await;
         let local_dirty = self
-            .run_git(&data_dir, &[], &["status", "--porcelain"])
+            .run_git(
+                &data_dir,
+                &[],
+                &["--no-optional-locks", "status", "--porcelain"],
+            )
             .await
             .map(|out| out.lines().filter(|l| !l.trim().is_empty()).count() as u32)
             .unwrap_or(0);
@@ -1887,7 +1978,7 @@ impl GitWorkspaceService {
             .unwrap_or_else(|| fallback_branch.unwrap_or("main").to_string());
         let head_sha = self.read_head_sha(dir).await;
         let dirty_count = self
-            .run_git(dir, &[], &["status", "--porcelain"])
+            .run_git(dir, &[], &["--no-optional-locks", "status", "--porcelain"])
             .await
             .map(|out| out.lines().filter(|l| !l.trim().is_empty()).count() as u32)
             .unwrap_or(0);
@@ -3781,7 +3872,7 @@ impl GitWorkspaceService {
     }
 
     pub async fn is_working_tree_clean(&self, dir: &Path) -> bool {
-        self.run_git(dir, &[], &["status", "--porcelain"])
+        self.run_git(dir, &[], &["--no-optional-locks", "status", "--porcelain"])
             .await
             .map(|s| s.trim().is_empty())
             .unwrap_or(false)
@@ -3801,17 +3892,10 @@ impl GitWorkspaceService {
         dir: &Path,
         ctx: &WorkspaceContextFile,
     ) -> TaskFlowResult<()> {
-        tokio::fs::create_dir_all(dir.join(".taskflow"))
-            .await
-            .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
         let final_path = dir.join(".taskflow/context.json");
-        let tmp_path = dir.join(".taskflow/context.json.tmp");
         let bytes =
             serde_json::to_vec_pretty(ctx).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-        tokio::fs::write(&tmp_path, &bytes)
-            .await
-            .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
-        tokio::fs::rename(&tmp_path, &final_path)
+        atomic_write_bytes(&final_path, &bytes)
             .await
             .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
         Ok(())
@@ -3822,21 +3906,54 @@ impl GitWorkspaceService {
         task_id: &str,
         outcome_doc: &Value,
     ) -> TaskFlowResult<String> {
-        tokio::fs::create_dir_all(dir.join(".taskflow").join("outcomes"))
-            .await
-            .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
         let rel = format!(".taskflow/outcomes/{task_id}.json");
         let final_path = dir.join(&rel);
-        let tmp_path = dir.join(format!(".taskflow/outcomes/{task_id}.json.tmp"));
         let bytes = serde_json::to_vec_pretty(outcome_doc)
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-        tokio::fs::write(&tmp_path, &bytes)
-            .await
-            .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
-        tokio::fs::rename(&tmp_path, &final_path)
+        atomic_write_bytes(&final_path, &bytes)
             .await
             .map_err(|e| TaskFlowError::GitSyncFailed(e.to_string()))?;
         Ok(rel)
+    }
+
+    async fn stage_and_commit_workspace_dir(&self, dir: &Path, msg: &str) -> TaskFlowResult<bool> {
+        // Keep tmp/ and runtime markers ignored via .git/info/exclude even if
+        // .gitignore was edited; do not pass `:?` pathspecs matching ignored
+        // paths or `git add` fails with "ignored by one of your .gitignore files".
+        Self::ensure_git_info_exclude(dir).await;
+        self.run_git(dir, &[], &["add", "-A"]).await?;
+        let _ = self
+            .run_git(
+                dir,
+                &[],
+                &[
+                    "rm",
+                    "-r",
+                    "--cached",
+                    "--ignore-unmatch",
+                    "--",
+                    "tmp",
+                    ".taskflow/runtime_state.json",
+                    ".taskflow/runtime_epoch",
+                    ".taskflow/runtime",
+                    ".taskflow/runtime.staging",
+                    ".taskflow/runtime.old",
+                ],
+            )
+            .await;
+        let dirty = self
+            .run_git(dir, &[], &["--no-optional-locks", "status", "--porcelain"])
+            .await?;
+        let merge_in_progress = self
+            .run_git(dir, &[], &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+            .await
+            .is_ok();
+        if !dirty.trim().is_empty() || merge_in_progress {
+            self.run_git(dir, &[], &["commit", "-m", msg]).await?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3894,6 +4011,13 @@ impl GitWorkspaceService {
         let _guard = lock.lock().await;
 
         let dir = workspace_dir.to_path_buf();
+        if self
+            .run_git(&dir, &[], &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+            .await
+            .is_ok()
+        {
+            let _ = self.run_git(&dir, &[], &["merge", "--abort"]).await;
+        }
         Self::ensure_workspace_layout(&dir).await?;
 
         // 1) Sanitize workspace first (symlink purge + retention whitelist + quota check).
@@ -3919,7 +4043,7 @@ impl GitWorkspaceService {
         };
 
         ctx_file.epoch = epoch;
-        ctx_file.context_revision = context_revision;
+        ctx_file.context_revision = ctx_file.context_revision.max(context_revision);
         ctx_file.common_goal = common_goal.to_string();
         ctx_file.retention_policy = retention_policy.clone();
         ctx_file.retained_files_hashes = sanitize_stats.retained_files_hashes.clone();
@@ -3948,43 +4072,26 @@ impl GitWorkspaceService {
         let mut context_digest_sha256 = compute_context_digest(&dir)?;
 
         // 4) Stage, commit, verify clean working tree, and push.
-        // Keep tmp/ and runtime markers ignored via .git/info/exclude even if
-        // .gitignore was edited; do not pass `:?` pathspecs matching ignored
-        // paths or `git add` fails with "ignored by one of your .gitignore files".
-        Self::ensure_git_info_exclude(&dir).await;
-        self.run_git(&dir, &[], &["add", "-A"]).await?;
-        let _ = self
-            .run_git(
+        let msg = format!(
+            "checkpoint({}): ws={} epoch={} rev={}",
+            reason.as_str(),
+            workspace_id,
+            epoch,
+            ctx_file.context_revision
+        );
+        self.stage_and_commit_workspace_dir(&dir, &msg).await?;
+        let after_dirty_raw = self
+            .run_git_raw(
                 &dir,
                 &[],
                 &[
-                    "rm",
-                    "-r",
-                    "--cached",
-                    "--ignore-unmatch",
-                    "--",
-                    "tmp",
-                    ".taskflow/runtime_state.json",
-                    ".taskflow/runtime_epoch",
-                    ".taskflow/runtime",
-                    ".taskflow/runtime.staging",
-                    ".taskflow/runtime.old",
+                    "--no-optional-locks",
+                    "status",
+                    "--porcelain",
+                    "-uall",
+                    "-z",
                 ],
             )
-            .await;
-        let dirty = self.run_git(&dir, &[], &["status", "--porcelain"]).await?;
-        if !dirty.trim().is_empty() {
-            let msg = format!(
-                "checkpoint({}): ws={} epoch={} rev={}",
-                reason.as_str(),
-                workspace_id,
-                epoch,
-                context_revision
-            );
-            self.run_git(&dir, &[], &["commit", "-m", &msg]).await?;
-        }
-        let after_dirty_raw = self
-            .run_git_raw(&dir, &[], &["status", "--porcelain", "-uall", "-z"])
             .await?;
         // A newly started ACP turn can concurrently append live session logs or runtime state
         // right after `report_acp_turn_status_fast` while the prior turn's checkpoint commit is
@@ -4016,25 +4123,37 @@ impl GitWorkspaceService {
             let _ = self.ensure_git_origin(&dir, git_repo_url).await;
         }
         let auth = Self::git_auth_env(git_repo_url, scoped_git_token);
-        if let Err(push_err) = self
-            .run_git(&dir, &auth, &["push", "origin", &refspec])
-            .await
-        {
-            if is_git_auth_error(&push_err) {
-                return Err(push_err);
-            }
-            // Reconcile if Control advanced the epoch branch concurrently (e.g. ManualEdit while RUNNING).
-            let _ = self.ensure_git_origin(&dir, git_repo_url).await;
-            let fetch_spec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
-            if self
-                .run_git(&dir, &auth, &["fetch", "origin", &fetch_spec])
+        const MAX_RECONCILE_ATTEMPTS: usize = 3;
+        let mut attempt = 0usize;
+        loop {
+            match self
+                .run_git(&dir, &auth, &["push", "origin", &refspec])
                 .await
-                .is_ok()
             {
-                let remote_ref = format!("refs/remotes/origin/{branch}");
-                if let Ok(remote_sha) = self.run_git(&dir, &[], &["rev-parse", &remote_ref]).await
-                    && remote_sha != sha
-                {
+                Ok(_) => break,
+                Err(push_err) => {
+                    if is_git_auth_error(&push_err) || attempt >= MAX_RECONCILE_ATTEMPTS {
+                        return Err(push_err);
+                    }
+                    attempt += 1;
+                    // Reconcile if Control advanced the epoch branch concurrently (e.g. ManualEdit while RUNNING).
+                    let _ = self.ensure_git_origin(&dir, git_repo_url).await;
+                    let fetch_spec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+                    if self
+                        .run_git(&dir, &auth, &["fetch", "origin", &fetch_spec])
+                        .await
+                        .is_err()
+                    {
+                        return Err(push_err);
+                    }
+                    let remote_ref = format!("refs/remotes/origin/{branch}");
+                    let Ok(remote_sha) = self.run_git(&dir, &[], &["rev-parse", &remote_ref]).await
+                    else {
+                        return Err(push_err);
+                    };
+                    if remote_sha == sha {
+                        return Err(push_err);
+                    }
                     let remote_ctx = self
                         .run_git_raw(
                             &dir,
@@ -4045,6 +4164,17 @@ impl GitWorkspaceService {
                         .ok()
                         .and_then(|s| serde_json::from_str::<WorkspaceContextFile>(&s).ok());
                     let remote_rev = remote_ctx.as_ref().map(|c| c.context_revision).unwrap_or(0);
+
+                    // Commit any live .taskflow/ changes that landed between the initial commit and
+                    // merge so `git merge` always starts from a clean working tree.
+                    let pre_reconcile_msg = format!(
+                        "checkpoint(pre-reconcile): ws={} epoch={} rev={}",
+                        workspace_id, epoch, ctx_file.context_revision
+                    );
+                    let _ = self
+                        .stage_and_commit_workspace_dir(&dir, &pre_reconcile_msg)
+                        .await?;
+
                     if let Err(merge_err) = self
                         .run_git(&dir, &[], &["merge", "--no-commit", "--no-ff", &remote_ref])
                         .await
@@ -4190,53 +4320,40 @@ impl GitWorkspaceService {
                             )));
                         }
                     }
-                    let merged_stats = WorkspaceSanitizer::enforce(&dir, retention_policy)?;
-                    sanitize_stats = merged_stats;
-                    ctx_file.context_revision = context_revision.max(remote_rev + 1);
-                    ctx_file.retained_files_hashes = sanitize_stats.retained_files_hashes.clone();
-                    if ctx_file.process_data_anchor.is_none()
-                        && let Some(rc) = remote_ctx
-                    {
-                        ctx_file.process_data_anchor = rc.process_data_anchor;
+                    let post_merge_res: TaskFlowResult<(SanitizeStats, String, String)> = async {
+                        let merged_stats = WorkspaceSanitizer::enforce(&dir, retention_policy)?;
+                        ctx_file.context_revision = ctx_file.context_revision.max(remote_rev + 1);
+                        ctx_file.retained_files_hashes = merged_stats.retained_files_hashes.clone();
+                        if ctx_file.process_data_anchor.is_none()
+                            && let Some(rc) = remote_ctx
+                        {
+                            ctx_file.process_data_anchor = rc.process_data_anchor;
+                        }
+                        ctx_file.updated_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                        Self::write_context_file_atomic(&dir, &ctx_file).await?;
+                        let next_digest = compute_context_digest(&dir)?;
+                        let reconcile_msg = format!(
+                            "checkpoint(reconcile): ws={} epoch={} rev={}",
+                            workspace_id, epoch, ctx_file.context_revision
+                        );
+                        self.stage_and_commit_workspace_dir(&dir, &reconcile_msg)
+                            .await?;
+                        let next_sha = self.run_git(&dir, &[], &["rev-parse", "HEAD"]).await?;
+                        Ok((merged_stats, next_digest, next_sha))
                     }
-                    ctx_file.updated_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-                    Self::write_context_file_atomic(&dir, &ctx_file).await?;
-                    context_digest_sha256 = compute_context_digest(&dir)?;
-                    Self::ensure_git_info_exclude(&dir).await;
-                    self.run_git(&dir, &[], &["add", "-A"]).await?;
-                    let _ = self
-                        .run_git(
-                            &dir,
-                            &[],
-                            &[
-                                "rm",
-                                "-r",
-                                "--cached",
-                                "--ignore-unmatch",
-                                "--",
-                                "tmp",
-                                ".taskflow/runtime_state.json",
-                                ".taskflow/runtime_epoch",
-                                ".taskflow/runtime",
-                                ".taskflow/runtime.staging",
-                                ".taskflow/runtime.old",
-                            ],
-                        )
-                        .await;
-                    let reconcile_msg = format!(
-                        "checkpoint(reconcile): ws={} epoch={} rev={}",
-                        workspace_id, epoch, ctx_file.context_revision
-                    );
-                    self.run_git(&dir, &[], &["commit", "-m", &reconcile_msg])
-                        .await?;
-                    sha = self.run_git(&dir, &[], &["rev-parse", "HEAD"]).await?;
-                    self.run_git(&dir, &auth, &["push", "origin", &refspec])
-                        .await?;
-                } else {
-                    return Err(push_err);
+                    .await;
+                    match post_merge_res {
+                        Ok((merged_stats, next_digest, next_sha)) => {
+                            sanitize_stats = merged_stats;
+                            context_digest_sha256 = next_digest;
+                            sha = next_sha;
+                        }
+                        Err(err) => {
+                            let _ = self.run_git(&dir, &[], &["merge", "--abort"]).await;
+                            return Err(err);
+                        }
+                    }
                 }
-            } else {
-                return Err(push_err);
             }
         }
 
@@ -5240,7 +5357,17 @@ impl GitWorkspaceService {
         }
 
         let dirty_raw = self
-            .run_git_raw(&dir, &[], &["status", "--porcelain", "-uall", "-z"])
+            .run_git_raw(
+                &dir,
+                &[],
+                &[
+                    "--no-optional-locks",
+                    "status",
+                    "--porcelain",
+                    "-uall",
+                    "-z",
+                ],
+            )
             .await?;
         let dirty_paths = Self::parse_porcelain_dirty_paths(&dirty_raw);
 
@@ -5383,7 +5510,17 @@ impl GitWorkspaceService {
                 .is_err()
             {
                 let remaining_dirty: HashSet<String> = self
-                    .run_git_raw(&dir, &[], &["status", "--porcelain", "-uall", "-z"])
+                    .run_git_raw(
+                        &dir,
+                        &[],
+                        &[
+                            "--no-optional-locks",
+                            "status",
+                            "--porcelain",
+                            "-uall",
+                            "-z",
+                        ],
+                    )
                     .await
                     .map(|r| Self::parse_porcelain_dirty_paths(&r))
                     .unwrap_or_default()
@@ -7105,6 +7242,237 @@ mod tests {
         assert!(
             !sentinel.exists(),
             "ColdTakeover must perform a clean re-clone"
+        );
+    }
+
+    #[tokio::test]
+    async fn checkpoint_push_reconciles_non_fast_forward_with_dirty_session_files_and_concurrent_remote_handover()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("remote.git");
+        let peer = tmp.path().join("peer");
+        let ws_root = tmp.path().join("wsroot");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&peer).unwrap();
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: ws_root.to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        svc.run_git(&bare, &[], &["init", "--bare"]).await.unwrap();
+        svc.run_git(&peer, &[], &["init"]).await.unwrap();
+        svc.configure_git_repo_identity(&peer).await.unwrap();
+        std::fs::create_dir_all(peer.join(".taskflow")).unwrap();
+        std::fs::write(
+            peer.join(".taskflow/context.json"),
+            serde_json::to_vec_pretty(&WorkspaceContextFile {
+                schema_version: "2.0".into(),
+                workspace_id: "WS-RECON".into(),
+                epoch: 1,
+                context_revision: 5,
+                common_goal: "reconcile test".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                shared_facts: json!({}),
+                completed_task_refs: BTreeMap::new(),
+                active_execution: None,
+                retained_files_hashes: BTreeMap::new(),
+                process_data_anchor: None,
+                updated_at: "2026-12-10T00:00:00Z".into(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        svc.run_git(&peer, &[], &["add", "-A"]).await.unwrap();
+        svc.run_git(&peer, &[], &["commit", "-m", "init"])
+            .await
+            .unwrap();
+        svc.run_git(&peer, &[], &["branch", "-M", "ws/WS-RECON/epoch-1"])
+            .await
+            .unwrap();
+        svc.run_git(
+            &peer,
+            &[],
+            &["remote", "add", "origin", &bare.to_string_lossy()],
+        )
+        .await
+        .unwrap();
+        svc.run_git(&peer, &[], &["push", "-u", "origin", "ws/WS-RECON/epoch-1"])
+            .await
+            .unwrap();
+
+        let ws_dir = ws_root.join("workspaces").join("WS-RECON");
+        std::fs::create_dir_all(ws_dir.parent().unwrap()).unwrap();
+        svc.run_git(
+            ws_dir.parent().unwrap(),
+            &[],
+            &[
+                "clone",
+                "-c",
+                "core.autocrlf=false",
+                "--branch",
+                "ws/WS-RECON/epoch-1",
+                &bare.to_string_lossy(),
+                ws_dir.to_string_lossy().as_ref(),
+            ],
+        )
+        .await
+        .unwrap();
+        svc.configure_git_repo_identity(&ws_dir).await.unwrap();
+
+        // Advance remote concurrently with a Control draft handover commit (revision 6).
+        std::fs::create_dir_all(peer.join("drafts/DRF-1")).unwrap();
+        std::fs::write(peer.join("drafts/DRF-1/DRAFT.md"), "# Draft Handover\n").unwrap();
+        let mut peer_ctx = GitWorkspaceService::read_context_file(&peer).await.unwrap();
+        peer_ctx.context_revision = 6;
+        GitWorkspaceService::write_context_file_atomic(&peer, &peer_ctx)
+            .await
+            .unwrap();
+        svc.run_git(&peer, &[], &["add", "-A"]).await.unwrap();
+        svc.run_git(&peer, &[], &["commit", "-m", "handover"])
+            .await
+            .unwrap();
+        svc.run_git(&peer, &[], &["push", "origin", "ws/WS-RECON/epoch-1"])
+            .await
+            .unwrap();
+
+        // Locally add session logs and pass a lower context_revision=3; reconcile must succeed,
+        // pull in `drafts/DRF-1/DRAFT.md`, and keep context_revision >= remote_rev + 1 (= 7).
+        std::fs::create_dir_all(ws_dir.join(".taskflow/sessions")).unwrap();
+        std::fs::write(
+            ws_dir.join(".taskflow/sessions/main.jsonl"),
+            "{\"turn\":1}\n",
+        )
+        .unwrap();
+
+        let out = svc
+            .checkpoint_push_with_anchor(
+                "WS-RECON",
+                &ws_dir,
+                1,
+                3,
+                "reconcile test",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                None,
+                None,
+                None,
+                None,
+                CommitReason::TaskOutcome,
+                &bare.to_string_lossy(),
+                None,
+            )
+            .await
+            .expect("checkpoint_push_with_anchor must auto-reconcile cleanly");
+        assert!(ws_dir.join("drafts/DRF-1/DRAFT.md").exists());
+        assert!(out.context_file.context_revision >= 7);
+
+        // Passing an even lower revision afterwards must never regress context_revision.
+        let out2 = svc
+            .checkpoint_push_with_anchor(
+                "WS-RECON",
+                &ws_dir,
+                1,
+                2,
+                "reconcile test",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                None,
+                None,
+                None,
+                None,
+                CommitReason::TaskOutcome,
+                &bare.to_string_lossy(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(out2.context_file.context_revision >= out.context_file.context_revision);
+    }
+
+    #[tokio::test]
+    async fn atomic_write_bytes_handles_concurrent_writers_without_tmp_leaks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tf_dir = tmp.path().join(".taskflow");
+        let target = tf_dir.join("runtime_state.json");
+
+        let mut joins = Vec::new();
+        for idx in 0..24u32 {
+            let path = target.clone();
+            joins.push(tokio::spawn(async move {
+                let payload = serde_json::to_vec_pretty(&serde_json::json!({
+                    "writer": idx,
+                    "ok": true
+                }))
+                .unwrap();
+                atomic_write_bytes(&path, &payload).await
+            }));
+        }
+        for j in joins {
+            j.await.unwrap().expect("atomic_write_bytes must succeed");
+        }
+
+        let raw = std::fs::read_to_string(&target).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed.get("ok").and_then(|v| v.as_bool()), Some(true));
+
+        let leftover_tmps: Vec<String> = std::fs::read_dir(&tf_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "expected zero leftover .tmp files, found: {leftover_tmps:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stage_and_commit_concludes_merge_head_even_when_tree_is_identical() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig::default());
+        svc.run_git(&repo, &[], &["init"]).await.unwrap();
+        svc.configure_git_repo_identity(&repo).await.unwrap();
+        std::fs::write(repo.join("same.txt"), "hello\n").unwrap();
+        svc.run_git(&repo, &[], &["add", "-A"]).await.unwrap();
+        svc.run_git(&repo, &[], &["commit", "-m", "base"])
+            .await
+            .unwrap();
+        svc.run_git(&repo, &[], &["branch", "-M", "main"])
+            .await
+            .unwrap();
+
+        svc.run_git(&repo, &[], &["checkout", "-b", "side"])
+            .await
+            .unwrap();
+        svc.run_git(&repo, &[], &["commit", "--allow-empty", "-m", "side-empty"])
+            .await
+            .unwrap();
+
+        svc.run_git(&repo, &[], &["checkout", "main"])
+            .await
+            .unwrap();
+        svc.run_git(&repo, &[], &["merge", "--no-commit", "--no-ff", "side"])
+            .await
+            .unwrap();
+
+        assert!(
+            svc.run_git(&repo, &[], &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+                .await
+                .is_ok(),
+            "MERGE_HEAD must exist before stage_and_commit_workspace_dir"
+        );
+        let committed = svc
+            .stage_and_commit_workspace_dir(&repo, "conclude empty merge")
+            .await
+            .expect("stage_and_commit_workspace_dir must conclude merge");
+        assert!(committed);
+        assert!(
+            svc.run_git(&repo, &[], &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+                .await
+                .is_err(),
+            "MERGE_HEAD must be cleared after commit"
         );
     }
 }

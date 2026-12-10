@@ -77,6 +77,7 @@ impl ModuleFactory for StateLedgerFactory {
             tasks: None,
             deferred_dispatches: Arc::new(Mutex::new(HashMap::new())),
             inflight_reclaims: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            dispatch_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             http: reqwest::Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(15))
@@ -93,6 +94,7 @@ pub struct StateLedgerModule {
     tasks: Option<TaskScheduler>,
     deferred_dispatches: Arc<Mutex<HashMap<String, VecDeque<String>>>>,
     inflight_reclaims: crate::subsession_lifecycle::WorkspaceReclaimLocks,
+    dispatch_locks: WorkspaceDispatchLocks,
     http: reqwest::Client,
 }
 
@@ -141,6 +143,7 @@ impl Module for StateLedgerModule {
         let git_handle = self.git_handle.clone();
         let deferred_dispatches = self.deferred_dispatches.clone();
         let inflight_reclaims = self.inflight_reclaims.clone();
+        let dispatch_locks = self.dispatch_locks.clone();
         let cfg = self.config.clone();
         let target = ComponentRef::module("state-ledger");
         Ok(Some(HandlerRegistration::Dynamic {
@@ -153,6 +156,7 @@ impl Module for StateLedgerModule {
                     tasks: tasks.clone(),
                     deferred_dispatches: deferred_dispatches.clone(),
                     inflight_reclaims: inflight_reclaims.clone(),
+                    dispatch_locks: dispatch_locks.clone(),
                     http: http.clone(),
                     config: cfg.clone(),
                 }) as Box<dyn SerialHandler>)
@@ -175,6 +179,21 @@ impl Module for StateLedgerModule {
 }
 
 type DeferredDispatchMap = Arc<Mutex<HashMap<String, VecDeque<String>>>>;
+pub(crate) type WorkspaceDispatchLocks =
+    Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
+
+pub(crate) async fn acquire_workspace_dispatch_lock(
+    locks: &WorkspaceDispatchLocks,
+    workspace_id: &str,
+) -> tokio::sync::OwnedMutexGuard<()> {
+    let ws_lock = {
+        let mut map = locks.lock().await;
+        map.entry(workspace_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    ws_lock.lock_owned().await
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DispatchAttempt {
@@ -214,6 +233,7 @@ struct StateLedgerHandler {
     tasks: TaskScheduler,
     deferred_dispatches: DeferredDispatchMap,
     inflight_reclaims: crate::subsession_lifecycle::WorkspaceReclaimLocks,
+    dispatch_locks: WorkspaceDispatchLocks,
     http: reqwest::Client,
     config: StateLedgerConfig,
 }
@@ -575,6 +595,7 @@ impl SerialHandler for StateLedgerHandler {
                                             if let Err(err) = dispatch_next_runnable_item(
                                                 &self.repo_handle,
                                                 self.git_handle.as_ref(),
+                                                &self.dispatch_locks,
                                                 &self.http,
                                                 &cluster_token,
                                                 advertise_url.as_deref(),
@@ -807,6 +828,7 @@ impl SerialHandler for StateLedgerHandler {
                                         let http = self.http.clone();
                                         let repo_handle = self.repo_handle.clone();
                                         let git_handle = self.git_handle.clone();
+                                        let dispatch_locks = self.dispatch_locks.clone();
                                         let cluster_token = self.config.cluster_token.clone();
                                         let advertise_url =
                                             self.config.control_advertise_url.clone();
@@ -827,6 +849,7 @@ impl SerialHandler for StateLedgerHandler {
                                                 let _ = dispatch_next_runnable_item(
                                                     &repo_handle,
                                                     git_handle.as_ref(),
+                                                    &dispatch_locks,
                                                     &http,
                                                     &cluster_token,
                                                     advertise_url.as_deref(),
@@ -873,6 +896,7 @@ impl SerialHandler for StateLedgerHandler {
                                     let repo_handle = self.repo_handle.clone();
                                     let git_handle = self.git_handle.clone();
                                     let deferred_dispatches = self.deferred_dispatches.clone();
+                                    let dispatch_locks = self.dispatch_locks.clone();
                                     let http = self.http.clone();
                                     let cluster_token = self.config.cluster_token.clone();
                                     let advertise_url = self.config.control_advertise_url.clone();
@@ -882,6 +906,7 @@ impl SerialHandler for StateLedgerHandler {
                                         let res = dispatch_next_runnable_item_inner(
                                             &repo_handle,
                                             git_handle.as_ref(),
+                                            &dispatch_locks,
                                             &http,
                                             &cluster_token,
                                             advertise_url.as_deref(),
@@ -921,6 +946,7 @@ impl SerialHandler for StateLedgerHandler {
                             {
                                 let repo_handle = self.repo_handle.clone();
                                 let git_handle = self.git_handle.clone();
+                                let dispatch_locks = self.dispatch_locks.clone();
                                 let http = self.http.clone();
                                 let cluster_token = self.config.cluster_token.clone();
                                 let advertise_url = self.config.control_advertise_url.clone();
@@ -929,6 +955,7 @@ impl SerialHandler for StateLedgerHandler {
                                     let _ = dispatch_next_runnable_item(
                                         &repo_handle,
                                         git_handle.as_ref(),
+                                        &dispatch_locks,
                                         &http,
                                         &cluster_token,
                                         advertise_url.as_deref(),
@@ -989,6 +1016,7 @@ impl SerialHandler for StateLedgerHandler {
                     let git_handle = self.git_handle.clone();
                     let deferred_dispatches = self.deferred_dispatches.clone();
                     let inflight_reclaims = self.inflight_reclaims.clone();
+                    let dispatch_locks = self.dispatch_locks.clone();
                     let http = self.http.clone();
                     let cluster_token = self.config.cluster_token.clone();
                     let advertise_url = self.config.control_advertise_url.clone();
@@ -1003,6 +1031,7 @@ impl SerialHandler for StateLedgerHandler {
                             let res = dispatch_next_runnable_item_inner(
                                 &repo_handle,
                                 git_handle.as_ref(),
+                                &dispatch_locks,
                                 &http,
                                 &cluster_token,
                                 advertise_url.as_deref(),
@@ -1039,6 +1068,7 @@ impl SerialHandler for StateLedgerHandler {
                                 &repo_handle,
                                 git_handle.as_ref(),
                                 &deferred_dispatches,
+                                &dispatch_locks,
                                 &http,
                                 &cluster_token,
                                 advertise_url.as_deref(),
@@ -1058,6 +1088,7 @@ impl SerialHandler for StateLedgerHandler {
                                 &cluster_token,
                                 advertise_url.as_deref(),
                                 &inflight_reclaims,
+                                &dispatch_locks,
                                 &ws_id,
                                 trigger_item_id,
                                 st,
@@ -1088,6 +1119,11 @@ impl SerialHandler for StateLedgerHandler {
                 let res = lease.delete_workspace(&msg.workspace_id).await;
                 if res.is_ok() {
                     self.clear_deferred_dispatches(&msg.workspace_id);
+                    self.dispatch_locks.lock().await.remove(&msg.workspace_id);
+                    self.inflight_reclaims
+                        .lock()
+                        .await
+                        .remove(&msg.workspace_id);
                     if let Some(ref gh) = self.git_handle {
                         if let Ok(gl) = gh.acquire() {
                             let _ = gl.delete_repo(&msg.workspace_id).await;
@@ -1138,6 +1174,7 @@ impl SerialHandler for StateLedgerHandler {
                         let repo_handle = self.repo_handle.clone();
                         let git_handle = self.git_handle.clone();
                         let inflight_reclaims = self.inflight_reclaims.clone();
+                        let dispatch_locks = self.dispatch_locks.clone();
                         let http = self.http.clone();
                         let cluster_token = self.config.cluster_token.clone();
                         let advertise_url = self.config.control_advertise_url.clone();
@@ -1151,6 +1188,7 @@ impl SerialHandler for StateLedgerHandler {
                                 &cluster_token,
                                 advertise_url.as_deref(),
                                 &inflight_reclaims,
+                                &dispatch_locks,
                                 &ws_id,
                                 &item_id,
                                 st,
@@ -1172,6 +1210,7 @@ impl SerialHandler for StateLedgerHandler {
                     &self.config.cluster_token,
                     self.config.control_advertise_url.as_deref(),
                     &self.inflight_reclaims,
+                    &self.dispatch_locks,
                     (*msg).clone(),
                 )
                 .await;
@@ -1209,6 +1248,7 @@ impl SerialHandler for StateLedgerHandler {
                 let res = dispatch_next_runnable_item_inner(
                     &self.repo_handle,
                     self.git_handle.as_ref(),
+                    &self.dispatch_locks,
                     &self.http,
                     &self.config.cluster_token,
                     self.config.control_advertise_url.as_deref(),
@@ -1393,9 +1433,11 @@ pub(crate) async fn sync_pending_workspace_resources_if_needed(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_next_runnable_item(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    dispatch_locks: &WorkspaceDispatchLocks,
     http: &reqwest::Client,
     cluster_token: &str,
     control_advertise_url: Option<&str>,
@@ -1405,6 +1447,7 @@ async fn dispatch_next_runnable_item(
     dispatch_next_runnable_item_inner(
         repo_handle,
         git_handle,
+        dispatch_locks,
         http,
         cluster_token,
         control_advertise_url,
@@ -1420,6 +1463,7 @@ async fn dispatch_next_runnable_item(
 pub(crate) async fn dispatch_next_runnable_item_inner(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    dispatch_locks: &WorkspaceDispatchLocks,
     http: &reqwest::Client,
     cluster_token: &str,
     control_advertise_url: Option<&str>,
@@ -1427,6 +1471,7 @@ pub(crate) async fn dispatch_next_runnable_item_inner(
     preferred_item_id: Option<&str>,
     only_preferred: bool,
 ) -> Result<DispatchAttempt, TaskFlowError> {
+    let _dispatch_guard = acquire_workspace_dispatch_lock(dispatch_locks, workspace_id).await;
     let Ok(lease) = repo_handle.acquire() else {
         return Ok(DispatchAttempt::IdleOrSkipped);
     };
@@ -1793,6 +1838,7 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
     deferred_dispatches: &DeferredDispatchMap,
+    dispatch_locks: &WorkspaceDispatchLocks,
     http: &reqwest::Client,
     cluster_token: &str,
     control_advertise_url: Option<&str>,
@@ -1902,6 +1948,7 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
             let dispatch_res = dispatch_next_runnable_item_inner(
                 repo_handle,
                 git_handle,
+                dispatch_locks,
                 http,
                 cluster_token,
                 control_advertise_url,
@@ -1943,5 +1990,70 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
                 .await;
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WorkspaceDispatchLocks, acquire_workspace_dispatch_lock};
+    use std::{
+        collections::HashMap,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    #[tokio::test]
+    async fn workspace_dispatch_lock_serializes_same_workspace_and_allows_parallel_other_workspaces()
+     {
+        let locks: WorkspaceDispatchLocks = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let same_ws_active = Arc::new(AtomicUsize::new(0));
+        let same_ws_peak = Arc::new(AtomicUsize::new(0));
+        let cross_ws_overlap = Arc::new(AtomicUsize::new(0));
+        let other_active = Arc::new(AtomicUsize::new(0));
+
+        let mut joins = Vec::new();
+        for i in 0..6 {
+            let locks_c = locks.clone();
+            let same_active = same_ws_active.clone();
+            let same_peak = same_ws_peak.clone();
+            let other_active_c = other_active.clone();
+            let overlap_c = cross_ws_overlap.clone();
+            let ws_id = if i % 2 == 0 { "WS-SAME" } else { "WS-OTHER" };
+            joins.push(tokio::spawn(async move {
+                let _guard = acquire_workspace_dispatch_lock(&locks_c, ws_id).await;
+                if ws_id == "WS-SAME" {
+                    let cur = same_active.fetch_add(1, Ordering::SeqCst) + 1;
+                    same_peak.fetch_max(cur, Ordering::SeqCst);
+                    if other_active_c.load(Ordering::SeqCst) > 0 {
+                        overlap_c.fetch_add(1, Ordering::SeqCst);
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    same_active.fetch_sub(1, Ordering::SeqCst);
+                } else {
+                    other_active_c.fetch_add(1, Ordering::SeqCst);
+                    if same_active.load(Ordering::SeqCst) > 0 {
+                        overlap_c.fetch_add(1, Ordering::SeqCst);
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    other_active_c.fetch_sub(1, Ordering::SeqCst);
+                }
+            }));
+        }
+        for j in joins {
+            j.await.unwrap();
+        }
+
+        assert_eq!(
+            same_ws_peak.load(Ordering::SeqCst),
+            1,
+            "same-workspace dispatch critical sections must never overlap"
+        );
+        assert!(
+            cross_ws_overlap.load(Ordering::SeqCst) > 0,
+            "different workspaces must still be able to dispatch in parallel"
+        );
     }
 }

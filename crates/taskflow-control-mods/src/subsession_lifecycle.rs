@@ -18,8 +18,9 @@ use uuid::Uuid;
 use crate::builtin_git::{BuiltinGitService, WorkspaceFileOp};
 use crate::messages::{WorkspaceReclaimSubsessionsMsg, decode_agent_http_error};
 use crate::state_ledger::{
-    DispatchAttempt, dispatch_next_runnable_item_inner, reactivate_fenced_workspace,
-    resolve_git_activation_source_async, sync_pending_workspace_resources_if_needed,
+    DispatchAttempt, WorkspaceDispatchLocks, dispatch_next_runnable_item_inner,
+    reactivate_fenced_workspace, resolve_git_activation_source_async,
+    sync_pending_workspace_resources_if_needed,
 };
 
 pub(crate) type WorkspaceReclaimLocks = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
@@ -605,6 +606,7 @@ async fn collect_orphan_git_subsession_keys(
 
 /// Core sub-session reclamation, `"main"` verification/reclaim trigger, and physical purge loop.
 /// Safe to call from `state-ledger` directly (never calls back onto `state-ledger`'s own EventHub lane).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn reclaim_workspace_subsessions_inner(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
@@ -612,6 +614,7 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
     cluster_token: &str,
     control_advertise_url: Option<&str>,
     inflight_reclaims: &WorkspaceReclaimLocks,
+    dispatch_locks: &WorkspaceDispatchLocks,
     msg: WorkspaceReclaimSubsessionsMsg,
 ) -> TaskFlowResult<ReclaimWorkspaceSubsessionsResponse> {
     let Some(_guard) =
@@ -1206,6 +1209,7 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
         match dispatch_next_runnable_item_inner(
             repo_handle,
             git_handle,
+            dispatch_locks,
             http,
             cluster_token,
             control_advertise_url,
@@ -1272,6 +1276,7 @@ pub(crate) async fn handle_post_commit_subsession_lifecycle(
     cluster_token: &str,
     control_advertise_url: Option<&str>,
     inflight_reclaims: &WorkspaceReclaimLocks,
+    dispatch_locks: &WorkspaceDispatchLocks,
     workspace_id: &str,
     trigger_item_id: &str,
     item_status: TaskItemStatus,
@@ -1382,6 +1387,7 @@ pub(crate) async fn handle_post_commit_subsession_lifecycle(
             cluster_token,
             control_advertise_url,
             inflight_reclaims,
+            dispatch_locks,
             WorkspaceReclaimSubsessionsMsg {
                 workspace_id: workspace_id.to_string(),
                 draft_ids: None,
@@ -1405,6 +1411,7 @@ pub(crate) async fn handle_report_item_status_subsession_lifecycle(
     cluster_token: &str,
     control_advertise_url: Option<&str>,
     inflight_reclaims: &WorkspaceReclaimLocks,
+    dispatch_locks: &WorkspaceDispatchLocks,
     workspace_id: &str,
     active_item_id: &str,
     item_status: TaskItemStatus,
@@ -1471,6 +1478,7 @@ pub(crate) async fn handle_report_item_status_subsession_lifecycle(
             cluster_token,
             control_advertise_url,
             inflight_reclaims,
+            dispatch_locks,
             WorkspaceReclaimSubsessionsMsg {
                 workspace_id: workspace_id.to_string(),
                 draft_ids: None,
