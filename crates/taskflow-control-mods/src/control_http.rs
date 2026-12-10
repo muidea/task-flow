@@ -4695,7 +4695,7 @@ pub(crate) async fn submit_workspace_turn_inner(
                 preferred_item_id: Some(dispatch_item.item_id.clone()),
             },
             MessageOptions {
-                lane_key: Some(ws_id.clone()),
+                lane_key: Some(format!("dispatch:{ws_id}")),
                 ..Default::default()
             },
         )
@@ -5003,7 +5003,7 @@ pub(crate) fn notify_task_item_created_preferring(
                 preferred_item_id,
             },
             MessageOptions {
-                lane_key: Some(ws_id.clone()),
+                lane_key: Some(format!("dispatch:{ws_id}")),
                 ..Default::default()
             },
         ) {

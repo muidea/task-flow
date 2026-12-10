@@ -56,8 +56,8 @@ use taskflow_proto::{
     WorkspaceFileContentResponse, WorkspaceFileDownloadQuery, WorkspaceFileScope,
     WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
     WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceGitStatusResponse,
-    WorkspaceInputAck, WorkspaceInputCommand, WorkspaceStatus, WorkspaceTmpStatsResponse,
-    normalize_and_validate_work_dir,
+    WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceStatus,
+    WorkspaceTmpStatsResponse, normalize_and_validate_work_dir,
     topics::{
         AGENT_PREPARE_UPGRADE_QUIESCE, AGENT_WORKSPACE_ACTION, AGENT_WORKSPACE_ACTIVATE,
         AGENT_WORKSPACE_FENCED, AGENT_WORKSPACE_GC, AGENT_WORKSPACE_ITEM_EXECUTE,
@@ -829,6 +829,21 @@ async fn post_input(
 ) -> Result<Json<WorkspaceInputAck>, RpcHttpError> {
     verify_cluster_token(&s.cluster_token, &headers)?;
     reject_if_upgrading(&s.upgrade_in_progress)?;
+    let is_lifecycle_close = matches!(
+        cmd.payload,
+        WorkspaceInputPayload::CloseSession { .. }
+            | WorkspaceInputPayload::CompleteSessionTurn { .. }
+    );
+    let lane_key = if is_lifecycle_close {
+        format!("input-lifecycle:{ws_id}")
+    } else {
+        ws_id.clone()
+    };
+    let wait_timeout = if is_lifecycle_close {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_secs(15)
+    };
     let handle = s
         .external
         .request::<_, Value>(
@@ -839,15 +854,12 @@ async fn post_input(
                 cmd,
             },
             MessageOptions {
-                lane_key: Some(ws_id),
+                lane_key: Some(lane_key),
                 ..Default::default()
             },
         )
         .map_err(map_err)?;
-    let reply = handle
-        .wait(Duration::from_secs(15))
-        .await
-        .map_err(map_err)?;
+    let reply = handle.wait(wait_timeout).await.map_err(map_err)?;
     Ok(Json(decode_reply(reply)?))
 }
 

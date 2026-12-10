@@ -2426,7 +2426,7 @@ async fn trigger_draft(
                     preferred_item_id: Some(item.item_id.clone()),
                 },
                 MessageOptions {
-                    lane_key: Some(ws_id.clone()),
+                    lane_key: Some(format!("dispatch:{ws_id}")),
                     ..Default::default()
                 },
             )
@@ -2854,33 +2854,44 @@ async fn followup_draft(
         && prev_sk != created.session_key.trim()
         && let Some(prev_ws) = prev.dispatched_workspace_id.as_deref()
     {
-        if let Err(err) = crate::subsession_lifecycle::destroy_ephemeral_draft_subsession(
-            &s.repo_handle,
-            Some(&s.git_handle),
-            &s.int_http,
-            &s.cluster_token,
-            prev_ws,
-            prev_sk,
-            None,
-            Some(json!({
-                "draft_id": prev.draft_id,
-                "title": prev.title,
-                "session_key": prev_sk,
-                "superseded_by_session_key": created.session_key,
-                "destroyed_reason": "followup_superseded",
-            })),
-            false,
-        )
-        .await
-        {
-            tracing::warn!(
-                draft_id = %prev.draft_id,
-                old_session_key = %prev_sk,
-                new_session_key = %created.session_key,
-                error = %err,
-                "best-effort purge of superseded followup sub-session failed"
-            );
-        }
+        let repo_handle = s.repo_handle.clone();
+        let git_handle = s.git_handle.clone();
+        let int_http = s.int_http.clone();
+        let cluster_token = s.cluster_token.clone();
+        let prev_ws = prev_ws.to_string();
+        let prev_sk = prev_sk.to_string();
+        let prev_draft_id = prev.draft_id.clone();
+        let prev_title = prev.title.clone();
+        let new_sk = created.session_key.clone();
+        tokio::spawn(async move {
+            if let Err(err) = crate::subsession_lifecycle::destroy_ephemeral_draft_subsession(
+                &repo_handle,
+                Some(&git_handle),
+                &int_http,
+                &cluster_token,
+                &prev_ws,
+                &prev_sk,
+                None,
+                Some(json!({
+                    "draft_id": prev_draft_id,
+                    "title": prev_title,
+                    "session_key": prev_sk,
+                    "superseded_by_session_key": new_sk,
+                    "destroyed_reason": "followup_superseded",
+                })),
+                false,
+            )
+            .await
+            {
+                tracing::warn!(
+                    draft_id = %prev_draft_id,
+                    old_session_key = %prev_sk,
+                    new_session_key = %new_sk,
+                    error = %err,
+                    "best-effort purge of superseded followup sub-session failed"
+                );
+            }
+        });
     }
 
     let dispatch_state = if !trigger_now {
@@ -2914,7 +2925,7 @@ async fn followup_draft(
                         preferred_item_id: Some(created.item_id.clone()),
                     },
                     MessageOptions {
-                        lane_key: Some(created.workspace_id.clone()),
+                        lane_key: Some(format!("dispatch:{}", created.workspace_id)),
                         ..Default::default()
                     },
                 )

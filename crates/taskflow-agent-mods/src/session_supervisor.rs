@@ -8164,26 +8164,39 @@ async fn handle_acp_close_session(
                 &active_item.item_id,
             ) == clean_sk
         {
-            let task_id = g
-                .active_task
-                .as_ref()
-                .map(|t| t.task_id.clone())
-                .unwrap_or_default();
+            let active_item_already_terminal = g
+                .items_runtime_summary
+                .get(&active_item.item_id)
+                .is_some_and(|(st, _)| {
+                    matches!(
+                        st,
+                        TaskItemStatus::Completed
+                            | TaskItemStatus::Failed
+                            | TaskItemStatus::Skipped
+                    )
+                });
             g.active_item = None;
-            g.status = WorkspaceStatus::Idle;
-            g.live_progress_pct = 100;
-            g.pending_interaction = None;
-            g.items_runtime_summary.insert(
-                active_item.item_id.clone(),
-                (TaskItemStatus::Completed, 100),
-            );
-            let outcome = json!({
-                "driver": "ACP_AGENT",
-                "status": if purge { "destroyed_session" } else { "closed_session" },
-                "item_id": active_item.item_id,
-                "session_key": clean_sk,
-            });
-            closed_active_item = Some((task_id, active_item.item_id, outcome));
+            if !active_item_already_terminal && g.status != WorkspaceStatus::Blocked {
+                let task_id = g
+                    .active_task
+                    .as_ref()
+                    .map(|t| t.task_id.clone())
+                    .unwrap_or_default();
+                g.status = WorkspaceStatus::Idle;
+                g.live_progress_pct = 100;
+                g.pending_interaction = None;
+                g.items_runtime_summary.insert(
+                    active_item.item_id.clone(),
+                    (TaskItemStatus::Completed, 100),
+                );
+                let outcome = json!({
+                    "driver": "ACP_AGENT",
+                    "status": if purge { "destroyed_session" } else { "closed_session" },
+                    "item_id": active_item.item_id,
+                    "session_key": clean_sk,
+                });
+                closed_active_item = Some((task_id, active_item.item_id, outcome));
+            }
         }
 
         (
@@ -11281,5 +11294,93 @@ while True:
         );
         let recorded = log.lock().await.clone();
         assert_eq!(recorded, vec![2, 3, 4, 5, 6, 7, 8, 9]);
+    }
+
+    #[tokio::test]
+    async fn close_session_purge_does_not_overwrite_failed_active_item_as_completed() {
+        use super::{handle_acp_close_session, session_files_paths};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("wsroot");
+        let ws_dir = ws_root.join("workspaces").join("WS-CLOSE-FAIL");
+        tokio::fs::create_dir_all(ws_dir.join(".taskflow/sessions"))
+            .await
+            .unwrap();
+        let (app, deps) = start_test_harness(&ws_root).await;
+
+        let (task, item) = make_test_task_and_item(
+            "WS-CLOSE-FAIL",
+            AcpDriverConfig {
+                agent_profile: "mock-acp".to_string(),
+                session_key: Some("draft-fail01".to_string()),
+                session_mode: SessionMode::MultiTurn,
+                ..Default::default()
+            },
+        );
+        let item_id = item.item_id.clone();
+        let (rt, _) = make_test_runtime(
+            "WS-CLOSE-FAIL",
+            &ws_dir,
+            Some(task),
+            Some(item),
+            WorkspaceStatus::Blocked,
+        );
+        {
+            let mut g = rt.lock().await;
+            g.items_runtime_summary
+                .insert(item_id.clone(), (TaskItemStatus::Failed, 50));
+        }
+
+        let (_, meta_path, jsonl_path) = session_files_paths(&ws_dir, "draft-fail01");
+        tokio::fs::write(&meta_path, b"{\"session_key\":\"draft-fail01\"}")
+            .await
+            .unwrap();
+        tokio::fs::write(&jsonl_path, b"{\"kind\":\"turn_completed\"}\n")
+            .await
+            .unwrap();
+
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-close-fail".to_string(),
+            control_url: fast_refuse_control_url(),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let ack = handle_acp_close_session(
+            &rt,
+            &deps.git_handle,
+            &http,
+            &deps.hub,
+            &cfg,
+            "WS-CLOSE-FAIL",
+            &WorkspaceInputCommand {
+                expected_epoch: 1,
+                idempotency_key: "cmd-purge-fail01".to_string(),
+                payload: WorkspaceInputPayload::CloseSession {
+                    session_key: "draft-fail01".to_string(),
+                    purge: true,
+                    reclaim_record: None,
+                },
+            },
+            "draft-fail01",
+            true,
+            None,
+        )
+        .await
+        .expect("CloseSession purge must succeed cleanly");
+        assert!(ack.accepted);
+        assert!(!meta_path.exists());
+        assert!(!jsonl_path.exists());
+
+        let g = rt.lock().await;
+        assert!(g.active_item.is_none());
+        assert_eq!(g.status, WorkspaceStatus::Blocked);
+        assert_eq!(
+            g.items_runtime_summary.get(&item_id),
+            Some(&(TaskItemStatus::Failed, 50))
+        );
+        drop(g);
+
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
     }
 }
