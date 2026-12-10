@@ -21,8 +21,12 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Lint
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Regression tests
+      - name: Regression tests (Linux)
+        if: runner.os != 'Windows'
         run: cargo test --workspace --locked -- --test-threads=4
+      - name: Regression tests (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --workspace --locked -- --test-threads=2
       - name: Frontend JS syntax check
         run: |
           node --check frontend/src/api.js

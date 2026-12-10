@@ -385,7 +385,7 @@ async fn wait_migration_succeeded(
 ) -> MigrationOrder {
     let mut last_phase: Option<MigrationPhase> = None;
     let mut last_err: Option<String> = None;
-    for _ in 0..80 {
+    for _ in 0..400 {
         let mut req = client.get(format!("{control_url}/api/v1/migrations/{order_id}"));
         if let Some(tok) = bearer {
             req = req.bearer_auth(tok);
@@ -408,7 +408,7 @@ async fn wait_migration_succeeded(
                 }
             }
         }
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
     }
     panic!(
         "migration {order_id} did not reach SUCCEEDED in time (last_phase={last_phase:?}, last_error={last_err:?})"

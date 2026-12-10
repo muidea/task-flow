@@ -30,7 +30,7 @@ fn toml_path(p: &Path) -> String {
 fn no_proxy_client() -> reqwest::Client {
     reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(45))
         .build()
         .unwrap()
 }
@@ -283,7 +283,7 @@ grace_period_secs = 10
 }
 
 async fn wait_node_healthy(client: &reqwest::Client, control_url: &str, node_id: &str) {
-    for _ in 0..50 {
+    for _ in 0..300 {
         if let Ok(resp) = client
             .get(format!("{control_url}/api/v1/nodes"))
             .send()

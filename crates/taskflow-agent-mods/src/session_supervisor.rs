@@ -735,7 +735,7 @@ impl ModuleFactory for SessionSupervisorFactory {
             profile_registry: Arc::new(RwLock::new(AgentProfileRegistry::default())),
             http: reqwest::Client::builder()
                 .no_proxy()
-                .timeout(Duration::from_secs(15))
+                .timeout(Duration::from_secs(35))
                 .build()
                 .map_err(|e| FrameworkError::InvalidConfig(e.to_string()))?,
         }))
@@ -4969,29 +4969,136 @@ async fn post_workspace_state_commit(
         data_repo_commit_sha,
         runtime_seq,
     };
-    let mut req = http.post(&url).json(&body);
-    if !config.cluster_token.is_empty() {
-        req = req.header("X-TaskFlow-Cluster-Token", &config.cluster_token);
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| TaskFlowError::Internal(format!("post workspace state failed: {e}")))?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if status.as_u16() == 409 {
-            return Err(TaskFlowError::EpochFenced(text));
+    const BACKOFFS_MS: [u64; 3] = [200, 600, 1500];
+    let mut attempt = 0usize;
+    loop {
+        let mut req = http.post(&url).json(&body);
+        if !config.cluster_token.is_empty() {
+            req = req.header("X-TaskFlow-Cluster-Token", &config.cluster_token);
         }
-        return Err(TaskFlowError::Internal(format!(
-            "control rejected state ({status}): {text}"
-        )));
+        match req.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    let val: Value = resp.json().await.unwrap_or_default();
+                    return Ok(val
+                        .get("state_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string));
+                }
+                let text = resp.text().await.unwrap_or_default();
+                if status.as_u16() == 409 {
+                    if attempt > 0 && text.contains("duplicate or invalid state commit") {
+                        tracing::info!(
+                            workspace_id = %workspace_id,
+                            epoch,
+                            context_revision,
+                            "state commit retry saw duplicate conflict; prior attempt already committed"
+                        );
+                        return Ok(None);
+                    }
+                    return Err(TaskFlowError::EpochFenced(text));
+                }
+                let retryable = matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504);
+                if retryable && attempt < BACKOFFS_MS.len() {
+                    let delay = Duration::from_millis(BACKOFFS_MS[attempt]);
+                    attempt += 1;
+                    tracing::warn!(
+                        workspace_id = %workspace_id,
+                        epoch,
+                        context_revision,
+                        status = %status,
+                        attempt,
+                        "retrying transient workspace state commit failure"
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                return Err(TaskFlowError::Internal(format!(
+                    "control rejected state ({status}): {text}"
+                )));
+            }
+            Err(e) => {
+                if attempt < BACKOFFS_MS.len() {
+                    let delay = Duration::from_millis(BACKOFFS_MS[attempt]);
+                    attempt += 1;
+                    tracing::warn!(
+                        workspace_id = %workspace_id,
+                        epoch,
+                        context_revision,
+                        attempt,
+                        error = %e,
+                        "retrying transient workspace state commit transport failure"
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                return Err(TaskFlowError::Internal(format!(
+                    "post workspace state failed: {e}"
+                )));
+            }
+        }
     }
-    let val: Value = resp.json().await.unwrap_or_default();
-    Ok(val
-        .get("state_id")
-        .and_then(|v| v.as_str())
-        .map(str::to_string))
+}
+
+async fn post_internal_json_with_retry<T: serde::Serialize + ?Sized>(
+    http: &reqwest::Client,
+    config: &SessionSupervisorConfig,
+    url: &str,
+    body: &T,
+    op_label: &str,
+    allow_retry: bool,
+) -> TaskFlowResult<()> {
+    const BACKOFFS_MS: [u64; 3] = [150, 400, 1000];
+    let mut attempt = 0usize;
+    loop {
+        let mut req = http.post(url).json(body);
+        if !config.cluster_token.is_empty() {
+            req = req.header("X-TaskFlow-Cluster-Token", &config.cluster_token);
+        }
+        match req.send().await {
+            Ok(resp) => {
+                if resp.status().is_success() {
+                    return Ok(());
+                }
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                let retryable = matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504);
+                if allow_retry && retryable && attempt < BACKOFFS_MS.len() {
+                    let delay = Duration::from_millis(BACKOFFS_MS[attempt]);
+                    attempt += 1;
+                    tracing::warn!(
+                        op = op_label,
+                        status = %status,
+                        attempt,
+                        "retrying transient control notification error"
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                return Err(TaskFlowError::Internal(format!(
+                    "control rejected {op_label} ({status}): {text}"
+                )));
+            }
+            Err(e) => {
+                if allow_retry && attempt < BACKOFFS_MS.len() {
+                    let delay = Duration::from_millis(BACKOFFS_MS[attempt]);
+                    attempt += 1;
+                    tracing::warn!(
+                        op = op_label,
+                        attempt,
+                        error = %e,
+                        "retrying transient control notification transport failure"
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                return Err(TaskFlowError::Internal(format!(
+                    "post {op_label} failed: {e}"
+                )));
+            }
+        }
+    }
 }
 
 async fn post_workspace_status_report(
@@ -5005,22 +5112,15 @@ async fn post_workspace_status_report(
         config.control_url.trim_end_matches('/'),
         workspace_id
     );
-    let mut req = http.post(&url).json(&body);
-    if !config.cluster_token.is_empty() {
-        req = req.header("X-TaskFlow-Cluster-Token", &config.cluster_token);
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| TaskFlowError::Internal(format!("post status report failed: {e}")))?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(TaskFlowError::Internal(format!(
-            "control rejected status report ({status}): {text}"
-        )));
-    }
-    Ok(())
+    post_internal_json_with_retry(
+        http,
+        config,
+        &url,
+        &body,
+        "status report",
+        !body.pre_checkpoint,
+    )
+    .await
 }
 
 async fn post_submit_proposals(
@@ -5034,22 +5134,7 @@ async fn post_submit_proposals(
         config.control_url.trim_end_matches('/'),
         workspace_id
     );
-    let mut req = http.post(&url).json(&body);
-    if !config.cluster_token.is_empty() {
-        req = req.header("X-TaskFlow-Cluster-Token", &config.cluster_token);
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| TaskFlowError::Internal(format!("post proposals failed: {e}")))?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(TaskFlowError::Internal(format!(
-            "control rejected proposals ({status}): {text}"
-        )));
-    }
-    Ok(())
+    post_internal_json_with_retry(http, config, &url, &body, "proposals", true).await
 }
 
 // =============================================================================
@@ -11569,7 +11654,8 @@ while True:
             res1.is_err(),
             "first call must propagate state-commit failure"
         );
-        assert_eq!(state.calls.load(Ordering::SeqCst), 1);
+        let calls_after_first = state.calls.load(Ordering::SeqCst);
+        assert_eq!(calls_after_first, 4);
         assert!(!meta_path.exists());
         assert!(!jsonl_path.exists());
         assert!(rt.lock().await.pending_ephemeral_purge_commit);
@@ -11601,7 +11687,7 @@ while True:
         .await
         .expect("retry purge CloseSession must commit and succeed");
         assert!(ack2.accepted);
-        assert_eq!(state.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(state.calls.load(Ordering::SeqCst), calls_after_first + 1);
         assert!(!rt.lock().await.pending_ephemeral_purge_commit);
 
         // 3) Subsequent noop retry does not re-commit once pending_ephemeral_purge_commit is cleared.
@@ -11629,7 +11715,7 @@ while True:
         .await
         .expect("third noop purge CloseSession must succeed");
         assert!(ack3.accepted);
-        assert_eq!(state.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(state.calls.load(Ordering::SeqCst), calls_after_first + 1);
 
         server.abort();
         let _ = app.shutdown_checked(ShutdownOptions::default()).await;
@@ -11901,5 +11987,217 @@ while True:
         drop(g);
 
         let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    async fn spawn_state_commit_mock(
+        responses: Vec<(&'static str, &'static str)>,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let handle = tokio::spawn(async move {
+            let mut idx = 0usize;
+            while idx < responses.len() {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let (status_line, body) = responses[idx];
+                idx += 1;
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if header_end.is_none()
+                                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    let end = pos + 4;
+                                    header_end = Some(end);
+                                    let hdr = String::from_utf8_lossy(&buf[..end]);
+                                    for line in hdr.lines() {
+                                        if let Some((k, v)) = line.split_once(':')
+                                            && k.trim().eq_ignore_ascii_case("content-length")
+                                        {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                                if let Some(end) = header_end
+                                    && buf.len() >= end + content_len
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), hits, handle)
+    }
+
+    #[tokio::test]
+    async fn post_workspace_state_commit_retries_transient_503_and_does_not_retry_first_409() {
+        use super::{CheckpointPushOutput, CommitReason, post_workspace_state_commit};
+        use std::sync::atomic::Ordering;
+        use taskflow_proto::WorkspaceContextFile;
+
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let ckpt = CheckpointPushOutput {
+            git_branch: "main".into(),
+            git_commit_sha: "a".repeat(40),
+            context_digest_sha256: "b".repeat(64),
+            purged_ephemeral_count: 0,
+            workspace_stats: json!({}),
+            context_file: WorkspaceContextFile {
+                schema_version: "2.0".into(),
+                workspace_id: "WS-RETRY".into(),
+                epoch: 1,
+                context_revision: 1,
+                common_goal: "goal".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                shared_facts: json!({}),
+                completed_task_refs: BTreeMap::new(),
+                active_execution: None,
+                retained_files_hashes: BTreeMap::new(),
+                process_data_anchor: None,
+                updated_at: "2026-12-10T00:00:00Z".into(),
+            },
+        };
+
+        // 1) Transient 503 then 201 Created -> retries and returns state_id.
+        let (url1, hits1, h1) = spawn_state_commit_mock(vec![
+            ("503 Service Unavailable", r#"{"error":"busy"}"#),
+            ("201 Created", r#"{"state_id":"ST-OK"}"#),
+        ])
+        .await;
+        let cfg1 = SessionSupervisorConfig {
+            node_id: "node-retry".into(),
+            control_url: url1,
+            ..Default::default()
+        };
+        let res1 = post_workspace_state_commit(
+            &http,
+            &cfg1,
+            "WS-RETRY",
+            1,
+            1,
+            "tok-1",
+            1,
+            None,
+            None,
+            json!({}),
+            CommitReason::TaskOutcome,
+            &ckpt,
+            Some(TaskItemStatus::Completed),
+            Some(100),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("503 followed by 201 should succeed");
+        assert_eq!(res1.as_deref(), Some("ST-OK"));
+        assert_eq!(hits1.load(Ordering::SeqCst), 2);
+        h1.abort();
+
+        // 2) First-attempt 409 EpochFenced -> must NOT retry.
+        let (url2, hits2, h2) =
+            spawn_state_commit_mock(vec![("409 Conflict", "epoch fenced")]).await;
+        let cfg2 = SessionSupervisorConfig {
+            node_id: "node-retry".into(),
+            control_url: url2,
+            ..Default::default()
+        };
+        let err2 = post_workspace_state_commit(
+            &http,
+            &cfg2,
+            "WS-RETRY",
+            1,
+            1,
+            "tok-1",
+            1,
+            None,
+            None,
+            json!({}),
+            CommitReason::TaskOutcome,
+            &ckpt,
+            Some(TaskItemStatus::Completed),
+            Some(100),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err2, TaskFlowError::EpochFenced(_)));
+        assert_eq!(hits2.load(Ordering::SeqCst), 1);
+        h2.abort();
+
+        // 3) Transient 503 then retry receives 409 "duplicate or invalid state commit" -> Ok(None).
+        let (url3, hits3, h3) = spawn_state_commit_mock(vec![
+            ("503 Service Unavailable", "temporary"),
+            (
+                "409 Conflict",
+                "duplicate or invalid state commit for rev=1",
+            ),
+        ])
+        .await;
+        let cfg3 = SessionSupervisorConfig {
+            node_id: "node-retry".into(),
+            control_url: url3,
+            ..Default::default()
+        };
+        let res3 = post_workspace_state_commit(
+            &http,
+            &cfg3,
+            "WS-RETRY",
+            1,
+            1,
+            "tok-1",
+            1,
+            None,
+            None,
+            json!({}),
+            CommitReason::TaskOutcome,
+            &ckpt,
+            Some(TaskItemStatus::Completed),
+            Some(100),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("duplicate state commit on retry should resolve cleanly");
+        assert_eq!(res3, None);
+        assert_eq!(hits3.load(Ordering::SeqCst), 2);
+        h3.abort();
     }
 }

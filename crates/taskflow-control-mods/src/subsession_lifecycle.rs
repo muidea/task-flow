@@ -1681,7 +1681,7 @@ async fn trigger_main_review_for_managed_subsessions(
     dispatch_locks: &WorkspaceDispatchLocks,
     workspace_id: &str,
 ) {
-    let Some(_guard) = acquire_workspace_reclaim_lock(inflight_reclaims, workspace_id, false).await
+    let Some(_guard) = acquire_workspace_reclaim_lock(inflight_reclaims, workspace_id, true).await
     else {
         return;
     };
@@ -2045,7 +2045,7 @@ pub(crate) async fn handle_post_commit_subsession_lifecycle(
                 include_idle_acp_sessions: false,
                 sweep_legacy_closed: false,
                 destroy_only: false,
-                wait_if_inflight: false,
+                wait_if_inflight: true,
             },
         )
         .await;
@@ -2136,7 +2136,7 @@ pub(crate) async fn handle_report_item_status_subsession_lifecycle(
                 include_idle_acp_sessions: false,
                 sweep_legacy_closed: false,
                 destroy_only: false,
-                wait_if_inflight: false,
+                wait_if_inflight: true,
             },
         )
         .await;

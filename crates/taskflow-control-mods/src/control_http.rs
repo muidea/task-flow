@@ -6119,7 +6119,7 @@ async fn post_heartbeat(
         )
         .map_err(map_hub_err)?;
     let reply = handle
-        .wait(Duration::from_secs(10))
+        .wait(Duration::from_secs(20))
         .await
         .map_err(map_hub_err)?;
     let resp: NodeHeartbeatResponse = decode_reply(reply)?;
@@ -6149,7 +6149,7 @@ async fn post_commit_state(
         )
         .map_err(map_hub_err)?;
     let reply = handle
-        .wait(Duration::from_secs(10))
+        .wait(Duration::from_secs(30))
         .await
         .map_err(map_hub_err)?;
     let state: AuthoritativeWorkspaceState = decode_reply(reply)?;
@@ -6179,7 +6179,7 @@ async fn post_report_workspace_status(
         )
         .map_err(map_hub_err)?;
     let reply = handle
-        .wait(Duration::from_secs(10))
+        .wait(Duration::from_secs(30))
         .await
         .map_err(map_hub_err)?;
     let ws: Workspace = decode_reply(reply)?;
@@ -6371,7 +6371,7 @@ async fn post_submit_proposals(
         )
         .map_err(map_hub_err)?;
     let reply = handle
-        .wait(Duration::from_secs(10))
+        .wait(Duration::from_secs(30))
         .await
         .map_err(map_hub_err)?;
     let ws: Workspace = decode_reply(reply)?;

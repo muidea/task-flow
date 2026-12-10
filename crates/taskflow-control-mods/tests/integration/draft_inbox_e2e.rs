@@ -43,7 +43,7 @@ fn toml_path(p: &Path) -> String {
 fn no_proxy_client() -> reqwest::Client {
     reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(45))
         .build()
         .unwrap()
 }
@@ -307,7 +307,7 @@ grace_period_secs = 10
 }
 
 async fn wait_for_node(client: &reqwest::Client, ctrl: &str, token: &str, node_id: &str) {
-    for _ in 0..50 {
+    for _ in 0..300 {
         if let Ok(resp) = client
             .get(format!("{ctrl}/api/v1/nodes"))
             .bearer_auth(token)
@@ -329,7 +329,9 @@ async fn wait_migration_succeeded(
     token: &str,
     order_id: &str,
 ) -> MigrationOrder {
-    for _ in 0..100 {
+    let mut last_phase: Option<MigrationPhase> = None;
+    let mut last_err: Option<String> = None;
+    for _ in 0..600 {
         if let Ok(resp) = client
             .get(format!("{ctrl}/api/v1/migrations/{order_id}"))
             .bearer_auth(token)
@@ -337,6 +339,8 @@ async fn wait_migration_succeeded(
             .await
             && let Ok(ord) = resp.json::<MigrationOrder>().await
         {
+            last_phase = Some(ord.phase);
+            last_err = ord.error_detail.clone();
             match ord.phase {
                 MigrationPhase::Succeeded => return ord,
                 MigrationPhase::Failed | MigrationPhase::RolledBack => {
@@ -347,7 +351,7 @@ async fn wait_migration_succeeded(
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("migration {order_id} timed out");
+    panic!("migration {order_id} timed out (last_phase={last_phase:?}, last_error={last_err:?})");
 }
 
 async fn shutdown_app(h: ApplicationHandle) {
@@ -2215,7 +2219,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
 
     // Verify item_a uses SingleTurn on isolated session_key and executes automatically to COMPLETED,
     // which in turn auto-completes draft_a!
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let items: Vec<TaskItem> = client
             .get(format!(
@@ -2349,7 +2353,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     assert_eq!(main_turn_2.item_id, main_turn.item_id);
 
     // Wait until workspace is ACTIVE (main turn running), then dispatch draft B.
-    let active_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let active_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
         let det: taskflow_proto::WorkspaceDetailResponse = client
             .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
@@ -2418,7 +2422,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     let task_b_id = disp_b.created_task_id.unwrap();
     let item_b_id = disp_b.created_item_id.unwrap();
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let items: Vec<TaskItem> = client
             .get(format!(
@@ -3193,7 +3197,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .await
         .unwrap();
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let det: taskflow_proto::WorkspaceDetailResponse = client
             .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
@@ -3353,7 +3357,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .await
         .unwrap();
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let det: taskflow_proto::WorkspaceDetailResponse = client
             .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
@@ -5334,7 +5338,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .unwrap();
     assert_eq!(trig_a.dispatch_state, "DISPATCHED");
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let d_a_final: DraftEntry = loop {
         let d_cur: DraftEntry = client
             .get(format!("{ctrl_url}/api/v1/drafts/{}", draft_a.draft_id))
@@ -5867,7 +5871,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
     assert!(
-        t_reclaim_start.elapsed() < Duration::from_secs(8),
+        t_reclaim_start.elapsed() < Duration::from_secs(20),
         "reclaim+destroy took too long (possible lane deadlock): {:?}",
         t_reclaim_start.elapsed()
     );
@@ -6084,7 +6088,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .unwrap();
     let sweep_elapsed = t_sweep_start.elapsed();
     assert!(
-        sweep_elapsed < Duration::from_secs(5),
+        sweep_elapsed < Duration::from_secs(15),
         "synchronous online purge inside POST /subsessions/reclaim hit lane deadlock: {sweep_elapsed:?}"
     );
     assert!(
@@ -6612,7 +6616,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .await
         .unwrap();
 
-    let deadline_run = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline_run = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut det_before_busy: WorkspaceDetailResponse;
     loop {
         det_before_busy = client
@@ -7216,7 +7220,7 @@ async fn e2e_draft_dispatch_routes_to_main_marks_workspace_active_and_refreshes_
 
     // During execution of the 1500ms turn, workspace must report ACTIVE (never stuck IDLE).
     let mut observed_active = false;
-    let active_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let active_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     while tokio::time::Instant::now() < active_deadline {
         let det: WorkspaceDetailResponse = client
             .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))

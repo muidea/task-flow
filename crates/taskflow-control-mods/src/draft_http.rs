@@ -3265,7 +3265,7 @@ async fn reclaim_draft_subsession_best_effort(
         },
         MessageOptions::default(),
     ) {
-        Ok(handle) => match handle.wait(Duration::from_secs(10)).await {
+        Ok(handle) => match handle.wait(Duration::from_secs(30)).await {
             Ok(reply) => match decode_reply::<WorkspaceInputAck>(reply) {
                 Ok(_) => {
                     let _ = lease

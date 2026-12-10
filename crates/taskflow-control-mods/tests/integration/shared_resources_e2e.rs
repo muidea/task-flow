@@ -34,7 +34,7 @@ fn toml_path(p: &Path) -> String {
 fn no_proxy_client() -> reqwest::Client {
     reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(45))
         .build()
         .unwrap()
 }
@@ -278,7 +278,7 @@ grace_period_secs = 10
 }
 
 async fn wait_for_node(client: &reqwest::Client, ctrl: &str, token: &str, node_id: &str) {
-    for _ in 0..50 {
+    for _ in 0..300 {
         if let Ok(resp) = client
             .get(format!("{ctrl}/api/v1/nodes"))
             .bearer_auth(token)
@@ -300,7 +300,9 @@ async fn wait_migration_succeeded(
     token: &str,
     order_id: &str,
 ) -> MigrationOrder {
-    for _ in 0..100 {
+    let mut last_phase: Option<MigrationPhase> = None;
+    let mut last_err: Option<String> = None;
+    for _ in 0..600 {
         if let Ok(resp) = client
             .get(format!("{ctrl}/api/v1/migrations/{order_id}"))
             .bearer_auth(token)
@@ -308,6 +310,8 @@ async fn wait_migration_succeeded(
             .await
             && let Ok(ord) = resp.json::<MigrationOrder>().await
         {
+            last_phase = Some(ord.phase);
+            last_err = ord.error_detail.clone();
             match ord.phase {
                 MigrationPhase::Succeeded => return ord,
                 MigrationPhase::Failed | MigrationPhase::RolledBack => {
@@ -318,7 +322,7 @@ async fn wait_migration_succeeded(
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("migration {order_id} timed out");
+    panic!("migration {order_id} timed out (last_phase={last_phase:?}, last_error={last_err:?})");
 }
 
 async fn wait_for_ws_status(

@@ -843,7 +843,7 @@ async fn run_migration_workflow(
     );
 
     let (ws_after, updated_order) = match handover_res {
-        Ok(handle) => match handle.wait(Duration::from_secs(10)).await {
+        Ok(handle) => match handle.wait(Duration::from_secs(30)).await {
             Ok(reply) => match decode_reply::<(Workspace, MigrationOrder)>(reply) {
                 Ok(pair) => pair,
                 Err(err) => {
