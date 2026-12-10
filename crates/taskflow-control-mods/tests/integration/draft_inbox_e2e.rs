@@ -7918,6 +7918,15 @@ async fn e2e_task_complete_auto_archives_process_data_store_on_mainline_branch()
         .error_for_status()
         .unwrap();
 
+    let initial_bare_out = StdCommand::new("git")
+        .args(["-C", data_bare.to_str().unwrap(), "rev-parse", "main"])
+        .output()
+        .unwrap();
+    assert!(initial_bare_out.status.success());
+    let initial_bare_head = String::from_utf8_lossy(&initial_bare_out.stdout)
+        .trim()
+        .to_string();
+
     let ord: MigrationOrder = client
         .post(format!(
             "{ctrl_url}/api/v1/workspaces/{}/migrate",
@@ -7958,7 +7967,11 @@ async fn e2e_task_complete_auto_archives_process_data_store_on_mainline_branch()
             .items
             .iter()
             .any(|i| i.status == TaskItemStatus::Completed)
-            && det.workspace.data_repo_head_sha.is_some()
+            && det
+                .workspace
+                .data_repo_head_sha
+                .as_deref()
+                .is_some_and(|sha| sha != initial_bare_head.as_str())
         {
             assert_eq!(det.workspace.data_repo_branch.as_deref(), Some("main"));
             break det.workspace.data_repo_head_sha.unwrap();

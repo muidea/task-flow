@@ -1106,6 +1106,7 @@ async fn activate_on_target(
         },
         scoped_git_token: scoped_tok,
         resolved_resources,
+        initial_runtime_seq: ws_after.runtime_seq,
     };
 
     let expected_data_sha_strict = act_req.runtime_spec.expected_data_sha.clone();

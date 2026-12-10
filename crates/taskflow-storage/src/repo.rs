@@ -117,6 +117,7 @@ struct WorkspaceRow {
     active_item_id: Option<String>,
     pending_interaction_json: Option<String>,
     last_error: Option<String>,
+    runtime_seq: i64,
     version: i64,
     created_at: String,
     updated_at: String,
@@ -452,6 +453,7 @@ impl WorkspaceRow {
             active_item_id: self.active_item_id,
             pending_interaction,
             last_error: self.last_error,
+            runtime_seq: self.runtime_seq.max(0) as u64,
             version: self.version,
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -599,7 +601,7 @@ const WORKSPACE_SELECT: &str = r#"
            resource_bundle_digest, node_synced_resource_digest,
            default_acp_model, default_acp_thought_level,
            active_task_id, active_item_id, pending_interaction_json,
-           last_error, version, created_at, updated_at
+           last_error, runtime_seq, version, created_at, updated_at
     FROM workspaces
 "#;
 
@@ -1180,9 +1182,10 @@ impl TaskFlowRepo {
                 Option<String>,
                 Option<String>,
                 String,
+                i64,
             );
             let ws_info: Option<WsHeartbeatRow> = sqlx::query_as(
-                "SELECT assigned_node_id, current_epoch, instance_token, status, resource_bundle_digest, node_synced_resource_digest, updated_at FROM workspaces WHERE workspace_id = ?",
+                "SELECT assigned_node_id, current_epoch, instance_token, status, resource_bundle_digest, node_synced_resource_digest, updated_at, runtime_seq FROM workspaces WHERE workspace_id = ?",
             )
             .bind(&report.workspace_id)
             .fetch_optional(&mut *tx)
@@ -1197,11 +1200,14 @@ impl TaskFlowRepo {
                 db_resource_bundle_digest,
                 db_node_synced_resource_digest,
                 ws_updated_at,
+                raw_runtime_seq,
             )) = ws_info
             else {
                 fenced_workspace_ids.push(report.workspace_id.clone());
                 continue;
             };
+            let db_runtime_seq = raw_runtime_seq.max(0) as u64;
+            let stale_runtime_seq = report.runtime_seq > 0 && report.runtime_seq < db_runtime_seq;
 
             let owner_match = assigned_node.as_deref() == Some(node_id)
                 && current_epoch == report.epoch
@@ -1244,6 +1250,16 @@ impl TaskFlowRepo {
                 }
             }
 
+            // A delayed pre-completion heartbeat (runtime_seq < db_runtime_seq) arriving after
+            // fast completion/state-commit must be ignored cleanly rather than fencing the owner.
+            if owner_match
+                && status == "COMPLETED"
+                && !just_completed_migration
+                && stale_runtime_seq
+            {
+                continue;
+            }
+
             let completed_idle_owner = owner_match
                 && status == "COMPLETED"
                 && !just_completed_migration
@@ -1254,6 +1270,9 @@ impl TaskFlowRepo {
                     || completed_idle_owner);
             if !valid_owner {
                 fenced_workspace_ids.push(report.workspace_id.clone());
+                continue;
+            }
+            if stale_runtime_seq {
                 continue;
             }
 
@@ -1279,7 +1298,9 @@ impl TaskFlowRepo {
                 || report.data_repo_branch.is_some()
                 || report.synced_commit_sha.is_some()
                 || &effective_synced_digest != db_synced
+                || report.runtime_seq > db_runtime_seq
             {
+                let report_seq_i64 = report.runtime_seq.min(i64::MAX as u64) as i64;
                 sqlx::query(
                     r#"
                     UPDATE workspaces
@@ -1289,7 +1310,8 @@ impl TaskFlowRepo {
                         data_repo_dirty_count = ?,
                         data_disk_used_mb = ?,
                         node_synced_commit_sha = COALESCE(?, node_synced_commit_sha),
-                        node_synced_resource_digest = ?
+                        node_synced_resource_digest = ?,
+                        runtime_seq = CASE WHEN ? > runtime_seq THEN ? ELSE runtime_seq END
                     WHERE workspace_id = ?
                     "#,
                 )
@@ -1300,6 +1322,8 @@ impl TaskFlowRepo {
                 .bind(report.data_disk_used_mb as i64)
                 .bind(&report.synced_commit_sha)
                 .bind(&effective_synced_digest)
+                .bind(report_seq_i64)
+                .bind(report_seq_i64)
                 .bind(&report.workspace_id)
                 .execute(&mut *tx)
                 .await
@@ -1310,6 +1334,8 @@ impl TaskFlowRepo {
                 resource_drift_workspace_ids.push(report.workspace_id.clone());
             }
 
+            // Heartbeat never directly mutates `task_items.status` or forces `IDLE -> ACTIVE`;
+            // when the runtime reports no active execution while DB still shows ACTIVE, heal rollup.
             if status == "ACTIVE"
                 && matches!(
                     report.status,
@@ -1332,90 +1358,6 @@ impl TaskFlowRepo {
                 if has_inflight_migration.is_none() {
                     self.recompute_rollup_tx(&mut tx, &report.workspace_id)
                         .await?;
-                }
-            } else if status == "IDLE"
-                && report.has_active_execution
-                && report.status == WorkspaceStatus::Active
-            {
-                let has_inflight_migration: Option<(i64,)> = sqlx::query_as(
-                    r#"
-                    SELECT 1 FROM migration_orders
-                    WHERE workspace_id = ?
-                      AND phase IN ('PRE_FETCHING', 'QUIESCING_SOURCE', 'ACTIVATING_TARGET')
-                    LIMIT 1
-                    "#,
-                )
-                .bind(&report.workspace_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db_err)?;
-                if has_inflight_migration.is_none() {
-                    let active_item_id_trimmed = report
-                        .active_item_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    let active_item_is_terminal = if let Some(active_iid) = active_item_id_trimmed {
-                        let item_status_row: Option<(String,)> = sqlx::query_as(
-                            "SELECT status FROM task_items WHERE item_id = ? AND workspace_id = ?",
-                        )
-                        .bind(active_iid)
-                        .bind(&report.workspace_id)
-                        .fetch_optional(&mut *tx)
-                        .await
-                        .map_err(db_err)?;
-                        item_status_row.is_some_and(|(s,)| {
-                            matches!(s.as_str(), "COMPLETED" | "FAILED" | "SKIPPED")
-                        })
-                    } else {
-                        false
-                    };
-                    if !active_item_is_terminal {
-                        if let Some(active_iid) = active_item_id_trimmed {
-                            let res = sqlx::query(
-                                r#"
-                                UPDATE task_items
-                                SET status = 'RUNNING',
-                                    started_at = COALESCE(started_at, ?),
-                                    updated_at = ?
-                                WHERE item_id = ?
-                                  AND workspace_id = ?
-                                  AND status IN ('READY', 'PENDING', 'SESSION_IDLE')
-                                "#,
-                            )
-                            .bind(&now)
-                            .bind(&now)
-                            .bind(active_iid)
-                            .bind(&report.workspace_id)
-                            .execute(&mut *tx)
-                            .await
-                            .map_err(db_err)?;
-                            if res.rows_affected() == 1 {
-                                sqlx::query(
-                                    "UPDATE workspaces SET active_item_id = ? WHERE workspace_id = ?",
-                                )
-                                .bind(active_iid)
-                                .bind(&report.workspace_id)
-                                .execute(&mut *tx)
-                                .await
-                                .map_err(db_err)?;
-                            }
-                        }
-                        self.recompute_rollup_tx(&mut tx, &report.workspace_id)
-                            .await?;
-                        sqlx::query(
-                            r#"
-                            UPDATE workspaces
-                            SET status = 'ACTIVE', updated_at = ?, version = version + 1
-                            WHERE workspace_id = ? AND status = 'IDLE'
-                            "#,
-                        )
-                        .bind(&now)
-                        .bind(&report.workspace_id)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(db_err)?;
-                    }
                 }
             }
         }
@@ -2384,19 +2326,32 @@ impl TaskFlowRepo {
         req: ReportWorkspaceStatusRequest,
     ) -> TaskFlowResult<Workspace> {
         let mut tx = self.begin_write().await?;
-        type ReportWorkspaceRow = (i64, Option<String>, String, Option<String>, Option<String>);
+        type ReportWorkspaceRow = (
+            i64,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+            i64,
+        );
         let row: Option<ReportWorkspaceRow> = sqlx::query_as(
-            "SELECT current_epoch, instance_token, status, pending_interaction_json, last_error FROM workspaces WHERE workspace_id = ?",
+            "SELECT current_epoch, instance_token, status, pending_interaction_json, last_error, runtime_seq FROM workspaces WHERE workspace_id = ?",
         )
         .bind(workspace_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?;
 
-        let (current_epoch, instance_token, status_str, cur_pending_json, cur_last_error) = row
-            .ok_or_else(|| {
-                TaskFlowError::NotFound(format!("workspace {workspace_id} not found"))
-            })?;
+        let (
+            current_epoch,
+            instance_token,
+            status_str,
+            cur_pending_json,
+            cur_last_error,
+            raw_runtime_seq,
+        ) = row.ok_or_else(|| {
+            TaskFlowError::NotFound(format!("workspace {workspace_id} not found"))
+        })?;
 
         if req.epoch != current_epoch {
             return Err(TaskFlowError::EpochFenced(format!(
@@ -2408,6 +2363,17 @@ impl TaskFlowRepo {
             return Err(TaskFlowError::EpochFenced(format!(
                 "workspace {workspace_id} instance_token mismatch at epoch {current_epoch}"
             )));
+        }
+
+        let db_runtime_seq = raw_runtime_seq.max(0) as u64;
+        let is_background_item_terminal_report =
+            req.status.is_none() && req.item_status.is_some_and(|s| s.is_terminal());
+        if !is_background_item_terminal_report
+            && req.runtime_seq > 0
+            && req.runtime_seq < db_runtime_seq
+        {
+            tx.commit().await.map_err(db_err)?;
+            return self.get_workspace(workspace_id).await;
         }
 
         if status_str == "COMPLETED" && req.status.is_some_and(|s| s != WorkspaceStatus::Completed)
@@ -2433,45 +2399,64 @@ impl TaskFlowRepo {
 
         if let Some(ref item_id) = req.active_item_id {
             if let Some(item_status) = req.item_status {
-                let started_at_opt =
-                    if item_status == TaskItemStatus::Running || item_status.is_terminal() {
-                        Some(now.clone())
+                // During pre_checkpoint fast reporting, keep a completing item in SESSION_IDLE
+                // (never COMPLETED) so work_tasks/workspaces do not enter a half-completed state
+                // before STATE_COMMIT and so checkpoint_push failures can still transition to FAILED.
+                let effective_item_status =
+                    if req.pre_checkpoint && item_status == TaskItemStatus::Completed {
+                        TaskItemStatus::SessionIdle
                     } else {
-                        None
+                        item_status
                     };
-                let completed_at = if item_status.is_terminal() {
+                let effective_progress_pct =
+                    if req.pre_checkpoint && item_status == TaskItemStatus::Completed {
+                        req.item_progress_pct.map(|p| p.min(99))
+                    } else {
+                        req.item_progress_pct
+                    };
+                let started_at_opt = if effective_item_status == TaskItemStatus::Running
+                    || effective_item_status.is_terminal()
+                {
                     Some(now.clone())
                 } else {
                     None
                 };
+                let completed_at = if effective_item_status.is_terminal() {
+                    Some(now.clone())
+                } else {
+                    None
+                };
+                let cur_item_st: Option<(String,)> = sqlx::query_as(
+                    "SELECT status FROM task_items WHERE item_id = ? AND workspace_id = ?",
+                )
+                .bind(item_id)
+                .bind(workspace_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
                 let mut skip_item_status_overwrite = false;
-                if !item_status.is_terminal() {
-                    let cur_item_st: Option<(String,)> = sqlx::query_as(
-                        "SELECT status FROM task_items WHERE item_id = ? AND workspace_id = ?",
+                if let Some((st_str,)) = cur_item_st
+                    && let Some(cur_st) = TaskItemStatus::parse(&st_str)
+                    && !crate::fsm::can_transition_task_item_status(
+                        cur_st,
+                        effective_item_status,
+                        crate::fsm::ItemTransitionSource::RuntimeReport,
                     )
-                    .bind(item_id)
-                    .bind(workspace_id)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(db_err)?;
-                    if let Some((st_str,)) = cur_item_st {
-                        if matches!(st_str.as_str(), "COMPLETED" | "FAILED" | "SKIPPED") {
-                            if item_status == TaskItemStatus::Running {
-                                sqlx::query(
-                                    "UPDATE task_items SET started_at = COALESCE(started_at, ?) WHERE item_id = ? AND workspace_id = ?",
-                                )
-                                .bind(&started_at_opt)
-                                .bind(item_id)
-                                .bind(workspace_id)
-                                .execute(&mut *tx)
-                                .await
-                                .map_err(db_err)?;
-                                tx.commit().await.map_err(db_err)?;
-                                return self.get_workspace(workspace_id).await;
-                            }
-                            skip_item_status_overwrite = true;
-                        }
+                {
+                    if cur_st.is_terminal() && effective_item_status == TaskItemStatus::Running {
+                        sqlx::query(
+                            "UPDATE task_items SET started_at = COALESCE(started_at, ?) WHERE item_id = ? AND workspace_id = ?",
+                        )
+                        .bind(&started_at_opt)
+                        .bind(item_id)
+                        .bind(workspace_id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db_err)?;
+                        tx.commit().await.map_err(db_err)?;
+                        return self.get_workspace(workspace_id).await;
                     }
+                    skip_item_status_overwrite = true;
                 }
                 if !skip_item_status_overwrite {
                     sqlx::query(
@@ -2485,8 +2470,8 @@ impl TaskFlowRepo {
                         WHERE item_id = ? AND workspace_id = ?
                         "#,
                     )
-                    .bind(item_status.as_str())
-                    .bind(req.item_progress_pct.map(|p| p.min(100) as i32))
+                    .bind(effective_item_status.as_str())
+                    .bind(effective_progress_pct.map(|p| p.min(100) as i32))
                     .bind(&started_at_opt)
                     .bind(&completed_at)
                     .bind(&now)
@@ -2518,8 +2503,6 @@ impl TaskFlowRepo {
                 .map(|pi| serde_json::to_string(pi).ok())
         };
 
-        let is_background_item_terminal_report =
-            req.status.is_none() && req.item_status.is_some_and(|s| s.is_terminal());
         let ws_active_task_bind = if is_background_item_terminal_report {
             None
         } else {
@@ -2529,6 +2512,11 @@ impl TaskFlowRepo {
             None
         } else {
             req.active_item_id.as_deref()
+        };
+        let report_seq_bind = if is_background_item_terminal_report {
+            0i64
+        } else {
+            req.runtime_seq.min(i64::MAX as u64) as i64
         };
 
         let next_pending_json = match &pending_json_update {
@@ -2554,6 +2542,7 @@ impl TaskFlowRepo {
                     active_item_id = COALESCE(?, active_item_id),
                     pending_interaction_json = ?,
                     last_error = COALESCE(?, last_error),
+                    runtime_seq = CASE WHEN ? > runtime_seq THEN ? ELSE runtime_seq END,
                     updated_at = ?,
                     version = version + ?
                 WHERE workspace_id = ?
@@ -2564,6 +2553,8 @@ impl TaskFlowRepo {
             .bind(ws_active_item_bind)
             .bind(pi_opt)
             .bind(&err_msg)
+            .bind(report_seq_bind)
+            .bind(report_seq_bind)
             .bind(&now)
             .bind(version_delta)
             .bind(workspace_id)
@@ -2578,6 +2569,7 @@ impl TaskFlowRepo {
                     active_task_id = COALESCE(?, active_task_id),
                     active_item_id = COALESCE(?, active_item_id),
                     last_error = COALESCE(?, last_error),
+                    runtime_seq = CASE WHEN ? > runtime_seq THEN ? ELSE runtime_seq END,
                     updated_at = ?,
                     version = version + ?
                 WHERE workspace_id = ?
@@ -2587,6 +2579,8 @@ impl TaskFlowRepo {
             .bind(ws_active_task_bind)
             .bind(ws_active_item_bind)
             .bind(&err_msg)
+            .bind(report_seq_bind)
+            .bind(report_seq_bind)
             .bind(&now)
             .bind(version_delta)
             .bind(workspace_id)
@@ -2595,7 +2589,8 @@ impl TaskFlowRepo {
             .map_err(db_err)?;
         }
 
-        self.recompute_rollup_tx(&mut tx, workspace_id).await?;
+        self.recompute_rollup_tx_with_options(&mut tx, workspace_id, !req.pre_checkpoint)
+            .await?;
         tx.commit().await.map_err(db_err)?;
         self.get_workspace(workspace_id).await
     }
@@ -3952,6 +3947,25 @@ impl TaskFlowRepo {
         if cur_epoch != expected_epoch || !matches!(ws_status.as_str(), "IDLE" | "ACTIVE") {
             return Ok(false);
         }
+        let cur_item_row: Option<(String,)> =
+            sqlx::query_as("SELECT status FROM task_items WHERE item_id = ? AND workspace_id = ?")
+                .bind(item_id)
+                .bind(workspace_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let Some((cur_item_status,)) = cur_item_row else {
+            return Ok(false);
+        };
+        if !TaskItemStatus::parse(&cur_item_status).is_some_and(|st| {
+            crate::fsm::can_transition_task_item_status(
+                st,
+                TaskItemStatus::Running,
+                crate::fsm::ItemTransitionSource::ControlDispatch,
+            )
+        }) {
+            return Ok(false);
+        }
         let now = now_utc_str();
         let res = sqlx::query(
             r#"
@@ -4063,6 +4077,26 @@ impl TaskFlowRepo {
         item_id: &str,
     ) -> TaskFlowResult<bool> {
         let mut tx = self.begin_write().await?;
+        let cur_item_row: Option<(String,)> =
+            sqlx::query_as("SELECT status FROM task_items WHERE item_id = ? AND workspace_id = ?")
+                .bind(item_id)
+                .bind(workspace_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        if !cur_item_row
+            .and_then(|(s,)| TaskItemStatus::parse(&s))
+            .is_some_and(|st| {
+                st == TaskItemStatus::SessionIdle
+                    && crate::fsm::can_transition_task_item_status(
+                        st,
+                        TaskItemStatus::Running,
+                        crate::fsm::ItemTransitionSource::ControlDispatch,
+                    )
+            })
+        {
+            return Ok(false);
+        }
         let now = now_utc_str();
         let res = sqlx::query(
             r#"
@@ -4096,6 +4130,26 @@ impl TaskFlowRepo {
         item_id: &str,
     ) -> TaskFlowResult<bool> {
         let mut tx = self.begin_write().await?;
+        let cur_item_row: Option<(String,)> =
+            sqlx::query_as("SELECT status FROM task_items WHERE item_id = ? AND workspace_id = ?")
+                .bind(item_id)
+                .bind(workspace_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        if !cur_item_row
+            .and_then(|(s,)| TaskItemStatus::parse(&s))
+            .is_some_and(|st| {
+                st == TaskItemStatus::Running
+                    && crate::fsm::can_transition_task_item_status(
+                        st,
+                        TaskItemStatus::SessionIdle,
+                        crate::fsm::ItemTransitionSource::ControlDispatch,
+                    )
+            })
+        {
+            return Ok(false);
+        }
         let now = now_utc_str();
         let res = sqlx::query(
             r#"
@@ -4397,6 +4451,16 @@ impl TaskFlowRepo {
         tx: &mut sqlx::Transaction<'_, Sqlite>,
         workspace_id: &str,
     ) -> TaskFlowResult<()> {
+        self.recompute_rollup_tx_with_options(tx, workspace_id, true)
+            .await
+    }
+
+    pub(crate) async fn recompute_rollup_tx_with_options(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        workspace_id: &str,
+        allow_workspace_completed: bool,
+    ) -> TaskFlowResult<()> {
         let task_rows: Vec<WorkTaskRow> = sqlx::query_as(
             r#"
             SELECT task_id, workspace_id, seq_order, name, goal_description,
@@ -4542,7 +4606,11 @@ impl TaskFlowRepo {
                 let next_ws = if !task_statuses.is_empty()
                     && task_statuses.iter().all(|s| *s == TaskStatus::Completed)
                 {
-                    WorkspaceStatus::Completed
+                    if allow_workspace_completed || assigned_node_id.is_none() {
+                        WorkspaceStatus::Completed
+                    } else {
+                        WorkspaceStatus::Idle
+                    }
                 } else if items
                     .iter()
                     .any(|i| i.status == TaskItemStatus::AwaitingInput)
@@ -4562,7 +4630,7 @@ impl TaskFlowRepo {
                 } else if assigned_node_id.is_some()
                     && items.iter().all(|i| i.status.is_satisfied_dependency())
                 {
-                    if task_statuses.is_empty() {
+                    if task_statuses.is_empty() || !allow_workspace_completed {
                         WorkspaceStatus::Idle
                     } else {
                         WorkspaceStatus::Completed
@@ -4668,11 +4736,12 @@ impl TaskFlowRepo {
             i64,
             Option<String>,
             Option<String>,
+            i64,
         );
         let ws_row: Option<WsGuardRow> = sqlx::query_as(
             r#"
             SELECT current_epoch, instance_token, head_state_id, assigned_node_id, context_revision,
-                   data_repo_branch, data_repo_head_sha
+                   data_repo_branch, data_repo_head_sha, runtime_seq
             FROM workspaces
             WHERE workspace_id = ?
             "#,
@@ -4690,9 +4759,12 @@ impl TaskFlowRepo {
             current_rev,
             data_repo_branch,
             data_repo_head_sha,
+            raw_runtime_seq,
         ) = ws_row.ok_or_else(|| {
             TaskFlowError::NotFound(format!("workspace {workspace_id} not found"))
         })?;
+        let db_runtime_seq = raw_runtime_seq.max(0) as u64;
+        let stale_runtime_seq = req.runtime_seq > 0 && req.runtime_seq < db_runtime_seq;
 
         if req.epoch != current_epoch {
             return Err(TaskFlowError::EpochFenced(format!(
@@ -4776,29 +4848,73 @@ impl TaskFlowRepo {
                 || req.structured_outcome.is_some()
                 || req.item_error.is_some()
             {
-                let item_status_str = req.item_status.map(|s| s.as_str().to_string());
-                let outcome_json = req
-                    .structured_outcome
+                let cur_item_row: Option<(String,)> = sqlx::query_as(
+                    "SELECT status FROM task_items WHERE item_id = ? AND workspace_id = ?",
+                )
+                .bind(item_id)
+                .bind(workspace_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                let cur_item_st = cur_item_row
                     .as_ref()
-                    .and_then(|v| serde_json::to_string(v).ok());
-                let started_at_opt = if req
-                    .item_status
-                    .is_some_and(|s| s == TaskItemStatus::Running || s.is_terminal())
+                    .and_then(|(s,)| TaskItemStatus::parse(s));
+                let allow_status_update = !stale_runtime_seq
+                    && match (cur_item_st, req.item_status) {
+                        (Some(cur_st), Some(next_st)) => {
+                            crate::fsm::can_transition_task_item_status(
+                                cur_st,
+                                next_st,
+                                crate::fsm::ItemTransitionSource::StateCommit,
+                            )
+                        }
+                        _ => true,
+                    };
+                let allow_meta_enrichment = cur_item_st != Some(TaskItemStatus::Skipped)
+                    && !stale_runtime_seq
+                    && (allow_status_update || req.item_status.is_none());
+                let item_status_bind = if allow_status_update {
+                    req.item_status.map(|s| s.as_str().to_string())
+                } else {
+                    None
+                };
+                let pct_bind = if allow_status_update && allow_meta_enrichment {
+                    req.item_progress_pct.map(|p| p.min(100) as i32)
+                } else {
+                    None
+                };
+                let outcome_json = if allow_meta_enrichment {
+                    req.structured_outcome
+                        .as_ref()
+                        .and_then(|v| serde_json::to_string(v).ok())
+                } else {
+                    None
+                };
+                let err_bind = if allow_meta_enrichment {
+                    req.item_error.clone()
+                } else {
+                    None
+                };
+                let started_at_opt = if allow_status_update
+                    && req
+                        .item_status
+                        .is_some_and(|s| s == TaskItemStatus::Running || s.is_terminal())
                 {
                     Some(now.clone())
                 } else {
                     None
                 };
-                let completed_at = if req.item_status.is_some_and(|s| s.is_terminal()) {
-                    Some(now.clone())
-                } else {
-                    None
-                };
+                let completed_at =
+                    if allow_status_update && req.item_status.is_some_and(|s| s.is_terminal()) {
+                        Some(now.clone())
+                    } else {
+                        None
+                    };
                 sqlx::query(
                     r#"
                     UPDATE task_items
-                    SET status = CASE WHEN status = 'SKIPPED' THEN status ELSE COALESCE(?, status) END,
-                        progress_pct = CASE WHEN status = 'SKIPPED' THEN progress_pct ELSE COALESCE(?, progress_pct) END,
+                    SET status = COALESCE(?, status),
+                        progress_pct = COALESCE(?, progress_pct),
                         structured_outcome_json = COALESCE(?, structured_outcome_json),
                         last_error = COALESCE(?, last_error),
                         started_at = COALESCE(started_at, ?),
@@ -4807,10 +4923,10 @@ impl TaskFlowRepo {
                     WHERE item_id = ? AND workspace_id = ?
                     "#,
                 )
-                .bind(item_status_str)
-                .bind(req.item_progress_pct.map(|p| p.min(100) as i32))
+                .bind(&item_status_bind)
+                .bind(pct_bind)
                 .bind(outcome_json)
-                .bind(&req.item_error)
+                .bind(&err_bind)
                 .bind(&started_at_opt)
                 .bind(&completed_at)
                 .bind(&now)
@@ -4822,6 +4938,7 @@ impl TaskFlowRepo {
             }
         }
 
+        let commit_seq_bind = req.runtime_seq.min(i64::MAX as u64) as i64;
         sqlx::query(
             r#"
             UPDATE workspaces
@@ -4834,6 +4951,7 @@ impl TaskFlowRepo {
                 data_repo_head_sha = COALESCE(?, data_repo_head_sha),
                 active_task_id = COALESCE(?, active_task_id),
                 active_item_id = COALESCE(?, active_item_id),
+                runtime_seq = CASE WHEN ? > runtime_seq THEN ? ELSE runtime_seq END,
                 updated_at = ?,
                 version = version + 1
             WHERE workspace_id = ?
@@ -4848,6 +4966,8 @@ impl TaskFlowRepo {
         .bind(&req.data_repo_commit_sha)
         .bind(&req.trigger_task_id)
         .bind(&req.trigger_item_id)
+        .bind(commit_seq_bind)
+        .bind(commit_seq_bind)
         .bind(&now)
         .bind(workspace_id)
         .execute(&mut *tx)
@@ -5526,6 +5646,7 @@ impl TaskFlowRepo {
                 active_data_dir = NULL,
                 node_synced_commit_sha = NULL,
                 node_synced_resource_digest = NULL,
+                runtime_seq = 0,
                 updated_at = ?, version = version + 1
             WHERE workspace_id = ?
             "#,

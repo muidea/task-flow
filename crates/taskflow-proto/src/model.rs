@@ -783,6 +783,8 @@ pub struct Workspace {
     pub active_item_id: Option<String>,
     pub pending_interaction: Option<PendingInteraction>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub runtime_seq: u64,
     pub version: i64,
     pub created_at: String,
     pub updated_at: String,
@@ -1249,6 +1251,8 @@ pub struct WorkspaceRuntimeStateFile {
     pub work_dir: Option<String>,
     #[serde(default)]
     pub process_data_store: Option<ProcessDataStoreConfig>,
+    #[serde(default)]
+    pub runtime_seq: u64,
     pub status: WorkspaceStatus,
     pub saved_at: String,
 }
@@ -1415,4 +1419,6 @@ pub struct HostedWorkspaceReport {
     pub synced_commit_sha: Option<String>,
     #[serde(default)]
     pub local_resource_digest: Option<String>,
+    #[serde(default)]
+    pub runtime_seq: u64,
 }

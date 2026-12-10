@@ -861,6 +861,8 @@ pub struct CommitWorkspaceStateRequest {
     pub data_repo_branch: Option<String>,
     #[serde(default)]
     pub data_repo_commit_sha: Option<String>,
+    #[serde(default)]
+    pub runtime_seq: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -885,6 +887,10 @@ pub struct ReportWorkspaceStatusRequest {
     pub last_error: Option<String>,
     #[serde(default)]
     pub disk_quota_exceeded: bool,
+    #[serde(default)]
+    pub runtime_seq: u64,
+    #[serde(default)]
+    pub pre_checkpoint: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

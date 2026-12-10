@@ -531,8 +531,10 @@ pub struct HostedWorkspaceRuntime {
     pub pending_interaction: Option<PendingInteraction>,
     pub last_ipc_outcome: Option<Value>,
     pub items_runtime_summary: BTreeMap<String, (TaskItemStatus, u8)>,
+    pub item_transition_seqs: HashMap<String, u64>,
     pub local_head_sha: Option<String>,
     pub attempt_counter: u32,
+    pub runtime_seq: u64,
     pub last_activity_at: String,
     pub ring: Arc<StdMutex<OutputRingBuffer>>,
     pending_redactor: Option<Arc<SecretRedactor>>,
@@ -547,6 +549,17 @@ pub struct HostedWorkspaceRuntime {
 }
 
 impl HostedWorkspaceRuntime {
+    fn next_runtime_seq(&mut self) -> u64 {
+        self.runtime_seq = self.runtime_seq.saturating_add(1);
+        self.runtime_seq
+    }
+
+    fn next_item_runtime_seq(&mut self, item_id: &str) -> u64 {
+        let seq = self.next_runtime_seq();
+        self.item_transition_seqs.insert(item_id.to_string(), seq);
+        seq
+    }
+
     fn has_active_execution(&self) -> bool {
         self.active_run.is_some() || self.active_acp_turn.is_some()
     }
@@ -631,6 +644,7 @@ impl HostedWorkspaceRuntime {
             data_disk_used_mb: self.data_disk_used_mb,
             synced_commit_sha: self.synced_commit_sha.clone(),
             local_resource_digest: self.synced_resource_digest.clone(),
+            runtime_seq: self.runtime_seq,
         }
     }
 
@@ -653,6 +667,7 @@ impl HostedWorkspaceRuntime {
                 safe.credential_ref = None;
                 safe
             }),
+            runtime_seq: self.runtime_seq,
             status: self.status,
             saved_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         }
@@ -1195,6 +1210,7 @@ async fn activate_workspace_session(
     if let Some(existing_rt) = workspaces.read().await.get(&req.workspace_id).cloned() {
         let mut guard = existing_rt.lock().await;
         if guard.epoch == req.new_epoch && guard.instance_token == req.instance_token {
+            guard.runtime_seq = guard.runtime_seq.max(req.initial_runtime_seq);
             return Ok(taskflow_proto::ActivateWorkspaceResponse {
                 workspace_id: req.workspace_id.clone(),
                 epoch: req.new_epoch,
@@ -1355,8 +1371,10 @@ async fn activate_workspace_session(
         pending_interaction: None,
         last_ipc_outcome: None,
         items_runtime_summary: BTreeMap::new(),
+        item_transition_seqs: HashMap::new(),
         local_head_sha: Some(checkout.checked_out_sha.clone()),
         attempt_counter: 0,
+        runtime_seq: req.initial_runtime_seq,
         last_activity_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         ring: Arc::new(StdMutex::new({
             let mut r = OutputRingBuffer::new(&req.workspace_id, DEFAULT_RING_CAPACITY_BYTES);
@@ -2047,6 +2065,8 @@ async fn build_running_safepoint_report(
         clear_pending_interaction: false,
         last_error: None,
         disk_quota_exceeded: false,
+        runtime_seq: g.runtime_seq,
+        pre_checkpoint: false,
     })
 }
 
@@ -2233,6 +2253,7 @@ async fn spawn_item_into_runtime(
         .items_runtime_summary
         .insert(item.item_id.clone(), (TaskItemStatus::Running, 0));
     guard.last_activity_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let start_runtime_seq = guard.next_item_runtime_seq(&item.item_id);
     guard.active_run = Some(ActiveItemRun {
         process: process.clone(),
         ipc: ipc_server.clone(),
@@ -2299,6 +2320,8 @@ async fn spawn_item_into_runtime(
                     clear_pending_interaction: false,
                     last_error: None,
                     disk_quota_exceeded: false,
+                    runtime_seq: start_runtime_seq,
+                    pre_checkpoint: false,
                 },
             )
             .await;
@@ -2502,7 +2525,7 @@ async fn spawn_item_into_runtime(
             "workspace item process exited"
         );
 
-        let ckpt_lock = {
+        let (ckpt_lock, end_runtime_seq) = {
             let mut g = rt_clone.lock().await;
             g.active_run.take();
             g.apply_pending_redactor_if_idle();
@@ -2519,6 +2542,7 @@ async fn spawn_item_into_runtime(
             if let Some(ref fp) = facts_patch {
                 merge_value_inplace(&mut g.shared_facts_pending, fp);
             }
+            let seq = g.next_item_runtime_seq(&item.item_id);
 
             {
                 let mut r = ring.lock().unwrap();
@@ -2537,7 +2561,7 @@ async fn spawn_item_into_runtime(
                     timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
                 });
             }
-            g.checkpoint_commit_lock.clone()
+            (g.checkpoint_commit_lock.clone(), seq)
         };
 
         let _ckpt_guard = ckpt_lock.lock_owned().await;
@@ -2622,6 +2646,14 @@ async fn spawn_item_into_runtime(
             g.local_head_sha = Some(ckpt.git_commit_sha.clone());
             g.synced_commit_sha = Some(ckpt.git_commit_sha.clone());
             g.context_revision = g.context_revision.max(ckpt.context_file.context_revision);
+            let commit_seq = if g.epoch == epoch
+                && g.instance_token == instance_token
+                && g.item_transition_seqs.get(&item.item_id).copied() == Some(end_runtime_seq)
+            {
+                g.next_item_runtime_seq(&item.item_id)
+            } else {
+                end_runtime_seq
+            };
             let cursor = g.session_cursor.clone();
             let dbranch = g.data_repo_branch.clone();
             let dsha = g.data_repo_head_sha.clone();
@@ -2634,6 +2666,7 @@ async fn spawn_item_into_runtime(
                 epoch,
                 ckpt.context_file.context_revision,
                 &instance_token,
+                commit_seq,
                 Some(task.task_id.clone()),
                 Some(item.item_id.clone()),
                 cursor,
@@ -2667,6 +2700,10 @@ async fn spawn_item_into_runtime(
             ring.lock()
                 .unwrap()
                 .push_system_note(format!("checkpoint_push failed: {e}"));
+            let fail_seq = {
+                let mut g = rt_clone.lock().await;
+                g.next_item_runtime_seq(&item.item_id)
+            };
             if let Err(report_err) = post_workspace_status_report(
                 &http,
                 &config,
@@ -2683,6 +2720,8 @@ async fn spawn_item_into_runtime(
                     clear_pending_interaction: true,
                     last_error: Some(e.to_string()),
                     disk_quota_exceeded: matches!(e, TaskFlowError::InsufficientDisk(_)),
+                    runtime_seq: fail_seq,
+                    pre_checkpoint: false,
                 },
             )
             .await
@@ -2828,6 +2867,7 @@ async fn handle_ipc_inbound(
             let epoch = g.epoch;
             let tok = g.instance_token.clone();
             let pct = g.live_progress_pct;
+            let await_seq = g.next_item_runtime_seq(item_id);
             let _ = write_runtime_state_atomic(
                 &g.workspace_dir,
                 &g.runtime_state_file(&config.node_id),
@@ -2851,6 +2891,8 @@ async fn handle_ipc_inbound(
                     clear_pending_interaction: false,
                     last_error: None,
                     disk_quota_exceeded: false,
+                    runtime_seq: await_seq,
+                    pre_checkpoint: false,
                 },
             )
             .await;
@@ -2900,6 +2942,7 @@ async fn handle_ipc_inbound(
                 });
             let epoch = g.epoch;
             let tok = g.instance_token.clone();
+            let _ = g.next_runtime_seq();
             drop(g);
 
             let _ = post_submit_proposals(
@@ -2925,6 +2968,7 @@ async fn handle_ipc_inbound(
             let epoch = g.epoch;
             let tok = g.instance_token.clone();
             let pct = g.live_progress_pct;
+            let idle_seq = g.next_item_runtime_seq(item_id);
             g.items_runtime_summary
                 .insert(item_id.to_string(), (TaskItemStatus::SessionIdle, pct));
             drop(g);
@@ -2945,6 +2989,8 @@ async fn handle_ipc_inbound(
                     clear_pending_interaction: false,
                     last_error: None,
                     disk_quota_exceeded: false,
+                    runtime_seq: idle_seq,
+                    pre_checkpoint: false,
                 },
             )
             .await;
@@ -3028,6 +3074,10 @@ async fn check_interaction_timeout(
             let tid = g.active_task.as_ref().map(|t| t.task_id.clone());
             let iid = g.active_item.as_ref().map(|i| i.item_id.clone());
             let pct = g.live_progress_pct;
+            let pause_seq = match iid.as_deref() {
+                Some(id) => g.next_item_runtime_seq(id),
+                None => g.next_runtime_seq(),
+            };
             drop(g);
 
             let _ = post_workspace_status_report(
@@ -3046,6 +3096,8 @@ async fn check_interaction_timeout(
                     clear_pending_interaction: true,
                     last_error: Some("INTERACTION_TIMEOUT_PAUSED".into()),
                     disk_quota_exceeded: false,
+                    runtime_seq: pause_seq,
+                    pre_checkpoint: false,
                 },
             )
             .await;
@@ -3535,7 +3587,7 @@ async fn quiesce_workspace_inner(
         }
     };
 
-    {
+    let quiesce_seq = {
         let mut g = rt.lock().await;
         g.active_run.take();
         g.active_acp_turn.take();
@@ -3562,10 +3614,12 @@ async fn quiesce_workspace_inner(
             g.status = WorkspaceStatus::Paused;
             g.pending_interaction = None;
         }
+        let seq = g.next_runtime_seq();
         let _ =
             write_runtime_state_atomic(&g.workspace_dir, &g.runtime_state_file(&config.node_id))
                 .await;
-    }
+        seq
+    };
 
     let state_id = post_workspace_state_commit(
         http,
@@ -3574,6 +3628,7 @@ async fn quiesce_workspace_inner(
         epoch,
         ckpt.context_file.context_revision,
         &token,
+        quiesce_seq,
         active_task_id,
         active_item_id,
         session_cursor,
@@ -3692,6 +3747,7 @@ async fn handle_workspace_action(
             } else {
                 WorkspaceStatus::Idle
             };
+            let _ = g.next_runtime_seq();
             Ok(AgentWorkspaceActionResponse {
                 workspace_id: workspace_id.to_string(),
                 status: g.status,
@@ -3942,6 +3998,7 @@ async fn handle_workspace_input_inner(
                 let epoch = g.epoch;
                 let tok = g.instance_token.clone();
                 let tid = g.active_task.as_ref().map(|t| t.task_id.clone());
+                let resume_seq = g.next_item_runtime_seq(&item_id);
                 drop(g);
                 let _ = post_workspace_status_report(
                     http,
@@ -3959,6 +4016,8 @@ async fn handle_workspace_input_inner(
                         clear_pending_interaction: true,
                         last_error: None,
                         disk_quota_exceeded: false,
+                        runtime_seq: resume_seq,
+                        pre_checkpoint: false,
                     },
                 )
                 .await;
@@ -3993,7 +4052,10 @@ async fn handle_workspace_input_inner(
                 let pct = g.live_progress_pct;
                 if let Some(aid) = active_item_id {
                     g.items_runtime_summary
-                        .insert(aid, (TaskItemStatus::Running, pct));
+                        .insert(aid.clone(), (TaskItemStatus::Running, pct));
+                    let _ = g.next_item_runtime_seq(&aid);
+                } else {
+                    let _ = g.next_runtime_seq();
                 }
             }
         }
@@ -4315,6 +4377,7 @@ async fn recover_workspace_after_restart(
     let mut recovered_process_data_store: Option<ProcessDataStoreConfig> = None;
     let mut recovered_resources: Option<taskflow_proto::ResolvedWorkspaceResourcesPayload> = None;
     let mut recovered_orchestrator_token: Option<String> = None;
+    let mut recovered_runtime_seq: u64 = 0;
     let tmp_dir = git_lease.workspace_tmp_dir(&rec.workspace_id);
 
     match fetch_recovery_context_with_retry(http, config, &rec.workspace_id).await {
@@ -4375,6 +4438,7 @@ async fn recover_workspace_after_restart(
             recovered_process_data_store = ctx_resp.process_data_store;
             recovered_resources = ctx_resp.resolved_resources;
             recovered_orchestrator_token = ctx_resp.orchestrator_token;
+            recovered_runtime_seq = ctx_resp.runtime_seq;
         }
         RecoveryContextFetch::Unreachable => {}
     }
@@ -4516,6 +4580,11 @@ async fn recover_workspace_after_restart(
         Arc::new(base_redactor.with_orchestrator_token(recovered_orchestrator_token.as_deref()));
     ring.lock().unwrap().set_redactor(rec_redactor);
 
+    let recovered_seq_seed = if confirmed_by_control {
+        recovered_runtime_seq.max(rec.runtime_seq).saturating_add(1)
+    } else {
+        rec.runtime_seq.saturating_add(64)
+    };
     let rt = Arc::new(Mutex::new(HostedWorkspaceRuntime {
         workspace_id: rec.workspace_id.clone(),
         name: recovered_workspace_name
@@ -4578,8 +4647,10 @@ async fn recover_workspace_after_restart(
             .unwrap_or_default(),
         pending_interaction: None,
         items_runtime_summary: BTreeMap::new(),
+        item_transition_seqs: HashMap::new(),
         local_head_sha: local_head,
         attempt_counter: 0,
+        runtime_seq: recovered_seq_seed,
         last_activity_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         ring,
         pending_redactor: None,
@@ -4685,6 +4756,8 @@ async fn recover_workspace_after_restart(
                     "node restarted; non-resumable item paused for confirmation".into(),
                 ),
                 disk_quota_exceeded: false,
+                runtime_seq: recovered_seq_seed,
+                pre_checkpoint: false,
             },
         )
         .await;
@@ -4799,6 +4872,7 @@ async fn post_workspace_state_commit(
     epoch: i64,
     context_revision: i64,
     instance_token: &str,
+    runtime_seq: u64,
     trigger_task_id: Option<String>,
     trigger_item_id: Option<String>,
     active_item_cursor: Value,
@@ -4835,6 +4909,7 @@ async fn post_workspace_state_commit(
         item_error,
         data_repo_branch,
         data_repo_commit_sha,
+        runtime_seq,
     };
     let mut req = http.post(&url).json(&body);
     if !config.cluster_token.is_empty() {
@@ -5805,6 +5880,7 @@ async fn launch_acp_turn(
         ring,
         default_timeout,
         turn_index,
+        start_runtime_seq,
     ) = {
         let mut g = rt.lock().await;
         if g.has_active_execution() {
@@ -5844,6 +5920,7 @@ async fn launch_acp_turn(
             stop_tx: Some(stop_tx),
             finished_rx: Some(finished_rx),
         });
+        let start_seq = g.next_item_runtime_seq(&item.item_id);
         {
             let mut r = g.ring.lock().unwrap();
             r.push_system_note(format!(
@@ -5878,6 +5955,7 @@ async fn launch_acp_turn(
             g.ring.clone(),
             g.default_input_timeout.clone(),
             t_idx,
+            start_seq,
         )
     };
 
@@ -5891,6 +5969,8 @@ async fn launch_acp_turn(
                 &ws_id,
                 epoch,
                 &instance_token,
+                start_runtime_seq,
+                false,
                 &task.task_id,
                 &item.item_id,
                 WorkspaceStatus::Active,
@@ -6005,13 +6085,14 @@ async fn launch_acp_turn(
                             g.status = WorkspaceStatus::Blocked;
                             g.items_runtime_summary
                                 .insert(item.item_id.clone(), (TaskItemStatus::Failed, pct));
+                            let cancel_seq = g.next_item_runtime_seq(&item.item_id);
                             g.ring.lock().unwrap().push_system_note(format!(
                                 "ACP startup failed (profile={agent_profile}, session_key={session_key}): {err_msg}"
                             ));
-                            Some(pct)
+                            Some((pct, cancel_seq))
                         }
                     };
-                    let Some(pct) = pct_opt else {
+                    let Some((pct, cancel_seq)) = pct_opt else {
                         let _ = finished_tx.send(());
                         return Ok(());
                     };
@@ -6037,6 +6118,8 @@ async fn launch_acp_turn(
                         &ws_id,
                         epoch,
                         &instance_token,
+                        cancel_seq,
+                        true,
                         &task.task_id,
                         &item.item_id,
                         WorkspaceStatus::Blocked,
@@ -6070,6 +6153,7 @@ async fn launch_acp_turn(
                         &ws_id,
                         epoch,
                         &instance_token,
+                        cancel_seq,
                         &task.task_id,
                         &item.item_id,
                         WorkspaceStatus::Blocked,
@@ -6091,7 +6175,11 @@ async fn launch_acp_turn(
                 && session_mode == SessionMode::MultiTurn
             {
                 enum EmptyPromptOutcome {
-                    Ready { epoch: i64, instance_token: String },
+                    Ready {
+                        epoch: i64,
+                        instance_token: String,
+                        runtime_seq: u64,
+                    },
                     Aborted,
                 }
                 let ready_outcome = {
@@ -6123,6 +6211,7 @@ async fn launch_acp_turn(
                         }
                         let activity_now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
                         g.last_activity_at = activity_now.clone();
+                        let empty_idle_seq = g.next_item_runtime_seq(&item.item_id);
                         g.ring.lock().unwrap().broadcast_control_event(
                             ConsoleStreamEvent::StateChanged {
                                 workspace_id: g.workspace_id.clone(),
@@ -6143,10 +6232,11 @@ async fn launch_acp_turn(
                         EmptyPromptOutcome::Ready {
                             epoch: g.epoch,
                             instance_token: g.instance_token.clone(),
+                            runtime_seq: empty_idle_seq,
                         }
                     }
                 };
-                let (epoch_cur, tok_cur) = match ready_outcome {
+                let (epoch_cur, tok_cur, empty_idle_seq) = match ready_outcome {
                     EmptyPromptOutcome::Aborted => {
                         client.terminate().await;
                         let _ = finished_tx.send(());
@@ -6155,7 +6245,8 @@ async fn launch_acp_turn(
                     EmptyPromptOutcome::Ready {
                         epoch,
                         instance_token,
-                    } => (epoch, instance_token),
+                        runtime_seq,
+                    } => (epoch, instance_token, runtime_seq),
                 };
                 let _ = post_workspace_status_report(
                     &http,
@@ -6173,6 +6264,8 @@ async fn launch_acp_turn(
                         clear_pending_interaction: true,
                         last_error: None,
                         disk_quota_exceeded: false,
+                        runtime_seq: empty_idle_seq,
+                        pre_checkpoint: false,
                     },
                 )
                 .await;
@@ -6731,7 +6824,7 @@ async fn launch_acp_turn(
                             requested_at: now.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
                             deadline_at,
                         };
-                        {
+                        let perm_seq = {
                             let mut g = rt.lock().await;
                             g.status = WorkspaceStatus::AwaitingInput;
                             g.pending_interaction = Some(interaction.clone());
@@ -6750,7 +6843,8 @@ async fn launch_acp_turn(
                                     interaction: interaction.clone(),
                                 },
                             );
-                        }
+                            g.next_item_runtime_seq(&item.item_id)
+                        };
                         let _ = post_workspace_status_report(
                             &http,
                             &config,
@@ -6767,6 +6861,8 @@ async fn launch_acp_turn(
                                 clear_pending_interaction: false,
                                 last_error: None,
                                 disk_quota_exceeded: false,
+                                runtime_seq: perm_seq,
+                                pre_checkpoint: false,
                             },
                         )
                         .await;
@@ -6899,6 +6995,7 @@ async fn launch_acp_turn(
                 item_err,
                 outcome_val,
                 reclaimed_sess,
+                end_seq,
             ) = {
                 let mut g = rt.lock().await;
                 g.active_acp_turn.take();
@@ -7021,6 +7118,7 @@ async fn launch_acp_turn(
                             )
                         }
                     };
+                let end_seq = g.next_item_runtime_seq(&item.item_id);
                 (
                     tc_out,
                     stop_out,
@@ -7030,6 +7128,7 @@ async fn launch_acp_turn(
                     err_out,
                     outcome_out,
                     reclaimed_sess,
+                    end_seq,
                 )
             };
 
@@ -7050,6 +7149,8 @@ async fn launch_acp_turn(
                 &ws_id,
                 epoch,
                 &instance_token,
+                end_seq,
+                true,
                 &task.task_id,
                 &item.item_id,
                 ws_status,
@@ -7138,6 +7239,7 @@ async fn launch_acp_turn(
                 &ws_id,
                 epoch,
                 &instance_token,
+                end_seq,
                 &task.task_id,
                 &item.item_id,
                 ws_status,
@@ -7167,6 +7269,8 @@ async fn report_acp_turn_status_fast(
     ws_id: &str,
     epoch: i64,
     instance_token: &str,
+    runtime_seq: u64,
+    pre_checkpoint: bool,
     task_id: &str,
     item_id: &str,
     ws_status: WorkspaceStatus,
@@ -7186,6 +7290,8 @@ async fn report_acp_turn_status_fast(
         clear_pending_interaction: true,
         last_error,
         disk_quota_exceeded: false,
+        runtime_seq,
+        pre_checkpoint,
     };
     match tokio::time::timeout(
         Duration::from_secs(3),
@@ -7222,6 +7328,7 @@ async fn commit_acp_turn_outcome(
     ws_id: &str,
     epoch: i64,
     instance_token: &str,
+    runtime_seq: u64,
     task_id: &str,
     item_id: &str,
     ws_status: WorkspaceStatus,
@@ -7250,6 +7357,8 @@ async fn commit_acp_turn_outcome(
             ws_id,
             epoch,
             instance_token,
+            runtime_seq,
+            true,
             task_id,
             item_id,
             ws_status,
@@ -7345,15 +7454,24 @@ async fn commit_acp_turn_outcome(
     };
 
     if let Ok((ckpt, reason)) = checkpoint_res {
-        let (cursor, dbranch, dsha) = {
+        let (cursor, dbranch, dsha, commit_seq) = {
             let mut g = rt.lock().await;
             g.local_head_sha = Some(ckpt.git_commit_sha.clone());
             g.synced_commit_sha = Some(ckpt.git_commit_sha.clone());
             g.context_revision = g.context_revision.max(ckpt.context_file.context_revision);
+            let commit_seq = if g.epoch == epoch
+                && g.instance_token == instance_token
+                && g.item_transition_seqs.get(item_id).copied() == Some(runtime_seq)
+            {
+                g.next_item_runtime_seq(item_id)
+            } else {
+                runtime_seq
+            };
             (
                 g.session_cursor.clone(),
                 g.data_repo_branch.clone(),
                 g.data_repo_head_sha.clone(),
+                commit_seq,
             )
         };
         if let Err(err) = post_workspace_state_commit(
@@ -7363,6 +7481,7 @@ async fn commit_acp_turn_outcome(
             epoch,
             ckpt.context_file.context_revision,
             instance_token,
+            commit_seq,
             Some(task_id.to_string()),
             Some(item_id.to_string()),
             cursor,
@@ -7386,6 +7505,13 @@ async fn commit_acp_turn_outcome(
         }
     } else if let Err(e) = checkpoint_res {
         tracing::warn!(workspace_id = %ws_id, item_id = %item_id, error = %e, "ACP checkpoint_push failed");
+        let fail_seq = {
+            let mut g = rt.lock().await;
+            g.status = WorkspaceStatus::Blocked;
+            g.items_runtime_summary
+                .insert(item_id.to_string(), (TaskItemStatus::Failed, final_pct));
+            g.next_item_runtime_seq(item_id)
+        };
         let _ = post_workspace_status_report(
             http,
             config,
@@ -7402,6 +7528,8 @@ async fn commit_acp_turn_outcome(
                 clear_pending_interaction: true,
                 last_error: Some(e.to_string()),
                 disk_quota_exceeded: matches!(e, TaskFlowError::InsufficientDisk(_)),
+                runtime_seq: fail_seq,
+                pre_checkpoint: false,
             },
         )
         .await;
@@ -7700,6 +7828,7 @@ async fn handle_acp_complete_session_turn(
         ring,
         reclaim_session_now,
         reclaimed_sess,
+        complete_seq,
     ) = {
         let mut g = rt.lock().await;
         if let Some(ack) = check_epoch_and_dedup(&mut g, workspace_id, cmd, false)? {
@@ -7749,6 +7878,7 @@ async fn handle_acp_complete_session_turn(
             "item_id": item_id,
             "session_key": eff_sk,
         });
+        let complete_seq = g.next_item_runtime_seq(item_id);
         (
             g.epoch,
             g.instance_token.clone(),
@@ -7759,6 +7889,7 @@ async fn handle_acp_complete_session_turn(
             g.ring.clone(),
             reclaim_session_now,
             reclaimed_sess,
+            complete_seq,
         )
     };
 
@@ -7821,6 +7952,7 @@ async fn handle_acp_complete_session_turn(
         workspace_id,
         epoch,
         &instance_token,
+        complete_seq,
         &task_id,
         item_id,
         WorkspaceStatus::Idle,
@@ -8299,15 +8431,17 @@ async fn commit_ephemeral_session_purge_checkpoint(
     .await
     {
         Ok(ckpt) => {
-            let (cursor, dbranch, dsha) = {
+            let (cursor, dbranch, dsha, purge_seq) = {
                 let mut g = rt.lock().await;
                 g.local_head_sha = Some(ckpt.git_commit_sha.clone());
                 g.synced_commit_sha = Some(ckpt.git_commit_sha.clone());
                 g.context_revision = g.context_revision.max(ckpt.context_file.context_revision);
+                let purge_seq = g.runtime_seq;
                 (
                     g.session_cursor.clone(),
                     g.data_repo_branch.clone(),
                     g.data_repo_head_sha.clone(),
+                    purge_seq,
                 )
             };
             if let Err(err) = post_workspace_state_commit(
@@ -8317,6 +8451,7 @@ async fn commit_ephemeral_session_purge_checkpoint(
                 expected_epoch,
                 ckpt.context_file.context_revision,
                 instance_token,
+                purge_seq,
                 None,
                 None,
                 cursor,
@@ -8387,6 +8522,7 @@ async fn handle_acp_close_session(
         prev_pending_purge_commit,
         has_active_exec,
         has_git_repo,
+        close_seq,
     ) = {
         let mut g = rt.lock().await;
         if let Some(ack) = check_epoch_and_dedup(&mut g, workspace_id, cmd, false)? {
@@ -8460,6 +8596,11 @@ async fn handle_acp_close_session(
             }
         }
 
+        let close_seq = if let Some((_, ref iid, _)) = closed_active_item {
+            g.next_item_runtime_seq(iid)
+        } else {
+            g.runtime_seq
+        };
         (
             g.epoch,
             g.instance_token.clone(),
@@ -8471,6 +8612,7 @@ async fn handle_acp_close_session(
             prev_pending_purge_commit,
             g.has_active_execution(),
             has_git_repo,
+            close_seq,
         )
     };
 
@@ -8515,6 +8657,7 @@ async fn handle_acp_close_session(
             workspace_id,
             epoch,
             &instance_token,
+            close_seq,
             &task_id,
             &item_id,
             WorkspaceStatus::Idle,
@@ -8565,6 +8708,7 @@ async fn reap_idle_acp_sessions(
         sess: PersistentAcpSession,
         epoch: i64,
         instance_token: String,
+        runtime_seq: u64,
         closed_active: Option<(String, String)>,
         bg_linked_item: Option<(String, String)>,
     }
@@ -8632,6 +8776,12 @@ async fn reap_idle_acp_sessions(
                         .insert(iid.clone(), (TaskItemStatus::Completed, 100));
                     bg_linked_item = Some((tid, iid.clone()));
                 }
+                let seq = if let Some((_, iid)) = closed_active.as_ref().or(bg_linked_item.as_ref())
+                {
+                    g.next_item_runtime_seq(iid)
+                } else {
+                    g.runtime_seq
+                };
                 reaped.push(ReapedSession {
                     workspace_id: g.workspace_id.clone(),
                     workspace_dir: g.workspace_dir.clone(),
@@ -8640,6 +8790,7 @@ async fn reap_idle_acp_sessions(
                     sess,
                     epoch: g.epoch,
                     instance_token: g.instance_token.clone(),
+                    runtime_seq: seq,
                     closed_active,
                     bg_linked_item,
                 });
@@ -8681,6 +8832,8 @@ async fn reap_idle_acp_sessions(
                 &entry.workspace_id,
                 entry.epoch,
                 &entry.instance_token,
+                entry.runtime_seq,
+                false,
                 &task_id,
                 &item_id,
                 WorkspaceStatus::Idle,
@@ -8702,6 +8855,8 @@ async fn reap_idle_acp_sessions(
                 clear_pending_interaction: false,
                 last_error: None,
                 disk_quota_exceeded: false,
+                runtime_seq: entry.runtime_seq,
+                pre_checkpoint: false,
             };
             let _ = tokio::time::timeout(
                 Duration::from_secs(3),
@@ -9330,8 +9485,10 @@ while True:
             pending_interaction: None,
             last_ipc_outcome: None,
             items_runtime_summary: BTreeMap::new(),
+            item_transition_seqs: HashMap::new(),
             local_head_sha: None,
             attempt_counter: 0,
+            runtime_seq: 0,
             last_activity_at: "2026-12-06T00:00:00Z".to_string(),
             ring,
             pending_redactor: None,
@@ -9896,8 +10053,10 @@ while True:
                                 && r.item_status == Some(TaskItemStatus::SessionIdle)
                                 && r.clear_pending_interaction
                                 && r.active_item_id.as_deref() == Some(item.item_id.as_str())
+                                && r.runtime_seq >= 2
+                                && r.pre_checkpoint
                         }),
-                        "expected Idle/SessionIdle status report before TURN_COMPLETED SSE, got reports={snapshot:?}"
+                        "expected Idle/SessionIdle pre_checkpoint report before TURN_COMPLETED SSE, got reports={snapshot:?}"
                     );
                     break;
                 }
@@ -9908,9 +10067,17 @@ while True:
         }
         assert!(saw_turn_completed, "expected TURN_COMPLETED SSE event");
 
-        // Ensure no late Active/Running startup report arrives after the Idle/SessionIdle report.
+        // Ensure no late Active/Running startup report arrives after the Idle/SessionIdle report,
+        // and that runtime_seq strictly advances across startup -> turn completion.
         tokio::time::sleep(Duration::from_millis(150)).await;
         let final_reports = reports.lock().unwrap().clone();
+        let running_pos = final_reports
+            .iter()
+            .position(|r| {
+                r.status == Some(WorkspaceStatus::Active)
+                    && r.item_status == Some(TaskItemStatus::Running)
+            })
+            .expect("Active/Running report must be present");
         let idle_pos = final_reports
             .iter()
             .position(|r| {
@@ -9918,6 +10085,14 @@ while True:
                     && r.item_status == Some(TaskItemStatus::SessionIdle)
             })
             .expect("Idle/SessionIdle report must be present");
+        assert!(!final_reports[running_pos].pre_checkpoint);
+        assert!(final_reports[idle_pos].pre_checkpoint);
+        assert!(
+            final_reports[idle_pos].runtime_seq > final_reports[running_pos].runtime_seq,
+            "runtime_seq must advance monotonically from Running ({}) to SessionIdle ({})",
+            final_reports[running_pos].runtime_seq,
+            final_reports[idle_pos].runtime_seq
+        );
         let late_active_after_idle = final_reports[idle_pos + 1..].iter().any(|r| {
             r.status == Some(WorkspaceStatus::Active)
                 || r.item_status == Some(TaskItemStatus::Running)

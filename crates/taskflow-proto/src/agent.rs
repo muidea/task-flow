@@ -121,6 +121,8 @@ pub struct ActivateWorkspaceRequest {
     pub scoped_git_token: Option<String>,
     #[serde(default)]
     pub resolved_resources: Option<crate::resources::ResolvedWorkspaceResourcesPayload>,
+    #[serde(default)]
+    pub initial_runtime_seq: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -233,6 +235,8 @@ pub struct WorkspaceRecoveryContextResponse {
     pub resolved_resources: Option<crate::resources::ResolvedWorkspaceResourcesPayload>,
     #[serde(default)]
     pub orchestrator_token: Option<String>,
+    #[serde(default)]
+    pub runtime_seq: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

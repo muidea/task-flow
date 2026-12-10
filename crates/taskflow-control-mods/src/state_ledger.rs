@@ -1177,8 +1177,9 @@ impl SerialHandler for StateLedgerHandler {
                             },
                         );
                     }
-                    if let (Some(item_id), Some(st)) =
-                        (msg.req.active_item_id.clone(), msg.req.item_status)
+                    if !msg.req.pre_checkpoint
+                        && let (Some(item_id), Some(st)) =
+                            (msg.req.active_item_id.clone(), msg.req.item_status)
                         && matches!(
                             st,
                             TaskItemStatus::Completed
@@ -1706,6 +1707,7 @@ pub(crate) async fn reactivate_fenced_workspace(
     let ws = lease.get_workspace(workspace_id).await?;
     let (active_task, active_item) =
         resolve_activation_runnable_item(&lease, workspace_id, preferred_item_id).await;
+    let active_item_id = active_item.as_ref().map(|i| i.item_id.clone());
     let has_active_item = active_item.is_some();
     let mut completed_task_refs = std::collections::BTreeMap::new();
     if let Ok(all_tasks) = lease.list_work_tasks(workspace_id).await {
@@ -1778,6 +1780,7 @@ pub(crate) async fn reactivate_fenced_workspace(
         },
         scoped_git_token: effective_scoped_tok,
         resolved_resources,
+        initial_runtime_seq: ws.runtime_seq,
     };
 
     let url = format!("{ep}/agent/v1/workspaces/activate");
@@ -1850,6 +1853,11 @@ pub(crate) async fn reactivate_fenced_workspace(
                     workspace_id = %workspace_id,
                     "re-activated fenced workspace on resume"
                 );
+            }
+            if let Some(ref iid) = active_item_id {
+                let _ = lease
+                    .mark_item_dispatched_running(workspace_id, iid, ws.current_epoch)
+                    .await;
             }
             if !has_active_item {
                 let _ = lease

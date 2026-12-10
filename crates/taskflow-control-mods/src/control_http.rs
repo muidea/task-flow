@@ -6342,6 +6342,7 @@ async fn get_recovery_context(
         process_data_store,
         resolved_resources,
         orchestrator_token,
+        runtime_seq: ws.runtime_seq,
     }))
 }
 

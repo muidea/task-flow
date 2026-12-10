@@ -2073,6 +2073,7 @@ mod tests {
             active_item_id: None,
             pending_interaction: None,
             last_error: None,
+            runtime_seq: 0,
             version: 1,
             created_at: String::new(),
             updated_at: String::new(),

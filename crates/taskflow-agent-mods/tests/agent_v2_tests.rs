@@ -1003,6 +1003,7 @@ async fn activate_workspace_accepts_legacy_two_line_gitignore_without_digest_mis
         },
         scoped_git_token: None,
         resolved_resources: None,
+        initial_runtime_seq: 0,
     };
 
     let out = git_svc.activate_workspace(&req).await.unwrap();
@@ -1265,6 +1266,7 @@ async fn data_roots_selection_lazy_dir_listing_search_and_file_sync_conflicts() 
         },
         scoped_git_token: None,
         resolved_resources: None,
+        initial_runtime_seq: 0,
     };
     let act_out = svc.activate_workspace(&act).await.unwrap();
     let ws_tmp_dir = svc.workspace_tmp_dir("WS-DATA-1");
@@ -1550,6 +1552,7 @@ async fn p0_traversal_symlink_large_gitignore_and_empty_remote_branch() {
             },
             scoped_git_token: None,
             resolved_resources: None,
+            initial_runtime_seq: 0,
         })
         .await
         .unwrap();

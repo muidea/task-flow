@@ -2,6 +2,7 @@
 
 pub mod crypto;
 pub mod drafts_repo;
+pub mod fsm;
 pub mod initiator;
 pub mod repo;
 pub mod resources_repo;

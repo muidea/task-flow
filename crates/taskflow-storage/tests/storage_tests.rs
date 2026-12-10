@@ -322,6 +322,7 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
                 item_error: None,
                 data_repo_branch: None,
                 data_repo_commit_sha: None,
+                runtime_seq: 0,
             },
         )
         .await
@@ -722,6 +723,8 @@ async fn update_jobs_and_host_info_roundtrip() {
             clear_pending_interaction: false,
             last_error: None,
             disk_quota_exceeded: false,
+            runtime_seq: 0,
+            pre_checkpoint: false,
         },
         NodeHealthStatus::Healthy,
     );
@@ -854,6 +857,8 @@ async fn accept_proposed_items_idempotent_compensation_and_skip_from_running() {
             clear_pending_interaction: false,
             last_error: None,
             disk_quota_exceeded: false,
+            runtime_seq: 0,
+            pre_checkpoint: false,
         },
     )
     .await
@@ -896,6 +901,8 @@ async fn accept_proposed_items_idempotent_compensation_and_skip_from_running() {
             clear_pending_interaction: false,
             last_error: None,
             disk_quota_exceeded: false,
+            runtime_seq: 0,
+            pre_checkpoint: false,
         },
     )
     .await
@@ -1487,6 +1494,8 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
             clear_pending_interaction: false,
             last_error: None,
             disk_quota_exceeded: false,
+            runtime_seq: 0,
+            pre_checkpoint: false,
         },
     )
     .await
@@ -1517,6 +1526,8 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
             clear_pending_interaction: false,
             last_error: None,
             disk_quota_exceeded: false,
+            runtime_seq: 0,
+            pre_checkpoint: false,
         },
     )
     .await
@@ -1535,6 +1546,8 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
             clear_pending_interaction: false,
             last_error: None,
             disk_quota_exceeded: false,
+            runtime_seq: 0,
+            pre_checkpoint: false,
         },
     )
     .await
@@ -1554,6 +1567,8 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
             clear_pending_interaction: true,
             last_error: Some("node restarted; non-resumable item paused for confirmation".into()),
             disk_quota_exceeded: false,
+            runtime_seq: 0,
+            pre_checkpoint: false,
         },
     )
     .await
@@ -1692,6 +1707,8 @@ async fn pause_resume_reconciles_completed_and_resets_paused_items() {
             clear_pending_interaction: true,
             last_error: Some("paused".into()),
             disk_quota_exceeded: false,
+            runtime_seq: 0,
+            pre_checkpoint: false,
         },
     )
     .await
@@ -1806,6 +1823,8 @@ async fn pause_resume_reconciles_completed_and_resets_paused_items() {
             clear_pending_interaction: true,
             last_error: Some("stale pause".into()),
             disk_quota_exceeded: false,
+            runtime_seq: 0,
+            pre_checkpoint: false,
         },
     )
     .await
@@ -2018,6 +2037,7 @@ async fn acp_driver_config_persists_and_ensure_session_turn_reuses_idle_item() {
             item_error: None,
             data_repo_branch: None,
             data_repo_commit_sha: None,
+            runtime_seq: 0,
         },
     )
     .await
@@ -2309,6 +2329,8 @@ async fn node_view_distinguishes_hosted_vs_busy_workspaces() {
             clear_pending_interaction: false,
             last_error: None,
             disk_quota_exceeded: false,
+            runtime_seq: 0,
+            pre_checkpoint: false,
         },
     )
     .await
@@ -2395,6 +2417,8 @@ async fn node_view_distinguishes_hosted_vs_busy_workspaces() {
             clear_pending_interaction: false,
             last_error: None,
             disk_quota_exceeded: false,
+            runtime_seq: 0,
+            pre_checkpoint: false,
         },
     )
     .await
@@ -2543,6 +2567,8 @@ async fn failed_item_with_ready_sibling_rolls_up_to_blocked_and_heartbeat_heals_
                 clear_pending_interaction: false,
                 last_error: Some("exit code 1".into()),
                 disk_quota_exceeded: false,
+                runtime_seq: 0,
+                pre_checkpoint: false,
             },
         )
         .await
@@ -2858,6 +2884,7 @@ async fn pds_admission_patch_guards_and_authoritative_data_sha_persistence() {
             item_error: None,
             data_repo_branch: Some("ws/data".into()),
             data_repo_commit_sha: Some(data_sha.clone()),
+            runtime_seq: 0,
         },
     )
     .await
@@ -3051,6 +3078,7 @@ async fn pds_blank_work_branch_follows_base_ref_and_allows_non_active_branch_pat
             item_error: None,
             data_repo_branch: Some("feature/temp".into()),
             data_repo_commit_sha: Some(sha1_hex('f')),
+            runtime_seq: 0,
         },
     )
     .await
@@ -3207,6 +3235,8 @@ async fn blocked_workspace_recovery_restores_failed_acp_and_pty_items() {
             clear_pending_interaction: true,
             last_error: Some("git sync failed: terminal prompts disabled".into()),
             disk_quota_exceeded: false,
+            runtime_seq: 0,
+            pre_checkpoint: false,
         },
     )
     .await
@@ -3240,6 +3270,8 @@ async fn blocked_workspace_recovery_restores_failed_acp_and_pty_items() {
             clear_pending_interaction: true,
             last_error: Some("git sync failed again".into()),
             disk_quota_exceeded: false,
+            runtime_seq: 0,
+            pre_checkpoint: false,
         },
     )
     .await
@@ -3366,6 +3398,8 @@ async fn blocked_workspace_recovery_restores_failed_acp_and_pty_items() {
             clear_pending_interaction: true,
             last_error: Some("temporary failure".into()),
             disk_quota_exceeded: false,
+            runtime_seq: 0,
+            pre_checkpoint: false,
         },
     )
     .await
@@ -4185,6 +4219,8 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
             clear_pending_interaction: false,
             last_error: Some("compile failed".into()),
             disk_quota_exceeded: false,
+            runtime_seq: 0,
+            pre_checkpoint: false,
         },
     )
     .await
@@ -4200,7 +4236,12 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
     assert_eq!(list_failed.entries.len(), 1);
     assert_eq!(list_failed.counts.dispatched_attention, 1);
 
-    // Now commit authoritative state COMPLETED with structured_outcome -> draft auto-completes!
+    // Retry the failed item before committing authoritative COMPLETED state.
+    repo.apply_task_item_action(&item.item_id, TaskItemAction::Retry, None)
+        .await
+        .unwrap();
+
+    // Now commit authoritative state COMPLETED with structured_outcome -> draft stays DISPATCHED + AWAITING_REVIEW!
     repo.commit_authoritative_state(
         &ws.workspace_id,
         CommitWorkspaceStateRequest {
@@ -4224,6 +4265,7 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
             item_error: None,
             data_repo_branch: None,
             data_repo_commit_sha: None,
+            runtime_seq: 0,
         },
     )
     .await
@@ -4369,6 +4411,7 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
             item_error: None,
             data_repo_branch: None,
             data_repo_commit_sha: None,
+            runtime_seq: 0,
         },
     )
     .await
@@ -4600,6 +4643,7 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
             item_error: None,
             data_repo_branch: None,
             data_repo_commit_sha: None,
+            runtime_seq: 0,
         },
     )
     .await
@@ -4897,6 +4941,8 @@ async fn test_next_runnable_item_allows_ready_item_when_other_session_is_idle() 
             clear_pending_interaction: false,
             disk_quota_exceeded: false,
             last_error: None,
+            runtime_seq: 0,
+            pre_checkpoint: false,
         },
     )
     .await
@@ -4991,6 +5037,8 @@ async fn test_next_runnable_item_allows_ready_item_when_other_session_is_idle() 
             clear_pending_interaction: false,
             disk_quota_exceeded: false,
             last_error: None,
+            runtime_seq: 0,
+            pre_checkpoint: false,
         },
     )
     .await
@@ -5018,6 +5066,8 @@ async fn test_next_runnable_item_allows_ready_item_when_other_session_is_idle() 
             clear_pending_interaction: false,
             disk_quota_exceeded: false,
             last_error: None,
+            runtime_seq: 0,
+            pre_checkpoint: false,
         },
     )
     .await
@@ -5145,6 +5195,8 @@ async fn test_session_config_option_sync_and_background_reclaim_status_cleanup()
             clear_pending_interaction: false,
             disk_quota_exceeded: false,
             last_error: None,
+            runtime_seq: 0,
+            pre_checkpoint: false,
         },
     )
     .await
@@ -5163,6 +5215,8 @@ async fn test_session_config_option_sync_and_background_reclaim_status_cleanup()
             clear_pending_interaction: false,
             disk_quota_exceeded: false,
             last_error: None,
+            runtime_seq: 0,
+            pre_checkpoint: false,
         },
     )
     .await
@@ -5214,6 +5268,8 @@ async fn test_session_config_option_sync_and_background_reclaim_status_cleanup()
             clear_pending_interaction: false,
             disk_quota_exceeded: false,
             last_error: None,
+            runtime_seq: 0,
+            pre_checkpoint: false,
         },
     )
     .await
@@ -5508,6 +5564,8 @@ async fn workspace_acp_defaults_create_patch_clear_and_orchestrator_normalizatio
             clear_pending_interaction: false,
             disk_quota_exceeded: false,
             last_error: None,
+            runtime_seq: 0,
+            pre_checkpoint: false,
         },
     )
     .await
@@ -6157,6 +6215,8 @@ async fn draft_subsession_reopen_followup_main_and_idle_running_helpers() {
             clear_pending_interaction: false,
             disk_quota_exceeded: false,
             last_error: None,
+            runtime_seq: 0,
+            pre_checkpoint: false,
         },
     )
     .await
@@ -6288,6 +6348,8 @@ async fn report_workspace_status_only_bumps_version_on_state_change() {
                 clear_pending_interaction: false,
                 disk_quota_exceeded: false,
                 last_error: None,
+                runtime_seq: 0,
+                pre_checkpoint: false,
             },
         )
         .await
@@ -6310,6 +6372,8 @@ async fn report_workspace_status_only_bumps_version_on_state_change() {
                 clear_pending_interaction: false,
                 disk_quota_exceeded: false,
                 last_error: None,
+                runtime_seq: 0,
+                pre_checkpoint: false,
             },
         )
         .await
@@ -6332,6 +6396,8 @@ async fn report_workspace_status_only_bumps_version_on_state_change() {
                 clear_pending_interaction: false,
                 disk_quota_exceeded: false,
                 last_error: Some("boom".into()),
+                runtime_seq: 0,
+                pre_checkpoint: false,
             },
         )
         .await
@@ -6838,6 +6904,8 @@ async fn draft_dispatch_acp_turn_atomic_commits_and_rolls_back_cleanly() {
             clear_pending_interaction: false,
             disk_quota_exceeded: false,
             last_error: None,
+            runtime_seq: 0,
+            pre_checkpoint: false,
         },
     )
     .await
@@ -6903,6 +6971,7 @@ async fn draft_dispatch_acp_turn_atomic_commits_and_rolls_back_cleanly() {
             item_error: None,
             data_repo_branch: None,
             data_repo_commit_sha: None,
+            runtime_seq: 0,
         },
     )
     .await
@@ -7293,6 +7362,7 @@ async fn draft_dispatch_consistency_audit_and_reconcile_repairs_orphans_without_
             item_error: None,
             data_repo_branch: None,
             data_repo_commit_sha: None,
+            runtime_seq: 0,
         },
     )
     .await
@@ -7345,6 +7415,8 @@ async fn draft_dispatch_consistency_audit_and_reconcile_repairs_orphans_without_
             clear_pending_interaction: false,
             disk_quota_exceeded: false,
             last_error: None,
+            runtime_seq: 0,
+            pre_checkpoint: false,
         },
     )
     .await
@@ -7814,6 +7886,8 @@ async fn item_dispatched_running_heartbeat_reconcile_subsessions_and_branch_norm
             clear_pending_interaction: false,
             disk_quota_exceeded: false,
             last_error: None,
+            runtime_seq: 0,
+            pre_checkpoint: false,
         },
     )
     .await
@@ -7823,6 +7897,7 @@ async fn item_dispatched_running_heartbeat_reconcile_subsessions_and_branch_norm
         WorkspaceStatus::Idle
     );
 
+    // Stale Active heartbeat referencing a SESSION_IDLE item must NOT revert SESSION_IDLE -> RUNNING or IDLE -> ACTIVE.
     repo.record_heartbeat(
         "node-sync",
         NodeHeartbeatRequest {
@@ -7847,8 +7922,129 @@ async fn item_dispatched_running_heartbeat_reconcile_subsessions_and_branch_norm
     )
     .await
     .unwrap();
-    let ws_reconciled = repo.get_workspace(&ws.workspace_id).await.unwrap();
-    assert_eq!(ws_reconciled.status, WorkspaceStatus::Active);
+    assert_eq!(
+        repo.get_task_item(&item.item_id).await.unwrap().status,
+        TaskItemStatus::SessionIdle
+    );
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id).await.unwrap().status,
+        WorkspaceStatus::Idle
+    );
+
+    // Under single-writer discipline, an Active heartbeat referencing a READY item
+    // must NOT directly mutate task_items.status or force IDLE -> ACTIVE;
+    // explicit dispatch marking via `mark_item_dispatched_running` transitions READY -> RUNNING.
+    let ready_task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(2),
+                name: "Ready Sync Task".into(),
+                goal_description: "test single-writer dispatch & heartbeat discipline".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let ready_item = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &ready_task.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "Ready Item".into(),
+                exec_type: "ACP".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({
+                    "agent_profile": "agy",
+                    "session_key": "main",
+                    "session_mode": "SINGLE_TURN",
+                    "prompt": "do ready work",
+                })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: Default::default(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    repo.record_heartbeat(
+        "node-sync",
+        NodeHeartbeatRequest {
+            report_seq: 2,
+            cpu_usage_pct: 5.0,
+            mem_usage_pct: 10.0,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            hosted_workspaces: vec![HostedWorkspaceReport {
+                workspace_id: ws.workspace_id.clone(),
+                epoch: ws.current_epoch,
+                instance_token: tok.clone(),
+                status: WorkspaceStatus::Active,
+                active_item_id: Some(ready_item.item_id.clone()),
+                local_context_revision: 1,
+                local_head_sha: None,
+                has_active_execution: true,
+                ..Default::default()
+            }],
+            host_info: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_task_item(&ready_item.item_id)
+            .await
+            .unwrap()
+            .status,
+        TaskItemStatus::Ready
+    );
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id).await.unwrap().status,
+        WorkspaceStatus::Idle
+    );
+    assert!(
+        repo.mark_item_dispatched_running(&ws.workspace_id, &ready_item.item_id, ws.current_epoch)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        repo.get_task_item(&ready_item.item_id)
+            .await
+            .unwrap()
+            .status,
+        TaskItemStatus::Running
+    );
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id).await.unwrap().status,
+        WorkspaceStatus::Active
+    );
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(ready_task.task_id.clone()),
+            active_item_id: Some(ready_item.item_id.clone()),
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            disk_quota_exceeded: false,
+            last_error: None,
+            runtime_seq: 0,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
 
     // 4) Controlled managed subsession CRUD & rework -> accept -> destroy lifecycle.
     let sub = repo
@@ -7966,6 +8162,8 @@ async fn item_dispatched_running_heartbeat_reconcile_subsessions_and_branch_norm
             clear_pending_interaction: true,
             disk_quota_exceeded: false,
             last_error: None,
+            runtime_seq: 0,
+            pre_checkpoint: false,
         },
     )
     .await
@@ -7979,7 +8177,7 @@ async fn item_dispatched_running_heartbeat_reconcile_subsessions_and_branch_norm
     repo.record_heartbeat(
         "node-sync",
         NodeHeartbeatRequest {
-            report_seq: 2,
+            report_seq: 3,
             cpu_usage_pct: 5.0,
             mem_usage_pct: 10.0,
             disk_total_mb: 50000,
@@ -8020,6 +8218,8 @@ async fn item_dispatched_running_heartbeat_reconcile_subsessions_and_branch_norm
             clear_pending_interaction: true,
             disk_quota_exceeded: false,
             last_error: None,
+            runtime_seq: 0,
+            pre_checkpoint: false,
         },
     )
     .await
@@ -8032,7 +8232,7 @@ async fn item_dispatched_running_heartbeat_reconcile_subsessions_and_branch_norm
         .record_heartbeat(
             "node-sync",
             NodeHeartbeatRequest {
-                report_seq: 3,
+                report_seq: 4,
                 cpu_usage_pct: 2.0,
                 mem_usage_pct: 8.0,
                 disk_total_mb: 50000,
@@ -8064,7 +8264,7 @@ async fn item_dispatched_running_heartbeat_reconcile_subsessions_and_branch_norm
         .record_heartbeat(
             "node-sync",
             NodeHeartbeatRequest {
-                report_seq: 4,
+                report_seq: 5,
                 cpu_usage_pct: 2.0,
                 mem_usage_pct: 8.0,
                 disk_total_mb: 50000,
@@ -8115,4 +8315,765 @@ async fn item_dispatched_running_heartbeat_reconcile_subsessions_and_branch_norm
         remaining_subs.is_empty(),
         "delete_workspace must cascade-delete workspace_managed_subsessions, got {remaining_subs:?}"
     );
+}
+
+#[tokio::test]
+async fn causal_runtime_seq_centralized_fsm_and_pre_checkpoint_completion_atomicity() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("node-causal".into()),
+        name: "Causal Node".into(),
+        endpoint: "http://127.0.0.1:9199".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec![],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo::default()),
+    })
+    .await
+    .unwrap();
+
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-CAUSAL-1".into()),
+                name: "Causal Test".into(),
+                owner_group: "default".into(),
+                work_dir: Some("causal-test".into()),
+                common_goal: "verify causal runtime_seq and pre_checkpoint deferral".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                process_data_store: None,
+                assigned_node_id: None,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                required_slots: 1,
+                disk_quota_mb: 1024,
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                seed_files: vec![],
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                priority: TaskPriority::P2,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let order1 = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-causal".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "admin".into(),
+                reason: "bind causal test".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &order1.order_id,
+            Some("node-causal"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    repo.update_migration_phase(
+        &order1.order_id,
+        MigrationPhase::Succeeded,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let tok = ws.instance_token.clone().unwrap();
+    assert_eq!(ws.runtime_seq, 0);
+
+    let task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "Causal Task".into(),
+                goal_description: "test causal sequence".into(),
+                priority: TaskPriority::P1,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+
+    let mk_acp_item = |name: &str, step_index: u32, deps: Vec<String>| CreateTaskItemRequest {
+        item_id: None,
+        step_index: Some(step_index),
+        depends_on: deps,
+        name: name.into(),
+        exec_type: "ACP".into(),
+        driver_mode: ExecutionDriverMode::AcpAgent,
+        driver_config: Some(json!({
+            "agent_profile": "agy",
+            "session_key": "main",
+            "session_mode": "MULTI_TURN",
+            "prompt": "work",
+        })),
+        exec_command: String::new(),
+        quiesce_hook_cmd: None,
+        env_overrides: Default::default(),
+        resumable: true,
+        cross_platform: true,
+    };
+
+    let item1 = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            mk_acp_item("Step 1", 1, vec![]),
+        )
+        .await
+        .unwrap();
+    let item_skip = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            mk_acp_item("Step Skip", 2, vec![]),
+        )
+        .await
+        .unwrap();
+    let item_fail = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            mk_acp_item("Step Fail", 3, vec![]),
+        )
+        .await
+        .unwrap();
+
+    // 1) Causal sequence advances cleanly: seq=1 Running -> seq=2 SessionIdle; stale seq=1 report/commit/hb ignored.
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Active),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item1.item_id.clone()),
+            item_status: Some(TaskItemStatus::Running),
+            item_progress_pct: Some(0),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 1,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    let ws_s2 = repo
+        .report_workspace_status(
+            &ws.workspace_id,
+            ReportWorkspaceStatusRequest {
+                epoch: ws.current_epoch,
+                instance_token: tok.clone(),
+                status: Some(WorkspaceStatus::Idle),
+                active_task_id: Some(task.task_id.clone()),
+                active_item_id: Some(item1.item_id.clone()),
+                item_status: Some(TaskItemStatus::SessionIdle),
+                item_progress_pct: Some(50),
+                pending_interaction: None,
+                clear_pending_interaction: true,
+                last_error: None,
+                disk_quota_exceeded: false,
+                runtime_seq: 2,
+                pre_checkpoint: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws_s2.runtime_seq, 2);
+    assert_eq!(ws_s2.status, WorkspaceStatus::Idle);
+
+    // Out-of-order report with seq=1 (< 2) must be cleanly ignored (no revert to Active/Running).
+    let ws_stale = repo
+        .report_workspace_status(
+            &ws.workspace_id,
+            ReportWorkspaceStatusRequest {
+                epoch: ws.current_epoch,
+                instance_token: tok.clone(),
+                status: Some(WorkspaceStatus::Active),
+                active_task_id: Some(task.task_id.clone()),
+                active_item_id: Some(item1.item_id.clone()),
+                item_status: Some(TaskItemStatus::Running),
+                item_progress_pct: Some(10),
+                pending_interaction: None,
+                clear_pending_interaction: false,
+                last_error: Some("stale err".into()),
+                disk_quota_exceeded: false,
+                runtime_seq: 1,
+                pre_checkpoint: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws_stale.runtime_seq, 2);
+    assert_eq!(ws_stale.status, WorkspaceStatus::Idle);
+    assert_eq!(
+        repo.get_task_item(&item1.item_id).await.unwrap().status,
+        TaskItemStatus::SessionIdle
+    );
+
+    // Out-of-order STATE_COMMIT with seq=1 (< 2) must NOT overwrite SessionIdle back to Running, nor drop runtime_seq.
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws.current_epoch,
+            context_revision: 1,
+            instance_token: tok.clone(),
+            git_branch: format!("ws/{}/epoch-{}", ws.workspace_id, ws.current_epoch),
+            git_commit_sha: sha1_hex('1'),
+            context_digest_sha256: sha256_hex('1'),
+            trigger_task_id: Some(task.task_id.clone()),
+            trigger_item_id: Some(item1.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("node-causal".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::Running),
+            item_progress_pct: Some(15),
+            structured_outcome: None,
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            runtime_seq: 1,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .runtime_seq,
+        2
+    );
+    assert_eq!(
+        repo.get_task_item(&item1.item_id).await.unwrap().status,
+        TaskItemStatus::SessionIdle
+    );
+
+    // Stale heartbeat (runtime_seq=1 < 2) skips telemetry overwrite cleanly.
+    repo.record_heartbeat(
+        "node-causal",
+        NodeHeartbeatRequest {
+            report_seq: 1,
+            cpu_usage_pct: 5.0,
+            mem_usage_pct: 5.0,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            hosted_workspaces: vec![HostedWorkspaceReport {
+                workspace_id: ws.workspace_id.clone(),
+                epoch: ws.current_epoch,
+                instance_token: tok.clone(),
+                status: WorkspaceStatus::Active,
+                active_item_id: Some(item1.item_id.clone()),
+                local_context_revision: 1,
+                has_active_execution: true,
+                synced_commit_sha: Some(sha1_hex('9')),
+                runtime_seq: 1,
+                ..Default::default()
+            }],
+            host_info: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .node_synced_commit_sha
+            .as_deref(),
+        Some(sha1_hex('1').as_str())
+    );
+
+    // 2) Legacy (runtime_seq=0) centralized FSM blocks illegal transitions on SKIPPED / FAILED / COMPLETED.
+    repo.apply_task_item_action(&item_skip.item_id, TaskItemAction::Skip, Some("skip"))
+        .await
+        .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: None,
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item_skip.item_id.clone()),
+            item_status: Some(TaskItemStatus::Running),
+            item_progress_pct: Some(20),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 0,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_task_item(&item_skip.item_id).await.unwrap().status,
+        TaskItemStatus::Skipped
+    );
+
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Blocked),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item_fail.item_id.clone()),
+            item_status: Some(TaskItemStatus::Failed),
+            item_progress_pct: Some(30),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: Some("boom".into()),
+            disk_quota_exceeded: false,
+            runtime_seq: 0,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item_fail.item_id.clone()),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(50),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 0,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_task_item(&item_fail.item_id).await.unwrap().status,
+        TaskItemStatus::Failed
+    );
+    // Skip failed item so remaining item1 becomes the last item before workspace completion.
+    repo.apply_task_item_action(&item_fail.item_id, TaskItemAction::Skip, Some("skip fail"))
+        .await
+        .unwrap();
+
+    // 3) pre_checkpoint=true keeps completing item at SessionIdle and workspace Idle instead of
+    //    prematurely entering COMPLETED; checkpoint_push failure falls back cleanly to Failed/Blocked;
+    //    and subsequent STATE_COMMIT atomically transitions to COMPLETED + commits outcome/data_sha.
+    let ws_pre_ckpt = repo
+        .report_workspace_status(
+            &ws.workspace_id,
+            ReportWorkspaceStatusRequest {
+                epoch: ws.current_epoch,
+                instance_token: tok.clone(),
+                status: Some(WorkspaceStatus::Idle),
+                active_task_id: Some(task.task_id.clone()),
+                active_item_id: Some(item1.item_id.clone()),
+                item_status: Some(TaskItemStatus::Completed),
+                item_progress_pct: Some(100),
+                pending_interaction: None,
+                clear_pending_interaction: true,
+                last_error: None,
+                disk_quota_exceeded: false,
+                runtime_seq: 3,
+                pre_checkpoint: true,
+            },
+        )
+        .await
+        .unwrap();
+    let item1_pre_ckpt = repo.get_task_item(&item1.item_id).await.unwrap();
+    assert_eq!(item1_pre_ckpt.status, TaskItemStatus::SessionIdle);
+    assert_eq!(item1_pre_ckpt.progress_pct, 99);
+    assert_eq!(
+        ws_pre_ckpt.status,
+        WorkspaceStatus::Idle,
+        "pre_checkpoint=true fast report must defer COMPLETED until STATE_COMMIT"
+    );
+    assert_eq!(ws_pre_ckpt.runtime_seq, 3);
+
+    // Heartbeat during pre_checkpoint window must NOT prematurely promote workspace to COMPLETED.
+    repo.record_heartbeat(
+        "node-causal",
+        NodeHeartbeatRequest {
+            report_seq: 2,
+            cpu_usage_pct: 5.0,
+            mem_usage_pct: 5.0,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            hosted_workspaces: vec![HostedWorkspaceReport {
+                workspace_id: ws.workspace_id.clone(),
+                epoch: ws.current_epoch,
+                instance_token: tok.clone(),
+                status: WorkspaceStatus::Idle,
+                active_item_id: None,
+                local_context_revision: 1,
+                has_active_execution: false,
+                runtime_seq: 3,
+                ..Default::default()
+            }],
+            host_info: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_workspace(&ws.workspace_id).await.unwrap().status,
+        WorkspaceStatus::Idle
+    );
+
+    // Simulate checkpoint_push failure fallback after pre_checkpoint=true: item MUST become Failed
+    // and workspace MUST become Blocked (never flipped to Completed by leftover COMPLETED item state).
+    let ws_ckpt_fail = repo
+        .report_workspace_status(
+            &ws.workspace_id,
+            ReportWorkspaceStatusRequest {
+                epoch: ws.current_epoch,
+                instance_token: tok.clone(),
+                status: Some(WorkspaceStatus::Blocked),
+                active_task_id: Some(task.task_id.clone()),
+                active_item_id: Some(item1.item_id.clone()),
+                item_status: Some(TaskItemStatus::Failed),
+                item_progress_pct: Some(99),
+                pending_interaction: None,
+                clear_pending_interaction: true,
+                last_error: Some("checkpoint push failed".into()),
+                disk_quota_exceeded: false,
+                runtime_seq: 4,
+                pre_checkpoint: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws_ckpt_fail.status, WorkspaceStatus::Blocked);
+    assert_eq!(
+        repo.get_task_item(&item1.item_id).await.unwrap().status,
+        TaskItemStatus::Failed
+    );
+
+    // Retry and rerun to completion: pre_checkpoint=true (seq=6) -> STATE_COMMIT (seq=6).
+    repo.apply_task_item_action(&item1.item_id, TaskItemAction::Retry, None)
+        .await
+        .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Active),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item1.item_id.clone()),
+            item_status: Some(TaskItemStatus::Running),
+            item_progress_pct: Some(10),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 5,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item1.item_id.clone()),
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 6,
+            pre_checkpoint: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws.current_epoch,
+            context_revision: 2,
+            instance_token: tok.clone(),
+            git_branch: format!("ws/{}/epoch-{}", ws.workspace_id, ws.current_epoch),
+            git_commit_sha: sha1_hex('2'),
+            context_digest_sha256: sha256_hex('2'),
+            trigger_task_id: Some(task.task_id.clone()),
+            trigger_item_id: Some(item1.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("node-causal".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            structured_outcome: Some(json!({"summary": "done cleanly"})),
+            item_error: None,
+            data_repo_branch: Some("main".into()),
+            data_repo_commit_sha: Some(sha1_hex('d')),
+            runtime_seq: 6,
+        },
+    )
+    .await
+    .unwrap();
+    let ws_completed = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    let item1_done = repo.get_task_item(&item1.item_id).await.unwrap();
+    assert_eq!(ws_completed.status, WorkspaceStatus::Completed);
+    assert_eq!(ws_completed.runtime_seq, 6);
+    assert_eq!(
+        ws_completed.data_repo_head_sha.as_deref(),
+        Some(sha1_hex('d').as_str())
+    );
+    assert_eq!(
+        item1_done.structured_outcome,
+        Some(json!({"summary": "done cleanly"}))
+    );
+
+    // Delayed IdleSuspend STATE_COMMIT (both seq=5 < 6 and legacy seq=0 FSM rejection) must NOT
+    // regress item1 COMPLETED -> SESSION_IDLE or overwrite structured_outcome/last_error.
+    for stale_seq in [5u64, 0u64] {
+        let rev = if stale_seq == 5 { 3 } else { 4 };
+        repo.commit_authoritative_state(
+            &ws.workspace_id,
+            CommitWorkspaceStateRequest {
+                epoch: ws.current_epoch,
+                context_revision: rev,
+                instance_token: tok.clone(),
+                git_branch: format!("ws/{}/epoch-{}", ws.workspace_id, ws.current_epoch),
+                git_commit_sha: sha1_hex('3'),
+                context_digest_sha256: sha256_hex('3'),
+                trigger_task_id: Some(task.task_id.clone()),
+                trigger_item_id: Some(item1.item_id.clone()),
+                active_item_cursor: json!({}),
+                purged_ephemeral_count: 0,
+                committed_by_node: Some("node-causal".into()),
+                commit_reason: CommitReason::IdleSuspend,
+                item_status: Some(TaskItemStatus::SessionIdle),
+                item_progress_pct: Some(50),
+                structured_outcome: Some(json!({"stale": true})),
+                item_error: Some("stale error".into()),
+                data_repo_branch: None,
+                data_repo_commit_sha: None,
+                runtime_seq: stale_seq,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let item1_after_stale = repo.get_task_item(&item1.item_id).await.unwrap();
+    assert_eq!(item1_after_stale.status, TaskItemStatus::Completed);
+    assert_eq!(
+        item1_after_stale.structured_outcome,
+        Some(json!({"summary": "done cleanly"}))
+    );
+    assert_eq!(item1_after_stale.last_error, None);
+
+    // 4) Stale Active heartbeat (runtime_seq=5 < 6) on COMPLETED workspace does NOT fence,
+    //    while non-stale Active heartbeat (runtime_seq=6 >= 6) DOES fence.
+    let hb_stale_completed = repo
+        .record_heartbeat(
+            "node-causal",
+            NodeHeartbeatRequest {
+                report_seq: 3,
+                cpu_usage_pct: 5.0,
+                mem_usage_pct: 5.0,
+                disk_total_mb: 50000,
+                disk_used_mb: 1000,
+                hosted_workspaces: vec![HostedWorkspaceReport {
+                    workspace_id: ws.workspace_id.clone(),
+                    epoch: ws.current_epoch,
+                    instance_token: tok.clone(),
+                    status: WorkspaceStatus::Active,
+                    active_item_id: Some(item1.item_id.clone()),
+                    local_context_revision: 1,
+                    has_active_execution: true,
+                    runtime_seq: 5,
+                    ..Default::default()
+                }],
+                host_info: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        hb_stale_completed.response.fenced_workspace_ids.is_empty(),
+        "stale pre-completion heartbeat must not fence completed owner: {:?}",
+        hb_stale_completed.response.fenced_workspace_ids
+    );
+
+    let hb_nonstale_active = repo
+        .record_heartbeat(
+            "node-causal",
+            NodeHeartbeatRequest {
+                report_seq: 4,
+                cpu_usage_pct: 5.0,
+                mem_usage_pct: 5.0,
+                disk_total_mb: 50000,
+                disk_used_mb: 1000,
+                hosted_workspaces: vec![HostedWorkspaceReport {
+                    workspace_id: ws.workspace_id.clone(),
+                    epoch: ws.current_epoch,
+                    instance_token: tok.clone(),
+                    status: WorkspaceStatus::Active,
+                    active_item_id: None,
+                    local_context_revision: 2,
+                    has_active_execution: true,
+                    runtime_seq: 6,
+                    ..Default::default()
+                }],
+                host_info: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        hb_nonstale_active.response.fenced_workspace_ids,
+        vec![ws.workspace_id.clone()]
+    );
+
+    // 5) atomic_handover_epoch resets runtime_seq back to 0 on an active workspace.
+    let (ws2, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-CAUSAL-2".into()),
+                name: "Causal Handover Test".into(),
+                owner_group: "default".into(),
+                work_dir: Some("causal-test-2".into()),
+                common_goal: "verify atomic_handover_epoch resets runtime_seq".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                process_data_store: None,
+                assigned_node_id: None,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                required_slots: 1,
+                disk_quota_mb: 1024,
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                seed_files: vec![],
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                priority: TaskPriority::P2,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let order2a = repo
+        .create_migration_order(
+            &ws2.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-causal".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "admin".into(),
+                reason: "initial bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws2_bound, _) = repo
+        .atomic_handover_epoch(
+            &ws2.workspace_id,
+            &order2a.order_id,
+            Some("node-causal"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    repo.update_migration_phase(
+        &order2a.order_id,
+        MigrationPhase::Succeeded,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let tok2 = ws2_bound.instance_token.clone().unwrap();
+    let ws2_seq5 = repo
+        .report_workspace_status(
+            &ws2.workspace_id,
+            ReportWorkspaceStatusRequest {
+                epoch: ws2_bound.current_epoch,
+                instance_token: tok2,
+                status: Some(WorkspaceStatus::Idle),
+                active_task_id: None,
+                active_item_id: None,
+                item_status: None,
+                item_progress_pct: None,
+                pending_interaction: None,
+                clear_pending_interaction: false,
+                last_error: None,
+                disk_quota_exceeded: false,
+                runtime_seq: 5,
+                pre_checkpoint: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws2_seq5.runtime_seq, 5);
+
+    let order2b = repo
+        .create_migration_order(
+            &ws2.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-causal".into()),
+                mode: MigrationMode::ColdTakeover,
+                operator: "admin".into(),
+                reason: "reset seq check".into(),
+                force_takeover: true,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws_handover, _) = repo
+        .atomic_handover_epoch(
+            &ws2.workspace_id,
+            &order2b.order_id,
+            Some("node-causal"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws_handover.runtime_seq, 0);
+    assert_eq!(ws_handover.current_epoch, ws2_bound.current_epoch + 1);
 }

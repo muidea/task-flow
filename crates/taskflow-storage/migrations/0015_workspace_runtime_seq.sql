@@ -1,0 +1,1 @@
+ALTER TABLE workspaces ADD COLUMN runtime_seq INTEGER NOT NULL DEFAULT 0;

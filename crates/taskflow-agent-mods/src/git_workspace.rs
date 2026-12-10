@@ -7474,6 +7474,7 @@ mod tests {
             },
             scoped_git_token: None,
             resolved_resources: None,
+            initial_runtime_seq: 0,
         };
 
         // 1) Initial activation clones into ws_dir; drop a sentinel file inside `.git/` to verify reuse.
