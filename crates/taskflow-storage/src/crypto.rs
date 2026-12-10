@@ -10,6 +10,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 pub const MASTER_KEY_LEN: usize = 32;
 pub const MASTER_KEY_ID: &str = "v1";
+pub const ORCHESTRATOR_TOKEN_PREFIX: &str = "tfo_";
 
 pub struct MasterKey {
     key: [u8; MASTER_KEY_LEN],
@@ -33,12 +34,19 @@ impl MasterKey {
         let key = hmac::Key::new(hmac::HMAC_SHA256, &self.key);
         let msg = format!("taskflow-orchestrator:v1:{workspace_id}");
         let tag = hmac::sign(&key, msg.as_bytes());
-        general_purpose::URL_SAFE_NO_PAD.encode(tag.as_ref())
+        format!(
+            "{ORCHESTRATOR_TOKEN_PREFIX}{}",
+            general_purpose::URL_SAFE_NO_PAD.encode(tag.as_ref())
+        )
     }
 
     /// Verifies a workspace-scoped orchestrator token in constant time.
     pub fn verify_orchestrator_token(&self, workspace_id: &str, candidate: &str) -> bool {
-        let Ok(sig_bytes) = general_purpose::URL_SAFE_NO_PAD.decode(candidate.trim()) else {
+        let trimmed = candidate.trim();
+        let raw = trimmed
+            .strip_prefix(ORCHESTRATOR_TOKEN_PREFIX)
+            .unwrap_or(trimmed);
+        let Ok(sig_bytes) = general_purpose::URL_SAFE_NO_PAD.decode(raw) else {
             return false;
         };
         let key = hmac::Key::new(hmac::HMAC_SHA256, &self.key);
@@ -468,5 +476,27 @@ mod tests {
             mk.decrypt_secret("CRED-1", CredentialKind::ApiToken, 1, &nonce, &tampered)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn orchestrator_token_prefix_and_legacy_verification() {
+        let mk = MasterKey::from_bytes([0x42; MASTER_KEY_LEN]);
+        let tok = mk.derive_orchestrator_token("WS-1");
+        assert!(tok.starts_with(ORCHESTRATOR_TOKEN_PREFIX));
+        assert!(mk.verify_orchestrator_token("WS-1", &tok));
+
+        // Legacy unprefixed tokens must remain accepted for backward compatibility.
+        let legacy = tok.strip_prefix(ORCHESTRATOR_TOKEN_PREFIX).unwrap();
+        assert!(mk.verify_orchestrator_token("WS-1", legacy));
+
+        // Wrong workspace ID, tampered token, and empty token must fail.
+        assert!(!mk.verify_orchestrator_token("WS-2", &tok));
+        assert!(!mk.verify_orchestrator_token("WS-2", legacy));
+        let mut tampered_chars: Vec<char> = tok.chars().collect();
+        let last = tampered_chars.last_mut().unwrap();
+        *last = if *last == 'A' { 'B' } else { 'A' };
+        let tampered: String = tampered_chars.into_iter().collect();
+        assert!(!mk.verify_orchestrator_token("WS-1", &tampered));
+        assert!(!mk.verify_orchestrator_token("WS-1", ""));
     }
 }

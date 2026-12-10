@@ -2450,6 +2450,26 @@ async fn spawn_item_into_runtime(
             }
         }
 
+        // Drain buffered Structured IPC outcome/progress messages sent just before process exit
+        // before cleaning up scratch_dir or capturing last_ipc_outcome.
+        if matches!(stopped_reason, Some(StopReason::Fenced)) {
+            if let Some(ref srv) = ipc_server {
+                srv.stop_accepting();
+            }
+        } else {
+            drain_ipc_inbound_after_exit(
+                ipc_server.as_ref(),
+                &mut ipc_rx,
+                &rt_clone,
+                &http,
+                &config,
+                &ws_id,
+                &task.task_id,
+                &item.item_id,
+            )
+            .await;
+        }
+
         // Read optional outcome patch BEFORE deleting scratch_dir!
         let file_patch = read_json_if_exists(&outcome_patch_path).await;
         // Immediately destroy TASKFLOW_SCRATCH_DIR once process tree has terminated!
@@ -2768,6 +2788,44 @@ fn drain_pending_process_output(
                 ring.lock().unwrap().push_system_note(note);
             }
             RawProcessOutput::Exited(_) => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drain_ipc_inbound_after_exit(
+    ipc_server: Option<&Arc<IpcSidecarServer>>,
+    ipc_rx: &mut Option<tokio::sync::mpsc::UnboundedReceiver<IpcInboundMessage>>,
+    rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
+    http: &reqwest::Client,
+    config: &SessionSupervisorConfig,
+    ws_id: &str,
+    task_id: &str,
+    item_id: &str,
+) {
+    if let Some(srv) = ipc_server {
+        srv.stop_accepting();
+    }
+    let Some(rx) = ipc_rx.as_mut() else {
+        return;
+    };
+    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+        while let Some(msg) = rx.recv().await {
+            if matches!(
+                msg,
+                IpcInboundMessage::OutcomePatch { .. } | IpcInboundMessage::Progress { .. }
+            ) {
+                handle_ipc_inbound(rt, http, config, ws_id, task_id, item_id, msg).await;
+            }
+        }
+    })
+    .await;
+    while let Ok(msg) = rx.try_recv() {
+        if matches!(
+            msg,
+            IpcInboundMessage::OutcomePatch { .. } | IpcInboundMessage::Progress { .. }
+        ) {
+            handle_ipc_inbound(rt, http, config, ws_id, task_id, item_id, msg).await;
         }
     }
 }

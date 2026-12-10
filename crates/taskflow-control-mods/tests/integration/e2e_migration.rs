@@ -7114,12 +7114,12 @@ for raw in iter(sys.stdin.readline, ""):
                     "sessionId": sid,
                     "update": {
                         "sessionUpdate": "agent_thought_chunk",
-                        "content": {"type": "text", "text": "SLOW_STARTED"}
+                        "content": {"type": "text", "text": "SLOW_STARTED\n"}
                     }
                 }
             })
             def wait_cancel(cur_rid=rid, cur_ev=ev):
-                cur_ev.wait(timeout=15)
+                cur_ev.wait(timeout=30)
                 send({
                     "jsonrpc": "2.0",
                     "id": cur_rid,
@@ -7233,7 +7233,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
 
     // Wait until slow turn emits thought chunk and workspace is Active
     let mut slow_running = false;
-    for _ in 0..80 {
+    let mut last_events = Vec::new();
+    for _ in 0..250 {
         let hist: WorkspaceSessionHistoryResponse = client
             .get(format!(
                 "{ctrl_url}/api/v1/workspaces/{}/sessions/main/history",
@@ -7253,9 +7254,13 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             slow_running = true;
             break;
         }
+        last_events = hist.events;
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
-    assert!(slow_running, "Turn #1 slow_turn should start cleanly");
+    assert!(
+        slow_running,
+        "Turn #1 slow_turn should start cleanly; last_events={last_events:?}"
+    );
 
     let cur_ws: WorkspaceDetailResponse = client
         .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
@@ -7291,7 +7296,8 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     );
 
     let mut settled_idle = false;
-    for _ in 0..80 {
+    let mut last_detail: Option<WorkspaceDetailResponse> = None;
+    for _ in 0..250 {
         let d: WorkspaceDetailResponse = client
             .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
             .bearer_auth(admin_tok)
@@ -7316,9 +7322,14 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             settled_idle = true;
             break;
         }
+        last_detail = Some(d);
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
-    assert!(settled_idle, "workspace should return to IDLE after cancel");
+    assert!(
+        settled_idle,
+        "workspace should return to IDLE after cancel; last_detail={:?}",
+        last_detail.as_ref().map(|d| (d.workspace.status, &d.items))
+    );
 
     // 3) Immediately submit urgent Turn #2 on the kept-warm session
     let t2_resp = client

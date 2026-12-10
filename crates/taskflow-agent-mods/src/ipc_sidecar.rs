@@ -3,7 +3,7 @@ use taskflow_proto::{IpcInboundMessage, IpcOutboundMessage, TaskFlowError, TaskF
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    sync::{Mutex, mpsc},
+    sync::{Mutex, mpsc, watch},
 };
 use uuid::Uuid;
 
@@ -11,11 +11,13 @@ pub struct IpcSidecarServer {
     pub addr: String,
     pub token: String,
     writers: Arc<Mutex<Vec<mpsc::UnboundedSender<String>>>>,
+    stop_accept_tx: watch::Sender<bool>,
     accept_task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for IpcSidecarServer {
     fn drop(&mut self) {
+        let _ = self.stop_accept_tx.send(true);
         self.accept_task.abort();
     }
 }
@@ -33,15 +35,49 @@ impl IpcSidecarServer {
         let writers: Arc<Mutex<Vec<mpsc::UnboundedSender<String>>>> =
             Arc::new(Mutex::new(Vec::new()));
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+        let (stop_accept_tx, mut stop_accept_rx) = watch::channel(false);
 
         let accept_token = token.clone();
         let accept_writers = writers.clone();
         let accept_task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
+            let mut accepted_any = false;
+            loop {
+                if *stop_accept_rx.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    changed = stop_accept_rx.changed() => {
+                        if changed.is_err() || *stop_accept_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accepted = listener.accept() => {
+                        match accepted {
+                            Ok((stream, _)) => {
+                                accepted_any = true;
+                                let tok = accept_token.clone();
+                                let wr = accept_writers.clone();
+                                let tx = inbound_tx.clone();
+                                tokio::spawn(handle_ipc_client(stream, tok, wr, tx));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+            // Brief bounded grace window so a short-lived client that connected and exited
+            // before epoll/loopback softirq surfaced the accept event is still accepted and drained.
+            let mut grace = if accepted_any {
+                std::time::Duration::from_millis(5)
+            } else {
+                std::time::Duration::from_millis(50)
+            };
+            while let Ok(Ok((stream, _))) = tokio::time::timeout(grace, listener.accept()).await {
                 let tok = accept_token.clone();
                 let wr = accept_writers.clone();
                 let tx = inbound_tx.clone();
                 tokio::spawn(handle_ipc_client(stream, tok, wr, tx));
+                grace = std::time::Duration::from_millis(5);
             }
         });
 
@@ -50,10 +86,17 @@ impl IpcSidecarServer {
                 addr,
                 token,
                 writers,
+                stop_accept_tx,
                 accept_task,
             },
             inbound_rx,
         ))
+    }
+
+    /// Stops accepting new connections and drains any already-queued connections so `inbound_rx`
+    /// closes once active client streams reach EOF.
+    pub fn stop_accepting(&self) {
+        let _ = self.stop_accept_tx.send(true);
     }
 
     pub async fn send(&self, msg: &IpcOutboundMessage) -> TaskFlowResult<()> {
@@ -114,4 +157,61 @@ async fn handle_ipc_client(
     }
 
     write_task.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn stop_accepting_drains_buffered_outcome_patch_before_channel_close() {
+        let (srv, mut rx) = IpcSidecarServer::bind().await.unwrap();
+        let mut client = TcpStream::connect(&srv.addr).await.unwrap();
+        let payload = format!(
+            "{}\n{}\n{}\n",
+            serde_json::to_string(&IpcInboundMessage::Auth {
+                token: srv.token.clone(),
+            })
+            .unwrap(),
+            serde_json::to_string(&IpcInboundMessage::OutcomePatch {
+                shared_facts: json!({"k": "v"}),
+                outcome: json!({"code": 200}),
+            })
+            .unwrap(),
+            serde_json::to_string(&IpcInboundMessage::Progress {
+                pct: 100,
+                stage: Some("DONE".into()),
+                cursor: json!({"step": 2}),
+            })
+            .unwrap(),
+        );
+        client.write_all(payload.as_bytes()).await.unwrap();
+        client.flush().await.unwrap();
+        drop(client);
+
+        srv.stop_accepting();
+
+        let mut received = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(msg) = rx.recv().await {
+                received.push(msg);
+            }
+        })
+        .await
+        .expect("inbound channel should close after EOF");
+
+        assert!(
+            received
+                .iter()
+                .any(|m| matches!(m, IpcInboundMessage::OutcomePatch { outcome, .. } if outcome["code"] == 200)),
+            "expected OutcomePatch before channel close, got {received:?}"
+        );
+        assert!(
+            received
+                .iter()
+                .any(|m| matches!(m, IpcInboundMessage::Progress { pct: 100, .. })),
+            "expected Progress before channel close, got {received:?}"
+        );
+    }
 }

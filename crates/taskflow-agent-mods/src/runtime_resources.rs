@@ -1260,4 +1260,28 @@ mod tests {
         assert!(!masked.contains("orch_secret_abc123"));
         assert!(masked.contains("[REDACTED:orchestrator_token]"));
     }
+
+    #[test]
+    fn streaming_redactor_prefix_holdback_flushes_delimited_chunk_without_waiting_for_turn_end() {
+        let redactor =
+            SecretRedactor::empty().with_orchestrator_token(Some("Dabc_random_token_12345"));
+        let mut st = RedactorStreamState::default();
+        assert_eq!(st.push_chunk(&redactor, "SLOW_STARTED"), "SLOW_STARTE");
+        assert_eq!(st.flush(&redactor), "D");
+
+        let mut st2 = RedactorStreamState::default();
+        assert_eq!(
+            st2.push_chunk(&redactor, "SLOW_STARTED\n"),
+            "SLOW_STARTED\n"
+        );
+        assert_eq!(st2.flush(&redactor), "");
+
+        let mut st3 = RedactorStreamState::default();
+        let p1 = st3.push_chunk(&redactor, "tok=Dabc_random");
+        let p2 = st3.push_chunk(&redactor, "_token_12345\n");
+        let tail = st3.flush(&redactor);
+        let full = format!("{p1}{p2}{tail}");
+        assert!(!full.contains("Dabc_random_token_12345"));
+        assert!(full.contains("tok=[REDACTED:orchestrator_token]\n"));
+    }
 }
