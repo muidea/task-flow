@@ -1328,7 +1328,23 @@ pub(crate) async fn handle_post_commit_subsession_lifecycle(
         _ => {}
     }
 
-    if item_status == TaskItemStatus::Completed
+    let was_explicitly_destroyed = structured_outcome
+        .and_then(|v| v.get("status"))
+        .and_then(Value::as_str)
+        == Some("destroyed_session");
+    if was_explicitly_destroyed
+        && let Some(sk) = structured_outcome
+            .and_then(|v| v.get("session_key"))
+            .and_then(Value::as_str)
+            .filter(|s| is_ephemeral_draft_session_key(s))
+    {
+        let _ = lease
+            .mark_draft_subsession_destroyed_by_session_key(workspace_id, sk)
+            .await;
+    }
+
+    if !was_explicitly_destroyed
+        && item_status == TaskItemStatus::Completed
         && let Ok(Some(draft)) = lease
             .find_dispatched_draft_by_item(workspace_id, trigger_item_id)
             .await

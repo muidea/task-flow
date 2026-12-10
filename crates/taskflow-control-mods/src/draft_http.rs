@@ -3096,18 +3096,20 @@ async fn complete_draft(
     let should_reclaim = req
         .complete_acp_session
         .unwrap_or(is_isolated_draft_session);
-    if should_reclaim && draft.dispatched_workspace_id.is_some() {
-        reclaim_draft_subsession_best_effort(&s, &lease, &draft, "complete").await;
-    }
-
     let completed_by = if draft.status == DraftStatus::Dispatched {
         "MANUAL_REVIEW"
     } else {
         "MANUAL"
     };
-    let updated = lease
+    let mut updated = lease
         .complete_draft(&draft_id, req.resolution_summary, completed_by)
         .await?;
+    if should_reclaim && draft.dispatched_workspace_id.is_some() {
+        reclaim_draft_subsession_best_effort(&s, &lease, &draft, "complete").await;
+        if let Ok(latest) = lease.get_draft(&draft_id).await {
+            updated = latest;
+        }
+    }
     Ok(Json(updated))
 }
 

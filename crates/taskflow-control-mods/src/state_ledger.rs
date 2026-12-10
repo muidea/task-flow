@@ -1008,8 +1008,14 @@ impl SerialHandler for StateLedgerHandler {
                                 );
                             }
                         }
+                        let was_explicitly_destroyed = req_structured_outcome
+                            .as_ref()
+                            .and_then(|v| v.get("status"))
+                            .and_then(serde_json::Value::as_str)
+                            == Some("destroyed_session");
                         let mut triggered_followup = false;
-                        if req_item_status == Some(TaskItemStatus::Completed)
+                        if !was_explicitly_destroyed
+                            && req_item_status == Some(TaskItemStatus::Completed)
                             && let Some(ref completed_item_id) = req_trigger_item_id
                         {
                             triggered_followup = maybe_auto_review_and_followup_draft(

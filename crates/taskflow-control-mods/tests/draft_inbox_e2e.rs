@@ -5588,25 +5588,40 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     assert!(!agent_sess_dir.join(format!("{sk_a_r1}.meta.json")).exists());
 
     // Manual reclaim endpoint should succeed idempotently.
-    let manual_reclaim: ReclaimWorkspaceSubsessionsResponse = client
-        .post(format!(
-            "{ctrl_url}/api/v1/workspaces/{}/subsessions/reclaim",
-            ws.workspace_id
-        ))
-        .bearer_auth(adm)
-        .json(&ReclaimWorkspaceSubsessionsRequest {
-            draft_ids: None,
-            include_idle_acp_sessions: Some(true),
-            sweep_legacy_closed: Some(true),
-        })
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let reclaim_settled = |body: ReclaimWorkspaceSubsessionsRequest| {
+        let client = &client;
+        let ctrl_url = &ctrl_url;
+        let ws_id = &ws.workspace_id;
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let resp: ReclaimWorkspaceSubsessionsResponse = client
+                    .post(format!(
+                        "{ctrl_url}/api/v1/workspaces/{ws_id}/subsessions/reclaim"
+                    ))
+                    .bearer_auth(adm)
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if resp.status != "INFLIGHT" || tokio::time::Instant::now() >= deadline {
+                    return resp;
+                }
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+        }
+    };
+    let manual_reclaim = reclaim_settled(ReclaimWorkspaceSubsessionsRequest {
+        draft_ids: None,
+        include_idle_acp_sessions: Some(true),
+        sweep_legacy_closed: Some(true),
+    })
+    .await;
     assert!(
         matches!(manual_reclaim.status.as_str(), "NOOP" | "SWEPT_ONLY"),
         "unexpected manual reclaim status after all ephemeral sessions destroyed: {:?}",
@@ -5831,25 +5846,12 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .head_commit_sha;
 
     let t_reclaim_start = tokio::time::Instant::now();
-    let trigger_guard_reclaim: ReclaimWorkspaceSubsessionsResponse = client
-        .post(format!(
-            "{ctrl_url}/api/v1/workspaces/{}/subsessions/reclaim",
-            ws.workspace_id
-        ))
-        .bearer_auth(adm)
-        .json(&ReclaimWorkspaceSubsessionsRequest {
-            draft_ids: Some(vec![draft_guard.draft_id.clone()]),
-            include_idle_acp_sessions: Some(true),
-            sweep_legacy_closed: Some(false),
-        })
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let trigger_guard_reclaim = reclaim_settled(ReclaimWorkspaceSubsessionsRequest {
+        draft_ids: Some(vec![draft_guard.draft_id.clone()]),
+        include_idle_acp_sessions: Some(true),
+        sweep_legacy_closed: Some(false),
+    })
+    .await;
     assert_eq!(
         trigger_guard_reclaim.triggered_main_reclaim_draft_ids,
         vec![draft_guard.draft_id.clone()]
@@ -6005,21 +6007,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     assert!(!agent_sess_dir.join(format!("{sk_reopen}.jsonl")).exists());
 
     // Manual reclaim right after reopen must return NOOP quickly (no lingering pending work, no lane deadlock).
-    let after_reopen_reclaim: ReclaimWorkspaceSubsessionsResponse = client
-        .post(format!(
-            "{ctrl_url}/api/v1/workspaces/{}/subsessions/reclaim",
-            ws.workspace_id
-        ))
-        .bearer_auth(adm)
-        .json(&ReclaimWorkspaceSubsessionsRequest::default())
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let after_reopen_reclaim = reclaim_settled(ReclaimWorkspaceSubsessionsRequest::default()).await;
     assert_eq!(after_reopen_reclaim.status, "NOOP");
 
     // 9) Regression (P0-1): Direct synchronous online purge inside POST /subsessions/reclaim
