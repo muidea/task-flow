@@ -27,10 +27,12 @@ jobs:
       - name: Regression tests (Windows)
         if: runner.os == 'Windows'
         run: cargo test --workspace --locked -- --test-threads=2
-      - name: Frontend JS syntax check
+      - name: Frontend JS syntax & regression tests
         run: |
           node --check frontend/src/api.js
+          node --check frontend/src/drafts.js
           node --check frontend/src/app.js
+          node --test "frontend/tests/*.test.mjs"
       - name: Release binaries
         run: cargo build --workspace --release --bins --locked
       - name: Windows deployment smoke test

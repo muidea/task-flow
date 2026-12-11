@@ -4,6 +4,8 @@
   "private": true,
   "description": "TaskFlow v1.1 Unified Task Progress & Cross-Node Migration Workbench SPA",
   "scripts": {
-    "serve": "python3 -m http.server 5173"
+    "serve": "python3 -m http.server 5173",
+    "check": "node --check src/api.js && node --check src/drafts.js && node --check src/app.js",
+    "test": "node --test \"tests/*.test.mjs\""
   }
 }
