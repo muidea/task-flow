@@ -4327,26 +4327,36 @@ impl GitWorkspaceService {
         }
 
         // 2) Merge authoritative `.taskflow/context.json`.
-        let mut ctx_file = match Self::read_context_file(&dir).await {
-            Ok(existing) => existing,
-            Err(_) => WorkspaceContextFile {
-                schema_version: "2.0".to_string(),
-                workspace_id: workspace_id.to_string(),
-                epoch,
+        // Whenever an existing `.taskflow/context.json` is already present on disk (e.g. after a
+        // prior checkpoint or `sync_workspace_files_live`), the new checkpoint commit MUST advance
+        // `context_revision` strictly past the on-disk revision so it never collides with an
+        // already-recorded `(workspace_id, epoch, context_revision)` row on Control.
+        let (mut ctx_file, min_next_rev) = match Self::read_context_file(&dir).await {
+            Ok(existing) => {
+                let min_next = existing.context_revision.saturating_add(1);
+                (existing, min_next)
+            }
+            Err(_) => (
+                WorkspaceContextFile {
+                    schema_version: "2.0".to_string(),
+                    workspace_id: workspace_id.to_string(),
+                    epoch,
+                    context_revision,
+                    common_goal: common_goal.to_string(),
+                    retention_policy: retention_policy.clone(),
+                    shared_facts: json!({}),
+                    completed_task_refs: BTreeMap::new(),
+                    active_execution: None,
+                    retained_files_hashes: BTreeMap::new(),
+                    process_data_anchor: None,
+                    updated_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                },
                 context_revision,
-                common_goal: common_goal.to_string(),
-                retention_policy: retention_policy.clone(),
-                shared_facts: json!({}),
-                completed_task_refs: BTreeMap::new(),
-                active_execution: None,
-                retained_files_hashes: BTreeMap::new(),
-                process_data_anchor: None,
-                updated_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-            },
+            ),
         };
 
         ctx_file.epoch = epoch;
-        ctx_file.context_revision = ctx_file.context_revision.max(context_revision);
+        ctx_file.context_revision = context_revision.max(min_next_rev);
         ctx_file.common_goal = common_goal.to_string();
         ctx_file.retention_policy = retention_policy.clone();
         ctx_file.retained_files_hashes = sanitize_stats.retained_files_hashes.clone();
@@ -8051,5 +8061,108 @@ mod tests {
             branches.contains("taskflow/unmerged-wip"),
             "unmerged taskflow branch must never be force-deleted"
         );
+    }
+
+    #[tokio::test]
+    async fn checkpoint_push_advances_strictly_past_on_disk_context_revision() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("remote.git");
+        let seed = tmp.path().join("seed");
+        let ws_root = tmp.path().join("wsroot");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&seed).unwrap();
+        std::fs::create_dir_all(&ws_root).unwrap();
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: ws_root.to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        svc.run_git(&bare, &[], &["init", "--bare"]).await.unwrap();
+        svc.run_git(&seed, &[], &["init"]).await.unwrap();
+        svc.configure_git_repo_identity(&seed).await.unwrap();
+        std::fs::create_dir_all(seed.join(".taskflow")).unwrap();
+        std::fs::write(
+            seed.join(".taskflow/context.json"),
+            serde_json::to_vec_pretty(&WorkspaceContextFile {
+                schema_version: "2.0".into(),
+                workspace_id: "WS-MONO".into(),
+                epoch: 1,
+                context_revision: 6,
+                common_goal: "monotonic rev".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                shared_facts: json!({}),
+                completed_task_refs: BTreeMap::new(),
+                active_execution: None,
+                retained_files_hashes: BTreeMap::new(),
+                process_data_anchor: None,
+                updated_at: "2026-12-11T00:00:00Z".into(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        svc.run_git(&seed, &[], &["add", "-A"]).await.unwrap();
+        svc.run_git(&seed, &[], &["commit", "-m", "synced rev 6"])
+            .await
+            .unwrap();
+        svc.run_git(&seed, &[], &["branch", "-M", "ws/WS-MONO/epoch-1"])
+            .await
+            .unwrap();
+        svc.run_git(
+            &seed,
+            &[],
+            &["remote", "add", "origin", &bare.to_string_lossy()],
+        )
+        .await
+        .unwrap();
+        svc.run_git(&seed, &[], &["push", "-u", "origin", "ws/WS-MONO/epoch-1"])
+            .await
+            .unwrap();
+
+        let ws_dir = ws_root.join("WS-MONO");
+        svc.run_git(
+            &ws_root,
+            &[],
+            &[
+                "clone",
+                "--branch",
+                "ws/WS-MONO/epoch-1",
+                &bare.to_string_lossy(),
+                ws_dir.to_string_lossy().as_ref(),
+            ],
+        )
+        .await
+        .unwrap();
+        svc.configure_git_repo_identity(&ws_dir).await.unwrap();
+
+        let out = svc
+            .checkpoint_push_with_anchor(
+                "WS-MONO",
+                &ws_dir,
+                1,
+                6,
+                "monotonic rev",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                None,
+                None,
+                None,
+                None,
+                CommitReason::TaskOutcome,
+                &bare.to_string_lossy(),
+                None,
+            )
+            .await
+            .expect("checkpoint_push_with_anchor must succeed with strictly advancing revision");
+        assert_eq!(out.context_file.context_revision, 7);
+
+        let committed_raw = svc
+            .run_git_raw(
+                &bare,
+                &[],
+                &["show", "ws/WS-MONO/epoch-1:.taskflow/context.json"],
+            )
+            .await
+            .unwrap();
+        let committed: WorkspaceContextFile = serde_json::from_str(&committed_raw).unwrap();
+        assert_eq!(committed.context_revision, 7);
     }
 }

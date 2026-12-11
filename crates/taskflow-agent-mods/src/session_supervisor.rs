@@ -57,7 +57,7 @@ use taskflow_proto::{
         AGENT_WORKSPACES_SNAPSHOT,
     },
 };
-use tokio::sync::{Mutex, RwLock, broadcast, oneshot};
+use tokio::sync::{Mutex, Notify, RwLock, broadcast, oneshot};
 
 pub const AGENT_WORKSPACE_RUNTIME_QUERY: &str = "agent/workspace/runtime/v1";
 pub const AGENT_WORKSPACE_INPUT: &str = "agent/workspace/input/v1";
@@ -546,6 +546,36 @@ pub struct HostedWorkspaceRuntime {
     pending_acp_permissions: HashMap<String, PendingAcpPermission>,
     pending_ephemeral_purge_commit: bool,
     checkpoint_commit_lock: Arc<Mutex<()>>,
+    committing_outcome_item_id: Arc<StdMutex<Option<String>>>,
+    committing_outcome_notify: Arc<Notify>,
+}
+
+struct OutcomeCommitGuard {
+    slot: Arc<StdMutex<Option<String>>>,
+    notify: Arc<Notify>,
+    item_id: String,
+}
+
+impl OutcomeCommitGuard {
+    fn acquire(slot: &Arc<StdMutex<Option<String>>>, notify: &Arc<Notify>, item_id: &str) -> Self {
+        *slot.lock().unwrap() = Some(item_id.to_string());
+        Self {
+            slot: slot.clone(),
+            notify: notify.clone(),
+            item_id: item_id.to_string(),
+        }
+    }
+}
+
+impl Drop for OutcomeCommitGuard {
+    fn drop(&mut self) {
+        let mut g = self.slot.lock().unwrap();
+        if g.as_deref() == Some(self.item_id.as_str()) {
+            *g = None;
+        }
+        drop(g);
+        self.notify.notify_waiters();
+    }
 }
 
 impl HostedWorkspaceRuntime {
@@ -564,6 +594,14 @@ impl HostedWorkspaceRuntime {
         self.active_run.is_some() || self.active_acp_turn.is_some()
     }
 
+    fn committing_outcome_item_id(&self) -> Option<String> {
+        self.committing_outcome_item_id.lock().unwrap().clone()
+    }
+
+    fn is_busy_for_new_execution(&self) -> bool {
+        self.has_active_execution() || self.committing_outcome_item_id().is_some()
+    }
+
     fn apply_pending_redactor_if_idle(&mut self) {
         if !self.has_active_execution()
             && let Some(next_redactor) = self.pending_redactor.take()
@@ -579,7 +617,7 @@ impl HostedWorkspaceRuntime {
     }
 
     fn is_busy_for_upgrade(&self) -> bool {
-        self.has_active_execution()
+        self.is_busy_for_new_execution()
             || self.pending_interaction.is_some()
             || !self.pending_acp_permissions.is_empty()
             || matches!(
@@ -1390,6 +1428,8 @@ async fn activate_workspace_session(
         pending_acp_permissions: HashMap::new(),
         pending_ephemeral_purge_commit: false,
         checkpoint_commit_lock: Arc::new(Mutex::new(())),
+        committing_outcome_item_id: Arc::new(StdMutex::new(None)),
+        committing_outcome_notify: Arc::new(Notify::new()),
     }));
 
     {
@@ -1611,6 +1651,9 @@ async fn handle_sync_workspace_files(
             req.workspace_id
         )));
     };
+
+    let ckpt_lock = rt.lock().await.checkpoint_commit_lock.clone();
+    let _ckpt_guard = ckpt_lock.lock_owned().await;
 
     let (work_dir, repo_url, tok) = {
         let mut g = rt.lock().await;
@@ -2093,18 +2136,42 @@ async fn execute_workspace_item(
         .cloned()
         .ok_or_else(|| TaskFlowError::NotFound(format!("workspace {workspace_id} not hosted")))?;
 
-    {
-        let guard = rt.lock().await;
-        if guard.epoch != epoch || guard.instance_token != instance_token {
-            return Err(TaskFlowError::EpochFenced(format!(
-                "workspace {workspace_id} epoch/token mismatch"
-            )));
-        }
-        if guard.has_active_execution() {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+    loop {
+        let (active_exec, committing_item, notify) = {
+            let guard = rt.lock().await;
+            if guard.epoch != epoch || guard.instance_token != instance_token {
+                return Err(TaskFlowError::EpochFenced(format!(
+                    "workspace {workspace_id} epoch/token mismatch"
+                )));
+            }
+            (
+                guard.has_active_execution(),
+                guard.committing_outcome_item_id(),
+                guard.committing_outcome_notify.clone(),
+            )
+        };
+        if active_exec {
             return Err(TaskFlowError::Conflict(format!(
                 "workspace {workspace_id} already has an active running TaskItem"
             )));
         }
+        let Some(committing_item_id) = committing_item else {
+            break;
+        };
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(TaskFlowError::Conflict(format!(
+                "workspace {workspace_id} is finalizing checkpoint commit for item {committing_item_id}"
+            )));
+        }
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if rt.lock().await.committing_outcome_item_id().is_none() {
+            break;
+        }
+        let _ = tokio::time::timeout(deadline - now, notified).await;
     }
 
     let pid = spawn_item_into_runtime(
@@ -2160,7 +2227,7 @@ async fn spawn_item_into_runtime(
         .await;
     }
     let mut guard = rt.lock().await;
-    if guard.has_active_execution() {
+    if guard.is_busy_for_new_execution() {
         return Err(TaskFlowError::Conflict(format!(
             "workspace {} enforces strict serial execution (1 active item max)",
             guard.workspace_id
@@ -2545,8 +2612,13 @@ async fn spawn_item_into_runtime(
             "workspace item process exited"
         );
 
-        let (ckpt_lock, end_runtime_seq) = {
+        let (ckpt_lock, end_runtime_seq, outcome_commit_guard) = {
             let mut g = rt_clone.lock().await;
+            let outcome_guard = OutcomeCommitGuard::acquire(
+                &g.committing_outcome_item_id,
+                &g.committing_outcome_notify,
+                &item.item_id,
+            );
             g.active_run.take();
             g.apply_pending_redactor_if_idle();
             g.live_progress_pct = final_pct;
@@ -2581,180 +2653,201 @@ async fn spawn_item_into_runtime(
                     timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
                 });
             }
-            (g.checkpoint_commit_lock.clone(), seq)
+            (g.checkpoint_commit_lock.clone(), seq, outcome_guard)
         };
 
-        let _ckpt_guard = ckpt_lock.lock_owned().await;
-        let git_lease_opt = git_handle.acquire().ok();
-        let (anchor_for_ckpt, data_archive_warn) = if let Some(ref git_lease) = git_lease_opt {
-            archive_or_refresh_data_repo_for_task_checkpoint(
-                &rt_clone,
-                git_lease,
-                &task.task_id,
-                &item.item_id,
-                CommitReason::TaskOutcome,
-            )
-            .await
-        } else {
-            (None, None)
-        };
-        attach_data_archive_metadata_to_outcome(
-            &mut outcome_val,
-            anchor_for_ckpt.as_ref(),
-            data_archive_warn.as_deref(),
-        );
-        let completed_outcome_ref = if let Some(ref outcome_doc) = outcome_val {
-            GitWorkspaceService::write_task_outcome_atomic(
-                &workspace_dir,
-                &task.task_id,
-                outcome_doc,
-            )
-            .await
-            .ok()
-        } else {
-            None
-        };
-
-        let checkpoint_res = {
-            let mut g = rt_clone.lock().await;
-            g.context_revision += 1;
-            let rev = g.context_revision;
-            let facts_snapshot = g.shared_facts_pending.clone();
-            let retention = g.retention_policy.clone();
-            let goal = g.common_goal.clone();
-            let repo_url = g.git_repo_url.clone();
-            let git_tok = g.scoped_git_token.clone();
-            let ws_dir_for_ckpt = g.workspace_dir.clone();
-            let _ = write_runtime_state_atomic(
-                &ws_dir_for_ckpt,
-                &g.runtime_state_file(&config.node_id),
-            )
-            .await;
-            drop(g);
-
-            if let Some(ref git_lease) = git_lease_opt {
-                checkpoint_push_with_token_refresh(
+        {
+            let _ckpt_guard = ckpt_lock.lock_owned().await;
+            let git_lease_opt = git_handle.acquire().ok();
+            let (anchor_for_ckpt, data_archive_warn) = if let Some(ref git_lease) = git_lease_opt {
+                archive_or_refresh_data_repo_for_task_checkpoint(
                     &rt_clone,
                     git_lease,
-                    &http,
-                    &config,
-                    &ws_id,
-                    &ws_dir_for_ckpt,
-                    epoch,
-                    &instance_token,
-                    rev,
-                    &goal,
-                    &retention,
-                    Some(&facts_snapshot),
-                    completed_outcome_ref
-                        .as_deref()
-                        .map(|p| (task.task_id.as_str(), p)),
-                    None,
-                    anchor_for_ckpt,
+                    &task.task_id,
+                    &item.item_id,
                     CommitReason::TaskOutcome,
-                    repo_url,
-                    git_tok,
                 )
                 .await
             } else {
-                Err(TaskFlowError::Internal("git-workspace unavailable".into()))
-            }
-        };
-
-        if let Ok(ckpt) = checkpoint_res {
-            let mut g = rt_clone.lock().await;
-            g.local_head_sha = Some(ckpt.git_commit_sha.clone());
-            g.synced_commit_sha = Some(ckpt.git_commit_sha.clone());
-            g.context_revision = g.context_revision.max(ckpt.context_file.context_revision);
-            let commit_seq = if g.epoch == epoch
-                && g.instance_token == instance_token
-                && g.item_transition_seqs.get(&item.item_id).copied() == Some(end_runtime_seq)
-            {
-                g.next_item_runtime_seq(&item.item_id)
-            } else {
-                end_runtime_seq
+                (None, None)
             };
-            let cursor = g.session_cursor.clone();
-            let dbranch = g.data_repo_branch.clone();
-            let dsha = g.data_repo_head_sha.clone();
-            drop(g);
-
-            if let Err(err) = post_workspace_state_commit(
-                &http,
-                &config,
-                &ws_id,
-                epoch,
-                ckpt.context_file.context_revision,
-                &instance_token,
-                commit_seq,
-                Some(task.task_id.clone()),
-                Some(item.item_id.clone()),
-                cursor,
-                CommitReason::TaskOutcome,
-                &ckpt,
-                Some(item_status),
-                Some(final_pct),
-                outcome_val,
-                item_err,
-                dbranch,
-                dsha,
-            )
-            .await
-            {
-                tracing::warn!(
-                    workspace_id = %ws_id,
-                    epoch,
-                    item_id = %item.item_id,
-                    error = %err,
-                    "post_workspace_state_commit failed after item exit"
-                );
-            }
-        } else if let Err(e) = checkpoint_res {
-            tracing::warn!(
-                workspace_id = %ws_id,
-                epoch,
-                item_id = %item.item_id,
-                error = %e,
-                "checkpoint_push failed after item exit"
+            attach_data_archive_metadata_to_outcome(
+                &mut outcome_val,
+                anchor_for_ckpt.as_ref(),
+                data_archive_warn.as_deref(),
             );
-            ring.lock()
-                .unwrap()
-                .push_system_note(format!("checkpoint_push failed: {e}"));
-            let fail_seq = {
-                let mut g = rt_clone.lock().await;
-                g.next_item_runtime_seq(&item.item_id)
+            let completed_outcome_ref = if let Some(ref outcome_doc) = outcome_val {
+                GitWorkspaceService::write_task_outcome_atomic(
+                    &workspace_dir,
+                    &task.task_id,
+                    outcome_doc,
+                )
+                .await
+                .ok()
+            } else {
+                None
             };
-            if let Err(report_err) = post_workspace_status_report(
-                &http,
-                &config,
-                &ws_id,
-                ReportWorkspaceStatusRequest {
-                    epoch,
-                    instance_token,
-                    status: Some(WorkspaceStatus::Blocked),
-                    active_task_id: Some(task.task_id.clone()),
-                    active_item_id: Some(item.item_id.clone()),
-                    item_status: Some(TaskItemStatus::Failed),
-                    item_progress_pct: Some(final_pct),
-                    pending_interaction: None,
-                    clear_pending_interaction: true,
-                    last_error: Some(e.to_string()),
-                    disk_quota_exceeded: matches!(e, TaskFlowError::InsufficientDisk(_)),
-                    runtime_seq: fail_seq,
-                    pre_checkpoint: false,
-                },
-            )
-            .await
-            {
-                tracing::warn!(
-                    workspace_id = %ws_id,
-                    epoch,
-                    item_id = %item.item_id,
-                    error = %report_err,
-                    "post_workspace_status_report failed after checkpoint_push error"
-                );
+
+            for commit_attempt in 0..2usize {
+                let checkpoint_res = {
+                    let mut g = rt_clone.lock().await;
+                    g.context_revision += 1;
+                    let rev = g.context_revision;
+                    let facts_snapshot = g.shared_facts_pending.clone();
+                    let retention = g.retention_policy.clone();
+                    let goal = g.common_goal.clone();
+                    let repo_url = g.git_repo_url.clone();
+                    let git_tok = g.scoped_git_token.clone();
+                    let ws_dir_for_ckpt = g.workspace_dir.clone();
+                    let _ = write_runtime_state_atomic(
+                        &ws_dir_for_ckpt,
+                        &g.runtime_state_file(&config.node_id),
+                    )
+                    .await;
+                    drop(g);
+
+                    if let Some(ref git_lease) = git_lease_opt {
+                        checkpoint_push_with_token_refresh(
+                            &rt_clone,
+                            git_lease,
+                            &http,
+                            &config,
+                            &ws_id,
+                            &ws_dir_for_ckpt,
+                            epoch,
+                            &instance_token,
+                            rev,
+                            &goal,
+                            &retention,
+                            Some(&facts_snapshot),
+                            completed_outcome_ref
+                                .as_deref()
+                                .map(|p| (task.task_id.as_str(), p)),
+                            None,
+                            anchor_for_ckpt.clone(),
+                            CommitReason::TaskOutcome,
+                            repo_url,
+                            git_tok,
+                        )
+                        .await
+                    } else {
+                        Err(TaskFlowError::Internal("git-workspace unavailable".into()))
+                    }
+                };
+
+                if let Ok(ckpt) = checkpoint_res {
+                    let mut g = rt_clone.lock().await;
+                    g.local_head_sha = Some(ckpt.git_commit_sha.clone());
+                    g.synced_commit_sha = Some(ckpt.git_commit_sha.clone());
+                    g.context_revision = g.context_revision.max(ckpt.context_file.context_revision);
+                    let commit_seq = if g.epoch == epoch
+                        && g.instance_token == instance_token
+                        && g.item_transition_seqs.get(&item.item_id).copied()
+                            == Some(end_runtime_seq)
+                    {
+                        g.next_item_runtime_seq(&item.item_id)
+                    } else {
+                        end_runtime_seq
+                    };
+                    let cursor = g.session_cursor.clone();
+                    let dbranch = g.data_repo_branch.clone();
+                    let dsha = g.data_repo_head_sha.clone();
+                    drop(g);
+
+                    match post_workspace_state_commit(
+                        &http,
+                        &config,
+                        &ws_id,
+                        epoch,
+                        ckpt.context_file.context_revision,
+                        &instance_token,
+                        commit_seq,
+                        Some(task.task_id.clone()),
+                        Some(item.item_id.clone()),
+                        cursor,
+                        CommitReason::TaskOutcome,
+                        &ckpt,
+                        Some(item_status),
+                        Some(final_pct),
+                        outcome_val.clone(),
+                        item_err.clone(),
+                        dbranch,
+                        dsha,
+                    )
+                    .await
+                    {
+                        Ok(_) => break,
+                        Err(TaskFlowError::Conflict(err)) if commit_attempt == 0 => {
+                            tracing::warn!(
+                                workspace_id = %ws_id,
+                                epoch,
+                                item_id = %item.item_id,
+                                error = %err,
+                                "retrying checkpoint_push after context_revision conflict"
+                            );
+                            continue;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                workspace_id = %ws_id,
+                                epoch,
+                                item_id = %item.item_id,
+                                error = %err,
+                                "post_workspace_state_commit failed after item exit"
+                            );
+                            break;
+                        }
+                    }
+                } else if let Err(e) = checkpoint_res {
+                    tracing::warn!(
+                        workspace_id = %ws_id,
+                        epoch,
+                        item_id = %item.item_id,
+                        error = %e,
+                        "checkpoint_push failed after item exit"
+                    );
+                    ring.lock()
+                        .unwrap()
+                        .push_system_note(format!("checkpoint_push failed: {e}"));
+                    let fail_seq = {
+                        let mut g = rt_clone.lock().await;
+                        g.next_item_runtime_seq(&item.item_id)
+                    };
+                    if let Err(report_err) = post_workspace_status_report(
+                        &http,
+                        &config,
+                        &ws_id,
+                        ReportWorkspaceStatusRequest {
+                            epoch,
+                            instance_token,
+                            status: Some(WorkspaceStatus::Blocked),
+                            active_task_id: Some(task.task_id.clone()),
+                            active_item_id: Some(item.item_id.clone()),
+                            item_status: Some(TaskItemStatus::Failed),
+                            item_progress_pct: Some(final_pct),
+                            pending_interaction: None,
+                            clear_pending_interaction: true,
+                            last_error: Some(e.to_string()),
+                            disk_quota_exceeded: matches!(e, TaskFlowError::InsufficientDisk(_)),
+                            runtime_seq: fail_seq,
+                            pre_checkpoint: false,
+                        },
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            workspace_id = %ws_id,
+                            epoch,
+                            item_id = %item.item_id,
+                            error = %report_err,
+                            "post_workspace_status_report failed after checkpoint_push error"
+                        );
+                    }
+                    break;
+                }
             }
         }
+        drop(outcome_commit_guard);
 
         let _ = hub.publish(
             AGENT_HEARTBEAT_TRIGGER,
@@ -4721,6 +4814,8 @@ async fn recover_workspace_after_restart(
         pending_ephemeral_purge_commit: false,
         last_ipc_outcome: None,
         checkpoint_commit_lock: Arc::new(Mutex::new(())),
+        committing_outcome_item_id: Arc::new(StdMutex::new(None)),
+        committing_outcome_notify: Arc::new(Notify::new()),
     }));
 
     workspaces
@@ -4996,6 +5091,11 @@ async fn post_workspace_state_commit(
                             "state commit retry saw duplicate conflict; prior attempt already committed"
                         );
                         return Ok(None);
+                    }
+                    if text.contains("duplicate or invalid state commit")
+                        || text.contains("regresses behind")
+                    {
+                        return Err(TaskFlowError::Conflict(text));
                     }
                     return Err(TaskFlowError::EpochFenced(text));
                 }
@@ -6026,7 +6126,7 @@ async fn launch_acp_turn(
         start_runtime_seq,
     ) = {
         let mut g = rt.lock().await;
-        if g.has_active_execution() {
+        if g.is_busy_for_new_execution() {
             return Err(TaskFlowError::Conflict(format!(
                 "workspace {} already executing a turn",
                 g.workspace_id
@@ -6229,13 +6329,18 @@ async fn launch_acp_turn(
                             g.items_runtime_summary
                                 .insert(item.item_id.clone(), (TaskItemStatus::Failed, pct));
                             let cancel_seq = g.next_item_runtime_seq(&item.item_id);
+                            let outcome_guard = OutcomeCommitGuard::acquire(
+                                &g.committing_outcome_item_id,
+                                &g.committing_outcome_notify,
+                                &item.item_id,
+                            );
                             g.ring.lock().unwrap().push_system_note(format!(
                                 "ACP startup failed (profile={agent_profile}, session_key={session_key}): {err_msg}"
                             ));
-                            Some((pct, cancel_seq))
+                            Some((pct, cancel_seq, outcome_guard))
                         }
                     };
-                    let Some((pct, cancel_seq)) = pct_opt else {
+                    let Some((pct, cancel_seq, outcome_guard)) = pct_opt else {
                         let _ = finished_tx.send(());
                         return Ok(());
                     };
@@ -6305,6 +6410,7 @@ async fn launch_acp_turn(
                         None,
                         Some(err_msg),
                         false,
+                        Some(outcome_guard),
                     )
                     .await;
                     let _ = finished_tx.send(());
@@ -7137,8 +7243,7 @@ async fn launch_acp_turn(
                 ws_status,
                 item_err,
                 outcome_val,
-                reclaimed_sess,
-                end_seq,
+                (reclaimed_sess, end_seq, outcome_commit_guard),
             ) = {
                 let mut g = rt.lock().await;
                 g.active_acp_turn.take();
@@ -7262,6 +7367,15 @@ async fn launch_acp_turn(
                         }
                     };
                 let end_seq = g.next_item_runtime_seq(&item.item_id);
+                let outcome_commit_guard = if it_st != TaskItemStatus::SessionIdle {
+                    Some(OutcomeCommitGuard::acquire(
+                        &g.committing_outcome_item_id,
+                        &g.committing_outcome_notify,
+                        &item.item_id,
+                    ))
+                } else {
+                    None
+                };
                 (
                     tc_out,
                     stop_out,
@@ -7270,8 +7384,7 @@ async fn launch_acp_turn(
                     ws_st,
                     err_out,
                     outcome_out,
-                    reclaimed_sess,
-                    end_seq,
+                    (reclaimed_sess, end_seq, outcome_commit_guard),
                 )
             };
 
@@ -7391,6 +7504,7 @@ async fn launch_acp_turn(
                 outcome_val,
                 item_err,
                 false,
+                outcome_commit_guard,
             )
             .await;
             rt.lock().await.apply_pending_redactor_if_idle();
@@ -7480,6 +7594,7 @@ async fn commit_acp_turn_outcome(
     mut outcome_val: Option<Value>,
     mut item_err: Option<String>,
     emit_fast_status_report: bool,
+    outcome_commit_guard: Option<OutcomeCommitGuard>,
 ) {
     let workspace_dir = {
         let g = rt.lock().await;
@@ -7528,155 +7643,185 @@ async fn commit_acp_turn_outcome(
         g.checkpoint_commit_lock.clone()
     };
 
-    let _ckpt_guard = ckpt_lock.lock_owned().await;
-    let reason = if item_status == TaskItemStatus::SessionIdle {
-        CommitReason::IdleSuspend
-    } else {
-        CommitReason::TaskOutcome
-    };
-    let git_lease_opt = git_handle.acquire().ok();
-    let (anchor_for_ckpt, data_archive_warn) = if let Some(ref git_lease) = git_lease_opt {
-        archive_or_refresh_data_repo_for_task_checkpoint(rt, git_lease, task_id, item_id, reason)
-            .await
-    } else {
-        (None, None)
-    };
-    attach_data_archive_metadata_to_outcome(
-        &mut outcome_val,
-        anchor_for_ckpt.as_ref(),
-        data_archive_warn.as_deref(),
-    );
-    let completed_outcome_ref = if let Some(ref outcome_doc) = outcome_val {
-        GitWorkspaceService::write_task_outcome_atomic(&workspace_dir, task_id, outcome_doc)
-            .await
-            .ok()
-    } else {
-        None
-    };
-
-    let checkpoint_res = {
-        let mut g = rt.lock().await;
-        g.context_revision += 1;
-        let rev = g.context_revision;
-        let facts_snapshot = g.shared_facts_pending.clone();
-        let retention = g.retention_policy.clone();
-        let goal = g.common_goal.clone();
-        let repo_url = g.git_repo_url.clone();
-        let git_tok = g.scoped_git_token.clone();
-        let ws_dir_ckpt = g.workspace_dir.clone();
-        let _ =
-            write_runtime_state_atomic(&ws_dir_ckpt, &g.runtime_state_file(&config.node_id)).await;
-        drop(g);
-
-        if let Some(ref git_lease) = git_lease_opt {
-            checkpoint_push_with_token_refresh(
-                rt,
-                git_lease,
-                http,
-                config,
-                ws_id,
-                &ws_dir_ckpt,
-                epoch,
-                instance_token,
-                rev,
-                &goal,
-                &retention,
-                Some(&facts_snapshot),
-                completed_outcome_ref.as_deref().map(|p| (task_id, p)),
-                None,
-                anchor_for_ckpt,
-                reason,
-                repo_url,
-                git_tok,
-            )
-            .await
-            .map(|ckpt| (ckpt, reason))
+    {
+        let _ckpt_guard = ckpt_lock.lock_owned().await;
+        let reason = if item_status == TaskItemStatus::SessionIdle {
+            CommitReason::IdleSuspend
         } else {
-            Err(TaskFlowError::Internal("git-workspace unavailable".into()))
-        }
-    };
-
-    if let Ok((ckpt, reason)) = checkpoint_res {
-        let (cursor, dbranch, dsha, commit_seq) = {
-            let mut g = rt.lock().await;
-            g.local_head_sha = Some(ckpt.git_commit_sha.clone());
-            g.synced_commit_sha = Some(ckpt.git_commit_sha.clone());
-            g.context_revision = g.context_revision.max(ckpt.context_file.context_revision);
-            let commit_seq = if g.epoch == epoch
-                && g.instance_token == instance_token
-                && g.item_transition_seqs.get(item_id).copied() == Some(runtime_seq)
-            {
-                g.next_item_runtime_seq(item_id)
-            } else {
-                runtime_seq
-            };
-            (
-                g.session_cursor.clone(),
-                g.data_repo_branch.clone(),
-                g.data_repo_head_sha.clone(),
-                commit_seq,
-            )
+            CommitReason::TaskOutcome
         };
-        if let Err(err) = post_workspace_state_commit(
-            http,
-            config,
-            ws_id,
-            epoch,
-            ckpt.context_file.context_revision,
-            instance_token,
-            commit_seq,
-            Some(task_id.to_string()),
-            Some(item_id.to_string()),
-            cursor,
-            reason,
-            &ckpt,
-            Some(item_status),
-            Some(final_pct),
-            outcome_val,
-            item_err,
-            dbranch,
-            dsha,
-        )
-        .await
-        {
-            tracing::warn!(workspace_id = %ws_id, item_id = %item_id, error = %err, "post ACP turn state commit failed");
+        let git_lease_opt = git_handle.acquire().ok();
+        let (anchor_for_ckpt, data_archive_warn) = if let Some(ref git_lease) = git_lease_opt {
+            archive_or_refresh_data_repo_for_task_checkpoint(
+                rt, git_lease, task_id, item_id, reason,
+            )
+            .await
         } else {
-            let mut g = rt.lock().await;
-            if g.epoch == epoch && g.instance_token == instance_token {
-                g.pending_ephemeral_purge_commit = false;
+            (None, None)
+        };
+        attach_data_archive_metadata_to_outcome(
+            &mut outcome_val,
+            anchor_for_ckpt.as_ref(),
+            data_archive_warn.as_deref(),
+        );
+        let completed_outcome_ref = if let Some(ref outcome_doc) = outcome_val {
+            GitWorkspaceService::write_task_outcome_atomic(&workspace_dir, task_id, outcome_doc)
+                .await
+                .ok()
+        } else {
+            None
+        };
+
+        for commit_attempt in 0..2usize {
+            let checkpoint_res = {
+                let mut g = rt.lock().await;
+                g.context_revision += 1;
+                let rev = g.context_revision;
+                let facts_snapshot = g.shared_facts_pending.clone();
+                let retention = g.retention_policy.clone();
+                let goal = g.common_goal.clone();
+                let repo_url = g.git_repo_url.clone();
+                let git_tok = g.scoped_git_token.clone();
+                let ws_dir_ckpt = g.workspace_dir.clone();
+                let _ = write_runtime_state_atomic(
+                    &ws_dir_ckpt,
+                    &g.runtime_state_file(&config.node_id),
+                )
+                .await;
+                drop(g);
+
+                if let Some(ref git_lease) = git_lease_opt {
+                    checkpoint_push_with_token_refresh(
+                        rt,
+                        git_lease,
+                        http,
+                        config,
+                        ws_id,
+                        &ws_dir_ckpt,
+                        epoch,
+                        instance_token,
+                        rev,
+                        &goal,
+                        &retention,
+                        Some(&facts_snapshot),
+                        completed_outcome_ref.as_deref().map(|p| (task_id, p)),
+                        None,
+                        anchor_for_ckpt.clone(),
+                        reason,
+                        repo_url,
+                        git_tok,
+                    )
+                    .await
+                    .map(|ckpt| (ckpt, reason))
+                } else {
+                    Err(TaskFlowError::Internal("git-workspace unavailable".into()))
+                }
+            };
+
+            if let Ok((ckpt, reason)) = checkpoint_res {
+                let (cursor, dbranch, dsha, commit_seq) = {
+                    let mut g = rt.lock().await;
+                    g.local_head_sha = Some(ckpt.git_commit_sha.clone());
+                    g.synced_commit_sha = Some(ckpt.git_commit_sha.clone());
+                    g.context_revision = g.context_revision.max(ckpt.context_file.context_revision);
+                    let commit_seq = if g.epoch == epoch
+                        && g.instance_token == instance_token
+                        && g.item_transition_seqs.get(item_id).copied() == Some(runtime_seq)
+                    {
+                        g.next_item_runtime_seq(item_id)
+                    } else {
+                        runtime_seq
+                    };
+                    (
+                        g.session_cursor.clone(),
+                        g.data_repo_branch.clone(),
+                        g.data_repo_head_sha.clone(),
+                        commit_seq,
+                    )
+                };
+                match post_workspace_state_commit(
+                    http,
+                    config,
+                    ws_id,
+                    epoch,
+                    ckpt.context_file.context_revision,
+                    instance_token,
+                    commit_seq,
+                    Some(task_id.to_string()),
+                    Some(item_id.to_string()),
+                    cursor,
+                    reason,
+                    &ckpt,
+                    Some(item_status),
+                    Some(final_pct),
+                    outcome_val.clone(),
+                    item_err.clone(),
+                    dbranch,
+                    dsha,
+                )
+                .await
+                {
+                    Ok(_) => {
+                        let mut g = rt.lock().await;
+                        if g.epoch == epoch && g.instance_token == instance_token {
+                            g.pending_ephemeral_purge_commit = false;
+                        }
+                        break;
+                    }
+                    Err(TaskFlowError::Conflict(err)) if commit_attempt == 0 => {
+                        tracing::warn!(
+                            workspace_id = %ws_id,
+                            item_id = %item_id,
+                            error = %err,
+                            "retrying ACP checkpoint after context_revision conflict"
+                        );
+                        continue;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            workspace_id = %ws_id,
+                            item_id = %item_id,
+                            error = %err,
+                            "post ACP turn state commit failed"
+                        );
+                        break;
+                    }
+                }
+            } else if let Err(e) = checkpoint_res {
+                tracing::warn!(workspace_id = %ws_id, item_id = %item_id, error = %e, "ACP checkpoint_push failed");
+                let fail_seq = {
+                    let mut g = rt.lock().await;
+                    g.status = WorkspaceStatus::Blocked;
+                    g.items_runtime_summary
+                        .insert(item_id.to_string(), (TaskItemStatus::Failed, final_pct));
+                    g.next_item_runtime_seq(item_id)
+                };
+                let _ = post_workspace_status_report(
+                    http,
+                    config,
+                    ws_id,
+                    ReportWorkspaceStatusRequest {
+                        epoch,
+                        instance_token: instance_token.to_string(),
+                        status: Some(WorkspaceStatus::Blocked),
+                        active_task_id: Some(task_id.to_string()),
+                        active_item_id: Some(item_id.to_string()),
+                        item_status: Some(TaskItemStatus::Failed),
+                        item_progress_pct: Some(final_pct),
+                        pending_interaction: None,
+                        clear_pending_interaction: true,
+                        last_error: Some(e.to_string()),
+                        disk_quota_exceeded: matches!(e, TaskFlowError::InsufficientDisk(_)),
+                        runtime_seq: fail_seq,
+                        pre_checkpoint: false,
+                    },
+                )
+                .await;
+                break;
             }
         }
-    } else if let Err(e) = checkpoint_res {
-        tracing::warn!(workspace_id = %ws_id, item_id = %item_id, error = %e, "ACP checkpoint_push failed");
-        let fail_seq = {
-            let mut g = rt.lock().await;
-            g.status = WorkspaceStatus::Blocked;
-            g.items_runtime_summary
-                .insert(item_id.to_string(), (TaskItemStatus::Failed, final_pct));
-            g.next_item_runtime_seq(item_id)
-        };
-        let _ = post_workspace_status_report(
-            http,
-            config,
-            ws_id,
-            ReportWorkspaceStatusRequest {
-                epoch,
-                instance_token: instance_token.to_string(),
-                status: Some(WorkspaceStatus::Blocked),
-                active_task_id: Some(task_id.to_string()),
-                active_item_id: Some(item_id.to_string()),
-                item_status: Some(TaskItemStatus::Failed),
-                item_progress_pct: Some(final_pct),
-                pending_interaction: None,
-                clear_pending_interaction: true,
-                last_error: Some(e.to_string()),
-                disk_quota_exceeded: matches!(e, TaskFlowError::InsufficientDisk(_)),
-                runtime_seq: fail_seq,
-                pre_checkpoint: false,
-            },
-        )
-        .await;
     }
+    drop(outcome_commit_guard);
 
     let _ = hub.publish(
         AGENT_HEARTBEAT_TRIGGER,
@@ -7856,7 +8001,7 @@ async fn handle_acp_send_turn(
         if let Some(ack) = check_epoch_and_dedup(&mut g, workspace_id, cmd, false)? {
             return Ok(ack);
         }
-        if g.has_active_execution() {
+        if g.is_busy_for_new_execution() {
             return Err(TaskFlowError::Conflict(format!(
                 "workspace {workspace_id} already has a turn running"
             )));
@@ -7972,6 +8117,7 @@ async fn handle_acp_complete_session_turn(
         reclaim_session_now,
         reclaimed_sess,
         complete_seq,
+        outcome_commit_guard,
     ) = {
         let mut g = rt.lock().await;
         if let Some(ack) = check_epoch_and_dedup(&mut g, workspace_id, cmd, false)? {
@@ -8022,6 +8168,11 @@ async fn handle_acp_complete_session_turn(
             "session_key": eff_sk,
         });
         let complete_seq = g.next_item_runtime_seq(item_id);
+        let outcome_commit_guard = OutcomeCommitGuard::acquire(
+            &g.committing_outcome_item_id,
+            &g.committing_outcome_notify,
+            item_id,
+        );
         (
             g.epoch,
             g.instance_token.clone(),
@@ -8033,6 +8184,7 @@ async fn handle_acp_complete_session_turn(
             reclaim_session_now,
             reclaimed_sess,
             complete_seq,
+            outcome_commit_guard,
         )
     };
 
@@ -8104,6 +8256,7 @@ async fn handle_acp_complete_session_turn(
         Some(outcome_val),
         None,
         true,
+        Some(outcome_commit_guard),
     )
     .await;
 
@@ -8666,6 +8819,7 @@ async fn handle_acp_close_session(
         has_active_exec,
         has_git_repo,
         close_seq,
+        close_outcome_guard,
     ) = {
         let mut g = rt.lock().await;
         if let Some(ack) = check_epoch_and_dedup(&mut g, workspace_id, cmd, false)? {
@@ -8739,10 +8893,17 @@ async fn handle_acp_close_session(
             }
         }
 
-        let close_seq = if let Some((_, ref iid, _)) = closed_active_item {
-            g.next_item_runtime_seq(iid)
+        let (close_seq, close_outcome_guard) = if let Some((_, ref iid, _)) = closed_active_item {
+            (
+                g.next_item_runtime_seq(iid),
+                Some(OutcomeCommitGuard::acquire(
+                    &g.committing_outcome_item_id,
+                    &g.committing_outcome_notify,
+                    iid,
+                )),
+            )
         } else {
-            g.runtime_seq
+            (g.runtime_seq, None)
         };
         (
             g.epoch,
@@ -8756,6 +8917,7 @@ async fn handle_acp_close_session(
             g.has_active_execution(),
             has_git_repo,
             close_seq,
+            close_outcome_guard,
         )
     };
 
@@ -8809,6 +8971,7 @@ async fn handle_acp_close_session(
             Some(outcome_val),
             None,
             true,
+            close_outcome_guard,
         )
         .await;
     } else if purge
@@ -9407,7 +9570,7 @@ mod tests {
         TaskPriority, TaskStatus, WorkTask, WorkspaceInputCommand, WorkspaceInputPayload,
         WorkspaceRetentionPolicy, WorkspaceStatus,
     };
-    use tokio::sync::{Mutex, RwLock};
+    use tokio::sync::{Mutex, Notify, RwLock};
 
     #[derive(Clone)]
     struct TestHarnessDeps {
@@ -9687,6 +9850,8 @@ while True:
             pending_acp_permissions: HashMap::new(),
             pending_ephemeral_purge_commit: false,
             checkpoint_commit_lock: Arc::new(Mutex::new(())),
+            committing_outcome_item_id: Arc::new(StdMutex::new(None)),
+            committing_outcome_notify: Arc::new(Notify::new()),
         }));
         let workspaces: WorkspaceMap = Arc::new(RwLock::new(HashMap::from([(
             ws_id.to_string(),
@@ -12286,5 +12451,211 @@ while True:
             .expect("missing workspace_hint line");
         assert!(hint_line.contains("线索A 恶意换行 注入"));
         assert!(!hint_line.contains('\t'));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn post_workspace_state_commit_maps_revision_conflict_to_conflict_and_grace_waits_for_outcome_guard()
+     {
+        use super::{
+            CheckpointPushOutput, CommitReason, OutcomeCommitGuard, execute_workspace_item,
+            post_workspace_state_commit,
+        };
+        use std::sync::atomic::Ordering;
+        use taskflow_proto::WorkspaceContextFile;
+
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let ckpt = CheckpointPushOutput {
+            git_branch: "main".into(),
+            git_commit_sha: "a".repeat(40),
+            context_digest_sha256: "b".repeat(64),
+            purged_ephemeral_count: 0,
+            workspace_stats: json!({}),
+            context_file: WorkspaceContextFile {
+                schema_version: "2.0".into(),
+                workspace_id: "WS-CONF".into(),
+                epoch: 1,
+                context_revision: 5,
+                common_goal: "goal".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                shared_facts: json!({}),
+                completed_task_refs: BTreeMap::new(),
+                active_execution: None,
+                retained_files_hashes: BTreeMap::new(),
+                process_data_anchor: None,
+                updated_at: "2026-12-11T00:00:00Z".into(),
+            },
+        };
+
+        // 1) First-attempt 409 "duplicate or invalid state commit" -> TaskFlowError::Conflict (1 hit).
+        let (url_dup, hits_dup, h_dup) = spawn_state_commit_mock(vec![(
+            "409 Conflict",
+            "duplicate or invalid state commit for (WS-CONF, epoch=1, rev=5)",
+        )])
+        .await;
+        let cfg_dup = SessionSupervisorConfig {
+            node_id: "node-conf".into(),
+            control_url: url_dup,
+            ..Default::default()
+        };
+        let err_dup = post_workspace_state_commit(
+            &http,
+            &cfg_dup,
+            "WS-CONF",
+            1,
+            5,
+            "tok-1",
+            1,
+            None,
+            None,
+            json!({}),
+            CommitReason::TaskOutcome,
+            &ckpt,
+            Some(TaskItemStatus::Completed),
+            Some(100),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_dup, TaskFlowError::Conflict(_)));
+        assert_eq!(hits_dup.load(Ordering::SeqCst), 1);
+        h_dup.abort();
+
+        // 2) First-attempt 409 "regresses behind" -> TaskFlowError::Conflict (1 hit).
+        let (url_reg, hits_reg, h_reg) = spawn_state_commit_mock(vec![(
+            "409 Conflict",
+            "context_revision 5 regresses behind current revision 6",
+        )])
+        .await;
+        let cfg_reg = SessionSupervisorConfig {
+            node_id: "node-conf".into(),
+            control_url: url_reg,
+            ..Default::default()
+        };
+        let err_reg = post_workspace_state_commit(
+            &http,
+            &cfg_reg,
+            "WS-CONF",
+            1,
+            5,
+            "tok-1",
+            1,
+            None,
+            None,
+            json!({}),
+            CommitReason::TaskOutcome,
+            &ckpt,
+            Some(TaskItemStatus::Completed),
+            Some(100),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_reg, TaskFlowError::Conflict(_)));
+        assert_eq!(hits_reg.load(Ordering::SeqCst), 1);
+        h_reg.abort();
+
+        // 3) execute_workspace_item respects OutcomeCommitGuard grace window:
+        //    - held past 300ms -> returns Conflict;
+        //    - released concurrently after 60ms -> proceeds past grace check cleanly.
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_dir = tmp.path().join("ws-dir");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        std::fs::create_dir_all(ws_dir.join(".taskflow")).unwrap();
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let git_lease = deps.git_handle.acquire().unwrap();
+        let profile_registry = Arc::new(RwLock::new(AgentProfileRegistry::default()));
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-guard".into(),
+            control_url: fast_refuse_control_url(),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let (task, item) = make_test_task_and_item(
+            "WS-GUARD",
+            AcpDriverConfig {
+                agent_profile: "missing-profile".into(),
+                session_key: Some("main".into()),
+                session_mode: SessionMode::SingleTurn,
+                prompt: "hello".into(),
+                ..Default::default()
+            },
+        );
+        let (rt, workspaces) =
+            make_test_runtime("WS-GUARD", &ws_dir, None, None, WorkspaceStatus::Idle);
+        let (slot, notify) = {
+            let g = rt.lock().await;
+            assert!(!g.is_busy_for_new_execution());
+            (
+                g.committing_outcome_item_id.clone(),
+                g.committing_outcome_notify.clone(),
+            )
+        };
+
+        let held_guard = OutcomeCommitGuard::acquire(&slot, &notify, "ITM-PREV");
+        assert!(rt.lock().await.is_busy_for_upgrade());
+        let conflict_err = execute_workspace_item(
+            &workspaces,
+            &deps.git_handle,
+            &git_lease,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-GUARD",
+            &task,
+            &item,
+            1,
+            "tok-unit-1",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(conflict_err, TaskFlowError::Conflict(ref msg) if msg.contains("ITM-PREV")),
+            "expected Conflict mentioning ITM-PREV, got {conflict_err:?}"
+        );
+        drop(held_guard);
+        assert!(!rt.lock().await.is_busy_for_new_execution());
+
+        let short_guard = OutcomeCommitGuard::acquire(&slot, &notify, "ITM-PREV-2");
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            drop(short_guard);
+        });
+        let post_grace_err = execute_workspace_item(
+            &workspaces,
+            &deps.git_handle,
+            &git_lease,
+            &deps.tasks,
+            &http,
+            &deps.hub,
+            &cfg,
+            &profile_registry,
+            "WS-GUARD",
+            &task,
+            &item,
+            1,
+            "tok-unit-1",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(post_grace_err, TaskFlowError::InvalidRequest(_)),
+            "after OutcomeCommitGuard drops within grace window, execute_workspace_item should pass barrier and reach profile validation, got {post_grace_err:?}"
+        );
+
+        drop(git_lease);
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
     }
 }

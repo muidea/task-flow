@@ -867,6 +867,25 @@ impl TaskItem {
         ));
         Some(cfg)
     }
+
+    /// Whether this item is a persistent multi-turn ACP session item that legitimately rests
+    /// in `SessionIdle` between user turns.
+    pub fn is_multiturn_acp(&self) -> bool {
+        self.driver_mode == ExecutionDriverMode::AcpAgent
+            && self
+                .acp_driver_config()
+                .is_some_and(|c| c.session_mode == SessionMode::MultiTurn)
+    }
+
+    /// Whether this item is actively executing or finalizing its authoritative pre-checkpoint
+    /// state commit (`SessionIdle` on a non-`MultiTurn` item) and must block serial dispatch
+    /// of another item on the same workspace.
+    pub fn is_blocking_serial_dispatch(&self) -> bool {
+        matches!(
+            self.status,
+            TaskItemStatus::Running | TaskItemStatus::AwaitingInput
+        ) || (self.status == TaskItemStatus::SessionIdle && !self.is_multiturn_acp())
+    }
 }
 
 /// Dynamic follow-up TaskItem proposal (shown & approved in `ApproveProposedItems` UI).

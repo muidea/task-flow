@@ -3474,10 +3474,15 @@ pub(crate) async fn commit_and_maybe_dispatch_workspace_files(
         });
     }
 
+    let has_blocking_item = lease
+        .list_workspace_items(&updated_ws.workspace_id)
+        .await
+        .map(|items| items.into_iter().any(|it| it.is_blocking_serial_dispatch()))
+        .unwrap_or(false);
     let is_running = matches!(
         updated_ws.status,
         WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput
-    );
+    ) || has_blocking_item;
     if !auto_dispatch || is_running {
         let msg = if is_running {
             "工作区有任务正在运行：已安全提交至控制面 Git，待手动「立即分派到节点」或任务间隙同步。"
@@ -5217,12 +5222,7 @@ pub(crate) async fn prepare_workspace_turn_preflight(
         .list_workspace_items(ws_id)
         .await?
         .into_iter()
-        .find(|it| {
-            matches!(
-                it.status,
-                TaskItemStatus::Running | TaskItemStatus::AwaitingInput
-            )
-        })
+        .find(|it| it.is_blocking_serial_dispatch())
     {
         return Err(TaskFlowError::Conflict(format!(
             "workspace {ws_id} already has active item {} in {:?}",

@@ -919,14 +919,7 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
                     && c.session_mode == SessionMode::MultiTurn
             })
     });
-    if has_queued_main_turn
-        || ws_items.iter().any(|it| {
-            matches!(
-                it.status,
-                TaskItemStatus::Running | TaskItemStatus::AwaitingInput
-            )
-        })
-    {
+    if has_queued_main_turn || ws_items.iter().any(|it| it.is_blocking_serial_dispatch()) {
         return Ok(ReclaimWorkspaceSubsessionsResponse {
             workspace_id: msg.workspace_id,
             triggered_main_reclaim_draft_ids: Vec::new(),
@@ -1732,12 +1725,7 @@ async fn trigger_main_review_for_managed_subsessions(
         .list_workspace_items(workspace_id)
         .await
         .unwrap_or_default();
-    if ws_items.iter().any(|it| {
-        matches!(
-            it.status,
-            TaskItemStatus::Running | TaskItemStatus::AwaitingInput
-        )
-    }) {
+    if ws_items.iter().any(|it| it.is_blocking_serial_dispatch()) {
         return;
     }
     let sub_item = ws_items

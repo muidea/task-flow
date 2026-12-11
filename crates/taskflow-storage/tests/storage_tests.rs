@@ -9284,3 +9284,496 @@ async fn draft_creation_workspace_binding_and_ingest_token_direct_dispatch() {
             .any(|t| t.token_id == tok.token.token_id && t.allow_direct_dispatch)
     );
 }
+
+#[tokio::test]
+async fn single_turn_session_idle_blocks_serial_dispatch_while_late_distinct_outcome_finalizes() {
+    let mk_proto_item = |id: &str,
+                         driver_mode: ExecutionDriverMode,
+                         session_mode: Option<SessionMode>,
+                         status: TaskItemStatus| {
+        let driver_config = session_mode.map(|sm| {
+            json!({
+                "agent_profile": "agy",
+                "session_key": "main",
+                "session_mode": sm,
+                "prompt": "work",
+            })
+        });
+        taskflow_proto::TaskItem {
+            item_id: id.into(),
+            task_id: "TSK-HELPER".into(),
+            workspace_id: "WS-HELPER".into(),
+            step_index: 1,
+            depends_on: vec![],
+            name: id.into(),
+            exec_type: "PROCESS".into(),
+            driver_mode,
+            driver_config,
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: true,
+            cross_platform: true,
+            status,
+            progress_pct: 0,
+            structured_outcome: None,
+            last_error: None,
+            started_at: None,
+            updated_at: "2026-12-11T00:00:00Z".into(),
+            completed_at: None,
+        }
+    };
+
+    let single_idle = mk_proto_item(
+        "I1",
+        ExecutionDriverMode::AcpAgent,
+        Some(SessionMode::SingleTurn),
+        TaskItemStatus::SessionIdle,
+    );
+    assert!(!single_idle.is_multiturn_acp());
+    assert!(single_idle.is_blocking_serial_dispatch());
+
+    let pty_idle = mk_proto_item(
+        "I2",
+        ExecutionDriverMode::PtyConsole,
+        None,
+        TaskItemStatus::SessionIdle,
+    );
+    assert!(!pty_idle.is_multiturn_acp());
+    assert!(pty_idle.is_blocking_serial_dispatch());
+
+    let multi_idle = mk_proto_item(
+        "I3",
+        ExecutionDriverMode::AcpAgent,
+        Some(SessionMode::MultiTurn),
+        TaskItemStatus::SessionIdle,
+    );
+    assert!(multi_idle.is_multiturn_acp());
+    assert!(!multi_idle.is_blocking_serial_dispatch());
+
+    let single_done = mk_proto_item(
+        "I4",
+        ExecutionDriverMode::AcpAgent,
+        Some(SessionMode::SingleTurn),
+        TaskItemStatus::Completed,
+    );
+    assert!(!single_done.is_blocking_serial_dispatch());
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("node-serial".into()),
+        name: "Serial Node".into(),
+        endpoint: "http://127.0.0.1:9198".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec![],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo::default()),
+    })
+    .await
+    .unwrap();
+
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-SERIAL-GUARD".into()),
+                name: "Serial Guard Test".into(),
+                owner_group: "default".into(),
+                work_dir: Some("serial-guard".into()),
+                common_goal: "verify pre_checkpoint SessionIdle blocking and late distinct outcome"
+                    .into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                process_data_store: None,
+                assigned_node_id: None,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                required_slots: 1,
+                disk_quota_mb: 1024,
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                seed_files: vec![],
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                priority: TaskPriority::P2,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let order = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-serial".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "admin".into(),
+                reason: "bind serial test".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &order.order_id,
+            Some("node-serial"),
+            WorkspaceStatus::Idle,
+        )
+        .await
+        .unwrap();
+    repo.update_migration_phase(
+        &order.order_id,
+        MigrationPhase::Succeeded,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let tok = ws.instance_token.clone().unwrap();
+
+    let task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "Serial Drafts".into(),
+                goal_description: "test single turn blocking".into(),
+                priority: TaskPriority::P1,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+
+    let mk_req = |name: &str, step: u32, sm: SessionMode| CreateTaskItemRequest {
+        item_id: None,
+        step_index: Some(step),
+        depends_on: vec![],
+        name: name.into(),
+        exec_type: "ACP".into(),
+        driver_mode: ExecutionDriverMode::AcpAgent,
+        driver_config: Some(json!({
+            "agent_profile": "agy",
+            "session_key": "main",
+            "session_mode": sm,
+            "prompt": name,
+        })),
+        exec_command: String::new(),
+        quiesce_hook_cmd: None,
+        env_overrides: Default::default(),
+        resumable: true,
+        cross_platform: true,
+    };
+
+    let item_a = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            mk_req("Single A", 1, SessionMode::SingleTurn),
+        )
+        .await
+        .unwrap();
+    let item_b = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            mk_req("Single B", 2, SessionMode::SingleTurn),
+        )
+        .await
+        .unwrap();
+    let item_mt = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            mk_req("MultiTurn Chat", 3, SessionMode::MultiTurn),
+        )
+        .await
+        .unwrap();
+
+    // 1) Item A starts and enters pre_checkpoint SessionIdle (99%): must block next item & chat turn!
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Active),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item_a.item_id.clone()),
+            item_status: Some(TaskItemStatus::Running),
+            item_progress_pct: Some(0),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 1,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item_a.item_id.clone()),
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 2,
+            pre_checkpoint: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_task_item(&item_a.item_id).await.unwrap().status,
+        TaskItemStatus::SessionIdle
+    );
+    assert!(
+        repo.next_runnable_item_preferring(&ws.workspace_id, Some(&item_b.item_id))
+            .await
+            .unwrap()
+            .is_none(),
+        "pre_checkpoint SessionIdle on SingleTurn item_a must block item_b"
+    );
+    assert!(
+        repo.next_auto_dispatchable_item(&ws.workspace_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "pre_checkpoint SessionIdle on SingleTurn item_a must block auto dispatch"
+    );
+    assert!(matches!(
+        repo.ensure_session_turn_item(
+            &ws.workspace_id,
+            "main",
+            "agy",
+            AcpPermissionMode::AutoInWorkspace,
+            "hello",
+        )
+        .await,
+        Err(TaskFlowError::Conflict(_))
+    ));
+
+    // Finalizing Item A via STATE_COMMIT unblocks Item B.
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws.current_epoch,
+            context_revision: 1,
+            instance_token: tok.clone(),
+            git_branch: format!("ws/{}/epoch-{}", ws.workspace_id, ws.current_epoch),
+            git_commit_sha: sha1_hex('1'),
+            context_digest_sha256: sha256_hex('1'),
+            trigger_task_id: Some(task.task_id.clone()),
+            trigger_item_id: Some(item_a.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("node-serial".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            structured_outcome: Some(json!({"turn": 1})),
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            runtime_seq: 2,
+        },
+    )
+    .await
+    .unwrap();
+    let (_, picked) = repo
+        .next_runnable_item_preferring(&ws.workspace_id, Some(&item_b.item_id))
+        .await
+        .unwrap()
+        .expect("item_b must become runnable once item_a STATE_COMMIT lands");
+    assert_eq!(picked.item_id, item_b.item_id);
+
+    // 2) If Item B is in pre_checkpoint SessionIdle (seq=4) and another item (Item MT) advances
+    //    workspace runtime_seq to 6 + active_item_id=ITM-MT, Item B's late distinct terminal
+    //    TaskOutcome (seq=4 < 6) must still finalize Item B cleanly without touching Item MT's active pointer!
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Active),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item_b.item_id.clone()),
+            item_status: Some(TaskItemStatus::Running),
+            item_progress_pct: Some(0),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 3,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item_b.item_id.clone()),
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 4,
+            pre_checkpoint: true,
+        },
+    )
+    .await
+    .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok.clone(),
+            status: Some(WorkspaceStatus::Active),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item_mt.item_id.clone()),
+            item_status: Some(TaskItemStatus::Running),
+            item_progress_pct: Some(10),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 6,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Stale TaskOutcome for currently active item_mt (seq=4 < 6) must STILL be ignored.
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws.current_epoch,
+            context_revision: 2,
+            instance_token: tok.clone(),
+            git_branch: format!("ws/{}/epoch-{}", ws.workspace_id, ws.current_epoch),
+            git_commit_sha: sha1_hex('2'),
+            context_digest_sha256: sha256_hex('2'),
+            trigger_task_id: Some(task.task_id.clone()),
+            trigger_item_id: Some(item_mt.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("node-serial".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            structured_outcome: Some(json!({"stale_active": true})),
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            runtime_seq: 4,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_task_item(&item_mt.item_id).await.unwrap().status,
+        TaskItemStatus::Running
+    );
+
+    // Late TaskOutcome for distinct superseded item_b (seq=4 < 6) MUST finalize item_b!
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws.current_epoch,
+            context_revision: 3,
+            instance_token: tok.clone(),
+            git_branch: format!("ws/{}/epoch-{}", ws.workspace_id, ws.current_epoch),
+            git_commit_sha: sha1_hex('3'),
+            context_digest_sha256: sha256_hex('3'),
+            trigger_task_id: Some(task.task_id.clone()),
+            trigger_item_id: Some(item_b.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("node-serial".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            structured_outcome: Some(json!({"answer": 42})),
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            runtime_seq: 4,
+        },
+    )
+    .await
+    .unwrap();
+
+    let item_b_after = repo.get_task_item(&item_b.item_id).await.unwrap();
+    assert_eq!(item_b_after.status, TaskItemStatus::Completed);
+    assert_eq!(item_b_after.progress_pct, 100);
+    assert!(item_b_after.completed_at.is_some());
+    assert_eq!(item_b_after.structured_outcome, Some(json!({"answer": 42})));
+    let ws_after = repo.get_workspace(&ws.workspace_id).await.unwrap();
+    assert_eq!(
+        ws_after.active_item_id.as_deref(),
+        Some(item_mt.item_id.as_str())
+    );
+    assert_eq!(ws_after.runtime_seq, 6);
+
+    // 3) MultiTurn item resting in SessionIdle must NOT block independent WorkTask dispatch.
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: tok,
+            status: Some(WorkspaceStatus::Idle),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item_mt.item_id.clone()),
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(50),
+            pending_interaction: None,
+            clear_pending_interaction: true,
+            last_error: None,
+            disk_quota_exceeded: false,
+            runtime_seq: 7,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    let item_wt = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            mk_req("Followup Work", 4, SessionMode::SingleTurn),
+        )
+        .await
+        .unwrap();
+    let (_, picked_wt) = repo
+        .next_runnable_item_preferring(&ws.workspace_id, None)
+        .await
+        .unwrap()
+        .expect("MultiTurn SessionIdle must still allow independent READY item_wt");
+    assert_eq!(picked_wt.item_id, item_wt.item_id);
+}

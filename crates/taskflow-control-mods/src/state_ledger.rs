@@ -879,13 +879,9 @@ impl SerialHandler for StateLedgerHandler {
                                         .list_workspace_items(&ws.workspace_id)
                                         .await
                                         .map(|items| {
-                                            items.into_iter().any(|it| {
-                                                matches!(
-                                                    it.status,
-                                                    taskflow_proto::TaskItemStatus::Running
-                                                        | taskflow_proto::TaskItemStatus::AwaitingInput
-                                                )
-                                            })
+                                            items
+                                                .into_iter()
+                                                .any(|it| it.is_blocking_serial_dispatch())
                                         })
                                         .unwrap_or(false);
                                 if busy_now {
@@ -1029,18 +1025,31 @@ impl SerialHandler for StateLedgerHandler {
                     let req_item_error = msg.req.item_error.clone();
                     let _ = self.tasks.spawn(move |_cancel| async move {
                         if item_done || deferred_pref.is_some() {
-                            let res = dispatch_next_runnable_item_inner(
-                                &repo_handle,
-                                git_handle.as_ref(),
-                                &dispatch_locks,
-                                &http,
-                                &cluster_token,
-                                advertise_url.as_deref(),
-                                &ws_id,
-                                deferred_pref.as_deref(),
-                                only_preferred,
-                            )
-                            .await;
+                            const CONFLICT_BACKOFF_MS: [u64; 2] = [150, 400];
+                            let mut attempt = 0usize;
+                            let res = loop {
+                                let attempt_res = dispatch_next_runnable_item_inner(
+                                    &repo_handle,
+                                    git_handle.as_ref(),
+                                    &dispatch_locks,
+                                    &http,
+                                    &cluster_token,
+                                    advertise_url.as_deref(),
+                                    &ws_id,
+                                    deferred_pref.as_deref(),
+                                    only_preferred,
+                                )
+                                .await;
+                                if item_done
+                                    && matches!(attempt_res, Err(TaskFlowError::Conflict(_)))
+                                    && let Some(&backoff_ms) = CONFLICT_BACKOFF_MS.get(attempt)
+                                {
+                                    attempt += 1;
+                                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                                    continue;
+                                }
+                                break attempt_res;
+                            };
                             if let Some(pref_id) = deferred_pref
                                 && matches!(
                                     res,
@@ -1244,13 +1253,7 @@ impl SerialHandler for StateLedgerHandler {
                             .list_workspace_items(&msg.workspace_id)
                             .await
                             .map(|items| {
-                                items.into_iter().any(|it| {
-                                    matches!(
-                                        it.status,
-                                        taskflow_proto::TaskItemStatus::Running
-                                            | taskflow_proto::TaskItemStatus::AwaitingInput
-                                    )
-                                })
+                                items.into_iter().any(|it| it.is_blocking_serial_dispatch())
                             })
                             .unwrap_or(false);
                     if busy_now {
@@ -1518,15 +1521,7 @@ pub(crate) async fn dispatch_next_runnable_item_inner(
     let has_running_or_awaiting = lease
         .list_workspace_items(workspace_id)
         .await
-        .map(|items| {
-            items.into_iter().any(|it| {
-                matches!(
-                    it.status,
-                    taskflow_proto::TaskItemStatus::Running
-                        | taskflow_proto::TaskItemStatus::AwaitingInput
-                )
-            })
-        })
+        .map(|items| items.into_iter().any(|it| it.is_blocking_serial_dispatch()))
         .unwrap_or(true);
     if has_running_or_awaiting {
         return Ok(DispatchAttempt::Busy);

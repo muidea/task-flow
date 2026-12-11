@@ -3510,12 +3510,9 @@ impl TaskFlowRepo {
         workspace_id: &str,
     ) -> TaskFlowResult<Option<(WorkTask, TaskItem)>> {
         let items = self.list_workspace_items(workspace_id).await?;
-        let blocked_or_active = items.iter().any(|it| {
-            matches!(
-                it.status,
-                TaskItemStatus::Running | TaskItemStatus::AwaitingInput | TaskItemStatus::Failed
-            )
-        });
+        let blocked_or_active = items
+            .iter()
+            .any(|it| it.is_blocking_serial_dispatch() || it.status == TaskItemStatus::Failed);
         if blocked_or_active {
             return Ok(None);
         }
@@ -3554,17 +3551,14 @@ impl TaskFlowRepo {
         preferred_item_id: Option<&str>,
     ) -> TaskFlowResult<Option<(WorkTask, TaskItem)>> {
         let items = self.list_workspace_items(workspace_id).await?;
-        // `SessionIdle` means a multi-turn ACP session is parked between turns (no active
+        // `SessionIdle` on a multi-turn ACP session means it is parked between turns (no active
         // execution on the Agent), so it must not block independent READY items (such as
-        // WorkTasks or isolated draft-* sessions) from being scheduled. Items that explicitly
-        // `depends_on` a `SessionIdle` item remain blocked below because
-        // `SessionIdle.is_satisfied_dependency()` is false.
-        let active_exists = items.iter().any(|it| {
-            matches!(
-                it.status,
-                TaskItemStatus::Running | TaskItemStatus::AwaitingInput
-            )
-        });
+        // WorkTasks or isolated draft-* sessions) from being scheduled. In contrast, `SessionIdle`
+        // on a non-`MultiTurn` item represents an in-flight `pre_checkpoint` commit that still
+        // blocks serial dispatch until `STATE_COMMIT` lands. Items that explicitly `depends_on`
+        // any `SessionIdle` item remain blocked below because `SessionIdle.is_satisfied_dependency()`
+        // is false.
+        let active_exists = items.iter().any(|it| it.is_blocking_serial_dispatch());
         if active_exists {
             return Ok(None);
         }
@@ -3697,10 +3691,7 @@ impl TaskFlowRepo {
         let mut session_idle_match: Option<&TaskItem> = None;
         let mut pending_ready_match: Option<&TaskItem> = None;
         for it in &existing_items {
-            if matches!(
-                it.status,
-                TaskItemStatus::Running | TaskItemStatus::AwaitingInput
-            ) {
+            if it.is_blocking_serial_dispatch() {
                 return Err(TaskFlowError::Conflict(format!(
                     "workspace {workspace_id} already has active item {} in {:?}",
                     it.item_id, it.status
@@ -4736,12 +4727,13 @@ impl TaskFlowRepo {
             i64,
             Option<String>,
             Option<String>,
+            Option<String>,
             i64,
         );
         let ws_row: Option<WsGuardRow> = sqlx::query_as(
             r#"
             SELECT current_epoch, instance_token, head_state_id, assigned_node_id, context_revision,
-                   data_repo_branch, data_repo_head_sha, runtime_seq
+                   data_repo_branch, data_repo_head_sha, active_item_id, runtime_seq
             FROM workspaces
             WHERE workspace_id = ?
             "#,
@@ -4759,6 +4751,7 @@ impl TaskFlowRepo {
             current_rev,
             data_repo_branch,
             data_repo_head_sha,
+            ws_active_item_id,
             raw_runtime_seq,
         ) = ws_row.ok_or_else(|| {
             TaskFlowError::NotFound(format!("workspace {workspace_id} not found"))
@@ -4859,7 +4852,21 @@ impl TaskFlowRepo {
                 let cur_item_st = cur_item_row
                     .as_ref()
                     .and_then(|(s,)| TaskItemStatus::parse(s));
-                let allow_status_update = !stale_runtime_seq
+                let distinct_item_late_terminal_outcome = stale_runtime_seq
+                    && req.commit_reason == CommitReason::TaskOutcome
+                    && req.item_status.is_some_and(|s| s.is_terminal())
+                    && ws_active_item_id.as_deref() != Some(item_id.as_str())
+                    && matches!(
+                        cur_item_st,
+                        Some(
+                            TaskItemStatus::Running
+                                | TaskItemStatus::SessionIdle
+                                | TaskItemStatus::AwaitingInput
+                        )
+                    );
+                let causal_item_update_allowed =
+                    !stale_runtime_seq || distinct_item_late_terminal_outcome;
+                let allow_status_update = causal_item_update_allowed
                     && match (cur_item_st, req.item_status) {
                         (Some(cur_st), Some(next_st)) => {
                             crate::fsm::can_transition_task_item_status(
@@ -4871,7 +4878,7 @@ impl TaskFlowRepo {
                         _ => true,
                     };
                 let allow_meta_enrichment = cur_item_st != Some(TaskItemStatus::Skipped)
-                    && !stale_runtime_seq
+                    && causal_item_update_allowed
                     && (allow_status_update || req.item_status.is_none());
                 let item_status_bind = if allow_status_update {
                     req.item_status.map(|s| s.as_str().to_string())
@@ -4939,6 +4946,16 @@ impl TaskFlowRepo {
         }
 
         let commit_seq_bind = req.runtime_seq.min(i64::MAX as u64) as i64;
+        let active_task_bind = if stale_runtime_seq {
+            None
+        } else {
+            req.trigger_task_id.as_ref()
+        };
+        let active_item_bind = if stale_runtime_seq {
+            None
+        } else {
+            req.trigger_item_id.as_ref()
+        };
         sqlx::query(
             r#"
             UPDATE workspaces
@@ -4964,8 +4981,8 @@ impl TaskFlowRepo {
         .bind(req.context_revision)
         .bind(&req.data_repo_branch)
         .bind(&req.data_repo_commit_sha)
-        .bind(&req.trigger_task_id)
-        .bind(&req.trigger_item_id)
+        .bind(active_task_bind)
+        .bind(active_item_bind)
         .bind(commit_seq_bind)
         .bind(commit_seq_bind)
         .bind(&now)
