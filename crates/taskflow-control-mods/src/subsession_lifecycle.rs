@@ -1958,6 +1958,7 @@ pub(crate) async fn handle_post_commit_subsession_lifecycle(
     item_status: TaskItemStatus,
     structured_outcome: Option<&Value>,
     item_error: Option<&str>,
+    reclaimed_main_review: bool,
 ) {
     let Ok(lease) = repo_handle.acquire() else {
         return;
@@ -1997,13 +1998,6 @@ pub(crate) async fn handle_post_commit_subsession_lifecycle(
         item_status,
         TaskItemStatus::Failed | TaskItemStatus::Skipped
     ) {
-        let note = item_error
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("main review/reclaim turn failed or was skipped");
-        let _ = lease
-            .fail_main_subsession_reclaim(workspace_id, trigger_item_id, note)
-            .await;
         return;
     }
 
@@ -2033,23 +2027,7 @@ pub(crate) async fn handle_post_commit_subsession_lifecycle(
         .await;
     }
 
-    let mut summary = extract_outcome_preview(structured_outcome);
-    if summary.is_none()
-        && let Ok(it) = lease.get_task_item(trigger_item_id).await
-    {
-        summary = extract_outcome_preview(it.structured_outcome.as_ref());
-    }
-
-    let mut should_reclaim = false;
-    match lease
-        .complete_main_subsession_reclaim(workspace_id, trigger_item_id, summary.as_deref())
-        .await
-    {
-        Ok(reclaimed) if !reclaimed.is_empty() => {
-            should_reclaim = true;
-        }
-        _ => {}
-    }
+    let mut should_reclaim = reclaimed_main_review;
 
     let was_explicitly_destroyed = structured_outcome
         .and_then(|v| v.get("status"))

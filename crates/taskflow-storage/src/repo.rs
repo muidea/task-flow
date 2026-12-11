@@ -4093,6 +4093,7 @@ impl TaskFlowRepo {
             r#"
             UPDATE task_items
             SET status = 'RUNNING',
+                structured_outcome_json = NULL,
                 updated_at = ?
             WHERE item_id = ?
               AND workspace_id = ?

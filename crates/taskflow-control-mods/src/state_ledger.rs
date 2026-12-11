@@ -1004,6 +1004,48 @@ impl SerialHandler for StateLedgerHandler {
                     .commit_authoritative_state(&msg.workspace_id, msg.req.clone())
                     .await;
                 if res.is_ok() && (item_done || item_session_idle || item_terminal_fail) {
+                    let mut reclaimed_main_review = false;
+                    if let Some(ref trigger_item_id) = msg.req.trigger_item_id {
+                        if item_done || item_session_idle {
+                            let mut summary = crate::subsession_lifecycle::extract_outcome_preview(
+                                msg.req.structured_outcome.as_ref(),
+                            );
+                            if summary.is_none()
+                                && let Ok(it) = lease.get_task_item(trigger_item_id).await
+                            {
+                                summary = crate::subsession_lifecycle::extract_outcome_preview(
+                                    it.structured_outcome.as_ref(),
+                                );
+                            }
+                            if let Ok(reclaimed) = lease
+                                .complete_main_subsession_reclaim(
+                                    &msg.workspace_id,
+                                    trigger_item_id,
+                                    summary.as_deref(),
+                                )
+                                .await
+                                && !reclaimed.is_empty()
+                            {
+                                reclaimed_main_review = true;
+                            }
+                        } else if item_terminal_fail {
+                            let note = msg
+                                .req
+                                .item_error
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("main review/reclaim turn failed or was skipped");
+                            let _ = lease
+                                .fail_main_subsession_reclaim(
+                                    &msg.workspace_id,
+                                    trigger_item_id,
+                                    note,
+                                )
+                                .await;
+                        }
+                    }
+
                     let mut deferred_pref = None;
                     if item_done || item_session_idle {
                         while let Some(cand) = self.pop_deferred_dispatch(&msg.workspace_id) {
@@ -1051,10 +1093,7 @@ impl SerialHandler for StateLedgerHandler {
                                 )
                                 .await;
                                 if (item_done || item_session_idle)
-                                    && matches!(
-                                        attempt_res,
-                                        Ok(DispatchAttempt::Busy) | Err(TaskFlowError::Conflict(_))
-                                    )
+                                    && matches!(attempt_res, Err(TaskFlowError::Conflict(_)))
                                     && let Some(&backoff_ms) = CONFLICT_BACKOFF_MS.get(attempt)
                                 {
                                     attempt += 1;
@@ -1131,6 +1170,7 @@ impl SerialHandler for StateLedgerHandler {
                                 st,
                                 req_structured_outcome.as_ref(),
                                 req_item_error.as_deref(),
+                                reclaimed_main_review,
                             )
                             .await;
                         }

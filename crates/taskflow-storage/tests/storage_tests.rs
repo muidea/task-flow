@@ -6225,7 +6225,7 @@ async fn draft_subsession_reopen_followup_main_and_idle_running_helpers() {
         &ws.workspace_id,
         ReportWorkspaceStatusRequest {
             epoch: ws.current_epoch,
-            instance_token: tok,
+            instance_token: tok.clone(),
             status: Some(WorkspaceStatus::Idle),
             active_task_id: Some(task.task_id.clone()),
             active_item_id: Some(item.item_id.clone()),
@@ -6241,15 +6241,50 @@ async fn draft_subsession_reopen_followup_main_and_idle_running_helpers() {
     )
     .await
     .unwrap();
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: ws.current_epoch,
+            context_revision: ws.context_revision + 1,
+            instance_token: tok,
+            git_branch: format!("ws/{}/epoch-{}", ws.workspace_id, ws.current_epoch),
+            git_commit_sha: sha1_hex('c'),
+            context_digest_sha256: sha256_hex('d'),
+            trigger_task_id: Some(task.task_id.clone()),
+            trigger_item_id: Some(item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("node-idle-run".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(50),
+            structured_outcome: Some(json!({"response_preview": "stale turn outcome"})),
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            runtime_seq: 1,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        repo.get_task_item(&item.item_id)
+            .await
+            .unwrap()
+            .structured_outcome
+            .is_some()
+    );
 
     assert!(
         repo.mark_session_idle_item_running(&ws.workspace_id, &item.item_id)
             .await
             .unwrap()
     );
-    assert_eq!(
-        repo.get_task_item(&item.item_id).await.unwrap().status,
-        TaskItemStatus::Running
+    let reused_running = repo.get_task_item(&item.item_id).await.unwrap();
+    assert_eq!(reused_running.status, TaskItemStatus::Running);
+    assert!(
+        reused_running.structured_outcome.is_none(),
+        "mark_session_idle_item_running must clear stale structured_outcome_json"
     );
     assert!(
         !repo
