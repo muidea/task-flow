@@ -12,8 +12,8 @@ pub use crypto::MasterKey;
 pub use drafts_repo::{
     AtomicAcpTurnDispatchResult, AtomicAcpTurnDraftDispatch, AtomicDraftDispatchResult,
     AtomicDraftFollowupInput, AtomicDraftFollowupResult, AtomicWorkTaskDraftDispatch,
-    AttachmentHandoverUpdate, CreateDraftRecord, DraftDispatchRecord, DraftTriageUpdate,
-    MAX_DRAFT_ATTACHMENTS_COUNT, MAX_DRAFT_ATTACHMENTS_TOTAL_BYTES_U64,
+    AttachmentHandoverUpdate, CreateDraftRecord, DeliveryMdClearTarget, DraftDispatchRecord,
+    DraftTriageUpdate, MAX_DRAFT_ATTACHMENTS_COUNT, MAX_DRAFT_ATTACHMENTS_TOTAL_BYTES_U64,
     MAX_DRAFT_RAW_CONTENT_BYTES, NewDraftAttachmentRecord, PreparedMergePlan,
 };
 pub use initiator::{StorageFactory, StorageInitiator};

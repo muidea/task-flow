@@ -1010,74 +1010,95 @@ impl SerialHandler for StateLedgerHandler {
                     let mut reclaimed_main_review = false;
                     if let Some(ref trigger_item_id) = msg.req.trigger_item_id {
                         if item_done || item_session_idle {
-                            let (summary, reported_turn_id, has_v25_harvest, has_any_outcome) =
-                                if let Some(val) = msg.req.structured_outcome.as_ref() {
-                                    (
-                                        crate::subsession_lifecycle::extract_outcome_preview(Some(
-                                            val,
-                                        )),
-                                        crate::subsession_lifecycle::extract_outcome_turn_id(Some(
-                                            val,
-                                        )),
-                                        val.get("turn_harvest").is_some(),
-                                        true,
-                                    )
-                                } else if let Ok(it) = lease.get_task_item(trigger_item_id).await
-                                    && let Some(val) = it.structured_outcome.as_ref()
-                                {
-                                    (
-                                        crate::subsession_lifecycle::extract_outcome_preview(Some(
-                                            val,
-                                        )),
-                                        crate::subsession_lifecycle::extract_outcome_turn_id(Some(
-                                            val,
-                                        )),
-                                        val.get("turn_harvest").is_some(),
-                                        true,
-                                    )
-                                } else {
-                                    (None, None, false, false)
-                                };
-                            if let Ok(reclaimed) = lease
-                                .complete_main_subsession_reclaim(
-                                    &msg.workspace_id,
-                                    trigger_item_id,
-                                    reported_turn_id.as_deref(),
-                                    summary.as_deref(),
-                                )
-                                .await
-                                && !reclaimed.is_empty()
-                            {
-                                reclaimed_main_review = true;
-                            } else if reported_turn_id.is_none()
-                                && has_any_outcome
-                                && !has_v25_harvest
-                            {
-                                let legacy_ids: Vec<String> = lease
-                                    .list_workspace_active_subsession_drafts(&msg.workspace_id)
+                            let req_outcome = msg.req.structured_outcome.as_ref();
+                            let (
+                                summary,
+                                reported_turn_id,
+                                has_v25_harvest,
+                                is_close_outcome,
+                                mitem_updated_at,
+                            ) = if let Some(val) = req_outcome {
+                                let upd = lease
+                                    .get_task_item(trigger_item_id)
                                     .await
-                                    .unwrap_or_default()
-                                    .into_iter()
-                                    .filter(|d| {
-                                        d.subsession_reclaim_status
-                                            == Some(taskflow_proto::SubsessionReclaimStatus::MainReclaiming)
-                                            && d.main_review_item_id.as_deref()
-                                                == Some(trigger_item_id.as_str())
-                                    })
-                                    .map(|d| d.draft_id)
-                                    .collect();
-                                if !legacy_ids.is_empty()
-                                    && let Ok(reclaimed) = lease
-                                        .complete_main_subsession_reclaim_for_draft_ids(
-                                            &msg.workspace_id,
-                                            trigger_item_id,
-                                            &legacy_ids,
-                                            summary.as_deref(),
-                                        )
-                                        .await
+                                    .map(|it| it.updated_at)
+                                    .unwrap_or_default();
+                                (
+                                    crate::subsession_lifecycle::extract_outcome_preview(Some(val)),
+                                    crate::subsession_lifecycle::extract_outcome_turn_id(Some(val)),
+                                    val.get("turn_harvest").is_some(),
+                                    crate::subsession_lifecycle::is_session_lifecycle_close_outcome(
+                                        Some(val),
+                                    ),
+                                    upd,
+                                )
+                            } else if let Ok(it) = lease.get_task_item(trigger_item_id).await
+                                && let Some(val) = it.structured_outcome.as_ref()
+                            {
+                                (
+                                    crate::subsession_lifecycle::extract_outcome_preview(Some(val)),
+                                    crate::subsession_lifecycle::extract_outcome_turn_id(Some(val)),
+                                    val.get("turn_harvest").is_some(),
+                                    crate::subsession_lifecycle::is_session_lifecycle_close_outcome(
+                                        Some(val),
+                                    ),
+                                    it.updated_at,
+                                )
+                            } else {
+                                (None, None, false, false, String::new())
+                            };
+                            if !(reported_turn_id.is_none() && is_close_outcome) {
+                                if let Ok(reclaimed) = lease
+                                    .complete_main_subsession_reclaim(
+                                        &msg.workspace_id,
+                                        trigger_item_id,
+                                        reported_turn_id.as_deref(),
+                                        summary.as_deref(),
+                                    )
+                                    .await
                                     && !reclaimed.is_empty()
                                 {
                                     reclaimed_main_review = true;
+                                } else if req_outcome.is_some()
+                                    && !is_close_outcome
+                                    && reported_turn_id.is_none()
+                                    && !has_v25_harvest
+                                {
+                                    let legacy_ids: Vec<String> = lease
+                                        .list_workspace_active_subsession_drafts(&msg.workspace_id)
+                                        .await
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .filter(|d| {
+                                            let time_eligible = (item_done
+                                                && mitem_updated_at.as_str()
+                                                    >= d.updated_at.as_str())
+                                                || (item_session_idle
+                                                    && mitem_updated_at.as_str()
+                                                        > d.updated_at.as_str());
+                                            d.subsession_reclaim_status
+                                                == Some(
+                                                    taskflow_proto::SubsessionReclaimStatus::MainReclaiming,
+                                                )
+                                                && d.main_review_item_id.as_deref()
+                                                    == Some(trigger_item_id.as_str())
+                                                && time_eligible
+                                        })
+                                        .map(|d| d.draft_id)
+                                        .collect();
+                                    if !legacy_ids.is_empty()
+                                        && let Ok(reclaimed) = lease
+                                            .complete_main_subsession_reclaim_for_draft_ids(
+                                                &msg.workspace_id,
+                                                trigger_item_id,
+                                                &legacy_ids,
+                                                summary.as_deref(),
+                                            )
+                                            .await
+                                        && !reclaimed.is_empty()
+                                    {
+                                        reclaimed_main_review = true;
+                                    }
                                 }
                             }
                         } else if item_terminal_fail {
@@ -1195,6 +1216,7 @@ impl SerialHandler for StateLedgerHandler {
                             crate::subsession_lifecycle::refresh_draft_handover_status_if_linked(
                                 &repo_handle,
                                 git_handle.as_ref(),
+                                &dispatch_locks,
                                 &http,
                                 &cluster_token,
                                 advertise_url.as_deref(),
@@ -1282,6 +1304,35 @@ impl SerialHandler for StateLedgerHandler {
                         msg.target_status,
                     )
                     .await;
+                if res.is_ok()
+                    && matches!(
+                        msg.target_status,
+                        WorkspaceStatus::Idle | WorkspaceStatus::Completed
+                    )
+                {
+                    let repo_handle = self.repo_handle.clone();
+                    let git_handle = self.git_handle.clone();
+                    let dispatch_locks = self.dispatch_locks.clone();
+                    let http = self.http.clone();
+                    let cluster_token = self.config.cluster_token.clone();
+                    let advertise_url = self.config.control_advertise_url.clone();
+                    let ws_id = msg.workspace_id.clone();
+                    let _ = self.tasks.spawn(move |_cancel| async move {
+                        let _ =
+                            crate::subsession_lifecycle::flush_pending_delivery_markdown_for_workspace(
+                                &repo_handle,
+                                git_handle.as_ref(),
+                                &http,
+                                &cluster_token,
+                                advertise_url.as_deref(),
+                                &dispatch_locks,
+                                &ws_id,
+                                None,
+                            )
+                            .await;
+                        Ok(())
+                    });
+                }
                 reply_result(res)
             }
             CONTROL_WORKSPACES_DELETE => {
@@ -2100,84 +2151,91 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
         return false;
     }
 
-    let ws_opt = lease.get_workspace(workspace_id).await.ok();
-    let common_goal = ws_opt
-        .as_ref()
-        .map(|w| w.common_goal.clone())
-        .filter(|s| !s.trim().is_empty());
-    let mut t0_buf = String::new();
-    if let Some(ref ws) = ws_opt
-        && let GitRepoSource::BuiltinManaged { .. } = ws.git_source
-        && let Some(ref head_sha) = ws.head_commit_sha
-        && let Some(gh) = git_handle
-        && let Ok(gl) = gh.acquire()
+    let (common_goal, t0_charter_excerpt, diff_stat_summary) = if settings.mode
+        == taskflow_proto::DraftTriageMode::LlmApi
     {
-        let effective_manifest = ws.context_manifest.clone().unwrap_or_default();
-        for rel in effective_manifest.tier0_charter_files.iter().take(2) {
-            if let Ok(Some(bytes)) = gl.read_file_at_commit(workspace_id, head_sha, rel).await {
-                let text = String::from_utf8_lossy(&bytes);
-                let clean = text.trim();
-                if !clean.is_empty() {
-                    if !t0_buf.is_empty() {
-                        t0_buf.push_str("\n---\n");
-                    }
-                    let take = clean.chars().take(1200).collect::<String>();
-                    t0_buf.push_str(&format!("[{rel}]\n{take}"));
-                    if t0_buf.chars().count() >= 1500 {
-                        break;
+        let ws_opt = lease.get_workspace(workspace_id).await.ok();
+        let common_goal = ws_opt
+            .as_ref()
+            .map(|w| w.common_goal.clone())
+            .filter(|s| !s.trim().is_empty());
+        let mut t0_buf = String::new();
+        if let Some(ref ws) = ws_opt
+            && let GitRepoSource::BuiltinManaged { .. } = ws.git_source
+            && let Some(ref head_sha) = ws.head_commit_sha
+            && let Some(gh) = git_handle
+            && let Ok(gl) = gh.acquire()
+        {
+            let effective_manifest = ws.context_manifest.clone().unwrap_or_default();
+            for rel in effective_manifest.tier0_charter_files.iter().take(2) {
+                if let Ok(Some(bytes)) = gl.read_file_at_commit(workspace_id, head_sha, rel).await {
+                    let text = String::from_utf8_lossy(&bytes);
+                    let clean = text.trim();
+                    if !clean.is_empty() {
+                        if !t0_buf.is_empty() {
+                            t0_buf.push_str("\n---\n");
+                        }
+                        let take = clean.chars().take(1200).collect::<String>();
+                        t0_buf.push_str(&format!("[{rel}]\n{take}"));
+                        if t0_buf.chars().count() >= 1500 {
+                            break;
+                        }
                     }
                 }
             }
         }
-    }
-    let t0_charter_excerpt = if t0_buf.is_empty() {
-        None
-    } else {
-        Some(t0_buf.chars().take(1500).collect())
-    };
-    let diff_stat_summary = if let Some(ref ws) = ws_opt
-        && !matches!(
-            ws.status,
-            WorkspaceStatus::Unbound | WorkspaceStatus::Migrating
-        )
-        && let Some(ref node_id) = ws.assigned_node_id
-        && let Ok(node) = lease.get_node(node_id).await
-        && node.node.admin_status == taskflow_proto::NodeAdminStatus::Online
-        && node.node.health_status == taskflow_proto::NodeHealthStatus::Healthy
-        && !node.node.endpoint.trim().is_empty()
-        && !node.node.endpoint.starts_with("sim://")
-        && let Some(gh) = git_handle
-    {
-        crate::control_http::fetch_live_workspace_git_status(
-            repo_handle,
-            gh,
-            http,
-            cluster_token,
-            control_advertise_url,
-            ws,
-            &node,
-            &taskflow_proto::WorkspaceGitStatusQuery {
-                refresh_remote: false,
-                scope: if ws.process_data_store.as_ref().is_some_and(|p| p.enabled) {
-                    taskflow_proto::GitStatusScopeFilter::All
-                } else {
-                    taskflow_proto::GitStatusScopeFilter::Workspace
+        let t0_charter_excerpt = if t0_buf.is_empty() {
+            None
+        } else {
+            Some(t0_buf.chars().take(1500).collect())
+        };
+        let diff_stat_summary = if let Some(ref ws) = ws_opt
+            && !matches!(
+                ws.status,
+                WorkspaceStatus::Unbound | WorkspaceStatus::Migrating
+            )
+            && let Some(ref node_id) = ws.assigned_node_id
+            && let Ok(node) = lease.get_node(node_id).await
+            && node.node.admin_status == taskflow_proto::NodeAdminStatus::Online
+            && node.node.health_status == taskflow_proto::NodeHealthStatus::Healthy
+            && !node.node.endpoint.trim().is_empty()
+            && !node.node.endpoint.starts_with("sim://")
+            && let Some(gh) = git_handle
+        {
+            crate::control_http::fetch_live_workspace_git_status(
+                repo_handle,
+                gh,
+                http,
+                cluster_token,
+                control_advertise_url,
+                ws,
+                &node,
+                &taskflow_proto::WorkspaceGitStatusQuery {
+                    refresh_remote: false,
+                    scope: if ws.process_data_store.as_ref().is_some_and(|p| p.enabled) {
+                        taskflow_proto::GitStatusScopeFilter::All
+                    } else {
+                        taskflow_proto::GitStatusScopeFilter::Workspace
+                    },
+                    force: false,
+                    include_diff_stat: true,
+                    base_sha: None,
                 },
-                force: false,
-                include_diff_stat: true,
-                base_sha: None,
-            },
-            std::time::Duration::from_secs(3),
-        )
-        .await
-        .ok()
-        .and_then(|res| {
-            res.data_repo
-                .diff_stat_summary
-                .or(res.workspace_repo.diff_stat_summary)
-        })
+                std::time::Duration::from_secs(3),
+            )
+            .await
+            .ok()
+            .and_then(|res| {
+                res.data_repo
+                    .diff_stat_summary
+                    .or(res.workspace_repo.diff_stat_summary)
+            })
+        } else {
+            None
+        };
+        (common_goal, t0_charter_excerpt, diff_stat_summary)
     } else {
-        None
+        (None, None, None)
     };
 
     let evidence = crate::draft_triage::AutoReviewEvidence {

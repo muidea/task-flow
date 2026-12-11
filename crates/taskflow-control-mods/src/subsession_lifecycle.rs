@@ -86,6 +86,17 @@ pub(crate) fn extract_outcome_turn_id(val: Option<&Value>) -> Option<String> {
         .map(str::to_string)
 }
 
+pub(crate) fn is_session_lifecycle_close_outcome(val: Option<&Value>) -> bool {
+    val.and_then(|v| v.get("status"))
+        .and_then(Value::as_str)
+        .is_some_and(|st| {
+            matches!(
+                st,
+                "closed_session" | "completed_session" | "destroyed_session"
+            )
+        })
+}
+
 fn reclaim_status_label(status: Option<SubsessionReclaimStatus>) -> &'static str {
     match status {
         None | Some(SubsessionReclaimStatus::Active) => "ACTIVE",
@@ -591,9 +602,12 @@ async fn reconcile_main_reclaiming_drafts(lease: &TaskFlowRepo, workspace_id: &s
                         .as_ref()
                         .and_then(|v| v.get("turn_harvest"))
                         .is_some();
+                    let is_close_outcome =
+                        is_session_lifecycle_close_outcome(mitem.structured_outcome.as_ref());
                     let is_legacy_pre_v25_outcome = reported_turn_id.is_none()
                         && mitem.structured_outcome.is_some()
-                        && !has_v25_harvest;
+                        && !has_v25_harvest
+                        && !is_close_outcome;
                     let all_group_legacy = group.iter().all(|d| d.main_review_turn_id.is_none());
                     let turn_id_matches = !all_group_legacy
                         && reported_turn_id.as_deref().is_some_and(|tid| {
@@ -634,7 +648,7 @@ async fn reconcile_main_reclaiming_drafts(lease: &TaskFlowRepo, workspace_id: &s
                                     lease.rollback_main_reclaim_to_pending(&unmatched_ids).await;
                             }
                         }
-                    } else if all_group_legacy && reported_turn_id.is_none() {
+                    } else if all_group_legacy && reported_turn_id.is_none() && !is_close_outcome {
                         if mitem.status == TaskItemStatus::Completed
                             || mitem.updated_at.as_str() > latest_draft_updated_at
                         {
@@ -1464,23 +1478,45 @@ async fn dispatch_prepared_main_turn(
         return Ok(MainWakeOutcome::Dispatched(updated_item.item_id));
     }
 
-    let updated_item = lease
-        .patch_task_item(
-            &item.item_id,
-            PatchTaskItemRequest {
-                driver_config: serde_json::to_value(&cfg).ok(),
-                exec_command: Some(prompt.to_string()),
-                step_index: None,
-                depends_on: None,
-                name: None,
-                driver_mode: None,
-                quiesce_hook_cmd: None,
-                env_overrides: None,
-                resumable: None,
-                cross_platform: None,
-            },
-        )
-        .await?;
+    let updated_item = if !reused_idle {
+        let _dispatch_guard =
+            crate::state_ledger::acquire_workspace_dispatch_lock(dispatch_locks, workspace_id)
+                .await;
+        let ws_latest = lease.get_workspace(workspace_id).await?;
+        let has_blocking = lease
+            .list_workspace_items(workspace_id)
+            .await
+            .map(|items| items.into_iter().any(|it| it.is_blocking_serial_dispatch()))
+            .unwrap_or(true);
+        if ws_latest.assigned_node_id.as_deref() != Some(node_id)
+            || !matches!(
+                ws_latest.status,
+                WorkspaceStatus::Active | WorkspaceStatus::Idle | WorkspaceStatus::Completed
+            )
+            || has_blocking
+        {
+            return Ok(MainWakeOutcome::Deferred("DEFERRED_WORKSPACE_BUSY"));
+        }
+        lease
+            .patch_task_item(
+                &item.item_id,
+                PatchTaskItemRequest {
+                    driver_config: serde_json::to_value(&cfg).ok(),
+                    exec_command: Some(prompt.to_string()),
+                    step_index: None,
+                    depends_on: None,
+                    name: None,
+                    driver_mode: None,
+                    quiesce_hook_cmd: None,
+                    env_overrides: None,
+                    resumable: None,
+                    cross_platform: None,
+                },
+            )
+            .await?
+    } else {
+        unreachable!("reused_idle returns above")
+    };
 
     match dispatch_next_runnable_item_inner(
         repo_handle,
@@ -1502,6 +1538,16 @@ async fn dispatch_prepared_main_turn(
     }
 }
 
+pub(crate) enum BestEffortCommitOutcome {
+    Committed,
+    NoChanges,
+    Deferred,
+}
+
+fn sanitize_single_line(s: &str) -> String {
+    s.replace("\r\n", " ").replace(['\r', '\n'], " ")
+}
+
 /// Commits workspace file operations to `BuiltinManaged` Git with bounded CAS retries on
 /// `head_commit_sha` and dispatches sync to the hosted Agent if online and idle.
 #[allow(clippy::too_many_arguments)]
@@ -1515,12 +1561,12 @@ pub(crate) async fn commit_and_sync_workspace_ops_best_effort(
     ops: Vec<WorkspaceFileOp>,
     commit_message: &str,
     notify_agent: bool,
-) -> TaskFlowResult<Option<String>> {
+) -> TaskFlowResult<BestEffortCommitOutcome> {
     if ops.is_empty() {
-        return Ok(None);
+        return Ok(BestEffortCommitOutcome::NoChanges);
     }
     let Some(gh) = git_handle else {
-        return Ok(None);
+        return Ok(BestEffortCommitOutcome::Deferred);
     };
     let gl = gh
         .acquire()
@@ -1535,10 +1581,10 @@ pub(crate) async fn commit_and_sync_workspace_ops_best_effort(
     for attempt in 0..MAX_ATTEMPTS {
         let ws = lease.get_workspace(workspace_id).await?;
         let GitRepoSource::BuiltinManaged { ref base_ref } = ws.git_source else {
-            return Ok(None);
+            return Ok(BestEffortCommitOutcome::Deferred);
         };
         if ws.status == WorkspaceStatus::Migrating {
-            return Ok(None);
+            return Ok(BestEffortCommitOutcome::Deferred);
         }
         let branch = if ws.current_epoch > 0 {
             format!("ws/{}/epoch-{}", ws.workspace_id, ws.current_epoch)
@@ -1580,7 +1626,7 @@ pub(crate) async fn commit_and_sync_workspace_ops_best_effort(
                     out.parent_commit_sha.as_deref(),
                 )
                 .await;
-            return Ok(None);
+            return Ok(BestEffortCommitOutcome::NoChanges);
         }
         match lease
             .record_workspace_file_commit(
@@ -1657,7 +1703,10 @@ pub(crate) async fn commit_and_sync_workspace_ops_best_effort(
         .await;
     }
 
-    Ok(final_commit_sha)
+    match final_commit_sha {
+        Some(_sha) => Ok(BestEffortCommitOutcome::Committed),
+        None => Ok(BestEffortCommitOutcome::Deferred),
+    }
 }
 
 fn upsert_draft_status_block(existing: &str, block: &str) -> String {
@@ -1721,14 +1770,13 @@ fn build_draft_execution_status_block(
     let session_key = draft.dispatched_session_key.as_deref().unwrap_or("main");
     let data_branch = ws.data_repo_branch.as_deref().unwrap_or("-");
     let data_sha = ws.data_repo_head_sha.as_deref().unwrap_or("-");
-    let display_sha = draft.delivered_commit_sha.as_deref().unwrap_or(data_sha);
     let delivery_line = if draft.delivered_commit_sha.is_some()
         || draft.delivered_release_tag.is_some()
     {
         format!(
             "- 交付版本：commit={} | release={}\n",
-            draft.delivered_commit_sha.as_deref().unwrap_or("-"),
-            draft.delivered_release_tag.as_deref().unwrap_or("-"),
+            sanitize_single_line(draft.delivered_commit_sha.as_deref().unwrap_or("-")),
+            sanitize_single_line(draft.delivered_release_tag.as_deref().unwrap_or("-")),
         )
     } else if data_sha != "-" {
         format!(
@@ -1742,40 +1790,55 @@ fn build_draft_execution_status_block(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| format!("- 交付备注：{}\n", clip_preview(&s.replace('\n', " "), 500)))
+        .map(|s| {
+            format!(
+                "- 交付备注：{}\n",
+                clip_preview(&sanitize_single_line(s), 500)
+            )
+        })
         .unwrap_or_default();
 
     let harvest_lines = if let Some(th) = turn_harvest {
         let mut buf = String::new();
         if let Some(ref ga) = th.goal_alignment {
-            let ga_clean = ga.trim();
-            if !ga_clean.is_empty() {
-                buf.push_str(&format!("- 目标对齐：{ga_clean}\n"));
+            let ga_clean = sanitize_single_line(ga.trim());
+            if !ga_clean.trim().is_empty() {
+                buf.push_str(&format!("- 目标对齐：{}\n", ga_clean.trim()));
             }
         }
         if !th.deliverables.workspace_docs.is_empty() {
-            let docs: Vec<&str> = th
+            let docs: Vec<String> = th
                 .deliverables
                 .workspace_docs
                 .iter()
                 .take(8)
-                .map(String::as_str)
+                .map(|s| sanitize_single_line(s))
                 .collect();
             buf.push_str(&format!("- 更新文档：{}\n", docs.join(", ")));
         }
         if th.deliverables.data_repo_commit.is_some() || th.deliverables.release_tag.is_some() {
             buf.push_str(&format!(
                 "- Harvest 声明交付：commit={} | release={}\n",
-                th.deliverables.data_repo_commit.as_deref().unwrap_or("-"),
-                th.deliverables.release_tag.as_deref().unwrap_or("-"),
+                sanitize_single_line(th.deliverables.data_repo_commit.as_deref().unwrap_or("-")),
+                sanitize_single_line(th.deliverables.release_tag.as_deref().unwrap_or("-")),
             ));
         }
         if !th.verification.is_empty() {
-            let checks: Vec<&str> = th.verification.iter().take(8).map(String::as_str).collect();
+            let checks: Vec<String> = th
+                .verification
+                .iter()
+                .take(8)
+                .map(|s| sanitize_single_line(s))
+                .collect();
             buf.push_str(&format!("- 门禁验证：{}\n", checks.join(", ")));
         }
         if !th.open_items.is_empty() {
-            let open: Vec<&str> = th.open_items.iter().take(6).map(String::as_str).collect();
+            let open: Vec<String> = th
+                .open_items
+                .iter()
+                .take(6)
+                .map(|s| sanitize_single_line(s))
+                .collect();
             buf.push_str(&format!("- 未闭环项：{}\n", open.join("；")));
         }
         buf
@@ -1786,7 +1849,12 @@ fn build_draft_execution_status_block(
     let err_line = item_error
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| format!("- 最近错误：{}\n", clip_preview(s, 300)))
+        .map(|s| {
+            format!(
+                "- 最近错误：{}\n",
+                clip_preview(&sanitize_single_line(s), 300)
+            )
+        })
         .unwrap_or_default();
     let effective_preview = if !preview.trim().is_empty() {
         preview.trim()
@@ -1800,7 +1868,7 @@ fn build_draft_execution_status_block(
     } else {
         format!(
             "- 产出摘要：{}\n",
-            clip_preview(&effective_preview.replace('\n', " "), 500)
+            clip_preview(&sanitize_single_line(effective_preview), 500)
         )
     };
     let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
@@ -1810,7 +1878,7 @@ fn build_draft_execution_status_block(
          - 任务 / 执行项：{task_id} / {trigger_item_id}\n\
          - 会话通道：{session_key}\n\
          - Outcome 记录：`.taskflow/outcomes/{task_id}.json`\n\
-         - 数据仓库分支 / Commit：`{data_branch}` @ `{display_sha}`\n\
+         - 数据仓库分支 / Commit：`{data_branch}` @ `{data_sha}`\n\
          {delivery_line}{delivery_note_line}{harvest_lines}{err_line}{preview_line}- 更新时间：{now}"
     )
 }
@@ -1829,15 +1897,20 @@ fn patch_delivery_lines_in_existing_status_block(
 
     let delivery_line = format!(
         "- 交付版本：commit={} | release={}",
-        draft.delivered_commit_sha.as_deref().unwrap_or("-"),
-        draft.delivered_release_tag.as_deref().unwrap_or("-"),
+        sanitize_single_line(draft.delivered_commit_sha.as_deref().unwrap_or("-")),
+        sanitize_single_line(draft.delivered_release_tag.as_deref().unwrap_or("-")),
     );
     let note_line = draft
         .delivery_sync_note
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| format!("- 交付备注：{}", clip_preview(&s.replace('\n', " "), 500)));
+        .map(|s| {
+            format!(
+                "- 交付备注：{}",
+                clip_preview(&sanitize_single_line(s), 500)
+            )
+        });
     let now_line = format!(
         "- 更新时间：{}",
         chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ")
@@ -1885,6 +1958,7 @@ fn patch_delivery_lines_in_existing_status_block(
 pub(crate) async fn refresh_draft_handover_status_if_linked(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    dispatch_locks: &WorkspaceDispatchLocks,
     http: &reqwest::Client,
     cluster_token: &str,
     control_advertise_url: Option<&str>,
@@ -1903,6 +1977,8 @@ pub(crate) async fn refresh_draft_handover_status_if_linked(
     let Ok(gl) = gh.acquire() else {
         return;
     };
+    let _dispatch_guard =
+        crate::state_ledger::acquire_workspace_dispatch_lock(dispatch_locks, workspace_id).await;
     let Ok(Some(mut draft)) = lease
         .find_dispatched_draft_by_item(workspace_id, trigger_item_id)
         .await
@@ -1925,6 +2001,7 @@ pub(crate) async fn refresh_draft_handover_status_if_linked(
     else {
         return;
     };
+    drop(gl);
     let existing = String::from_utf8_lossy(&raw_bytes).to_string();
 
     let item_opt = lease.get_task_item(trigger_item_id).await.ok();
@@ -2035,9 +2112,17 @@ pub(crate) async fn flush_pending_delivery_markdown_for_workspace(
     }
 
     let GitRepoSource::BuiltinManaged { .. } = ws.git_source else {
-        let candidate_ids: Vec<String> = candidates.into_iter().map(|d| d.draft_id).collect();
+        let clear_targets: Vec<taskflow_storage::DeliveryMdClearTarget> = candidates
+            .into_iter()
+            .map(|d| taskflow_storage::DeliveryMdClearTarget {
+                draft_id: d.draft_id,
+                delivered_commit_sha: d.delivered_commit_sha,
+                delivered_release_tag: d.delivered_release_tag,
+                delivery_sync_note: d.delivery_sync_note,
+            })
+            .collect();
         let _ = lease
-            .clear_drafts_delivery_md_pending(workspace_id, &candidate_ids)
+            .clear_drafts_delivery_md_pending_cas(workspace_id, &clear_targets)
             .await;
         return Ok((Vec::new(), false));
     };
@@ -2053,11 +2138,17 @@ pub(crate) async fn flush_pending_delivery_markdown_for_workspace(
 
     let mut ops = Vec::new();
     let mut flushed_ids = Vec::new();
-    let mut processed_ids = Vec::new();
+    let mut processed_targets: Vec<taskflow_storage::DeliveryMdClearTarget> = Vec::new();
 
     for mut draft in candidates {
+        let clear_target = taskflow_storage::DeliveryMdClearTarget {
+            draft_id: draft.draft_id.clone(),
+            delivered_commit_sha: draft.delivered_commit_sha.clone(),
+            delivered_release_tag: draft.delivered_release_tag.clone(),
+            delivery_sync_note: draft.delivery_sync_note.clone(),
+        };
         if draft.delivered_commit_sha.is_none() && draft.delivered_release_tag.is_none() {
-            processed_ids.push(draft.draft_id.clone());
+            processed_targets.push(clear_target);
             continue;
         }
         let md_path = format!("drafts/{}/DRAFT.md", draft.draft_id);
@@ -2065,12 +2156,12 @@ pub(crate) async fn flush_pending_delivery_markdown_for_workspace(
             .read_file_at_commit(workspace_id, head_sha, &md_path)
             .await?;
         let Some(raw_bytes) = raw_opt else {
-            processed_ids.push(draft.draft_id.clone());
+            processed_targets.push(clear_target);
             continue;
         };
         let existing = String::from_utf8_lossy(&raw_bytes).to_string();
-        let updated = if draft.status == taskflow_proto::DraftStatus::Completed
-            && let Some(patched) = patch_delivery_lines_in_existing_status_block(&existing, &draft)
+        let updated = if let Some(patched) =
+            patch_delivery_lines_in_existing_status_block(&existing, &draft)
         {
             patched
         } else {
@@ -2114,7 +2205,7 @@ pub(crate) async fn flush_pending_delivery_markdown_for_workspace(
             );
             upsert_draft_status_block(&existing, &status_block)
         };
-        processed_ids.push(draft.draft_id.clone());
+        processed_targets.push(clear_target);
         if strip_status_timestamp_line(&updated) == strip_status_timestamp_line(&existing) {
             continue;
         }
@@ -2128,12 +2219,12 @@ pub(crate) async fn flush_pending_delivery_markdown_for_workspace(
 
     if ops.is_empty() {
         let _ = lease
-            .clear_drafts_delivery_md_pending(workspace_id, &processed_ids)
+            .clear_drafts_delivery_md_pending_cas(workspace_id, &processed_targets)
             .await;
         return Ok((Vec::new(), false));
     }
 
-    let committed = commit_and_sync_workspace_ops_best_effort(
+    let commit_outcome = commit_and_sync_workspace_ops_best_effort(
         repo_handle,
         git_handle,
         http,
@@ -2148,14 +2239,21 @@ pub(crate) async fn flush_pending_delivery_markdown_for_workspace(
         true,
     )
     .await?;
-    if committed.is_none() {
-        return Ok((Vec::new(), true));
+    match commit_outcome {
+        BestEffortCommitOutcome::Deferred => Ok((Vec::new(), true)),
+        BestEffortCommitOutcome::NoChanges => {
+            let _ = lease
+                .clear_drafts_delivery_md_pending_cas(workspace_id, &processed_targets)
+                .await;
+            Ok((Vec::new(), false))
+        }
+        BestEffortCommitOutcome::Committed => {
+            let _ = lease
+                .clear_drafts_delivery_md_pending_cas(workspace_id, &processed_targets)
+                .await;
+            Ok((flushed_ids, false))
+        }
     }
-    let _ = lease
-        .clear_drafts_delivery_md_pending(workspace_id, &processed_ids)
-        .await;
-
-    Ok((flushed_ids, false))
 }
 
 fn build_managed_subsession_review_prompt(
@@ -2550,6 +2648,19 @@ pub(crate) async fn handle_post_commit_subsession_lifecycle(
         should_reclaim = true;
     }
 
+    if !should_reclaim
+        && lease
+            .list_workspace_active_subsession_drafts(workspace_id)
+            .await
+            .is_ok_and(|list| {
+                list.iter().any(|d| {
+                    d.subsession_reclaim_status == Some(SubsessionReclaimStatus::MainReclaiming)
+                })
+            })
+    {
+        should_reclaim = true;
+    }
+
     if should_reclaim {
         let _ = reclaim_workspace_subsessions_inner(
             repo_handle,
@@ -2628,9 +2739,8 @@ pub(crate) async fn handle_report_item_status_subsession_lifecycle(
         .await
         .is_ok_and(|list| !list.is_empty());
 
-    if !should_reclaim && turn_id.is_none() {
-        reconcile_main_reclaiming_drafts(&lease, workspace_id).await;
-        should_reclaim = lease
+    if !should_reclaim
+        && lease
             .list_workspace_active_subsession_drafts(workspace_id)
             .await
             .is_ok_and(|list| {
@@ -2639,9 +2749,12 @@ pub(crate) async fn handle_report_item_status_subsession_lifecycle(
                         d.subsession_reclaim_status,
                         Some(SubsessionReclaimStatus::Reclaimed)
                             | Some(SubsessionReclaimStatus::PendingMainReclaim)
+                            | Some(SubsessionReclaimStatus::MainReclaiming)
                     )
                 })
-            });
+            })
+    {
+        should_reclaim = true;
     }
 
     // Only promote `AcpTurn` drafts here (when idle-reaped by Agent); `WorkTask` drafts are

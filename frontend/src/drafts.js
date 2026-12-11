@@ -712,21 +712,32 @@ export function initDraftsModule(ctx) {
     ].join('\x1f');
   }
 
+  function syncWorkspaceFilterSelect(wsFilter, wsList, cur) {
+    if (!wsFilter) return;
+    const extraCur =
+      cur && cur !== 'ALL' && cur !== 'NONE' && !wsList.some(w => w.workspace_id === cur) ? cur : '';
+    const sig = `${wsList.map(w => `${w.workspace_id}:${w.name}`).join('|')}||${extraCur}`;
+    if (ds.wsFilterSig !== sig) {
+      ds.wsFilterSig = sig;
+      let optsHtml =
+        `<option value="ALL">全部关联工作区</option>` +
+        wsList.map(w => `<option value="${esc(w.workspace_id)}">${esc(w.name)}</option>`).join('') +
+        `<option value="NONE">无匹配（备忘/生活）</option>`;
+      if (extraCur) {
+        optsHtml += `<option value="${esc(extraCur)}">${esc(extraCur)}</option>`;
+      }
+      wsFilter.innerHTML = optsHtml;
+    }
+    wsFilter.value = cur;
+  }
+
   function renderInbox() {
     const wsList = allWorkspaces();
-    const wsFilter = document.getElementById('draft-filter-workspace');
-    if (wsFilter) {
-      const sig = wsList.map(w => `${w.workspace_id}:${w.name}`).join('|');
-      const cur = ds.workspace || 'ALL';
-      if (ds.wsFilterSig !== sig) {
-        ds.wsFilterSig = sig;
-        wsFilter.innerHTML =
-          `<option value="ALL">全部关联工作区</option>` +
-          wsList.map(w => `<option value="${esc(w.workspace_id)}">${esc(w.name)}</option>`).join('') +
-          `<option value="NONE">无匹配（备忘/生活）</option>`;
-      }
-      wsFilter.value = cur;
-    }
+    syncWorkspaceFilterSelect(
+      document.getElementById('draft-filter-workspace'),
+      wsList,
+      ds.workspace || 'ALL'
+    );
 
     const c = ds.counts || {};
     const listElCheck = document.getElementById('draft-list');
@@ -4446,13 +4457,29 @@ export function initDraftsModule(ctx) {
     ds.hasAttachments = false;
     ds.pageLimit = 50;
     ds.exhausted = false;
+    ds.selectedIds.clear();
+    ds._lastInboxSig = '';
+    ds.wsFilterSig = '';
     clearTimeout(ds.searchTimer);
     const domainEl = document.getElementById('draft-filter-domain');
     if (domainEl) domainEl.value = 'ALL';
     const kindEl = document.getElementById('draft-filter-kind');
     if (kindEl) kindEl.value = 'ALL';
-    const wsEl = document.getElementById('draft-filter-workspace');
-    if (wsEl) wsEl.value = ds.workspace;
+    syncWorkspaceFilterSelect(
+      document.getElementById('draft-filter-workspace'),
+      allWorkspaces(),
+      ds.workspace
+    );
+    const attBtn = document.getElementById('draft-filter-att-btn');
+    if (attBtn) {
+      attBtn.setAttribute('aria-pressed', 'false');
+      attBtn.className =
+        'px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium';
+    }
+    const batchBar = document.getElementById('draft-batch-bar');
+    if (batchBar) batchBar.classList.add('hidden');
+    const batchCnt = document.getElementById('draft-batch-count');
+    if (batchCnt) batchCnt.textContent = '已选 0 条草案';
     const searchEl = document.getElementById('draft-filter-search');
     if (searchEl) searchEl.value = '';
     if (!opts?.skipLoad) {

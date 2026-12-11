@@ -11097,4 +11097,240 @@ async fn v25_delivery_sync_metadata_reclaim_isolation_manifest_caps_and_audit_in
         .await
         .unwrap();
     assert_eq!(patched_ws.metadata_version, 2);
+
+    // 5. Second-pass regressions: CAS delivery_md_pending clear, eligible flush workspace list,
+    //    control-char path validation, and harvest audit cache invalidations.
+    let d_cas = mk_dispatched("CAS Flush", "draft-cas").await;
+    repo.record_drafts_delivery_state(
+        "ws-v25-reg",
+        std::slice::from_ref(&d_cas),
+        Some("1111aaaa"),
+        Some("v0.2.0-rc.50"),
+        Some("initial note"),
+    )
+    .await
+    .unwrap();
+
+    // Workspace ws-v25-reg starts Unbound; test list_workspaces_with_pending_delivery_md_flush
+    // excludes Active & Migrating while including Idle & Completed.
+    repo.set_workspace_status("ws-v25-reg", WorkspaceStatus::Active, None)
+        .await
+        .unwrap();
+    assert!(
+        !repo
+            .list_workspaces_with_pending_delivery_md_flush()
+            .await
+            .unwrap()
+            .contains(&"ws-v25-reg".to_string())
+    );
+    repo.set_workspace_status("ws-v25-reg", WorkspaceStatus::Migrating, None)
+        .await
+        .unwrap();
+    assert!(
+        !repo
+            .list_workspaces_with_pending_delivery_md_flush()
+            .await
+            .unwrap()
+            .contains(&"ws-v25-reg".to_string())
+    );
+    repo.set_workspace_status("ws-v25-reg", WorkspaceStatus::Idle, None)
+        .await
+        .unwrap();
+    assert!(
+        repo.list_workspaces_with_pending_delivery_md_flush()
+            .await
+            .unwrap()
+            .contains(&"ws-v25-reg".to_string())
+    );
+
+    // Stale CAS target after concurrent update must NOT clear delivery_md_pending
+    let stale_target = taskflow_storage::DeliveryMdClearTarget {
+        draft_id: d_cas.clone(),
+        delivered_commit_sha: Some("1111aaaa".into()),
+        delivered_release_tag: Some("v0.2.0-rc.50".into()),
+        delivery_sync_note: Some("initial note".into()),
+    };
+    repo.record_drafts_delivery_state(
+        "ws-v25-reg",
+        std::slice::from_ref(&d_cas),
+        Some("2222bbbb"),
+        Some("v0.2.0-rc.51"),
+        Some("newer note"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.clear_drafts_delivery_md_pending_cas("ws-v25-reg", &[stale_target])
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(repo.get_draft(&d_cas).await.unwrap().delivery_md_pending);
+
+    // Matching CAS target clears delivery_md_pending and invalidates harvest audit
+    repo.update_workspace_harvest_audit("ws-v25-reg", Some(&report))
+        .await
+        .unwrap();
+    let fresh_target = taskflow_storage::DeliveryMdClearTarget {
+        draft_id: d_cas.clone(),
+        delivered_commit_sha: Some("2222bbbb".into()),
+        delivered_release_tag: Some("v0.2.0-rc.51".into()),
+        delivery_sync_note: Some("newer note".into()),
+    };
+    assert_eq!(
+        repo.clear_drafts_delivery_md_pending_cas("ws-v25-reg", &[fresh_target])
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(!repo.get_draft(&d_cas).await.unwrap().delivery_md_pending);
+    assert!(
+        repo.get_workspace("ws-v25-reg")
+            .await
+            .unwrap()
+            .last_harvest_audit
+            .is_none()
+    );
+
+    // validate_safe_rel_path must reject leading/trailing control characters before trim()
+    for bad_path in ["\ndocs/a.md", "docs/a.md\r"] {
+        let err = repo
+            .patch_workspace(
+                "ws-v25-reg",
+                PatchWorkspaceRequest {
+                    context_manifest: Some(WorkspaceContextManifest {
+                        tier0_charter_files: vec![bad_path.into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TaskFlowError::InvalidRequest(_)),
+            "got {err:?}"
+        );
+    }
+
+    // patch_draft status change + execute_cleanup_drafts + apply_task_item_action all invalidate harvest audit
+    let d_patch = repo
+        .create_draft(CreateDraftRecord {
+            draft_id: None,
+            raw_content: "audit inv patch".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some("Audit Inv".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Todo),
+            tags: vec![],
+            priority: None,
+            initial_locked_fields: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    repo.mark_draft_dispatched(DraftDispatchRecord {
+        draft_id: d_patch.draft_id.clone(),
+        dispatched_mode: DraftDispatchMode::WorkTask,
+        workspace_id: "ws-v25-reg".into(),
+        task_id: Some("tsk-inv".into()),
+        item_id: Some("itm-inv".into()),
+        session_key: None,
+        commit_sha: None,
+        attachment_updates: vec![],
+    })
+    .await
+    .unwrap();
+    repo.update_workspace_harvest_audit("ws-v25-reg", Some(&report))
+        .await
+        .unwrap();
+    repo.patch_draft(
+        &d_patch.draft_id,
+        taskflow_proto::PatchDraftRequest {
+            status: Some(DraftStatus::Completed),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        repo.get_workspace("ws-v25-reg")
+            .await
+            .unwrap()
+            .last_harvest_audit
+            .is_none(),
+        "patch_draft status change must invalidate harvest audit"
+    );
+
+    repo.update_workspace_harvest_audit("ws-v25-reg", Some(&report))
+        .await
+        .unwrap();
+    repo.execute_cleanup_drafts(&taskflow_proto::DraftCleanupRequest {
+        statuses: vec![DraftStatus::Completed],
+        older_than_days: None,
+        domain: None,
+        preserve_retained_fallback_attachments: Some(false),
+        draft_ids: Some(vec![d_patch.draft_id.clone()]),
+    })
+    .await
+    .unwrap();
+    assert!(
+        repo.get_workspace("ws-v25-reg")
+            .await
+            .unwrap()
+            .last_harvest_audit
+            .is_none(),
+        "execute_cleanup_drafts must invalidate harvest audit for affected workspaces"
+    );
+
+    repo.create_work_task(
+        "ws-v25-reg",
+        CreateWorkTaskRequest {
+            task_id: Some("tsk-act-inv".into()),
+            seq_order: None,
+            name: "act inv".into(),
+            goal_description: "test".into(),
+            priority: TaskPriority::P2,
+            task_params: json!({}),
+        },
+    )
+    .await
+    .unwrap();
+    let act_item = repo
+        .create_task_item(
+            "ws-v25-reg",
+            "tsk-act-inv",
+            CreateTaskItemRequest {
+                item_id: Some("itm-act-inv".into()),
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "step".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::default(),
+                driver_config: None,
+                exec_command: "echo ok".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: std::collections::BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    repo.update_workspace_harvest_audit("ws-v25-reg", Some(&report))
+        .await
+        .unwrap();
+    repo.apply_task_item_action(&act_item.item_id, TaskItemAction::Pause, None)
+        .await
+        .unwrap();
+    assert!(
+        repo.get_workspace("ws-v25-reg")
+            .await
+            .unwrap()
+            .last_harvest_audit
+            .is_none(),
+        "apply_task_item_action status change must invalidate harvest audit"
+    );
 }

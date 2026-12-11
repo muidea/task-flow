@@ -191,6 +191,14 @@ pub struct PreparedMergePlan {
     pub copy_pairs: Vec<(String, String)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryMdClearTarget {
+    pub draft_id: String,
+    pub delivered_commit_sha: Option<String>,
+    pub delivered_release_tag: Option<String>,
+    pub delivery_sync_note: Option<String>,
+}
+
 #[derive(FromRow)]
 struct DraftEntryRow {
     draft_id: String,
@@ -1227,6 +1235,10 @@ pub(crate) async fn sync_dispatched_drafts_tx(
         }
     }
 
+    if completed_count > 0 {
+        invalidate_workspace_harvest_audit_tx(conn, workspace_id).await?;
+    }
+
     Ok(completed_count)
 }
 
@@ -2128,6 +2140,12 @@ impl TaskFlowRepo {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+
+        if status != existing.status
+            && let Some(ref ws_id) = existing.dispatched_workspace_id
+        {
+            invalidate_workspace_harvest_audit_tx(&mut tx, ws_id).await?;
+        }
 
         let updated = get_draft_conn(&mut tx, draft_id).await?;
         tx.commit().await.map_err(db_err)?;
@@ -4199,7 +4217,29 @@ impl TaskFlowRepo {
         let plan = plan_cleanup_candidates_conn(&mut tx, req).await?;
 
         if !plan.selected_ids.is_empty() {
+            let mut affected_ws_ids: Vec<String> = Vec::new();
             for chunk in plan.selected_ids.chunks(200) {
+                let mut ws_qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+                    "SELECT DISTINCT dispatched_workspace_id FROM draft_entries WHERE dispatched_workspace_id IS NOT NULL AND draft_id IN (",
+                );
+                {
+                    let mut sep = ws_qb.separated(", ");
+                    for id in chunk {
+                        sep.push_bind(id);
+                    }
+                }
+                ws_qb.push(")");
+                let rows: Vec<(String,)> = ws_qb
+                    .build_query_as()
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                for (ws_id,) in rows {
+                    if !affected_ws_ids.contains(&ws_id) {
+                        affected_ws_ids.push(ws_id);
+                    }
+                }
+
                 let mut clear_qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
                     "UPDATE draft_entries SET merged_into_draft_id = NULL WHERE merged_into_draft_id IN (",
                 );
@@ -4222,6 +4262,9 @@ impl TaskFlowRepo {
                 }
                 del_qb.push(")");
                 del_qb.build().execute(&mut *tx).await.map_err(db_err)?;
+            }
+            for ws_id in &affected_ws_ids {
+                invalidate_workspace_harvest_audit_tx(&mut tx, ws_id).await?;
             }
         }
 
@@ -5082,6 +5125,71 @@ impl TaskFlowRepo {
         }
         tx.commit().await.map_err(db_err)?;
         Ok(affected)
+    }
+
+    pub async fn clear_drafts_delivery_md_pending_cas(
+        &self,
+        workspace_id: &str,
+        targets: &[DeliveryMdClearTarget],
+    ) -> TaskFlowResult<u64> {
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self.begin_write().await?;
+        let mut affected = 0u64;
+        for target in targets {
+            let id = target.draft_id.trim();
+            if id.is_empty() {
+                continue;
+            }
+            let res = sqlx::query(
+                r#"
+                UPDATE draft_entries
+                SET delivery_md_pending = 0
+                WHERE dispatched_workspace_id = ?
+                  AND draft_id = ?
+                  AND delivery_md_pending = 1
+                  AND delivered_commit_sha IS ?
+                  AND delivered_release_tag IS ?
+                  AND delivery_sync_note IS ?
+                "#,
+            )
+            .bind(workspace_id)
+            .bind(id)
+            .bind(&target.delivered_commit_sha)
+            .bind(&target.delivered_release_tag)
+            .bind(&target.delivery_sync_note)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            affected = affected.saturating_add(res.rows_affected());
+        }
+        if affected > 0 {
+            invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id).await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(affected)
+    }
+
+    pub async fn list_workspaces_with_pending_delivery_md_flush(
+        &self,
+    ) -> TaskFlowResult<Vec<String>> {
+        let mut conn = self.begin_read().await?;
+        let rows: Vec<(String,)> = sqlx::query_as(
+            r#"
+            SELECT DISTINCT d.dispatched_workspace_id
+            FROM draft_entries d
+            JOIN workspaces w ON w.workspace_id = d.dispatched_workspace_id
+            WHERE d.status IN ('DISPATCHED', 'COMPLETED')
+              AND d.delivery_md_pending = 1
+              AND w.status NOT IN ('ACTIVE', 'AWAITING_INPUT', 'MIGRATING')
+            ORDER BY d.dispatched_workspace_id ASC
+            "#,
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        Ok(rows.into_iter().map(|(id,)| id).collect())
     }
 
     pub async fn mark_draft_subsession_destroyed(

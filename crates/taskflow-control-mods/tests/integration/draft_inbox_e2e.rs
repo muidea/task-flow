@@ -10662,3 +10662,1014 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     shutdown_app(agent_h).await;
     shutdown_app(ctrl_h).await;
 }
+
+#[tokio::test]
+async fn e2e_v25_close_session_does_not_falsely_reclaim_main_reclaiming_draft() {
+    use taskflow_proto::{
+        CreateDraftRequest, DispatchDraftRequest, DispatchDraftResponse, DraftDispatchMode,
+        DraftDomain, DraftEntry, DraftKind, DraftSource, DraftStatus, SubmitWorkspaceTurnRequest,
+        SubmitWorkspaceTurnResponse, SubsessionReclaimStatus, TaskItemStatus, Workspace,
+        WorkspaceDetailResponse, WorkspaceInputCommand, WorkspaceInputPayload,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ctrl_root = tmp.path().join("control");
+    let node_ws = tmp.path().join("node-ws");
+    let node_scratch = tmp.path().join("node-scratch");
+    let gate_file = tmp.path().join("release_main_review.flag");
+
+    let mock_script = tmp.path().join("mock_close_reclaim_acp.py");
+    let script_code = format!(
+        r#"#!/usr/bin/env python3
+import sys, json, time, os
+
+GATE_PATH = r"{}"
+
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+sid_counter = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}})
+    elif method == "session/new":
+        sid_counter += 1
+        send({{
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {{"sessionId": f"mock-sid-{{sid_counter}}", "configOptions": []}}
+        }})
+    elif method == "session/load":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        blocks = params.get("prompt") or []
+        text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        if "开始主会话汇总与回收" in text:
+            deadline = time.time() + 20.0
+            while not os.path.exists(GATE_PATH) and time.time() < deadline:
+                time.sleep(0.05)
+            reply = "已完成派生任务产物验收与主会话上下文归档。"
+        else:
+            reply = f"已完成轮次：{{text[:60]}}"
+        send({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": sid,
+                "update": {{
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {{"type": "text", "text": reply}}
+                }}
+            }}
+        }})
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+"#,
+        gate_file.to_string_lossy().replace('\\', "/")
+    );
+    std::fs::write(&mock_script, script_code).unwrap();
+
+    let profiles_toml = format!(
+        r#"
+[[modules.session-supervisor.config.agent_profiles]]
+id = "mock-acp"
+name = "Mock ACP"
+command = "python3"
+args = ["-u", "{}"]
+default_permission_mode = "AUTO_IN_WORKSPACE"
+"#,
+        toml_path(&mock_script)
+    );
+
+    let adm = "adm-v25-close";
+    let cls = "cls-v25-close";
+    let (ctrl_h, ctrl_url) = start_control(&ctrl_root, Some(adm), Some(cls)).await;
+    let (agent_h, _) = start_agent(
+        "node-v25-close",
+        &node_ws,
+        &node_scratch,
+        &ctrl_url,
+        Some(cls),
+        &profiles_toml,
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_for_node(&client, &ctrl_url, adm, "node-v25-close").await;
+
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: Some("ws-v25-close".into()),
+            name: "v25-close-guard".into(),
+            owner_group: "core".into(),
+            common_goal: "verify CloseSession does not falsely reclaim MAIN_RECLAIMING".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some("ws-v25-close".into()),
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ord: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-v25-close".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "tester".into(),
+            reason: "bind ws".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord.order_id).await;
+
+    // 1. Run isolated `draft-*` AcpTurn to SessionIdle so draft-* session files exist on disk.
+    let draft_a: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "isolated draft subsession protected against CloseSession".into(),
+            source: Some(DraftSource::WebQuick),
+            title: Some("CloseSession Guard Draft".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Todo),
+            tags: None,
+            priority: Some(TaskPriority::P1),
+            auto_triage: Some(false),
+            async_triage: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let disp_a: DispatchDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/dispatch",
+            draft_a.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&DispatchDraftRequest {
+            workspace_id: ws.workspace_id.clone(),
+            mode: DraftDispatchMode::AcpTurn,
+            existing_task_id: None,
+            task_name: Some("draft isolated acp".into()),
+            agent_profile: Some("mock-acp".into()),
+            session_target: Some("isolated".into()),
+            trigger_immediately: Some(true),
+            handover_attachments: Some(false),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sk_a = disp_a.draft.dispatched_session_key.clone().unwrap();
+    let item_a_id = disp_a.created_item_id.clone().unwrap();
+    assert!(sk_a.starts_with("draft-"));
+
+    let agent_sess_dir = node_ws
+        .join("workspaces")
+        .join(&ws.work_dir)
+        .join(".taskflow/sessions");
+    let d_idle_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let cur: DraftEntry = client
+            .get(format!("{ctrl_url}/api/v1/drafts/{}", draft_a.draft_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if cur.execution.as_ref().and_then(|e| e.item_status) == Some(TaskItemStatus::SessionIdle)
+            && agent_sess_dir.join(format!("{sk_a}.meta.json")).exists()
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < d_idle_deadline);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    // 2. Run a `"main"` turn so Agent's active_item becomes `main_turn` in SessionIdle.
+    let main_turn: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "init main before close".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("mock-acp".into()),
+            permission_mode: None,
+            model: None,
+            thought_level: None,
+            target_node_id: None,
+            idempotency_key: Some("v25-close-main-init".into()),
+            attachments: Vec::new(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let m_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let det: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if det
+            .items
+            .iter()
+            .find(|i| i.item_id == main_turn.item_id)
+            .is_some_and(|i| i.status == TaskItemStatus::SessionIdle)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < m_deadline);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    // 3. Place draft_a into MAIN_RECLAIMING pointing at `main_turn.item_id` (pending review),
+    //    then send `CloseSession` on `"main"` (emits status="closed_session", turn_id=None).
+    {
+        let db_url = format!("sqlite://{}", toml_path(&ctrl_root.join("control.db")));
+        let repo = TaskFlowRepo::connect(&db_url).await.unwrap();
+        repo.mark_draft_subsession_pending_reclaim(&draft_a.draft_id, &item_a_id)
+            .await
+            .unwrap();
+        repo.claim_pending_main_reclaim_drafts(
+            &ws.workspace_id,
+            Some(std::slice::from_ref(&draft_a.draft_id)),
+        )
+        .await
+        .unwrap();
+        repo.set_drafts_main_review_item_id(
+            std::slice::from_ref(&draft_a.draft_id),
+            &main_turn.item_id,
+            Some("trv_unstarted_close"),
+        )
+        .await
+        .unwrap();
+        repo.close().await;
+    }
+
+    let ws_now = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<WorkspaceDetailResponse>()
+        .await
+        .unwrap()
+        .workspace;
+
+    client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/input",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&WorkspaceInputCommand {
+            expected_epoch: ws_now.current_epoch,
+            idempotency_key: "close-main-while-reclaiming".into(),
+            payload: WorkspaceInputPayload::CloseSession {
+                session_key: "main".into(),
+                purge: false,
+                reclaim_record: None,
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // Wait for CloseSession to settle main_turn -> Completed and verify Control rolls back & re-schedules
+    // a real main review item (never marking draft_a RECLAIMED or destroying draft-* on CloseSession).
+    let rollback_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let d_mid: DraftEntry = loop {
+        let det: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let d_cur: DraftEntry = client
+            .get(format!("{ctrl_url}/api/v1/drafts/{}", draft_a.draft_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let main_closed = det
+            .items
+            .iter()
+            .find(|i| i.item_id == main_turn.item_id)
+            .is_some_and(|i| i.status == TaskItemStatus::Completed);
+        if main_closed && d_cur.main_review_item_id.as_deref() != Some(main_turn.item_id.as_str()) {
+            break d_cur;
+        }
+        assert!(
+            tokio::time::Instant::now() < rollback_deadline,
+            "timed out waiting for CloseSession rollback/re-schedule (draft={d_cur:?})"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    };
+
+    assert_eq!(d_mid.status, DraftStatus::Dispatched);
+    assert!(
+        d_mid.subsession_reclaimed_at.is_none(),
+        "CloseSession on main must NEVER stamp subsession_reclaimed_at: {:?}",
+        d_mid
+    );
+    assert!(d_mid.subsession_destroyed_at.is_none());
+    assert!(
+        agent_sess_dir.join(format!("{sk_a}.meta.json")).exists(),
+        "isolated draft-* session on disk must survive main CloseSession"
+    );
+
+    // 4. Release the gate so the newly scheduled real `"main"` review finishes and destroys `draft-*`.
+    std::fs::write(&gate_file, "release").unwrap();
+    let destroy_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let d_cur: DraftEntry = client
+            .get(format!("{ctrl_url}/api/v1/drafts/{}", draft_a.draft_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d_cur.subsession_reclaim_status == Some(SubsessionReclaimStatus::Destroyed) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < destroy_deadline);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(!agent_sess_dir.join(format!("{sk_a}.meta.json")).exists());
+
+    shutdown_app(agent_h).await;
+    shutdown_app(ctrl_h).await;
+}
+
+#[tokio::test]
+async fn e2e_v25_dispatched_acp_turn_delivery_sync_preserves_status_and_harvest_audit_supersedes_partial()
+ {
+    use taskflow_proto::{
+        CreateDraftRequest, DataRepoSyncPolicy, DispatchDraftRequest, DispatchDraftResponse,
+        DraftDispatchMode, DraftDomain, DraftEntry, DraftKind, DraftSource, DraftStatus,
+        DraftTriageMode, HarvestAuditLevel, ProcessDataStoreConfig, SyncDeliveryStateRequest,
+        SyncDeliveryStateResponse, TaskItemStatus, UpdateDraftTriageSettingsRequest, Workspace,
+        WorkspaceDetailResponse, WorkspaceFileContentResponse, WorkspaceHarvestAuditReport,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ctrl_root = tmp.path().join("control");
+    let node_ws = tmp.path().join("node-ws");
+    let node_scratch = tmp.path().join("node-scratch");
+    let data_remote = tmp.path().join("data-remote.git");
+    let data_seed = tmp.path().join("data-seed");
+    std::fs::create_dir_all(&data_remote).unwrap();
+    std::fs::create_dir_all(&data_seed).unwrap();
+
+    v25_run_git(&data_remote, &["init", "--bare", "-b", "main"]);
+    v25_run_git(&data_seed, &["init", "-b", "main"]);
+    v25_run_git(&data_seed, &["config", "user.name", "Seed Bot"]);
+    v25_run_git(&data_seed, &["config", "user.email", "seed@localhost"]);
+    let remote_url = format!("file://{}", data_remote.to_string_lossy());
+    v25_run_git(&data_seed, &["remote", "add", "origin", &remote_url]);
+    std::fs::write(data_seed.join("README.md"), "# Seed\n").unwrap();
+    v25_run_git(&data_seed, &["add", "-A"]);
+    v25_run_git(&data_seed, &["commit", "-m", "initial"]);
+    v25_run_git(&data_seed, &["push", "-u", "origin", "main"]);
+
+    let mock_script = tmp.path().join("mock_v25_second_pass.py");
+    let script_code = r#"#!/usr/bin/env python3
+import sys, json
+
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+sid_counter = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method == "session/new":
+        sid_counter += 1
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {"sessionId": f"mock-sid-{sid_counter}", "configOptions": []}
+        })
+    elif method == "session/load":
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        blocks = params.get("prompt") or []
+        text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        if "PARTIAL_SUPERSEDE" in text and "第 1 轮补充执行" not in text:
+            reply = (
+                "核心改动完成，待补充验证。\n\n"
+                "```taskflow-harvest\n"
+                '{"goal_alignment":"PARTIAL","summary":"首轮待补充验证","deliverables":{"workspace_docs":["docs/spec.md"]},"verification":["cargo check"],"open_items":["补跑测试"]}\n'
+                "```"
+            )
+        elif "第 1 轮补充执行" in text:
+            reply = (
+                "补充测试已完成并全部通过。\n\n"
+                "```taskflow-harvest\n"
+                '{"goal_alignment":"PASS","summary":"二轮补充测试已完整闭环并通过全部门禁","deliverables":{"workspace_docs":["docs/spec.md"]},"verification":["cargo test"],"open_items":[]}\n'
+                "```"
+            )
+        else:
+            reply = (
+                "已完成主会话对话执行。\n\n"
+                "```taskflow-harvest\n"
+                '{"goal_alignment":"PASS","summary":"主会话 ACP 轮次完成","deliverables":{"workspace_docs":[]},"verification":["node tests"],"open_items":[]}\n'
+                "```"
+            )
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": reply}
+                }
+            }
+        })
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#;
+    std::fs::write(&mock_script, script_code).unwrap();
+    let profiles_toml = format!(
+        r#"
+[[modules.session-supervisor.config.agent_profiles]]
+id = "mock-acp"
+name = "Mock ACP"
+command = "python3"
+args = ["-u", "{}"]
+default_permission_mode = "AUTO_IN_WORKSPACE"
+"#,
+        toml_path(&mock_script)
+    );
+
+    let adm = "adm-v25-sp";
+    let cls = "cls-v25-sp";
+    let (ctrl_h, ctrl_url) = start_control(&ctrl_root, Some(adm), Some(cls)).await;
+    let (agent_h, _) = start_agent(
+        "node-v25-sp",
+        &node_ws,
+        &node_scratch,
+        &ctrl_url,
+        Some(cls),
+        &profiles_toml,
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_for_node(&client, &ctrl_url, adm, "node-v25-sp").await;
+
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: Some("ws-v25-sp".into()),
+            name: "v25-sp-audit".into(),
+            owner_group: "core".into(),
+            common_goal: "verify superseded partial audit and dispatched AcpTurn delivery sync"
+                .into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some("ws-v25-sp".into()),
+            seed_files: vec![],
+            process_data_store: Some(ProcessDataStoreConfig {
+                enabled: true,
+                git_repo_url: remote_url,
+                base_ref: "main".into(),
+                work_branch: Some("main".into()),
+                sync_policy: DataRepoSyncPolicy::ManualPushOnly,
+                required_disk_mb: 0,
+                storage_tags: Vec::new(),
+                clone_depth: None,
+                credential_ref: None,
+            }),
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ord: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-v25-sp".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "tester".into(),
+            reason: "bind ws".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord.order_id).await;
+
+    // 1. PARTIAL round 1 -> auto-followup PASS round 2
+    client
+        .put(format!("{ctrl_url}/api/v1/drafts/triage-settings"))
+        .bearer_auth(adm)
+        .json(&UpdateDraftTriageSettingsRequest {
+            mode: DraftTriageMode::RulesOnly,
+            auto_review_enabled: Some(true),
+            auto_review_max_followups: Some(1),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let d_partial: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "PARTIAL_SUPERSEDE round 1 triggers followup PASS".into(),
+            source: Some(DraftSource::WebQuick),
+            title: Some("Partial Supersede".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Todo),
+            tags: None,
+            priority: Some(TaskPriority::P1),
+            auto_triage: Some(false),
+            async_triage: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let _: DispatchDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/dispatch",
+            d_partial.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&DispatchDraftRequest {
+            workspace_id: ws.workspace_id.clone(),
+            mode: DraftDispatchMode::WorkTask,
+            existing_task_id: None,
+            task_name: Some("partial supersede task".into()),
+            agent_profile: Some("mock-acp".into()),
+            session_target: Some("main".into()),
+            trigger_immediately: Some(true),
+            handover_attachments: Some(true),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let pass_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let data_head_sha = loop {
+        let cur: DraftEntry = client
+            .get(format!("{ctrl_url}/api/v1/drafts/{}", d_partial.draft_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let det: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if cur.followup_count >= 1
+            && cur.last_review_status.as_deref() == Some("PASSED")
+            && matches!(
+                det.workspace.status,
+                WorkspaceStatus::Idle | WorkspaceStatus::Completed
+            )
+        {
+            break det.workspace.data_repo_head_sha.unwrap_or_default();
+        }
+        assert!(
+            tokio::time::Instant::now() < pass_deadline,
+            "timed out waiting for PASS: draft={cur:?}, ws_status={:?}, items={:?}",
+            det.workspace.status,
+            det.items
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    };
+    assert!(!data_head_sha.is_empty());
+
+    // Sync delivery state for d_partial so audit reports Healthy and superseded PARTIAL is ignored
+    let sync_p: SyncDeliveryStateResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/sync-delivery-state",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&SyncDeliveryStateRequest {
+            draft_ids: Some(vec![d_partial.draft_id.clone()]),
+            commit_sha: Some(data_head_sha.clone()),
+            release_tag: Some("v0.2.0-rc.55".into()),
+            note: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        sync_p.flushed_draft_md_ids,
+        vec![d_partial.draft_id.clone()]
+    );
+
+    let audit_healthy: WorkspaceHarvestAuditReport = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/harvest-audit?refresh=true",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        audit_healthy.level,
+        HarvestAuditLevel::Healthy,
+        "superseded PARTIAL round must not prevent Healthy audit after PASS followup: {audit_healthy:?}"
+    );
+    assert_eq!(
+        audit_healthy
+            .checks
+            .iter()
+            .find(|c| c.key == "outcome_integrity")
+            .unwrap()
+            .status,
+        "OK"
+    );
+
+    // 2. Dispatch DISPATCHED AcpTurn draft on "main", sync distinct commit_sha & multiline note:
+    //    must preserve fenced SessionIdle/Outcome/harvest lines & separate execution data SHA vs delivery SHA.
+    let d_acp: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "DISPATCHED AcpTurn delivery sync preservation check".into(),
+            source: Some(DraftSource::WebQuick),
+            title: Some("ACP Turn Sync Guard".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Todo),
+            tags: None,
+            priority: Some(TaskPriority::P1),
+            auto_triage: Some(false),
+            async_triage: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let _: DispatchDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/dispatch",
+            d_acp.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&DispatchDraftRequest {
+            workspace_id: ws.workspace_id.clone(),
+            mode: DraftDispatchMode::AcpTurn,
+            existing_task_id: None,
+            task_name: None,
+            agent_profile: Some("mock-acp".into()),
+            session_target: Some("main".into()),
+            trigger_immediately: Some(true),
+            handover_attachments: Some(true),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let acp_md_path = format!("drafts/{}/DRAFT.md", d_acp.draft_id);
+    let acp_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let cur: DraftEntry = client
+            .get(format!("{ctrl_url}/api/v1/drafts/{}", d_acp.draft_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let md_resp: WorkspaceFileContentResponse = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/files/content",
+                ws.workspace_id
+            ))
+            .bearer_auth(adm)
+            .query(&[("scope", "workspace"), ("path", acp_md_path.as_str())])
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let txt = md_resp.content.unwrap_or_default();
+        if cur.execution.as_ref().and_then(|e| e.item_status) == Some(TaskItemStatus::SessionIdle)
+            && txt.contains("- Outcome 记录：")
+            && txt.contains("<!-- taskflow:execution-status:start -->")
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < acp_deadline);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    let sync_sha = if data_head_sha.starts_with("12345678") {
+        "87654321"
+    } else {
+        "12345678"
+    };
+    let sync_acp: SyncDeliveryStateResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/sync-delivery-state",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&SyncDeliveryStateRequest {
+            draft_ids: Some(vec![d_acp.draft_id.clone()]),
+            commit_sha: Some(sync_sha.into()),
+            release_tag: Some("v0.2.0-rc.56".into()),
+            note: Some("main acp delivery\nnewline sanitized".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!sync_acp.deferred_draft_md_flush);
+    assert_eq!(sync_acp.flushed_draft_md_ids, vec![d_acp.draft_id.clone()]);
+
+    let d_acp_after: DraftEntry = client
+        .get(format!("{ctrl_url}/api/v1/drafts/{}", d_acp.draft_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(d_acp_after.status, DraftStatus::Dispatched);
+
+    let acp_md_after: WorkspaceFileContentResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/content",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .query(&[("scope", "workspace"), ("path", acp_md_path.as_str())])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let acp_txt = acp_md_after.content.unwrap_or_default();
+    assert!(acp_txt.contains("- 执行项状态：SessionIdle"), "{acp_txt}");
+    assert!(acp_txt.contains("- Outcome 记录："), "{acp_txt}");
+    assert!(acp_txt.contains("- 会话通道：main"), "{acp_txt}");
+    assert!(
+        acp_txt.contains(&format!(
+            "- 数据仓库分支 / Commit：`main` @ `{data_head_sha}`"
+        )),
+        "execution data SHA must remain separate from delivery commit: {acp_txt}"
+    );
+    assert!(
+        acp_txt.contains(&format!(
+            "- 交付版本：commit={sync_sha} | release=v0.2.0-rc.56"
+        )),
+        "delivery version line missing: {acp_txt}"
+    );
+    assert!(
+        acp_txt.contains("- 交付备注：main acp delivery newline sanitized"),
+        "multiline delivery note must be single-line sanitized: {acp_txt}"
+    );
+
+    // 3. Shut down agent while control still sees node healthy -> live probes fail -> Attention & NOT cached.
+    shutdown_app(agent_h).await;
+
+    let audit_probe_err: WorkspaceHarvestAuditReport = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/harvest-audit?refresh=true",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(audit_probe_err.level, HarvestAuditLevel::Attention);
+    assert!(
+        audit_probe_err.checks.iter().any(|c| c.status == "SKIPPED"),
+        "expected SKIPPED probe check after agent shutdown: {audit_probe_err:?}"
+    );
+
+    let audit_uncached: WorkspaceHarvestAuditReport = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/harvest-audit?refresh=false",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !audit_uncached.cached,
+        "failed live-probe audit must NOT populate 30s DB cache"
+    );
+
+    shutdown_app(ctrl_h).await;
+}

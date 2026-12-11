@@ -1,9 +1,13 @@
 use crate::{
     messages::{
         MigrationExecuteMsg, NodeHealthChangedEvent, WorkspaceDispatchNextMsg,
-        WorkspaceReclaimSubsessionsMsg, WorkspaceSchedulableEvent, extract_payload,
+        WorkspaceFlushDeliveryMdMsg, WorkspaceReclaimSubsessionsMsg, WorkspaceSchedulableEvent,
+        extract_payload,
     },
-    state_ledger::{CONTROL_WORKSPACES_DISPATCH_NEXT, CONTROL_WORKSPACES_RECLAIM_SUBSESSIONS},
+    state_ledger::{
+        CONTROL_WORKSPACES_DISPATCH_NEXT, CONTROL_WORKSPACES_FLUSH_DELIVERY_MD,
+        CONTROL_WORKSPACES_RECLAIM_SUBSESSIONS,
+    },
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use modorch::{prelude::*, *};
@@ -147,6 +151,10 @@ impl Module for AutoSchedulerModule {
             String,
             DateTime<Utc>,
         >::new()));
+        let delivery_flush_cooldowns = Arc::new(std::sync::Mutex::new(HashMap::<
+            String,
+            DateTime<Utc>,
+        >::new()));
         let last_consistency_audit = Arc::new(std::sync::Mutex::new(Option::<DateTime<Utc>>::None));
         self.scan_timer = Some(ctx.tasks.interval(
             IntervalSpec {
@@ -157,6 +165,7 @@ impl Module for AutoSchedulerModule {
                 let repo_handle = repo_handle.clone();
                 let hub = hub.clone();
                 let reclaim_cooldowns = subsession_reclaim_cooldowns.clone();
+                let delivery_cooldowns = delivery_flush_cooldowns.clone();
                 let last_audit = last_consistency_audit.clone();
                 Box::pin(async move {
                     let Ok(lease) = repo_handle.acquire() else {
@@ -279,6 +288,44 @@ impl Module for AutoSchedulerModule {
                                 },
                                 MessageOptions {
                                     lane_key: Some(format!("reclaim:{ws_id}")),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                    }
+                    if let Ok(flush_ws_ids) =
+                        lease.list_workspaces_with_pending_delivery_md_flush().await
+                        && !flush_ws_ids.is_empty()
+                    {
+                        let now = Utc::now();
+                        let to_flush: Vec<String> = {
+                            let mut guard =
+                                delivery_cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.retain(|_, until| *until > now);
+                            let mut out = Vec::new();
+                            for ws_id in flush_ws_ids {
+                                if !guard.contains_key(&ws_id) {
+                                    guard.insert(
+                                        ws_id.clone(),
+                                        now + ChronoDuration::seconds(
+                                            IDLE_DISPATCH_RECOVERY_COOLDOWN_SECS,
+                                        ),
+                                    );
+                                    out.push(ws_id);
+                                }
+                            }
+                            out
+                        };
+                        for ws_id in to_flush {
+                            let _ = hub.command(
+                                CONTROL_WORKSPACES_FLUSH_DELIVERY_MD,
+                                Destination::Component(ComponentRef::module("state-ledger")),
+                                WorkspaceFlushDeliveryMdMsg {
+                                    workspace_id: ws_id.clone(),
+                                    draft_ids: None,
+                                },
+                                MessageOptions {
+                                    lane_key: Some(format!("delivery-flush:{ws_id}")),
                                     ..Default::default()
                                 },
                             );

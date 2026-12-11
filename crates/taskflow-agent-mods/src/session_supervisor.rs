@@ -622,7 +622,10 @@ impl HostedWorkspaceRuntime {
         self.has_active_execution() || self.committing_outcome_item_id().is_some()
     }
 
-    fn apply_pending_redactor_if_idle(&mut self) {
+    fn apply_pending_redactor_if_idle(
+        &mut self,
+        git_handle: Option<&ServiceHandle<GitWorkspaceService>>,
+    ) {
         if !self.has_active_execution()
             && let Some(next_redactor) = self.pending_redactor.take()
         {
@@ -632,6 +635,9 @@ impl HostedWorkspaceRuntime {
                 .set_redactor(next_redactor.clone());
             for sess in self.sessions.values() {
                 sess.client.set_redactor(next_redactor.clone());
+            }
+            if let Some(gl) = git_handle.and_then(|gh| gh.acquire().ok()) {
+                gl.set_workspace_redactor(&self.workspace_id, self.epoch, next_redactor);
             }
         }
     }
@@ -1485,8 +1491,8 @@ async fn activate_workspace_session(
     {
         let mut map = workspaces.write().await;
         map.insert(req.workspace_id.clone(), rt.clone());
+        git_lease.set_workspace_redactor(&req.workspace_id, req.new_epoch, initial_redactor);
     }
-    git_lease.set_workspace_redactor(&req.workspace_id, initial_redactor);
 
     let mut pid = None;
     if let (Some(task), Some(item)) = (
@@ -1636,7 +1642,7 @@ async fn handle_sync_workspace_resources(
             .with_orchestrator_token(orch_tok_for_redact.as_deref()),
     );
     let rule_count = eff_redactor.rule_count();
-    let (stale_sessions, git_redactor): (Vec<PersistentAcpSession>, Arc<SecretRedactor>) = {
+    let stale_sessions: Vec<PersistentAcpSession> = {
         let mut g = rt.lock().await;
         if g.epoch != req.epoch || g.instance_token != req.instance_token {
             return Err(TaskFlowError::EpochFenced(format!(
@@ -1656,16 +1662,17 @@ async fn handle_sync_workspace_resources(
                 sess.client.set_redactor(merged.clone());
             }
             g.pending_redactor = Some(eff_redactor);
-            (Vec::new(), merged)
+            git_lease.set_workspace_redactor(&req.workspace_id, g.epoch, merged);
+            Vec::new()
         } else {
             g.pending_redactor = None;
             g.ring.lock().unwrap().set_redactor(eff_redactor.clone());
             g.session_summaries.clear();
             let drained = g.sessions.drain().map(|(_, s)| s).collect();
-            (drained, eff_redactor)
+            git_lease.set_workspace_redactor(&req.workspace_id, g.epoch, eff_redactor);
+            drained
         }
     };
-    git_lease.set_workspace_redactor(&req.workspace_id, git_redactor);
     for sess in stale_sessions {
         sess.client.terminate().await;
     }
@@ -2027,6 +2034,12 @@ async fn handle_sync_workspace_metadata(
         let any_field_changed =
             name_changed || goal_field_changed || retention_changed || manifest_changed;
 
+        if req.metadata_version < 0 {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "workspace {} metadata_version cannot be negative ({})",
+                req.workspace_id, req.metadata_version
+            )));
+        }
         if req.metadata_version > 0
             && (req.metadata_version < g.metadata_version
                 || (req.metadata_version == g.metadata_version && !any_field_changed))
@@ -2613,6 +2626,7 @@ async fn spawn_item_into_runtime(
     let rt_clone = rt.clone();
     let ws_map = workspaces.clone();
     let mut ipc_rx = ipc_rx;
+    let git_handle_redactor = git_handle.clone();
     let safepoint_period = Duration::from_secs(config.safepoint_interval_secs.max(2));
 
     tasks.spawn(move |app_cancel| async move {
@@ -2759,7 +2773,7 @@ async fn spawn_item_into_runtime(
         if matches!(stopped_reason, Some(StopReason::Fenced)) {
             let mut g = rt_clone.lock().await;
             g.active_run.take();
-            g.apply_pending_redactor_if_idle();
+            g.apply_pending_redactor_if_idle(None);
             let _ = finished_tx.send(());
             drop(g);
             let _ = ws_map.write().await.remove(&ws_id);
@@ -2784,7 +2798,7 @@ async fn spawn_item_into_runtime(
                 }
             }
             g.active_run.take();
-            g.apply_pending_redactor_if_idle();
+            g.apply_pending_redactor_if_idle(Some(&git_handle_redactor));
             let _ = finished_tx.send(());
             return Ok(());
         }
@@ -2834,7 +2848,7 @@ async fn spawn_item_into_runtime(
                 &item.item_id,
             );
             g.active_run.take();
-            g.apply_pending_redactor_if_idle();
+            g.apply_pending_redactor_if_idle(Some(&git_handle_redactor));
             g.live_progress_pct = final_pct;
             g.pending_interaction = None;
             g.items_runtime_summary
@@ -4208,6 +4222,7 @@ async fn quiesce_workspace_inner(
 
     if reason == CommitReason::PreMigrateFinal {
         workspaces.write().await.remove(workspace_id);
+        git_lease.remove_workspace_redactor(workspace_id, Some(epoch));
     }
 
     Ok(QuiesceWorkspaceResponse {
@@ -4241,6 +4256,9 @@ async fn fence_kill_workspace(
                 }
             }
             g.fenced = true;
+            if let Some(gl) = git_lease {
+                gl.remove_workspace_redactor(workspace_id, Some(g.epoch));
+            }
             let io_lock = g.state_io_lock.clone();
             let ws_dir = g.workspace_dir.clone();
             let tmp_dir = g.tmp_dir.clone();
@@ -4248,9 +4266,6 @@ async fn fence_kill_workspace(
             stop_active_run(&mut g, StopReason::Fenced).await;
             (io_lock, ws_dir, tmp_dir)
         };
-        if let Some(gl) = git_lease {
-            gl.remove_workspace_redactor(workspace_id);
-        }
         let _io_guard = io_lock.lock().await;
         wipe_legacy_workspace_runtime_resources(&ws_dir);
         wipe_runtime_resources(&tmp_dir);
@@ -5168,7 +5183,7 @@ async fn recover_workspace_after_restart(
     let rec_redactor =
         Arc::new(base_redactor.with_orchestrator_token(recovered_orchestrator_token.as_deref()));
     ring.lock().unwrap().set_redactor(rec_redactor.clone());
-    git_lease.set_workspace_redactor(&rec.workspace_id, rec_redactor);
+    git_lease.set_workspace_redactor(&rec.workspace_id, rec.epoch, rec_redactor);
 
     let recovered_seq_seed = if confirmed_by_control {
         recovered_runtime_seq.max(rec.runtime_seq).saturating_add(1)
@@ -5889,6 +5904,7 @@ fn strip_injected_prompt_preamble(raw: &str) -> &str {
     let trimmed = raw.trim_start();
     let has_preamble = trimmed.starts_with("[TaskFlow Directory Layout]")
         || trimmed.starts_with("[TaskFlow Goal & Contract Anchor]")
+        || trimmed.starts_with("[TaskFlow Controlled Subsession Orchestration]")
         || trimmed.starts_with("[Shared Resources & Credentials]")
         || trimmed.starts_with("[TaskFlow Migrated Session Resume Context]")
         || trimmed.starts_with("[TaskFlow 派生子会话");
@@ -5924,9 +5940,9 @@ fn clip_chars_budget(raw: &str, max_chars: usize) -> String {
 fn extract_all_draft_ids_from_text(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for tok in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_') {
-        if tok.starts_with("DRF-")
-            && tok.len() >= 10
+        if tok.len() >= 10
             && tok.len() <= 32
+            && tok[..4].eq_ignore_ascii_case("drf-")
             && !out
                 .iter()
                 .any(|existing: &String| existing.eq_ignore_ascii_case(tok))
@@ -6929,7 +6945,11 @@ impl AssistantTextRing {
     }
 }
 
-fn find_fenced_harvest_span(text: &str, from: usize) -> Option<(usize, usize, usize, usize)> {
+fn find_fenced_harvest_span(
+    text: &str,
+    from: usize,
+    allow_unclosed: bool,
+) -> Option<(usize, usize, usize, usize)> {
     let mut search_from = from;
     while let Some(rel) = text[search_from..].find("```") {
         let open_pos = search_from + rel;
@@ -6953,6 +6973,8 @@ fn find_fenced_harvest_span(text: &str, from: usize) -> Option<(usize, usize, us
                     body_start + close_rel,
                     body_start + close_rel + 3,
                 ));
+            } else if allow_unclosed {
+                return Some((open_pos, body_start, text.len(), text.len()));
             }
         }
         search_from = body_start;
@@ -6964,7 +6986,7 @@ fn find_last_fenced_harvest_block(text: &str) -> Option<&str> {
     let mut search_from = 0usize;
     let mut best: Option<&str> = None;
     while let Some((_, body_start, body_end, next_pos)) =
-        find_fenced_harvest_span(text, search_from)
+        find_fenced_harvest_span(text, search_from, false)
     {
         best = Some(text[body_start..body_end].trim());
         search_from = next_pos;
@@ -6975,7 +6997,7 @@ fn find_last_fenced_harvest_block(text: &str) -> Option<&str> {
 fn strip_fenced_harvest_blocks(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
-    while let Some((open_pos, _, _, close_end)) = find_fenced_harvest_span(text, cursor) {
+    while let Some((open_pos, _, _, close_end)) = find_fenced_harvest_span(text, cursor, true) {
         out.push_str(&text[cursor..open_pos]);
         cursor = close_end;
     }
@@ -8172,10 +8194,6 @@ async fn launch_acp_turn(
                     }
                     None
                 } else {
-                    if let Some(cursor) = next_anchor_cursor {
-                        g.session_anchor_cursors.insert(session_key.clone(), cursor);
-                        g.pending_goal_anchor_refresh = false;
-                    }
                     if (item_system_context.is_some() || active_turn_id.is_some())
                         && let Some(active_item) = g.active_item.as_mut()
                     {
@@ -8765,7 +8783,7 @@ async fn launch_acp_turn(
             if matches!(stopped_reason, Some(StopReason::Fenced)) {
                 let mut g = rt.lock().await;
                 g.active_acp_turn.take();
-                g.apply_pending_redactor_if_idle();
+                g.apply_pending_redactor_if_idle(None);
                 for (_, perm) in g.pending_acp_permissions.drain() {
                     let _ = perm.reply_tx.send(None);
                 }
@@ -8781,7 +8799,7 @@ async fn launch_acp_turn(
             ) {
                 let mut g = rt.lock().await;
                 g.active_acp_turn.take();
-                g.apply_pending_redactor_if_idle();
+                g.apply_pending_redactor_if_idle(Some(&git_handle));
                 for (_, perm) in g.pending_acp_permissions.drain() {
                     let _ = perm.reply_tx.send(None);
                 }
@@ -8868,6 +8886,12 @@ async fn launch_acp_turn(
                 let (tc_out, stop_out, it_st, pct_out, ws_st, err_out, outcome_out) =
                     match turn_res {
                         Ok(stop_reason) => {
+                            if let Some(cursor) = next_anchor_cursor {
+                                g.session_anchor_cursors.insert(session_key.clone(), cursor);
+                                if g.metadata_version == meta_ver_snap {
+                                    g.pending_goal_anchor_refresh = false;
+                                }
+                            }
                             let redactor = g.ring.lock().unwrap().redactor();
                             let mut linked_draft_ids =
                                 extract_all_draft_ids_from_text(&raw_user_prompt);
@@ -9106,7 +9130,9 @@ async fn launch_acp_turn(
                 outcome_commit_guard,
             )
             .await;
-            rt.lock().await.apply_pending_redactor_if_idle();
+            rt.lock()
+                .await
+                .apply_pending_redactor_if_idle(Some(&git_handle));
             let _ = finished_tx.send(());
             Ok(())
         })
@@ -15481,5 +15507,43 @@ while True:
         .unwrap();
         assert!(!stale_resp.goal_changed);
         assert_eq!(rt.lock().await.common_goal, "Updated Charter Goal");
+
+        // Unclosed truncated harvest block must be stripped cleanly without leaking raw JSON
+        let truncated = "已完成全部修改。\n```taskflow-harvest\n{\"scope\":\"ITM-1\"";
+        let cleaned = super::strip_fenced_harvest_blocks(truncated);
+        assert!(!cleaned.contains("taskflow-harvest"));
+        assert!(!cleaned.contains("ITM-1"));
+        assert!(cleaned.contains("已完成全部修改"));
+
+        // Case-insensitive draft id extraction deduplicates across mixed case
+        let ids = super::extract_all_draft_ids_from_text(
+            "Check drf-20261210-abcdef and DRF-20261210-ABCDEF and drf-20261210-123456.",
+        );
+        assert_eq!(ids.len(), 2);
+
+        // Strip [TaskFlow Controlled Subsession Orchestration] preamble
+        let wrapped = "[TaskFlow Controlled Subsession Orchestration]\n- Do X\n\n[Current Instruction]\nRun checks";
+        assert_eq!(super::strip_injected_prompt_preamble(wrapped), "Run checks");
+
+        // Negative metadata_version must return InvalidRequest
+        let err_neg = super::handle_sync_workspace_metadata(
+            &workspaces,
+            &git_lease,
+            &http,
+            &cfg,
+            &taskflow_proto::SyncWorkspaceMetadataRequest {
+                workspace_id: "WS-META".into(),
+                epoch: 1,
+                instance_token: "tok-unit-1".into(),
+                name: None,
+                common_goal: Some("Neg".into()),
+                retention_policy: None,
+                context_manifest: None,
+                metadata_version: -1,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_neg, TaskFlowError::InvalidRequest(_)));
     }
 }

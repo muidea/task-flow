@@ -20,6 +20,44 @@ const DEFAULT_LLM_MAX_TOKENS: u32 = 2048;
 const DEFAULT_REASONING_LLM_MAX_TOKENS: u32 = 4096;
 const MAX_LLM_MAX_TOKENS: u32 = 16384;
 
+fn floor_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn ceil_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+fn clip_head_tail_bytes(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    if max_bytes == 0 {
+        return String::new();
+    }
+    const MARKER: &str = "\n...[clipped]...\n";
+    if max_bytes <= MARKER.len() + 16 {
+        return input[..floor_char_boundary(input, max_bytes)].to_string();
+    }
+    let avail = max_bytes - MARKER.len();
+    let head_budget = (avail * 7) / 10;
+    let tail_budget = avail.saturating_sub(head_budget);
+    let head_end = floor_char_boundary(input, head_budget);
+    let tail_start = ceil_char_boundary(input, input.len().saturating_sub(tail_budget));
+    if tail_start <= head_end {
+        return input[..floor_char_boundary(input, max_bytes)].to_string();
+    }
+    format!("{}{MARKER}{}", &input[..head_end], &input[tail_start..])
+}
+
 fn clip_head_tail_chars(input: &str, max_chars: usize) -> (String, bool) {
     let total_chars = input.chars().count();
     if total_chars <= max_chars || max_chars < 64 {
@@ -2699,7 +2737,7 @@ pub fn run_rules_execution_review_with_evidence(
                 missing_points: missing,
                 summary: format!(
                     "规则核验检测到结构化未闭环状态（goal_alignment={status_label}, open_items={}），触发补充执行。",
-                    th.open_items.len()
+                    detail_list.len()
                 ),
                 followup_instruction: Some(instruction),
                 provider: "RULES".into(),
@@ -2795,15 +2833,6 @@ fn build_bounded_review_user_prompt(
     evidence: Option<&AutoReviewEvidence>,
 ) -> String {
     const MAX_PROMPT_BYTES: usize = 12 * 1024;
-    let action_items_json: Vec<Value> = draft
-        .action_items
-        .iter()
-        .enumerate()
-        .map(|(i, text)| {
-            let done = draft.action_items_done.get(i).copied().unwrap_or(false);
-            json!({ "index": i + 1, "item": text, "checked": done })
-        })
-        .collect();
     let outcome_text = extract_item_outcome_text(completed_item);
     let effective_harvest = evidence
         .and_then(|e| e.turn_harvest.as_ref())
@@ -2814,6 +2843,19 @@ fn build_bounded_review_user_prompt(
         (1600, 800, 1400, 1000, 900),
         (900, 400, 900, 600, 0),
     ] {
+        let title_clipped = draft
+            .title
+            .as_deref()
+            .map(|s| clip_head_tail_chars(s, 200).0);
+        let action_items_json: Vec<Value> = draft
+            .action_items
+            .iter()
+            .enumerate()
+            .map(|(i, text)| {
+                let done = draft.action_items_done.get(i).copied().unwrap_or(false);
+                json!({ "index": i + 1, "item": clip_head_tail_chars(text, 300).0, "checked": done })
+            })
+            .collect();
         let (raw_clipped, _) = clip_head_tail_chars(&draft.raw_content, raw_lim);
         let organized_clipped = draft
             .organized_summary
@@ -2839,17 +2881,17 @@ fn build_bounded_review_user_prompt(
         let harvest_val = effective_harvest.map(|th| {
             let (sum_c, _) = clip_head_tail_chars(&th.summary, out_lim.min(800));
             json!({
-                "scope": th.scope,
-                "goal_alignment": th.goal_alignment,
+                "scope": th.scope.as_deref().map(|s| clip_head_tail_chars(s, 80).0),
+                "goal_alignment": th.goal_alignment.as_deref().map(|s| clip_head_tail_chars(s, 80).0),
                 "summary": sum_c,
                 "deliverables": {
-                    "workspace_docs": th.deliverables.workspace_docs.iter().take(8).collect::<Vec<_>>(),
-                    "data_repo_commit": th.deliverables.data_repo_commit,
-                    "release_tag": th.deliverables.release_tag,
+                    "workspace_docs": th.deliverables.workspace_docs.iter().take(8).map(|s| clip_head_tail_chars(s, 200).0).collect::<Vec<_>>(),
+                    "data_repo_commit": th.deliverables.data_repo_commit.as_deref().map(|s| clip_head_tail_chars(s, 120).0),
+                    "release_tag": th.deliverables.release_tag.as_deref().map(|s| clip_head_tail_chars(s, 120).0),
                 },
-                "verification": th.verification.iter().take(8).collect::<Vec<_>>(),
-                "open_items": th.open_items.iter().take(8).collect::<Vec<_>>(),
-                "source_kind": th.source_kind,
+                "verification": th.verification.iter().take(8).map(|s| clip_head_tail_chars(s, 240).0).collect::<Vec<_>>(),
+                "open_items": th.open_items.iter().take(8).map(|s| clip_head_tail_chars(s, 240).0).collect::<Vec<_>>(),
+                "source_kind": clip_head_tail_chars(&th.source_kind, 80).0,
             })
         });
         let payload = json!({
@@ -2857,8 +2899,8 @@ fn build_bounded_review_user_prompt(
                 "common_goal": common_goal,
                 "t0_charter_excerpt": t0_excerpt,
             },
-            "draft_id": draft.draft_id,
-            "title": draft.title,
+            "draft_id": clip_head_tail_bytes(&draft.draft_id, 64),
+            "title": title_clipped,
             "organized_summary": organized_clipped,
             "raw_content": raw_clipped,
             "action_items": action_items_json,
@@ -2873,55 +2915,103 @@ fn build_bounded_review_user_prompt(
         }
     }
 
-    let (min_raw, _) = clip_head_tail_chars(&draft.raw_content, 400);
-    let (min_out, _) = clip_head_tail_chars(&outcome_text, 600);
-    let min_goal = evidence
-        .and_then(|e| e.common_goal.as_deref())
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| clip_head_tail_chars(s, 300).0);
-    let min_t0 = evidence
-        .and_then(|e| e.t0_charter_excerpt.as_deref())
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| clip_head_tail_chars(s, 400).0);
-    let min_actions: Vec<Value> = draft
-        .action_items
-        .iter()
-        .enumerate()
-        .take(12)
-        .map(|(i, text)| {
-            let done = draft.action_items_done.get(i).copied().unwrap_or(false);
-            let (clipped, _) = clip_head_tail_chars(text, 160);
-            json!({ "index": i + 1, "item": clipped, "checked": done })
-        })
-        .collect();
-    let min_harvest = effective_harvest.map(|th| {
-        let (sum_c, _) = clip_head_tail_chars(&th.summary, 300);
-        json!({
-            "scope": th.scope,
-            "goal_alignment": th.goal_alignment,
-            "summary": sum_c,
-            "deliverables": {
-                "workspace_docs": th.deliverables.workspace_docs.iter().take(4).collect::<Vec<_>>(),
-                "data_repo_commit": th.deliverables.data_repo_commit,
-                "release_tag": th.deliverables.release_tag,
+    for (
+        raw_b,
+        org_b,
+        out_b,
+        goal_b,
+        t0_b,
+        title_b,
+        action_n,
+        action_b,
+        h_sum_b,
+        h_vec_n,
+        h_vec_b,
+    ) in [
+        (
+            1600usize, 800usize, 1600usize, 500usize, 1000usize, 300usize, 12usize, 260usize,
+            800usize, 6usize, 220usize,
+        ),
+        (900, 400, 900, 320, 500, 200, 6, 160, 480, 4, 150),
+        (400, 0, 500, 200, 240, 140, 4, 100, 280, 3, 100),
+        (200, 0, 280, 120, 0, 100, 2, 72, 160, 2, 72),
+        (0, 0, 140, 64, 0, 72, 1, 48, 96, 1, 48),
+        (0, 0, 72, 0, 0, 48, 0, 0, 48, 0, 0),
+    ] {
+        let min_actions: Vec<Value> = draft
+            .action_items
+            .iter()
+            .enumerate()
+            .take(action_n)
+            .map(|(i, text)| {
+                let done = draft.action_items_done.get(i).copied().unwrap_or(false);
+                json!({ "index": i + 1, "item": clip_head_tail_bytes(text, action_b), "checked": done })
+            })
+            .collect();
+        let min_harvest = effective_harvest.map(|th| {
+            json!({
+                "scope": th.scope.as_deref().map(|s| clip_head_tail_bytes(s, 48)),
+                "goal_alignment": th.goal_alignment.as_deref().map(|s| clip_head_tail_bytes(s, 32)),
+                "summary": clip_head_tail_bytes(&th.summary, h_sum_b),
+                "deliverables": {
+                    "workspace_docs": th.deliverables.workspace_docs.iter().take(h_vec_n).map(|s| clip_head_tail_bytes(s, h_vec_b)).collect::<Vec<_>>(),
+                    "data_repo_commit": th.deliverables.data_repo_commit.as_deref().map(|s| clip_head_tail_bytes(s, 64)),
+                    "release_tag": th.deliverables.release_tag.as_deref().map(|s| clip_head_tail_bytes(s, 64)),
+                },
+                "verification": th.verification.iter().take(h_vec_n).map(|s| clip_head_tail_bytes(s, h_vec_b)).collect::<Vec<_>>(),
+                "open_items": th.open_items.iter().take(h_vec_n).map(|s| clip_head_tail_bytes(s, h_vec_b)).collect::<Vec<_>>(),
+                "source_kind": clip_head_tail_bytes(&th.source_kind, 48),
+            })
+        });
+        let min_goal = if goal_b > 0 {
+            evidence
+                .and_then(|e| e.common_goal.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| clip_head_tail_bytes(s, goal_b))
+        } else {
+            None
+        };
+        let min_t0 = if t0_b > 0 {
+            evidence
+                .and_then(|e| e.t0_charter_excerpt.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| clip_head_tail_bytes(s, t0_b))
+        } else {
+            None
+        };
+        let min_org = if org_b > 0 {
+            draft
+                .organized_summary
+                .as_deref()
+                .map(|s| clip_head_tail_bytes(s, org_b))
+        } else {
+            None
+        };
+        let payload = json!({
+            "tier0_goal_and_charter": {
+                "common_goal": min_goal,
+                "t0_charter_excerpt": min_t0,
             },
-            "verification": th.verification.iter().take(6).collect::<Vec<_>>(),
-            "open_items": th.open_items.iter().take(6).collect::<Vec<_>>(),
-            "source_kind": th.source_kind,
+            "draft_id": clip_head_tail_bytes(&draft.draft_id, 64),
+            "title": draft.title.as_deref().map(|s| clip_head_tail_bytes(s, title_b)),
+            "organized_summary": min_org,
+            "raw_content": clip_head_tail_bytes(&draft.raw_content, raw_b),
+            "action_items": min_actions,
+            "followup_round": draft.followup_count,
+            "turn_harvest": min_harvest,
+            "execution_outcome_summary": clip_head_tail_bytes(&outcome_text, out_b),
         })
-    });
+        .to_string();
+        if payload.len() <= MAX_PROMPT_BYTES {
+            return payload;
+        }
+    }
+
     json!({
-        "tier0_goal_and_charter": {
-            "common_goal": min_goal,
-            "t0_charter_excerpt": min_t0,
-        },
-        "draft_id": draft.draft_id,
-        "title": draft.title,
-        "raw_content": min_raw,
-        "action_items": min_actions,
+        "draft_id": clip_head_tail_bytes(&draft.draft_id, 64),
+        "title": draft.title.as_deref().map(|s| clip_head_tail_bytes(s, 96)),
         "followup_round": draft.followup_count,
-        "turn_harvest": min_harvest,
-        "execution_outcome_summary": min_out,
+        "execution_outcome_summary": clip_head_tail_bytes(&outcome_text, 256),
     })
     .to_string()
 }
@@ -2968,17 +3058,25 @@ fn parse_llm_execution_review_with_harvest_veto(
     let final_passed = passed && !hard_veto;
 
     if hard_veto {
+        let llm_points = if passed {
+            Vec::new()
+        } else {
+            std::mem::take(&mut missing_points)
+        };
+        missing_points.clear();
         if let Some(ref ga) = harvest_alignment
             && hard_veto_alignment
         {
-            let tag = format!("TurnHarvest 目标对齐为 {ga}（尚未完整闭环）");
-            if !missing_points.iter().any(|p| p.contains(ga.as_str())) {
-                missing_points.insert(0, tag);
-            }
+            missing_points.push(format!("TurnHarvest 目标对齐为 {ga}（尚未完整闭环）"));
         }
         for item in &harvest_open_items {
             if !missing_points.iter().any(|p| p == item) {
                 missing_points.push(item.clone());
+            }
+        }
+        for item in llm_points {
+            if !missing_points.iter().any(|p| p == &item) {
+                missing_points.push(item);
             }
         }
         missing_points.truncate(8);
@@ -4630,5 +4728,153 @@ mod tests {
                 .unwrap();
         assert!(passed.passed);
         assert!(passed.followup_instruction.is_none());
+    }
+
+    #[test]
+    fn build_bounded_review_user_prompt_enforces_12kib_byte_cap_on_pure_cjk_payloads() {
+        let mut draft = mk_draft(&"纯中文需求描述超长文本测试".repeat(1200));
+        draft.title = Some("超长中文标题".repeat(400));
+        draft.organized_summary = Some("超长整理摘要".repeat(600));
+        draft.action_items = (0..25)
+            .map(|i| format!("第{i}项中文行动项{}", "详细约束条件说明".repeat(80)))
+            .collect();
+        draft.action_items_done = vec![false; 25];
+
+        let big_harvest = taskflow_proto::TurnHarvestRecord {
+            scope: Some("中文作用域".repeat(80)),
+            goal_alignment: Some("PARTIAL".into()),
+            summary: "中文收割总结".repeat(900),
+            deliverables: taskflow_proto::TurnHarvestDeliverables {
+                workspace_docs: (0..12)
+                    .map(|i| format!("docs/中文文档路径_{i}_{}.md", "长段".repeat(80)))
+                    .collect(),
+                data_repo_commit: Some("提交哈希说明".repeat(50)),
+                release_tag: Some("版本标签说明".repeat(50)),
+            },
+            verification: (0..12)
+                .map(|i| format!("中文门禁验证_{i}_{}", "测试通过说明".repeat(80)))
+                .collect(),
+            open_items: (0..12)
+                .map(|i| format!("中文未闭环项_{i}_{}", "遗留待补齐内容".repeat(80)))
+                .collect(),
+            source_kind: "STRUCTURED_BLOCK".into(),
+        };
+        let item = TaskItem {
+            item_id: "ITM-CJK".into(),
+            task_id: "TSK-CJK".into(),
+            workspace_id: "WS-CJK".into(),
+            step_index: 1,
+            name: "cjk".into(),
+            depends_on: vec![],
+            exec_type: "PROCESS".into(),
+            driver_mode: taskflow_proto::ExecutionDriverMode::AcpAgent,
+            driver_config: None,
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: true,
+            cross_platform: true,
+            status: taskflow_proto::TaskItemStatus::Completed,
+            progress_pct: 100,
+            structured_outcome: Some(json!({"response_preview": "中文执行结果".repeat(800)})),
+            turn_harvest: Some(big_harvest.clone()),
+            last_error: None,
+            started_at: None,
+            updated_at: String::new(),
+            completed_at: None,
+        };
+        let ev = AutoReviewEvidence {
+            turn_harvest: Some(big_harvest),
+            diff_stat_summary: Some("变更统计".repeat(700)),
+            t0_charter_excerpt: Some("核心宪章不可退让红线".repeat(800)),
+            common_goal: Some("系统全局核心目标".repeat(400)),
+        };
+
+        let bounded = build_bounded_review_user_prompt(&draft, &item, Some(&ev));
+        assert!(
+            bounded.len() <= 12 * 1024,
+            "bounded prompt exceeded 12 KiB bytes: {} bytes",
+            bounded.len()
+        );
+        let parsed: Value = serde_json::from_str(&bounded).expect("must be valid UTF-8 JSON");
+        assert_eq!(
+            parsed.get("draft_id").and_then(Value::as_str),
+            Some(draft.draft_id.as_str())
+        );
+    }
+
+    #[test]
+    fn parse_llm_execution_review_with_harvest_veto_drops_optimistic_missing_points_and_prioritizes_harvest()
+     {
+        let partial_harvest = taskflow_proto::TurnHarvestRecord {
+            scope: Some("TSK-1".into()),
+            goal_alignment: Some("PARTIAL".into()),
+            summary: "部分完成".into(),
+            deliverables: taskflow_proto::TurnHarvestDeliverables::default(),
+            verification: vec![],
+            open_items: vec!["   ".into(), "补齐单测与文档".into()],
+            source_kind: "STRUCTURED_BLOCK".into(),
+        };
+
+        // 1. passed=true with optimistic filler in missing_points must drop LLM filler
+        let llm_opt = json!({
+            "passed": true,
+            "missing_points": ["minor style nit"],
+            "summary": "全部OK",
+            "followup_instruction": "ignore me"
+        });
+        let v1 =
+            parse_llm_execution_review_with_harvest_veto(&llm_opt, Some(&partial_harvest)).unwrap();
+        assert!(!v1.passed);
+        assert!(!v1.missing_points.iter().any(|p| p == "minor style nit"));
+        assert!(v1.missing_points[0].contains("PARTIAL"));
+        assert!(v1.missing_points.iter().any(|p| p == "补齐单测与文档"));
+
+        // 2. passed=false with 8 LLM points must STILL keep TurnHarvest tag & open_items at the front
+        let llm_full = json!({
+            "passed": false,
+            "missing_points": ["l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8"],
+            "summary": "发现遗漏"
+        });
+        let v2 = parse_llm_execution_review_with_harvest_veto(&llm_full, Some(&partial_harvest))
+            .unwrap();
+        assert!(!v2.passed);
+        assert!(v2.missing_points.len() <= 8);
+        assert!(v2.missing_points[0].contains("PARTIAL"));
+        assert_eq!(v2.missing_points[1], "补齐单测与文档");
+
+        // 3. run_rules_execution_review_with_evidence counts only non-blank open_items
+        let draft = mk_draft("do work");
+        let item = TaskItem {
+            item_id: "ITM-R".into(),
+            task_id: "TSK-R".into(),
+            workspace_id: "WS-R".into(),
+            step_index: 1,
+            name: "r".into(),
+            depends_on: vec![],
+            exec_type: "PROCESS".into(),
+            driver_mode: taskflow_proto::ExecutionDriverMode::AcpAgent,
+            driver_config: None,
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: true,
+            cross_platform: true,
+            status: taskflow_proto::TaskItemStatus::Completed,
+            progress_pct: 100,
+            structured_outcome: None,
+            turn_harvest: Some(partial_harvest),
+            last_error: None,
+            started_at: None,
+            updated_at: String::new(),
+            completed_at: None,
+        };
+        let rules_v = run_rules_execution_review_with_evidence(&draft, &item, None);
+        assert!(!rules_v.passed);
+        assert!(
+            rules_v.summary.contains("open_items=1"),
+            "unexpected rules summary: {}",
+            rules_v.summary
+        );
     }
 }

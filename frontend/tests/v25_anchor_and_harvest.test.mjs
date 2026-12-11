@@ -77,6 +77,7 @@ function createV25ConsoleHarness(apiOverrides = {}) {
       addEventListener() {},
       dispatchEvent() {},
       closest() { return null; },
+      contains() { return false; },
       querySelector() { return null; },
       querySelectorAll() { return []; },
     };
@@ -493,4 +494,193 @@ test('openDispatchedForWorkspace resets stale filters, honors skipLoad, and Esca
   dispatchDocEvent({ type: 'keydown', key: 'Escape', preventDefault() {} });
   assert.equal(auditModal.classList.contains('hidden'), true);
   assert.equal(app.state.wsHarvestAuditModalWsId, null);
+});
+
+test('splitAcpUserPrompt prioritizes double-newline separator over inline [Current Instruction] mentions', () => {
+  const { app } = createV25ConsoleHarness();
+  const prompt = [
+    '[TaskFlow Directory Layout]',
+    '- Workspace dir: /tmp/ws',
+    '- Note mentions format on next line:',
+    '[Current Instruction] is mentioned inside preamble quote',
+    '',
+    '[Current Instruction]',
+    '真正的用户指令内容',
+  ].join('\n');
+
+  const parsed = app.splitAcpUserPrompt(prompt, '');
+  assert.equal(parsed.userText, '真正的用户指令内容');
+  assert.ok(parsed.systemContext.includes('is mentioned inside preamble quote'));
+});
+
+test('renderHarvestAuditModal guards cross-ws focus/inputs, disables inputs while syncing, clears draft inputs on sync, and resets on closeModal', async () => {
+  let syncMode = 'fail';
+  const { app, domById, createEl, setActiveElement, dispatchDocEvent } = createV25ConsoleHarness({
+    syncWorkspaceDeliveryState: async (wsId, payload) => {
+      if (syncMode === 'fail') {
+        throw new Error('HTTP 500 mock error');
+      }
+      return {
+        workspace_id: wsId,
+        updated_draft_ids: ['DRF-1'],
+        flushed_draft_md_ids: ['DRF-1'],
+        deferred_draft_md_flush: false,
+        commit_sha: payload.commit_sha,
+        release_tag: payload.release_tag,
+        synced_at: '2026-12-12T00:00:00Z',
+      };
+    },
+    getWorkspaceHarvestAudit: async wsId => ({
+      workspace_id: wsId,
+      level: 'HEALTHY',
+      audited_at: '2026-12-12T00:01:00Z',
+      cached: false,
+      node_online: true,
+      pending_dispatched_drafts: 0,
+      tmp_reclaimable_bytes: 0,
+      checks: [],
+    }),
+  });
+
+  const { state } = app;
+  const modalBody = domById.get('harvest-audit-modal-body');
+  state.allWorkspaces = [
+    { workspace_id: 'WS-1', name: 'Workspace 1', data_repo_head_sha: 'aaaa1111' },
+    { workspace_id: 'WS-2', name: 'Workspace 2', data_repo_head_sha: 'bbbb2222' },
+  ];
+  state.wsHarvestAuditById['WS-1'] = {
+    workspace_id: 'WS-1',
+    level: 'ATTENTION',
+    audited_at: '2026-12-12T00:00:00Z',
+    cached: false,
+    node_online: true,
+    pending_dispatched_drafts: 1,
+    tmp_reclaimable_bytes: 0,
+    checks: [],
+  };
+  state.wsHarvestAuditById['WS-2'] = {
+    workspace_id: 'WS-2',
+    level: 'HEALTHY',
+    audited_at: '2026-12-12T00:00:00Z',
+    cached: true,
+    node_online: true,
+    pending_dispatched_drafts: 0,
+    tmp_reclaimable_bytes: 0,
+    checks: [],
+  };
+
+  // Unmodified commit input tracks defaultSha updates cleanly when live git status refreshes
+  state.wsHarvestAuditModalWsId = 'WS-1';
+  app.renderHarvestAuditModal('WS-1');
+  assert.equal(modalBody.dataset.wsId, 'WS-1');
+  assert.equal(modalBody.dataset.defaultCommit, 'aaaa1111');
+
+  const unmodifiedCommit = createEl('input', 'ha-sync-commit-inp');
+  unmodifiedCommit.value = 'aaaa1111';
+  const unmodifiedTag = createEl('input', 'ha-sync-tag-inp');
+  unmodifiedTag.value = '';
+  domById.set('ha-sync-commit-inp', unmodifiedCommit);
+  domById.set('ha-sync-tag-inp', unmodifiedTag);
+  state.wsGitStatusById['WS-1'] = { data_repo: { head_sha: 'live2222' } };
+  app.renderHarvestAuditModal('WS-1');
+  assert.equal(state.wsHarvestAuditDraftInputs['WS-1'], undefined);
+  assert.ok(modalBody.innerHTML.includes('value="live2222"'));
+  assert.equal(modalBody.dataset.defaultCommit, 'live2222');
+
+  // Switch WS-1 -> WS-2 with focus still on WS-1 input: must NOT restore focus or copy WS-1 DOM values to WS-2
+  const staleCommit = createEl('input', 'ha-sync-commit-inp');
+  staleCommit.value = 'user-edited-sha';
+  let ws2Focused = false;
+  staleCommit.focus = () => { ws2Focused = true; };
+  staleCommit.selectionStart = 1;
+  staleCommit.selectionEnd = 4;
+  domById.set('ha-sync-commit-inp', staleCommit);
+  setActiveElement(staleCommit);
+
+  state.wsHarvestAuditModalWsId = 'WS-2';
+  app.renderHarvestAuditModal('WS-2');
+  assert.equal(ws2Focused, false);
+  assert.equal(state.wsHarvestAuditDraftInputs['WS-2'], undefined);
+  assert.ok(modalBody.innerHTML.includes('value="bbbb2222"'));
+
+  // Syncing disables commit/tag inputs and failure sets inline error banner; success clears draft inputs & error
+  state.wsHarvestAuditModalWsId = 'WS-1';
+  app.renderHarvestAuditModal('WS-1');
+  const syncCommit = createEl('input', 'ha-sync-commit-inp');
+  syncCommit.value = 'abcd1234';
+  const syncTag = createEl('input', 'ha-sync-tag-inp');
+  syncTag.value = 'v0.2.0-rc.99';
+  domById.set('ha-sync-commit-inp', syncCommit);
+  domById.set('ha-sync-tag-inp', syncTag);
+
+  const syncBtn = {
+    getAttribute: k => (k === 'data-harvest-action' ? 'sync-delivery' : null),
+    closest(sel) { return sel === '[data-harvest-action]' ? this : null; },
+  };
+  dispatchDocEvent({ type: 'click', target: syncBtn });
+  // Immediately while syncing is inflight, modal HTML shows disabled inputs
+  assert.equal(state.wsHarvestAuditSyncingByWs['WS-1'], true);
+  assert.ok(modalBody.innerHTML.includes('id="ha-sync-commit-inp" type="text" value="abcd1234" disabled'));
+  assert.ok(modalBody.innerHTML.includes('id="ha-sync-tag-inp" type="text" value="v0.2.0-rc.99" disabled'));
+  await new Promise(r => setTimeout(r, 10));
+
+  assert.equal(state.wsHarvestAuditErrorToast['WS-1'], 'HTTP 500 mock error');
+  assert.ok(modalBody.innerHTML.includes('id="ha-sync-error-banner"'));
+  assert.ok(modalBody.innerHTML.includes('HTTP 500 mock error'));
+
+  syncMode = 'ok';
+  dispatchDocEvent({ type: 'click', target: syncBtn });
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(state.wsHarvestAuditDraftInputs['WS-1'], undefined);
+  assert.equal(state.wsHarvestAuditErrorToast['WS-1'], undefined);
+  assert.ok(!modalBody.innerHTML.includes('id="ha-sync-error-banner"'));
+
+  // closeModal cleans dataset.wsId & defaultCommit
+  app.closeModal('harvest-audit-modal');
+  assert.equal(modalBody.dataset.wsId, '');
+  assert.equal(modalBody.dataset.defaultCommit, undefined);
+});
+
+test('openDispatchedForWorkspace clears selection batch bar, resets attachment filter button, and refreshes workspace options', async () => {
+  const { app, domById } = createV25ConsoleHarness({
+    listDrafts: async opts => {
+      if (opts.matched_workspace_id === 'WS-NEW') {
+        return {
+          entries: [
+            {
+              draft_id: 'DRF-SEL',
+              status: 'PENDING',
+              domain: 'WORK',
+              kind: 'TODO',
+              title: 'Select me',
+              raw_content: 'body',
+              attachments: [],
+              updated_at: '2026-12-12T00:00:00Z',
+            },
+          ],
+          counts: { pending: 1, dispatched: 1, completed: 0, kept: 0, merged: 0, archived: 0, all: 2 },
+          total: 1,
+        };
+      }
+      return { entries: [], counts: {}, total: 0 };
+    },
+  });
+
+  const attBtn = domById.get('draft-filter-att-btn');
+  const batchBar = domById.get('draft-batch-bar');
+  const wsSelect = domById.get('draft-filter-workspace');
+
+  // Seed dirty filter + batch selection state from previous visit
+  attBtn.setAttribute('aria-pressed', 'true');
+  attBtn.className = 'px-2.5 py-1.5 rounded-lg border border-blue-400 bg-blue-50 text-blue-700 font-semibold';
+  batchBar.classList.remove('hidden');
+
+  app.state.allWorkspaces = [{ workspace_id: 'WS-NEW', name: 'New Workspace' }];
+  app.draftsMod.openDispatchedForWorkspace('WS-NEW', { skipLoad: true });
+
+  assert.equal(attBtn.getAttribute('aria-pressed'), 'false');
+  assert.ok(attBtn.className.includes('bg-white'));
+  assert.equal(batchBar.classList.contains('hidden'), true);
+  assert.equal(wsSelect.value, 'WS-NEW');
+  assert.ok(wsSelect.innerHTML.includes('<option value="WS-NEW">New Workspace</option>'));
 });

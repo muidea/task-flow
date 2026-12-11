@@ -3280,6 +3280,10 @@ impl TaskFlowRepo {
         }
 
         self.recompute_rollup_tx(tx, &item.workspace_id).await?;
+        if target_status != item.status {
+            crate::drafts_repo::invalidate_workspace_harvest_audit_tx(tx, &item.workspace_id)
+                .await?;
+        }
         Self::get_item_tx(tx, item_id).await
     }
 
@@ -4112,7 +4116,7 @@ impl TaskFlowRepo {
         let next_branch = pds.effective_branch();
         let data_store_json = serde_json::to_string(&pds).ok();
         let now = now_utc_str();
-        sqlx::query(
+        let res = sqlx::query(
             r#"
             UPDATE workspaces
             SET process_data_store_json = ?,
@@ -4130,6 +4134,10 @@ impl TaskFlowRepo {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() > 0 {
+            crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id)
+                .await?;
+        }
         tx.commit().await.map_err(db_err)?;
         Ok((self.get_workspace(workspace_id).await?, true))
     }
@@ -4184,6 +4192,8 @@ impl TaskFlowRepo {
         let changed = res.rows_affected() == 1;
         if changed {
             self.recompute_rollup_tx(&mut tx, workspace_id).await?;
+            crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id)
+                .await?;
         }
         tx.commit().await.map_err(db_err)?;
         Ok(changed)
@@ -4197,46 +4207,78 @@ impl TaskFlowRepo {
         item_id: &str,
     ) -> TaskFlowResult<bool> {
         let mut tx = self.begin_write().await?;
-        let cur_item_row: Option<(String,)> =
-            sqlx::query_as("SELECT status FROM task_items WHERE item_id = ? AND workspace_id = ?")
-                .bind(item_id)
-                .bind(workspace_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db_err)?;
-        if !cur_item_row
-            .and_then(|(s,)| TaskItemStatus::parse(&s))
-            .is_some_and(|st| {
-                st == TaskItemStatus::Running
-                    && crate::fsm::can_transition_task_item_status(
-                        st,
-                        TaskItemStatus::SessionIdle,
-                        crate::fsm::ItemTransitionSource::ControlDispatch,
-                    )
-            })
-        {
-            return Ok(false);
-        }
-        let now = now_utc_str();
-        let res = sqlx::query(
-            r#"
-            UPDATE task_items
-            SET status = 'SESSION_IDLE',
-                updated_at = ?
-            WHERE item_id = ?
-              AND workspace_id = ?
-              AND status = 'RUNNING'
-            "#,
+        let cur_item_row: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT status, driver_config_json FROM task_items WHERE item_id = ? AND workspace_id = ?",
         )
-        .bind(&now)
         .bind(item_id)
         .bind(workspace_id)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?;
+        let Some((status_raw, driver_cfg_raw)) = cur_item_row else {
+            return Ok(false);
+        };
+        if !TaskItemStatus::parse(&status_raw).is_some_and(|st| {
+            st == TaskItemStatus::Running
+                && crate::fsm::can_transition_task_item_status(
+                    st,
+                    TaskItemStatus::SessionIdle,
+                    crate::fsm::ItemTransitionSource::ControlDispatch,
+                )
+        }) {
+            return Ok(false);
+        }
+        let cleaned_cfg_json = driver_cfg_raw.as_deref().and_then(|raw| {
+            let mut cfg = serde_json::from_str::<taskflow_proto::AcpDriverConfig>(raw).ok()?;
+            if cfg.turn_id.take().is_some() {
+                serde_json::to_string(&cfg).ok()
+            } else {
+                None
+            }
+        });
+        let now = now_utc_str();
+        let res = if let Some(ref next_cfg_json) = cleaned_cfg_json {
+            sqlx::query(
+                r#"
+                UPDATE task_items
+                SET status = 'SESSION_IDLE',
+                    driver_config_json = ?,
+                    updated_at = ?
+                WHERE item_id = ?
+                  AND workspace_id = ?
+                  AND status = 'RUNNING'
+                "#,
+            )
+            .bind(next_cfg_json)
+            .bind(&now)
+            .bind(item_id)
+            .bind(workspace_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?
+        } else {
+            sqlx::query(
+                r#"
+                UPDATE task_items
+                SET status = 'SESSION_IDLE',
+                    updated_at = ?
+                WHERE item_id = ?
+                  AND workspace_id = ?
+                  AND status = 'RUNNING'
+                "#,
+            )
+            .bind(&now)
+            .bind(item_id)
+            .bind(workspace_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?
+        };
         let changed = res.rows_affected() == 1;
         if changed {
             self.recompute_rollup_tx(&mut tx, workspace_id).await?;
+            crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id)
+                .await?;
         }
         tx.commit().await.map_err(db_err)?;
         Ok(changed)
@@ -6524,13 +6566,18 @@ impl TaskFlowRepo {
 }
 
 fn validate_safe_rel_path(path: &str, field_name: &str) -> TaskFlowResult<()> {
+    if path.chars().any(|c| c.is_control()) {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "invalid characters or excessive length in {field_name}"
+        )));
+    }
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err(TaskFlowError::InvalidRequest(format!(
             "empty path in {field_name}"
         )));
     }
-    if trimmed.chars().count() > 256 || trimmed.chars().any(|c| c.is_control()) {
+    if trimmed.chars().count() > 256 {
         return Err(TaskFlowError::InvalidRequest(format!(
             "invalid characters or excessive length in {field_name}"
         )));

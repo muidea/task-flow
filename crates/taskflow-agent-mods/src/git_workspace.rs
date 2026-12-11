@@ -1004,6 +1004,9 @@ fn hex_encode_bytes(bytes: &[u8]) -> String {
     s
 }
 
+type WorkspaceRedactorMap =
+    Arc<std::sync::RwLock<HashMap<String, (i64, Arc<crate::runtime_resources::SecretRedactor>)>>>;
+
 pub struct GitWorkspaceService {
     workspace_root: PathBuf,
     scratch_root: PathBuf,
@@ -1014,8 +1017,7 @@ pub struct GitWorkspaceService {
     workspace_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     writability_cache: Mutex<HashMap<String, (bool, Instant)>>,
     remote_probe_cache: Mutex<HashMap<(String, GitRepoScope), RemoteProbeCacheEntry>>,
-    workspace_redactors:
-        Arc<std::sync::RwLock<HashMap<String, Arc<crate::runtime_resources::SecretRedactor>>>>,
+    workspace_redactors: WorkspaceRedactorMap,
     dir_size_cache: Arc<std::sync::Mutex<HashMap<PathBuf, (Instant, u64)>>>,
     dir_size_inflight:
         Arc<std::sync::Mutex<HashMap<PathBuf, tokio::sync::watch::Receiver<Option<u64>>>>>,
@@ -1079,16 +1081,30 @@ impl GitWorkspaceService {
     pub fn set_workspace_redactor(
         &self,
         workspace_id: &str,
+        epoch: i64,
         redactor: Arc<crate::runtime_resources::SecretRedactor>,
     ) {
         if let Ok(mut map) = self.workspace_redactors.write() {
-            map.insert(workspace_id.to_string(), redactor);
+            if let Some((cur_epoch, _)) = map.get(workspace_id)
+                && epoch > 0
+                && *cur_epoch > epoch
+            {
+                return;
+            }
+            map.insert(workspace_id.to_string(), (epoch, redactor));
         }
     }
 
-    pub fn remove_workspace_redactor(&self, workspace_id: &str) {
+    pub fn remove_workspace_redactor(&self, workspace_id: &str, expected_epoch: Option<i64>) {
         if let Ok(mut map) = self.workspace_redactors.write() {
-            map.remove(workspace_id);
+            let should_remove = match (map.get(workspace_id), expected_epoch) {
+                (Some((cur_epoch, _)), Some(exp)) => exp >= *cur_epoch,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if should_remove {
+                map.remove(workspace_id);
+            }
         }
     }
 
@@ -1099,7 +1115,7 @@ impl GitWorkspaceService {
         self.workspace_redactors
             .read()
             .ok()
-            .and_then(|map| map.get(workspace_id).cloned())
+            .and_then(|map| map.get(workspace_id).map(|(_, r)| r.clone()))
             .unwrap_or_else(|| Arc::new(crate::runtime_resources::SecretRedactor::empty()))
     }
 
@@ -3702,6 +3718,36 @@ impl GitWorkspaceService {
             || norm.split('/').any(|seg| seg == "ssh" || seg == ".ssh")
     }
 
+    fn sanitize_any_url_for_display(raw_url: &str) -> String {
+        let Some(scheme_end) = raw_url.find("://") else {
+            return raw_url.to_string();
+        };
+        let scheme = &raw_url[..scheme_end];
+        if scheme.is_empty() {
+            return raw_url.to_string();
+        }
+        let after_scheme = &raw_url[scheme_end + 3..];
+        let (authority, suffix) = match after_scheme.find(['/', '?', '#']) {
+            Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+            None => (after_scheme, ""),
+        };
+        let stripped = if let Some((userinfo, host)) = authority.rsplit_once('@') {
+            if scheme.eq_ignore_ascii_case("ssh") {
+                let clean_user = userinfo.split(':').next().unwrap_or("");
+                if !clean_user.is_empty() {
+                    format!("{scheme}://{clean_user}@{host}{suffix}")
+                } else {
+                    format!("{scheme}://{host}{suffix}")
+                }
+            } else {
+                format!("{scheme}://{host}{suffix}")
+            }
+        } else {
+            raw_url.to_string()
+        };
+        redact_url_query_secrets(&stripped)
+    }
+
     fn redact_embedded_url_credentials_multiline(input: &str) -> String {
         if !input.contains("://") {
             return input.to_string();
@@ -3712,42 +3758,65 @@ impl GitWorkspaceService {
                 if !line.contains("://") {
                     return line.to_string();
                 }
-                line.split(' ')
-                    .map(|tok| {
-                        let Some(rel_sep) = tok.find("://") else {
-                            return tok.to_string();
-                        };
-                        let before_sep = &tok[..rel_sep];
-                        let scheme_len = ["https", "http", "ssh", "git"]
-                            .iter()
-                            .find(|sc| {
-                                before_sep.len() >= sc.len()
-                                    && before_sep[before_sep.len() - sc.len()..]
-                                        .eq_ignore_ascii_case(sc)
-                                    && before_sep[..before_sep.len() - sc.len()]
-                                        .chars()
-                                        .last()
-                                        .is_none_or(|c| !c.is_ascii_alphanumeric())
-                            })
-                            .map(|sc| sc.len())
-                            .unwrap_or(0);
-                        let scheme_start = if scheme_len > 0 {
-                            rel_sep - scheme_len
+                let bytes = line.as_bytes();
+                let mut out = String::with_capacity(line.len());
+                let mut cursor = 0usize;
+                while let Some(rel) = line[cursor..].find("://") {
+                    let sep_pos = cursor + rel;
+                    let mut scheme_start = sep_pos;
+                    while scheme_start > cursor {
+                        let b = bytes[scheme_start - 1];
+                        if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
+                            scheme_start -= 1;
                         } else {
-                            let trimmed_prefix = tok.trim_start_matches(['\'', '"', '(', '[']);
-                            tok.len() - trimmed_prefix.len()
-                        };
-                        let url_slice = &tok[scheme_start..];
-                        let trimmed_core =
-                            url_slice.trim_end_matches(['\'', '"', ')', ']', ',', ';', '.']);
-                        let prefix = &tok[..scheme_start];
-                        let suffix = &url_slice[trimmed_core.len()..];
-                        let sanitized =
-                            redact_url_query_secrets(&sanitize_git_url_for_display(trimmed_core));
-                        format!("{prefix}{sanitized}{suffix}")
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ")
+                            break;
+                        }
+                    }
+                    // RFC 3986 scheme begins with ASCII alpha; trim leading punctuation/digits
+                    // such as `1.http://` or `--https://`.
+                    while scheme_start < sep_pos && !bytes[scheme_start].is_ascii_alphabetic() {
+                        scheme_start += 1;
+                    }
+                    let mut url_end = sep_pos + 3;
+                    for (off, ch) in line[sep_pos + 3..].char_indices() {
+                        if matches!(
+                            ch,
+                            ' ' | '\t'
+                                | '\r'
+                                | '\n'
+                                | '\''
+                                | '"'
+                                | ')'
+                                | ']'
+                                | '>'
+                                | '<'
+                                | '('
+                                | '['
+                                | '{'
+                                | '}'
+                                | ','
+                                | ';'
+                        ) {
+                            break;
+                        }
+                        url_end = sep_pos + 3 + off + ch.len_utf8();
+                    }
+                    while url_end > sep_pos + 3 && matches!(bytes[url_end - 1], b'.' | b':') {
+                        url_end -= 1;
+                    }
+
+                    out.push_str(&line[cursor..scheme_start]);
+                    if scheme_start < sep_pos {
+                        out.push_str(&Self::sanitize_any_url_for_display(
+                            &line[scheme_start..url_end],
+                        ));
+                    } else {
+                        out.push_str(&line[scheme_start..url_end]);
+                    }
+                    cursor = url_end;
+                }
+                out.push_str(&line[cursor..]);
+                out
             })
             .collect();
         lines.join("\n")
@@ -3766,18 +3835,49 @@ impl GitWorkspaceService {
     ) -> Option<String> {
         const DIFF_TIMEOUT: Duration = Duration::from_secs(3);
         const MAX_DIFF_STAT_BYTES: usize = 4096;
-        const EXCLUDE_PATHSPECS: [&str; 5] = [
+        const EXCLUDE_PATHSPECS: [&str; 7] = [
             ":(exclude).taskflow/runtime",
             ":(exclude)ssh",
             ":(exclude).ssh",
             ":(exclude,glob)**/ssh/**",
             ":(exclude,glob)**/.ssh/**",
+            ":(exclude,glob)**/ssh",
+            ":(exclude,glob)**/.ssh",
         ];
 
         let mut parts: Vec<String> = Vec::new();
         if dirty_count > 0 {
+            let mut resolved_base_ref: Option<String> = None;
+            if head_sha.is_some()
+                && let Some(raw_base) = base_sha.map(str::trim).filter(|s| !s.is_empty())
+            {
+                let is_valid_hex = (7..=40).contains(&raw_base.len())
+                    && raw_base.bytes().all(|b| b.is_ascii_hexdigit());
+                if is_valid_hex
+                    && let Ok(resolved) = self
+                        .run_git_with_timeout(
+                            dir,
+                            &[],
+                            &["rev-parse", "--verify", &format!("{raw_base}^{{commit}}")],
+                            DIFF_TIMEOUT,
+                        )
+                        .await
+                {
+                    let trimmed = resolved.trim();
+                    if !trimmed.is_empty() {
+                        resolved_base_ref = Some(trimmed.to_string());
+                    }
+                }
+            }
             let mut args: Vec<&str> = if head_sha.is_some() {
-                vec!["--no-optional-locks", "diff", "--stat", "HEAD", "--", "."]
+                vec![
+                    "--no-optional-locks",
+                    "diff",
+                    "--stat",
+                    resolved_base_ref.as_deref().unwrap_or("HEAD"),
+                    "--",
+                    ".",
+                ]
             } else {
                 vec![
                     "--no-optional-locks",
@@ -5317,7 +5417,7 @@ impl GitWorkspaceService {
             let _ = tokio::fs::remove_file(&binding_meta).await;
         }
         self.invalidate_remote_probe_cache(workspace_id, None).await;
-        self.remove_workspace_redactor(workspace_id);
+        self.remove_workspace_redactor(workspace_id, None);
         Ok(GcWorkspaceResponse {
             scheduled: true,
             workspace_id: workspace_id.to_string(),
@@ -9565,6 +9665,7 @@ mod tests {
 
         svc.set_workspace_redactor(
             "WS-STAT",
+            1,
             Arc::new(crate::runtime_resources::SecretRedactor::from_entries(&[
                 taskflow_proto::ResolvedSecretEntry {
                     alias: "API_TOK".into(),
@@ -9681,5 +9782,114 @@ mod tests {
         );
         assert!(!range_stat.contains("ghs_scoped_88"));
         assert!(!range_stat.contains("init_"));
+    }
+
+    #[test]
+    fn redact_embedded_url_credentials_handles_utf8_prefix_multi_urls_and_non_http_schemes() {
+        let line = "测试http://alice:sec123@git.example.com/a.git\thttps://bob:ghp_tok@example.com/b.git?access_token=abc,ssh://deploy:keypw@host.local:22/repo;postgres://pguser:pgpass@db.local:5432/app?token=qtok\tredis://:rpass@cache.local:6379/0";
+        let redacted = GitWorkspaceService::redact_embedded_url_credentials_multiline(line);
+        assert!(redacted.starts_with("测试http://"));
+        for leaked in [
+            "sec123", "ghp_tok", "abc", "keypw", "pguser", "pgpass", "qtok", "rpass",
+        ] {
+            assert!(
+                !redacted.contains(leaked),
+                "secret '{leaked}' leaked in redacted output: {redacted}"
+            );
+        }
+        assert!(redacted.contains("http://git.example.com/a.git"));
+        assert!(redacted.contains("https://example.com/b.git"));
+        assert!(redacted.contains("ssh://deploy@host.local:22/repo"));
+        assert!(redacted.contains("postgres://db.local:5432/app"));
+        assert!(redacted.contains("redis://cache.local:6379/0"));
+    }
+
+    #[test]
+    fn workspace_redactor_enforces_epoch_monotonicity() {
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig::default());
+        let r_ep2 = Arc::new(crate::runtime_resources::SecretRedactor::from_entries(&[
+            taskflow_proto::ResolvedSecretEntry {
+                alias: "EP2".into(),
+                value: "secret_ep2_val".into(),
+            },
+        ]));
+        let r_ep1 = Arc::new(crate::runtime_resources::SecretRedactor::from_entries(&[
+            taskflow_proto::ResolvedSecretEntry {
+                alias: "EP1".into(),
+                value: "secret_ep1_val".into(),
+            },
+        ]));
+
+        svc.set_workspace_redactor("WS-EPOCH", 2, r_ep2);
+        // Stale epoch 1 must NOT overwrite or remove epoch 2 redactor
+        svc.set_workspace_redactor("WS-EPOCH", 1, r_ep1);
+        svc.remove_workspace_redactor("WS-EPOCH", Some(1));
+        assert_eq!(svc.workspace_redactor("WS-EPOCH").rule_count(), 1);
+        assert!(
+            svc.workspace_redactor("WS-EPOCH")
+                .redact_str("val=secret_ep2_val")
+                .contains("[REDACTED:EP2]")
+        );
+
+        // Matching epoch 2 removes it
+        svc.remove_workspace_redactor("WS-EPOCH", Some(2));
+        assert_eq!(svc.workspace_redactor("WS-EPOCH").rule_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn collect_repo_diff_stat_with_dirty_and_base_sha_includes_committed_and_dirty_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let run = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .current_dir(&repo_dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Tester"]);
+        run(&["config", "user.email", "tester@localhost"]);
+        std::fs::write(repo_dir.join("base.txt"), "base\n").unwrap();
+        run(&["add", "base.txt"]);
+        run(&["commit", "-m", "base"]);
+        let base_sha = run(&["rev-parse", "HEAD"]);
+
+        std::fs::write(repo_dir.join("committed_since_base.rs"), "pub fn a() {}\n").unwrap();
+        run(&["add", "committed_since_base.rs"]);
+        run(&["commit", "-m", "committed delta"]);
+        let head_sha = run(&["rev-parse", "HEAD"]);
+
+        // Now add a dirty tracked edit on top of head_sha and check diff against base_sha
+        std::fs::write(repo_dir.join("dirty_wip.rs"), "pub fn wip() {}\n").unwrap();
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig::default());
+        let stat = svc
+            .collect_repo_diff_stat(
+                "WS-DIFF-BASE",
+                &repo_dir,
+                1,
+                Some(&head_sha),
+                Some(&base_sha),
+                None,
+                &["dirty_wip.rs".to_string()],
+            )
+            .await
+            .unwrap();
+        assert!(
+            stat.contains("committed_since_base.rs"),
+            "missing committed delta since base_sha in diff_stat: {stat}"
+        );
+        assert!(
+            stat.contains("dirty_wip.rs"),
+            "missing dirty WIP file in diff_stat: {stat}"
+        );
     }
 }
