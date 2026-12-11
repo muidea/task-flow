@@ -3374,9 +3374,21 @@ async fn prepare_upgrade_quiesce(
     }
 
     // Pass 2: quiesce all idle/blocked/paused workspaces (terminating idle ACP subprocesses
-    // and writing checkpoint / runtime_state.json while preserving Idle/Blocked status).
+    // and writing checkpoint / runtime_state.json while preserving quiescent status).
+    // Bound total remote-sync budget at 20s so multi-workspace nodes stay well within
+    // agent_rpc's 30s upgrade quiesce wait budget.
+    let upgrade_deadline = std::time::Instant::now() + Duration::from_secs(20);
     let mut quiesced = Vec::with_capacity(entries.len());
-    for (ws_id, _) in &entries {
+    for (idx, (ws_id, _)) in entries.iter().enumerate() {
+        let remaining_ws = (entries.len() - idx) as u64;
+        let remaining_secs = upgrade_deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .as_secs();
+        let per_ws_timeout_sec = if remaining_secs == 0 {
+            0
+        } else {
+            (remaining_secs / remaining_ws).clamp(1, 8)
+        };
         quiesce_workspace_inner(
             workspaces,
             git_lease,
@@ -3390,7 +3402,7 @@ async fn prepare_upgrade_quiesce(
             None,
             None,
             None,
-            10,
+            per_ws_timeout_sec,
             CommitReason::NodeQuiesce,
             true,
         )
@@ -3647,7 +3659,13 @@ async fn quiesce_workspace_inner(
         }
         let preserved_quiescent_status = (preserve_quiescent
             && !g.is_busy_for_upgrade()
-            && matches!(g.status, WorkspaceStatus::Idle | WorkspaceStatus::Blocked))
+            && matches!(
+                g.status,
+                WorkspaceStatus::Idle
+                    | WorkspaceStatus::Blocked
+                    | WorkspaceStatus::Paused
+                    | WorkspaceStatus::Completed
+            ))
         .then_some(g.status);
         g.context_revision += 1;
         let active_exec = match (&g.active_task, &g.active_item) {
@@ -3721,20 +3739,50 @@ async fn quiesce_workspace_inner(
     let mut process_data_anchor: Option<ProcessDataAnchor> = None;
 
     let mut data_repo_dirty_count_out: Option<u32> = None;
+    let quiescent_deadline = preserved_quiescent_status
+        .map(|_| std::time::Instant::now() + Duration::from_secs(timeout_sec));
 
     if let Some(ref pds) = effective_pds
         && pds.enabled
         && !pds.git_repo_url.trim().is_empty()
     {
-        match git_lease
-            .quiesce_push_data_repo(
-                workspace_id,
-                work_dir_for_data.as_deref(),
-                pds,
-                reason.as_str(),
-            )
-            .await
-        {
+        let data_push_res = if let Some(deadline) = quiescent_deadline {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            let data_budget = (rem / 2).min(Duration::from_secs(4));
+            if data_budget.is_zero() {
+                Err(TaskFlowError::GitSyncFailed(
+                    "quiescent data_repo push skipped because upgrade budget exhausted".into(),
+                ))
+            } else {
+                match tokio::time::timeout(
+                    data_budget,
+                    git_lease.quiesce_push_data_repo(
+                        workspace_id,
+                        work_dir_for_data.as_deref(),
+                        pds,
+                        reason.as_str(),
+                    ),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(TaskFlowError::GitSyncFailed(format!(
+                        "quiescent data_repo push timed out after {}s during upgrade/shutdown",
+                        data_budget.as_secs()
+                    ))),
+                }
+            }
+        } else {
+            git_lease
+                .quiesce_push_data_repo(
+                    workspace_id,
+                    work_dir_for_data.as_deref(),
+                    pds,
+                    reason.as_str(),
+                )
+                .await
+        };
+        match data_push_res {
             Ok(push_out) => {
                 data_repo_branch_out = Some(push_out.data_repo_branch.clone());
                 final_data_commit_sha_out = push_out.head_commit_sha.clone();
@@ -3754,7 +3802,18 @@ async fn quiesce_workspace_inner(
                     "quiesce skipping data_repo push because local data_dir does not exist on source node"
                 );
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                if preserved_quiescent_status.is_some() {
+                    tracing::warn!(
+                        workspace_id = %workspace_id,
+                        status = ?preserved_quiescent_status,
+                        error = %e,
+                        "quiescent workspace data_repo push failed or timed out during upgrade/shutdown; preserving local state for warm reattach"
+                    );
+                } else {
+                    return Err(e);
+                }
+            }
         }
     }
 
@@ -3790,27 +3849,67 @@ async fn quiesce_workspace_inner(
             r
         };
 
-        let ckpt_res = checkpoint_push_with_token_refresh(
-            &rt,
-            git_lease,
-            http,
-            config,
-            workspace_id,
-            &ws_dir_for_ckpt,
-            epoch,
-            &token,
-            rev,
-            &common_goal,
-            &retention,
-            Some(&facts),
-            None,
-            active_exec.clone(),
-            process_data_anchor.clone(),
-            reason,
-            repo_url.clone(),
-            git_tok.clone(),
-        )
-        .await;
+        let ckpt_res = if let Some(deadline) = quiescent_deadline {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                Err(TaskFlowError::GitSyncFailed(
+                    "quiescent checkpoint push skipped because upgrade budget exhausted".into(),
+                ))
+            } else {
+                match tokio::time::timeout(
+                    rem,
+                    checkpoint_push_with_token_refresh(
+                        &rt,
+                        git_lease,
+                        http,
+                        config,
+                        workspace_id,
+                        &ws_dir_for_ckpt,
+                        epoch,
+                        &token,
+                        rev,
+                        &common_goal,
+                        &retention,
+                        Some(&facts),
+                        None,
+                        active_exec.clone(),
+                        process_data_anchor.clone(),
+                        reason,
+                        repo_url.clone(),
+                        git_tok.clone(),
+                    ),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(TaskFlowError::GitSyncFailed(
+                        "quiescent checkpoint push timed out during upgrade/shutdown".into(),
+                    )),
+                }
+            }
+        } else {
+            checkpoint_push_with_token_refresh(
+                &rt,
+                git_lease,
+                http,
+                config,
+                workspace_id,
+                &ws_dir_for_ckpt,
+                epoch,
+                &token,
+                rev,
+                &common_goal,
+                &retention,
+                Some(&facts),
+                None,
+                active_exec.clone(),
+                process_data_anchor.clone(),
+                reason,
+                repo_url.clone(),
+                git_tok.clone(),
+            )
+            .await
+        };
 
         let ckpt = match ckpt_res {
             Ok(c) => c,
@@ -9819,8 +9918,8 @@ mod tests {
     use super::{
         HostedWorkspaceRuntime, OutputRingBuffer, SessionSupervisorConfig, StopReason,
         WorkspaceMap, apply_resolved_proxy_env, drain_pending_process_output, handle_acp_send_turn,
-        is_transient_checkpoint_error, launch_acp_turn, resolve_acp_permission_choice,
-        stop_active_run,
+        is_transient_checkpoint_error, launch_acp_turn, prepare_upgrade_quiesce,
+        resolve_acp_permission_choice, stop_active_run,
     };
     use crate::pty_driver::RawProcessOutput;
     use crate::{
@@ -9843,9 +9942,10 @@ mod tests {
     use taskflow_proto::OutputStreamChannel;
     use taskflow_proto::{
         AcpDriverConfig, AcpPermissionMode, ConsoleStreamEvent, ExecutionDriverMode,
-        InteractionTimeoutPolicy, SessionMode, TaskFlowError, TaskItem, TaskItemStatus,
-        TaskPriority, TaskStatus, WorkTask, WorkspaceInputCommand, WorkspaceInputPayload,
-        WorkspaceRetentionPolicy, WorkspaceStatus,
+        InteractionTimeoutPolicy, ProcessDataStoreConfig, SessionMode, TaskFlowError, TaskItem,
+        TaskItemStatus, TaskPriority, TaskStatus, WorkTask, WorkspaceInputCommand,
+        WorkspaceInputPayload, WorkspaceRetentionPolicy, WorkspaceRuntimeStateFile,
+        WorkspaceStatus,
     };
     use tokio::sync::{Mutex, Notify, RwLock};
 
@@ -13279,6 +13379,157 @@ while True:
         }
 
         server_task.abort();
+        let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[tokio::test]
+    async fn prepare_upgrade_quiesce_allows_blocked_and_paused_workspaces_even_when_git_and_data_repo_sync_fail()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws-root");
+        let ws_blocked_dir = ws_root.join("workspaces/WS-BLK-UPG");
+        let ws_paused_dir = ws_root.join("workspaces/WS-PAU-UPG");
+        let data_blocked_dir = ws_root.join(".workdata/WS-BLK-UPG");
+        std::fs::create_dir_all(ws_blocked_dir.join(".taskflow")).unwrap();
+        std::fs::create_dir_all(ws_paused_dir.join(".taskflow")).unwrap();
+        std::fs::create_dir_all(&data_blocked_dir).unwrap();
+
+        let init_repo_with_broken_origin = |dir: &Path, branch: &str, broken: &Path| {
+            let status = std::process::Command::new("git")
+                .args(["init"])
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(status.status.success());
+            let _ = std::process::Command::new("git")
+                .args(["config", "user.email", "test@taskflow.local"])
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            let _ = std::process::Command::new("git")
+                .args(["config", "user.name", "TaskFlow Test"])
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            let _ = std::process::Command::new("git")
+                .args(["checkout", "-B", branch])
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            std::fs::write(dir.join("seed.txt"), "seed\n").unwrap();
+            let _ = std::process::Command::new("git")
+                .args(["add", "-A"])
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            let _ = std::process::Command::new("git")
+                .args(["commit", "-m", "init"])
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            let _ = std::process::Command::new("git")
+                .args(["remote", "add", "origin", broken.to_str().unwrap()])
+                .current_dir(dir)
+                .output()
+                .unwrap();
+        };
+
+        let broken_remote = tmp.path().join("unreachable-remote.git");
+        init_repo_with_broken_origin(&ws_blocked_dir, "ws/WS-BLK-UPG/epoch-1", &broken_remote);
+        init_repo_with_broken_origin(&ws_paused_dir, "ws/WS-PAU-UPG/epoch-1", &broken_remote);
+        init_repo_with_broken_origin(&data_blocked_dir, "master", &broken_remote);
+        // Dirty local files so quiesce_push_data_repo and checkpoint_push attempt remote push and fail.
+        std::fs::write(
+            ws_blocked_dir.join(".taskflow/dirty.json"),
+            "{\"dirty\":true}\n",
+        )
+        .unwrap();
+        std::fs::write(data_blocked_dir.join("dirty.txt"), "dirty\n").unwrap();
+
+        let (app, deps) = start_test_harness(&ws_root).await;
+        let git_lease = deps.git_handle.acquire().unwrap();
+        let cfg = SessionSupervisorConfig {
+            node_id: "node-quiesce-upg".into(),
+            control_url: fast_refuse_control_url(),
+            auto_detect_acp_agents: false,
+            ..Default::default()
+        };
+        let http = reqwest::Client::new();
+
+        let (rt_blocked, workspaces) = make_test_runtime(
+            "WS-BLK-UPG",
+            &ws_blocked_dir,
+            None,
+            None,
+            WorkspaceStatus::Blocked,
+        );
+        {
+            let mut g = rt_blocked.lock().await;
+            g.git_repo_url = broken_remote.to_string_lossy().to_string();
+            g.process_data_store = Some(ProcessDataStoreConfig {
+                enabled: true,
+                git_repo_url: broken_remote.to_string_lossy().to_string(),
+                base_ref: "master".into(),
+                work_branch: None,
+                ..Default::default()
+            });
+            assert!(!g.is_busy_for_upgrade());
+        }
+
+        let (rt_paused, _) = make_test_runtime(
+            "WS-PAU-UPG",
+            &ws_paused_dir,
+            None,
+            None,
+            WorkspaceStatus::Paused,
+        );
+        {
+            let mut g = rt_paused.lock().await;
+            g.git_repo_url = broken_remote.to_string_lossy().to_string();
+            assert!(!g.is_busy_for_upgrade());
+        }
+        workspaces
+            .write()
+            .await
+            .insert("WS-PAU-UPG".to_string(), rt_paused);
+
+        let quiesced = prepare_upgrade_quiesce(&workspaces, &git_lease, &http, &cfg)
+            .await
+            .expect("quiesce for Blocked & Paused workspaces must succeed best-effort");
+        assert_eq!(quiesced.len(), 2);
+        assert!(workspaces.read().await.is_empty());
+
+        let blk_state: WorkspaceRuntimeStateFile = serde_json::from_slice(
+            &std::fs::read(ws_blocked_dir.join(".taskflow/runtime_state.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(blk_state.status, WorkspaceStatus::Blocked);
+        let pau_state: WorkspaceRuntimeStateFile = serde_json::from_slice(
+            &std::fs::read(ws_paused_dir.join(".taskflow/runtime_state.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pau_state.status, WorkspaceStatus::Paused);
+
+        // Active workspaces must still fail Pass 1 busy check with NodeBusy.
+        let ws_active_dir = ws_root.join("workspaces/WS-ACT-UPG");
+        std::fs::create_dir_all(ws_active_dir.join(".taskflow")).unwrap();
+        let (rt_active, _) = make_test_runtime(
+            "WS-ACT-UPG",
+            &ws_active_dir,
+            None,
+            None,
+            WorkspaceStatus::Active,
+        );
+        workspaces
+            .write()
+            .await
+            .insert("WS-ACT-UPG".to_string(), rt_active);
+        let busy_err = prepare_upgrade_quiesce(&workspaces, &git_lease, &http, &cfg)
+            .await
+            .unwrap_err();
+        assert!(matches!(busy_err, TaskFlowError::NodeBusy(_)));
+
+        drop(git_lease);
         let _ = app.shutdown_checked(ShutdownOptions::default()).await;
     }
 }

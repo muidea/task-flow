@@ -10018,3 +10018,296 @@ async fn next_auto_dispatchable_item_skips_failed_dependents_but_allows_independ
         );
     assert_eq!(picked.item_id, item_independent.item_id);
 }
+
+#[tokio::test]
+async fn reconcile_restarted_control_jobs_clears_orphaned_agent_draining_and_applying_jobs() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+
+    for (node_id, admin_status) in [
+        ("node-drain", NodeAdminStatus::Draining),
+        ("node-apply", NodeAdminStatus::Draining),
+        ("node-restarting", NodeAdminStatus::Draining),
+        ("node-manual-off", NodeAdminStatus::Offline),
+    ] {
+        repo.upsert_node(CreateNodeRequest {
+            node_id: Some(node_id.into()),
+            name: node_id.into(),
+            endpoint: format!("http://127.0.0.1:9300/{node_id}"),
+            zone: "AZ".into(),
+            capability_tags: vec![],
+            max_slots: 4,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            host_info: Some(HostInfo {
+                hostname: node_id.into(),
+                os_family: "linux".into(),
+                arch: "x86_64".into(),
+                agent_version: "0.2.0-rc.46".into(),
+                hosting_mode: "systemd".into(),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+        repo.patch_node(
+            node_id,
+            PatchNodeRequest {
+                admin_status: Some(admin_status),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    for (job_id, target_id, status) in [
+        ("UPD-DRAIN", "node-drain", UpdateJobStatus::Draining),
+        ("UPD-APPLY", "node-apply", UpdateJobStatus::Applying),
+        (
+            "UPD-RESTART",
+            "node-restarting",
+            UpdateJobStatus::Restarting,
+        ),
+        ("UPD-OFF", "node-manual-off", UpdateJobStatus::Draining),
+    ] {
+        repo.create_update_job(&UpdateJob {
+            job_id: job_id.into(),
+            role: UpdateRole::Agent,
+            target_id: target_id.into(),
+            from_version: "0.2.0-rc.46".into(),
+            to_version: "0.2.0-rc.49".into(),
+            platform: "linux-x86_64".into(),
+            hosting_mode: HostingMode::Systemd,
+            status,
+            package_sha256: "abc".into(),
+            backup_path: None,
+            restore_admin_status: Some("ONLINE".into()),
+            error_detail: None,
+            started_at: "2026-12-11T00:00:00Z".into(),
+            finished_at: None,
+        })
+        .await
+        .unwrap();
+    }
+
+    let cleaned = repo
+        .reconcile_restarted_control_jobs("0.2.0-rc.49", None)
+        .await
+        .unwrap();
+    assert_eq!(cleaned, 3);
+
+    for job_id in ["UPD-DRAIN", "UPD-APPLY", "UPD-OFF"] {
+        let j = repo.get_update_job(job_id).await.unwrap();
+        assert_eq!(j.status, UpdateJobStatus::Failed);
+        assert!(j.finished_at.is_some());
+        assert!(j.error_detail.is_some());
+    }
+    let restarting = repo.get_update_job("UPD-RESTART").await.unwrap();
+    assert_eq!(restarting.status, UpdateJobStatus::Restarting);
+
+    assert_eq!(
+        repo.get_node("node-drain").await.unwrap().node.admin_status,
+        NodeAdminStatus::Online
+    );
+    assert_eq!(
+        repo.get_node("node-apply").await.unwrap().node.admin_status,
+        NodeAdminStatus::Online
+    );
+    assert_eq!(
+        repo.get_node("node-manual-off")
+            .await
+            .unwrap()
+            .node
+            .admin_status,
+        NodeAdminStatus::Offline
+    );
+    assert_eq!(
+        repo.get_node("node-restarting")
+            .await
+            .unwrap()
+            .node
+            .admin_status,
+        NodeAdminStatus::Draining
+    );
+}
+
+#[tokio::test]
+async fn reconcile_restarted_agent_job_expires_stale_draining_and_applying_jobs_past_grace() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+
+    for node_id in [
+        "node-fresh",
+        "node-stale-drain",
+        "node-stale-apply",
+        "node-stale-restart",
+        "node-stale-oob",
+    ] {
+        repo.upsert_node(CreateNodeRequest {
+            node_id: Some(node_id.into()),
+            name: node_id.into(),
+            endpoint: format!("http://127.0.0.1:9310/{node_id}"),
+            zone: "AZ".into(),
+            capability_tags: vec![],
+            max_slots: 4,
+            disk_total_mb: 50000,
+            disk_used_mb: 1000,
+            host_info: Some(HostInfo {
+                hostname: node_id.into(),
+                os_family: "linux".into(),
+                arch: "x86_64".into(),
+                agent_version: "0.2.0-rc.46".into(),
+                hosting_mode: "systemd".into(),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+        repo.patch_node(
+            node_id,
+            PatchNodeRequest {
+                admin_status: Some(NodeAdminStatus::Draining),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let now_iso = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let stale_iso = (chrono::Utc::now() - chrono::Duration::minutes(10))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+
+    for (job_id, target_id, status, started_at) in [
+        (
+            "UPD-FRESH",
+            "node-fresh",
+            UpdateJobStatus::Draining,
+            now_iso,
+        ),
+        (
+            "UPD-STALE-DRAIN",
+            "node-stale-drain",
+            UpdateJobStatus::Draining,
+            stale_iso.clone(),
+        ),
+        (
+            "UPD-STALE-APPLY",
+            "node-stale-apply",
+            UpdateJobStatus::Applying,
+            stale_iso.clone(),
+        ),
+        (
+            "UPD-STALE-RESTART",
+            "node-stale-restart",
+            UpdateJobStatus::Restarting,
+            stale_iso.clone(),
+        ),
+        (
+            "UPD-STALE-OOB",
+            "node-stale-oob",
+            UpdateJobStatus::Draining,
+            stale_iso,
+        ),
+    ] {
+        repo.create_update_job(&UpdateJob {
+            job_id: job_id.into(),
+            role: UpdateRole::Agent,
+            target_id: target_id.into(),
+            from_version: "0.2.0-rc.46".into(),
+            to_version: "0.2.0-rc.49".into(),
+            platform: "linux-x86_64".into(),
+            hosting_mode: HostingMode::Systemd,
+            status,
+            package_sha256: "abc".into(),
+            backup_path: None,
+            restore_admin_status: Some("ONLINE".into()),
+            error_detail: None,
+            started_at,
+            finished_at: None,
+        })
+        .await
+        .unwrap();
+    }
+
+    assert!(
+        !repo
+            .reconcile_restarted_agent_job_with_grace("node-fresh", "0.2.0-rc.46", 180)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        repo.get_update_job("UPD-FRESH").await.unwrap().status,
+        UpdateJobStatus::Draining
+    );
+
+    assert!(
+        repo.reconcile_restarted_agent_job_with_grace("node-stale-drain", "0.2.0-rc.46", 180)
+            .await
+            .unwrap()
+    );
+    let j_drain = repo.get_update_job("UPD-STALE-DRAIN").await.unwrap();
+    assert_eq!(j_drain.status, UpdateJobStatus::Failed);
+    assert!(j_drain.finished_at.is_some());
+    assert_eq!(
+        repo.get_node("node-stale-drain")
+            .await
+            .unwrap()
+            .node
+            .admin_status,
+        NodeAdminStatus::Online
+    );
+
+    assert!(
+        repo.reconcile_restarted_agent_job_with_grace("node-stale-apply", "0.2.0-rc.46", 180)
+            .await
+            .unwrap()
+    );
+    let j_apply = repo.get_update_job("UPD-STALE-APPLY").await.unwrap();
+    assert_eq!(j_apply.status, UpdateJobStatus::Failed);
+    assert!(j_apply.finished_at.is_some());
+    assert_eq!(
+        repo.get_node("node-stale-apply")
+            .await
+            .unwrap()
+            .node
+            .admin_status,
+        NodeAdminStatus::Online
+    );
+
+    assert!(
+        repo.reconcile_restarted_agent_job_with_grace("node-stale-restart", "0.2.0-rc.46", 180)
+            .await
+            .unwrap()
+    );
+    let j_restart = repo.get_update_job("UPD-STALE-RESTART").await.unwrap();
+    assert_eq!(j_restart.status, UpdateJobStatus::RolledBack);
+    assert!(j_restart.finished_at.is_some());
+    assert_eq!(
+        repo.get_node("node-stale-restart")
+            .await
+            .unwrap()
+            .node
+            .admin_status,
+        NodeAdminStatus::Online
+    );
+
+    // Out-of-band manual upgrade to a third version (neither from_version nor to_version)
+    // must also clear a stale Draining job once past grace.
+    assert!(
+        repo.reconcile_restarted_agent_job_with_grace("node-stale-oob", "0.2.0-rc.50", 180)
+            .await
+            .unwrap()
+    );
+    let j_oob = repo.get_update_job("UPD-STALE-OOB").await.unwrap();
+    assert_eq!(j_oob.status, UpdateJobStatus::Failed);
+    assert!(j_oob.finished_at.is_some());
+    assert_eq!(
+        repo.get_node("node-stale-oob")
+            .await
+            .unwrap()
+            .node
+            .admin_status,
+        NodeAdminStatus::Online
+    );
+}

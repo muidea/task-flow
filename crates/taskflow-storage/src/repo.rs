@@ -6183,6 +6183,55 @@ impl TaskFlowRepo {
             .map_err(db_err)?;
             updated += 1;
         }
+
+        // Clean up orphaned in-flight agent draining/applying jobs from the previous Control process:
+        // their synchronous HTTP upgrade RPC died with the old Control process, whereas RESTARTING
+        // agents may still finish booting into `to_version` and settle via heartbeat reconciliation.
+        let mut tx = self.begin_write().await?;
+        let orphan_agent_rows: Vec<UpdateJobRow> = sqlx::query_as(
+            r#"
+            SELECT job_id, role, target_id, from_version, to_version, platform, hosting_mode,
+                   status, package_sha256, backup_path, restore_admin_status, error_detail,
+                   started_at, finished_at
+            FROM update_jobs
+            WHERE role = 'AGENT'
+              AND status IN ('DRAINING', 'APPLYING')
+            "#,
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        for row in orphan_agent_rows {
+            let job = row.into_model()?;
+            let res = sqlx::query(
+                "UPDATE update_jobs SET status = 'FAILED', error_detail = COALESCE(error_detail, 'control restarted while agent upgrade was in draining/applying phase; marked failed and restored node status'), finished_at = ? WHERE job_id = ? AND status IN ('DRAINING', 'APPLYING')",
+            )
+            .bind(&now)
+            .bind(&job.job_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if res.rows_affected() == 0 {
+                continue;
+            }
+
+            let restore = job
+                .restore_admin_status
+                .as_deref()
+                .and_then(NodeAdminStatus::parse)
+                .unwrap_or(NodeAdminStatus::Online);
+            sqlx::query(
+                "UPDATE worker_nodes SET admin_status = ? WHERE node_id = ? AND admin_status = 'DRAINING'",
+            )
+            .bind(restore.as_str())
+            .bind(&job.target_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            updated += 1;
+        }
+        tx.commit().await.map_err(db_err)?;
         Ok(updated)
     }
 
@@ -6214,36 +6263,49 @@ impl TaskFlowRepo {
             return Ok(false);
         }
 
+        let past_grace = DateTime::parse_from_rfc3339(&job.started_at)
+            .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_seconds() >= rollback_grace_secs)
+            .unwrap_or(false);
+
         let (new_status, detail): (UpdateJobStatus, Option<String>) = if job.to_version
             == reported_agent_version
         {
             (UpdateJobStatus::Succeeded, None)
-        } else if job.from_version == reported_agent_version
-            && job.status == UpdateJobStatus::Restarting
-        {
-            let expired = DateTime::parse_from_rfc3339(&job.started_at)
-                .map(|dt| {
-                    (Utc::now() - dt.with_timezone(&Utc)).num_seconds() >= rollback_grace_secs
-                })
-                .unwrap_or(false);
-            if !expired {
+        } else if matches!(
+            job.status,
+            UpdateJobStatus::Draining | UpdateJobStatus::Applying
+        ) {
+            if !past_grace {
                 return Ok(false);
             }
             (
-                    UpdateJobStatus::RolledBack,
-                    Some(
-                        "agent continued reporting previous version past restart window; marked rolled back"
-                            .to_string(),
-                    ),
-                )
+                UpdateJobStatus::Failed,
+                Some(format!(
+                    "agent upgrade stayed in {:?} past grace window while node reported version {}; marked failed and restored node status",
+                    job.status, reported_agent_version
+                )),
+            )
+        } else if job.status == UpdateJobStatus::Restarting
+            && (job.from_version == reported_agent_version || job.from_version == "unknown")
+        {
+            if !past_grace {
+                return Ok(false);
+            }
+            (
+                UpdateJobStatus::RolledBack,
+                Some(
+                    "agent continued reporting previous version past restart window; marked rolled back"
+                        .to_string(),
+                ),
+            )
         } else {
             return Ok(false);
         };
 
         let now = now_utc_str();
         let mut tx = self.begin_write().await?;
-        sqlx::query(
-            "UPDATE update_jobs SET status = ?, error_detail = COALESCE(?, error_detail), finished_at = ? WHERE job_id = ?",
+        let res = sqlx::query(
+            "UPDATE update_jobs SET status = ?, error_detail = COALESCE(?, error_detail), finished_at = ? WHERE job_id = ? AND finished_at IS NULL",
         )
         .bind(new_status.as_str())
         .bind(detail.as_deref())
@@ -6252,18 +6314,23 @@ impl TaskFlowRepo {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Ok(false);
+        }
 
         let restore = job
             .restore_admin_status
             .as_deref()
             .and_then(NodeAdminStatus::parse)
             .unwrap_or(NodeAdminStatus::Online);
-        sqlx::query("UPDATE worker_nodes SET admin_status = ? WHERE node_id = ?")
-            .bind(restore.as_str())
-            .bind(node_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+        sqlx::query(
+            "UPDATE worker_nodes SET admin_status = ? WHERE node_id = ? AND admin_status = 'DRAINING'",
+        )
+        .bind(restore.as_str())
+        .bind(node_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
         Ok(true)
     }
