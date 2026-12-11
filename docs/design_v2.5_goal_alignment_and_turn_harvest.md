@@ -2,7 +2,7 @@
 
 > **版本基线**：`v0.2.0-rc.49`（`master` @ `a413143`，仓库文档同步至 `de0250f`）  
 > **文档性质**：专项增量详细设计与交互规格说明书（数据仓归档路径：`docs/design_v2.5_goal_alignment_and_turn_harvest.md`；工作区契约锚点：`artifacts/product_spec_and_ui_invariants.md`）  
-> **文档状态**：设计待评审（已合入 T0–T3 上下文分级与评审修订，确认后进入 v2.5 代码开发）
+> **文档状态**：已随 `v0.2.0-rc.50` 完成代码实现、两轮评审（P0+P1+P2）收口与全量验证
 
 ---
 
