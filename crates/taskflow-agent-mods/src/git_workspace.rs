@@ -401,6 +401,17 @@ pub(crate) fn is_transient_fs_sharing_error(err: &std::io::Error) -> bool {
         || matches!(err.raw_os_error(), Some(32) | Some(5))
 }
 
+pub(crate) fn is_transient_git_stage_or_commit_race(err: &TaskFlowError) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("index.lock")
+        || msg.contains("permission denied")
+        || msg.contains("sharing violation")
+        || msg.contains("being used by another process")
+        || msg.contains("resource temporarily unavailable")
+        || (msg.contains("no such file or directory")
+            && (msg.contains("unable to index file") || msg.contains(".tmp")))
+}
+
 pub(crate) async fn atomic_write_bytes(final_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     if let Some(parent) = final_path.parent()
@@ -3994,9 +4005,44 @@ impl GitWorkspaceService {
             )
             .await?;
             let refspec = format!("HEAD:refs/heads/{branch}");
-            let _ = self
+            let push_res = self
                 .run_git(&dir, &auth, &["push", "origin", &refspec])
                 .await;
+            if let Err(push_err) = push_res {
+                let can_adopt_concurrent_remote = req
+                    .checkout_sha
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+                    && req
+                        .expected_context_digest
+                        .as_deref()
+                        .is_none_or(|s| s.trim().is_empty())
+                    && req.expected_context_revision.unwrap_or(0) == 0;
+                if can_adopt_concurrent_remote {
+                    let fetch_refspec =
+                        format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+                    let remote_ref = format!("origin/{branch}");
+                    if self
+                        .run_git(&dir, &auth, &["fetch", "origin", &fetch_refspec])
+                        .await
+                        .is_ok()
+                        && self
+                            .run_git(&dir, &[], &["rev-parse", "--verify", &remote_ref])
+                            .await
+                            .is_ok()
+                    {
+                        tracing::info!(
+                            workspace_id = %req.workspace_id,
+                            branch = %branch,
+                            error = %push_err,
+                            "initial rev-0 push raced concurrent remote commit; adopting remote branch state"
+                        );
+                        self.run_git(&dir, &[], &["reset", "--hard", &remote_ref])
+                            .await?;
+                        Self::ensure_workspace_layout(&dir).await?;
+                    }
+                }
+            }
         }
 
         let checked_out_sha = self.run_git(&dir, &[], &["rev-parse", "HEAD"]).await?;
@@ -4216,7 +4262,26 @@ impl GitWorkspaceService {
         // .gitignore was edited; do not pass `:?` pathspecs matching ignored
         // paths or `git add` fails with "ignored by one of your .gitignore files".
         Self::ensure_git_info_exclude(dir).await;
-        self.run_git(dir, &[], &["add", "-A"]).await?;
+        const RACE_BACKOFFS_MS: [u64; 2] = [50, 150];
+        for attempt in 0..=RACE_BACKOFFS_MS.len() {
+            match self.run_git(dir, &[], &["add", "-A"]).await {
+                Ok(_) => break,
+                Err(err) if is_transient_git_stage_or_commit_race(&err) => {
+                    if let Some(&backoff_ms) = RACE_BACKOFFS_MS.get(attempt) {
+                        tracing::warn!(
+                            dir = %dir.display(),
+                            attempt = attempt + 1,
+                            error = %err,
+                            "retrying git add -A after transient filesystem race"
+                        );
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
         let _ = self
             .run_git(
                 dir,
@@ -4236,19 +4301,36 @@ impl GitWorkspaceService {
                 ],
             )
             .await;
-        let dirty = self
-            .run_git(dir, &[], &["--no-optional-locks", "status", "--porcelain"])
-            .await?;
-        let merge_in_progress = self
-            .run_git(dir, &[], &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
-            .await
-            .is_ok();
-        if !dirty.trim().is_empty() || merge_in_progress {
-            self.run_git(dir, &[], &["commit", "-m", msg]).await?;
-            Ok(true)
-        } else {
-            Ok(false)
+        for attempt in 0..=RACE_BACKOFFS_MS.len() {
+            let dirty = self
+                .run_git(dir, &[], &["--no-optional-locks", "status", "--porcelain"])
+                .await?;
+            let merge_in_progress = self
+                .run_git(dir, &[], &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+                .await
+                .is_ok();
+            if dirty.trim().is_empty() && !merge_in_progress {
+                return Ok(attempt > 0);
+            }
+            match self.run_git(dir, &[], &["commit", "-m", msg]).await {
+                Ok(_) => return Ok(true),
+                Err(err) if is_transient_git_stage_or_commit_race(&err) => {
+                    if let Some(&backoff_ms) = RACE_BACKOFFS_MS.get(attempt) {
+                        tracing::warn!(
+                            dir = %dir.display(),
+                            attempt = attempt + 1,
+                            error = %err,
+                            "retrying git commit after transient filesystem race"
+                        );
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            }
         }
+        unreachable!("loop returns on Ok or Err")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4489,7 +4571,17 @@ impl GitWorkspaceService {
                         .await?;
 
                     if let Err(merge_err) = self
-                        .run_git(&dir, &[], &["merge", "--no-commit", "--no-ff", &remote_ref])
+                        .run_git(
+                            &dir,
+                            &[],
+                            &[
+                                "merge",
+                                "--no-commit",
+                                "--no-ff",
+                                "--allow-unrelated-histories",
+                                &remote_ref,
+                            ],
+                        )
                         .await
                     {
                         let unmerged_raw = self
@@ -4505,7 +4597,7 @@ impl GitWorkspaceService {
                         let mut resolved = !unmerged.is_empty();
                         if resolved {
                             for p in unmerged {
-                                if p.starts_with(".taskflow/") {
+                                if p.starts_with(".taskflow/") || p == ".gitignore" {
                                     // Internal metadata (e.g. context.json) is recomputed below; prefer local
                                     // or remote cleanly without creating conflict sidecars.
                                     let exists_local = self
@@ -4634,6 +4726,7 @@ impl GitWorkspaceService {
                         }
                     }
                     let post_merge_res: TaskFlowResult<(SanitizeStats, String, String)> = async {
+                        Self::ensure_workspace_layout(&dir).await?;
                         let merged_stats = WorkspaceSanitizer::enforce(&dir, retention_policy)?;
                         ctx_file.context_revision = ctx_file.context_revision.max(remote_rev + 1);
                         ctx_file.retained_files_hashes = merged_stats.retained_files_hashes.clone();
@@ -5867,48 +5960,63 @@ impl GitWorkspaceService {
             self.run_git(&dir, &[], &["reset", "--hard", &req.target_commit_sha])
                 .await?;
         } else {
-            // Control `.taskflow/context.json` is authoritative on file sync if it was only locally touched.
-            if dirty_paths.contains(".taskflow/context.json") {
-                let _ = self
-                    .run_git(&dir, &[], &["checkout", "--", ".taskflow/context.json"])
-                    .await;
-            }
-            if self
-                .run_git(&dir, &[], &["merge", "--ff-only", &req.target_commit_sha])
-                .await
-                .is_err()
-            {
-                let remaining_dirty: HashSet<String> = self
-                    .run_git_raw(
-                        &dir,
-                        &[],
-                        &[
-                            "--no-optional-locks",
-                            "status",
-                            "--porcelain",
-                            "-uall",
-                            "-z",
-                        ],
-                    )
-                    .await
-                    .map(|r| Self::parse_porcelain_dirty_paths(&r))
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|p| !is_internal_taskflow_runtime_path(p))
-                    .collect();
-                if !remaining_dirty.is_empty() {
-                    return Err(TaskFlowError::Conflict(format!(
-                        "node workspace '{}' has local uncommitted changes blocking sync",
-                        safe_ws_id
-                    )));
-                }
-                // No local dirty files, e.g. branch head reset after offline mutation; move cleanly to target commit.
-                self.run_git(
+            let already_contains_target = self
+                .run_git(
                     &dir,
                     &[],
-                    &["checkout", "-B", &branch, &req.target_commit_sha],
+                    &[
+                        "merge-base",
+                        "--is-ancestor",
+                        &req.target_commit_sha,
+                        "HEAD",
+                    ],
                 )
-                .await?;
+                .await
+                .is_ok();
+            if !already_contains_target {
+                // Control `.taskflow/context.json` is authoritative on file sync if it was only locally touched.
+                if dirty_paths.contains(".taskflow/context.json") {
+                    let _ = self
+                        .run_git(&dir, &[], &["checkout", "--", ".taskflow/context.json"])
+                        .await;
+                }
+                if self
+                    .run_git(&dir, &[], &["merge", "--ff-only", &req.target_commit_sha])
+                    .await
+                    .is_err()
+                {
+                    let remaining_dirty: HashSet<String> = self
+                        .run_git_raw(
+                            &dir,
+                            &[],
+                            &[
+                                "--no-optional-locks",
+                                "status",
+                                "--porcelain",
+                                "-uall",
+                                "-z",
+                            ],
+                        )
+                        .await
+                        .map(|r| Self::parse_porcelain_dirty_paths(&r))
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|p| !is_internal_taskflow_runtime_path(p))
+                        .collect();
+                    if !remaining_dirty.is_empty() {
+                        return Err(TaskFlowError::Conflict(format!(
+                            "node workspace '{}' has local uncommitted changes blocking sync",
+                            safe_ws_id
+                        )));
+                    }
+                    // No local dirty files, e.g. branch head reset after offline mutation; move cleanly to target commit.
+                    self.run_git(
+                        &dir,
+                        &[],
+                        &["checkout", "-B", &branch, &req.target_commit_sha],
+                    )
+                    .await?;
+                }
             }
         }
 
@@ -8164,5 +8272,295 @@ mod tests {
             .unwrap();
         let committed: WorkspaceContextFile = serde_json::from_str(&committed_raw).unwrap();
         assert_eq!(committed.context_revision, 7);
+    }
+
+    #[tokio::test]
+    async fn checkpoint_push_reconciles_unrelated_root_histories_without_gitignore_sidecar() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("remote.git");
+        let remote_seed = tmp.path().join("remote-seed");
+        let ws_root = tmp.path().join("wsroot");
+        let ws_dir = ws_root.join("WS-UNREL");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&remote_seed).unwrap();
+        std::fs::create_dir_all(&ws_dir).unwrap();
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: ws_root.to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        svc.run_git(&bare, &[], &["init", "--bare"]).await.unwrap();
+
+        // Remote branch holds an orphan root commit with its own `.gitignore` + `subsessions/SUB-1/BRIEF.md`.
+        std::fs::create_dir_all(remote_seed.join(".taskflow")).unwrap();
+        std::fs::create_dir_all(remote_seed.join("subsessions/SUB-1")).unwrap();
+        std::fs::write(remote_seed.join(".gitignore"), "tmp/\n").unwrap();
+        std::fs::write(
+            remote_seed.join("subsessions/SUB-1/BRIEF.md"),
+            "# Remote Brief\n",
+        )
+        .unwrap();
+        std::fs::write(
+            remote_seed.join(".taskflow/context.json"),
+            serde_json::to_vec_pretty(&WorkspaceContextFile {
+                schema_version: "2.0".into(),
+                workspace_id: "WS-UNREL".into(),
+                epoch: 1,
+                context_revision: 1,
+                common_goal: "unrel test".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                shared_facts: json!({}),
+                completed_task_refs: BTreeMap::new(),
+                active_execution: None,
+                retained_files_hashes: BTreeMap::new(),
+                process_data_anchor: None,
+                updated_at: "2026-12-11T00:00:00Z".into(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        svc.run_git(&remote_seed, &[], &["init"]).await.unwrap();
+        svc.configure_git_repo_identity(&remote_seed).await.unwrap();
+        svc.run_git(&remote_seed, &[], &["add", "-A"])
+            .await
+            .unwrap();
+        svc.run_git(&remote_seed, &[], &["commit", "-m", "orphan remote brief"])
+            .await
+            .unwrap();
+        svc.run_git(
+            &remote_seed,
+            &[],
+            &[
+                "push",
+                &bare.to_string_lossy(),
+                "HEAD:refs/heads/ws/WS-UNREL/epoch-1",
+            ],
+        )
+        .await
+        .unwrap();
+
+        // Local workspace starts from an unrelated root commit with local `.gitignore` and session meta.
+        svc.run_git(&ws_dir, &[], &["init"]).await.unwrap();
+        svc.configure_git_repo_identity(&ws_dir).await.unwrap();
+        GitWorkspaceService::ensure_workspace_layout(&ws_dir)
+            .await
+            .unwrap();
+        std::fs::create_dir_all(ws_dir.join(".taskflow/sessions")).unwrap();
+        std::fs::write(
+            ws_dir.join(".taskflow/sessions/main.meta.json"),
+            r#"{"session_key":"main"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws_dir.join(".taskflow/context.json"),
+            serde_json::to_vec_pretty(&WorkspaceContextFile {
+                schema_version: "2.0".into(),
+                workspace_id: "WS-UNREL".into(),
+                epoch: 1,
+                context_revision: 0,
+                common_goal: "unrel test".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                shared_facts: json!({}),
+                completed_task_refs: BTreeMap::new(),
+                active_execution: None,
+                retained_files_hashes: BTreeMap::new(),
+                process_data_anchor: None,
+                updated_at: "2026-12-11T00:00:00Z".into(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        svc.run_git(&ws_dir, &[], &["add", "-A"]).await.unwrap();
+        svc.run_git(&ws_dir, &[], &["commit", "-m", "local init root"])
+            .await
+            .unwrap();
+        svc.run_git(&ws_dir, &[], &["branch", "-M", "ws/WS-UNREL/epoch-1"])
+            .await
+            .unwrap();
+        svc.run_git(
+            &ws_dir,
+            &[],
+            &["remote", "add", "origin", &bare.to_string_lossy()],
+        )
+        .await
+        .unwrap();
+
+        let out = svc
+            .checkpoint_push_with_anchor(
+                "WS-UNREL",
+                &ws_dir,
+                1,
+                1,
+                "unrel test",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                None,
+                None,
+                None,
+                None,
+                CommitReason::IdleSuspend,
+                &bare.to_string_lossy(),
+                None,
+            )
+            .await
+            .expect("checkpoint_push_with_anchor must merge unrelated root histories cleanly");
+        assert!(out.context_file.context_revision >= 2);
+        assert!(ws_dir.join("subsessions/SUB-1/BRIEF.md").exists());
+        assert!(ws_dir.join(".taskflow/sessions/main.meta.json").exists());
+        svc.run_git(
+            &bare,
+            &[],
+            &[
+                "cat-file",
+                "-e",
+                "ws/WS-UNREL/epoch-1:subsessions/SUB-1/BRIEF.md",
+            ],
+        )
+        .await
+        .expect("remote branch HEAD must preserve subsessions brief");
+        svc.run_git(
+            &bare,
+            &[],
+            &[
+                "cat-file",
+                "-e",
+                "ws/WS-UNREL/epoch-1:.taskflow/sessions/main.meta.json",
+            ],
+        )
+        .await
+        .expect("remote branch HEAD must preserve local session meta");
+        let conflicts_dir = ws_dir.join("artifacts/conflicts");
+        if conflicts_dir.exists() {
+            let has_gitignore_sidecar = std::fs::read_dir(&conflicts_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .any(|e| e.file_name().to_string_lossy().contains(".gitignore"));
+            assert!(
+                !has_gitignore_sidecar,
+                "unexpected .gitignore conflict sidecar under artifacts/conflicts"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_git_stage_race_classifier_and_activate_adopts_concurrent_remote_root() {
+        assert!(is_transient_git_stage_or_commit_race(
+            &TaskFlowError::GitSyncFailed(
+                "error: open(\".taskflow/sessions/main.meta.json.tmp\"): No such file or directory\nerror: unable to index file '.taskflow/sessions/main.meta.json.tmp'".into()
+            )
+        ));
+        assert!(is_transient_git_stage_or_commit_race(
+            &TaskFlowError::GitSyncFailed(
+                "fatal: Unable to create '/ws/.git/index.lock': File exists.".into()
+            )
+        ));
+        assert!(is_transient_git_stage_or_commit_race(
+            &TaskFlowError::GitSyncFailed("Permission denied".into())
+        ));
+        assert!(!is_transient_git_stage_or_commit_race(
+            &TaskFlowError::GitSyncFailed("fatal: authentication failed".into())
+        ));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("bare.git");
+        let seed = tmp.path().join("seed");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(seed.join(".taskflow")).unwrap();
+        std::fs::create_dir_all(seed.join("subsessions/SUB-1")).unwrap();
+
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().join("agent-root").to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        svc.run_git(&bare, &[], &["init", "--bare"]).await.unwrap();
+
+        let remote_ctx = WorkspaceContextFile {
+            schema_version: "2.0".into(),
+            workspace_id: "WS-ADOPT".into(),
+            epoch: 1,
+            context_revision: 1,
+            common_goal: "adopt concurrent remote root".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            shared_facts: json!({}),
+            completed_task_refs: BTreeMap::new(),
+            active_execution: None,
+            retained_files_hashes: BTreeMap::new(),
+            process_data_anchor: None,
+            updated_at: "2026-12-11T00:00:00Z".into(),
+        };
+        std::fs::write(
+            seed.join(".taskflow/context.json"),
+            serde_json::to_vec_pretty(&remote_ctx).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            seed.join("subsessions/SUB-1/BRIEF.md"),
+            "# Concurrent Brief\n",
+        )
+        .unwrap();
+
+        svc.run_git(&seed, &[], &["init"]).await.unwrap();
+        svc.configure_git_repo_identity(&seed).await.unwrap();
+        svc.run_git(&seed, &[], &["add", "-A"]).await.unwrap();
+        svc.run_git(&seed, &[], &["commit", "-m", "concurrent control rev 1"])
+            .await
+            .unwrap();
+        let remote_sha = svc.read_head_sha(&seed).await.unwrap();
+        svc.run_git(
+            &seed,
+            &[],
+            &[
+                "push",
+                &bare.to_string_lossy(),
+                "HEAD:refs/heads/ws/WS-ADOPT/epoch-1",
+            ],
+        )
+        .await
+        .unwrap();
+
+        let req = ActivateWorkspaceRequest {
+            workspace_id: "WS-ADOPT".into(),
+            new_epoch: 1,
+            instance_token: "tok-adopt-1".into(),
+            checkout_sha: None,
+            expected_context_revision: None,
+            expected_context_digest: None,
+            source_branch: None,
+            mode: MigrationMode::ColdTakeover,
+            runtime_spec: taskflow_proto::WorkspaceRuntimeSpec {
+                name: "Adopt WS".into(),
+                work_dir: None,
+                common_goal: "adopt concurrent remote root".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_repo_url: bare.to_string_lossy().to_string(),
+                git_base_ref: "main".into(),
+                disk_quota_mb: 256,
+                default_input_timeout: Default::default(),
+                allow_auto_plan_mutation: false,
+                active_task: None,
+                active_item: None,
+                completed_task_refs: Default::default(),
+                process_data_store: None,
+                expected_data_branch: None,
+                expected_data_sha: None,
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                orchestrator_api_url: None,
+                orchestrator_token: None,
+            },
+            scoped_git_token: None,
+            resolved_resources: None,
+            initial_runtime_seq: 0,
+        };
+
+        let out = svc.activate_workspace(&req).await.expect(
+            "activate_workspace must adopt concurrent remote commit when rev-0 push conflicts",
+        );
+        assert_eq!(out.checked_out_sha, remote_sha);
+        assert_eq!(out.context_file.context_revision, 1);
+        assert!(
+            out.workspace_dir
+                .join("subsessions/SUB-1/BRIEF.md")
+                .exists()
+        );
     }
 }

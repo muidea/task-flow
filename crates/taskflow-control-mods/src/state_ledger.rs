@@ -479,7 +479,12 @@ impl SerialHandler for StateLedgerHandler {
                     .await;
                 if updated.is_err() {
                     let _ = gl
-                        .rollback_branch_ref(&ws.workspace_id, &out.git_branch, prev_oid.as_deref())
+                        .rollback_branch_ref_if_matches(
+                            &ws.workspace_id,
+                            &out.git_branch,
+                            &out.commit_sha,
+                            out.parent_commit_sha.as_deref(),
+                        )
                         .await;
                 }
                 reply_result(updated)

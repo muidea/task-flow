@@ -7605,9 +7605,14 @@ async fn e2e_main_managed_controlled_subsession_brief_execute_rework_accept_and_
         }
         assert!(
             tokio::time::Instant::now() < wait_round1,
-            "timed out waiting for subsession round 1 review settlement (sub={:?}, ws={:?})",
+            "timed out waiting for subsession round 1 review settlement (sub={:?}, ws={:?}, ws_err={:?}, items={:?})",
             cur.status,
-            det.workspace.status
+            det.workspace.status,
+            det.workspace.last_error,
+            det.items
+                .iter()
+                .map(|it| (&it.item_id, it.status, &it.last_error))
+                .collect::<Vec<_>>()
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -7680,9 +7685,14 @@ async fn e2e_main_managed_controlled_subsession_brief_execute_rework_accept_and_
         }
         assert!(
             tokio::time::Instant::now() < wait_round2,
-            "timed out waiting for subsession rework settlement (sub={:?}, ws={:?})",
+            "timed out waiting for subsession rework settlement (sub={:?}, ws={:?}, ws_err={:?}, items={:?})",
             cur.status,
-            det.workspace.status
+            det.workspace.status,
+            det.workspace.last_error,
+            det.items
+                .iter()
+                .map(|it| (&it.item_id, it.status, &it.last_error))
+                .collect::<Vec<_>>()
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

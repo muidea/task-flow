@@ -38,6 +38,29 @@ use uuid::Uuid;
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 const MAX_SCOPED_GIT_TOKENS: usize = 4096;
 
+fn is_transient_fs_sharing_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(32) | Some(5))
+}
+
+fn atomic_rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    const BACKOFFS_MS: [u64; 4] = [10, 25, 50, 100];
+    let mut attempt = 0usize;
+    loop {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(err) if is_transient_fs_sharing_error(&err) && attempt < BACKOFFS_MS.len() => {
+                std::thread::sleep(std::time::Duration::from_millis(BACKOFFS_MS[attempt]));
+                attempt += 1;
+            }
+            Err(err) => {
+                let _ = fs::remove_file(src);
+                return Err(err);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct BuiltinGitConfig {
     #[serde(default = "default_repos_dir")]
@@ -156,12 +179,19 @@ impl Initiator for BuiltinGitInitiator {
     }
 }
 
+struct ControlCommitBase {
+    effective_parent: Option<String>,
+    files: BTreeMap<String, Vec<u8>>,
+    modes: BTreeMap<String, &'static str>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ControlContextCommitOutput {
     pub git_branch: String,
     pub commit_sha: String,
     pub context_digest_sha256: String,
     pub context_revision: i64,
+    pub parent_commit_sha: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1227,12 +1257,11 @@ impl BuiltinGitService {
         let repo = self.repo_path(clean_ws)?;
         Self::init_bare_repo_on_disk(&repo)?;
 
-        let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-        let mut modes: BTreeMap<String, &'static str> = BTreeMap::new();
-        if let Some(parent_oid) = parent_commit_oid.map(str::trim).filter(|s| !s.is_empty()) {
-            let tree_oid = Self::commit_tree_oid(&repo, parent_oid)?;
-            Self::collect_tree_blobs(&repo, &tree_oid, "", &mut files, &mut modes)?;
-        }
+        let ControlCommitBase {
+            effective_parent,
+            mut files,
+            mut modes,
+        } = Self::resolve_control_commit_parent_and_tree(&repo, clean_branch, parent_commit_oid)?;
 
         for del_path in validated_deletes {
             if files.remove(&del_path).is_none() {
@@ -1250,7 +1279,7 @@ impl BuiltinGitService {
             &repo,
             clean_ws,
             clean_branch,
-            parent_commit_oid,
+            effective_parent.as_deref(),
             epoch,
             new_context_revision,
             common_goal,
@@ -1307,12 +1336,11 @@ impl BuiltinGitService {
         let repo = self.repo_path(clean_ws)?;
         Self::init_bare_repo_on_disk(&repo)?;
 
-        let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-        let mut modes: BTreeMap<String, &'static str> = BTreeMap::new();
-        if let Some(parent_oid) = parent_commit_oid.map(str::trim).filter(|s| !s.is_empty()) {
-            let tree_oid = Self::commit_tree_oid(&repo, parent_oid)?;
-            Self::collect_tree_blobs(&repo, &tree_oid, "", &mut files, &mut modes)?;
-        }
+        let ControlCommitBase {
+            effective_parent,
+            mut files,
+            mut modes,
+        } = Self::resolve_control_commit_parent_and_tree(&repo, clean_branch, parent_commit_oid)?;
 
         let mut changed_paths = Vec::new();
         for op in ops {
@@ -1520,7 +1548,7 @@ impl BuiltinGitService {
             &repo,
             clean_ws,
             clean_branch,
-            parent_commit_oid,
+            effective_parent.as_deref(),
             epoch,
             new_context_revision,
             common_goal,
@@ -1530,6 +1558,66 @@ impl BuiltinGitService {
             commit_message,
         )?;
         Ok((out, changed_paths))
+    }
+
+    fn resolve_control_commit_parent_and_tree(
+        repo: &Path,
+        clean_branch: &str,
+        parent_commit_oid: Option<&str>,
+    ) -> TaskFlowResult<ControlCommitBase> {
+        let ref_path = repo.join("refs").join("heads").join(clean_branch);
+        let cur_head = if ref_path.exists() {
+            fs::read_to_string(&ref_path)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let mut files = BTreeMap::new();
+        let mut modes = BTreeMap::new();
+
+        if let Some(expected) = parent_commit_oid.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(ref head_sha) = cur_head
+                && head_sha != expected
+            {
+                return Err(TaskFlowError::Conflict(format!(
+                    "concurrent branch advance on '{clean_branch}' (expected parent {expected}, current ref {head_sha})"
+                )));
+            }
+            let tree_oid = Self::commit_tree_oid(repo, expected)?;
+            Self::collect_tree_blobs(repo, &tree_oid, "", &mut files, &mut modes)?;
+            return Ok(ControlCommitBase {
+                effective_parent: Some(expected.to_string()),
+                files,
+                modes,
+            });
+        }
+
+        if let Some(head_sha) = cur_head {
+            let tree_oid = Self::commit_tree_oid(repo, &head_sha)?;
+            Self::collect_tree_blobs(repo, &tree_oid, "", &mut files, &mut modes)?;
+            let is_rev0_init = files
+                .get(".taskflow/context.json")
+                .and_then(|b| serde_json::from_slice::<WorkspaceContextFile>(b).ok())
+                .is_some_and(|ctx| ctx.context_revision == 0);
+            if is_rev0_init {
+                return Ok(ControlCommitBase {
+                    effective_parent: Some(head_sha),
+                    files,
+                    modes,
+                });
+            }
+            return Err(TaskFlowError::Conflict(format!(
+                "concurrent branch advance on '{clean_branch}' (expected empty branch, current ref {head_sha})"
+            )));
+        }
+
+        Ok(ControlCommitBase {
+            effective_parent: None,
+            files,
+            modes,
+        })
     }
 
     fn validate_target_branch(branch: &str) -> TaskFlowResult<&str> {
@@ -1667,9 +1755,12 @@ impl BuiltinGitService {
             fs::create_dir_all(parent_dir).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
         }
         let tmp_ref = ref_path.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
-        fs::write(&tmp_ref, format!("{commit_sha}\n"))
+        if let Err(e) = fs::write(&tmp_ref, format!("{commit_sha}\n")) {
+            let _ = fs::remove_file(&tmp_ref);
+            return Err(TaskFlowError::Internal(e.to_string()));
+        }
+        atomic_rename_with_retry(&tmp_ref, &ref_path)
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-        fs::rename(&tmp_ref, &ref_path).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
 
         let head_file = repo.join("HEAD");
         if !head_file.exists() || parent_commit_oid.is_none() {
@@ -1681,6 +1772,10 @@ impl BuiltinGitService {
             commit_sha,
             context_digest_sha256,
             context_revision: new_context_revision,
+            parent_commit_sha: parent_commit_oid
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
         })
     }
 
@@ -1749,9 +1844,12 @@ impl BuiltinGitService {
                     .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
             }
             let tmp_ref = ref_path.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
-            fs::write(&tmp_ref, format!("{prev}\n"))
+            if let Err(e) = fs::write(&tmp_ref, format!("{prev}\n")) {
+                let _ = fs::remove_file(&tmp_ref);
+                return Err(TaskFlowError::Internal(e.to_string()));
+            }
+            atomic_rename_with_retry(&tmp_ref, &ref_path)
                 .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-            fs::rename(&tmp_ref, &ref_path).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
         } else if ref_path.exists() {
             fs::remove_file(&ref_path).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
         }
@@ -2106,9 +2204,12 @@ impl BuiltinGitService {
             fs::create_dir_all(parent).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
         }
         let tmp_path = ref_path.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
-        fs::write(&tmp_path, format!("{}\n", cmd.new_oid))
+        if let Err(e) = fs::write(&tmp_path, format!("{}\n", cmd.new_oid)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(TaskFlowError::Internal(e.to_string()));
+        }
+        atomic_rename_with_retry(&tmp_path, &ref_path)
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-        fs::rename(&tmp_path, &ref_path).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
         if cmd.refname.starts_with("refs/heads/") {
             let head_dangling = match Self::resolve_head_ref(repo).ok().flatten() {
                 Some(target) => !repo.join(target).exists(),
@@ -2118,7 +2219,9 @@ impl BuiltinGitService {
                 let head_path = repo.join("HEAD");
                 let tmp_head = head_path.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
                 if fs::write(&tmp_head, format!("ref: {}\n", cmd.refname)).is_ok() {
-                    let _ = fs::rename(&tmp_head, &head_path);
+                    let _ = atomic_rename_with_retry(&tmp_head, &head_path);
+                } else {
+                    let _ = fs::remove_file(&tmp_head);
                 }
             }
         }
@@ -2161,8 +2264,17 @@ impl BuiltinGitService {
             .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
 
         let tmp = path.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
-        fs::write(&tmp, compressed).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-        fs::rename(&tmp, &path).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        if let Err(e) = fs::write(&tmp, compressed) {
+            let _ = fs::remove_file(&tmp);
+            return Err(TaskFlowError::Internal(e.to_string()));
+        }
+        if let Err(err) = atomic_rename_with_retry(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            if path.exists() {
+                return Ok(oid_hex);
+            }
+            return Err(TaskFlowError::Internal(err.to_string()));
+        }
         Ok(oid_hex)
     }
 
@@ -4384,5 +4496,151 @@ mod tests {
         assert_eq!(cursor, bytes.len());
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn mutate_workspace_files_inherits_rev0_init_parent_and_rejects_rev1_advance_when_parent_none()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = BuiltinGitService::new(BuiltinGitConfig {
+            repos_dir: tmp.path().join("repos").to_string_lossy().to_string(),
+            keep_recent_epochs: 1,
+            default_token_ttl_secs: 600,
+            ..Default::default()
+        })
+        .unwrap();
+        svc.ensure_repo("WS-PAR").await.unwrap();
+        let bare = svc.repo_path("WS-PAR").unwrap();
+
+        let seed = tmp.path().join("seed");
+        fs::create_dir_all(seed.join(".taskflow")).unwrap();
+        fs::write(seed.join(".gitignore"), "tmp/\n").unwrap();
+        let init_ctx = WorkspaceContextFile {
+            schema_version: "2.0".to_string(),
+            workspace_id: "WS-PAR".to_string(),
+            epoch: 1,
+            context_revision: 0,
+            common_goal: "goal".to_string(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            shared_facts: serde_json::json!({}),
+            completed_task_refs: BTreeMap::new(),
+            active_execution: None,
+            retained_files_hashes: BTreeMap::new(),
+            process_data_anchor: None,
+            updated_at: "2026-12-11T00:00:00Z".to_string(),
+        };
+        fs::write(
+            seed.join(".taskflow/context.json"),
+            serde_json::to_vec_pretty(&init_ctx).unwrap(),
+        )
+        .unwrap();
+
+        let run = |dir: &Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run(&seed, &["init"]);
+        run(&seed, &["config", "user.name", "TaskFlow Test"]);
+        run(&seed, &["config", "user.email", "test@localhost"]);
+        run(&seed, &["add", "-A"]);
+        run(&seed, &["commit", "-m", "init workspace WS-PAR"]);
+        let init_sha = run(&seed, &["rev-parse", "HEAD"]);
+        run(
+            &seed,
+            &[
+                "push",
+                bare.to_str().unwrap(),
+                "HEAD:refs/heads/ws/WS-PAR/epoch-1",
+            ],
+        );
+
+        let (out, changed) = svc
+            .mutate_workspace_files_extended(
+                "WS-PAR",
+                "ws/WS-PAR/epoch-1",
+                None,
+                1,
+                1,
+                "goal",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                &[WorkspaceFileOp::UpsertBytes {
+                    path: "subsessions/SUB-1/BRIEF.md".into(),
+                    content: b"# Brief\n".to_vec(),
+                }],
+                "brief",
+            )
+            .await
+            .expect("rev-0 init root commit must be inherited when parent_commit_oid is None");
+        assert_eq!(changed, vec!["subsessions/SUB-1/BRIEF.md".to_string()]);
+        assert_eq!(out.parent_commit_sha.as_deref(), Some(init_sha.as_str()));
+        assert_eq!(out.context_revision, 1);
+        let actual_parent = run(&bare, &["rev-parse", "ws/WS-PAR/epoch-1^"]);
+        assert_eq!(actual_parent, init_sha);
+
+        let conflict = svc
+            .mutate_workspace_files_extended(
+                "WS-PAR",
+                "ws/WS-PAR/epoch-1",
+                None,
+                1,
+                2,
+                "goal",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                &[WorkspaceFileOp::UpsertBytes {
+                    path: "subsessions/SUB-2/BRIEF.md".into(),
+                    content: b"# Brief 2\n".to_vec(),
+                }],
+                "brief 2",
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(conflict, TaskFlowError::Conflict(_)),
+            "expected Conflict when branch is already at rev 1 with parent_commit_oid=None, got {conflict:?}"
+        );
+        assert_eq!(
+            run(&bare, &["rev-parse", "ws/WS-PAR/epoch-1"]),
+            out.commit_sha
+        );
+    }
+
+    #[test]
+    fn write_loose_object_is_idempotent_and_atomic_rename_cleans_up_tmp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo.git");
+        std::fs::create_dir_all(repo.join("objects")).unwrap();
+
+        let payload = b"idempotent-loose-object-payload\n";
+        let oid1 = BuiltinGitService::write_loose_object(&repo, GitObjKind::Blob, payload).unwrap();
+        let oid2 = BuiltinGitService::write_loose_object(&repo, GitObjKind::Blob, payload).unwrap();
+        assert_eq!(oid1, oid2);
+
+        let shard_dir = repo.join("objects").join(&oid1[..2]);
+        let entries: Vec<String> = std::fs::read_dir(&shard_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec![oid1[2..].to_string()]);
+
+        let src_tmp = tmp.path().join("orphan.tmp-1");
+        std::fs::write(&src_tmp, b"temp").unwrap();
+        let missing_dst = tmp.path().join("no_such_parent").join("target");
+        let err = super::atomic_rename_with_retry(&src_tmp, &missing_dst).unwrap_err();
+        assert_ne!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(
+            !src_tmp.exists(),
+            "atomic_rename_with_retry must remove temp file after permanent rename error"
+        );
     }
 }

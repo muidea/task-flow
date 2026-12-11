@@ -3341,7 +3341,7 @@ pub(crate) async fn commit_and_maybe_dispatch_workspace_files(
         .map(str::to_string);
     // When callers omit `base_commit_sha` (e.g. draft handover into a unique `drafts/<id>/` dir),
     // retry bounded CAS conflicts caused by a concurrent post-turn Agent checkpoint push/commit.
-    let max_attempts = if expected_base.is_none() { 6 } else { 1 };
+    let max_attempts = if expected_base.is_none() { 10 } else { 1 };
     let mut commit_result = None;
     for attempt in 0..max_attempts {
         let ws = lease.get_workspace(ws_id).await?;
@@ -3407,7 +3407,8 @@ pub(crate) async fn commit_and_maybe_dispatch_workspace_files(
                     error = %msg,
                     "retrying workspace file mutation after concurrent checkpoint ref advance"
                 );
-                tokio::time::sleep(Duration::from_millis(50 * (attempt as u64 + 1))).await;
+                tokio::time::sleep(Duration::from_millis(((attempt as u64 + 1) * 50).min(300)))
+                    .await;
                 continue;
             }
             Err(err) => return Err(err.into()),
@@ -3436,7 +3437,7 @@ pub(crate) async fn commit_and_maybe_dispatch_workspace_files(
                         &ws.workspace_id,
                         &out.git_branch,
                         &out.commit_sha,
-                        prev_oid.as_deref(),
+                        out.parent_commit_sha.as_deref(),
                     )
                     .await;
                 if matches!(db_err, TaskFlowError::Conflict(_)) && attempt + 1 < max_attempts {
@@ -3446,7 +3447,8 @@ pub(crate) async fn commit_and_maybe_dispatch_workspace_files(
                         error = %db_err,
                         "retrying workspace file commit after concurrent state commit"
                     );
-                    tokio::time::sleep(Duration::from_millis(50 * (attempt as u64 + 1))).await;
+                    tokio::time::sleep(Duration::from_millis(((attempt as u64 + 1) * 50).min(300)))
+                        .await;
                     continue;
                 }
                 return Err(db_err.into());
@@ -6329,8 +6331,7 @@ async fn get_recovery_context(
                 .ok()
                 .and_then(|items| {
                     items.into_iter().find(|it| {
-                        it.driver_mode == taskflow_proto::ExecutionDriverMode::AcpAgent
-                            && it.status == TaskItemStatus::SessionIdle
+                        it.is_multiturn_acp() && it.status == TaskItemStatus::SessionIdle
                     })
                 })
         } else {

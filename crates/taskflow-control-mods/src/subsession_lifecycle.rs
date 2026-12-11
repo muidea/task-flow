@@ -386,49 +386,92 @@ pub(crate) async fn destroy_ephemeral_draft_subsession(
     }
 
     if need_offline_git_purge
-        && let GitRepoSource::BuiltinManaged { ref base_ref } = ws.git_source
         && let Some(gh) = git_handle
-        && let Some(ref head_sha) = ws.head_commit_sha
         && let Ok(gl) = gh.acquire()
     {
         let meta_rel = format!(".taskflow/sessions/{clean_sk}.meta.json");
         let jsonl_rel = format!(".taskflow/sessions/{clean_sk}.jsonl");
-        let has_meta = gl
-            .read_file_at_commit(&ws.workspace_id, head_sha, &meta_rel)
-            .await?
-            .is_some();
-        let has_jsonl = gl
-            .read_file_at_commit(&ws.workspace_id, head_sha, &jsonl_rel)
-            .await?
-            .is_some();
-        if has_meta || has_jsonl {
+        const MAX_PURGE_ATTEMPTS: u64 = 8;
+        for attempt in 0..MAX_PURGE_ATTEMPTS {
+            let ws_cur = lease.get_workspace(&ws.workspace_id).await?;
+            let GitRepoSource::BuiltinManaged { ref base_ref } = ws_cur.git_source else {
+                break;
+            };
+            if ws_cur.status == WorkspaceStatus::Migrating {
+                return Err(TaskFlowError::Conflict(format!(
+                    "workspace '{}' is currently migrating; cannot purge ephemeral session",
+                    ws_cur.workspace_id
+                )));
+            }
+            let Some(ref head_sha) = ws_cur.head_commit_sha else {
+                break;
+            };
+            let has_meta = gl
+                .read_file_at_commit(&ws_cur.workspace_id, head_sha, &meta_rel)
+                .await?
+                .is_some();
+            let has_jsonl = gl
+                .read_file_at_commit(&ws_cur.workspace_id, head_sha, &jsonl_rel)
+                .await?
+                .is_some();
+            if !has_meta && !has_jsonl {
+                break;
+            }
             let target_branch = lease
-                .list_workspace_states(&ws.workspace_id)
+                .list_workspace_states(&ws_cur.workspace_id)
                 .await
                 .ok()
                 .and_then(|states| states.into_iter().next())
                 .map(|s| s.git_branch)
                 .filter(|b| !b.is_empty())
-                .unwrap_or_else(|| base_ref.clone());
-            let (out, _changed) = gl
+                .unwrap_or_else(|| {
+                    if ws_cur.current_epoch > 0 {
+                        format!("ws/{}/epoch-{}", ws_cur.workspace_id, ws_cur.current_epoch)
+                    } else {
+                        base_ref.clone()
+                    }
+                });
+            let (out, changed_paths) = match gl
                 .mutate_workspace_files_extended(
-                    &ws.workspace_id,
+                    &ws_cur.workspace_id,
                     &target_branch,
                     Some(head_sha.as_str()),
-                    ws.current_epoch,
-                    ws.context_revision + 1,
-                    &ws.common_goal,
-                    &ws.retention_policy,
+                    ws_cur.current_epoch,
+                    ws_cur.context_revision + 1,
+                    &ws_cur.common_goal,
+                    &ws_cur.retention_policy,
                     &[WorkspaceFileOp::PurgeEphemeralSession {
                         session_key: clean_sk.clone(),
                     }],
                     &format!("chore(taskflow): purge ephemeral sub-session {clean_sk}"),
                 )
-                .await?;
-            if let Err(err) = lease
+                .await
+            {
+                Ok(v) => v,
+                Err(TaskFlowError::Conflict(_)) if attempt + 1 < MAX_PURGE_ATTEMPTS => {
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        ((attempt + 1) * 50).min(300),
+                    ))
+                    .await;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            if changed_paths.is_empty() {
+                let _ = gl
+                    .rollback_branch_ref_if_matches(
+                        &ws_cur.workspace_id,
+                        &out.git_branch,
+                        &out.commit_sha,
+                        out.parent_commit_sha.as_deref(),
+                    )
+                    .await;
+                break;
+            }
+            match lease
                 .record_workspace_file_commit(
-                    &ws.workspace_id,
-                    ws.current_epoch,
+                    &ws_cur.workspace_id,
+                    ws_cur.current_epoch,
                     Some(head_sha.as_str()),
                     out.context_revision,
                     &out.git_branch,
@@ -438,15 +481,26 @@ pub(crate) async fn destroy_ephemeral_draft_subsession(
                 )
                 .await
             {
-                let _ = gl
-                    .rollback_branch_ref_if_matches(
-                        &ws.workspace_id,
-                        &out.git_branch,
-                        &out.commit_sha,
-                        Some(head_sha.as_str()),
-                    )
-                    .await;
-                return Err(err);
+                Ok(_) => break,
+                Err(err) => {
+                    let _ = gl
+                        .rollback_branch_ref_if_matches(
+                            &ws_cur.workspace_id,
+                            &out.git_branch,
+                            &out.commit_sha,
+                            out.parent_commit_sha.as_deref(),
+                        )
+                        .await;
+                    if matches!(err, TaskFlowError::Conflict(_)) && attempt + 1 < MAX_PURGE_ATTEMPTS
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            ((attempt + 1) * 50).min(300),
+                        ))
+                        .await;
+                        continue;
+                    }
+                    return Err(err);
+                }
             }
         }
     }
@@ -508,6 +562,10 @@ async fn reconcile_main_reclaiming_drafts(lease: &TaskFlowRepo, workspace_id: &s
                     mitem.status,
                     TaskItemStatus::SessionIdle | TaskItemStatus::Completed
                 ) {
+                    if mitem.is_blocking_serial_dispatch() {
+                        main_item_running = true;
+                        continue;
+                    }
                     if mitem.status == TaskItemStatus::SessionIdle {
                         let latest_draft_updated_at = group
                             .iter()
@@ -606,7 +664,8 @@ async fn collect_orphan_git_subsession_keys(
                         | TaskItemStatus::AwaitingInput
                         | TaskItemStatus::Ready
                         | TaskItemStatus::Pending
-                ) {
+                ) || it.is_blocking_serial_dispatch()
+                {
                     keep_keys.insert(clean);
                 } else if it.status == TaskItemStatus::SessionIdle {
                     idle_ephemeral.push(clean);
@@ -795,10 +854,8 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
                 )
                 && let Some(ref item_id) = d.dispatched_item_id
                 && let Ok(it) = lease.get_task_item(item_id).await
-                && matches!(
-                    it.status,
-                    TaskItemStatus::SessionIdle | TaskItemStatus::Completed
-                )
+                && (it.status == TaskItemStatus::Completed
+                    || (it.status == TaskItemStatus::SessionIdle && it.is_multiturn_acp()))
             {
                 let _ = lease
                     .mark_draft_subsession_pending_reclaim(&d.draft_id, item_id)
@@ -1119,10 +1176,27 @@ async fn dispatch_prepared_main_turn(
         )
         .await?;
 
-    let ws_latest = lease.get_workspace(workspace_id).await?;
     if reused_idle {
         if ep.starts_with("sim://") {
             return Ok(MainWakeOutcome::Deferred("DEFERRED_NO_HEALTHY_NODE"));
+        }
+        let _dispatch_guard =
+            crate::state_ledger::acquire_workspace_dispatch_lock(dispatch_locks, workspace_id)
+                .await;
+        let ws_latest = lease.get_workspace(workspace_id).await?;
+        let has_blocking = lease
+            .list_workspace_items(workspace_id)
+            .await
+            .map(|items| items.into_iter().any(|it| it.is_blocking_serial_dispatch()))
+            .unwrap_or(true);
+        if ws_latest.assigned_node_id.as_deref() != Some(node_id)
+            || !matches!(
+                ws_latest.status,
+                WorkspaceStatus::Active | WorkspaceStatus::Idle | WorkspaceStatus::Completed
+            )
+            || has_blocking
+        {
+            return Ok(MainWakeOutcome::Deferred("DEFERRED_WORKSPACE_BUSY"));
         }
 
         sync_pending_workspace_edits_if_needed(
@@ -1348,9 +1422,10 @@ pub(crate) async fn commit_and_sync_workspace_ops_best_effort(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
 
+    const MAX_ATTEMPTS: u64 = 10;
     let mut final_commit_sha = None;
     let mut final_ws = None;
-    for attempt in 0..5u64 {
+    for attempt in 0..MAX_ATTEMPTS {
         let ws = lease.get_workspace(workspace_id).await?;
         let GitRepoSource::BuiltinManaged { ref base_ref } = ws.git_source else {
             return Ok(None);
@@ -1380,8 +1455,11 @@ pub(crate) async fn commit_and_sync_workspace_ops_best_effort(
             .await
         {
             Ok(v) => v,
-            Err(TaskFlowError::Conflict(_)) if attempt + 1 < 5 => {
-                tokio::time::sleep(std::time::Duration::from_millis(40 * (attempt + 1))).await;
+            Err(TaskFlowError::Conflict(_)) if attempt + 1 < MAX_ATTEMPTS => {
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    ((attempt + 1) * 50).min(300),
+                ))
+                .await;
                 continue;
             }
             Err(err) => return Err(err),
@@ -1392,7 +1470,7 @@ pub(crate) async fn commit_and_sync_workspace_ops_best_effort(
                     &ws.workspace_id,
                     &out.git_branch,
                     &out.commit_sha,
-                    prev_oid.as_deref(),
+                    out.parent_commit_sha.as_deref(),
                 )
                 .await;
             return Ok(None);
@@ -1415,16 +1493,19 @@ pub(crate) async fn commit_and_sync_workspace_ops_best_effort(
                 final_ws = Some(updated_ws);
                 break;
             }
-            Err(TaskFlowError::Conflict(_)) if attempt + 1 < 5 => {
+            Err(TaskFlowError::Conflict(_)) if attempt + 1 < MAX_ATTEMPTS => {
                 let _ = gl
                     .rollback_branch_ref_if_matches(
                         &ws.workspace_id,
                         &out.git_branch,
                         &out.commit_sha,
-                        prev_oid.as_deref(),
+                        out.parent_commit_sha.as_deref(),
                     )
                     .await;
-                tokio::time::sleep(std::time::Duration::from_millis(40 * (attempt + 1))).await;
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    ((attempt + 1) * 50).min(300),
+                ))
+                .await;
                 continue;
             }
             Err(err) => {
@@ -1433,7 +1514,7 @@ pub(crate) async fn commit_and_sync_workspace_ops_best_effort(
                         &ws.workspace_id,
                         &out.git_branch,
                         &out.commit_sha,
-                        prev_oid.as_deref(),
+                        out.parent_commit_sha.as_deref(),
                     )
                     .await;
                 return Err(err);
@@ -1447,6 +1528,11 @@ pub(crate) async fn commit_and_sync_workspace_ops_best_effort(
             updated_ws.status,
             WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput | WorkspaceStatus::Migrating
         )
+        && !lease
+            .list_workspace_items(&updated_ws.workspace_id)
+            .await
+            .map(|items| items.into_iter().any(|it| it.is_blocking_serial_dispatch()))
+            .unwrap_or(true)
         && let Some(ref node_id) = updated_ws.assigned_node_id
         && let Ok(nv) = lease.get_node(node_id).await
         && nv.node.admin_status != NodeAdminStatus::Offline
