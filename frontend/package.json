@@ -6,6 +6,6 @@
   "scripts": {
     "serve": "python3 -m http.server 5173",
     "check": "node --check src/api.js && node --check src/drafts.js && node --check src/app.js",
-    "test": "node --test \"tests/*.test.mjs\""
+    "test": "node tests/run.mjs"
   }
 }

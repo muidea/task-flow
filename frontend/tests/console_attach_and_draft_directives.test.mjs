@@ -177,6 +177,9 @@ function createDirectiveAndAttachHarness() {
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
+  assert.ok(sandbox.__draftHooks, 'failed to attach __draftHooks from drafts.js');
+  assert.ok(sandbox.__appHooks, 'failed to attach __appHooks from app.js');
+
   return {
     app: sandbox.__appHooks,
     drafts: sandbox.__draftHooks,
@@ -255,6 +258,28 @@ test('evaluateNodeOnlineForAttach and getConsoleAttachCapability rely on admin_s
   ]);
   assert.equal(state.liveConsole.pendingAttachments.length, 1);
   assert.equal(state.liveConsole.pendingAttachments[0].file.name, 'ok.png');
+
+  // Enforces max 5 attachments per turn
+  app.clearConsolePendingAttachments();
+  app.addConsolePendingFiles(
+    Array.from({ length: 6 }, (_, idx) => ({
+      name: `f${idx + 1}.png`,
+      type: 'image/png',
+      size: 512,
+    }))
+  );
+  assert.equal(state.liveConsole.pendingAttachments.length, 5);
+  assert.match(toasts.at(-1).msg, /单次最多附带 5 个文件/);
+
+  // Enforces max 20MB total payload per turn
+  app.clearConsolePendingAttachments();
+  app.addConsolePendingFiles([
+    { name: 'p1.bin', type: 'application/octet-stream', size: 8 * 1024 * 1024 },
+    { name: 'p2.bin', type: 'application/octet-stream', size: 8 * 1024 * 1024 },
+    { name: 'p3.bin', type: 'application/octet-stream', size: 8 * 1024 * 1024 },
+  ]);
+  assert.equal(state.liveConsole.pendingAttachments.length, 2);
+  assert.match(toasts.at(-1).msg, /单次附件总大小不能超过 20MB/);
 });
 
 test('parseQcDirectives & resolveQcWorkspaceQuery support @/# quoted names, bang dispatch, conflict/ambiguity & fence isolation', () => {
