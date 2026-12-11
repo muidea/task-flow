@@ -13,9 +13,10 @@ const appCodeRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/app.js'), 'utf8'
 const draftsCodeRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/drafts.js'), 'utf8');
 const indexHtmlRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'index.html'), 'utf8');
 
-function createV25ConsoleHarness() {
+function createV25ConsoleHarness(apiOverrides = {}) {
   const domById = new Map();
   const toasts = [];
+  const docListeners = new Map();
 
   function makeClassList(el) {
     return {
@@ -86,8 +87,13 @@ function createV25ConsoleHarness() {
   const tagWithIdRe = /<([a-zA-Z0-9-]+)([^>]*\bid="([a-zA-Z0-9_-]+)"[^>]*)>/g;
   let im;
   while ((im = tagWithIdRe.exec(indexHtmlRaw)) !== null) {
-    const [, tName, , idVal] = im;
-    if (!domById.has(idVal)) domById.set(idVal, createEl(tName, idVal));
+    const [, tName, attrs, idVal] = im;
+    if (!domById.has(idVal)) {
+      const el = createEl(tName, idVal);
+      const clsMatch = /\bclass="([^"]*)"/.exec(attrs);
+      if (clsMatch) el.className = clsMatch[1];
+      domById.set(idVal, el);
+    }
   }
   if (!domById.has('toast-box')) domById.set('toast-box', createEl('div', 'toast-box'));
 
@@ -151,7 +157,20 @@ function createV25ConsoleHarness() {
     },
     window: null,
     Event: class Event { constructor(t) { this.type = t; } },
-    TaskFlowApiClient: class MockApi {},
+    TaskFlowApiClient: class MockApi {
+      constructor() {
+        Object.assign(this, apiOverrides);
+      }
+    },
+  };
+  sandbox.document.addEventListener = (type, fn) => {
+    const arr = docListeners.get(type) || [];
+    arr.push(fn);
+    docListeners.set(type, arr);
+  };
+  sandbox.document.dispatchEvent = ev => {
+    const arr = docListeners.get(ev.type) || [];
+    for (const fn of arr) fn(ev);
   };
   sandbox.window = sandbox;
   sandbox.location = { hash: '' };
@@ -169,7 +188,7 @@ function createV25ConsoleHarness() {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__appHooks = { state, splitAcpUserPrompt, summarizeInjectedContextTags, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal };\n'
+      '\n;globalThis.__appHooks = { state, api, draftsMod, openModal, closeModal, loadWorkspaceHarvestAudit, openHarvestAuditModal, splitAcpUserPrompt, summarizeInjectedContextTags, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -177,6 +196,11 @@ function createV25ConsoleHarness() {
     app: sandbox.__appHooks,
     domById,
     toasts,
+    createEl,
+    dispatchDocEvent: ev => sandbox.document.dispatchEvent(ev),
+    setActiveElement: el => {
+      sandbox.document.activeElement = el;
+    },
   };
 }
 
@@ -212,6 +236,22 @@ test('splitAcpUserPrompt and summarizeInjectedContextTags cleanly strip Goal & C
   const tags2 = app.summarizeInjectedContextTags(split2.systemContext);
   assert.ok(tags2.includes('目录布局'));
   assert.ok(tags2.includes('目标契约锚点'));
+
+  const subPrompt = [
+    '[TaskFlow Controlled Subsession Orchestration]',
+    '- Create & execute via Control API',
+    '',
+    '[TaskFlow 派生子会话状态自动感知]',
+    '- draft_id=DRF-9',
+    '',
+    '[Current Instruction]',
+    '验收子会话产物',
+  ].join('\n');
+  const split3 = app.splitAcpUserPrompt(subPrompt, '');
+  assert.equal(split3.userText, '验收子会话产物');
+  const tags3 = app.summarizeInjectedContextTags(split3.systemContext);
+  assert.ok(tags3.includes('受控子会话编排'));
+  assert.ok(tags3.includes('派生子会话感知'));
 });
 
 test('renderWorkspaceConsoleHarvestAuditPill and renderHarvestAuditModal stay CSP-safe and render SKIPPED checks', () => {
@@ -315,4 +355,142 @@ test('TaskFlowApiClient harvest-audit and sync-delivery-state endpoints serializ
     commit_sha: '0123abcd',
     release_tag: 'v0.2.0-rc.50',
   });
+});
+
+test('renderHarvestAuditModal prefers live wsGitStatusById SHA, preserves per-ws inputs/focus, and renders multiline pre-wrap', () => {
+  const { app, domById, createEl, setActiveElement } = createV25ConsoleHarness();
+  const { state } = app;
+  const modalBody = domById.get('harvest-audit-modal-body');
+
+  state.allWorkspaces = [
+    { workspace_id: 'WS-A', name: 'Workspace A', data_repo_head_sha: 'db00001' },
+    { workspace_id: 'WS-B', name: 'Workspace B', data_repo_head_sha: 'db00002' },
+  ];
+  state.wsGitStatusById['WS-A'] = { data_repo: { head_sha: 'live9999' } };
+  state.wsHarvestAuditById['WS-A'] = {
+    workspace_id: 'WS-A',
+    level: 'ATTENTION',
+    audited_at: '2026-12-12T00:00:00Z',
+    cached: false,
+    node_online: true,
+    pending_dispatched_drafts: 1,
+    tmp_reclaimable_bytes: 0,
+    checks: [
+      { key: 'data_repo_anchor_parity', title: 'Diff', status: 'WARN', summary: 'dirty', details: ['line1\nline2'] },
+    ],
+  };
+  state.wsHarvestAuditById['WS-B'] = {
+    workspace_id: 'WS-B',
+    level: 'HEALTHY',
+    audited_at: '2026-12-12T00:00:00Z',
+    cached: true,
+    node_online: true,
+    pending_dispatched_drafts: 0,
+    tmp_reclaimable_bytes: 0,
+    checks: [],
+  };
+
+  state.wsHarvestAuditModalWsId = 'WS-A';
+  app.renderHarvestAuditModal('WS-A');
+  assert.ok(modalBody.innerHTML.includes('value="live9999"'));
+  assert.ok(modalBody.innerHTML.includes('whitespace-pre-wrap'));
+
+  // Simulate user editing commit & tag inputs while focus is on #ha-sync-tag-inp
+  const commitInp = createEl('input', 'ha-sync-commit-inp');
+  commitInp.value = 'custom123';
+  const tagInp = createEl('input', 'ha-sync-tag-inp');
+  tagInp.value = 'v0.2.0-rc.52';
+  let focused = false;
+  let selection = null;
+  tagInp.focus = () => { focused = true; };
+  tagInp.setSelectionRange = (s, e) => { selection = [s, e]; };
+  tagInp.selectionStart = 2;
+  tagInp.selectionEnd = 5;
+  domById.set('ha-sync-commit-inp', commitInp);
+  domById.set('ha-sync-tag-inp', tagInp);
+  setActiveElement(tagInp);
+
+  state.wsHarvestAuditSyncingByWs['WS-A'] = true;
+  app.renderHarvestAuditModal('WS-A');
+  assert.ok(modalBody.innerHTML.includes('value="custom123"'));
+  assert.ok(modalBody.innerHTML.includes('value="v0.2.0-rc.52"'));
+  assert.ok(modalBody.innerHTML.includes('同步中…'));
+  assert.equal(focused, true);
+  assert.deepEqual(selection, [2, 5]);
+
+  // Switching to WS-B must NOT leak WS-A inputs and must use per-ws syncing state
+  state.wsHarvestAuditModalWsId = 'WS-B';
+  app.renderHarvestAuditModal('WS-B');
+  assert.ok(!modalBody.innerHTML.includes('custom123'));
+  assert.ok(modalBody.innerHTML.includes('value="db00002"'));
+  assert.ok(modalBody.innerHTML.includes('同步交付状态'));
+});
+
+test('loadWorkspaceHarvestAudit deduplicates inflight !refresh and discards out-of-order stale responses', async () => {
+  const resolvers = [];
+  let callCount = 0;
+  const { app } = createV25ConsoleHarness({
+    getWorkspaceHarvestAudit: async (wsId, { refresh }) => {
+      callCount++;
+      return new Promise(resolve => {
+        resolvers.push({ wsId, refresh, resolve });
+      });
+    },
+  });
+
+  const p1 = app.loadWorkspaceHarvestAudit('WS-RACE', { refresh: false, silent: true });
+  const p1Dup = app.loadWorkspaceHarvestAudit('WS-RACE', { refresh: false, silent: true });
+  assert.equal(callCount, 1, 'concurrent !refresh must share inflight promise');
+
+  const p2 = app.loadWorkspaceHarvestAudit('WS-RACE', { refresh: true, silent: true });
+  assert.equal(callCount, 2, 'refresh=true must start newer seq request');
+
+  // Resolve newer seq=2 FIRST, then stale seq=1 SECOND
+  resolvers[1].resolve({ workspace_id: 'WS-RACE', level: 'HEALTHY', cached: false, checks: [] });
+  await p2;
+  resolvers[0].resolve({ workspace_id: 'WS-RACE', level: 'DRIFT', cached: true, checks: [] });
+  await Promise.all([p1, p1Dup]);
+
+  assert.equal(app.state.wsHarvestAuditById['WS-RACE'].cached, false);
+  assert.equal(app.state.wsHarvestAuditById['WS-RACE'].level, 'HEALTHY');
+  assert.equal(app.state.wsHarvestAuditLoading['WS-RACE'], false);
+});
+
+test('openDispatchedForWorkspace resets stale filters, honors skipLoad, and Escape closes harvest-audit-modal', async () => {
+  let listDraftsCalls = 0;
+  let lastListOpts = null;
+  const { app, domById, dispatchDocEvent } = createV25ConsoleHarness({
+    listDrafts: async opts => {
+      listDraftsCalls++;
+      lastListOpts = opts;
+      return { entries: [], counts: { pending: 0, dispatched: 0, completed: 0, kept: 0, merged: 0, archived: 0, all: 0 }, total: 0 };
+    },
+  });
+
+  domById.get('draft-filter-domain').value = 'LIFE';
+  domById.get('draft-filter-kind').value = 'IDEA';
+  domById.get('draft-filter-search').value = 'stale query';
+
+  app.draftsMod.openDispatchedForWorkspace('WS-TARGET', { skipLoad: true });
+  assert.equal(listDraftsCalls, 0);
+  assert.equal(domById.get('draft-filter-domain').value, 'ALL');
+  assert.equal(domById.get('draft-filter-kind').value, 'ALL');
+  assert.equal(domById.get('draft-filter-workspace').value, 'WS-TARGET');
+  assert.equal(domById.get('draft-filter-search').value, '');
+
+  app.draftsMod.openDispatchedForWorkspace('WS-TARGET2');
+  await new Promise(r => setImmediate(r));
+  assert.equal(listDraftsCalls, 1);
+  assert.equal(lastListOpts.status, 'DISPATCHED');
+  assert.equal(lastListOpts.matched_workspace_id, 'WS-TARGET2');
+  assert.equal(lastListOpts.domain, undefined);
+  assert.equal(lastListOpts.kind, undefined);
+  assert.equal(lastListOpts.q, undefined);
+
+  const auditModal = domById.get('harvest-audit-modal');
+  app.state.wsHarvestAuditModalWsId = 'WS-TARGET2';
+  auditModal.classList.remove('hidden');
+  dispatchDocEvent({ type: 'keydown', key: 'Escape', preventDefault() {} });
+  assert.equal(auditModal.classList.contains('hidden'), true);
+  assert.equal(app.state.wsHarvestAuditModalWsId, null);
 });

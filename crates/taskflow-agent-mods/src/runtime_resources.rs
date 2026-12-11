@@ -109,16 +109,20 @@ impl SecretRedactor {
     }
 
     pub fn with_orchestrator_token(&self, token: Option<&str>) -> Self {
-        let Some(tok) = token.map(str::trim).filter(|t| t.len() >= MIN_REDACT_LEN) else {
+        self.with_extra_secret(token, "[REDACTED:orchestrator_token]")
+    }
+
+    pub fn with_extra_secret(&self, secret: Option<&str>, placeholder: &str) -> Self {
+        let Some(tok) = secret.map(str::trim).filter(|t| t.len() >= MIN_REDACT_LEN) else {
             return self.clone();
         };
         let mut merged: BTreeMap<String, String> = BTreeMap::new();
-        for (secret, placeholder) in &self.rules {
-            merged.insert(secret.clone(), placeholder.clone());
+        for (sec, ph) in &self.rules {
+            merged.insert(sec.clone(), ph.clone());
         }
         merged
             .entry(tok.to_string())
-            .or_insert_with(|| "[REDACTED:orchestrator_token]".to_string());
+            .or_insert_with(|| placeholder.to_string());
         Self::from_rules(merged.into_iter().collect())
     }
 

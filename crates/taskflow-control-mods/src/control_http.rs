@@ -8,13 +8,15 @@ use crate::{
     messages::{
         MigrationExecuteMsg, NodeHeartbeatMsg, NodePatchMsg, NodeRegisterMsg, RuntimeHealthSlot,
         TaskItemActionMsg, WorkspaceActionMsg, WorkspaceContextMutateMsg, WorkspaceCreateMsg,
-        WorkspaceDeleteMsg, WorkspaceDispatchNextMsg, WorkspaceProposalsMsg,
-        WorkspaceReclaimSubsessionsMsg, WorkspaceReportMsg, WorkspaceSchedulableEvent,
-        WorkspaceStateCommitMsg, decode_reply, map_hub_err,
+        WorkspaceDeleteMsg, WorkspaceDispatchNextMsg, WorkspaceFlushDeliveryMdMsg,
+        WorkspaceFlushDeliveryMdResult, WorkspaceProposalsMsg, WorkspaceReclaimSubsessionsMsg,
+        WorkspaceReportMsg, WorkspaceSchedulableEvent, WorkspaceStateCommitMsg, decode_reply,
+        map_hub_err,
     },
     state_ledger::{
         CONTROL_WORKSPACES_CONTEXT_MUTATE, CONTROL_WORKSPACES_CREATE, CONTROL_WORKSPACES_DELETE,
-        CONTROL_WORKSPACES_DISPATCH_NEXT, CONTROL_WORKSPACES_RECLAIM_SUBSESSIONS,
+        CONTROL_WORKSPACES_DISPATCH_NEXT, CONTROL_WORKSPACES_FLUSH_DELIVERY_MD,
+        CONTROL_WORKSPACES_RECLAIM_SUBSESSIONS,
     },
     update_coordinator::{UpdateCoordinator, UpdateCoordinatorConfig},
 };
@@ -1434,12 +1436,7 @@ async fn patch_workspace(
     let metadata_patched = req.name.is_some()
         || req.common_goal.is_some()
         || req.retention_policy.is_some()
-        || req.routing_keywords.is_some()
-        || req.affinity_tags.is_some()
-        || req.context_manifest.is_some()
-        || req.priority.is_some()
-        || req.default_acp_model.is_some()
-        || req.default_acp_thought_level.is_some();
+        || req.context_manifest.is_some();
     let catalog_relevant = req.name.is_some()
         || req.common_goal.is_some()
         || req.routing_keywords.is_some()
@@ -1451,6 +1448,8 @@ async fn patch_workspace(
     let mut updated = lease.patch_workspace(&ws_id, req).await?;
     let online_node_ep = if (pds_patched || metadata_patched)
         && updated.status != WorkspaceStatus::Unbound
+        && updated.status != WorkspaceStatus::Migrating
+        && updated.current_epoch > 0
         && let Some(ref node_id) = updated.assigned_node_id
         && let Ok(node) = lease.get_node(node_id).await
         && node.node.admin_status == NodeAdminStatus::Online
@@ -1518,17 +1517,30 @@ async fn patch_workspace(
             "/agent/v1/workspaces/{}/metadata/sync",
             updated.workspace_id
         );
-        if let Err(err) = agent_files_post_with(&s.int_http, &s.cluster_token, ep, &url_path)
+        match agent_files_post_with(&s.int_http, &s.cluster_token, ep, &url_path)
             .timeout(Duration::from_secs(5))
             .json(&meta_req)
             .send()
             .await
         {
-            tracing::warn!(
-                workspace_id = %updated.workspace_id,
-                error = %err,
-                "best-effort workspace metadata/sync push failed"
-            );
+            Ok(resp) if !resp.status().is_success() => {
+                let st = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                tracing::warn!(
+                    workspace_id = %updated.workspace_id,
+                    status = %st,
+                    body = %body,
+                    "best-effort workspace metadata/sync returned non-2xx"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id = %updated.workspace_id,
+                    error = %err,
+                    "best-effort workspace metadata/sync push failed"
+                );
+            }
+            _ => {}
         }
     }
     if catalog_relevant {
@@ -4105,7 +4117,7 @@ async fn post_sync_workspace_delivery_state(
         )
         .into());
     }
-    let _note_checked = req
+    let note_checked = req
         .note
         .as_deref()
         .map(str::trim)
@@ -4142,7 +4154,23 @@ async fn post_sync_workspace_delivery_state(
                 )
                 .into());
             }
-            dedup
+            let matched = lease
+                .list_workspace_drafts_for_delivery_sync(&ws_id, Some(&dedup))
+                .await?;
+            let matched_ids: Vec<String> = matched.into_iter().map(|d| d.draft_id).collect();
+            let invalid_ids: Vec<&str> = dedup
+                .iter()
+                .filter(|id| !matched_ids.contains(id))
+                .map(String::as_str)
+                .collect();
+            if !invalid_ids.is_empty() {
+                return Err(TaskFlowError::InvalidRequest(format!(
+                    "draft_ids contain unknown, cross-workspace, or non-dispatched/completed drafts for workspace '{ws_id}': {}",
+                    invalid_ids.join(", ")
+                ))
+                .into());
+            }
+            matched_ids
         }
         None => lease
             .list_workspace_drafts_for_delivery_sync(&ws_id, None)
@@ -4174,38 +4202,37 @@ async fn post_sync_workspace_delivery_state(
             &target_ids,
             commit_sha.as_deref(),
             release_tag.as_deref(),
+            note_checked.as_deref(),
         )
         .await?;
     let updated_ids: Vec<String> = updated_drafts.iter().map(|d| d.draft_id.clone()).collect();
     let _ = lease.update_workspace_harvest_audit(&ws_id, None).await;
 
-    let ws_now = lease.get_workspace(&ws_id).await?;
-    let is_ws_busy = matches!(
-        ws_now.status,
-        WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput | WorkspaceStatus::Migrating
-    ) || lease
-        .list_workspace_items(&ws_id)
-        .await
-        .map(|items| items.into_iter().any(|it| it.is_blocking_serial_dispatch()))
-        .unwrap_or(false);
-
     let (flushed_ids, deferred) = if updated_ids.is_empty() {
         (Vec::new(), false)
-    } else if is_ws_busy {
-        (Vec::new(), true)
     } else {
-        match crate::subsession_lifecycle::flush_pending_delivery_markdown_for_workspace(
-            &s.repo_handle,
-            Some(&s.git_handle),
-            &s.int_http,
-            &s.cluster_token,
-            s.control_advertise_url.as_deref(),
-            &ws_id,
-            Some(&updated_ids),
-        )
-        .await
-        {
-            Ok(flushed) => (flushed, false),
+        let dispatch_fut = async {
+            let h = s
+                .external
+                .request::<_, Value>(
+                    CONTROL_WORKSPACES_FLUSH_DELIVERY_MD,
+                    Destination::Component(ComponentRef::module("state-ledger")),
+                    WorkspaceFlushDeliveryMdMsg {
+                        workspace_id: ws_id.clone(),
+                        draft_ids: Some(updated_ids.clone()),
+                    },
+                    MessageOptions {
+                        lane_key: Some(format!("delivery-flush:{ws_id}")),
+                        ..Default::default()
+                    },
+                )
+                .map_err(map_hub_err)?;
+            let reply = h.wait(Duration::from_secs(30)).await.map_err(map_hub_err)?;
+            let res: WorkspaceFlushDeliveryMdResult = decode_reply(reply)?;
+            Ok::<_, TaskFlowError>((res.flushed_ids, res.deferred))
+        };
+        match dispatch_fut.await {
+            Ok((flushed, is_deferred)) => (flushed, is_deferred),
             Err(err) => {
                 tracing::warn!(
                     workspace_id = %ws_id,
@@ -4284,14 +4311,19 @@ async fn get_workspace_harvest_audit(
 
     // 1. outcome_integrity
     let mut completed_with_gaps = Vec::new();
+    let mut completed_missing_outcome = Vec::new();
     let mut completed_missing_harvest = Vec::new();
     let mut has_blocked = false;
-    let mut recent_completed: Vec<_> = items
+    let mut recent_done_or_idle: Vec<_> = items
         .iter()
-        .filter(|it| it.status == TaskItemStatus::Completed)
+        .filter(|it| {
+            it.status == TaskItemStatus::Completed
+                || (it.driver_mode == taskflow_proto::ExecutionDriverMode::AcpAgent
+                    && it.status == TaskItemStatus::SessionIdle)
+        })
         .collect();
-    recent_completed.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    for it in recent_completed.into_iter().take(10) {
+    recent_done_or_idle.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    for it in recent_done_or_idle.into_iter().take(10) {
         if let Some(ref th) = it.turn_harvest {
             let ga = th
                 .goal_alignment
@@ -4310,28 +4342,37 @@ async fn get_workspace_harvest_audit(
                     th.open_items.len()
                 ));
             }
-        } else {
-            completed_missing_harvest.push(it.item_id.clone());
+        } else if it.driver_mode == taskflow_proto::ExecutionDriverMode::AcpAgent {
+            if it.structured_outcome.is_none() {
+                completed_missing_outcome.push(it.item_id.clone());
+            } else {
+                completed_missing_harvest.push(it.item_id.clone());
+            }
         }
     }
-    if !completed_with_gaps.is_empty() {
+    if !completed_with_gaps.is_empty() || !completed_missing_outcome.is_empty() {
         escalate_audit_level(
             &mut level,
-            if has_blocked {
+            if has_blocked || !completed_missing_outcome.is_empty() {
                 HarvestAuditLevel::Drift
             } else {
                 HarvestAuditLevel::Attention
             },
         );
+        let mut details = Vec::new();
+        for iid in &completed_missing_outcome {
+            details.push(format!("{iid} (missing structured_outcome)"));
+        }
+        details.extend(completed_with_gaps.clone());
         checks.push(HarvestAuditCheckItem {
             key: "outcome_integrity".into(),
             title: "轮次收割完整性".into(),
             status: "WARN".into(),
             summary: format!(
-                "发现 {} 个已完成执行项存在 PARTIAL/BLOCKED 或未闭环条目",
-                completed_with_gaps.len()
+                "发现 {} 个执行项缺少 outcome 或存在 PARTIAL/BLOCKED/未闭环条目",
+                completed_with_gaps.len() + completed_missing_outcome.len()
             ),
-            details: completed_with_gaps,
+            details,
         });
     } else if !completed_missing_harvest.is_empty() {
         escalate_audit_level(&mut level, HarvestAuditLevel::Attention);
@@ -4340,7 +4381,7 @@ async fn get_workspace_harvest_audit(
             title: "轮次收割完整性".into(),
             status: "INFO".into(),
             summary: format!(
-                "{} 个已完成执行项缺少结构化 TurnHarvest 记录",
+                "{} 个 ACP 执行项缺少结构化 TurnHarvest 记录",
                 completed_missing_harvest.len()
             ),
             details: completed_missing_harvest,
@@ -4350,7 +4391,7 @@ async fn get_workspace_harvest_audit(
             key: "outcome_integrity".into(),
             title: "轮次收割完整性".into(),
             status: "OK".into(),
-            summary: "近期已完成执行项均已结构化收割且无未闭环条目".into(),
+            summary: "近期已完成或挂起 ACP 执行项均已结构化收割且无未闭环条目".into(),
             details: Vec::new(),
         });
     }
@@ -4365,6 +4406,13 @@ async fn get_workspace_harvest_audit(
     let mut reclaim_pending = Vec::new();
     let mut gaps_found = Vec::new();
     let mut awaiting_delivery_sync = Vec::new();
+    let mut pending_md_flush = Vec::new();
+
+    for d in &ws_drafts {
+        if d.delivery_md_pending {
+            pending_md_flush.push(d.draft_id.clone());
+        }
+    }
 
     for d in &dispatched_drafts {
         match d.subsession_reclaim_status {
@@ -4382,11 +4430,15 @@ async fn get_workspace_harvest_audit(
         if d.last_review_status.as_deref() == Some("GAPS_FOUND") {
             gaps_found.push(d.draft_id.clone());
         } else if d.delivered_commit_sha.is_none()
+            && d.delivered_release_tag.is_none()
             && ws.data_repo_head_sha.is_some()
             && d.dispatched_item_id.as_deref().is_some_and(|iid| {
-                items
-                    .iter()
-                    .any(|it| it.item_id == iid && it.status == TaskItemStatus::Completed)
+                items.iter().any(|it| {
+                    it.item_id == iid
+                        && (it.status == TaskItemStatus::Completed
+                            || (it.driver_mode == taskflow_proto::ExecutionDriverMode::AcpAgent
+                                && it.status == TaskItemStatus::SessionIdle))
+                })
             })
         {
             awaiting_delivery_sync.push(d.draft_id.clone());
@@ -4409,6 +4461,12 @@ async fn get_workspace_harvest_audit(
         if !gaps_found.is_empty() {
             details.push(format!("审查发现遗漏: {}", gaps_found.join(", ")));
         }
+        if !pending_md_flush.is_empty() {
+            details.push(format!(
+                "待回写 DRAFT.md (pending_md_flush): {}",
+                pending_md_flush.join(", ")
+            ));
+        }
         checks.push(HarvestAuditCheckItem {
             key: "draft_action_sync".into(),
             title: "草案与交付状态同步".into(),
@@ -4419,7 +4477,10 @@ async fn get_workspace_harvest_audit(
             ),
             details,
         });
-    } else if !reclaim_pending.is_empty() || !awaiting_delivery_sync.is_empty() {
+    } else if !reclaim_pending.is_empty()
+        || !awaiting_delivery_sync.is_empty()
+        || !pending_md_flush.is_empty()
+    {
         escalate_audit_level(&mut level, HarvestAuditLevel::Attention);
         let mut details = Vec::new();
         if !reclaim_pending.is_empty() {
@@ -4427,8 +4488,14 @@ async fn get_workspace_harvest_audit(
         }
         if !awaiting_delivery_sync.is_empty() {
             details.push(format!(
-                "待同步交付 Commit: {}",
+                "待同步交付 Commit/Tag: {}",
                 awaiting_delivery_sync.join(", ")
+            ));
+        }
+        if !pending_md_flush.is_empty() {
+            details.push(format!(
+                "待回写 DRAFT.md (pending_md_flush): {}",
+                pending_md_flush.join(", ")
             ));
         }
         checks.push(HarvestAuditCheckItem {
@@ -4436,8 +4503,8 @@ async fn get_workspace_harvest_audit(
             title: "草案与交付状态同步".into(),
             status: "INFO".into(),
             summary: format!(
-                "{} 个已分派草案等待收口或同步交付状态（保持 DISPATCHED 供人工终验）",
-                reclaim_pending.len() + awaiting_delivery_sync.len()
+                "{} 个草案等待收口、绑定交付状态或回写 DRAFT.md（保持 DISPATCHED 供人工终验）",
+                reclaim_pending.len() + awaiting_delivery_sync.len() + pending_md_flush.len()
             ),
             details,
         });
@@ -4455,7 +4522,7 @@ async fn get_workspace_harvest_audit(
         });
     }
 
-    // 3. data_repo_anchor_parity & 4. tmp_dir_cleanliness (only live probed on refresh=true)
+    // 3. data_repo_anchor_parity & 4. tmp_dir_cleanliness (live probed whenever cache misses or refresh=true)
     let mut tmp_reclaimable_bytes = 0u64;
     if ws.process_data_store.as_ref().is_none_or(|p| !p.enabled) {
         checks.push(HarvestAuditCheckItem {
@@ -4463,14 +4530,6 @@ async fn get_workspace_harvest_audit(
             title: "数据仓库基线与脏工作区核对".into(),
             status: "SKIPPED".into(),
             summary: "工作区未启用独立数据目录（process_data_store），已跳过".into(),
-            details: Vec::new(),
-        });
-    } else if !q.refresh {
-        checks.push(HarvestAuditCheckItem {
-            key: "data_repo_anchor_parity".into(),
-            title: "数据仓库基线与脏工作区核对".into(),
-            status: "SKIPPED".into(),
-            summary: "缓存检查未触发实时节点探测（可点击刷新触发 ?refresh=true）".into(),
             details: Vec::new(),
         });
     } else if let Some(n) = live_node {
@@ -4501,7 +4560,25 @@ async fn get_workspace_harvest_audit(
                     .as_ref()
                     .and_then(|p| p.effective_branch());
                 let live_branch = live.data_repo.branch.as_deref();
-                if let (Some(cfg_br), Some(live_br)) = (cfg_branch.as_deref(), live_branch)
+                if let Some(ref err_msg) = live.data_repo.error {
+                    escalate_audit_level(&mut level, HarvestAuditLevel::Attention);
+                    checks.push(HarvestAuditCheckItem {
+                        key: "data_repo_anchor_parity".into(),
+                        title: "数据仓库基线与脏工作区核对".into(),
+                        status: "WARN".into(),
+                        summary: "节点数据仓库状态探测返回异常".into(),
+                        details: vec![err_msg.clone()],
+                    });
+                } else if !live.data_repo.is_git_repo {
+                    escalate_audit_level(&mut level, HarvestAuditLevel::Drift);
+                    checks.push(HarvestAuditCheckItem {
+                        key: "data_repo_anchor_parity".into(),
+                        title: "数据仓库基线与脏工作区核对".into(),
+                        status: "WARN".into(),
+                        summary: "已启用独立数据目录但节点路径尚非有效 Git 仓库".into(),
+                        details: live.data_repo.local_path.into_iter().collect(),
+                    });
+                } else if let (Some(cfg_br), Some(live_br)) = (cfg_branch.as_deref(), live_branch)
                     && cfg_br != live_br
                 {
                     escalate_audit_level(&mut level, HarvestAuditLevel::Drift);
@@ -4523,6 +4600,19 @@ async fn get_workspace_harvest_audit(
                         title: "数据仓库基线与脏工作区核对".into(),
                         status: "WARN".into(),
                         summary: format!("节点数据仓库 HEAD ({b}) 与控制面记录 ({a}) 不一致"),
+                        details: live.data_repo.diff_stat_summary.into_iter().collect(),
+                    });
+                } else if let Some(a) = db_sha
+                    && live_sha.is_none()
+                {
+                    escalate_audit_level(&mut level, HarvestAuditLevel::Drift);
+                    checks.push(HarvestAuditCheckItem {
+                        key: "data_repo_anchor_parity".into(),
+                        title: "数据仓库基线与脏工作区核对".into(),
+                        status: "WARN".into(),
+                        summary: format!(
+                            "控制面记录数据仓库基线 ({a})，但节点端未读取到 HEAD 提交"
+                        ),
                         details: live.data_repo.diff_stat_summary.into_iter().collect(),
                     });
                 } else if live.data_repo.has_uncommitted_changes
@@ -4577,15 +4667,7 @@ async fn get_workspace_harvest_audit(
         });
     }
 
-    if !q.refresh {
-        checks.push(HarvestAuditCheckItem {
-            key: "tmp_dir_cleanliness".into(),
-            title: "临时目录 ($TASKFLOW_TMP_DIR) 整洁度".into(),
-            status: "SKIPPED".into(),
-            summary: "缓存检查未触发实时节点探测（可点击刷新触发 ?refresh=true）".into(),
-            details: Vec::new(),
-        });
-    } else if let Some(n) = live_node {
+    if let Some(n) = live_node {
         let url_path = format!("/agent/v1/workspaces/{}/tmp/stats", ws.workspace_id);
         let probe =
             agent_files_request_with(&s.int_http, &s.cluster_token, &n.node.endpoint, &url_path)
@@ -4649,17 +4731,82 @@ async fn get_workspace_harvest_audit(
     }
 
     // 5. orphan_subsessions
-    let stuck_subs: Vec<String> = subsessions
-        .iter()
-        .filter(|sub| {
-            matches!(
-                sub.status,
-                ManagedSubsessionStatus::PendingMainReview | ManagedSubsessionStatus::Reviewing
+    let now_utc = chrono::Utc::now();
+    let mut overdue_subs = Vec::new();
+    let mut fresh_subs = Vec::new();
+    for sub in &subsessions {
+        if matches!(
+            sub.status,
+            ManagedSubsessionStatus::PendingMainReview | ManagedSubsessionStatus::Reviewing
+        ) {
+            let overdue = chrono::DateTime::parse_from_rfc3339(&sub.updated_at)
+                .map(|dt| {
+                    now_utc - dt.with_timezone(&chrono::Utc) >= chrono::Duration::seconds(600)
+                })
+                .unwrap_or(true);
+            let desc = format!(
+                "{} ({:?}, updated_at={})",
+                sub.subsession_id, sub.status, sub.updated_at
+            );
+            if overdue {
+                overdue_subs.push(desc);
+            } else {
+                fresh_subs.push(desc);
+            }
+        }
+    }
+    let mut orphan_draft_sessions = Vec::new();
+    for d in &ws_drafts {
+        let Some(ref sk) = d.dispatched_session_key else {
+            continue;
+        };
+        if !is_ephemeral_subsession_key(sk) {
+            continue;
+        }
+        if d.subsession_reclaim_status == Some(taskflow_proto::SubsessionReclaimStatus::Destroyed) {
+            continue;
+        }
+        let item_terminal_or_missing = d
+            .dispatched_item_id
+            .as_deref()
+            .and_then(|iid| items.iter().find(|it| it.item_id == iid))
+            .is_none_or(|it| it.status.is_terminal());
+        let is_unreclaimed_orphan = d.status == taskflow_proto::DraftStatus::Completed
+            || matches!(
+                d.subsession_reclaim_status,
+                Some(taskflow_proto::SubsessionReclaimStatus::Reclaimed)
             )
-        })
-        .map(|sub| format!("{} ({:?})", sub.subsession_id, sub.status))
-        .collect();
-    if !stuck_subs.is_empty() || !reclaim_failed.is_empty() {
+            || (matches!(
+                d.subsession_reclaim_status,
+                Some(taskflow_proto::SubsessionReclaimStatus::Active) | None
+            ) && item_terminal_or_missing);
+        if is_unreclaimed_orphan {
+            orphan_draft_sessions.push(format!(
+                "{} (session={}, draft_status={:?}, reclaim={:?})",
+                d.draft_id, sk, d.status, d.subsession_reclaim_status
+            ));
+        } else if matches!(
+            d.subsession_reclaim_status,
+            Some(
+                taskflow_proto::SubsessionReclaimStatus::PendingMainReclaim
+                    | taskflow_proto::SubsessionReclaimStatus::MainReclaiming
+            )
+        ) {
+            let overdue = chrono::DateTime::parse_from_rfc3339(&d.updated_at)
+                .map(|dt| {
+                    now_utc - dt.with_timezone(&chrono::Utc) >= chrono::Duration::seconds(600)
+                })
+                .unwrap_or(true);
+            if overdue {
+                overdue_subs.push(format!(
+                    "{} ({sk}, reclaim={:?}, updated_at={})",
+                    d.draft_id, d.subsession_reclaim_status, d.updated_at
+                ));
+            }
+        }
+    }
+
+    if !overdue_subs.is_empty() || !reclaim_failed.is_empty() || !orphan_draft_sessions.is_empty() {
         escalate_audit_level(
             &mut level,
             if !reclaim_failed.is_empty() {
@@ -4668,19 +4815,36 @@ async fn get_workspace_harvest_audit(
                 HarvestAuditLevel::Attention
             },
         );
-        let mut details = stuck_subs.clone();
+        let mut details = Vec::new();
+        details.extend(overdue_subs.clone());
+        for d in &orphan_draft_sessions {
+            details.push(format!("orphan draft subsession not destroyed: {d}"));
+        }
         for d in &reclaim_failed {
             details.push(format!("draft reclaim failed: {d}"));
         }
+        details.extend(fresh_subs.clone());
         checks.push(HarvestAuditCheckItem {
             key: "orphan_subsessions".into(),
             title: "孤立子会话与回收队列".into(),
             status: "WARN".into(),
             summary: format!(
-                "{} 个受控子会话或草案回收待处理",
-                stuck_subs.len() + reclaim_failed.len()
+                "{} 个超时/孤立子会话或失败回收项待处理",
+                overdue_subs.len() + orphan_draft_sessions.len() + reclaim_failed.len()
             ),
             details,
+        });
+    } else if !fresh_subs.is_empty() {
+        escalate_audit_level(&mut level, HarvestAuditLevel::Attention);
+        checks.push(HarvestAuditCheckItem {
+            key: "orphan_subsessions".into(),
+            title: "孤立子会话与回收队列".into(),
+            status: "INFO".into(),
+            summary: format!(
+                "{} 个受控子会话等待主会话评审回收（尚在正常窗口内）",
+                fresh_subs.len()
+            ),
+            details: fresh_subs,
         });
     } else {
         checks.push(HarvestAuditCheckItem {
@@ -6331,6 +6495,7 @@ pub(crate) async fn submit_workspace_turn_inner(
             cfg.prompt = preflight.prompt_trimmed.clone();
             cfg.attachments = preflight.attachments.clone();
             cfg.system_context = main_system_context.clone();
+            cfg.turn_id = None;
             if let Some(ref m) = preflight.req_model {
                 cfg.model = Some(m.clone());
                 if m.to_ascii_lowercase().contains("orchestrator")
@@ -6368,6 +6533,7 @@ pub(crate) async fn submit_workspace_turn_inner(
                 .acp_driver_config()
                 .unwrap_or_else(taskflow_proto::AcpDriverConfig::default);
             cfg.system_context = Some(sys_ctx.clone());
+            cfg.turn_id = None;
             updated_item = lease
                 .patch_task_item(
                     &updated_item.item_id,
@@ -6388,6 +6554,7 @@ pub(crate) async fn submit_workspace_turn_inner(
         cfg.prompt = preflight.prompt_trimmed.clone();
         cfg.attachments = preflight.attachments.clone();
         cfg.system_context = main_system_context.clone();
+        cfg.turn_id = None;
         if let Some(ref m) = preflight.req_model {
             cfg.model = Some(m.clone());
             if m.to_ascii_lowercase().contains("orchestrator")
@@ -6414,6 +6581,7 @@ pub(crate) async fn submit_workspace_turn_inner(
             .acp_driver_config()
             .unwrap_or_else(taskflow_proto::AcpDriverConfig::default);
         cfg.system_context = Some(sys_ctx.clone());
+        cfg.turn_id = None;
         updated_item = lease
             .patch_task_item(
                 &updated_item.item_id,
@@ -7168,6 +7336,10 @@ async fn get_recovery_context(
         resolved_resources,
         orchestrator_token,
         runtime_seq: ws.runtime_seq,
+        common_goal: Some(ws.common_goal),
+        retention_policy: Some(ws.retention_policy),
+        context_manifest: ws.context_manifest,
+        metadata_version: ws.metadata_version,
     }))
 }
 

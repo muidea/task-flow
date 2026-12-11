@@ -1014,6 +1014,8 @@ pub struct GitWorkspaceService {
     workspace_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     writability_cache: Mutex<HashMap<String, (bool, Instant)>>,
     remote_probe_cache: Mutex<HashMap<(String, GitRepoScope), RemoteProbeCacheEntry>>,
+    workspace_redactors:
+        Arc<std::sync::RwLock<HashMap<String, Arc<crate::runtime_resources::SecretRedactor>>>>,
     dir_size_cache: Arc<std::sync::Mutex<HashMap<PathBuf, (Instant, u64)>>>,
     dir_size_inflight:
         Arc<std::sync::Mutex<HashMap<PathBuf, tokio::sync::watch::Receiver<Option<u64>>>>>,
@@ -1063,6 +1065,7 @@ impl GitWorkspaceService {
             workspace_locks: Mutex::new(HashMap::new()),
             writability_cache: Mutex::new(HashMap::new()),
             remote_probe_cache: Mutex::new(HashMap::new()),
+            workspace_redactors: Arc::new(std::sync::RwLock::new(HashMap::new())),
             dir_size_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             dir_size_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
@@ -1071,6 +1074,33 @@ impl GitWorkspaceService {
     pub fn with_remote_status_cooldown(mut self, cooldown: Duration) -> Self {
         self.remote_status_cooldown = cooldown;
         self
+    }
+
+    pub fn set_workspace_redactor(
+        &self,
+        workspace_id: &str,
+        redactor: Arc<crate::runtime_resources::SecretRedactor>,
+    ) {
+        if let Ok(mut map) = self.workspace_redactors.write() {
+            map.insert(workspace_id.to_string(), redactor);
+        }
+    }
+
+    pub fn remove_workspace_redactor(&self, workspace_id: &str) {
+        if let Ok(mut map) = self.workspace_redactors.write() {
+            map.remove(workspace_id);
+        }
+    }
+
+    pub fn workspace_redactor(
+        &self,
+        workspace_id: &str,
+    ) -> Arc<crate::runtime_resources::SecretRedactor> {
+        self.workspace_redactors
+            .read()
+            .ok()
+            .and_then(|map| map.get(workspace_id).cloned())
+            .unwrap_or_else(|| Arc::new(crate::runtime_resources::SecretRedactor::empty()))
     }
 
     pub fn workspace_root(&self) -> &Path {
@@ -2773,7 +2803,7 @@ impl GitWorkspaceService {
     fn is_protected_tmp_runtime_child(name: &std::ffi::OsStr) -> bool {
         matches!(
             name.to_str(),
-            Some("runtime" | "runtime.staging" | "runtime.old")
+            Some("runtime" | "runtime.staging" | "runtime.old" | "chat-attachments")
         )
     }
 
@@ -3144,6 +3174,7 @@ impl GitWorkspaceService {
         status.is_git_repo = true;
 
         // Checkpoint 1: Local uncommitted modifications (porcelain v1 -uall -z, no optional locks).
+        let mut untracked_for_diff_stat: Vec<String> = Vec::new();
         match self
             .run_git_raw_with_timeout(
                 dir,
@@ -3209,6 +3240,12 @@ impl GitWorkspaceService {
                 }
                 status.dirty_count = dirty_entries.len() as u32;
                 status.has_uncommitted_changes = status.dirty_count > 0;
+                untracked_for_diff_stat = dirty_entries
+                    .iter()
+                    .filter(|(p, c)| c.as_str() == "??" && !Self::is_diff_stat_excluded_path(p))
+                    .map(|(p, _)| p.clone())
+                    .take(20)
+                    .collect();
                 status.dirty_sample = dirty_entries
                     .into_iter()
                     .take(DIRTY_SAMPLE_LIMIT)
@@ -3226,11 +3263,13 @@ impl GitWorkspaceService {
         if opts.include_diff_stat {
             status.diff_stat_summary = self
                 .collect_repo_diff_stat(
+                    &opts.workspace_id,
                     dir,
                     status.dirty_count,
                     status.head_sha.as_deref(),
                     opts.base_sha.as_deref(),
-                    &status.dirty_sample,
+                    opts.scoped_git_token.as_deref(),
+                    &untracked_for_diff_stat,
                 )
                 .await;
         }
@@ -3656,128 +3695,183 @@ impl GitWorkspaceService {
         status
     }
 
+    fn is_diff_stat_excluded_path(p: &str) -> bool {
+        let norm = p.trim().replace('\\', "/");
+        norm == ".taskflow/runtime"
+            || norm.starts_with(".taskflow/runtime/")
+            || norm.split('/').any(|seg| seg == "ssh" || seg == ".ssh")
+    }
+
+    fn redact_embedded_url_credentials_multiline(input: &str) -> String {
+        if !input.contains("://") {
+            return input.to_string();
+        }
+        let lines: Vec<String> = input
+            .split('\n')
+            .map(|line| {
+                if !line.contains("://") {
+                    return line.to_string();
+                }
+                line.split(' ')
+                    .map(|tok| {
+                        let Some(rel_sep) = tok.find("://") else {
+                            return tok.to_string();
+                        };
+                        let before_sep = &tok[..rel_sep];
+                        let scheme_len = ["https", "http", "ssh", "git"]
+                            .iter()
+                            .find(|sc| {
+                                before_sep.len() >= sc.len()
+                                    && before_sep[before_sep.len() - sc.len()..]
+                                        .eq_ignore_ascii_case(sc)
+                                    && before_sep[..before_sep.len() - sc.len()]
+                                        .chars()
+                                        .last()
+                                        .is_none_or(|c| !c.is_ascii_alphanumeric())
+                            })
+                            .map(|sc| sc.len())
+                            .unwrap_or(0);
+                        let scheme_start = if scheme_len > 0 {
+                            rel_sep - scheme_len
+                        } else {
+                            let trimmed_prefix = tok.trim_start_matches(['\'', '"', '(', '[']);
+                            tok.len() - trimmed_prefix.len()
+                        };
+                        let url_slice = &tok[scheme_start..];
+                        let trimmed_core =
+                            url_slice.trim_end_matches(['\'', '"', ')', ']', ',', ';', '.']);
+                        let prefix = &tok[..scheme_start];
+                        let suffix = &url_slice[trimmed_core.len()..];
+                        let sanitized =
+                            redact_url_query_secrets(&sanitize_git_url_for_display(trimmed_core));
+                        format!("{prefix}{sanitized}{suffix}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        lines.join("\n")
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn collect_repo_diff_stat(
         &self,
+        workspace_id: &str,
         dir: &Path,
         dirty_count: u32,
         head_sha: Option<&str>,
         base_sha: Option<&str>,
-        dirty_sample: &[GitDirtyFileEntry],
+        scoped_git_token: Option<&str>,
+        untracked_paths: &[String],
     ) -> Option<String> {
         const DIFF_TIMEOUT: Duration = Duration::from_secs(3);
         const MAX_DIFF_STAT_BYTES: usize = 4096;
-
-        let is_excluded_path = |p: &str| -> bool {
-            let norm = p.trim().replace('\\', "/");
-            norm == ".taskflow/runtime"
-                || norm.starts_with(".taskflow/runtime/")
-                || norm == "ssh"
-                || norm.starts_with("ssh/")
-                || norm.contains("/ssh/")
-        };
+        const EXCLUDE_PATHSPECS: [&str; 5] = [
+            ":(exclude).taskflow/runtime",
+            ":(exclude)ssh",
+            ":(exclude).ssh",
+            ":(exclude,glob)**/ssh/**",
+            ":(exclude,glob)**/.ssh/**",
+        ];
 
         let mut parts: Vec<String> = Vec::new();
         if dirty_count > 0 {
-            if head_sha.is_some()
-                && let Ok(stat) = self
-                    .run_git_with_timeout(
-                        dir,
-                        &[],
-                        &[
-                            "--no-optional-locks",
-                            "diff",
-                            "--stat",
-                            "HEAD",
-                            "--",
-                            ".",
-                            ":(exclude).taskflow/runtime",
-                            ":(exclude)ssh",
-                        ],
-                        DIFF_TIMEOUT,
-                    )
-                    .await
+            let mut args: Vec<&str> = if head_sha.is_some() {
+                vec!["--no-optional-locks", "diff", "--stat", "HEAD", "--", "."]
+            } else {
+                vec![
+                    "--no-optional-locks",
+                    "diff",
+                    "--stat",
+                    "--cached",
+                    "--",
+                    ".",
+                ]
+            };
+            args.extend_from_slice(&EXCLUDE_PATHSPECS);
+            if let Ok(stat) = self
+                .run_git_with_timeout(dir, &[], &args, DIFF_TIMEOUT)
+                .await
                 && !stat.trim().is_empty()
             {
                 parts.push(stat.trim().to_string());
             }
-            let untracked: Vec<&str> = dirty_sample
+            let untracked: Vec<&str> = untracked_paths
                 .iter()
-                .filter(|e| e.code == "??" && !is_excluded_path(&e.path))
-                .map(|e| e.path.as_str())
+                .map(String::as_str)
+                .filter(|p| !Self::is_diff_stat_excluded_path(p))
                 .take(20)
                 .collect();
             if !untracked.is_empty() {
                 parts.push(format!("Untracked files: {}", untracked.join(", ")));
             }
         } else if let Some(h) = head_sha {
-            let valid_base = base_sha.map(str::trim).filter(|s| {
-                (7..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
-            });
-            if let Some(base) = valid_base
-                && base != h
-                && self
-                    .run_git_with_timeout(
-                        dir,
-                        &[],
-                        &["cat-file", "-e", &format!("{base}^{{commit}}")],
-                        DIFF_TIMEOUT,
-                    )
-                    .await
-                    .is_ok()
-            {
-                let range = format!("{base}..HEAD");
-                if let Ok(stat) = self
-                    .run_git_with_timeout(
-                        dir,
-                        &[],
-                        &[
+            if let Some(raw_base) = base_sha.map(str::trim).filter(|s| !s.is_empty()) {
+                let is_valid_hex = (7..=40).contains(&raw_base.len())
+                    && raw_base.bytes().all(|b| b.is_ascii_hexdigit());
+                if is_valid_hex
+                    && let Ok(resolved_base) = self
+                        .run_git_with_timeout(
+                            dir,
+                            &[],
+                            &["rev-parse", "--verify", &format!("{raw_base}^{{commit}}")],
+                            DIFF_TIMEOUT,
+                        )
+                        .await
+                {
+                    let resolved_base = resolved_base.trim();
+                    if !resolved_base.is_empty() && !resolved_base.eq_ignore_ascii_case(h) {
+                        let range = format!("{resolved_base}..HEAD");
+                        let mut args = vec![
                             "--no-optional-locks",
                             "diff",
                             "--stat",
-                            &range,
+                            range.as_str(),
                             "--",
                             ".",
-                            ":(exclude).taskflow/runtime",
-                            ":(exclude)ssh",
-                        ],
-                        DIFF_TIMEOUT,
-                    )
+                        ];
+                        args.extend_from_slice(&EXCLUDE_PATHSPECS);
+                        if let Ok(stat) = self
+                            .run_git_with_timeout(dir, &[], &args, DIFF_TIMEOUT)
+                            .await
+                            && !stat.trim().is_empty()
+                        {
+                            parts.push(stat.trim().to_string());
+                        }
+                    }
+                }
+            } else {
+                let mut args = vec![
+                    "--no-optional-locks",
+                    "show",
+                    "--stat",
+                    "--oneline",
+                    "-n",
+                    "1",
+                    "HEAD",
+                    "--",
+                    ".",
+                ];
+                args.extend_from_slice(&EXCLUDE_PATHSPECS);
+                if let Ok(stat) = self
+                    .run_git_with_timeout(dir, &[], &args, DIFF_TIMEOUT)
                     .await
                     && !stat.trim().is_empty()
                 {
                     parts.push(stat.trim().to_string());
                 }
-            } else if let Ok(stat) = self
-                .run_git_with_timeout(
-                    dir,
-                    &[],
-                    &[
-                        "--no-optional-locks",
-                        "show",
-                        "--stat",
-                        "--oneline",
-                        "-n",
-                        "1",
-                        "HEAD",
-                        "--",
-                        ".",
-                        ":(exclude).taskflow/runtime",
-                        ":(exclude)ssh",
-                    ],
-                    DIFF_TIMEOUT,
-                )
-                .await
-                && !stat.trim().is_empty()
-            {
-                parts.push(stat.trim().to_string());
             }
         }
 
         if parts.is_empty() {
             return None;
         }
-        let redactor = crate::runtime_resources::SecretRedactor::empty();
-        let redacted = redactor.redact_str(&parts.join("\n"));
+        let eff_redactor = self
+            .workspace_redactor(workspace_id)
+            .with_extra_secret(scoped_git_token, "[REDACTED:git_token]");
+        let redacted = Self::redact_embedded_url_credentials_multiline(
+            &eff_redactor.redact_str(&parts.join("\n")),
+        );
         if redacted.len() <= MAX_DIFF_STAT_BYTES {
             Some(redacted)
         } else {
@@ -3818,7 +3912,7 @@ impl GitWorkspaceService {
                     git_repo_url_for_auth: req.workspace_git_repo_url.clone(),
                     scoped_git_token: req.workspace_scoped_git_token.clone(),
                     include_diff_stat: req.include_diff_stat,
-                    base_sha: None,
+                    base_sha: req.base_sha.clone(),
                 };
                 self.inspect_repo_git_status(&ws_dir, &opts).await
             } else {
@@ -5223,6 +5317,7 @@ impl GitWorkspaceService {
             let _ = tokio::fs::remove_file(&binding_meta).await;
         }
         self.invalidate_remote_probe_cache(workspace_id, None).await;
+        self.remove_workspace_redactor(workspace_id);
         Ok(GcWorkspaceResponse {
             scheduled: true,
             workspace_id: workspace_id.to_string(),
@@ -9455,5 +9550,136 @@ mod tests {
             2,
             "is_already_ancestor retry must execute at most once (initial push + 1 retry)"
         );
+    }
+
+    #[tokio::test]
+    async fn v25_collect_repo_diff_stat_redacts_secrets_handles_unborn_excludes_ssh_and_base_sha() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: tmp.path().join("work").to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        assert!(GitWorkspaceService::is_protected_tmp_runtime_child(
+            std::ffi::OsStr::new("chat-attachments")
+        ));
+
+        svc.set_workspace_redactor(
+            "WS-STAT",
+            Arc::new(crate::runtime_resources::SecretRedactor::from_entries(&[
+                taskflow_proto::ResolvedSecretEntry {
+                    alias: "API_TOK".into(),
+                    value: "live_ws_secret_42".into(),
+                },
+            ])),
+        );
+
+        let repo_dir = tmp.path().join("repo");
+        std::fs::create_dir_all(repo_dir.join(".ssh")).unwrap();
+        let run = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Tester"]);
+        run(&["config", "user.email", "tester@localhost"]);
+
+        // Unborn repo with staged change + excluded .ssh file
+        std::fs::write(repo_dir.join("init_live_ws_secret_42.md"), "hello\n").unwrap();
+        std::fs::write(repo_dir.join(".ssh/id_rsa"), "PRIVATE KEY\n").unwrap();
+        run(&["add", "init_live_ws_secret_42.md", ".ssh/id_rsa"]);
+
+        let unborn_stat = svc
+            .collect_repo_diff_stat(
+                "WS-STAT",
+                &repo_dir,
+                1,
+                None,
+                None,
+                Some("ghs_scoped_88"),
+                &[
+                    ".ssh/id_rsa".into(),
+                    "untracked_ghs_scoped_88_https://user:ghp_emb_77@example.com/a.txt".into(),
+                ],
+            )
+            .await
+            .unwrap();
+        assert!(
+            unborn_stat.contains("[REDACTED:API_TOK]"),
+            "missing [REDACTED:API_TOK] in: {unborn_stat}"
+        );
+        assert!(
+            unborn_stat.contains("[REDACTED:git_token]"),
+            "missing [REDACTED:git_token] in: {unborn_stat}"
+        );
+        assert!(!unborn_stat.contains("live_ws_secret_42"));
+        assert!(!unborn_stat.contains("ghs_scoped_88"));
+        assert!(!unborn_stat.contains("ghp_emb_77"));
+        assert!(!unborn_stat.contains(".ssh/id_rsa"));
+
+        run(&["commit", "-m", "initial commit"]);
+        let head1 = run(&["rev-parse", "HEAD"]);
+
+        // Clean repo with base_sha == HEAD or invalid base_sha must return None (never git show HEAD)
+        assert_eq!(
+            svc.collect_repo_diff_stat(
+                "WS-STAT",
+                &repo_dir,
+                0,
+                Some(&head1),
+                Some(&head1),
+                None,
+                &[]
+            )
+            .await,
+            None
+        );
+        assert_eq!(
+            svc.collect_repo_diff_stat(
+                "WS-STAT",
+                &repo_dir,
+                0,
+                Some(&head1),
+                Some("not-hex!"),
+                None,
+                &[],
+            )
+            .await,
+            None
+        );
+
+        // Second commit + base_sha == head1 shows diff against head1 and redacts secrets
+        std::fs::write(repo_dir.join("feature_ghs_scoped_88.rs"), "pub fn f() {}\n").unwrap();
+        run(&["add", "feature_ghs_scoped_88.rs"]);
+        run(&["commit", "-m", "second commit"]);
+        let head2 = run(&["rev-parse", "HEAD"]);
+
+        let range_stat = svc
+            .collect_repo_diff_stat(
+                "WS-STAT",
+                &repo_dir,
+                0,
+                Some(&head2),
+                Some(&head1),
+                Some("ghs_scoped_88"),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(
+            range_stat.contains("feature_[REDACTED:git_token]"),
+            "unexpected range_stat: {range_stat}"
+        );
+        assert!(!range_stat.contains("ghs_scoped_88"));
+        assert!(!range_stat.contains("init_"));
     }
 }

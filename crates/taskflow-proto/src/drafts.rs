@@ -484,6 +484,10 @@ pub struct DraftEntry {
     #[serde(default)]
     pub delivered_release_tag: Option<String>,
     #[serde(default)]
+    pub delivery_md_pending: bool,
+    #[serde(default)]
+    pub delivery_sync_note: Option<String>,
+    #[serde(default)]
     pub execution: Option<DraftExecutionSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submit_notice: Option<String>,

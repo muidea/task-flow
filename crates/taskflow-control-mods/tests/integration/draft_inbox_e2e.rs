@@ -9563,7 +9563,7 @@ async fn e2e_v25_metadata_sync_checkpoint_parity_and_cached_harvest_audit() {
     use taskflow_proto::{
         FeatureContextEntry, PatchWorkspaceRequest, PutWorkspaceFileContentRequest, Workspace,
         WorkspaceContextManifest, WorkspaceFileContentResponse, WorkspaceGitStatusResponse,
-        WorkspaceHarvestAuditReport,
+        WorkspaceHarvestAuditReport, WorkspaceRecoveryContextResponse,
     };
 
     let tmp = tempfile::tempdir().unwrap();
@@ -9750,6 +9750,32 @@ async fn e2e_v25_metadata_sync_checkpoint_parity_and_cached_harvest_audit() {
     assert_eq!(patched.common_goal, "Pinned T0 Charter Goal v2.5");
     assert_eq!(patched.context_manifest.as_ref(), Some(&new_manifest));
 
+    // Verify recovery-context returns common_goal, retention_policy, context_manifest & metadata_version
+    let rec_ctx: WorkspaceRecoveryContextResponse = client
+        .get(format!(
+            "{ctrl_url}/internal/v1/workspaces/{}/recovery-context",
+            ws_live.workspace_id
+        ))
+        .header("X-TaskFlow-Cluster-Token", cls)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        rec_ctx.common_goal.as_deref(),
+        Some("Pinned T0 Charter Goal v2.5")
+    );
+    assert_eq!(rec_ctx.metadata_version, 2);
+    assert_eq!(rec_ctx.context_manifest.as_ref(), Some(&new_manifest));
+    assert_eq!(
+        rec_ctx.retention_policy,
+        Some(WorkspaceRetentionPolicy::ContextOnly)
+    );
+
     // Confirm IDLE checkpoint wrote updated `common_goal` cleanly to `.taskflow/context.json`
     // and left zero uncommitted changes.
     let mut synced_ctx_ok = false;
@@ -9851,6 +9877,15 @@ async fn e2e_v25_metadata_sync_checkpoint_parity_and_cached_harvest_audit() {
     assert!(
         !audit1.cached,
         "first audit call populates cache (cached=false)"
+    );
+    let tmp_chk_cold = audit1
+        .checks
+        .iter()
+        .find(|c| c.key == "tmp_dir_cleanliness")
+        .unwrap();
+    assert_eq!(
+        tmp_chk_cold.status, "OK",
+        "cold-cache ?refresh=false must execute live probes when node is online"
     );
 
     let audit2: WorkspaceHarvestAuditReport = client
@@ -10451,7 +10486,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             draft_ids: Some(vec![draft.draft_id.clone()]),
             commit_sha: Some("cafe5678".into()),
             release_tag: Some("v0.2.0-rc.51".into()),
-            note: None,
+            note: Some("rc51 delivery verification note".into()),
         })
         .send()
         .await
@@ -10485,6 +10520,25 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     let final_txt = md_final.content.unwrap_or_default();
     assert!(final_txt.contains("cafe5678"));
     assert!(final_txt.contains("v0.2.0-rc.51"));
+    assert!(final_txt.contains("rc51 delivery verification note"));
+
+    // Cross-workspace or unknown draft_ids must be rejected with 400 Bad Request safely.
+    let cross_ws_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/sync-delivery-state",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&SyncDeliveryStateRequest {
+            draft_ids: Some(vec!["DRF-OTHER-WS-INVALID".into()]),
+            commit_sha: Some("abcdef12".into()),
+            release_tag: None,
+            note: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_ws_resp.status(), reqwest::StatusCode::BAD_REQUEST);
 
     let draft_final: DraftEntry = client
         .get(format!("{ctrl_url}/api/v1/drafts/{}", draft.draft_id))
@@ -10498,6 +10552,112 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         .await
         .unwrap();
     assert_eq!(draft_final.status, DraftStatus::Dispatched);
+
+    // Populate harvest audit cache, manually complete the draft, and sync new delivery state:
+    // verify COMPLETED draft preserves historical execution lines AND audit cache invalidates!
+    let cached_audit_before: taskflow_proto::WorkspaceHarvestAuditReport = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/harvest-audit?refresh=false",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!cached_audit_before.cached);
+
+    client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/complete",
+            draft.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&serde_json::json!({
+            "resolution_summary": "人工验收通过",
+            "completed_by": "e2e-admin"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // Mutation invalidated harvest-audit cache -> next ?refresh=false must recompute (cached=false).
+    let audit_after_complete: taskflow_proto::WorkspaceHarvestAuditReport = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/harvest-audit?refresh=false",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !audit_after_complete.cached,
+        "draft completion must invalidate harvest-audit cache"
+    );
+
+    let sync_completed: SyncDeliveryStateResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/sync-delivery-state",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&SyncDeliveryStateRequest {
+            draft_ids: Some(vec![draft.draft_id.clone()]),
+            commit_sha: None,
+            release_tag: Some("v0.2.0-rc.52".into()),
+            note: Some("post-signoff release tag".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        sync_completed.flushed_draft_md_ids,
+        vec![draft.draft_id.clone()]
+    );
+
+    let md_completed_after: WorkspaceFileContentResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/content",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .query(&[("scope", "workspace"), ("path", md_path.as_str())])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let completed_txt = md_completed_after.content.unwrap_or_default();
+    assert!(completed_txt.contains("v0.2.0-rc.52"));
+    assert!(completed_txt.contains("post-signoff release tag"));
+    assert!(
+        completed_txt.contains("Outcome 记录："),
+        "COMPLETED DRAFT.md must preserve historical execution status lines: {completed_txt}"
+    );
+    assert!(
+        completed_txt.contains("已补齐回归测试"),
+        "COMPLETED DRAFT.md must preserve historical summary/harvest lines: {completed_txt}"
+    );
 
     shutdown_app(agent_h).await;
     shutdown_app(ctrl_h).await;

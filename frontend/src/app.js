@@ -279,8 +279,12 @@ const state = {
   wsGitDirtyExpanded: {},
   wsHarvestAuditById: {},
   wsHarvestAuditLoading: {},
+  wsHarvestAuditSeq: {},
+  wsHarvestAuditInflight: {},
   wsHarvestAuditModalWsId: null,
-  wsHarvestAuditSyncing: false,
+  wsHarvestAuditSyncingByWs: {},
+  wsHarvestAuditCleaningByWs: {},
+  wsHarvestAuditDraftInputs: {},
   wsResPreviewTab: 'cheat',
   cwResourceBindings: [],
   bindModalCtx: {
@@ -3179,30 +3183,42 @@ async function loadWorkspaceHarvestAudit(wsId, opts = {}) {
   if (!wsId) return null;
   const refresh = Boolean(opts.refresh);
   const silent = opts.silent !== false;
+  if (!refresh && state.wsHarvestAuditInflight[wsId]) {
+    return state.wsHarvestAuditInflight[wsId];
+  }
+  const seq = (state.wsHarvestAuditSeq[wsId] || 0) + 1;
+  state.wsHarvestAuditSeq[wsId] = seq;
   state.wsHarvestAuditLoading[wsId] = true;
   if (state.wsHarvestAuditModalWsId === wsId) {
     renderHarvestAuditModal(wsId);
   }
-  try {
-    const report = await api.getWorkspaceHarvestAudit(wsId, { refresh });
-    if (report && report.workspace_id) {
-      state.wsHarvestAuditById[wsId] = report;
+  const p = (async () => {
+    try {
+      const report = await api.getWorkspaceHarvestAudit(wsId, { refresh });
+      if (state.wsHarvestAuditSeq[wsId] === seq && report && report.workspace_id) {
+        state.wsHarvestAuditById[wsId] = report;
+      }
+      return report;
+    } catch (err) {
+      if (state.wsHarvestAuditSeq[wsId] === seq && !silent) {
+        toast(`加载回收审计失败: ${err.message}`, true);
+      }
+      return null;
+    } finally {
+      if (state.wsHarvestAuditSeq[wsId] === seq) {
+        state.wsHarvestAuditLoading[wsId] = false;
+        delete state.wsHarvestAuditInflight[wsId];
+        if (state.liveConsole.wsId === wsId) {
+          renderWorkspaceConsoleHarvestAuditPill();
+        }
+        if (state.wsHarvestAuditModalWsId === wsId) {
+          renderHarvestAuditModal(wsId);
+        }
+      }
     }
-    return report;
-  } catch (err) {
-    if (!silent) {
-      toast(`加载回收审计失败: ${err.message}`, true);
-    }
-    return null;
-  } finally {
-    state.wsHarvestAuditLoading[wsId] = false;
-    if (state.liveConsole.wsId === wsId) {
-      renderWorkspaceConsoleHarvestAuditPill();
-    }
-    if (state.wsHarvestAuditModalWsId === wsId) {
-      renderHarvestAuditModal(wsId);
-    }
-  }
+  })();
+  state.wsHarvestAuditInflight[wsId] = p;
+  return p;
 }
 
 function renderWorkspaceConsoleHarvestAuditPill() {
@@ -3237,7 +3253,18 @@ function renderHarvestAuditModal(wsId) {
 
   const report = targetWsId ? state.wsHarvestAuditById[targetWsId] : null;
   const loading = Boolean(targetWsId && state.wsHarvestAuditLoading[targetWsId]);
-  const ws = (state.allWorkspaces || state.workspaces || []).find(w => w.workspace_id === targetWsId);
+  const syncing = Boolean(targetWsId && state.wsHarvestAuditSyncingByWs[targetWsId]);
+  const cleaning = Boolean(targetWsId && state.wsHarvestAuditCleaningByWs[targetWsId]);
+  const busy = loading || syncing || cleaning;
+  const refreshBtn = document
+    .getElementById('harvest-audit-modal')
+    ?.querySelector?.('[data-harvest-action="refresh"]');
+  if (refreshBtn) {
+    refreshBtn.disabled = busy;
+    refreshBtn.classList?.toggle?.('opacity-50', busy);
+  }
+
+  const ws = (state.allWorkspaces || []).find(w => w.workspace_id === targetWsId);
   if (titleEl) {
     titleEl.textContent = ws ? `${ws.name} · 回收健康核对` : `回收与目标对齐健康核对 (${targetWsId || '-'})`;
   }
@@ -3253,8 +3280,28 @@ function renderHarvestAuditModal(wsId) {
   }
 
   if (!report) {
+    if (bodyEl.dataset) bodyEl.dataset.wsId = '';
     bodyEl.innerHTML = `<div class="py-8 text-center text-slate-500">${loading ? '正在采集回收健康审计数据…' : '暂无审计数据，点击右上角「实时刷新」获取最新状态。'}</div>`;
     return;
+  }
+
+  const prevActive = document.activeElement;
+  const prevId =
+    prevActive && (prevActive.id === 'ha-sync-commit-inp' || prevActive.id === 'ha-sync-tag-inp')
+      ? prevActive.id
+      : null;
+  const prevSelStart = typeof prevActive?.selectionStart === 'number' ? prevActive.selectionStart : null;
+  const prevSelEnd = typeof prevActive?.selectionEnd === 'number' ? prevActive.selectionEnd : null;
+
+  if (targetWsId && bodyEl.dataset?.wsId === targetWsId) {
+    const curCommitEl = document.getElementById('ha-sync-commit-inp');
+    const curTagEl = document.getElementById('ha-sync-tag-inp');
+    if (curCommitEl || curTagEl) {
+      state.wsHarvestAuditDraftInputs[targetWsId] = {
+        commit: curCommitEl ? String(curCommitEl.value || '') : state.wsHarvestAuditDraftInputs[targetWsId]?.commit,
+        tag: curTagEl ? String(curTagEl.value || '') : state.wsHarvestAuditDraftInputs[targetWsId]?.tag,
+      };
+    }
   }
 
   const statusMeta = st => {
@@ -3271,7 +3318,7 @@ function renderHarvestAuditModal(wsId) {
       const detailsHtml =
         Array.isArray(chk.details) && chk.details.length
           ? `<ul class="mt-1.5 space-y-0.5 text-[11px] text-slate-600 list-disc list-inside">${chk.details
-              .map(d => `<li class="break-words">${esc(String(d))}</li>`)
+              .map(d => `<li class="break-words whitespace-pre-wrap">${esc(String(d))}</li>`)
               .join('')}</ul>`
           : '';
       return `
@@ -3287,8 +3334,12 @@ function renderHarvestAuditModal(wsId) {
     })
     .join('');
 
-  const defaultSha = esc(ws?.data_repo_head_sha || '');
-  const syncing = Boolean(state.wsHarvestAuditSyncing);
+  const liveDataSha = targetWsId ? state.wsGitStatusById?.[targetWsId]?.data_repo?.head_sha || '' : '';
+  const defaultSha = liveDataSha || ws?.data_repo_head_sha || '';
+  const savedInputs = targetWsId ? state.wsHarvestAuditDraftInputs[targetWsId] : null;
+  const commitVal = esc(savedInputs?.commit !== undefined ? savedInputs.commit : defaultSha);
+  const tagVal = esc(savedInputs?.tag !== undefined ? savedInputs.tag : '');
+  if (bodyEl.dataset) bodyEl.dataset.wsId = targetWsId || '';
   bodyEl.innerHTML = `
     <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
       <div class="p-2.5 rounded-xl border border-slate-200 bg-white">
@@ -3313,18 +3364,30 @@ function renderHarvestAuditModal(wsId) {
     <div class="p-3 rounded-xl border border-slate-200 bg-white space-y-2.5">
       <div class="font-semibold text-slate-800">两阶段交付状态同步（同步 Commit / 发布 Tag 至工作区 DRAFT.md）</div>
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-        <input id="ha-sync-commit-inp" type="text" value="${defaultSha}" placeholder="7-40 位数据仓 Commit SHA（可选）" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 badge-mono text-xs" />
-        <input id="ha-sync-tag-inp" type="text" placeholder="发布 Release Tag，如 v0.2.0-rc.50（可选）" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 badge-mono text-xs" />
+        <input id="ha-sync-commit-inp" type="text" value="${commitVal}" placeholder="7-40 位数据仓 Commit SHA（可选）" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 badge-mono text-xs" />
+        <input id="ha-sync-tag-inp" type="text" value="${tagVal}" placeholder="发布 Release Tag，如 v0.2.0-rc.50（可选）" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 badge-mono text-xs" />
       </div>
       <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
         <div class="flex flex-wrap items-center gap-1.5">
-          <button type="button" data-harvest-action="clean-tmp" class="px-2.5 py-1.5 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 font-semibold">清理 tmp</button>
+          <button type="button" data-harvest-action="clean-tmp" ${cleaning || syncing ? 'disabled' : ''} class="px-2.5 py-1.5 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 font-semibold disabled:opacity-50">${cleaning ? '清理中…' : '清理 tmp'}</button>
           <button type="button" data-harvest-action="open-drafts" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 font-semibold">跳转待结单草案</button>
         </div>
-        <button type="button" data-harvest-action="sync-delivery" ${syncing ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800 font-semibold disabled:opacity-50">${syncing ? '同步中…' : '同步交付状态'}</button>
+        <button type="button" data-harvest-action="sync-delivery" ${syncing || cleaning ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800 font-semibold disabled:opacity-50">${syncing ? '同步中…' : '同步交付状态'}</button>
       </div>
     </div>
   `;
+
+  if (prevId) {
+    const nextEl = document.getElementById(prevId);
+    if (nextEl && typeof nextEl.focus === 'function') {
+      nextEl.focus();
+      if (prevSelStart !== null && typeof nextEl.setSelectionRange === 'function') {
+        try {
+          nextEl.setSelectionRange(prevSelStart, prevSelEnd ?? prevSelStart);
+        } catch {}
+      }
+    }
+  }
 }
 
 function openHarvestAuditModal(wsId) {
@@ -4426,6 +4489,8 @@ function splitAcpUserPrompt(rawText, injectedContext) {
   const hasPreamble =
     trimmedStart.startsWith('[TaskFlow Directory Layout]') ||
     trimmedStart.startsWith('[TaskFlow Goal & Contract Anchor]') ||
+    trimmedStart.startsWith('[TaskFlow Controlled Subsession Orchestration]') ||
+    trimmedStart.startsWith('[TaskFlow 派生子会话') ||
     trimmedStart.startsWith('[Shared Resources & Credentials]') ||
     trimmedStart.startsWith('[TaskFlow Migrated Session Resume Context]');
   if (hasPreamble) {
@@ -4445,6 +4510,8 @@ function summarizeInjectedContextTags(sysCtx) {
   const tags = [];
   if (txt.includes('[TaskFlow Directory Layout]')) tags.push('目录布局');
   if (txt.includes('[TaskFlow Goal & Contract Anchor]')) tags.push('目标契约锚点');
+  if (txt.includes('[TaskFlow Controlled Subsession Orchestration]')) tags.push('受控子会话编排');
+  if (txt.includes('[TaskFlow 派生子会话')) tags.push('派生子会话感知');
   if (txt.includes('[Shared Resources & Credentials]')) tags.push('共享资源与凭据');
   if (txt.includes('[TaskFlow Migrated Session Resume Context]')) tags.push('迁移续接上下文');
   return tags.length ? tags : ['运行上下文'];
@@ -15754,14 +15821,31 @@ document.addEventListener('click', async e => {
     const wsId = state.wsHarvestAuditModalWsId || state.liveConsole?.wsId;
     if (!wsId) return;
     if (act === 'refresh') {
+      if (
+        state.wsHarvestAuditLoading[wsId] ||
+        state.wsHarvestAuditSyncingByWs[wsId] ||
+        state.wsHarvestAuditCleaningByWs[wsId]
+      ) {
+        return;
+      }
       await loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: false });
     } else if (act === 'clean-tmp') {
+      if (state.wsHarvestAuditCleaningByWs[wsId] || state.wsHarvestAuditSyncingByWs[wsId]) {
+        return;
+      }
+      state.wsHarvestAuditCleaningByWs[wsId] = true;
+      renderHarvestAuditModal(wsId);
       try {
         await api.cleanWorkspaceTmp(wsId);
         toast('工作区临时目录已清理');
         await loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: false });
       } catch (err) {
         toast(`清理临时目录失败: ${err.message}`, true);
+      } finally {
+        state.wsHarvestAuditCleaningByWs[wsId] = false;
+        if (state.wsHarvestAuditModalWsId === wsId) {
+          renderHarvestAuditModal(wsId);
+        }
       }
     } else if (act === 'open-drafts') {
       closeModal('harvest-audit-modal');
@@ -15769,16 +15853,20 @@ document.addEventListener('click', async e => {
         state.liveConsole.fullscreen = false;
         syncWorkspaceConsoleHeaderMeta();
       }
+      draftsMod?.openDispatchedForWorkspace?.(wsId, { skipLoad: true });
       switchTab('drafts');
-      draftsMod?.openDispatchedForWorkspace?.(wsId);
     } else if (act === 'sync-delivery') {
+      if (state.wsHarvestAuditSyncingByWs[wsId] || state.wsHarvestAuditCleaningByWs[wsId]) {
+        return;
+      }
       const commitSha = String(document.getElementById('ha-sync-commit-inp')?.value || '').trim();
       const releaseTag = String(document.getElementById('ha-sync-tag-inp')?.value || '').trim();
       if (!commitSha && !releaseTag) {
         toast('请至少填写 Commit SHA 或 Release Tag', true);
         return;
       }
-      state.wsHarvestAuditSyncing = true;
+      state.wsHarvestAuditDraftInputs[wsId] = { commit: commitSha, tag: releaseTag };
+      state.wsHarvestAuditSyncingByWs[wsId] = true;
       renderHarvestAuditModal(wsId);
       try {
         const res = await api.syncWorkspaceDeliveryState(wsId, {
@@ -15786,15 +15874,21 @@ document.addEventListener('click', async e => {
           release_tag: releaseTag || null,
         });
         const cnt = Array.isArray(res?.updated_draft_ids) ? res.updated_draft_ids.length : 0;
-        const msg = res?.deferred_draft_md_flush
-          ? `已落库交付状态（${cnt} 份草案）；工作区运行中，将在空闲后自动回刷 DRAFT.md`
-          : `已同步 ${cnt} 份草案交付状态并刷新 DRAFT.md`;
+        const flushedCnt = Array.isArray(res?.flushed_draft_md_ids) ? res.flushed_draft_md_ids.length : 0;
+        const msg =
+          cnt === 0
+            ? '当前工作区无待同步的 DISPATCHED 草案'
+            : res?.deferred_draft_md_flush
+              ? `已落库交付状态（${cnt} 份草案）；工作区运行中，将在空闲后自动回刷 DRAFT.md`
+              : flushedCnt > 0
+                ? `已同步 ${cnt} 份草案交付状态并刷新 ${flushedCnt} 份 DRAFT.md`
+                : `已同步 ${cnt} 份草案交付状态（DRAFT.md 已是最新）`;
         toast(msg);
-        await loadWorkspaceHarvestAudit(wsId, { refresh: false, silent: false });
+        await loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: false });
       } catch (err) {
         toast(`同步交付状态失败: ${err.message}`, true);
       } finally {
-        state.wsHarvestAuditSyncing = false;
+        state.wsHarvestAuditSyncingByWs[wsId] = false;
         if (state.wsHarvestAuditModalWsId === wsId) {
           renderHarvestAuditModal(wsId);
         }
@@ -15818,6 +15912,17 @@ document.addEventListener('click', async e => {
 });
 
 document.addEventListener('input', e => {
+  if (e.target.id === 'ha-sync-commit-inp' || e.target.id === 'ha-sync-tag-inp') {
+    const wsId = state.wsHarvestAuditModalWsId;
+    if (wsId) {
+      const prev = state.wsHarvestAuditDraftInputs[wsId] || {};
+      state.wsHarvestAuditDraftInputs[wsId] = {
+        commit: e.target.id === 'ha-sync-commit-inp' ? e.target.value : prev.commit,
+        tag: e.target.id === 'ha-sync-tag-inp' ? e.target.value : prev.tag,
+      };
+    }
+    return;
+  }
   if (e.target.id === 'fe-editor-textarea' && feState.editing) {
     feState.editDraft = e.target.value;
     const badge = document.getElementById('fe-editor-dirty-badge');
@@ -16000,6 +16105,7 @@ document.addEventListener('keydown', e => {
     return;
   }
   const modalOrder = [
+    'harvest-audit-modal',
     'draft-att-preview-modal',
     'ws-file-preview-modal',
     'draft-reroute-modal',

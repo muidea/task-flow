@@ -113,6 +113,8 @@ impl TaskFlowRepo {
         .await
         .map_err(db_err)?;
 
+        crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, &rec.workspace_id)
+            .await?;
         let row: ManagedSubsessionRow =
             sqlx::query_as("SELECT * FROM workspace_managed_subsessions WHERE subsession_id = ?")
                 .bind(&rec.subsession_id)
@@ -225,6 +227,10 @@ impl TaskFlowRepo {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 1 {
+            crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id)
+                .await?;
+        }
         tx.commit().await.map_err(db_err)?;
         Ok(res.rows_affected() == 1)
     }
@@ -256,6 +262,10 @@ impl TaskFlowRepo {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 1 {
+            crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id)
+                .await?;
+        }
         tx.commit().await.map_err(db_err)?;
         Ok(res.rows_affected() == 1)
     }
@@ -285,6 +295,10 @@ impl TaskFlowRepo {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 1 {
+            crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id)
+                .await?;
+        }
         tx.commit().await.map_err(db_err)?;
         Ok(res.rows_affected() == 1)
     }
@@ -339,6 +353,7 @@ impl TaskFlowRepo {
                 "controlled subsession '{subsession_id}' cannot transition to REWORK_REQUESTED"
             )));
         }
+        crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id).await?;
 
         let row: ManagedSubsessionRow = sqlx::query_as(
             "SELECT * FROM workspace_managed_subsessions WHERE workspace_id = ? AND subsession_id = ?",
@@ -378,6 +393,7 @@ impl TaskFlowRepo {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id).await?;
         let row: ManagedSubsessionRow = sqlx::query_as(
             "SELECT * FROM workspace_managed_subsessions WHERE workspace_id = ? AND subsession_id = ?",
         )
@@ -413,6 +429,7 @@ impl TaskFlowRepo {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id).await?;
         let row: ManagedSubsessionRow = sqlx::query_as(
             "SELECT * FROM workspace_managed_subsessions WHERE workspace_id = ? AND subsession_id = ?",
         )
@@ -450,6 +467,10 @@ impl TaskFlowRepo {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 1 {
+            crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id)
+                .await?;
+        }
         tx.commit().await.map_err(db_err)?;
         Ok(res.rows_affected() == 1)
     }

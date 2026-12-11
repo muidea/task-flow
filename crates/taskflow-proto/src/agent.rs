@@ -241,6 +241,14 @@ pub struct WorkspaceRecoveryContextResponse {
     pub orchestrator_token: Option<String>,
     #[serde(default)]
     pub runtime_seq: u64,
+    #[serde(default)]
+    pub common_goal: Option<String>,
+    #[serde(default)]
+    pub retention_policy: Option<WorkspaceRetentionPolicy>,
+    #[serde(default)]
+    pub context_manifest: Option<WorkspaceContextManifest>,
+    #[serde(default)]
+    pub metadata_version: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

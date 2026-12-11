@@ -2,7 +2,8 @@ use crate::{
     builtin_git::BuiltinGitService,
     messages::{
         MigrationExecuteMsg, TaskItemActionMsg, WorkspaceActionMsg, WorkspaceContextMutateMsg,
-        WorkspaceCreateMsg, WorkspaceDeleteMsg, WorkspaceDispatchNextMsg, WorkspaceHandoverMsg,
+        WorkspaceCreateMsg, WorkspaceDeleteMsg, WorkspaceDispatchNextMsg,
+        WorkspaceFlushDeliveryMdMsg, WorkspaceFlushDeliveryMdResult, WorkspaceHandoverMsg,
         WorkspaceProposalsMsg, WorkspaceReclaimSubsessionsMsg, WorkspaceReportMsg,
         WorkspaceSchedulableEvent, WorkspaceStateCommitMsg, decode_agent_http_error,
         extract_payload, reply_result,
@@ -36,6 +37,7 @@ pub const CONTROL_WORKSPACES_DISPATCH_NEXT: &str = "control/workspaces/dispatch-
 pub const CONTROL_WORKSPACES_CONTEXT_MUTATE: &str = "control/workspaces/context-mutate/v1";
 pub const CONTROL_WORKSPACES_RECLAIM_SUBSESSIONS: &str =
     "control/workspaces/reclaim-subsessions/v1";
+pub const CONTROL_WORKSPACES_FLUSH_DELIVERY_MD: &str = "control/workspaces/flush-delivery-md/v1";
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct StateLedgerConfig {
@@ -172,7 +174,8 @@ impl Module for StateLedgerModule {
                 SubscriptionSpec::new(207, target.clone(), CONTROL_PROPOSALS_SUBMIT),
                 SubscriptionSpec::new(208, target.clone(), CONTROL_WORKSPACES_DISPATCH_NEXT),
                 SubscriptionSpec::new(209, target.clone(), CONTROL_WORKSPACES_CONTEXT_MUTATE),
-                SubscriptionSpec::new(210, target, CONTROL_WORKSPACES_RECLAIM_SUBSESSIONS),
+                SubscriptionSpec::new(210, target.clone(), CONTROL_WORKSPACES_RECLAIM_SUBSESSIONS),
+                SubscriptionSpec::new(211, target, CONTROL_WORKSPACES_FLUSH_DELIVERY_MD),
             ],
         }))
     }
@@ -1007,28 +1010,34 @@ impl SerialHandler for StateLedgerHandler {
                     let mut reclaimed_main_review = false;
                     if let Some(ref trigger_item_id) = msg.req.trigger_item_id {
                         if item_done || item_session_idle {
-                            let mut summary = crate::subsession_lifecycle::extract_outcome_preview(
-                                msg.req.structured_outcome.as_ref(),
-                            );
-                            let mut reported_turn_id =
-                                crate::subsession_lifecycle::extract_outcome_turn_id(
-                                    msg.req.structured_outcome.as_ref(),
-                                );
-                            if (summary.is_none() || reported_turn_id.is_none())
-                                && let Ok(it) = lease.get_task_item(trigger_item_id).await
-                            {
-                                if summary.is_none() {
-                                    summary = crate::subsession_lifecycle::extract_outcome_preview(
-                                        it.structured_outcome.as_ref(),
-                                    );
-                                }
-                                if reported_turn_id.is_none() {
-                                    reported_turn_id =
-                                        crate::subsession_lifecycle::extract_outcome_turn_id(
-                                            it.structured_outcome.as_ref(),
-                                        );
-                                }
-                            }
+                            let (summary, reported_turn_id, has_v25_harvest, has_any_outcome) =
+                                if let Some(val) = msg.req.structured_outcome.as_ref() {
+                                    (
+                                        crate::subsession_lifecycle::extract_outcome_preview(Some(
+                                            val,
+                                        )),
+                                        crate::subsession_lifecycle::extract_outcome_turn_id(Some(
+                                            val,
+                                        )),
+                                        val.get("turn_harvest").is_some(),
+                                        true,
+                                    )
+                                } else if let Ok(it) = lease.get_task_item(trigger_item_id).await
+                                    && let Some(val) = it.structured_outcome.as_ref()
+                                {
+                                    (
+                                        crate::subsession_lifecycle::extract_outcome_preview(Some(
+                                            val,
+                                        )),
+                                        crate::subsession_lifecycle::extract_outcome_turn_id(Some(
+                                            val,
+                                        )),
+                                        val.get("turn_harvest").is_some(),
+                                        true,
+                                    )
+                                } else {
+                                    (None, None, false, false)
+                                };
                             if let Ok(reclaimed) = lease
                                 .complete_main_subsession_reclaim(
                                     &msg.workspace_id,
@@ -1040,6 +1049,36 @@ impl SerialHandler for StateLedgerHandler {
                                 && !reclaimed.is_empty()
                             {
                                 reclaimed_main_review = true;
+                            } else if reported_turn_id.is_none()
+                                && has_any_outcome
+                                && !has_v25_harvest
+                            {
+                                let legacy_ids: Vec<String> = lease
+                                    .list_workspace_active_subsession_drafts(&msg.workspace_id)
+                                    .await
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .filter(|d| {
+                                        d.subsession_reclaim_status
+                                            == Some(taskflow_proto::SubsessionReclaimStatus::MainReclaiming)
+                                            && d.main_review_item_id.as_deref()
+                                                == Some(trigger_item_id.as_str())
+                                    })
+                                    .map(|d| d.draft_id)
+                                    .collect();
+                                if !legacy_ids.is_empty()
+                                    && let Ok(reclaimed) = lease
+                                        .complete_main_subsession_reclaim_for_draft_ids(
+                                            &msg.workspace_id,
+                                            trigger_item_id,
+                                            &legacy_ids,
+                                            summary.as_deref(),
+                                        )
+                                        .await
+                                    && !reclaimed.is_empty()
+                                {
+                                    reclaimed_main_review = true;
+                                }
                             }
                         } else if item_terminal_fail {
                             let note = msg
@@ -1167,7 +1206,7 @@ impl SerialHandler for StateLedgerHandler {
                             )
                             .await;
                         let can_flush_delivery_md = if let Ok(lease) = repo_handle.acquire() {
-                            lease
+                            let ws_idle = lease
                                 .get_workspace(&ws_id)
                                 .await
                                 .map(|w| {
@@ -1178,7 +1217,19 @@ impl SerialHandler for StateLedgerHandler {
                                             | WorkspaceStatus::Migrating
                                     )
                                 })
-                                .unwrap_or(false)
+                                .unwrap_or(false);
+                            let has_blocking = if ws_idle {
+                                lease
+                                    .list_workspace_items(&ws_id)
+                                    .await
+                                    .map(|items| {
+                                        items.into_iter().any(|it| it.is_blocking_serial_dispatch())
+                                    })
+                                    .unwrap_or(true)
+                            } else {
+                                true
+                            };
+                            ws_idle && !has_blocking
                         } else {
                             false
                         };
@@ -1189,6 +1240,7 @@ impl SerialHandler for StateLedgerHandler {
                                 &http,
                                 &cluster_token,
                                 advertise_url.as_deref(),
+                                &dispatch_locks,
                                 &ws_id,
                                 None,
                             )
@@ -1333,6 +1385,28 @@ impl SerialHandler for StateLedgerHandler {
                     (*msg).clone(),
                 )
                 .await;
+                reply_result(res)
+            }
+            CONTROL_WORKSPACES_FLUSH_DELIVERY_MD => {
+                let msg = extract_payload::<WorkspaceFlushDeliveryMdMsg>(&message)?;
+                let res =
+                    crate::subsession_lifecycle::flush_pending_delivery_markdown_for_workspace(
+                        &self.repo_handle,
+                        self.git_handle.as_ref(),
+                        &self.http,
+                        &self.config.cluster_token,
+                        self.config.control_advertise_url.as_deref(),
+                        &self.dispatch_locks,
+                        &msg.workspace_id,
+                        msg.draft_ids.as_deref(),
+                    )
+                    .await
+                    .map(|(flushed_ids, deferred)| {
+                        WorkspaceFlushDeliveryMdResult {
+                            flushed_ids,
+                            deferred,
+                        }
+                    });
                 reply_result(res)
             }
             CONTROL_WORKSPACES_DISPATCH_NEXT => {
@@ -2084,7 +2158,11 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
             &node,
             &taskflow_proto::WorkspaceGitStatusQuery {
                 refresh_remote: false,
-                scope: taskflow_proto::GitStatusScopeFilter::Data,
+                scope: if ws.process_data_store.as_ref().is_some_and(|p| p.enabled) {
+                    taskflow_proto::GitStatusScopeFilter::All
+                } else {
+                    taskflow_proto::GitStatusScopeFilter::Workspace
+                },
                 force: false,
                 include_diff_stat: true,
                 base_sha: None,

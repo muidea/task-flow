@@ -10748,3 +10748,353 @@ async fn main_review_turn_id_isolates_concurrent_and_same_second_reclaims() {
     );
     assert_eq!(settled_b[0].main_review_turn_id, None);
 }
+
+#[tokio::test]
+async fn v25_delivery_sync_metadata_reclaim_isolation_manifest_caps_and_audit_invalidation() {
+    use taskflow_proto::{
+        DraftDispatchAudit, DraftDispatchMode, DraftDomain, DraftKind, DraftSource, DraftStatus,
+        FeatureContextEntry, HarvestAuditLevel, PatchWorkspaceRequest, SubsessionReclaimStatus,
+        WorkspaceContextManifest, WorkspaceHarvestAuditReport,
+    };
+    use taskflow_storage::{CreateDraftRecord, CreateManagedSubsessionRecord, DraftDispatchRecord};
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.create_workspace(
+        CreateWorkspaceRequest {
+            workspace_id: Some("ws-v25-reg".into()),
+            name: "v25 Regression".into(),
+            owner_group: "default".into(),
+            common_goal: "Verify v2.5 delivery, reclaim & manifest invariants".into(),
+            retention_policy: WorkspaceRetentionPolicy::default(),
+            git_source: GitRepoSource::default(),
+            default_input_timeout: InteractionTimeoutPolicy::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 1024,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    let mk_dispatched = |title: &str, sk: &str| {
+        let repo = &repo;
+        let title = title.to_string();
+        let sk = sk.to_string();
+        async move {
+            let d = repo
+                .create_draft(CreateDraftRecord {
+                    draft_id: None,
+                    raw_content: format!("{title} raw"),
+                    source: DraftSource::WebQuick,
+                    source_token_id: None,
+                    external_ref: None,
+                    title: Some(title),
+                    domain: Some(DraftDomain::Work),
+                    kind: Some(DraftKind::Todo),
+                    tags: vec![],
+                    priority: None,
+                    initial_locked_fields: None,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            repo.mark_draft_dispatched(DraftDispatchRecord {
+                draft_id: d.draft_id.clone(),
+                dispatched_mode: DraftDispatchMode::WorkTask,
+                workspace_id: "ws-v25-reg".into(),
+                task_id: Some(format!("tsk-{sk}")),
+                item_id: Some(format!("itm-{sk}")),
+                session_key: Some(sk),
+                commit_sha: None,
+                attachment_updates: vec![],
+            })
+            .await
+            .unwrap();
+            d.draft_id
+        }
+    };
+
+    let d1 = mk_dispatched("Reg 1", "draft-r1").await;
+    let d2 = mk_dispatched("Reg 2", "draft-r2").await;
+    let d3 = mk_dispatched("Reg 3", "draft-r3").await;
+    let d4 = mk_dispatched("Reg 4", "draft-r4").await;
+
+    // 1. delivery_md_pending + delivery_sync_note lifecycle
+    let updated = repo
+        .record_drafts_delivery_state(
+            "ws-v25-reg",
+            &[d1.clone(), d2.clone()],
+            Some("abc1234"),
+            Some("v0.2.0-rc.50"),
+            Some("  shipped cleanly  "),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.len(), 2);
+    assert!(updated.iter().all(|d| d.delivery_md_pending));
+    assert!(
+        updated
+            .iter()
+            .all(|d| d.delivery_sync_note.as_deref() == Some("shipped cleanly"))
+    );
+
+    let pending = repo
+        .list_workspace_drafts_pending_delivery_md_flush("ws-v25-reg")
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 2);
+
+    assert_eq!(
+        repo.clear_drafts_delivery_md_pending("ws-v25-reg", std::slice::from_ref(&d1))
+            .await
+            .unwrap(),
+        1
+    );
+    let pending_after = repo
+        .list_workspace_drafts_pending_delivery_md_flush("ws-v25-reg")
+        .await
+        .unwrap();
+    assert_eq!(pending_after.len(), 1);
+    assert_eq!(pending_after[0].draft_id, d2);
+
+    // Followup clears stale delivery columns on d2
+    let d2_followup = repo
+        .record_draft_followup(
+            &d2,
+            None,
+            "tsk-fup",
+            "itm-fup",
+            "draft-fup",
+            Some("GAPS_FOUND"),
+            Some("needs fix"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(d2_followup.delivered_commit_sha, None);
+    assert_eq!(d2_followup.delivered_release_tag, None);
+    assert!(!d2_followup.delivery_md_pending);
+    assert_eq!(d2_followup.delivery_sync_note, None);
+
+    // Reopen clears delivery columns on d3
+    repo.record_drafts_delivery_state(
+        "ws-v25-reg",
+        std::slice::from_ref(&d3),
+        Some("deadbeef"),
+        Some("v0.2.0-rc.51"),
+        Some("done note"),
+    )
+    .await
+    .unwrap();
+    repo.complete_draft(&d3, Some("signed off".into()), "admin")
+        .await
+        .unwrap();
+    let d3_reopened = repo.reopen_draft(&d3).await.unwrap();
+    assert_eq!(d3_reopened.status, DraftStatus::Triaged);
+    assert_eq!(d3_reopened.delivered_commit_sha, None);
+    assert_eq!(d3_reopened.delivered_release_tag, None);
+    assert!(!d3_reopened.delivery_md_pending);
+    assert_eq!(d3_reopened.delivery_sync_note, None);
+
+    // Prepare reroute clears delivery columns on d4
+    repo.record_drafts_delivery_state(
+        "ws-v25-reg",
+        std::slice::from_ref(&d4),
+        Some("feedcafe"),
+        None,
+        Some("reroute note"),
+    )
+    .await
+    .unwrap();
+    let d4_reroute = repo
+        .prepare_draft_for_reroute(
+            &d4,
+            DraftDispatchAudit {
+                from_workspace_id: "ws-v25-reg".into(),
+                to_workspace_id: "ws-other".into(),
+                from_task_id: Some("tsk-draft-r4".into()),
+                from_item_id: Some("itm-draft-r4".into()),
+                from_session_key: Some("draft-r4".into()),
+                reason: Some("move".into()),
+                rerouted_at: "2026-12-12T00:00:00Z".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(d4_reroute.delivered_commit_sha, None);
+    assert!(!d4_reroute.delivery_md_pending);
+    assert_eq!(d4_reroute.delivery_sync_note, None);
+
+    // 2. complete_main_subsession_reclaim_for_draft_ids handles explicit draft IDs even when turn_id is stamped
+    repo.mark_draft_subsession_pending_reclaim(&d1, "itm-draft-r1")
+        .await
+        .unwrap();
+    repo.claim_pending_main_reclaim_drafts("ws-v25-reg", Some(std::slice::from_ref(&d1)))
+        .await
+        .unwrap();
+    repo.set_drafts_main_review_item_id(std::slice::from_ref(&d1), "main-legacy", Some("trv_v25"))
+        .await
+        .unwrap();
+    assert!(
+        repo.complete_main_subsession_reclaim("ws-v25-reg", "main-legacy", None, Some("skip"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let settled = repo
+        .complete_main_subsession_reclaim_for_draft_ids(
+            "ws-v25-reg",
+            "main-legacy",
+            std::slice::from_ref(&d1),
+            Some("legacy agent settled"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(settled.len(), 1);
+    assert_eq!(
+        settled[0].subsession_reclaim_status,
+        Some(SubsessionReclaimStatus::Reclaimed)
+    );
+    assert_eq!(settled[0].main_review_turn_id, None);
+    assert_eq!(
+        settled[0].main_review_summary.as_deref(),
+        Some("legacy agent settled")
+    );
+
+    // 3. harvest audit invalidation across subsession & delivery mutations
+    let report = WorkspaceHarvestAuditReport {
+        workspace_id: "ws-v25-reg".into(),
+        level: HarvestAuditLevel::Healthy,
+        audited_at: "2026-12-12T00:00:00Z".into(),
+        cached: false,
+        node_online: true,
+        pending_dispatched_drafts: 0,
+        tmp_reclaimable_bytes: 0,
+        checks: vec![],
+    };
+    repo.update_workspace_harvest_audit("ws-v25-reg", Some(&report))
+        .await
+        .unwrap();
+    assert!(
+        repo.get_workspace("ws-v25-reg")
+            .await
+            .unwrap()
+            .last_harvest_audit
+            .is_some()
+    );
+    repo.create_managed_subsession(CreateManagedSubsessionRecord {
+        subsession_id: "SUB-INV-1".into(),
+        workspace_id: "ws-v25-reg".into(),
+        session_key: "sub-inv1".into(),
+        parent_session_key: "main".into(),
+        title: "t".into(),
+        goal: "g".into(),
+        context_brief: "b".into(),
+        context_files: vec![],
+        task_id: "tsk-sub".into(),
+        item_id: "itm-sub".into(),
+    })
+    .await
+    .unwrap();
+    assert!(
+        repo.get_workspace("ws-v25-reg")
+            .await
+            .unwrap()
+            .last_harvest_audit
+            .is_none(),
+        "subsession creation must invalidate cached harvest audit"
+    );
+
+    // 4. validate_context_manifest rejects traversal, control chars, long paths, and tier caps
+    let bad_manifests = vec![
+        WorkspaceContextManifest {
+            tier0_charter_files: vec!["docs/../secret.md".into()],
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            tier0_charter_files: vec!["docs/bad\x07.md".into()],
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            tier0_charter_files: vec![format!("{}.md", "a".repeat(255))],
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            tier0_charter_files: (0..33).map(|i| format!("docs/t0_{i}.md")).collect(),
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            tier2_index_files: (0..33).map(|i| format!("docs/t2_{i}.md")).collect(),
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            feature_context_map: (0..65)
+                .map(|i| FeatureContextEntry {
+                    feature_key: format!("feat-{i}"),
+                    match_keywords: vec!["kw".into()],
+                    spec_files: vec!["docs/spec.md".into()],
+                    test_commands: vec![],
+                })
+                .collect(),
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            feature_context_map: vec![FeatureContextEntry {
+                feature_key: "too-many-kw".into(),
+                match_keywords: (0..17).map(|i| format!("kw-{i}")).collect(),
+                spec_files: vec!["docs/spec.md".into()],
+                test_commands: vec![],
+            }],
+            ..Default::default()
+        },
+    ];
+    for m in bad_manifests {
+        let err = repo
+            .patch_workspace(
+                "ws-v25-reg",
+                PatchWorkspaceRequest {
+                    context_manifest: Some(m),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TaskFlowError::InvalidRequest(_)),
+            "got {err:?}"
+        );
+    }
+    let ok_manifest = WorkspaceContextManifest {
+        tier0_charter_files: vec!["artifacts/charter.md".into()],
+        tier2_index_files: vec!["README.md".into()],
+        feature_context_map: vec![FeatureContextEntry {
+            feature_key: "core".into(),
+            match_keywords: vec!["core".into()],
+            spec_files: vec!["docs/core.md".into()],
+            test_commands: vec!["cargo test".into()],
+        }],
+        ..Default::default()
+    };
+    let patched_ws = repo
+        .patch_workspace(
+            "ws-v25-reg",
+            PatchWorkspaceRequest {
+                context_manifest: Some(ok_manifest),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(patched_ws.metadata_version, 2);
+}

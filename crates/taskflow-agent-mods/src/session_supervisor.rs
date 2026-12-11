@@ -1100,7 +1100,13 @@ impl SerialHandler for SessionSupervisorHandler {
             }
             AGENT_WORKSPACE_FENCED => {
                 let ev = message.payload::<WorkspaceFencedEvent>()?;
-                fence_kill_workspace(&self.workspaces, &ev.workspace_id, ev.expected_epoch).await;
+                fence_kill_workspace(
+                    &self.workspaces,
+                    Some(&git_lease),
+                    &ev.workspace_id,
+                    ev.expected_epoch,
+                )
+                .await;
                 Ok(Arc::new(()))
             }
             AGENT_WORKSPACE_ITEM_EXECUTE => {
@@ -1258,7 +1264,8 @@ impl SerialHandler for SessionSupervisorHandler {
             }
             AGENT_WORKSPACE_SYNC_RESOURCES => {
                 let msg = message.payload::<WorkspaceSyncResourcesMsg>()?;
-                let res = handle_sync_workspace_resources(&self.workspaces, &msg.0).await;
+                let res =
+                    handle_sync_workspace_resources(&self.workspaces, &git_lease, &msg.0).await;
                 reply_result(res)
             }
             other => Err(FrameworkError::Unroutable(other.to_string())),
@@ -1457,7 +1464,7 @@ async fn activate_workspace_session(
         last_activity_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         ring: Arc::new(StdMutex::new({
             let mut r = OutputRingBuffer::new(&req.workspace_id, DEFAULT_RING_CAPACITY_BYTES);
-            r.set_redactor(initial_redactor);
+            r.set_redactor(initial_redactor.clone());
             r
         })),
         pending_redactor: None,
@@ -1479,6 +1486,7 @@ async fn activate_workspace_session(
         let mut map = workspaces.write().await;
         map.insert(req.workspace_id.clone(), rt.clone());
     }
+    git_lease.set_workspace_redactor(&req.workspace_id, initial_redactor);
 
     let mut pid = None;
     if let (Some(task), Some(item)) = (
@@ -1591,6 +1599,7 @@ async fn inject_workspace_directory_env(
 
 async fn handle_sync_workspace_resources(
     workspaces: &WorkspaceMap,
+    git_lease: &GitWorkspaceService,
     req: &SyncWorkspaceResourcesRequest,
 ) -> TaskFlowResult<SyncWorkspaceResourcesResponse> {
     let rt = workspaces
@@ -1627,7 +1636,7 @@ async fn handle_sync_workspace_resources(
             .with_orchestrator_token(orch_tok_for_redact.as_deref()),
     );
     let rule_count = eff_redactor.rule_count();
-    let stale_sessions: Vec<PersistentAcpSession> = {
+    let (stale_sessions, git_redactor): (Vec<PersistentAcpSession>, Arc<SecretRedactor>) = {
         let mut g = rt.lock().await;
         if g.epoch != req.epoch || g.instance_token != req.instance_token {
             return Err(TaskFlowError::EpochFenced(format!(
@@ -1647,14 +1656,16 @@ async fn handle_sync_workspace_resources(
                 sess.client.set_redactor(merged.clone());
             }
             g.pending_redactor = Some(eff_redactor);
-            Vec::new()
+            (Vec::new(), merged)
         } else {
             g.pending_redactor = None;
-            g.ring.lock().unwrap().set_redactor(eff_redactor);
+            g.ring.lock().unwrap().set_redactor(eff_redactor.clone());
             g.session_summaries.clear();
-            g.sessions.drain().map(|(_, s)| s).collect()
+            let drained = g.sessions.drain().map(|(_, s)| s).collect();
+            (drained, eff_redactor)
         }
     };
+    git_lease.set_workspace_redactor(&req.workspace_id, git_redactor);
     for sess in stale_sessions {
         sess.client.terminate().await;
     }
@@ -1978,19 +1989,48 @@ async fn handle_sync_workspace_metadata(
         })?;
     let (epoch, instance_token, goal_changed, can_idle_checkpoint) = {
         let mut g = rt.lock().await;
-        if req.epoch > 0 && g.epoch != req.epoch {
+        if g.fenced {
+            return Err(TaskFlowError::EpochFenced(format!(
+                "workspace {} is fenced",
+                req.workspace_id
+            )));
+        }
+        if req.epoch <= 0 || g.epoch != req.epoch {
             return Err(TaskFlowError::EpochFenced(format!(
                 "workspace {} is at epoch {}, expected {}",
                 req.workspace_id, g.epoch, req.epoch
             )));
         }
-        if !req.instance_token.is_empty() && g.instance_token != req.instance_token {
+        if req.instance_token.trim().is_empty() || g.instance_token != req.instance_token {
             return Err(TaskFlowError::EpochFenced(format!(
                 "workspace {} instance_token mismatch at epoch {}",
                 req.workspace_id, g.epoch
             )));
         }
-        if req.metadata_version > 0 && req.metadata_version < g.metadata_version {
+        let name_changed = req.name.as_ref().is_some_and(|v| *v != g.name);
+        let goal_field_changed = req
+            .common_goal
+            .as_ref()
+            .is_some_and(|v| *v != g.common_goal);
+        let retention_changed = req
+            .retention_policy
+            .as_ref()
+            .is_some_and(|v| *v != g.retention_policy);
+        let manifest_changed = req
+            .context_manifest
+            .as_ref()
+            .is_some_and(|v| *v != g.context_manifest);
+        let tier0_changed = req
+            .context_manifest
+            .as_ref()
+            .is_some_and(|v| v.tier0_charter_files != g.context_manifest.tier0_charter_files);
+        let any_field_changed =
+            name_changed || goal_field_changed || retention_changed || manifest_changed;
+
+        if req.metadata_version > 0
+            && (req.metadata_version < g.metadata_version
+                || (req.metadata_version == g.metadata_version && !any_field_changed))
+        {
             return Ok(SyncWorkspaceMetadataResponse {
                 workspace_id: req.workspace_id.clone(),
                 synced: true,
@@ -1999,23 +2039,27 @@ async fn handle_sync_workspace_metadata(
                 synced_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             });
         }
-        let mut changed_goal = false;
+        if req.metadata_version == 0 && !any_field_changed {
+            return Ok(SyncWorkspaceMetadataResponse {
+                workspace_id: req.workspace_id.clone(),
+                synced: true,
+                goal_changed: false,
+                checkpoint_triggered: false,
+                synced_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            });
+        }
+
+        let changed_goal = goal_field_changed || tier0_changed;
         if let Some(ref name) = req.name {
             g.name = name.clone();
         }
-        if let Some(ref goal) = req.common_goal
-            && *goal != g.common_goal
-        {
+        if let Some(ref goal) = req.common_goal {
             g.common_goal = goal.clone();
-            changed_goal = true;
         }
         if let Some(ref pol) = req.retention_policy {
             g.retention_policy = pol.clone();
         }
         if let Some(ref manifest) = req.context_manifest {
-            if manifest.tier0_charter_files != g.context_manifest.tier0_charter_files {
-                changed_goal = true;
-            }
             g.context_manifest = manifest.clone();
         }
         if req.metadata_version > g.metadata_version {
@@ -2026,7 +2070,11 @@ async fn handle_sync_workspace_metadata(
         if changed_goal {
             g.pending_goal_anchor_refresh = true;
         }
-        let can_ckpt = !g.is_busy_for_new_execution() && !g.git_repo_url.trim().is_empty();
+        let context_json_changed = goal_field_changed || retention_changed;
+        let can_ckpt = context_json_changed
+            && matches!(g.status, WorkspaceStatus::Idle | WorkspaceStatus::Completed)
+            && !g.is_busy_for_new_execution()
+            && !g.git_repo_url.trim().is_empty();
         (g.epoch, g.instance_token.clone(), changed_goal, can_ckpt)
     };
 
@@ -4179,6 +4227,7 @@ async fn quiesce_workspace_inner(
 
 async fn fence_kill_workspace(
     workspaces: &WorkspaceMap,
+    git_lease: Option<&GitWorkspaceService>,
     workspace_id: &str,
     expected_epoch: Option<i64>,
 ) {
@@ -4199,6 +4248,9 @@ async fn fence_kill_workspace(
             stop_active_run(&mut g, StopReason::Fenced).await;
             (io_lock, ws_dir, tmp_dir)
         };
+        if let Some(gl) = git_lease {
+            gl.remove_workspace_redactor(workspace_id);
+        }
         let _io_guard = io_lock.lock().await;
         wipe_legacy_workspace_runtime_resources(&ws_dir);
         wipe_runtime_resources(&tmp_dir);
@@ -4907,6 +4959,10 @@ async fn recover_workspace_after_restart(
     let mut recovered_resources: Option<taskflow_proto::ResolvedWorkspaceResourcesPayload> = None;
     let mut recovered_orchestrator_token: Option<String> = None;
     let mut recovered_runtime_seq: u64 = 0;
+    let mut recovered_common_goal: Option<String> = None;
+    let mut recovered_retention_policy: Option<WorkspaceRetentionPolicy> = None;
+    let mut recovered_context_manifest: Option<WorkspaceContextManifest> = None;
+    let mut recovered_metadata_version: Option<i64> = None;
     let tmp_dir = git_lease.workspace_tmp_dir(&rec.workspace_id);
 
     match fetch_recovery_context_with_retry(http, config, &rec.workspace_id).await {
@@ -4968,6 +5024,10 @@ async fn recover_workspace_after_restart(
             recovered_resources = ctx_resp.resolved_resources;
             recovered_orchestrator_token = ctx_resp.orchestrator_token;
             recovered_runtime_seq = ctx_resp.runtime_seq;
+            recovered_common_goal = ctx_resp.common_goal;
+            recovered_retention_policy = ctx_resp.retention_policy;
+            recovered_context_manifest = ctx_resp.context_manifest;
+            recovered_metadata_version = Some(ctx_resp.metadata_version);
         }
         RecoveryContextFetch::Unreachable => {}
     }
@@ -5107,7 +5167,8 @@ async fn recover_workspace_after_restart(
         };
     let rec_redactor =
         Arc::new(base_redactor.with_orchestrator_token(recovered_orchestrator_token.as_deref()));
-    ring.lock().unwrap().set_redactor(rec_redactor);
+    ring.lock().unwrap().set_redactor(rec_redactor.clone());
+    git_lease.set_workspace_redactor(&rec.workspace_id, rec_redactor);
 
     let recovered_seq_seed = if confirmed_by_control {
         recovered_runtime_seq.max(rec.runtime_seq).saturating_add(1)
@@ -5119,16 +5180,20 @@ async fn recover_workspace_after_restart(
         name: recovered_workspace_name
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| rec.workspace_id.clone()),
-        common_goal: ctx_file
-            .as_ref()
-            .map(|c| c.common_goal.clone())
-            .unwrap_or_default(),
-        retention_policy: ctx_file
-            .as_ref()
-            .map(|c| c.retention_policy.clone())
-            .unwrap_or_default(),
-        context_manifest: WorkspaceContextManifest::default(),
-        metadata_version: 1,
+        common_goal: recovered_common_goal.unwrap_or_else(|| {
+            ctx_file
+                .as_ref()
+                .map(|c| c.common_goal.clone())
+                .unwrap_or_default()
+        }),
+        retention_policy: recovered_retention_policy.unwrap_or_else(|| {
+            ctx_file
+                .as_ref()
+                .map(|c| c.retention_policy.clone())
+                .unwrap_or_default()
+        }),
+        context_manifest: recovered_context_manifest.unwrap_or_default(),
+        metadata_version: recovered_metadata_version.unwrap_or(1).max(1),
         pending_goal_anchor_refresh: false,
         session_anchor_cursors: HashMap::new(),
         default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
@@ -5856,13 +5921,24 @@ fn clip_chars_budget(raw: &str, max_chars: usize) -> String {
     out
 }
 
-fn extract_draft_id_from_text(text: &str) -> Option<String> {
+fn extract_all_draft_ids_from_text(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
     for tok in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_') {
-        if tok.starts_with("DRF-") && tok.len() >= 10 && tok.len() <= 32 {
-            return Some(tok.to_string());
+        if tok.starts_with("DRF-")
+            && tok.len() >= 10
+            && tok.len() <= 32
+            && !out
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(tok))
+        {
+            out.push(tok.to_string());
         }
     }
-    None
+    out
+}
+
+fn extract_draft_id_from_text(text: &str) -> Option<String> {
+    extract_all_draft_ids_from_text(text).into_iter().next()
 }
 
 fn is_safe_workspace_rel_path(rel: &str) -> bool {
@@ -5885,7 +5961,7 @@ fn compute_t0_fingerprint(
     h.update(metadata_version.to_string().as_bytes());
     h.update(b"\n");
     let canon_root = std::fs::canonicalize(workspace_dir).ok();
-    for rel in tier0_files {
+    for rel in tier0_files.iter().take(32) {
         h.update(rel.as_bytes());
         h.update(b":");
         if !is_safe_workspace_rel_path(rel) {
@@ -5910,6 +5986,8 @@ fn compute_t0_fingerprint(
                 && let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH)
             {
                 h.update(dur.as_secs().to_string().as_bytes());
+                h.update(b".");
+                h.update(dur.subsec_nanos().to_string().as_bytes());
             }
             if meta.len() <= 256 * 1024
                 && let Ok(bytes) = std::fs::read(&candidate)
@@ -5968,6 +6046,9 @@ fn read_first_unchecked_items(
         return Vec::new();
     };
     let path = workspace_dir.join("drafts").join(did).join("DRAFT.md");
+    if !std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 256 * 1024) {
+        return Vec::new();
+    }
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return Vec::new();
     };
@@ -6801,23 +6882,26 @@ async fn sync_config_option_update_if_needed(
 #[derive(Debug, Default)]
 struct AssistantTextRing {
     current: String,
+    current_chars: usize,
     segments: VecDeque<String>,
 }
 
 impl AssistantTextRing {
     const MAX_SEGMENTS: usize = 3;
     const MAX_SEGMENT_CHARS: usize = 16_000;
+    const DRAIN_HYSTERESIS_CHARS: usize = 4_096;
 
     fn push_text(&mut self, text: &str) {
         if text.is_empty() {
             return;
         }
         self.current.push_str(text);
-        if self.current.chars().count() > Self::MAX_SEGMENT_CHARS {
-            let total = self.current.chars().count();
-            let drop_n = total - Self::MAX_SEGMENT_CHARS;
+        self.current_chars = self.current_chars.saturating_add(text.chars().count());
+        if self.current_chars > Self::MAX_SEGMENT_CHARS + Self::DRAIN_HYSTERESIS_CHARS {
+            let drop_n = self.current_chars - Self::MAX_SEGMENT_CHARS;
             if let Some((byte_idx, _)) = self.current.char_indices().nth(drop_n) {
                 self.current.drain(..byte_idx);
+                self.current_chars = Self::MAX_SEGMENT_CHARS;
             }
         }
     }
@@ -6825,6 +6909,7 @@ impl AssistantTextRing {
     fn seal_segment(&mut self) {
         let trimmed = self.current.trim().to_string();
         self.current.clear();
+        self.current_chars = 0;
         if trimmed.is_empty() {
             return;
         }
@@ -6844,30 +6929,61 @@ impl AssistantTextRing {
     }
 }
 
-fn find_last_fenced_harvest_block(text: &str) -> Option<&str> {
-    let mut search_from = 0usize;
-    let mut best: Option<&str> = None;
+fn find_fenced_harvest_span(text: &str, from: usize) -> Option<(usize, usize, usize, usize)> {
+    let mut search_from = from;
     while let Some(rel) = text[search_from..].find("```") {
         let open_pos = search_from + rel;
         let after_ticks = &text[open_pos + 3..];
-        let Some(nl_rel) = after_ticks.find('\n') else {
-            break;
-        };
+        let nl_rel = after_ticks.find('\n')?;
         let lang = after_ticks[..nl_rel].trim().to_ascii_lowercase();
         let body_start = open_pos + 3 + nl_rel + 1;
         if lang == "taskflow-harvest" {
-            if let Some(close_rel) = text[body_start..]
-                .find("\n```")
-                .or_else(|| text[body_start..].find("```"))
-            {
-                best = Some(text[body_start..body_start + close_rel].trim());
-                search_from = body_start + close_rel + 3;
-                continue;
+            let rest = &text[body_start..];
+            if let Some(close_rel) = rest.find("\n```") {
+                return Some((
+                    open_pos,
+                    body_start,
+                    body_start + close_rel,
+                    body_start + close_rel + 4,
+                ));
+            } else if let Some(close_rel) = rest.find("```") {
+                return Some((
+                    open_pos,
+                    body_start,
+                    body_start + close_rel,
+                    body_start + close_rel + 3,
+                ));
             }
         }
         search_from = body_start;
     }
+    None
+}
+
+fn find_last_fenced_harvest_block(text: &str) -> Option<&str> {
+    let mut search_from = 0usize;
+    let mut best: Option<&str> = None;
+    while let Some((_, body_start, body_end, next_pos)) =
+        find_fenced_harvest_span(text, search_from)
+    {
+        best = Some(text[body_start..body_end].trim());
+        search_from = next_pos;
+    }
     best
+}
+
+fn strip_fenced_harvest_blocks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while let Some((open_pos, _, _, close_end)) = find_fenced_harvest_span(text, cursor) {
+        out.push_str(&text[cursor..open_pos]);
+        cursor = close_end;
+    }
+    if cursor == 0 {
+        return text.to_string();
+    }
+    out.push_str(&text[cursor..]);
+    out
 }
 
 fn contains_harvest_template_placeholder(raw: &str, rec: &TurnHarvestRecord) -> bool {
@@ -6896,42 +7012,113 @@ fn harvest_scope_is_compatible(
     scope: Option<&str>,
     task_id: &str,
     item_id: &str,
-    draft_id: Option<&str>,
+    allowed_draft_ids: &[String],
     session_key: &str,
 ) -> bool {
     let Some(sc) = scope.map(str::trim).filter(|s| !s.is_empty()) else {
         return true;
     };
-    let lower = sc.to_ascii_lowercase();
-    let check_prefixed = |prefix: &str, expected: Option<&str>| -> bool {
-        let mut rest = lower.as_str();
-        while let Some(pos) = rest.find(prefix) {
-            let tok: String = rest[pos..]
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                .collect();
-            if tok.len() > prefix.len() {
-                let Some(exp) = expected else {
-                    return false;
-                };
-                if !tok.eq_ignore_ascii_case(exp) {
-                    return false;
-                }
-            }
-            rest = &rest[pos + prefix.len()..];
+    let tokens: Vec<String> = sc
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if tokens.is_empty() {
+        return false;
+    }
+
+    let task_low = task_id.trim().to_ascii_lowercase();
+    let item_low = item_id.trim().to_ascii_lowercase();
+    let session_low = session_key.trim().to_ascii_lowercase();
+    let draft_lows: Vec<String> = allowed_draft_ids
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    for tok in &tokens {
+        if tok.starts_with("tsk-") && tok.len() > 4 && (task_low.is_empty() || tok != &task_low) {
+            return false;
         }
-        true
-    };
-    if !check_prefixed("tsk-", Some(task_id))
-        || !check_prefixed("itm-", Some(item_id))
-        || !check_prefixed("drf-", draft_id)
+        if tok.starts_with("itm-") && tok.len() > 4 && (item_low.is_empty() || tok != &item_low) {
+            return false;
+        }
+        if tok.starts_with("drf-")
+            && tok.len() > 4
+            && !draft_lows.is_empty()
+            && !draft_lows.iter().any(|d| d == tok)
+        {
+            return false;
+        }
+    }
+
+    let matched_task = !task_low.is_empty() && tokens.iter().any(|t| t == &task_low);
+    let matched_item = !item_low.is_empty() && tokens.iter().any(|t| t == &item_low);
+    let matched_draft =
+        !draft_lows.is_empty() && tokens.iter().any(|t| draft_lows.iter().any(|d| d == t));
+    let matched_session = !session_low.is_empty() && tokens.iter().any(|t| t == &session_low);
+
+    if draft_lows.is_empty()
+        && tokens.iter().any(|t| t.starts_with("drf-") && t.len() > 4)
+        && !(matched_task || matched_item)
     {
         return false;
     }
-    (!task_id.is_empty() && lower.contains(&task_id.to_ascii_lowercase()))
-        || (!item_id.is_empty() && lower.contains(&item_id.to_ascii_lowercase()))
-        || draft_id.is_some_and(|d| !d.is_empty() && lower.contains(&d.to_ascii_lowercase()))
-        || (!session_key.is_empty() && lower.contains(&session_key.to_ascii_lowercase()))
+
+    let is_ephemeral = taskflow_proto::is_ephemeral_subsession_key(session_key);
+    for tok in &tokens {
+        if (tok.starts_with("sub-") && tok.len() > 4)
+            || (tok.starts_with("draft-") && tok.len() > 6)
+        {
+            if is_ephemeral {
+                if tok != &session_low {
+                    return false;
+                }
+            } else if !(matched_task || matched_item || matched_draft) {
+                return false;
+            }
+        }
+    }
+
+    matched_task || matched_item || matched_draft || matched_session
+}
+
+fn clip_tail_chars(raw: &str, max_chars: usize) -> String {
+    let total = raw.chars().count();
+    if total <= max_chars {
+        return raw.to_string();
+    }
+    if max_chars <= 3 {
+        return raw.chars().skip(total - max_chars).collect();
+    }
+    let tail: String = raw.chars().skip(total - (max_chars - 3)).collect();
+    format!("...{tail}")
+}
+
+fn is_transitional_filler_segment(s: &str) -> bool {
+    let trimmed = s.trim();
+    let count = trimmed.chars().count();
+    if count >= 40 {
+        return false;
+    }
+    const PREFIXES: [&str; 12] = [
+        "正在",
+        "让我",
+        "下面",
+        "接下来",
+        "好的，",
+        "好的,",
+        "稍等",
+        "开始",
+        "Running",
+        "Checking",
+        "Let me",
+        "Now I",
+    ];
+    let lower = trimmed.to_ascii_lowercase();
+    PREFIXES
+        .iter()
+        .any(|p| trimmed.starts_with(p) || lower.starts_with(&p.to_ascii_lowercase()))
 }
 
 fn clean_final_segment_summary(
@@ -6940,7 +7127,8 @@ fn clean_final_segment_summary(
     redactor: &SecretRedactor,
 ) -> String {
     let clean_seg = |raw: &str| -> String {
-        let redacted = redactor.redact_str(raw);
+        let stripped = strip_fenced_harvest_blocks(raw);
+        let redacted = redactor.redact_str(&stripped);
         redacted.trim().to_string()
     };
     let non_empty: Vec<String> = segments
@@ -6950,23 +7138,33 @@ fn clean_final_segment_summary(
         .collect();
     let chosen = if non_empty.is_empty() {
         clean_seg(fallback)
-    } else if non_empty.len() >= 2 && non_empty.last().is_some_and(|s| s.chars().count() < 40) {
-        let prev = &non_empty[non_empty.len() - 2];
-        let tail = &non_empty[non_empty.len() - 1];
-        if prev.len() >= 40 || prev.chars().count() >= 15 {
-            format!("{prev}\n{tail}")
-        } else {
-            tail.clone()
+    } else {
+        let last_idx = non_empty.len() - 1;
+        let tail = &non_empty[last_idx];
+        let sub_idx = non_empty
+            .iter()
+            .rposition(|s| !is_transitional_filler_segment(s) && s.chars().count() >= 15)
+            .or_else(|| {
+                non_empty
+                    .iter()
+                    .rposition(|s| !is_transitional_filler_segment(s))
+            });
+
+        match sub_idx {
+            Some(idx) if idx == last_idx => tail.clone(),
+            Some(idx) => {
+                if !is_transitional_filler_segment(tail) && tail.chars().count() < 40 {
+                    let prev_budget = 1200usize.saturating_sub(tail.chars().count() + 1);
+                    let prev_clipped = clip_tail_chars(&non_empty[idx], prev_budget);
+                    format!("{prev_clipped}\n{tail}")
+                } else {
+                    non_empty[idx].clone()
+                }
+            }
+            None => tail.clone(),
         }
-    } else {
-        non_empty.last().cloned().unwrap_or_default()
     };
-    let total = chosen.chars().count();
-    if total <= 1200 {
-        chosen
-    } else {
-        chosen.chars().take(1200).collect()
-    }
+    clip_tail_chars(&chosen, 1200)
 }
 
 fn extract_turn_harvest(
@@ -6975,7 +7173,7 @@ fn extract_turn_harvest(
     redactor: &SecretRedactor,
     task_id: &str,
     item_id: &str,
-    draft_id: Option<&str>,
+    allowed_draft_ids: &[String],
     session_key: &str,
 ) -> TurnHarvestRecord {
     const MAX_HARVEST_BLOCK_BYTES: usize = 8192;
@@ -6994,7 +7192,7 @@ fn extract_turn_harvest(
                 parsed.scope.as_deref(),
                 task_id,
                 item_id,
-                draft_id,
+                allowed_draft_ids,
                 session_key,
             )
         {
@@ -7029,11 +7227,14 @@ fn extract_turn_harvest(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_recent_delivery_in_shared_facts(
     shared_facts: &mut Value,
     task_id: &str,
     item_id: &str,
     session_key: &str,
+    session_mode: SessionMode,
+    turn_count: u32,
     harvest: &TurnHarvestRecord,
     updated_at: &str,
 ) {
@@ -7049,14 +7250,23 @@ fn record_recent_delivery_in_shared_facts(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    entries.retain(|e| {
-        !(e.get("item_id").and_then(Value::as_str) == Some(item_id)
-            && e.get("session_key").and_then(Value::as_str) == Some(session_key))
-    });
+    if session_mode == SessionMode::SingleTurn {
+        entries.retain(|e| {
+            !(e.get("item_id").and_then(Value::as_str) == Some(item_id)
+                && e.get("session_key").and_then(Value::as_str) == Some(session_key))
+        });
+    } else if turn_count > 0 {
+        entries.retain(|e| {
+            !(e.get("item_id").and_then(Value::as_str) == Some(item_id)
+                && e.get("session_key").and_then(Value::as_str) == Some(session_key)
+                && e.get("turn_count").and_then(Value::as_u64) == Some(turn_count as u64))
+        });
+    }
     entries.push(json!({
         "task_id": task_id,
         "item_id": item_id,
         "session_key": session_key,
+        "turn_count": turn_count,
         "summary": clip_chars_budget(&harvest.summary, 240),
         "goal_alignment": harvest.goal_alignment,
         "open_items": harvest.open_items.iter().take(3).cloned().collect::<Vec<_>>(),
@@ -7067,6 +7277,45 @@ fn record_recent_delivery_in_shared_facts(
         entries.drain(..drop_n);
     }
     obj.insert("recent_deliveries".to_string(), Value::Array(entries));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_flushed_acp_msg_chunk(
+    ring: &Arc<StdMutex<OutputRingBuffer>>,
+    jsonl_batcher: &mut SessionJsonlBatcher,
+    ws_id: &str,
+    task_id: &str,
+    item_id: &str,
+    session_key: &str,
+    turn_index: u32,
+    msg_tail: String,
+    assistant_chunks: &mut String,
+    text_ring: &mut AssistantTextRing,
+) {
+    if msg_tail.is_empty() {
+        return;
+    }
+    assistant_chunks.push_str(&msg_tail);
+    text_ring.push_text(&msg_tail);
+    let mut rec = SessionUpdateRecord {
+        seq: 0,
+        workspace_id: ws_id.to_string(),
+        task_id: task_id.to_string(),
+        item_id: item_id.to_string(),
+        session_key: session_key.to_string(),
+        turn_index,
+        kind: SessionUpdateKind::AgentMessageChunk,
+        payload: json!({ "content": { "type": "text", "text": msg_tail } }),
+        timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+    };
+    let seq = ring
+        .lock()
+        .unwrap()
+        .push_session_update_preredacted(rec.clone());
+    rec.seq = seq;
+    if let Ok(val) = serde_json::to_value(&rec) {
+        jsonl_batcher.push(&val);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7109,6 +7358,19 @@ async fn push_redacted_acp_event(
             redactor.redact_json_value(&mut ev.payload);
         }
         SessionUpdateKind::ToolCall => {
+            let msg_tail = msg_redact.flush(&redactor);
+            emit_flushed_acp_msg_chunk(
+                ring,
+                jsonl_batcher,
+                ws_id,
+                task_id,
+                item_id,
+                session_key,
+                turn_index,
+                msg_tail,
+                assistant_chunks,
+                text_ring,
+            );
             text_ring.seal_segment();
             redactor.redact_json_value(&mut ev.payload);
         }
@@ -7159,29 +7421,18 @@ async fn flush_acp_text_redaction(
         r.redactor()
     };
     let msg_tail = msg_redact.flush(&redactor);
-    if !msg_tail.is_empty() {
-        assistant_chunks.push_str(&msg_tail);
-        text_ring.push_text(&msg_tail);
-        let mut rec = SessionUpdateRecord {
-            seq: 0,
-            workspace_id: ws_id.to_string(),
-            task_id: task_id.to_string(),
-            item_id: item_id.to_string(),
-            session_key: session_key.to_string(),
-            turn_index,
-            kind: SessionUpdateKind::AgentMessageChunk,
-            payload: json!({ "content": { "type": "text", "text": msg_tail } }),
-            timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-        };
-        let seq = ring
-            .lock()
-            .unwrap()
-            .push_session_update_preredacted(rec.clone());
-        rec.seq = seq;
-        if let Ok(val) = serde_json::to_value(&rec) {
-            jsonl_batcher.push(&val);
-        }
-    }
+    emit_flushed_acp_msg_chunk(
+        ring,
+        jsonl_batcher,
+        ws_id,
+        task_id,
+        item_id,
+        session_key,
+        turn_index,
+        msg_tail,
+        assistant_chunks,
+        text_ring,
+    );
     text_ring.seal_segment();
     let thought_tail = thought_redact.flush(&redactor);
     if !thought_tail.is_empty() {
@@ -7810,44 +8061,66 @@ async fn launch_acp_turn(
                 .await
                 .map(|m| m.len())
                 .unwrap_or(0);
-            let (goal_anchor_block, next_anchor_cursor) = {
+            let (
+                manifest_snap,
+                goal_snap,
+                meta_ver_snap,
+                pending_refresh_snap,
+                cursor_snap,
+                shared_facts_snap,
+            ) = {
                 let g = rt.lock().await;
-                let t0_fp = compute_t0_fingerprint(
-                    &workspace_dir,
-                    &g.context_manifest.tier0_charter_files,
-                    &g.common_goal,
+                (
+                    g.context_manifest.clone(),
+                    g.common_goal.clone(),
                     g.metadata_version,
+                    g.pending_goal_anchor_refresh,
+                    g.session_anchor_cursors
+                        .get(&session_key)
+                        .cloned()
+                        .unwrap_or_default(),
+                    g.shared_facts_pending.clone(),
+                )
+            };
+            let ws_dir_anchor = workspace_dir.clone();
+            let sess_key_anchor = session_key.clone();
+            let task_id_anchor = task.task_id.clone();
+            let item_id_anchor = item.item_id.clone();
+            let item_name_anchor = item.name.clone();
+            let prompt_anchor = prompt_text.clone();
+            let has_boot_anchor = bootstrap.is_some();
+            let (goal_anchor_block, next_anchor_cursor) = tokio::task::spawn_blocking(move || {
+                let t0_fp = compute_t0_fingerprint(
+                    &ws_dir_anchor,
+                    &manifest_snap.tier0_charter_files,
+                    &goal_snap,
+                    meta_ver_snap,
                 );
-                let cursor = g
-                    .session_anchor_cursors
-                    .get(&session_key)
-                    .cloned()
-                    .unwrap_or_default();
                 if should_inject_goal_anchor(
                     turn_index,
-                    bootstrap.is_some(),
-                    &item.item_id,
-                    g.pending_goal_anchor_refresh,
+                    has_boot_anchor,
+                    &item_id_anchor,
+                    pending_refresh_snap,
                     &t0_fp,
                     current_jsonl_bytes,
-                    &g.context_manifest,
-                    &cursor,
+                    &manifest_snap,
+                    &cursor_snap,
                 ) {
                     let anchor = compose_budgeted_goal_anchor(&GoalAnchorInput {
-                        session_key: &session_key,
-                        common_goal: &g.common_goal,
-                        manifest: &g.context_manifest,
-                        task_id: &task.task_id,
-                        item_id: &item.item_id,
-                        item_name: &item.name,
-                        prompt_text: &prompt_text,
-                        workspace_dir: &workspace_dir,
-                        shared_facts: &g.shared_facts_pending,
+                        session_key: &sess_key_anchor,
+                        common_goal: &goal_snap,
+                        manifest: &manifest_snap,
+                        task_id: &task_id_anchor,
+                        item_id: &item_id_anchor,
+                        item_name: &item_name_anchor,
+                        prompt_text: &prompt_anchor,
+                        workspace_dir: &ws_dir_anchor,
+                        shared_facts: &shared_facts_snap,
                     });
                     (
                         Some(anchor),
                         Some(SessionAnchorCursor {
-                            last_anchored_item_id: Some(item.item_id.clone()),
+                            last_anchored_item_id: Some(item_id_anchor),
                             last_anchored_turn: turn_index,
                             last_anchored_log_bytes: current_jsonl_bytes,
                             last_t0_fingerprint: Some(t0_fp),
@@ -7856,7 +8129,9 @@ async fn launch_acp_turn(
                 } else {
                     (None, None)
                 }
-            };
+            })
+            .await
+            .unwrap_or((None, None));
             let mut ctx_sections: Vec<String> = Vec::new();
             if let Some(hint) = data_dir_hint {
                 ctx_sections.push(hint);
@@ -7884,20 +8159,6 @@ async fn launch_acp_turn(
 
             let turn_index_opt = {
                 let mut g = rt.lock().await;
-                if let Some(cursor) = next_anchor_cursor {
-                    g.session_anchor_cursors.insert(session_key.clone(), cursor);
-                    g.pending_goal_anchor_refresh = false;
-                }
-                if (item_system_context.is_some() || active_turn_id.is_some())
-                    && let Some(active_item) = g.active_item.as_mut()
-                {
-                    let mut c = resolve_acp_item_config(active_item);
-                    let mut changed = c.system_context.take().is_some();
-                    changed |= c.turn_id.take().is_some();
-                    if changed && let Ok(val) = serde_json::to_value(&c) {
-                        active_item.driver_config = Some(val);
-                    }
-                }
                 let active_ok = g.epoch == epoch
                     && g.active_acp_turn
                         .as_ref()
@@ -7910,9 +8171,25 @@ async fn launch_acp_turn(
                         }
                     }
                     None
-                } else if let Some(ref mut active_turn) = g.active_acp_turn {
-                    active_turn.client = Some(client.clone());
-                    active_turn.acp_session_id = Some(acp_session_id.clone());
+                } else {
+                    if let Some(cursor) = next_anchor_cursor {
+                        g.session_anchor_cursors.insert(session_key.clone(), cursor);
+                        g.pending_goal_anchor_refresh = false;
+                    }
+                    if (item_system_context.is_some() || active_turn_id.is_some())
+                        && let Some(active_item) = g.active_item.as_mut()
+                    {
+                        let mut c = resolve_acp_item_config(active_item);
+                        let mut changed = c.system_context.take().is_some();
+                        changed |= c.turn_id.take().is_some();
+                        if changed && let Ok(val) = serde_json::to_value(&c) {
+                            active_item.driver_config = Some(val);
+                        }
+                    }
+                    if let Some(ref mut active_turn) = g.active_acp_turn {
+                        active_turn.client = Some(client.clone());
+                        active_turn.acp_session_id = Some(acp_session_id.clone());
+                    }
                     let activity_now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
                     g.last_activity_at = activity_now.clone();
                     let mut computed_idx = turn_index;
@@ -7934,8 +8211,6 @@ async fn launch_acp_turn(
                         g.session_summaries.insert(session_key.clone(), summary);
                     }
                     Some((computed_idx, modes, runtime_meta))
-                } else {
-                    None
                 }
             };
             let Some((turn_index, available_modes, mut current_runtime_meta)) = turn_index_opt
@@ -8594,15 +8869,20 @@ async fn launch_acp_turn(
                     match turn_res {
                         Ok(stop_reason) => {
                             let redactor = g.ring.lock().unwrap().redactor();
-                            let linked_draft_id = extract_draft_id_from_text(&raw_user_prompt)
-                                .or_else(|| extract_draft_id_from_text(&item.name));
+                            let mut linked_draft_ids =
+                                extract_all_draft_ids_from_text(&raw_user_prompt);
+                            for did in extract_all_draft_ids_from_text(&item.name) {
+                                if !linked_draft_ids.iter().any(|x| x.eq_ignore_ascii_case(&did)) {
+                                    linked_draft_ids.push(did);
+                                }
+                            }
                             let harvest = extract_turn_harvest(
                                 &text_ring.snapshot_segments(),
                                 &assistant_chunks,
                                 &redactor,
                                 &task.task_id,
                                 &item.item_id,
-                                linked_draft_id.as_deref(),
+                                &linked_draft_ids,
                                 &session_key,
                             );
                             if session_mode == SessionMode::SingleTurn
@@ -8613,6 +8893,8 @@ async fn launch_acp_turn(
                                     &task.task_id,
                                     &item.item_id,
                                     &session_key,
+                                    session_mode,
+                                    tc,
                                     &harvest,
                                     &now_str,
                                 );
@@ -10119,8 +10401,10 @@ async fn commit_idle_maintenance_checkpoint(
     for commit_attempt in 0..2usize {
         let (rev, facts_snapshot, retention, goal, repo_url, git_tok, ws_dir_ckpt) = {
             let mut g = rt.lock().await;
-            if g.epoch != expected_epoch
+            if g.fenced
+                || g.epoch != expected_epoch
                 || g.instance_token != instance_token
+                || !matches!(g.status, WorkspaceStatus::Idle | WorkspaceStatus::Completed)
                 || g.is_busy_for_new_execution()
                 || g.git_repo_url.trim().is_empty()
             {
@@ -14764,7 +15048,7 @@ while True:
         let state_path = tmp.path().join(".taskflow/runtime_state.json");
         assert!(state_path.exists());
 
-        super::fence_kill_workspace(&workspaces, "WS-FENCE-IO", Some(1)).await;
+        super::fence_kill_workspace(&workspaces, None, "WS-FENCE-IO", Some(1)).await;
         assert!(!state_path.exists());
 
         super::persist_runtime_state_serialized(&rt, "node-1")
@@ -14946,14 +15230,14 @@ while True:
             &redactor,
             "TSK-1",
             "ITM-1",
-            None,
+            &[],
             "main",
         );
         assert_eq!(h_seg.source_kind, "FINAL_SEGMENT");
         assert!(h_seg.summary.contains("已完成根因定位并修复"));
         assert!(!h_seg.summary.starts_with("正在排查"));
 
-        // 2) Template placeholder JSON must be rejected and downgraded to FINAL_SEGMENT + redacted.
+        // 2) Template placeholder JSON must be stripped, rejected, and downgraded to FINAL_SEGMENT + redacted.
         let placeholder_seg = vec![
             "这是最终结论：补齐了 API 校验并泄露了 super_secret_token_987654 需要脱敏。".to_string(),
             "```taskflow-harvest\n{\"scope\":\"TSK-xxxxxxxx\",\"goal_alignment\":\"PASS | INTENTIONAL_CHANGE\",\"summary\":\"artifacts/xxx.md\",\"verification\":[]}\n```".to_string(),
@@ -14964,26 +15248,25 @@ while True:
             &redactor,
             "TSK-1",
             "ITM-1",
-            None,
+            &[],
             "main",
         );
         assert_eq!(h_placeholder.source_kind, "FINAL_SEGMENT");
+        assert!(
+            h_placeholder.summary.contains("这是最终结论"),
+            "rejected harvest JSON must be stripped so preceding conclusion is preserved: {:?}",
+            h_placeholder.summary
+        );
         assert!(!h_placeholder.summary.contains("super_secret_token_987654"));
+        assert!(!h_placeholder.summary.contains("taskflow-harvest"));
 
         // 3) Mismatched scope must be rejected and downgraded.
         let wrong_scope = vec![
             "Finished task ITM-9 cleanly.".to_string(),
             "```taskflow-harvest\n{\"scope\":\"TSK-OTHER\",\"goal_alignment\":\"PASS\",\"summary\":\"Wrong task scope\"}\n```".to_string(),
         ];
-        let h_wrong = super::extract_turn_harvest(
-            &wrong_scope,
-            "",
-            &redactor,
-            "TSK-9",
-            "ITM-9",
-            None,
-            "main",
-        );
+        let h_wrong =
+            super::extract_turn_harvest(&wrong_scope, "", &redactor, "TSK-9", "ITM-9", &[], "main");
         assert_eq!(h_wrong.source_kind, "FINAL_SEGMENT");
 
         // 4) Valid structured block passes cleanly and redacts secrets.
@@ -14991,9 +15274,8 @@ while True:
             "Process note".to_string(),
             "```taskflow-harvest\n{\"scope\":\"ITM-42\",\"goal_alignment\":\"PASS\",\"summary\":\"Implemented harvest using key super_secret_token_987654 safely\",\"deliverables\":{\"workspace_docs\":[\"artifacts/product_spec_and_ui_invariants.md\"]},\"verification\":[\"cargo test -p taskflow-storage ok\"],\"open_items\":[]}\n```".to_string(),
         ];
-        let h_ok = super::extract_turn_harvest(
-            &valid_seg, "", &redactor, "TSK-42", "ITM-42", None, "main",
-        );
+        let h_ok =
+            super::extract_turn_harvest(&valid_seg, "", &redactor, "TSK-42", "ITM-42", &[], "main");
         assert_eq!(h_ok.source_kind, "STRUCTURED_BLOCK");
         assert_eq!(h_ok.goal_alignment.as_deref(), Some("PASS"));
         assert!(h_ok.summary.contains("Implemented harvest"));
@@ -15002,5 +15284,202 @@ while True:
             h_ok.verification,
             vec!["cargo test -p taskflow-storage ok".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn v25_harvest_scope_exact_tokens_filler_stripping_and_metadata_sync_guards() {
+        // 1. harvest_scope_is_compatible exact token matching & sub-* / draft-*
+        assert!(super::harvest_scope_is_compatible(
+            Some("DRF-1"),
+            "TSK-1",
+            "ITM-1",
+            &["DRF-1".into()],
+            "draft-1"
+        ));
+        assert!(!super::harvest_scope_is_compatible(
+            Some("DRF-10"),
+            "TSK-1",
+            "ITM-1",
+            &["DRF-1".into()],
+            "draft-1"
+        ));
+        assert!(!super::harvest_scope_is_compatible(
+            Some("ITM-10"),
+            "TSK-1",
+            "ITM-1",
+            &[],
+            "main"
+        ));
+        assert!(super::harvest_scope_is_compatible(
+            Some("sub-abc"),
+            "TSK-1",
+            "ITM-1",
+            &[],
+            "sub-abc"
+        ));
+        assert!(!super::harvest_scope_is_compatible(
+            Some("sub-other"),
+            "TSK-1",
+            "ITM-1",
+            &[],
+            "sub-abc"
+        ));
+
+        // 2. clean_final_segment_summary strips fenced harvest JSON & skips transitional fillers
+        let redactor = crate::runtime_resources::SecretRedactor::default();
+        let segs = vec![
+            "已完成核心代码实现并补齐全部回归测试用例。".to_string(),
+            "```taskflow-harvest\n{\"scope\":\"ITM-1\"}\n```\n正在收尾...".to_string(),
+        ];
+        let summary = super::clean_final_segment_summary(&segs, "fallback", &redactor);
+        assert!(
+            summary.contains("已完成核心代码实现并补齐全部回归测试用例"),
+            "unexpected summary: {summary}"
+        );
+        assert!(!summary.contains("正在收尾"));
+        assert!(!summary.contains("taskflow-harvest"));
+
+        // 3. handle_sync_workspace_metadata fencing / epoch / instance_token / version no-op guards
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws-meta");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let (rt, workspaces) =
+            make_test_runtime("WS-META", &ws_dir, None, None, WorkspaceStatus::Idle);
+        let git_lease =
+            GitWorkspaceService::new(&crate::git_workspace::GitWorkspaceConfig::default());
+        let http = reqwest::Client::new();
+        let cfg = SessionSupervisorConfig::default();
+
+        // Missing or wrong instance_token -> EpochFenced
+        let err_tok = super::handle_sync_workspace_metadata(
+            &workspaces,
+            &git_lease,
+            &http,
+            &cfg,
+            &taskflow_proto::SyncWorkspaceMetadataRequest {
+                workspace_id: "WS-META".into(),
+                epoch: 1,
+                instance_token: String::new(),
+                name: None,
+                common_goal: Some("G2".into()),
+                retention_policy: None,
+                context_manifest: None,
+                metadata_version: 2,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_tok, TaskFlowError::EpochFenced(_)));
+
+        // Epoch == 0 -> EpochFenced
+        let err_ep = super::handle_sync_workspace_metadata(
+            &workspaces,
+            &git_lease,
+            &http,
+            &cfg,
+            &taskflow_proto::SyncWorkspaceMetadataRequest {
+                workspace_id: "WS-META".into(),
+                epoch: 0,
+                instance_token: "tok-unit-1".into(),
+                name: None,
+                common_goal: Some("G2".into()),
+                retention_policy: None,
+                context_manifest: None,
+                metadata_version: 2,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_ep, TaskFlowError::EpochFenced(_)));
+
+        // Fenced runtime -> EpochFenced
+        rt.lock().await.fenced = true;
+        let err_fenced = super::handle_sync_workspace_metadata(
+            &workspaces,
+            &git_lease,
+            &http,
+            &cfg,
+            &taskflow_proto::SyncWorkspaceMetadataRequest {
+                workspace_id: "WS-META".into(),
+                epoch: 1,
+                instance_token: "tok-unit-1".into(),
+                name: None,
+                common_goal: Some("G2".into()),
+                retention_policy: None,
+                context_manifest: None,
+                metadata_version: 2,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_fenced, TaskFlowError::EpochFenced(_)));
+        rt.lock().await.fenced = false;
+
+        // Same version no-op short-circuits without marking pending_goal_anchor_refresh
+        let noop_resp = super::handle_sync_workspace_metadata(
+            &workspaces,
+            &git_lease,
+            &http,
+            &cfg,
+            &taskflow_proto::SyncWorkspaceMetadataRequest {
+                workspace_id: "WS-META".into(),
+                epoch: 1,
+                instance_token: "tok-unit-1".into(),
+                name: None,
+                common_goal: Some("test".into()),
+                retention_policy: None,
+                context_manifest: None,
+                metadata_version: 1,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!noop_resp.goal_changed);
+        assert!(!rt.lock().await.pending_goal_anchor_refresh);
+
+        // Version 2 updates goal & marks pending_goal_anchor_refresh
+        let ok_resp = super::handle_sync_workspace_metadata(
+            &workspaces,
+            &git_lease,
+            &http,
+            &cfg,
+            &taskflow_proto::SyncWorkspaceMetadataRequest {
+                workspace_id: "WS-META".into(),
+                epoch: 1,
+                instance_token: "tok-unit-1".into(),
+                name: None,
+                common_goal: Some("Updated Charter Goal".into()),
+                retention_policy: None,
+                context_manifest: None,
+                metadata_version: 2,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(ok_resp.goal_changed);
+        assert_eq!(rt.lock().await.common_goal, "Updated Charter Goal");
+        assert_eq!(rt.lock().await.metadata_version, 2);
+
+        // Stale version 1 must NOT revert version 2 goal
+        let stale_resp = super::handle_sync_workspace_metadata(
+            &workspaces,
+            &git_lease,
+            &http,
+            &cfg,
+            &taskflow_proto::SyncWorkspaceMetadataRequest {
+                workspace_id: "WS-META".into(),
+                epoch: 1,
+                instance_token: "tok-unit-1".into(),
+                name: None,
+                common_goal: Some("Stale Goal".into()),
+                retention_policy: None,
+                context_manifest: None,
+                metadata_version: 1,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!stale_resp.goal_changed);
+        assert_eq!(rt.lock().await.common_goal, "Updated Charter Goal");
     }
 }

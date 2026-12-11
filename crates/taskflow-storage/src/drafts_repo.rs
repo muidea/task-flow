@@ -244,6 +244,8 @@ struct DraftEntryRow {
     main_review_summary: Option<String>,
     delivered_commit_sha: Option<String>,
     delivered_release_tag: Option<String>,
+    delivery_md_pending: i64,
+    delivery_sync_note: Option<String>,
     created_at: String,
     updated_at: String,
 }
@@ -379,6 +381,8 @@ impl DraftEntryRow {
             main_review_summary: self.main_review_summary,
             delivered_commit_sha: self.delivered_commit_sha,
             delivered_release_tag: self.delivered_release_tag,
+            delivery_md_pending: self.delivery_md_pending != 0,
+            delivery_sync_note: self.delivery_sync_note,
             execution: None,
             submit_notice: None,
             attachments,
@@ -560,7 +564,7 @@ const DRAFT_ENTRY_SELECT: &str = r#"
            followup_count, last_review_status, last_review_note, last_reviewed_at,
            subsession_reclaim_status, subsession_reclaimed_at, subsession_destroyed_at,
            main_review_item_id, main_review_turn_id, main_review_summary,
-           delivered_commit_sha, delivered_release_tag,
+           delivered_commit_sha, delivered_release_tag, delivery_md_pending, delivery_sync_note,
            created_at, updated_at
     FROM draft_entries
 "#;
@@ -871,6 +875,7 @@ struct CompleteDraftLookupRow {
     completed_by: Option<String>,
     resolution_summary: Option<String>,
     dispatched_item_id: Option<String>,
+    dispatched_workspace_id: Option<String>,
 }
 
 #[derive(FromRow)]
@@ -2437,6 +2442,10 @@ impl TaskFlowRepo {
                 main_review_item_id = NULL,
                 main_review_turn_id = NULL,
                 main_review_summary = NULL,
+                delivered_commit_sha = NULL,
+                delivered_release_tag = NULL,
+                delivery_md_pending = 0,
+                delivery_sync_note = NULL,
                 reopen_count = reopen_count + 1,
                 updated_at = ?
             WHERE draft_id = ?
@@ -2449,6 +2458,12 @@ impl TaskFlowRepo {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if let Some(ref old_ws) = existing.dispatched_workspace_id {
+            invalidate_workspace_harvest_audit_tx(&mut tx, old_ws).await?;
+        }
+        if existing.dispatched_workspace_id.as_deref() != Some(to_ws.as_str()) {
+            invalidate_workspace_harvest_audit_tx(&mut tx, &to_ws).await?;
+        }
         let updated = get_draft_conn(&mut tx, draft_id).await?;
         tx.commit().await.map_err(db_err)?;
         Ok(updated)
@@ -2630,13 +2645,14 @@ impl TaskFlowRepo {
     /// attachments whose physical files can be removed from Control disk storage.
     pub async fn delete_draft(&self, draft_id: &str) -> TaskFlowResult<Vec<String>> {
         let mut tx = self.begin_write().await?;
-        let row: Option<(String,)> =
-            sqlx::query_as("SELECT status FROM draft_entries WHERE draft_id = ?")
-                .bind(draft_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db_err)?;
-        let Some((status_raw,)) = row else {
+        let row: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT status, dispatched_workspace_id FROM draft_entries WHERE draft_id = ?",
+        )
+        .bind(draft_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some((status_raw, dispatched_workspace_id)) = row else {
             return Err(TaskFlowError::NotFound(format!(
                 "draft '{draft_id}' not found"
             )));
@@ -2667,6 +2683,9 @@ impl TaskFlowRepo {
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+        if let Some(ref ws_id) = dispatched_workspace_id {
+            invalidate_workspace_harvest_audit_tx(&mut tx, ws_id).await?;
+        }
         tx.commit().await.map_err(db_err)?;
 
         Ok(paths.into_iter().filter_map(|(p,)| p).collect())
@@ -3243,6 +3262,7 @@ impl TaskFlowRepo {
             cfg.prompt = prompt_trimmed.clone();
             cfg.attachments = input.attachments.clone();
             cfg.system_context = input.main_system_context.clone();
+            cfg.turn_id = None;
             if let Some(ref m) = input.model {
                 cfg.model = Some(m.clone());
                 if m.to_ascii_lowercase().contains("orchestrator") && input.thought_level.is_none()
@@ -3278,6 +3298,7 @@ impl TaskFlowRepo {
         } else if let Some(ref sys_ctx) = input.main_system_context {
             let mut cfg = item.acp_driver_config().unwrap_or_default();
             cfg.system_context = Some(sys_ctx.clone());
+            cfg.turn_id = None;
             item = self
                 .patch_task_item_tx(
                     &mut tx,
@@ -3595,6 +3616,17 @@ impl TaskFlowRepo {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 1
+            && let Some((Some(ws_id),)) = sqlx::query_as::<_, (Option<String>,)>(
+                "SELECT dispatched_workspace_id FROM draft_entries WHERE draft_id = ?",
+            )
+            .bind(draft_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?
+        {
+            invalidate_workspace_harvest_audit_tx(&mut tx, &ws_id).await?;
+        }
         tx.commit().await.map_err(db_err)?;
         Ok(res.rows_affected() == 1)
     }
@@ -3981,7 +4013,7 @@ impl TaskFlowRepo {
     ) -> TaskFlowResult<DraftEntry> {
         let mut tx = self.begin_write().await?;
         let row: Option<CompleteDraftLookupRow> = sqlx::query_as(
-            "SELECT status, completed_at, completed_by, resolution_summary, dispatched_item_id FROM draft_entries WHERE draft_id = ?",
+            "SELECT status, completed_at, completed_by, resolution_summary, dispatched_item_id, dispatched_workspace_id FROM draft_entries WHERE draft_id = ?",
         )
         .bind(draft_id)
         .fetch_optional(&mut *tx)
@@ -3993,6 +4025,7 @@ impl TaskFlowRepo {
             completed_by: cur_completed_by,
             resolution_summary: cur_summary,
             dispatched_item_id,
+            dispatched_workspace_id,
         }) = row
         else {
             return Err(TaskFlowError::NotFound(format!(
@@ -4058,6 +4091,9 @@ impl TaskFlowRepo {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if let Some(ref ws_id) = dispatched_workspace_id {
+            invalidate_workspace_harvest_audit_tx(&mut tx, ws_id).await?;
+        }
 
         let updated = get_draft_conn(&mut tx, draft_id).await?;
         tx.commit().await.map_err(db_err)?;
@@ -4066,13 +4102,14 @@ impl TaskFlowRepo {
 
     pub async fn reopen_draft(&self, draft_id: &str) -> TaskFlowResult<DraftEntry> {
         let mut tx = self.begin_write().await?;
-        let row: Option<(String,)> =
-            sqlx::query_as("SELECT status FROM draft_entries WHERE draft_id = ?")
-                .bind(draft_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db_err)?;
-        let Some((status_raw,)) = row else {
+        let row: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT status, dispatched_workspace_id FROM draft_entries WHERE draft_id = ?",
+        )
+        .bind(draft_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some((status_raw, dispatched_workspace_id)) = row else {
             return Err(TaskFlowError::NotFound(format!(
                 "draft '{draft_id}' not found"
             )));
@@ -4111,6 +4148,10 @@ impl TaskFlowRepo {
                 END,
                 main_review_item_id = NULL,
                 main_review_turn_id = NULL,
+                delivered_commit_sha = NULL,
+                delivered_release_tag = NULL,
+                delivery_md_pending = 0,
+                delivery_sync_note = NULL,
                 reopen_count = reopen_count + ?,
                 updated_at = ?
             WHERE draft_id = ?
@@ -4122,6 +4163,9 @@ impl TaskFlowRepo {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if let Some(ref ws_id) = dispatched_workspace_id {
+            invalidate_workspace_harvest_audit_tx(&mut tx, ws_id).await?;
+        }
 
         let updated = get_draft_conn(&mut tx, draft_id).await?;
         tx.commit().await.map_err(db_err)?;
@@ -4361,12 +4405,23 @@ impl TaskFlowRepo {
               AND (subsession_reclaim_status IS NULL OR subsession_reclaim_status IN ('ACTIVE', 'RECLAIM_FAILED'))
             "#,
         )
-        .bind(&now)
-        .bind(draft_id)
-        .bind(expected_item_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+            .bind(&now)
+            .bind(draft_id)
+            .bind(expected_item_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        if res.rows_affected() == 1
+            && let Some((Some(ws_id),)) = sqlx::query_as::<_, (Option<String>,)>(
+                "SELECT dispatched_workspace_id FROM draft_entries WHERE draft_id = ?",
+            )
+            .bind(draft_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?
+        {
+            invalidate_workspace_harvest_audit_tx(&mut tx, &ws_id).await?;
+        }
         tx.commit().await.map_err(db_err)?;
         Ok(res.rows_affected() == 1)
     }
@@ -4420,6 +4475,9 @@ impl TaskFlowRepo {
             if res.rows_affected() == 1 {
                 ids.push(draft_id);
             }
+        }
+        if !ids.is_empty() {
+            invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id).await?;
         }
         tx.commit().await.map_err(db_err)?;
         Ok(ids)
@@ -4514,6 +4572,9 @@ impl TaskFlowRepo {
             return Ok(Vec::new());
         }
 
+        if !claimed_ids.is_empty() {
+            invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id).await?;
+        }
         let mut entries = Vec::with_capacity(claimed_ids.len());
         for did in &claimed_ids {
             entries.push(get_draft_conn(&mut tx, did).await?);
@@ -4639,7 +4700,7 @@ impl TaskFlowRepo {
                 WHERE dispatched_workspace_id = ?
                   AND subsession_reclaim_status = 'MAIN_RECLAIMING'
                   AND main_review_item_id = ?
-                  AND (main_review_turn_id = ? OR main_review_turn_id IS NULL)
+                  AND main_review_turn_id = ?
                 ORDER BY updated_at ASC, draft_id ASC
                 "#,
             )
@@ -4693,7 +4754,7 @@ impl TaskFlowRepo {
                       AND dispatched_workspace_id = ?
                       AND subsession_reclaim_status = 'MAIN_RECLAIMING'
                       AND main_review_item_id = ?
-                      AND (main_review_turn_id = ? OR main_review_turn_id IS NULL)
+                      AND main_review_turn_id = ?
                     "#,
                 )
                 .bind(&now)
@@ -4743,6 +4804,72 @@ impl TaskFlowRepo {
                 updated_ids.push(draft_id);
             }
         }
+        if !updated_ids.is_empty() {
+            invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id).await?;
+        }
+        let mut out = Vec::with_capacity(updated_ids.len());
+        for did in &updated_ids {
+            out.push(get_draft_conn(&mut tx, did).await?);
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(out)
+    }
+
+    pub async fn complete_main_subsession_reclaim_for_draft_ids(
+        &self,
+        workspace_id: &str,
+        main_item_id: &str,
+        draft_ids: &[String],
+        summary: Option<&str>,
+    ) -> TaskFlowResult<Vec<DraftEntry>> {
+        let clean_ids = normalize_string_list(draft_ids.to_vec());
+        if clean_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tx = self.begin_write().await?;
+        let now = now_utc_str();
+        let clean_summary = summary
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(s, 1500));
+        let mut updated_ids = Vec::with_capacity(clean_ids.len());
+        for draft_id in clean_ids {
+            let res = sqlx::query(
+                r#"
+                UPDATE draft_entries
+                SET subsession_reclaim_status = 'RECLAIMED',
+                    subsession_reclaimed_at = ?,
+                    main_review_turn_id = NULL,
+                    main_review_summary = ?,
+                    last_review_status = COALESCE(NULLIF(TRIM(last_review_status), ''), 'MAIN_REVIEWED'),
+                    last_review_note = COALESCE(NULLIF(TRIM(last_review_note), ''), ?),
+                    last_reviewed_at = COALESCE(last_reviewed_at, ?),
+                    updated_at = ?
+                WHERE draft_id = ?
+                  AND dispatched_workspace_id = ?
+                  AND subsession_reclaim_status = 'MAIN_RECLAIMING'
+                  AND main_review_item_id = ?
+                "#,
+            )
+            .bind(&now)
+            .bind(&clean_summary)
+            .bind(&clean_summary)
+            .bind(&now)
+            .bind(&now)
+            .bind(&draft_id)
+            .bind(workspace_id)
+            .bind(main_item_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if res.rows_affected() == 1 {
+                updated_ids.push(draft_id);
+            }
+        }
+        if updated_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id).await?;
         let mut out = Vec::with_capacity(updated_ids.len());
         for did in &updated_ids {
             out.push(get_draft_conn(&mut tx, did).await?);
@@ -4779,6 +4906,9 @@ impl TaskFlowRepo {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() > 0 {
+            invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id).await?;
+        }
         tx.commit().await.map_err(db_err)?;
         Ok(res.rows_affected())
     }
@@ -4789,31 +4919,38 @@ impl TaskFlowRepo {
         draft_ids: Option<&[String]>,
     ) -> TaskFlowResult<Vec<DraftEntry>> {
         let mut conn = self.begin_read().await?;
-        let rows: Vec<DraftEntryRow> = if let Some(ids) = draft_ids {
-            let clean_ids: Vec<String> = ids
-                .iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
+        let mut rows: Vec<DraftEntryRow> = if let Some(ids) = draft_ids {
+            let clean_ids = normalize_string_list(ids.to_vec());
             if clean_ids.is_empty() {
                 return Ok(Vec::new());
             }
-            let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(format!(
-                "{DRAFT_ENTRY_SELECT} WHERE dispatched_workspace_id = "
-            ));
-            qb.push_bind(workspace_id);
-            qb.push(" AND status IN ('DISPATCHED', 'COMPLETED') AND draft_id IN (");
-            {
-                let mut sep = qb.separated(", ");
-                for id in &clean_ids {
-                    sep.push_bind(id);
+            let mut collected = Vec::new();
+            for chunk in clean_ids.chunks(200) {
+                let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(format!(
+                    "{DRAFT_ENTRY_SELECT} WHERE dispatched_workspace_id = "
+                ));
+                qb.push_bind(workspace_id);
+                qb.push(" AND status IN ('DISPATCHED', 'COMPLETED') AND draft_id IN (");
+                {
+                    let mut sep = qb.separated(", ");
+                    for id in chunk {
+                        sep.push_bind(id);
+                    }
                 }
+                qb.push(")");
+                let mut batch: Vec<DraftEntryRow> = qb
+                    .build_query_as()
+                    .fetch_all(&mut *conn)
+                    .await
+                    .map_err(db_err)?;
+                collected.append(&mut batch);
             }
-            qb.push(") ORDER BY updated_at ASC, draft_id ASC");
-            qb.build_query_as()
-                .fetch_all(&mut *conn)
-                .await
-                .map_err(db_err)?
+            collected.sort_by(|a, b| {
+                a.updated_at
+                    .cmp(&b.updated_at)
+                    .then_with(|| a.draft_id.cmp(&b.draft_id))
+            });
+            collected
         } else {
             sqlx::query_as(&format!(
                 "{DRAFT_ENTRY_SELECT} WHERE dispatched_workspace_id = ? AND status IN ('DISPATCHED', 'COMPLETED') ORDER BY updated_at ASC, draft_id ASC"
@@ -4823,6 +4960,31 @@ impl TaskFlowRepo {
             .await
             .map_err(db_err)?
         };
+        let ids: Vec<String> = rows.iter().map(|r| r.draft_id.clone()).collect();
+        let mut att_map = fetch_attachments_map_conn(&mut conn, &ids).await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows.drain(..) {
+            let att = att_map.remove(&row.draft_id).unwrap_or_default();
+            out.push(row.into_model(att)?);
+        }
+        Ok(out)
+    }
+
+    pub async fn list_workspace_drafts_pending_delivery_md_flush(
+        &self,
+        workspace_id: &str,
+    ) -> TaskFlowResult<Vec<DraftEntry>> {
+        let mut conn = self.begin_read().await?;
+        let rows: Vec<DraftEntryRow> = sqlx::query_as(&format!(
+            "{DRAFT_ENTRY_SELECT} WHERE dispatched_workspace_id = ? AND status IN ('DISPATCHED', 'COMPLETED') AND delivery_md_pending = 1 ORDER BY updated_at ASC, draft_id ASC"
+        ))
+        .bind(workspace_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
         let ids: Vec<String> = rows.iter().map(|r| r.draft_id.clone()).collect();
         let mut att_map = fetch_attachments_map_conn(&mut conn, &ids).await?;
         let mut out = Vec::with_capacity(rows.len());
@@ -4839,39 +5001,87 @@ impl TaskFlowRepo {
         draft_ids: &[String],
         commit_sha: Option<&str>,
         release_tag: Option<&str>,
+        note: Option<&str>,
     ) -> TaskFlowResult<Vec<DraftEntry>> {
-        if draft_ids.is_empty() || (commit_sha.is_none() && release_tag.is_none()) {
+        let clean_sha = commit_sha.map(str::trim).filter(|s| !s.is_empty());
+        let clean_tag = release_tag.map(str::trim).filter(|s| !s.is_empty());
+        let clean_note = note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(s, 500));
+        let clean_ids = normalize_string_list(draft_ids.to_vec());
+        if clean_ids.is_empty() || (clean_sha.is_none() && clean_tag.is_none()) {
             return Ok(Vec::new());
         }
         let mut tx = self.begin_write().await?;
         let now = now_utc_str();
         let mut updated = Vec::new();
-        for draft_id in draft_ids {
+        for draft_id in clean_ids {
             let res = sqlx::query(
                 r#"
                 UPDATE draft_entries
                 SET delivered_commit_sha = COALESCE(?, delivered_commit_sha),
                     delivered_release_tag = COALESCE(?, delivered_release_tag),
+                    delivery_sync_note = COALESCE(?, delivery_sync_note),
+                    delivery_md_pending = 1,
                     updated_at = ?
                 WHERE draft_id = ?
                   AND dispatched_workspace_id = ?
                   AND status IN ('DISPATCHED', 'COMPLETED')
                 "#,
             )
-            .bind(commit_sha)
-            .bind(release_tag)
+            .bind(clean_sha)
+            .bind(clean_tag)
+            .bind(&clean_note)
             .bind(&now)
-            .bind(draft_id)
+            .bind(&draft_id)
             .bind(workspace_id)
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
             if res.rows_affected() == 1 {
-                updated.push(get_draft_conn(&mut tx, draft_id).await?);
+                updated.push(get_draft_conn(&mut tx, &draft_id).await?);
             }
+        }
+        if !updated.is_empty() {
+            invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id).await?;
         }
         tx.commit().await.map_err(db_err)?;
         Ok(updated)
+    }
+
+    pub async fn clear_drafts_delivery_md_pending(
+        &self,
+        workspace_id: &str,
+        draft_ids: &[String],
+    ) -> TaskFlowResult<u64> {
+        let clean_ids = normalize_string_list(draft_ids.to_vec());
+        if clean_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self.begin_write().await?;
+        let mut affected = 0u64;
+        for chunk in clean_ids.chunks(200) {
+            let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+                "UPDATE draft_entries SET delivery_md_pending = 0 WHERE dispatched_workspace_id = ",
+            );
+            qb.push_bind(workspace_id);
+            qb.push(" AND delivery_md_pending = 1 AND draft_id IN (");
+            {
+                let mut sep = qb.separated(", ");
+                for id in chunk {
+                    sep.push_bind(id);
+                }
+            }
+            qb.push(")");
+            let res = qb.build().execute(&mut *tx).await.map_err(db_err)?;
+            affected = affected.saturating_add(res.rows_affected());
+        }
+        if affected > 0 {
+            invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id).await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(affected)
     }
 
     pub async fn mark_draft_subsession_destroyed(
@@ -4903,6 +5113,17 @@ impl TaskFlowRepo {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 1
+            && let Some((Some(ws_id),)) = sqlx::query_as::<_, (Option<String>,)>(
+                "SELECT dispatched_workspace_id FROM draft_entries WHERE draft_id = ?",
+            )
+            .bind(draft_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?
+        {
+            invalidate_workspace_harvest_audit_tx(&mut tx, &ws_id).await?;
+        }
         tx.commit().await.map_err(db_err)?;
         Ok(res.rows_affected() == 1)
     }
@@ -4936,6 +5157,9 @@ impl TaskFlowRepo {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() > 0 {
+            invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id).await?;
+        }
         tx.commit().await.map_err(db_err)?;
         Ok(res.rows_affected())
     }
@@ -5200,6 +5424,10 @@ async fn apply_mark_draft_dispatched_tx(
             main_review_item_id = NULL,
             main_review_turn_id = NULL,
             main_review_summary = NULL,
+            delivered_commit_sha = NULL,
+            delivered_release_tag = NULL,
+            delivery_md_pending = 0,
+            delivery_sync_note = NULL,
             updated_at = ?
         WHERE draft_id = ? AND status NOT IN ('DISPATCHED', 'MERGED', 'COMPLETED')
         "#,
@@ -5273,6 +5501,7 @@ async fn apply_mark_draft_dispatched_tx(
         }
     }
 
+    invalidate_workspace_harvest_audit_tx(conn, &input.workspace_id).await?;
     let draft = get_draft_conn(conn, &input.draft_id).await?;
     Ok((draft, cleanup_paths))
 }
@@ -5315,6 +5544,10 @@ async fn record_draft_followup_tx(
                 main_review_item_id = NULL,
                 main_review_turn_id = NULL,
                 main_review_summary = NULL,
+                delivered_commit_sha = NULL,
+                delivered_release_tag = NULL,
+                delivery_md_pending = 0,
+                delivery_sync_note = NULL,
                 updated_at = ?
             WHERE draft_id = ?
               AND status = 'DISPATCHED'
@@ -5349,6 +5582,10 @@ async fn record_draft_followup_tx(
                 main_review_item_id = NULL,
                 main_review_turn_id = NULL,
                 main_review_summary = NULL,
+                delivered_commit_sha = NULL,
+                delivered_release_tag = NULL,
+                delivery_md_pending = 0,
+                delivery_sync_note = NULL,
                 updated_at = ?
             WHERE draft_id = ?
               AND status = 'DISPATCHED'
@@ -5372,7 +5609,34 @@ async fn record_draft_followup_tx(
             "draft '{draft_id}' changed status or linked item concurrently during follow-up"
         )));
     }
-    get_draft_conn(conn, draft_id).await
+    let draft = get_draft_conn(conn, draft_id).await?;
+    if let Some(ref ws_id) = draft.dispatched_workspace_id {
+        invalidate_workspace_harvest_audit_tx(conn, ws_id).await?;
+    }
+    Ok(draft)
+}
+
+pub(crate) async fn invalidate_workspace_harvest_audit_tx(
+    conn: &mut SqliteConnection,
+    workspace_id: &str,
+) -> TaskFlowResult<()> {
+    let trimmed = workspace_id.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        r#"
+        UPDATE workspaces
+        SET last_harvest_audit_json = NULL,
+            last_harvest_audited_at = NULL
+        WHERE workspace_id = ?
+        "#,
+    )
+    .bind(trimmed)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    Ok(())
 }
 
 #[derive(FromRow)]

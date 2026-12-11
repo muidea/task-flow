@@ -2875,14 +2875,173 @@ fn build_bounded_review_user_prompt(
 
     let (min_raw, _) = clip_head_tail_chars(&draft.raw_content, 400);
     let (min_out, _) = clip_head_tail_chars(&outcome_text, 600);
+    let min_goal = evidence
+        .and_then(|e| e.common_goal.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| clip_head_tail_chars(s, 300).0);
+    let min_t0 = evidence
+        .and_then(|e| e.t0_charter_excerpt.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| clip_head_tail_chars(s, 400).0);
+    let min_actions: Vec<Value> = draft
+        .action_items
+        .iter()
+        .enumerate()
+        .take(12)
+        .map(|(i, text)| {
+            let done = draft.action_items_done.get(i).copied().unwrap_or(false);
+            let (clipped, _) = clip_head_tail_chars(text, 160);
+            json!({ "index": i + 1, "item": clipped, "checked": done })
+        })
+        .collect();
+    let min_harvest = effective_harvest.map(|th| {
+        let (sum_c, _) = clip_head_tail_chars(&th.summary, 300);
+        json!({
+            "scope": th.scope,
+            "goal_alignment": th.goal_alignment,
+            "summary": sum_c,
+            "deliverables": {
+                "workspace_docs": th.deliverables.workspace_docs.iter().take(4).collect::<Vec<_>>(),
+                "data_repo_commit": th.deliverables.data_repo_commit,
+                "release_tag": th.deliverables.release_tag,
+            },
+            "verification": th.verification.iter().take(6).collect::<Vec<_>>(),
+            "open_items": th.open_items.iter().take(6).collect::<Vec<_>>(),
+            "source_kind": th.source_kind,
+        })
+    });
     json!({
+        "tier0_goal_and_charter": {
+            "common_goal": min_goal,
+            "t0_charter_excerpt": min_t0,
+        },
         "draft_id": draft.draft_id,
         "title": draft.title,
         "raw_content": min_raw,
+        "action_items": min_actions,
         "followup_round": draft.followup_count,
+        "turn_harvest": min_harvest,
         "execution_outcome_summary": min_out,
     })
     .to_string()
+}
+
+fn parse_llm_execution_review_with_harvest_veto(
+    val: &Value,
+    effective_harvest: Option<&taskflow_proto::TurnHarvestRecord>,
+) -> Option<DraftExecutionReviewVerdict> {
+    let passed = val.get("passed").and_then(Value::as_bool)?;
+    let mut missing_points: Vec<String> = val
+        .get("missing_points")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .take(8)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let harvest_alignment = effective_harvest
+        .and_then(|th| th.goal_alignment.as_deref())
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
+    let harvest_open_items: Vec<String> = effective_harvest
+        .map(|th| {
+            th.open_items
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .take(8)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let hard_veto_alignment = matches!(
+        harvest_alignment.as_deref(),
+        Some("PARTIAL") | Some("BLOCKED")
+    );
+    let hard_veto = hard_veto_alignment || !harvest_open_items.is_empty();
+    let final_passed = passed && !hard_veto;
+
+    if hard_veto {
+        if let Some(ref ga) = harvest_alignment
+            && hard_veto_alignment
+        {
+            let tag = format!("TurnHarvest 目标对齐为 {ga}（尚未完整闭环）");
+            if !missing_points.iter().any(|p| p.contains(ga.as_str())) {
+                missing_points.insert(0, tag);
+            }
+        }
+        for item in &harvest_open_items {
+            if !missing_points.iter().any(|p| p == item) {
+                missing_points.push(item.clone());
+            }
+        }
+        missing_points.truncate(8);
+    }
+
+    let summary = if passed && hard_veto {
+        format!(
+            "结构化收割存在未闭环项（{}），触发硬阻断",
+            missing_points.join("；")
+        )
+        .chars()
+        .take(200)
+        .collect()
+    } else {
+        val.get("summary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if final_passed {
+                    "LLM 核验通过，请人工终验确认。".to_string()
+                } else if !missing_points.is_empty() {
+                    format!("检测到遗漏项：{}", missing_points.join("；"))
+                } else {
+                    "LLM 核验发现执行可能存在遗漏，建议补充执行。".to_string()
+                }
+            })
+    };
+
+    let followup_instruction = if final_passed {
+        None
+    } else {
+        val.get("followup_instruction")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter(|_| !(passed && hard_veto))
+            .map(str::to_string)
+            .or_else(|| {
+                if missing_points.is_empty() {
+                    Some("请核对原始草案要求，补齐遗漏的实现与验证内容。".into())
+                } else {
+                    Some(format!(
+                        "请补齐以下核验发现的遗漏点并完成验证：\n{}",
+                        missing_points
+                            .iter()
+                            .enumerate()
+                            .map(|(i, p)| format!("{}. {}", i + 1, p))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    ))
+                }
+            })
+    };
+
+    Some(DraftExecutionReviewVerdict {
+        passed: final_passed,
+        missing_points,
+        summary,
+        followup_instruction,
+        provider: "LLM_API".into(),
+    })
 }
 
 /// Review whether a completed `WORK_TASK` execution covered the draft requirements and Tier-0
@@ -2901,7 +3060,8 @@ pub async fn review_completed_draft_execution(
 
     let system_prompt = "You are a strict software delivery reviewer for TaskFlow. \
 Evaluate against the tiered workspace context: \
-Tier-0 (`tier0_goal_and_charter`) invariants are mandatory constraints; Tier-1 draft requirements & `action_items` must align with Tier-0. \
+Tier-0 (`tier0_goal_and_charter`) invariants are mandatory constraints; Tier-1 draft requirements & `action_items` must align with Tier-0; \
+Tier-2 historical summaries/soft guidance are advisory only and NEVER justify false blocking when Tier-0 invariants and Tier-1 requirements are met. \
 Use objective evidence first (`turn_harvest.goal_alignment`, `turn_harvest.deliverables`, `turn_harvest.verification`, `turn_harvest.open_items`, and `data_repo_diff_stat_summary`) over optimistic prose. \
 Flag `passed: false` when `goal_alignment` is PARTIAL/BLOCKED, `open_items` is non-empty, changes violate Tier-0 invariants, or required implementation/verification is clearly missing. \
 Note that passing auto-review only clears `PASSED` for human final inspection and NEVER auto-completes the draft. \
@@ -2912,69 +3072,16 @@ Return ONLY a single JSON object with keys: \
 `followup_instruction` (actionable Chinese supplement instruction when passed=false, or null when passed=true).";
 
     let user_prompt = build_bounded_review_user_prompt(draft, completed_item, evidence);
+    let effective_harvest = evidence
+        .and_then(|e| e.turn_harvest.as_ref())
+        .or(completed_item.turn_harvest.as_ref());
 
     match invoke_llm_api(repo, settings, system_prompt, &user_prompt).await {
         Ok(val) => {
-            if let Some(passed) = val.get("passed").and_then(Value::as_bool) {
-                let missing_points: Vec<String> = val
-                    .get("missing_points")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .take(8)
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let summary = val
-                    .get("summary")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| {
-                        if passed {
-                            "LLM 核验通过，请人工终验确认。".to_string()
-                        } else if !missing_points.is_empty() {
-                            format!("检测到遗漏项：{}", missing_points.join("；"))
-                        } else {
-                            "LLM 核验发现执行可能存在遗漏，建议补充执行。".to_string()
-                        }
-                    });
-                let followup_instruction = if passed {
-                    None
-                } else {
-                    val.get("followup_instruction")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .or_else(|| {
-                            if missing_points.is_empty() {
-                                Some("请核对原始草案要求，补齐遗漏的实现与验证内容。".into())
-                            } else {
-                                Some(format!(
-                                    "请补齐以下核验发现的遗漏点并完成验证：\n{}",
-                                    missing_points
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(i, p)| format!("{}. {}", i + 1, p))
-                                        .collect::<Vec<_>>()
-                                        .join("\n")
-                                ))
-                            }
-                        })
-                };
-                return DraftExecutionReviewVerdict {
-                    passed,
-                    missing_points,
-                    summary,
-                    followup_instruction,
-                    provider: "LLM_API".into(),
-                };
+            if let Some(verdict) =
+                parse_llm_execution_review_with_harvest_veto(&val, effective_harvest)
+            {
+                return verdict;
             }
             tracing::warn!(
                 draft_id = %draft.draft_id,
@@ -3109,6 +3216,8 @@ mod tests {
             main_review_summary: None,
             delivered_commit_sha: None,
             delivered_release_tag: None,
+            delivery_md_pending: false,
+            delivery_sync_note: None,
             execution: None,
             submit_notice: None,
             attachments: vec![],
@@ -3293,6 +3402,8 @@ mod tests {
             main_review_summary: None,
             delivered_commit_sha: None,
             delivered_release_tag: None,
+            delivery_md_pending: false,
+            delivery_sync_note: None,
             execution: None,
             submit_notice: None,
             attachments: vec![],
@@ -4404,5 +4515,120 @@ mod tests {
         assert!(is_llm_output_truncated(&json!({
             "status": "incomplete"
         })));
+    }
+
+    #[test]
+    fn v25_bounded_review_fallback_retains_anchor_and_llm_harvest_hard_veto() {
+        let mut draft = mk_draft(&"需求细节 ".repeat(2000));
+        draft.action_items = (0..40)
+            .map(|i| format!("Action item #{i} {}", "x".repeat(400)))
+            .collect();
+        draft.action_items_done = vec![false; 40];
+
+        let partial_harvest = taskflow_proto::TurnHarvestRecord {
+            scope: Some("TSK-FALLBACK".into()),
+            goal_alignment: Some("PARTIAL".into()),
+            summary: "核心代码已完成，等待补测".into(),
+            deliverables: taskflow_proto::TurnHarvestDeliverables {
+                workspace_docs: vec!["artifacts/spec.md".into()],
+                data_repo_commit: Some("deadbeef".into()),
+                release_tag: None,
+            },
+            verification: vec!["cargo check".into()],
+            open_items: vec!["补齐 E2E 回归测试".into()],
+            source_kind: "STRUCTURED_BLOCK".into(),
+        };
+        let item = TaskItem {
+            item_id: "ITM-FB".into(),
+            task_id: "TSK-FALLBACK".into(),
+            workspace_id: "WS-1".into(),
+            step_index: 1,
+            name: "step".into(),
+            depends_on: vec![],
+            exec_type: "PROCESS".into(),
+            driver_mode: taskflow_proto::ExecutionDriverMode::AcpAgent,
+            driver_config: None,
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: true,
+            cross_platform: true,
+            status: taskflow_proto::TaskItemStatus::Completed,
+            progress_pct: 100,
+            structured_outcome: Some(json!({"response_preview": "已完成部分功能"})),
+            turn_harvest: Some(partial_harvest.clone()),
+            last_error: None,
+            started_at: None,
+            updated_at: String::new(),
+            completed_at: None,
+        };
+        let ev = AutoReviewEvidence {
+            turn_harvest: Some(partial_harvest.clone()),
+            diff_stat_summary: None,
+            t0_charter_excerpt: Some("Tier-0 Charter Invariant".into()),
+            common_goal: Some("Ship reliable TaskFlow".into()),
+        };
+
+        // >12KiB payload triggers fallback path, which must still retain T0, harvest & action items.
+        let fallback_json = build_bounded_review_user_prompt(&draft, &item, Some(&ev));
+        assert!(fallback_json.len() <= 12 * 1024);
+        let parsed: Value = serde_json::from_str(&fallback_json).unwrap();
+        assert_eq!(
+            parsed
+                .pointer("/tier0_goal_and_charter/common_goal")
+                .and_then(Value::as_str),
+            Some("Ship reliable TaskFlow")
+        );
+        assert_eq!(
+            parsed
+                .pointer("/turn_harvest/goal_alignment")
+                .and_then(Value::as_str),
+            Some("PARTIAL")
+        );
+        assert_eq!(
+            parsed
+                .pointer("/action_items")
+                .and_then(Value::as_array)
+                .map(|a| a.len()),
+            Some(12)
+        );
+
+        // Deterministic hard veto over optimistic LLM `passed: true` when harvest is PARTIAL or open_items non-empty.
+        let llm_optimistic = json!({
+            "passed": true,
+            "missing_points": [],
+            "summary": "看起来都完成了",
+            "followup_instruction": null
+        });
+        let vetoed =
+            parse_llm_execution_review_with_harvest_veto(&llm_optimistic, Some(&partial_harvest))
+                .unwrap();
+        assert!(!vetoed.passed);
+        assert!(vetoed.missing_points.iter().any(|p| p.contains("PARTIAL")));
+        assert!(
+            vetoed
+                .missing_points
+                .iter()
+                .any(|p| p.contains("补齐 E2E 回归测试"))
+        );
+        assert!(
+            vetoed
+                .followup_instruction
+                .as_deref()
+                .unwrap_or("")
+                .contains("补齐 E2E 回归测试")
+        );
+
+        // PASS with empty open_items preserves `passed: true`
+        let pass_harvest = taskflow_proto::TurnHarvestRecord {
+            goal_alignment: Some("PASS".into()),
+            open_items: vec![],
+            ..partial_harvest
+        };
+        let passed =
+            parse_llm_execution_review_with_harvest_veto(&llm_optimistic, Some(&pass_harvest))
+                .unwrap();
+        assert!(passed.passed);
+        assert!(passed.followup_instruction.is_none());
     }
 }

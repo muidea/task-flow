@@ -2591,6 +2591,11 @@ impl TaskFlowRepo {
             0
         };
 
+        let report_invalidates_audit = version_delta > 0
+            || (!req.pre_checkpoint
+                && req
+                    .item_status
+                    .is_some_and(|s| s.is_terminal() || s == TaskItemStatus::SessionIdle));
         if let Some(pi_opt) = pending_json_update {
             sqlx::query(
                 r#"
@@ -2601,6 +2606,8 @@ impl TaskFlowRepo {
                     pending_interaction_json = ?,
                     last_error = COALESCE(?, last_error),
                     runtime_seq = CASE WHEN ? > runtime_seq THEN ? ELSE runtime_seq END,
+                    last_harvest_audit_json = CASE WHEN ? THEN NULL ELSE last_harvest_audit_json END,
+                    last_harvest_audited_at = CASE WHEN ? THEN NULL ELSE last_harvest_audited_at END,
                     updated_at = ?,
                     version = version + ?
                 WHERE workspace_id = ?
@@ -2613,6 +2620,8 @@ impl TaskFlowRepo {
             .bind(&err_msg)
             .bind(report_seq_bind)
             .bind(report_seq_bind)
+            .bind(report_invalidates_audit)
+            .bind(report_invalidates_audit)
             .bind(&now)
             .bind(version_delta)
             .bind(workspace_id)
@@ -2628,6 +2637,8 @@ impl TaskFlowRepo {
                     active_item_id = COALESCE(?, active_item_id),
                     last_error = COALESCE(?, last_error),
                     runtime_seq = CASE WHEN ? > runtime_seq THEN ? ELSE runtime_seq END,
+                    last_harvest_audit_json = CASE WHEN ? THEN NULL ELSE last_harvest_audit_json END,
+                    last_harvest_audited_at = CASE WHEN ? THEN NULL ELSE last_harvest_audited_at END,
                     updated_at = ?,
                     version = version + ?
                 WHERE workspace_id = ?
@@ -2639,6 +2650,8 @@ impl TaskFlowRepo {
             .bind(&err_msg)
             .bind(report_seq_bind)
             .bind(report_seq_bind)
+            .bind(report_invalidates_audit)
+            .bind(report_invalidates_audit)
             .bind(&now)
             .bind(version_delta)
             .bind(workspace_id)
@@ -3794,6 +3807,7 @@ impl TaskFlowRepo {
             cfg.prompt = prompt_trimmed.to_string();
             cfg.attachments = attachments.to_vec();
             cfg.system_context = None;
+            cfg.turn_id = None;
             if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
                 cfg.model = Some(m.to_string());
                 if m.to_ascii_lowercase().contains("orchestrator")
@@ -3817,6 +3831,7 @@ impl TaskFlowRepo {
                 SET status = CASE WHEN status = 'FAILED' THEN 'READY' ELSE status END,
                     last_error = CASE WHEN status = 'FAILED' THEN NULL ELSE last_error END,
                     completed_at = CASE WHEN status = 'FAILED' THEN NULL ELSE completed_at END,
+                    turn_harvest_json = CASE WHEN status = 'FAILED' THEN NULL ELSE turn_harvest_json END,
                     driver_config_json = ?,
                     exec_command = ?,
                     updated_at = ?
@@ -5034,7 +5049,7 @@ impl TaskFlowRepo {
                     SET status = COALESCE(?, status),
                         progress_pct = COALESCE(?, progress_pct),
                         structured_outcome_json = COALESCE(?, structured_outcome_json),
-                        turn_harvest_json = COALESCE(?, turn_harvest_json),
+                        turn_harvest_json = CASE WHEN ? THEN ? ELSE turn_harvest_json END,
                         last_error = COALESCE(?, last_error),
                         started_at = COALESCE(started_at, ?),
                         completed_at = COALESCE(?, completed_at),
@@ -5044,8 +5059,9 @@ impl TaskFlowRepo {
                 )
                 .bind(&item_status_bind)
                 .bind(pct_bind)
-                .bind(outcome_json)
-                .bind(turn_harvest_json)
+                .bind(&outcome_json)
+                .bind(outcome_json.is_some())
+                .bind(&turn_harvest_json)
                 .bind(&err_bind)
                 .bind(&started_at_opt)
                 .bind(&completed_at)
@@ -5403,7 +5419,17 @@ impl TaskFlowRepo {
         sqlx::query(
             r#"
             UPDATE workspaces
-            SET active_data_dir = COALESCE(?, active_data_dir),
+            SET last_harvest_audit_json = CASE
+                    WHEN COALESCE(?, data_repo_branch) IS NOT data_repo_branch
+                      OR COALESCE(?, data_repo_head_sha) IS NOT data_repo_head_sha
+                      OR ? != data_repo_dirty_count
+                    THEN NULL ELSE last_harvest_audit_json END,
+                last_harvest_audited_at = CASE
+                    WHEN COALESCE(?, data_repo_branch) IS NOT data_repo_branch
+                      OR COALESCE(?, data_repo_head_sha) IS NOT data_repo_head_sha
+                      OR ? != data_repo_dirty_count
+                    THEN NULL ELSE last_harvest_audited_at END,
+                active_data_dir = COALESCE(?, active_data_dir),
                 data_repo_branch = COALESCE(?, data_repo_branch),
                 data_repo_head_sha = COALESCE(?, data_repo_head_sha),
                 data_repo_dirty_count = ?,
@@ -5412,6 +5438,12 @@ impl TaskFlowRepo {
             WHERE workspace_id = ?
             "#,
         )
+        .bind(data_repo_branch)
+        .bind(data_repo_head_sha)
+        .bind(data_repo_dirty_count as i64)
+        .bind(data_repo_branch)
+        .bind(data_repo_head_sha)
+        .bind(data_repo_dirty_count as i64)
         .bind(active_data_dir)
         .bind(data_repo_branch)
         .bind(data_repo_head_sha)
@@ -5785,6 +5817,8 @@ impl TaskFlowRepo {
                 node_synced_commit_sha = NULL,
                 node_synced_resource_digest = NULL,
                 runtime_seq = 0,
+                last_harvest_audit_json = NULL,
+                last_harvest_audited_at = NULL,
                 updated_at = ?, version = version + 1
             WHERE workspace_id = ?
             "#,
@@ -6496,10 +6530,15 @@ fn validate_safe_rel_path(path: &str, field_name: &str) -> TaskFlowResult<()> {
             "empty path in {field_name}"
         )));
     }
-    if trimmed.starts_with('/')
-        || trimmed.starts_with('\\')
-        || trimmed.contains("..")
-        || trimmed.chars().nth(1) == Some(':')
+    if trimmed.chars().count() > 256 || trimmed.chars().any(|c| c.is_control()) {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "invalid characters or excessive length in {field_name}"
+        )));
+    }
+    let normalized = trimmed.replace('\\', "/");
+    if normalized.starts_with('/')
+        || normalized.chars().nth(1) == Some(':')
+        || normalized.split('/').any(|seg| seg == "..")
     {
         return Err(TaskFlowError::InvalidRequest(format!(
             "unsafe relative path '{path}' in {field_name}"
@@ -6508,7 +6547,35 @@ fn validate_safe_rel_path(path: &str, field_name: &str) -> TaskFlowResult<()> {
     Ok(())
 }
 
+fn validate_manifest_string(val: &str, field_name: &str) -> TaskFlowResult<()> {
+    if val.chars().count() > 256 || val.chars().any(|c| c.is_control()) {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "invalid characters or excessive length in {field_name}"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_context_manifest(manifest: &WorkspaceContextManifest) -> TaskFlowResult<()> {
+    const MAX_FILES_PER_TIER: usize = 32;
+    const MAX_FEATURE_ENTRIES: usize = 64;
+    const MAX_FEATURE_ITEMS: usize = 16;
+
+    if manifest.tier0_charter_files.len() > MAX_FILES_PER_TIER {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "context_manifest.tier0_charter_files exceeds {MAX_FILES_PER_TIER} entries"
+        )));
+    }
+    if manifest.tier2_index_files.len() > MAX_FILES_PER_TIER {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "context_manifest.tier2_index_files exceeds {MAX_FILES_PER_TIER} entries"
+        )));
+    }
+    if manifest.feature_context_map.len() > MAX_FEATURE_ENTRIES {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "context_manifest.feature_context_map exceeds {MAX_FEATURE_ENTRIES} entries"
+        )));
+    }
     for p in &manifest.tier0_charter_files {
         validate_safe_rel_path(p, "context_manifest.tier0_charter_files")?;
     }
@@ -6521,8 +6588,30 @@ fn validate_context_manifest(manifest: &WorkspaceContextManifest) -> TaskFlowRes
                 "context_manifest feature_key cannot be empty".into(),
             ));
         }
+        validate_manifest_string(&entry.feature_key, "context_manifest.feature_key")?;
+        if entry.match_keywords.len() > MAX_FEATURE_ITEMS {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "context_manifest match_keywords exceeds {MAX_FEATURE_ITEMS} entries"
+            )));
+        }
+        if entry.spec_files.len() > MAX_FEATURE_ITEMS {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "context_manifest spec_files exceeds {MAX_FEATURE_ITEMS} entries"
+            )));
+        }
+        if entry.test_commands.len() > MAX_FEATURE_ITEMS {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "context_manifest test_commands exceeds {MAX_FEATURE_ITEMS} entries"
+            )));
+        }
+        for kw in &entry.match_keywords {
+            validate_manifest_string(kw, "context_manifest.match_keywords")?;
+        }
         for p in &entry.spec_files {
             validate_safe_rel_path(p, "context_manifest.feature_context_map.spec_files")?;
+        }
+        for cmd in &entry.test_commands {
+            validate_manifest_string(cmd, "context_manifest.test_commands")?;
         }
     }
     Ok(())

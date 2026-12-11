@@ -121,6 +121,18 @@ pub struct WorkspaceReclaimSubsessionsMsg {
 }
 
 #[derive(Debug, Clone)]
+pub struct WorkspaceFlushDeliveryMdMsg {
+    pub workspace_id: String,
+    pub draft_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WorkspaceFlushDeliveryMdResult {
+    pub flushed_ids: Vec<String>,
+    pub deferred: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct MigrationGcMsg(pub CompletedMigrationGc);
 
 #[derive(Clone, Default)]

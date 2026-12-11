@@ -4436,12 +4436,28 @@ export function initDraftsModule(ctx) {
     }
   });
 
-  function openDispatchedForWorkspace(wsId) {
+  function openDispatchedForWorkspace(wsId, opts = {}) {
     ds.subTab = 'DISPATCHED';
     ds.workspace = wsId || 'ALL';
     ds.execState = 'ALL';
+    ds.domain = 'ALL';
+    ds.kind = 'ALL';
+    ds.search = '';
     ds.hasAttachments = false;
-    loadDraftsView();
+    ds.pageLimit = 50;
+    ds.exhausted = false;
+    clearTimeout(ds.searchTimer);
+    const domainEl = document.getElementById('draft-filter-domain');
+    if (domainEl) domainEl.value = 'ALL';
+    const kindEl = document.getElementById('draft-filter-kind');
+    if (kindEl) kindEl.value = 'ALL';
+    const wsEl = document.getElementById('draft-filter-workspace');
+    if (wsEl) wsEl.value = ds.workspace;
+    const searchEl = document.getElementById('draft-filter-search');
+    if (searchEl) searchEl.value = '';
+    if (!opts?.skipLoad) {
+      loadDraftsView();
+    }
   }
 
   return {
