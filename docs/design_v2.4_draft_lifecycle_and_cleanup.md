@@ -1,7 +1,7 @@
 # TaskFlow v2.4 增量详细设计与交互规格说明书：草案执行终态联动、全生命周期完善与终态清理方案
 
 > **版本基线**：`v0.2.0-rc.35`（v2.3 L0 草案收件箱、自动整理与附件交接 + 优化后 5 项控制台导航菜单）  
-> **文档状态**：设计待评审（确认后进入代码开发）  
+> **文档状态**：已实现并演进交付至 `v0.2.0-rc.49`（`master` @ `a413143`；与数据仓 `docs/design_v2.4_draft_lifecycle_and_cleanup.md` 保持同步，下文保留 v2.4 初版设计规格）  
 > **配套可交互原型**：[taskflow_console_v2.4_draft_inbox_prototype.html](./taskflow_console_v2.4_draft_inbox_prototype.html)
 
 ---

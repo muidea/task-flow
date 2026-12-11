@@ -2,7 +2,7 @@
 
 **文档性质**：专项增量详细设计说明书（归档路径：`docs/design_v2.1_process_data_and_file_workspace.md`）  
 **基线参考**：基于《TaskFlow 统一任务进展管理与跨计算节点调度迁移系统详细设计说明书》（[`docs/taskflow_system_design.md`](./taskflow_system_design.md)）、[`docs/design_v2_0_workspace_task_management.md`](./design_v2_0_workspace_task_management.md) 及 `muidea/task-flow`（`v0.2.0-rc.24`）增量演进  
-**当前状态**：收口方案待评审确认（未进入代码修改）
+**当前状态**：已实现并演进交付至 `v0.2.0-rc.49`（`master` @ `a413143`；下文保留 v2.1 初版设计规格）
 
 ---
 

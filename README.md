@@ -1,14 +1,18 @@
 # TaskFlow
 
-TaskFlow 是一个**统一任务进展管理与跨计算节点调度迁移平台**，用于在多台计算节点之间集中管理长耗时任务，并支持任务在运行过程中暂停、恢复、在线版本升级与平滑迁往其他节点继续执行。
+> **当前发布基线**：`v0.2.0-rc.49`（`master` @ `a413143`）
+
+TaskFlow 是一个**统一任务进展管理、ACP 智能体协同与跨计算节点调度迁移平台**，用于在多台计算节点之间集中编排长耗时工作区任务与临时草案流转，支持暂停恢复、在线版本升级以及跨节点迁移接力。
 
 ## 核心功能
 
-- **任务全生命周期管理**：统一跟踪任务从创建、运行、暂停、完成到异常阻断的状态与实时进度，支持一键启动、暂停、恢复与重试。
-- **多节点资源可视化**：实时查看各计算节点的在线状态、主机环境（OS / CPU / 内存 / Git / 版本）、并发槽位占用与磁盘余量，并可对维护节点做排空隔离。
-- **跨节点平滑迁移**：支持不停服热迁移（`LIVE_CHECKPOINT`）、温迁移（`WARM_PAUSE`）与冷重启（`COLD_RESTART`）；任务代码与运行现场通过 Git 自动同步接力。
-- **控制面与节点在线更新**：内置 GitHub Releases 检查、SHA256 校验与内网节点缓存分发，适配 Linux `systemd`、Windows Service 与手动部署模式。
-- **开箱即用 Web 控制台**：控制台直接内嵌在控制面二进制中，无需额外前端环境，离线内网也可直接使用。
+- **工作区三目录分层与双仓 Git 治理（v2.1+）**：清晰隔离**工作目录**（权威文档、`artifacts/`、`drafts/`、`.taskflow/`，由 BuiltinGit 托管并轻量跨节点迁移）、**过程数据目录**（独立 Git 仓托管源码、脚本与大型构建产物）与**临时目录**（免跟踪临时附件与过程缓存），并实时监测工作目录与数据目录的本地未提交状态及远端一致性（`IN_SYNC / AHEAD / BEHIND / DIVERGED`）。
+- **多节点资源调度与跨节点平滑迁移**：实时采集各节点主机环境、OS/CPU/内存/磁盘余量与并发槽位占用，支持维护节点排空隔离，以及不停服热迁移（`LIVE_CHECKPOINT`）、温迁移（`WARM_PAUSE`）和冷重启（`COLD_RESTART`）。
+- **共享基础资源与加密多凭据托管（v2.2）**：集中管理共享服务端点与 AEAD 加密多凭据（Git Token、SSH 私钥、LLM Endpoint / API Key 等），支持工作区按需动态绑定且全链路严格脱敏防泄露。
+- **L0 草案收件箱与受控派生子会话生命周期（v2.3 / v2.4+）**：支持随手记与外部 Webhook 接入，异步 L1/L2 智能分拣整理、显式绑定工作区及 `@`/`#` 前导符直接分派执行、主/子会话（`main` / `draft-*` / `sub-*`）串行隔离编排、自动回收销毁，以及任务/草案原子事务一致性与终态联动。
+- **ACP 多轮交互控制台与安全富媒体实时预览**：支持运行中动态热切换 ACP 模型与思考等级（`thought_level`）并跨恢复重放，支持对话多模态附件输入、统一提交队列与多队列自动调度即时刷新；同时提供 Markdown（含内联图片）、图片（含 `.avif`/`.bmp`/`.svg` 缩放/源码切换）及严格 CSP 默认无脚本沙箱 HTML 实时预览。
+- **控制面与节点在线更新**：内置 GitHub Releases 检查、SHA-256 校验与内网节点缓存分发，适配 Linux `systemd`、Windows Service 与手动部署模式。
+- **开箱即用 Web 控制台**：前端资源直接内嵌在控制面二进制中，无需额外构建或运行环境即可使用。
 
 ---
 
@@ -139,8 +143,24 @@ cargo run --release --bin taskflow-agent -- --config config/agent.toml
 cargo test --workspace --locked
 ```
 
+## 仓库目录结构
+
+- `crates/`：核心工作区库，包含 `taskflow-proto`（协议与载荷压缩）、`taskflow-storage`（SQLite 存储与 `0001..0016` 迁移）、`taskflow-updater`（自更新模块）、`taskflow-control-mods`（控制面 HTTP/BuiltinGit/调度与 E2E 测试）与 `taskflow-agent-mods`（计算节点 RPC/ACP/Git 同步与裁剪审计）。
+- `bins/`：可执行入口 `taskflow-control` 与 `taskflow-agent`。
+- `frontend/`：内嵌于控制面的 Web 控制台静态资源（`index.html`、`src/{api,app,drafts}.js`、`src/styles.css`、`vendor/`）。
+- `scripts/`：Linux 与 Windows 一键安装/卸载、本地三节点演示集群、打包及冒烟验证脚本（共 14 个脚本）。
+- `config/`：默认配置文件模板（`control.toml`、`agent.toml`）。
+- `docs/`：部署指南、架构/增量设计文档、`prototypes/` 交互原型与 `releases/` 各版本发行说明。
+
 ## 相关文档
 
 - [使用与部署指南](docs/DEPLOYMENT.md)（包含 Control / Agent 一键部署参数、默认 Home 数据目录规划、托管服务运维与卸载、TOML 配置参考、任务接入规范与故障排查）
-- [在线版本更新设计说明](docs/design_v1.3_online_update.md)（包含升级安全门禁、多托管安全重启与回滚机制）
-- [系统详细设计说明书](docs/taskflow_system_design.md)（包含系统架构、状态机与协议细节）
+- [系统详细设计说明书](docs/taskflow_system_design.md)（核心系统架构、状态机与协议细节）
+- [v1.2 UI 与主机信息安装设计](docs/design_v1.2_ui_install_hostinfo.md)
+- [v1.3 在线版本更新设计说明](docs/design_v1.3_online_update.md)（包含升级安全门禁、多托管安全重启与回滚机制）
+- [v2.0 工作区与任务管理设计](docs/design_v2_0_workspace_task_management.md)
+- [v2.1 三目录分层、中间数据 Git 托管与在线编辑分派方案](docs/design_v2.1_process_data_and_file_workspace.md)
+- [v2.2 共享基础资源、多凭据托管与动态挂载方案](docs/design_v2.2_shared_resources_and_credentials.md)
+- [v2.3 L0 草案收件箱、自动整理与附件交接方案](docs/design_v2.3_draft_inbox_and_triage.md)
+- [v2.4 草案执行终态联动、全生命周期与终态清理方案](docs/design_v2.4_draft_lifecycle_and_cleanup.md)
+- [最新发行说明：v0.2.0-rc.49](docs/releases/v0.2.0-rc.49.md)（完整发布历史见 [`docs/releases/`](docs/releases/)）
