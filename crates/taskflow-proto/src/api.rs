@@ -1263,6 +1263,8 @@ pub struct WorkspaceFileDownloadQuery {
     pub source: Option<String>,
     #[serde(default)]
     pub work_dir: Option<String>,
+    #[serde(default)]
+    pub tail_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1477,6 +1479,10 @@ pub fn guess_mime_type(rel_path: &str) -> &'static str {
         "image/gif"
     } else if lower.ends_with(".webp") {
         "image/webp"
+    } else if lower.ends_with(".bmp") {
+        "image/bmp"
+    } else if lower.ends_with(".avif") {
+        "image/avif"
     } else if lower.ends_with(".ico") {
         "image/x-icon"
     } else if lower.ends_with(".csv") {
@@ -1529,8 +1535,9 @@ pub fn detect_is_binary(rel_path: &str, sample: &[u8]) -> bool {
         return sample.iter().take(8192).any(|&b| b == 0);
     }
     if [
-        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".zip", ".gz", ".tgz", ".tar", ".7z",
-        ".exe", ".dll", ".so", ".dylib", ".pdf", ".wasm", ".bin", ".idx", ".db", ".sqlite",
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".avif", ".ico", ".zip", ".gz", ".tgz",
+        ".tar", ".7z", ".exe", ".dll", ".so", ".dylib", ".pdf", ".wasm", ".bin", ".idx", ".db",
+        ".sqlite",
     ]
     .iter()
     .any(|ext| lower.ends_with(ext))
@@ -1728,6 +1735,23 @@ mod tests {
             "artifacts/report.md",
             "中文报告 🚀".as_bytes()
         ));
+        assert!(!detect_is_binary(
+            "artifacts/report.html",
+            "<!doctype html><html><body>中文报告</body></html>".as_bytes()
+        ));
+        assert!(!detect_is_binary(
+            "artifacts/index.htm",
+            "<h1>Hello</h1>".as_bytes()
+        ));
+        assert!(detect_is_binary("artifacts/bitmap.bmp", b"BM\x00\x01"));
+        assert!(detect_is_binary("artifacts/hero.avif", b"ftypavif"));
+        assert_eq!(guess_mime_type("artifacts/bitmap.bmp"), "image/bmp");
+        assert_eq!(guess_mime_type("artifacts/hero.avif"), "image/avif");
+        assert_eq!(
+            guess_mime_type("artifacts/report.html"),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(guess_mime_type("artifacts/chart.svg"), "image/svg+xml");
         assert!(detect_is_binary("artifacts/pkg.tar.gz", b"text-ish"));
         assert!(detect_is_binary("artifacts/blob.dat", b"abc\x00def"));
     }

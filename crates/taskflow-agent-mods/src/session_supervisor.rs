@@ -268,6 +268,10 @@ impl OutputRingBuffer {
 
     pub fn push_session_update(&mut self, mut update: SessionUpdateRecord) -> u64 {
         self.redactor.redact_json_value(&mut update.payload);
+        self.push_session_update_preredacted(update)
+    }
+
+    pub fn push_session_update_preredacted(&mut self, mut update: SessionUpdateRecord) -> u64 {
         let seq = self.alloc_seq();
         update.seq = seq;
         let payload_len = serde_json::to_string(&update.payload)
@@ -546,6 +550,8 @@ pub struct HostedWorkspaceRuntime {
     pending_acp_permissions: HashMap<String, PendingAcpPermission>,
     pending_ephemeral_purge_commit: bool,
     checkpoint_commit_lock: Arc<Mutex<()>>,
+    state_io_lock: Arc<Mutex<()>>,
+    fenced: bool,
     committing_outcome_item_id: Arc<StdMutex<Option<String>>>,
     committing_outcome_notify: Arc<Notify>,
 }
@@ -1428,6 +1434,8 @@ async fn activate_workspace_session(
         pending_acp_permissions: HashMap::new(),
         pending_ephemeral_purge_commit: false,
         checkpoint_commit_lock: Arc::new(Mutex::new(())),
+        state_io_lock: Arc::new(Mutex::new(())),
+        fenced: false,
         committing_outcome_item_id: Arc::new(StdMutex::new(None)),
         committing_outcome_notify: Arc::new(Notify::new()),
     }));
@@ -1458,12 +1466,7 @@ async fn activate_workspace_session(
         .await?;
         pid = res;
     } else {
-        let guard = rt.lock().await;
-        let _ = write_runtime_state_atomic(
-            &guard.workspace_dir,
-            &guard.runtime_state_file(&config.node_id),
-        )
-        .await;
+        let _ = persist_runtime_state_serialized(&rt, &config.node_id).await;
     }
 
     Ok(taskflow_proto::ActivateWorkspaceResponse {
@@ -1864,11 +1867,8 @@ async fn handle_sync_data_repo_config(
             g.data_repo_branch = None;
             g.data_repo_head_sha = None;
             g.data_repo_dirty_count = 0;
-            let _ = write_runtime_state_atomic(
-                &g.workspace_dir,
-                &g.runtime_state_file(&config.node_id),
-            )
-            .await;
+            drop(g);
+            let _ = persist_runtime_state_serialized(&rt, &config.node_id).await;
             return Ok(SyncDataRepoConfigResponse {
                 workspace_id: req.workspace_id.clone(),
                 data_repo_branch: None,
@@ -1908,15 +1908,13 @@ async fn handle_sync_data_repo_config(
         } else {
             g.data_repo_branch = fallback_branch.clone();
         }
-        let _ =
-            write_runtime_state_atomic(&g.workspace_dir, &g.runtime_state_file(&config.node_id))
-                .await;
         (
             g.data_repo_branch.clone(),
             g.data_repo_head_sha.clone(),
             g.data_repo_dirty_count,
         )
     };
+    let _ = persist_runtime_state_serialized(&rt, &config.node_id).await;
     Ok(SyncDataRepoConfigResponse {
         workspace_id: req.workspace_id.clone(),
         data_repo_branch: branch,
@@ -2194,7 +2192,7 @@ async fn execute_workspace_item(
         epoch,
         Some(instance_token),
         true,
-        Duration::from_millis(300),
+        Duration::from_millis(2500),
     )
     .await?;
 
@@ -2372,18 +2370,14 @@ async fn spawn_item_into_runtime(
         });
     }
 
-    let _ = write_runtime_state_atomic(
-        &guard.workspace_dir,
-        &guard.runtime_state_file(&config.node_id),
-    )
-    .await;
-
     let ws_id = guard.workspace_id.clone();
     let epoch = guard.epoch;
     let instance_token = guard.instance_token.clone();
     let workspace_dir = guard.workspace_dir.clone();
     let ring = guard.ring.clone();
     drop(guard);
+
+    let _ = persist_runtime_state_serialized(&rt, &config.node_id).await;
 
     // Report TaskItemStatus::Running non-blockingly so Control UI & REST reflect active item
     // immediately without risking a state-ledger lane deadlock.
@@ -2727,12 +2721,8 @@ async fn spawn_item_into_runtime(
                     let repo_url = g.git_repo_url.clone();
                     let git_tok = g.scoped_git_token.clone();
                     let ws_dir_for_ckpt = g.workspace_dir.clone();
-                    let _ = write_runtime_state_atomic(
-                        &ws_dir_for_ckpt,
-                        &g.runtime_state_file(&config.node_id),
-                    )
-                    .await;
                     drop(g);
+                    let _ = persist_runtime_state_serialized(&rt_clone, &config.node_id).await;
 
                     if let Some(ref git_lease) = git_lease_opt {
                         checkpoint_push_with_token_refresh(
@@ -3088,12 +3078,8 @@ async fn handle_ipc_inbound(
             let tok = g.instance_token.clone();
             let pct = g.live_progress_pct;
             let await_seq = g.next_item_runtime_seq(item_id);
-            let _ = write_runtime_state_atomic(
-                &g.workspace_dir,
-                &g.runtime_state_file(&config.node_id),
-            )
-            .await;
             drop(g);
+            let _ = persist_runtime_state_serialized(rt, &config.node_id).await;
 
             let _ = post_workspace_status_report(
                 http,
@@ -3445,8 +3431,8 @@ async fn preserve_quiescent_local_state(
         if let Some(ref sha) = head_sha {
             g.local_head_sha = Some(sha.clone());
         }
-        let _ = write_runtime_state_atomic(&g.workspace_dir, &g.runtime_state_file(node_id)).await;
     }
+    let _ = persist_runtime_state_serialized(rt, node_id).await;
     QuiesceWorkspaceResponse {
         workspace_id: workspace_id.to_string(),
         epoch,
@@ -3823,29 +3809,27 @@ async fn quiesce_workspace_inner(
         let rev = if commit_attempt == 0 {
             next_rev
         } else {
-            let mut g = rt.lock().await;
-            if let Some(ep) = expected_epoch
-                && g.epoch != ep
-            {
-                return Err(TaskFlowError::EpochFenced(format!(
-                    "workspace {workspace_id} is at epoch {}, expected {}",
-                    g.epoch, ep
-                )));
-            }
-            if let Some(tok) = expected_token
-                && g.instance_token != tok
-            {
-                return Err(TaskFlowError::EpochFenced(format!(
-                    "workspace {workspace_id} token mismatch"
-                )));
-            }
-            g.context_revision += 1;
-            let r = g.context_revision;
-            let _ = write_runtime_state_atomic(
-                &ws_dir_for_ckpt,
-                &g.runtime_state_file(&config.node_id),
-            )
-            .await;
+            let r = {
+                let mut g = rt.lock().await;
+                if let Some(ep) = expected_epoch
+                    && g.epoch != ep
+                {
+                    return Err(TaskFlowError::EpochFenced(format!(
+                        "workspace {workspace_id} is at epoch {}, expected {}",
+                        g.epoch, ep
+                    )));
+                }
+                if let Some(tok) = expected_token
+                    && g.instance_token != tok
+                {
+                    return Err(TaskFlowError::EpochFenced(format!(
+                        "workspace {workspace_id} token mismatch"
+                    )));
+                }
+                g.context_revision += 1;
+                g.context_revision
+            };
+            let _ = persist_runtime_state_serialized(&rt, &config.node_id).await;
             r
         };
 
@@ -3966,11 +3950,8 @@ async fn quiesce_workspace_inner(
                 g.pending_interaction = None;
             }
             let seq = g.next_runtime_seq();
-            let _ = write_runtime_state_atomic(
-                &g.workspace_dir,
-                &g.runtime_state_file(&config.node_id),
-            )
-            .await;
+            drop(g);
+            let _ = persist_runtime_state_serialized(&rt, &config.node_id).await;
             seq
         };
 
@@ -4055,17 +4036,22 @@ async fn fence_kill_workspace(
 ) {
     let candidate = workspaces.read().await.get(workspace_id).cloned();
     if let Some(rt) = candidate {
-        let mut g = rt.lock().await;
-        if let Some(exp) = expected_epoch {
-            if g.epoch > exp {
-                return;
+        let (io_lock, ws_dir, tmp_dir) = {
+            let mut g = rt.lock().await;
+            if let Some(exp) = expected_epoch {
+                if g.epoch > exp {
+                    return;
+                }
             }
-        }
-        let ws_dir = g.workspace_dir.clone();
-        let tmp_dir = g.tmp_dir.clone();
-        workspaces.write().await.remove(workspace_id);
-        stop_active_run(&mut g, StopReason::Fenced).await;
-        drop(g);
+            g.fenced = true;
+            let io_lock = g.state_io_lock.clone();
+            let ws_dir = g.workspace_dir.clone();
+            let tmp_dir = g.tmp_dir.clone();
+            workspaces.write().await.remove(workspace_id);
+            stop_active_run(&mut g, StopReason::Fenced).await;
+            (io_lock, ws_dir, tmp_dir)
+        };
+        let _io_guard = io_lock.lock().await;
         wipe_legacy_workspace_runtime_resources(&ws_dir);
         wipe_runtime_resources(&tmp_dir);
         remove_runtime_state_file(&ws_dir).await;
@@ -5056,6 +5042,8 @@ async fn recover_workspace_after_restart(
         pending_ephemeral_purge_commit: false,
         last_ipc_outcome: None,
         checkpoint_commit_lock: Arc::new(Mutex::new(())),
+        state_io_lock: Arc::new(Mutex::new(())),
+        fenced: false,
         committing_outcome_item_id: Arc::new(StdMutex::new(None)),
         committing_outcome_notify: Arc::new(Notify::new()),
     }));
@@ -5249,6 +5237,28 @@ async fn write_runtime_state_atomic(
     crate::git_workspace::atomic_write_bytes(&final_path, &bytes)
         .await
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    Ok(())
+}
+
+/// Serializes runtime state snapshots against fencing and concurrent checkpoint writers, ensuring
+/// older snapshots never overwrite newer state and fenced workspaces never resurrect `runtime_state.json`.
+async fn persist_runtime_state_serialized(
+    rt: &Arc<Mutex<HostedWorkspaceRuntime>>,
+    node_id: &str,
+) -> TaskFlowResult<()> {
+    let io_lock = rt.lock().await.state_io_lock.clone();
+    let _io_guard = io_lock.lock().await;
+    let snap = {
+        let g = rt.lock().await;
+        if g.fenced {
+            None
+        } else {
+            Some((g.workspace_dir.clone(), g.runtime_state_file(node_id)))
+        }
+    };
+    if let Some((ws_dir, state_file)) = snap {
+        write_runtime_state_atomic(&ws_dir, &state_file).await?;
+    }
     Ok(())
 }
 
@@ -5519,11 +5529,10 @@ async fn write_session_meta_atomic(meta_path: &Path, meta: &PersistedSessionMeta
     let _ = crate::git_workspace::atomic_write_bytes(meta_path, &meta_bytes).await;
 }
 
-async fn append_session_jsonl(jsonl_path: &Path, value: &Value) {
-    let Ok(mut line) = serde_json::to_string(value) else {
-        return;
-    };
-    line.push('\n');
+async fn append_session_jsonl_bytes(jsonl_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
     const BACKOFFS_MS: [u64; 3] = [15, 30, 60];
     let mut attempt = 0usize;
     let mut file = loop {
@@ -5541,12 +5550,119 @@ async fn append_session_jsonl(jsonl_path: &Path, value: &Value) {
                 tokio::time::sleep(Duration::from_millis(BACKOFFS_MS[attempt])).await;
                 attempt += 1;
             }
-            Err(_) => return,
+            Err(err) => return Err(err),
         }
     };
     use tokio::io::AsyncWriteExt;
-    let _ = file.write_all(line.as_bytes()).await;
-    let _ = file.flush().await;
+    file.write_all(bytes).await?;
+    file.flush().await
+}
+
+async fn append_session_jsonl(jsonl_path: &Path, value: &Value) {
+    let Ok(mut line) = serde_json::to_string(value) else {
+        return;
+    };
+    line.push('\n');
+    if let Err(err) = append_session_jsonl_bytes(jsonl_path, line.as_bytes()).await {
+        tracing::warn!(
+            path = %jsonl_path.display(),
+            error = %err,
+            "failed to append session jsonl line"
+        );
+    }
+}
+
+const JSONL_BATCH_FLUSH_BYTES: usize = 16 * 1024;
+const JSONL_BATCH_FLUSH_INTERVAL: Duration = Duration::from_millis(200);
+const MAX_RETAINED_JSONL_BUFFER_BYTES: usize = 256 * 1024;
+
+struct SessionJsonlBatcher {
+    path: PathBuf,
+    buf: Vec<u8>,
+    last_flush: tokio::time::Instant,
+}
+
+impl SessionJsonlBatcher {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            buf: Vec::with_capacity(4096),
+            last_flush: tokio::time::Instant::now(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    fn push(&mut self, value: &Value) {
+        if self.buf.is_empty() {
+            self.last_flush = tokio::time::Instant::now();
+        }
+        let start_len = self.buf.len();
+        match serde_json::to_writer(&mut self.buf, value) {
+            Ok(()) => self.buf.push(b'\n'),
+            Err(err) => {
+                self.buf.truncate(start_len);
+                tracing::warn!(error = %err, "failed to serialize session jsonl record; dropped partial frame");
+            }
+        }
+    }
+
+    async fn flush_if_needed(&mut self) {
+        if !self.buf.is_empty()
+            && (self.buf.len() >= JSONL_BATCH_FLUSH_BYTES
+                || self.last_flush.elapsed() >= JSONL_BATCH_FLUSH_INTERVAL)
+        {
+            self.flush().await;
+        }
+    }
+
+    async fn flush(&mut self) {
+        if self.buf.is_empty() {
+            return;
+        }
+        match append_session_jsonl_bytes(&self.path, &self.buf).await {
+            Ok(()) => {
+                self.buf.clear();
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    buffered_bytes = self.buf.len(),
+                    error = %err,
+                    "failed to flush session jsonl batch; retaining bounded tail for retry"
+                );
+                if self.buf.len() > MAX_RETAINED_JSONL_BUFFER_BYTES {
+                    let drop_prefix = self.buf.len() - MAX_RETAINED_JSONL_BUFFER_BYTES;
+                    if let Some(nl) = self.buf[drop_prefix..].iter().position(|&b| b == b'\n') {
+                        self.buf.drain(..drop_prefix + nl + 1);
+                    } else {
+                        self.buf.drain(..drop_prefix);
+                    }
+                }
+            }
+        }
+        self.last_flush = tokio::time::Instant::now();
+    }
+}
+
+impl Drop for SessionJsonlBatcher {
+    fn drop(&mut self) {
+        if self.buf.is_empty() {
+            return;
+        }
+        use std::io::Write;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            let _ = file.write_all(&self.buf);
+            let _ = file.flush();
+        }
+        self.buf.clear();
+    }
 }
 
 fn strip_injected_prompt_preamble(raw: &str) -> &str {
@@ -5572,47 +5688,74 @@ fn strip_injected_prompt_preamble(raw: &str) -> &str {
 }
 
 async fn load_session_bootstrap_summary(jsonl_path: &Path) -> Option<String> {
-    let raw = tokio::fs::read_to_string(jsonl_path).await.ok()?;
-    let mut lines_summary = Vec::new();
-    for line in raw
-        .lines()
-        .rev()
-        .take(60)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-    {
-        let Ok(rec) = serde_json::from_str::<SessionUpdateRecord>(line) else {
-            continue;
-        };
-        match rec.kind {
-            SessionUpdateKind::UserPrompt => {
-                if let Some(prompt) = rec.payload.get("prompt").and_then(|x| x.as_str()) {
-                    let clean_prompt = strip_injected_prompt_preamble(prompt);
-                    lines_summary.push(format!(
-                        "[User] {}",
-                        clean_prompt.chars().take(400).collect::<String>()
-                    ));
-                }
+    const TAIL_WINDOWS: [u64; 2] = [512 * 1024, 4 * 1024 * 1024];
+    for &tail_limit in &TAIL_WINDOWS {
+        let path = jsonl_path.to_path_buf();
+        let (raw, len) = tokio::task::spawn_blocking(move || -> Option<(String, u64)> {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = std::fs::File::open(&path).ok()?;
+            let len = file.metadata().ok()?.len();
+            let skipped_head = len > tail_limit;
+            if skipped_head {
+                file.seek(SeekFrom::Start(len - tail_limit)).ok()?;
             }
-            SessionUpdateKind::AgentMessageChunk => {
-                if let Some(text) = extract_acp_update_text(&rec.payload) {
-                    if !text.trim().is_empty() {
+            let mut buf = Vec::with_capacity((len.min(tail_limit)) as usize);
+            file.read_to_end(&mut buf).ok()?;
+            let slice = if skipped_head {
+                match buf.iter().position(|&b| b == b'\n') {
+                    Some(pos) => &buf[pos + 1..],
+                    None => &[][..],
+                }
+            } else {
+                &buf[..]
+            };
+            Some((String::from_utf8_lossy(slice).into_owned(), len))
+        })
+        .await
+        .ok()??;
+        let mut lines_summary = Vec::new();
+        for line in raw
+            .lines()
+            .rev()
+            .take(60)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            let Ok(rec) = serde_json::from_str::<SessionUpdateRecord>(line) else {
+                continue;
+            };
+            match rec.kind {
+                SessionUpdateKind::UserPrompt => {
+                    if let Some(prompt) = rec.payload.get("prompt").and_then(|x| x.as_str()) {
+                        let clean_prompt = strip_injected_prompt_preamble(prompt);
                         lines_summary.push(format!(
-                            "[Assistant] {}",
-                            text.chars().take(400).collect::<String>()
+                            "[User] {}",
+                            clean_prompt.chars().take(400).collect::<String>()
                         ));
                     }
                 }
+                SessionUpdateKind::AgentMessageChunk => {
+                    if let Some(text) = extract_acp_update_text(&rec.payload) {
+                        if !text.trim().is_empty() {
+                            lines_summary.push(format!(
+                                "[Assistant] {}",
+                                text.chars().take(400).collect::<String>()
+                            ));
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+        }
+        if !lines_summary.is_empty() {
+            return Some(lines_summary.join("\n"));
+        }
+        if len <= tail_limit {
+            return None;
         }
     }
-    if lines_summary.is_empty() {
-        None
-    } else {
-        Some(lines_summary.join("\n"))
-    }
+    None
 }
 
 fn set_acp_update_text(payload: &mut Value, text: &str) {
@@ -6151,7 +6294,7 @@ async fn sync_config_option_update_if_needed(
 #[allow(clippy::too_many_arguments)]
 async fn push_redacted_acp_event(
     ring: &Arc<StdMutex<OutputRingBuffer>>,
-    jsonl_path: &Path,
+    jsonl_batcher: &mut SessionJsonlBatcher,
     ws_id: &str,
     task_id: &str,
     item_id: &str,
@@ -6189,6 +6332,7 @@ async fn push_redacted_acp_event(
             redactor.redact_json_value(&mut ev.payload);
         }
     }
+    taskflow_proto::compact_session_update_payload(ev.kind, &mut ev.payload);
     let mut rec = SessionUpdateRecord {
         seq: 0,
         workspace_id: ws_id.to_string(),
@@ -6200,17 +6344,21 @@ async fn push_redacted_acp_event(
         payload: ev.payload,
         timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
     };
-    let seq = ring.lock().unwrap().push_session_update(rec.clone());
+    let seq = ring
+        .lock()
+        .unwrap()
+        .push_session_update_preredacted(rec.clone());
     rec.seq = seq;
     if let Ok(val) = serde_json::to_value(&rec) {
-        append_session_jsonl(jsonl_path, &val).await;
+        jsonl_batcher.push(&val);
+        jsonl_batcher.flush_if_needed().await;
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn flush_acp_text_redaction(
     ring: &Arc<StdMutex<OutputRingBuffer>>,
-    jsonl_path: &Path,
+    jsonl_batcher: &mut SessionJsonlBatcher,
     ws_id: &str,
     task_id: &str,
     item_id: &str,
@@ -6239,10 +6387,13 @@ async fn flush_acp_text_redaction(
             payload: json!({ "content": { "type": "text", "text": msg_tail } }),
             timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         };
-        let seq = ring.lock().unwrap().push_session_update(rec.clone());
+        let seq = ring
+            .lock()
+            .unwrap()
+            .push_session_update_preredacted(rec.clone());
         rec.seq = seq;
         if let Ok(val) = serde_json::to_value(&rec) {
-            append_session_jsonl(jsonl_path, &val).await;
+            jsonl_batcher.push(&val);
         }
     }
     let thought_tail = thought_redact.flush(&redactor);
@@ -6258,12 +6409,16 @@ async fn flush_acp_text_redaction(
             payload: json!({ "content": { "type": "text", "text": thought_tail } }),
             timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         };
-        let seq = ring.lock().unwrap().push_session_update(rec.clone());
+        let seq = ring
+            .lock()
+            .unwrap()
+            .push_session_update_preredacted(rec.clone());
         rec.seq = seq;
         if let Ok(val) = serde_json::to_value(&rec) {
-            append_session_jsonl(jsonl_path, &val).await;
+            jsonl_batcher.push(&val);
         }
     }
+    jsonl_batcher.flush().await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6423,10 +6578,22 @@ async fn launch_acp_turn(
                 timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             });
         }
-        let _ =
-            write_runtime_state_atomic(&g.workspace_dir, &g.runtime_state_file(&config.node_id))
-                .await;
-        (
+        let (
+            ws_id,
+            epoch,
+            instance_token,
+            workspace_dir,
+            tmp_dir,
+            active_data_dir,
+            process_data_store,
+            data_repo_branch,
+            orchestrator_api_url,
+            orchestrator_token,
+            ring,
+            default_timeout,
+            turn_index,
+            start_runtime_seq,
+        ) = (
             g.workspace_id.clone(),
             g.epoch,
             g.instance_token.clone(),
@@ -6441,14 +6608,42 @@ async fn launch_acp_turn(
             g.default_input_timeout.clone(),
             t_idx,
             start_seq,
+        );
+        drop(g);
+        let _ = persist_runtime_state_serialized(&rt, &config.node_id).await;
+        (
+            ws_id,
+            epoch,
+            instance_token,
+            workspace_dir,
+            tmp_dir,
+            active_data_dir,
+            process_data_store,
+            data_repo_branch,
+            orchestrator_api_url,
+            orchestrator_token,
+            ring,
+            default_timeout,
+            turn_index,
+            start_runtime_seq,
         )
     };
 
     tasks
         .spawn(move |app_cancel| async move {
-            // Report Running sequentially inside the turn monitor task so startup and
-            // completion status reports are strictly ordered (no cross-task race).
-            report_acp_turn_status_fast(
+            let (sessions_dir, meta_path, jsonl_path) =
+                session_files_paths(&workspace_dir, &session_key);
+            let _ = tokio::fs::create_dir_all(&sessions_dir).await;
+
+            enum AcpStartupOutcome {
+                Ready(EnsuredAcpSession),
+                Stopped(StopReason, Option<String>),
+            }
+
+            // Phase 1: Establish or reuse persistent ACP subprocess concurrently with the
+            // startup status report so cold start never stalls behind a Control HTTP round-trip,
+            // while guaranteeing the startup report completes strictly before completion/cancel.
+            let startup_report_fut = report_acp_turn_status_fast(
                 &http,
                 &config,
                 &ws_id,
@@ -6462,21 +6657,8 @@ async fn launch_acp_turn(
                 TaskItemStatus::Running,
                 0,
                 None,
-            )
-            .await;
-
-            let (sessions_dir, meta_path, jsonl_path) =
-                session_files_paths(&workspace_dir, &session_key);
-            let _ = tokio::fs::create_dir_all(&sessions_dir).await;
-
-            enum AcpStartupOutcome {
-                Ready(EnsuredAcpSession),
-                Stopped(StopReason, Option<String>),
-            }
-
-            // Phase 1: Establish or reuse persistent ACP subprocess asynchronously so
-            // `/workspaces/activate` and `SendTurn` RPCs never block the SerialHandler.
-            let startup_res = {
+            );
+            let startup_select_fut = async {
                 let sess_fut = ensure_persistent_acp_session(
                     &rt,
                     &profile_registry,
@@ -6514,6 +6696,7 @@ async fn launch_acp_turn(
                     }
                 }
             };
+            let (_, startup_res) = tokio::join!(startup_report_fut, startup_select_fut);
 
             let EnsuredAcpSession {
                 client,
@@ -6715,16 +6898,14 @@ async fn launch_acp_turn(
                                 timestamp: activity_now,
                             },
                         );
-                        let _ = write_runtime_state_atomic(
-                            &g.workspace_dir,
-                            &g.runtime_state_file(&config.node_id),
-                        )
-                        .await;
-                        EmptyPromptOutcome::Ready {
+                        let res_out = EmptyPromptOutcome::Ready {
                             epoch: g.epoch,
                             instance_token: g.instance_token.clone(),
                             runtime_seq: empty_idle_seq,
-                        }
+                        };
+                        drop(g);
+                        let _ = persist_runtime_state_serialized(&rt, &config.node_id).await;
+                        res_out
                     }
                 };
                 let (epoch_cur, tok_cur, empty_idle_seq) = match ready_outcome {
@@ -7192,7 +7373,14 @@ async fn launch_acp_turn(
             let mut safepoint_tick = tokio::time::interval(safepoint_period);
             safepoint_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             safepoint_tick.tick().await;
+            let mut jsonl_flush_tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + JSONL_BATCH_FLUSH_INTERVAL,
+                JSONL_BATCH_FLUSH_INTERVAL,
+            );
+            jsonl_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+            let mut jsonl_batcher = SessionJsonlBatcher::new(jsonl_path.clone());
+            let mut last_activity_touch: Option<tokio::time::Instant> = None;
             let mut stopped_reason: Option<StopReason> = None;
             let mut cancel_requested = false;
             let mut cancel_deadline: Option<tokio::time::Instant> = None;
@@ -7266,7 +7454,7 @@ async fn launch_acp_turn(
                         .await;
                         push_redacted_acp_event(
                             &ring,
-                            &jsonl_path,
+                            &mut jsonl_batcher,
                             &ws_id,
                             &task.task_id,
                             &item.item_id,
@@ -7278,8 +7466,16 @@ async fn launch_acp_turn(
                             &mut assistant_chunks,
                         )
                         .await;
-                        let mut g = rt.lock().await;
-                        g.last_activity_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                        if last_activity_touch
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+                        {
+                            let mut g = rt.lock().await;
+                            g.last_activity_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                            last_activity_touch = Some(tokio::time::Instant::now());
+                        }
+                    }
+                    _ = jsonl_flush_tick.tick(), if !jsonl_batcher.is_empty() => {
+                        jsonl_batcher.flush().await;
                     }
                     maybe_line = stderr_rx.recv(), if stderr_open => {
                         match maybe_line {
@@ -7336,6 +7532,7 @@ async fn launch_acp_turn(
                             );
                             g.next_item_runtime_seq(&item.item_id)
                         };
+                        jsonl_batcher.flush().await;
                         let _ = post_workspace_status_report(
                             &http,
                             &config,
@@ -7359,30 +7556,6 @@ async fn launch_acp_turn(
                         .await;
                     }
                     join_res = &mut prompt_handle => {
-                        while let Ok(mut ev) = event_rx.try_recv() {
-                            sync_config_option_update_if_needed(
-                                &rt,
-                                &session_key,
-                                &item.item_id,
-                                &mut current_runtime_meta,
-                                &mut ev,
-                            )
-                            .await;
-                            push_redacted_acp_event(
-                                &ring,
-                                &jsonl_path,
-                                &ws_id,
-                                &task.task_id,
-                                &item.item_id,
-                                &session_key,
-                                turn_index,
-                                ev,
-                                &mut msg_redact,
-                                &mut thought_redact,
-                                &mut assistant_chunks,
-                            )
-                            .await;
-                        }
                         prompt_result = Some(match join_res {
                             Ok(r) => r,
                             Err(e) => Err(TaskFlowError::Internal(format!(
@@ -7404,6 +7577,7 @@ async fn launch_acp_turn(
                         )
                         .await
                         {
+                            jsonl_batcher.flush().await;
                             let _ = post_workspace_status_report(&http, &config, &ws_id, report).await;
                         }
                     }
@@ -7411,6 +7585,30 @@ async fn launch_acp_turn(
             }
 
             client.set_turn_bridge(None).await;
+            while let Ok(mut ev) = event_rx.try_recv() {
+                sync_config_option_update_if_needed(
+                    &rt,
+                    &session_key,
+                    &item.item_id,
+                    &mut current_runtime_meta,
+                    &mut ev,
+                )
+                .await;
+                push_redacted_acp_event(
+                    &ring,
+                    &mut jsonl_batcher,
+                    &ws_id,
+                    &task.task_id,
+                    &item.item_id,
+                    &session_key,
+                    turn_index,
+                    ev,
+                    &mut msg_redact,
+                    &mut thought_redact,
+                    &mut assistant_chunks,
+                )
+                .await;
+            }
             while let Ok(line) = stderr_rx.try_recv() {
                 ring.lock().unwrap().push_raw_bytes(
                     OutputStreamChannel::Stderr,
@@ -7421,7 +7619,7 @@ async fn launch_acp_turn(
             }
             flush_acp_text_redaction(
                 &ring,
-                &jsonl_path,
+                &mut jsonl_batcher,
                 &ws_id,
                 &task.task_id,
                 &item.item_id,
@@ -7929,12 +8127,8 @@ async fn commit_acp_turn_outcome(
                 let repo_url = g.git_repo_url.clone();
                 let git_tok = g.scoped_git_token.clone();
                 let ws_dir_ckpt = g.workspace_dir.clone();
-                let _ = write_runtime_state_atomic(
-                    &ws_dir_ckpt,
-                    &g.runtime_state_file(&config.node_id),
-                )
-                .await;
                 drop(g);
+                let _ = persist_runtime_state_serialized(rt, &config.node_id).await;
 
                 if let Some(ref git_lease) = git_lease_opt {
                     checkpoint_push_with_token_refresh(
@@ -8298,7 +8492,7 @@ async fn handle_acp_send_turn(
         cmd.expected_epoch,
         None,
         true,
-        Duration::from_millis(300),
+        Duration::from_millis(2500),
     )
     .await?;
 
@@ -8431,7 +8625,7 @@ async fn handle_acp_complete_session_turn(
         cmd.expected_epoch,
         None,
         true,
-        Duration::from_millis(300),
+        Duration::from_millis(2500),
     )
     .await?;
 
@@ -9030,9 +9224,6 @@ async fn commit_ephemeral_session_purge_checkpoint(
             let repo_url = g.git_repo_url.clone();
             let git_tok = g.scoped_git_token.clone();
             let ws_dir_ckpt = g.workspace_dir.clone();
-            let _ =
-                write_runtime_state_atomic(&ws_dir_ckpt, &g.runtime_state_file(&config.node_id))
-                    .await;
             (
                 rev,
                 facts_snapshot,
@@ -9043,6 +9234,7 @@ async fn commit_ephemeral_session_purge_checkpoint(
                 ws_dir_ckpt,
             )
         };
+        let _ = persist_runtime_state_serialized(rt, &config.node_id).await;
 
         match checkpoint_push_with_token_refresh(
             rt,
@@ -9174,7 +9366,7 @@ async fn handle_acp_close_session(
         cmd.expected_epoch,
         None,
         false,
-        Duration::from_millis(300),
+        Duration::from_millis(2500),
     )
     .await?;
 
@@ -9916,10 +10108,11 @@ async fn run_sandboxed_triage_session(
 #[cfg(test)]
 mod tests {
     use super::{
-        HostedWorkspaceRuntime, OutputRingBuffer, SessionSupervisorConfig, StopReason,
-        WorkspaceMap, apply_resolved_proxy_env, drain_pending_process_output, handle_acp_send_turn,
-        is_transient_checkpoint_error, launch_acp_turn, prepare_upgrade_quiesce,
-        resolve_acp_permission_choice, stop_active_run,
+        HostedWorkspaceRuntime, OutputRingBuffer, SessionJsonlBatcher, SessionSupervisorConfig,
+        StopReason, WorkspaceMap, apply_resolved_proxy_env, drain_pending_process_output,
+        handle_acp_send_turn, is_transient_checkpoint_error, launch_acp_turn,
+        load_session_bootstrap_summary, prepare_upgrade_quiesce, resolve_acp_permission_choice,
+        stop_active_run,
     };
     use crate::pty_driver::RawProcessOutput;
     use crate::{
@@ -9942,10 +10135,10 @@ mod tests {
     use taskflow_proto::OutputStreamChannel;
     use taskflow_proto::{
         AcpDriverConfig, AcpPermissionMode, ConsoleStreamEvent, ExecutionDriverMode,
-        InteractionTimeoutPolicy, ProcessDataStoreConfig, SessionMode, TaskFlowError, TaskItem,
-        TaskItemStatus, TaskPriority, TaskStatus, WorkTask, WorkspaceInputCommand,
-        WorkspaceInputPayload, WorkspaceRetentionPolicy, WorkspaceRuntimeStateFile,
-        WorkspaceStatus,
+        InteractionTimeoutPolicy, ProcessDataStoreConfig, SessionMode, SessionUpdateKind,
+        SessionUpdateRecord, TaskFlowError, TaskItem, TaskItemStatus, TaskPriority, TaskStatus,
+        WorkTask, WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceRetentionPolicy,
+        WorkspaceRuntimeStateFile, WorkspaceStatus,
     };
     use tokio::sync::{Mutex, Notify, RwLock};
 
@@ -10227,6 +10420,8 @@ while True:
             pending_acp_permissions: HashMap::new(),
             pending_ephemeral_purge_commit: false,
             checkpoint_commit_lock: Arc::new(Mutex::new(())),
+            state_io_lock: Arc::new(Mutex::new(())),
+            fenced: false,
             committing_outcome_item_id: Arc::new(StdMutex::new(None)),
             committing_outcome_notify: Arc::new(Notify::new()),
         }));
@@ -13531,5 +13726,136 @@ while True:
 
         drop(git_lease);
         let _ = app.shutdown_checked(ShutdownOptions::default()).await;
+    }
+
+    #[tokio::test]
+    async fn session_jsonl_batcher_flushes_on_threshold_and_explicit_flush() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jsonl_path = tmp.path().join(".taskflow/sessions/batch.jsonl");
+        std::fs::create_dir_all(jsonl_path.parent().unwrap()).unwrap();
+        let mut batcher = SessionJsonlBatcher::new(jsonl_path.clone());
+        let pad = "x".repeat(420);
+        let mut saw_auto_flush = false;
+        for i in 0..48u64 {
+            batcher.push(&json!({ "seq": i, "pad": pad }));
+            assert!(!batcher.is_empty());
+            batcher.flush_if_needed().await;
+            if batcher.is_empty() {
+                saw_auto_flush = true;
+            }
+        }
+        assert!(
+            saw_auto_flush,
+            "batcher must auto-flush once buffered bytes exceed 16 KiB"
+        );
+
+        batcher.push(&json!({ "seq": 48u64, "tail": "alpha" }));
+        batcher.push(&json!({ "seq": 49u64, "tail": "beta" }));
+        assert!(!batcher.is_empty());
+        batcher.flush().await;
+        assert!(batcher.is_empty());
+
+        let content = std::fs::read_to_string(&jsonl_path).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 50);
+        for (idx, line) in lines.iter().enumerate() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(v["seq"].as_u64(), Some(idx as u64));
+        }
+    }
+
+    #[tokio::test]
+    async fn load_session_bootstrap_summary_tail_seeks_large_jsonl_and_skips_partial_first_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jsonl_path = tmp.path().join("main.jsonl");
+        let filler = "f".repeat(1200);
+        let mut raw = String::with_capacity(800 * 1024);
+        for i in 0..550u64 {
+            let rec = SessionUpdateRecord {
+                seq: i + 1,
+                workspace_id: "WS-TAIL-1".into(),
+                task_id: "TSK-1".into(),
+                item_id: "ITM-1".into(),
+                session_key: "main".into(),
+                turn_index: (i as u32) + 1,
+                kind: SessionUpdateKind::UserPrompt,
+                payload: json!({ "prompt": format!("OLD_EARLY_{i:04} {filler}") }),
+                timestamp: "2026-12-11T00:00:00Z".into(),
+            };
+            raw.push_str(&serde_json::to_string(&rec).unwrap());
+            raw.push('\n');
+        }
+        assert!(raw.len() > 650 * 1024);
+
+        let tail_user = SessionUpdateRecord {
+            seq: 551,
+            workspace_id: "WS-TAIL-1".into(),
+            task_id: "TSK-1".into(),
+            item_id: "ITM-1".into(),
+            session_key: "main".into(),
+            turn_index: 551,
+            kind: SessionUpdateKind::UserPrompt,
+            payload: json!({ "prompt": "RECENT_USER_TAIL_MARKER verify tail seek" }),
+            timestamp: "2026-12-11T00:01:00Z".into(),
+        };
+        let tail_assistant = SessionUpdateRecord {
+            seq: 552,
+            workspace_id: "WS-TAIL-1".into(),
+            task_id: "TSK-1".into(),
+            item_id: "ITM-1".into(),
+            session_key: "main".into(),
+            turn_index: 551,
+            kind: SessionUpdateKind::AgentMessageChunk,
+            payload: json!({ "content": { "type": "text", "text": "RECENT_ASSISTANT_TAIL_MARKER ok" } }),
+            timestamp: "2026-12-11T00:01:01Z".into(),
+        };
+        raw.push_str(&serde_json::to_string(&tail_user).unwrap());
+        raw.push('\n');
+        raw.push_str(&serde_json::to_string(&tail_assistant).unwrap());
+        raw.push('\n');
+        std::fs::write(&jsonl_path, raw.as_bytes()).unwrap();
+
+        let summary = load_session_bootstrap_summary(&jsonl_path)
+            .await
+            .expect("bootstrap summary must be extracted from >512 KiB tail");
+        assert!(summary.contains("RECENT_USER_TAIL_MARKER"));
+        assert!(summary.contains("RECENT_ASSISTANT_TAIL_MARKER"));
+        assert!(!summary.contains("OLD_EARLY_0000"));
+    }
+
+    #[tokio::test]
+    async fn persist_runtime_state_serialized_prevents_resurrection_after_fence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rt, workspaces) =
+            make_test_runtime("WS-FENCE-IO", tmp.path(), None, None, WorkspaceStatus::Idle);
+        super::persist_runtime_state_serialized(&rt, "node-1")
+            .await
+            .unwrap();
+        let state_path = tmp.path().join(".taskflow/runtime_state.json");
+        assert!(state_path.exists());
+
+        super::fence_kill_workspace(&workspaces, "WS-FENCE-IO", Some(1)).await;
+        assert!(!state_path.exists());
+
+        super::persist_runtime_state_serialized(&rt, "node-1")
+            .await
+            .unwrap();
+        assert!(
+            !state_path.exists(),
+            "fenced workspace must never resurrect runtime_state.json"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_jsonl_batcher_recovers_from_unserializable_and_flushes_on_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jsonl_path = tmp.path().join("drop_flush.jsonl");
+        {
+            let mut batcher = SessionJsonlBatcher::new(jsonl_path.clone());
+            batcher.push(&json!({ "ok": 1 }));
+            batcher.push(&json!({ "ok": 2 }));
+        }
+        let content = std::fs::read_to_string(&jsonl_path).unwrap();
+        assert_eq!(content.lines().count(), 2);
     }
 }

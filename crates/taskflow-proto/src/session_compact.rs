@@ -1,0 +1,619 @@
+//! Compaction helpers for oversized ACP `TOOL_CALL` / `TOOL_CALL_UPDATE` payloads.
+//!
+//! Large file-edit tool events (e.g. multi-hundred-KB `oldText` / `newText` diffs and duplicate
+//! `rawInput` blocks) are compacted before entering the SSE ring buffer or `.jsonl` session log so
+//! workspace histories and Bare Git repositories remain bounded.
+
+use serde_json::Value;
+
+use crate::SessionUpdateKind;
+
+const DIFF_COMPACT_THRESHOLD_CHARS: usize = 4096;
+const DIFF_WINDOW_MAX_CHARS: usize = 2048;
+const DIFF_CONTEXT_CHARS: usize = 160;
+const FIELD_TRUNCATE_THRESHOLD_CHARS: usize = 8192;
+const FIELD_HEAD_CHARS: usize = 6000;
+const FIELD_TAIL_CHARS: usize = 1500;
+const MAX_COMPACT_PAYLOAD_BYTES: usize = 32_768;
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+/// Safely truncates `s` on UTF-8 character boundaries keeping `head_chars` and `tail_chars`.
+pub fn truncate_chars_head_tail(s: &str, head_chars: usize, tail_chars: usize) -> String {
+    let min_worthwhile = head_chars.saturating_add(tail_chars).saturating_add(48);
+    if s.len() <= min_worthwhile {
+        return s.to_string();
+    }
+    let total_chars = s.chars().count();
+    if total_chars <= min_worthwhile {
+        return s.to_string();
+    }
+    let head_end = s
+        .char_indices()
+        .nth(head_chars)
+        .map(|(i, _)| i)
+        .unwrap_or(s.len());
+    let tail_start = if tail_chars == 0 {
+        s.len()
+    } else {
+        s.char_indices()
+            .rev()
+            .nth(tail_chars.saturating_sub(1))
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    };
+    if head_end >= tail_start {
+        return s.to_string();
+    }
+    let omitted = total_chars.saturating_sub(head_chars.saturating_add(tail_chars));
+    format!(
+        "{}\n... [truncated {} chars] ...\n{}",
+        &s[..head_end],
+        omitted,
+        &s[tail_start..]
+    )
+}
+
+fn slice_diff_context_window(s: &str, change_start_byte: usize, change_end_byte: usize) -> String {
+    let start_byte = floor_char_boundary(s, change_start_byte);
+    let end_byte = ceil_char_boundary(s, change_end_byte.max(start_byte));
+
+    let prefix_str = &s[..start_byte];
+    let ctx_start_byte = prefix_str
+        .char_indices()
+        .rev()
+        .nth(DIFF_CONTEXT_CHARS.saturating_sub(1))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+
+    let suffix_str = &s[end_byte..];
+    let ctx_end_rel = suffix_str
+        .char_indices()
+        .nth(DIFF_CONTEXT_CHARS)
+        .map(|(i, _)| i)
+        .unwrap_or(suffix_str.len());
+    let ctx_end_byte = end_byte + ctx_end_rel;
+
+    let omitted_before = s[..ctx_start_byte].chars().count();
+    let omitted_after = s[ctx_end_byte..].chars().count();
+    let window = &s[ctx_start_byte..ctx_end_byte];
+    let capped = truncate_chars_head_tail(window, 1200, 600);
+
+    let mut out = String::with_capacity(capped.len() + 96);
+    if omitted_before > 0 {
+        out.push_str(&format!("... [{omitted_before} chars before] ...\n"));
+    }
+    out.push_str(&capped);
+    if omitted_after > 0 {
+        out.push_str(&format!("\n... [{omitted_after} chars after] ..."));
+    }
+    truncate_chars_head_tail(&out, 1300, 650)
+}
+
+fn compact_diff_pair(old_s: &str, new_s: &str) -> (String, String) {
+    let old_b = old_s.as_bytes();
+    let new_b = new_s.as_bytes();
+    let min_len = old_b.len().min(new_b.len());
+
+    let mut prefix = 0usize;
+    while prefix < min_len && old_b[prefix] == new_b[prefix] {
+        prefix += 1;
+    }
+    while prefix > 0 && (!old_s.is_char_boundary(prefix) || !new_s.is_char_boundary(prefix)) {
+        prefix -= 1;
+    }
+
+    let max_suffix = min_len.saturating_sub(prefix);
+    let mut suffix = 0usize;
+    while suffix < max_suffix && old_b[old_b.len() - 1 - suffix] == new_b[new_b.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    while suffix > 0
+        && (!old_s.is_char_boundary(old_b.len() - suffix)
+            || !new_s.is_char_boundary(new_b.len() - suffix))
+    {
+        suffix -= 1;
+    }
+
+    let old_end = old_b.len().saturating_sub(suffix);
+    let new_end = new_b.len().saturating_sub(suffix);
+
+    let compact_old = if old_s.chars().count() <= DIFF_WINDOW_MAX_CHARS {
+        old_s.to_string()
+    } else {
+        slice_diff_context_window(old_s, prefix, old_end)
+    };
+    let compact_new = if new_s.chars().count() <= DIFF_WINDOW_MAX_CHARS {
+        new_s.to_string()
+    } else {
+        slice_diff_context_window(new_s, prefix, new_end)
+    };
+    (compact_old, compact_new)
+}
+
+fn truncate_strings_recursive(val: &mut Value, threshold: usize, head: usize, tail: usize) {
+    match val {
+        Value::String(s) => {
+            if s.len() > threshold {
+                *s = truncate_chars_head_tail(s, head, tail);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                truncate_strings_recursive(item, threshold, head, tail);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                truncate_strings_recursive(v, threshold, head, tail);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn compact_diff_entries(payload: &mut Value) {
+    let Some(content_arr) = payload.get_mut("content").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for item in content_arr {
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        if obj.get("type").and_then(Value::as_str) != Some("diff") {
+            continue;
+        }
+        let old_text = obj
+            .get("oldText")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let new_text = obj
+            .get("newText")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let old_chars = old_text.as_deref().map(|s| s.chars().count()).unwrap_or(0);
+        let new_chars = new_text.as_deref().map(|s| s.chars().count()).unwrap_or(0);
+        if old_chars <= DIFF_COMPACT_THRESHOLD_CHARS && new_chars <= DIFF_COMPACT_THRESHOLD_CHARS {
+            continue;
+        }
+        let (compact_old, compact_new) = compact_diff_pair(
+            old_text.as_deref().unwrap_or(""),
+            new_text.as_deref().unwrap_or(""),
+        );
+        if old_text.is_some() {
+            obj.insert("oldTextLen".to_string(), Value::from(old_chars as u64));
+            obj.insert("oldText".to_string(), Value::String(compact_old));
+        }
+        if new_text.is_some() {
+            obj.insert("newTextLen".to_string(), Value::from(new_chars as u64));
+            obj.insert("newText".to_string(), Value::String(compact_new));
+        }
+        obj.insert("truncated".to_string(), Value::Bool(true));
+    }
+}
+
+fn compact_raw_input_summary(raw_input: &Value) -> Value {
+    match raw_input {
+        Value::Object(obj) => {
+            let mut summary = serde_json::Map::new();
+            for key in ["path", "file_path", "command", "cmd", "target", "url"] {
+                if let Some(val) = obj.get(key) {
+                    let compact_val = match val {
+                        Value::String(s) => Value::String(if s.len() > 256 {
+                            truncate_chars_head_tail(s, 180, 60)
+                        } else {
+                            s.clone()
+                        }),
+                        Value::Number(_) | Value::Bool(_) => val.clone(),
+                        _ => continue,
+                    };
+                    summary.insert(key.to_string(), compact_val);
+                }
+            }
+            summary.insert("truncated".to_string(), Value::Bool(true));
+            Value::Object(summary)
+        }
+        Value::String(s) => Value::String(if s.len() > 256 {
+            truncate_chars_head_tail(s, 180, 60)
+        } else {
+            s.clone()
+        }),
+        _ => serde_json::json!({ "truncated": true }),
+    }
+}
+
+fn truncate_arrays_and_keys_recursive(
+    val: &mut Value,
+    max_arr: usize,
+    max_keys: usize,
+    key_hint: &str,
+    did_truncate: &mut bool,
+) {
+    match val {
+        Value::Array(arr) => {
+            let effective_cap = if key_hint == "locations" {
+                max_arr.min(8)
+            } else {
+                max_arr
+            };
+            if arr.len() > effective_cap {
+                let keep = effective_cap.max(1);
+                let dropped = arr.len() - keep;
+                arr.truncate(keep);
+                if key_hint == "content" {
+                    arr.push(serde_json::json!({
+                        "type": "text",
+                        "text": format!("... [{dropped} additional items truncated] ...")
+                    }));
+                } else if key_hint != "locations" {
+                    arr.push(Value::String(format!(
+                        "... [{dropped} additional items truncated] ..."
+                    )));
+                }
+                *did_truncate = true;
+            }
+            for item in arr.iter_mut() {
+                truncate_arrays_and_keys_recursive(item, max_arr, max_keys, "", did_truncate);
+            }
+        }
+        Value::Object(map) => {
+            if map.len() > max_keys {
+                let mut kept = serde_json::Map::new();
+                for pk in [
+                    "toolCallId",
+                    "id",
+                    "name",
+                    "title",
+                    "status",
+                    "kind",
+                    "sessionUpdate",
+                    "path",
+                    "file_path",
+                    "command",
+                    "cmd",
+                    "target",
+                    "url",
+                    "type",
+                    "text",
+                    "locations",
+                    "content",
+                    "rawInput",
+                    "rawOutput",
+                    "output",
+                    "result",
+                    "args",
+                    "truncated",
+                    "payload_truncated",
+                    "oldText",
+                    "newText",
+                    "oldTextLen",
+                    "newTextLen",
+                ] {
+                    if let Some(v) = map.remove(pk) {
+                        kept.insert(pk.to_string(), v);
+                    }
+                }
+                for (k, v) in std::mem::take(map) {
+                    if kept.len() >= max_keys {
+                        break;
+                    }
+                    kept.insert(k, v);
+                }
+                kept.insert("truncated".to_string(), Value::Bool(true));
+                *map = kept;
+                *did_truncate = true;
+            }
+            for (k, v) in map.iter_mut() {
+                truncate_arrays_and_keys_recursive(v, max_arr, max_keys, k, did_truncate);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn build_minimal_capped_payload(map: &serde_json::Map<String, Value>) -> Value {
+    let mut out = serde_json::Map::new();
+    for key in [
+        "toolCallId",
+        "id",
+        "name",
+        "title",
+        "status",
+        "kind",
+        "sessionUpdate",
+    ] {
+        if let Some(v) = map.get(key) {
+            let capped = match v {
+                Value::String(s) => Value::String(truncate_chars_head_tail(s, 180, 60)),
+                Value::Number(_) | Value::Bool(_) | Value::Null => v.clone(),
+                _ => continue,
+            };
+            out.insert(key.to_string(), capped);
+        }
+    }
+    if let Some(raw_in) = map.get("rawInput") {
+        out.insert("rawInput".to_string(), compact_raw_input_summary(raw_in));
+    }
+    if let Some(Value::Array(locs)) = map.get("locations") {
+        let mut short_locs = Vec::new();
+        for item in locs.iter().take(4) {
+            let mut copy = item.clone();
+            truncate_strings_recursive(&mut copy, 256, 180, 60);
+            short_locs.push(copy);
+        }
+        out.insert("locations".to_string(), Value::Array(short_locs));
+    }
+    out.insert("payload_truncated".to_string(), Value::Bool(true));
+    let mut val = Value::Object(out);
+    if serde_json::to_string(&val).map(|s| s.len()).unwrap_or(0) > MAX_COMPACT_PAYLOAD_BYTES
+        && let Some(obj) = val.as_object_mut()
+    {
+        obj.remove("locations");
+        if serde_json::to_string(obj).map(|s| s.len()).unwrap_or(0) > MAX_COMPACT_PAYLOAD_BYTES {
+            obj.remove("rawInput");
+        }
+    }
+    val
+}
+
+fn enforce_max_payload_bytes(payload: &mut Value) {
+    let cur_len = serde_json::to_string(payload).map(|s| s.len()).unwrap_or(0);
+    if cur_len <= MAX_COMPACT_PAYLOAD_BYTES {
+        return;
+    }
+    if !payload.is_object() {
+        truncate_strings_recursive(payload, 1024, 600, 300);
+        let mut dummy = false;
+        truncate_arrays_and_keys_recursive(payload, 8, 32, "", &mut dummy);
+        if serde_json::to_string(payload).map(|s| s.len()).unwrap_or(0) > MAX_COMPACT_PAYLOAD_BYTES
+        {
+            *payload = Value::String("... [oversized payload truncated] ...".to_string());
+        }
+        return;
+    }
+
+    let mut did_truncate = false;
+    if let Some(map) = payload.as_object_mut()
+        && let Some(raw_in) = map.get("rawInput").cloned()
+        && serde_json::to_string(&raw_in).map(|s| s.len()).unwrap_or(0) > 512
+    {
+        map.insert("rawInput".to_string(), compact_raw_input_summary(&raw_in));
+        did_truncate = true;
+    }
+    truncate_arrays_and_keys_recursive(payload, 12, 48, "", &mut did_truncate);
+    truncate_strings_recursive(payload, 1024, 600, 300);
+
+    if serde_json::to_string(payload).map(|s| s.len()).unwrap_or(0) > MAX_COMPACT_PAYLOAD_BYTES {
+        truncate_arrays_and_keys_recursive(payload, 4, 24, "", &mut did_truncate);
+        if let Some(map) = payload.as_object_mut() {
+            for (k, v) in map.iter_mut() {
+                if !matches!(
+                    k.as_str(),
+                    "toolCallId" | "id" | "name" | "title" | "status" | "kind" | "sessionUpdate"
+                ) {
+                    truncate_strings_recursive(v, 256, 150, 75);
+                }
+            }
+        }
+        did_truncate = true;
+    }
+
+    if serde_json::to_string(payload).map(|s| s.len()).unwrap_or(0) > MAX_COMPACT_PAYLOAD_BYTES
+        && let Some(map) = payload.as_object()
+    {
+        *payload = build_minimal_capped_payload(map);
+        return;
+    }
+
+    if did_truncate && let Some(map) = payload.as_object_mut() {
+        map.insert("payload_truncated".to_string(), Value::Bool(true));
+    }
+}
+
+/// Compacts oversized `ToolCall` / `ToolCallUpdate` payloads while leaving all other
+/// session update kinds completely untouched.
+pub fn compact_session_update_payload(kind: SessionUpdateKind, payload: &mut Value) {
+    if !matches!(
+        kind,
+        SessionUpdateKind::ToolCall | SessionUpdateKind::ToolCallUpdate
+    ) {
+        return;
+    }
+
+    if let Some(map) = payload.as_object_mut() {
+        if let (Some(args), Some(raw_input)) = (map.get("args"), map.get("rawInput"))
+            && raw_input == args
+        {
+            map.remove("args");
+        }
+        if let Some(raw_input) = map.get("rawInput")
+            && serde_json::to_string(raw_input)
+                .map(|s| s.len() > 1024)
+                .unwrap_or(false)
+        {
+            let summarized = compact_raw_input_summary(raw_input);
+            map.insert("rawInput".to_string(), summarized);
+        }
+    }
+
+    compact_diff_entries(payload);
+    truncate_strings_recursive(
+        payload,
+        FIELD_TRUNCATE_THRESHOLD_CHARS,
+        FIELD_HEAD_CHARS,
+        FIELD_TAIL_CHARS,
+    );
+    enforce_max_payload_bytes(payload);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn compacts_oversized_tool_call_update_diff_and_duplicate_raw_input() {
+        let prefix = "const line = 1;\n".repeat(25_000); // ~400 KB
+        let suffix = "// tail line 中文结束\n".repeat(15_000); // ~315 KB
+        let old_text = format!("{prefix}const oldVal = 'before';\n{suffix}");
+        let new_text = format!("{prefix}const oldVal = 'after_edit';\n{suffix}");
+        let huge_args = json!({
+            "path": "frontend/src/app.js",
+            "Edits": [{
+                "Target": "const oldVal = 'before';",
+                "Replacement": "const oldVal = 'after_edit';",
+                "extra": "x".repeat(20_000)
+            }]
+        });
+        let mut payload = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "TC-999",
+            "name": "edit_file",
+            "status": "completed",
+            "kind": "edit",
+            "locations": [{ "path": "frontend/src/app.js", "line": 42 }],
+            "args": huge_args.clone(),
+            "rawInput": huge_args,
+            "content": [{
+                "type": "diff",
+                "path": "frontend/src/app.js",
+                "oldText": old_text,
+                "newText": new_text
+            }]
+        });
+
+        compact_session_update_payload(SessionUpdateKind::ToolCallUpdate, &mut payload);
+
+        let serialized = serde_json::to_string(&payload).unwrap();
+        assert!(
+            serialized.len() < 20_000,
+            "compacted payload should be < 20 KB, got {} bytes",
+            serialized.len()
+        );
+        assert_eq!(
+            payload.get("toolCallId").and_then(Value::as_str),
+            Some("TC-999")
+        );
+        assert_eq!(
+            payload.get("name").and_then(Value::as_str),
+            Some("edit_file")
+        );
+        assert_eq!(
+            payload.get("status").and_then(Value::as_str),
+            Some("completed")
+        );
+        // Duplicate args dropped; rawInput compacted while retaining routing path
+        assert!(payload.get("args").is_none());
+        assert_eq!(
+            payload.pointer("/rawInput/path").and_then(Value::as_str),
+            Some("frontend/src/app.js")
+        );
+        assert_eq!(
+            payload
+                .pointer("/rawInput/truncated")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+
+        let diff = &payload["content"][0];
+        assert_eq!(
+            diff.get("path").and_then(Value::as_str),
+            Some("frontend/src/app.js")
+        );
+        assert_eq!(diff.get("truncated").and_then(Value::as_bool), Some(true));
+        assert!(diff.get("oldTextLen").and_then(Value::as_u64).unwrap_or(0) > 100_000);
+        assert!(diff.get("newTextLen").and_then(Value::as_u64).unwrap_or(0) > 100_000);
+        let compact_old = diff.get("oldText").and_then(Value::as_str).unwrap();
+        let compact_new = diff.get("newText").and_then(Value::as_str).unwrap();
+        assert!(compact_old.contains("const oldVal = 'before';"));
+        assert!(compact_new.contains("const oldVal = 'after_edit';"));
+    }
+
+    #[test]
+    fn preserves_small_raw_input_and_enforces_hard_byte_cap_on_large_locations_and_nested_maps() {
+        let mut small = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "TC-SMALL",
+            "name": "read_file",
+            "kind": "read",
+            "args": { "path": "artifacts/report.html" },
+            "rawInput": { "path": "artifacts/report.html" }
+        });
+        compact_session_update_payload(SessionUpdateKind::ToolCall, &mut small);
+        assert!(small.get("args").is_none());
+        assert_eq!(
+            small.pointer("/rawInput/path").and_then(Value::as_str),
+            Some("artifacts/report.html")
+        );
+        assert!(small.pointer("/rawInput/truncated").is_none());
+
+        let huge_locations: Vec<Value> = (0..5000)
+            .map(|i| json!({ "path": format!("dir/file_{i}.rs"), "line": i }))
+            .collect();
+        let mut huge_nested_map = serde_json::Map::new();
+        for i in 0..3000 {
+            huge_nested_map.insert(format!("k_{i}"), Value::String("v".repeat(40)));
+        }
+        let mut huge = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "TC-HUGE",
+            "name": "search",
+            "status": "completed",
+            "locations": huge_locations,
+            "rawOutput": { "items": vec!["match"; 5000], "meta": huge_nested_map }
+        });
+        compact_session_update_payload(SessionUpdateKind::ToolCallUpdate, &mut huge);
+        let len = serde_json::to_string(&huge).unwrap().len();
+        assert!(
+            len <= MAX_COMPACT_PAYLOAD_BYTES,
+            "payload must obey MAX_COMPACT_PAYLOAD_BYTES ({MAX_COMPACT_PAYLOAD_BYTES}), got {len}"
+        );
+        assert_eq!(
+            huge.get("payload_truncated").and_then(Value::as_bool),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn leaves_non_tool_session_updates_completely_untouched() {
+        let huge_text = "A".repeat(40_000);
+        let mut msg = json!({
+            "content": { "type": "text", "text": huge_text.clone() }
+        });
+        compact_session_update_payload(SessionUpdateKind::AgentMessageChunk, &mut msg);
+        assert_eq!(
+            msg.pointer("/content/text").and_then(Value::as_str),
+            Some(huge_text.as_str())
+        );
+
+        let mut prompt = json!({ "prompt": huge_text.clone() });
+        compact_session_update_payload(SessionUpdateKind::UserPrompt, &mut prompt);
+        assert_eq!(
+            prompt.get("prompt").and_then(Value::as_str),
+            Some(huge_text.as_str())
+        );
+    }
+
+    #[test]
+    fn truncate_chars_head_tail_is_utf8_safe() {
+        let mixed = "你好世界🎉".repeat(3000);
+        let truncated = truncate_chars_head_tail(&mixed, 100, 50);
+        assert!(truncated.contains("[truncated "));
+        assert!(truncated.is_char_boundary(truncated.len()));
+    }
+}

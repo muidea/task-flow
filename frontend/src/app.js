@@ -167,6 +167,15 @@ const state = {
   wdEditingItemId: null,
   openCtxWsId: null,
   ctxData: null,
+  ctxViewMode: 'rendered',
+  ctxHtmlAllowScripts: false,
+  ctxMediaUrl: null,
+  ctxMediaPath: null,
+  ctxMediaLoading: false,
+  ctxMediaError: null,
+  ctxMediaSeq: 0,
+  _mdPreviewRaw: '',
+  _mdPreviewMode: 'rendered',
   cwGitSource: 'BUILTIN_MANAGED',
   cwAdvOpen: false,
   cwDryRunOpen: false,
@@ -215,6 +224,9 @@ const state = {
     _jumpingBottomUntil: 0,
     _turnSubmittedAt: null,
     _localTurnEndedAt: null,
+    _localTurnEndedItemId: null,
+    _lastSyncedWsSig: '',
+    _lastDetailFetchedAt: 0,
     _idleResyncTimer: null,
     _urgentInterrupting: false,
     _urgentSeq: 0,
@@ -347,6 +359,8 @@ function closeModal(id) {
         syncCredInputType(inp);
       }
     });
+  } else if (id === 'ws-file-preview-modal') {
+    closeQuickFilePreview();
   } else if (id === 'patch-workspace-modal') {
     const inp = document.getElementById('pm-pds-cred');
     if (inp) {
@@ -971,11 +985,38 @@ function renderCwDryRun() {
   }).join('');
 }
 
+function renderMdPreviewModal() {
+  const rBtn = document.getElementById('md-preview-mode-rendered');
+  const wBtn = document.getElementById('md-preview-mode-raw');
+  const rEl = document.getElementById('md-preview-rendered');
+  const bEl = document.getElementById('md-preview-body');
+  const isRendered = state._mdPreviewMode !== 'raw';
+  if (rBtn) {
+    rBtn.classList.toggle('active', isRendered);
+    rBtn.classList.toggle('text-slate-600', !isRendered);
+  }
+  if (wBtn) {
+    wBtn.classList.toggle('active', !isRendered);
+    wBtn.classList.toggle('text-slate-600', isRendered);
+  }
+  if (rEl) {
+    rEl.classList.toggle('hidden', !isRendered);
+    if (isRendered) {
+      rEl.innerHTML = feRenderMarkdownSafe(state._mdPreviewRaw || '');
+    }
+  }
+  if (bEl) {
+    bEl.classList.toggle('hidden', isRendered);
+    bEl.textContent = state._mdPreviewRaw || '(文件内容为空或非 UTF-8)';
+  }
+}
+
 function openMdPreview(title, content) {
   const tEl = document.getElementById('md-preview-title');
-  const bEl = document.getElementById('md-preview-body');
   if (tEl) tEl.textContent = title;
-  if (bEl) bEl.textContent = content ?? '(文件内容为空或非 UTF-8)';
+  state._mdPreviewRaw = content ?? '';
+  state._mdPreviewMode = 'rendered';
+  renderMdPreviewModal();
   openModal('md-preview-modal');
 }
 
@@ -1507,10 +1548,21 @@ function switchTab(tab, opts = {}) {
   if (normalized !== 'workspace-files' && typeof feState !== 'undefined') {
     clearTimeout(feState.searchTimer);
     feState.searchTimer = null;
+    clearTimeout(feState._editHtmlDebounceTimer);
+    feState._editHtmlDebounceTimer = null;
+    clearTimeout(feState._editMdDebounceTimer);
+    feState._editMdDebounceTimer = null;
     feState.searchLoading = false;
     feState.open = false;
     feState.fullscreen = false;
+    feState.editing = false;
+    feState.contentData = null;
     feRevokeSvgUrl();
+    const feScrollEl = document.getElementById('fe-content-scroll');
+    if (feScrollEl) {
+      feScrollEl.innerHTML = '';
+      feScrollEl._feContentSig = '';
+    }
     if (typeof feSyncAutoRefreshTimer === 'function') {
       feSyncAutoRefreshTimer();
     }
@@ -1520,6 +1572,15 @@ function switchTab(tab, opts = {}) {
   }
   if (normalized !== 'workspace-console' && state.liveConsole?.open) {
     clearConsolePendingAttachments();
+    clearConsoleDetailDelayTimer();
+    if (_consoleRenderTimerId) {
+      clearTimeout(_consoleRenderTimerId);
+      _consoleRenderTimerId = 0;
+    }
+    if (_consoleRenderRafId) {
+      cancelAnimationFrame(_consoleRenderRafId);
+      _consoleRenderRafId = 0;
+    }
     state.liveConsole.open = false;
     state.liveConsole.fullscreen = false;
     disconnectConsoleSse();
@@ -1551,14 +1612,15 @@ function switchTab(tab, opts = {}) {
   if (titleEl) titleEl.textContent = meta.title;
   if (subEl) subEl.textContent = meta.subtitle;
   closeMobileSidebar();
+  render();
   if (normalized === 'overview') {
     setTimeout(() => {
       state.charts.nodes?.resize();
       state.charts.status?.resize();
     }, 30);
   }
-  if (normalized === 'resources') {
-    renderResourcesPage();
+  if ((normalized === 'topology' || normalized === 'resources') && Date.now() - _lastSlowMetaRefreshAt > 5000) {
+    refreshData({ full: true });
   }
   if (normalized === 'drafts') {
     draftsMod?.loadDraftsView();
@@ -1862,7 +1924,10 @@ async function refreshAuthStatus() {
 
 let _refreshDataInFlight = null;
 let _refreshDataPending = false;
+let _refreshDataPendingFull = false;
 let _refreshDataTimer = null;
+let _lastSlowMetaRefreshAt = 0;
+const SLOW_META_REFRESH_INTERVAL_MS = 24000;
 
 function scheduleRefreshData(delayMs = 150) {
   if (_refreshDataTimer) clearTimeout(_refreshDataTimer);
@@ -1872,24 +1937,36 @@ function scheduleRefreshData(delayMs = 150) {
   }, delayMs);
 }
 
-async function refreshData() {
+async function refreshData(opts = {}) {
   if (_refreshDataInFlight) {
     _refreshDataPending = true;
+    if (opts?.full) _refreshDataPendingFull = true;
     return _refreshDataInFlight;
   }
+  let nextRunFull = Boolean(opts?.full);
   _refreshDataInFlight = (async () => {
     do {
+      const runFull = nextRunFull || _refreshDataPendingFull;
+      nextRunFull = false;
       _refreshDataPending = false;
+      _refreshDataPendingFull = false;
       try {
         const status = document.getElementById('filter-status')?.value || 'all';
         const priority = document.getElementById('filter-priority')?.value || 'all';
         const nodeId = document.getElementById('filter-node')?.value || 'all';
         const q = document.getElementById('filter-q')?.value || '';
+        const isDefaultWsFilter =
+          status === 'all' && priority === 'all' && nodeId === 'all' && !q.trim();
+        const nowMs = Date.now();
+        const slowDue =
+          runFull ||
+          _lastSlowMetaRefreshAt === 0 ||
+          nowMs - _lastSlowMetaRefreshAt >= SLOW_META_REFRESH_INTERVAL_MS;
 
         const [
           overview,
           nodes,
-          workspaces,
+          workspacesFiltered,
           allWorkspaces,
           migrations,
           updateStatus,
@@ -1899,14 +1976,30 @@ async function refreshData() {
         ] = await Promise.all([
           api.getOverview(),
           api.getNodes(),
-          api.getWorkspaces({ status, priority, node_id: nodeId, q }),
+          isDefaultWsFilter
+            ? Promise.resolve(null)
+            : api.getWorkspaces({ status, priority, node_id: nodeId, q }),
           api.getWorkspaces(),
-          api.getMigrations(),
-          api.getUpdateStatus().catch(() => null),
-          api.getClusterAgentProfiles().catch(() => null),
-          api.getResources().catch(() => state.resources),
-          api.getCredentials().catch(() => state.credentials),
+          slowDue || state.activeTab === 'topology'
+            ? api.getMigrations()
+            : Promise.resolve(state.migrations),
+          slowDue || state.activeTab === 'topology' || state.updateDrawerOpen
+            ? api.getUpdateStatus().catch(() => null)
+            : Promise.resolve(state.updateStatus),
+          slowDue || !state.clusterProfiles.length
+            ? api.getClusterAgentProfiles().catch(() => null)
+            : Promise.resolve(null),
+          slowDue || state.activeTab === 'resources'
+            ? api.getResources().catch(() => state.resources)
+            : Promise.resolve(state.resources),
+          slowDue || state.activeTab === 'resources'
+            ? api.getCredentials().catch(() => state.credentials)
+            : Promise.resolve(state.credentials),
         ]);
+        const workspaces = isDefaultWsFilter ? allWorkspaces : workspacesFiltered;
+        if (slowDue) {
+          _lastSlowMetaRefreshAt = Date.now();
+        }
 
         state.overview = overview;
         state.nodes = Array.isArray(nodes) ? nodes : [];
@@ -2010,14 +2103,21 @@ function render() {
       : 'px-2 py-0.5 text-[11px] font-mono rounded border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 cursor-pointer';
   }
 
-  renderOverview();
+  const tab = state.activeTab || 'overview';
+  if (tab === 'overview') {
+    renderOverview();
+  }
   renderNodeSelectors();
-  renderWorkspaces();
-  renderUpdateStrip();
-  renderTopology();
-  renderMigrations();
+  if (tab === 'workspaces') {
+    renderWorkspaces();
+  }
+  if (tab === 'topology') {
+    renderUpdateStrip();
+    renderTopology();
+    renderMigrations();
+  }
   populateCredentialPickers();
-  if (state.activeTab === 'resources') {
+  if (tab === 'resources') {
     renderResourcesPage();
   }
   if (state.openHostNodeId && !state.hostEditing) {
@@ -2031,7 +2131,24 @@ function render() {
   }
   if (state.liveConsole?.open && state.liveConsole.wsId) {
     const curWs = state.allWorkspaces.find(w => w.workspace_id === state.liveConsole.wsId);
-    if (curWs) {
+    const hasFreshEpoch =
+      curWs &&
+      !(
+        typeof curWs.current_epoch === 'number' &&
+        typeof state.liveConsole.epoch === 'number' &&
+        curWs.current_epoch < state.liveConsole.epoch
+      );
+    if (curWs && hasFreshEpoch) {
+      if (
+        curWs.status === 'ACTIVE' &&
+        curWs.active_item_id &&
+        state.liveConsole._localTurnEndedItemId &&
+        curWs.active_item_id !== state.liveConsole._localTurnEndedItemId
+      ) {
+        state.liveConsole._localTurnEndedAt = null;
+        state.liveConsole._localTurnEndedItemId = null;
+      }
+      const rawWsSig = computeConsoleWorkspaceSyncSig(curWs);
       const inLocalEndGuard = Boolean(
         state.liveConsole._localTurnEndedAt &&
         Date.now() - state.liveConsole._localTurnEndedAt < 15000 &&
@@ -2042,20 +2159,30 @@ function render() {
         state.liveConsole._sendingTurn ||
         (state.liveConsole._turnSubmittedAt && Date.now() - state.liveConsole._turnSubmittedAt < 6000)
       );
+      let effectiveStatus = curWs.status;
       if (inLocalEndGuard && curWs.status === 'ACTIVE' && state.liveConsole.wsStatus && state.liveConsole.wsStatus !== 'ACTIVE') {
-        curWs.status = state.liveConsole.wsStatus;
+        effectiveStatus = state.liveConsole.wsStatus;
       } else if (inSubmitGrace && curWs.status === 'IDLE' && state.liveConsole.wsStatus === 'ACTIVE') {
-        curWs.status = 'ACTIVE';
+        effectiveStatus = 'ACTIVE';
       } else {
         state.liveConsole.wsStatus = curWs.status;
       }
+      const wsSnap = effectiveStatus === curWs.status ? curWs : { ...curWs, status: effectiveStatus };
       state.liveConsole.epoch = curWs.current_epoch;
       state.liveConsole.activeItemId = curWs.active_item_id || state.liveConsole.activeItemId;
       const prevBusy = deriveAcpExecutionStatus().isBusy;
-      const turnClosed = reconcileConsoleWorkspaceState(curWs);
+      const turnClosed = reconcileConsoleWorkspaceState(wsSnap);
       syncLiveConsoleInteractiveState();
       if (!state.liveConsole.interactive) {
         disconnectConsoleSse();
+      } else if (!state.liveConsole.sse && !state.liveConsole.reconnectTimer) {
+        connectConsoleSse();
+      }
+      if (
+        (state.liveConsole._lastSyncedWsSig && rawWsSig !== state.liveConsole._lastSyncedWsSig) ||
+        Date.now() - (state.liveConsole._lastDetailFetchedAt || 0) >= 12000
+      ) {
+        refreshConsoleDetailAsync(state.liveConsole.wsId);
       }
       const nextBusy = deriveAcpExecutionStatus().isBusy;
       if (turnClosed || prevBusy !== nextBusy) {
@@ -2070,7 +2197,9 @@ function render() {
       }
     }
   }
-  bindDynamicDragAndDrop();
+  if (tab === 'topology') {
+    bindDynamicDragAndDrop();
+  }
 }
 
 function renderOverview() {
@@ -2354,8 +2483,10 @@ function renderCharts(ov) {
 }
 
 function renderNodeSelectors() {
+  const nodeBasicSig = state.nodes.map(n => `${n.node_id}:${n.name}`).join('|');
   const filterNode = document.getElementById('filter-node');
-  if (filterNode) {
+  if (filterNode && filterNode.dataset.sig !== nodeBasicSig) {
+    filterNode.dataset.sig = nodeBasicSig;
     const prev = filterNode.value || 'all';
     filterNode.innerHTML = '<option value="all">全部节点</option>' +
       state.nodes.map(n => `<option value="${esc(n.node_id)}">${esc(n.name)} (${esc(n.node_id)})</option>`).join('');
@@ -2364,19 +2495,24 @@ function renderNodeSelectors() {
 
   const filterGroup = document.getElementById('filter-group');
   if (filterGroup) {
-    const prev = filterGroup.value || 'all';
     const groups = [...new Set(state.allWorkspaces.map(w => String(w.owner_group || '').trim()).filter(Boolean))].sort();
-    filterGroup.innerHTML = '<option value="all">全部分组</option>' +
-      groups.map(g => `<option value="${esc(g)}">${esc(g)}</option>`).join('');
-    if ([...filterGroup.options].some(o => o.value === prev)) {
-      filterGroup.value = prev;
-    } else {
-      filterGroup.value = 'all';
+    const groupSig = groups.join('|');
+    if (filterGroup.dataset.sig !== groupSig) {
+      filterGroup.dataset.sig = groupSig;
+      const prev = filterGroup.value || 'all';
+      filterGroup.innerHTML = '<option value="all">全部分组</option>' +
+        groups.map(g => `<option value="${esc(g)}">${esc(g)}</option>`).join('');
+      if ([...filterGroup.options].some(o => o.value === prev)) {
+        filterGroup.value = prev;
+      } else {
+        filterGroup.value = 'all';
+      }
     }
   }
 
   const auditNode = document.getElementById('audit-filter-node');
-  if (auditNode) {
+  if (auditNode && auditNode.dataset.sig !== nodeBasicSig) {
+    auditNode.dataset.sig = nodeBasicSig;
     const prev = auditNode.value || 'all';
     auditNode.innerHTML = '<option value="all">全部节点</option>' +
       state.nodes.map(n => `<option value="${esc(n.node_id)}">${esc(n.name)} (${esc(n.node_id)})</option>`).join('');
@@ -2387,14 +2523,20 @@ function renderNodeSelectors() {
 
   const newWsNode = document.getElementById('new-ws-node-select');
   if (newWsNode) {
-    const prev = newWsNode.value || '';
-    newWsNode.innerHTML = '<option value="">留空，进入待调度池</option>' +
-      state.nodes.map(n => {
-        const disabled = n.admin_status !== 'ONLINE' || n.health_status !== 'HEALTHY' ? 'disabled' : '';
-        return `<option value="${esc(n.node_id)}" ${disabled}>${esc(n.name)} (${esc(n.node_id)}) · 空闲 ${n.available_slots}/${n.max_slots}</option>`;
-      }).join('');
-    newWsNode.value = prev;
-    updateCreateDefaultsUI();
+    const createNodeSig = state.nodes
+      .map(n => `${n.node_id}:${n.name}:${n.admin_status}:${n.health_status}:${n.available_slots}/${n.max_slots}`)
+      .join('|');
+    if (newWsNode.dataset.sig !== createNodeSig) {
+      newWsNode.dataset.sig = createNodeSig;
+      const prev = newWsNode.value || '';
+      newWsNode.innerHTML = '<option value="">留空，进入待调度池</option>' +
+        state.nodes.map(n => {
+          const disabled = n.admin_status !== 'ONLINE' || n.health_status !== 'HEALTHY' ? 'disabled' : '';
+          return `<option value="${esc(n.node_id)}" ${disabled}>${esc(n.name)} (${esc(n.node_id)}) · 空闲 ${n.available_slots}/${n.max_slots}</option>`;
+        }).join('');
+      newWsNode.value = prev;
+      updateCreateDefaultsUI();
+    }
   }
 }
 
@@ -3783,11 +3925,11 @@ function renderConsoleComposerAttachments() {
   const list = Array.isArray(lc.pendingAttachments) ? lc.pendingAttachments : [];
   if (!lc.open || lc.channel === 'pty' || list.length === 0) {
     bar.classList.add('hidden');
-    bar.innerHTML = '';
+    setInnerHtmlIfChanged(bar, '');
     return;
   }
   bar.classList.remove('hidden');
-  bar.innerHTML =
+  const html =
     `<span class="text-slate-500 font-semibold shrink-0">待发送附件 (${list.length}/5):</span>` +
     list
       .map((a, idx) => {
@@ -3811,6 +3953,7 @@ function renderConsoleComposerAttachments() {
     `;
       })
       .join('');
+  setInnerHtmlIfChanged(bar, html);
 }
 
 function drainQueuedAcpPromptIfReady() {
@@ -3822,6 +3965,7 @@ function drainQueuedAcpPromptIfReady() {
   const nextPrompt = lc.queuedPrompts.shift();
   lc.selectedQueueIdx = Math.max(0, (lc.selectedQueueIdx || 0) - 1);
   lc._urgentInterrupting = false;
+  renderConsolePromptQueueBar();
   if (nextPrompt) {
     const norm = normalizeQueuedPromptItem(nextPrompt);
     setTimeout(
@@ -4107,6 +4251,55 @@ function summarizeInjectedContextTags(sysCtx) {
   return tags.length ? tags : ['运行上下文'];
 }
 
+function isRestrictedWorkspaceRelPath(relPath) {
+  const clean = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!clean) return false;
+  return (
+    clean === '.taskflow/runtime_state.json' ||
+    clean.startsWith('.taskflow/runtime/ssh/') ||
+    clean.startsWith('tmp/.taskflow-runtime/ssh/') ||
+    clean.split('/').some(seg => seg === '..' || seg === '.git')
+  );
+}
+
+function normalizeRelativeWorkspacePath(rawRel, baseDir = '') {
+  const str = String(rawRel || '').trim();
+  if (!str) return null;
+  const hashIdx = str.indexOf('#');
+  const qIdx = str.indexOf('?');
+  const cut = [hashIdx, qIdx].filter(i => i >= 0).sort((a, b) => a - b)[0];
+  const pathOnly = cut != null ? str.slice(0, cut) : str;
+  if (!pathOnly || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(pathOnly) || pathOnly.startsWith('//') || pathOnly.startsWith('/')) {
+    return null;
+  }
+  let decoded = pathOnly;
+  try {
+    decoded = decodeURIComponent(pathOnly);
+  } catch {
+    decoded = pathOnly;
+  }
+  const combined = baseDir ? `${String(baseDir).replace(/^\/+|\/+$/g, '')}/${decoded}` : decoded;
+  const stack = [];
+  for (const seg of combined.replace(/\\/g, '/').split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (!stack.length) return null;
+      stack.pop();
+      continue;
+    }
+    stack.push(seg);
+  }
+  const rel = stack.join('/');
+  if (!rel || isRestrictedWorkspaceRelPath(rel)) return null;
+  return rel;
+}
+
+function feParentDir(relPath) {
+  const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  const idx = norm.lastIndexOf('/');
+  return idx >= 0 ? norm.slice(0, idx) : '';
+}
+
 function resolveWorkspaceFileLink(fileUrl, wsCtx) {
   const str = String(fileUrl || '');
   const hashIdx = str.indexOf('#');
@@ -4128,14 +4321,29 @@ function resolveWorkspaceFileLink(fileUrl, wsCtx) {
   if (wsCtx?.workDir) candidates.push(String(wsCtx.workDir).trim());
   if (wsCtx?.wsId && wsCtx.wsId !== wsCtx?.workDir) candidates.push(String(wsCtx.wsId).trim());
 
+  // Check .scratch/workspaces/<id>/ (tmp scope) before /workspaces/<id>/ since tmp path also contains /workspaces/<id>/
   for (const cand of candidates) {
     if (!cand) continue;
-    const marker = `/workspaces/${cand.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}/`;
-    const pos = cleanFull.lastIndexOf(marker);
-    if (pos >= 0) {
-      scope = 'workspace';
-      relPath = cleanFull.slice(pos + marker.length).replace(/^\/+/, '');
+    const normCand = cand.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    const tmpMarker = `/.scratch/workspaces/${normCand}/`;
+    const tmpPos = cleanFull.lastIndexOf(tmpMarker);
+    if (tmpPos >= 0) {
+      scope = 'tmp';
+      relPath = cleanFull.slice(tmpPos + tmpMarker.length).replace(/^\/+/, '');
       break;
+    }
+  }
+
+  if (!scope) {
+    for (const cand of candidates) {
+      if (!cand) continue;
+      const marker = `/workspaces/${cand.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}/`;
+      const pos = cleanFull.lastIndexOf(marker);
+      if (pos >= 0) {
+        scope = 'workspace';
+        relPath = cleanFull.slice(pos + marker.length).replace(/^\/+/, '');
+        break;
+      }
     }
   }
 
@@ -4156,12 +4364,7 @@ function resolveWorkspaceFileLink(fileUrl, wsCtx) {
     }
   }
 
-  if (
-    relPath === '.taskflow/runtime_state.json' ||
-    relPath.startsWith('.taskflow/runtime/ssh/') ||
-    relPath.startsWith('tmp/.taskflow-runtime/ssh/') ||
-    relPath.split('/').some(seg => seg === '..' || seg === '.git')
-  ) {
+  if (isRestrictedWorkspaceRelPath(relPath)) {
     scope = null;
   }
 
@@ -4175,6 +4378,16 @@ function formatAcpExecTarget(target, wsCtx) {
   const candidates = [];
   if (wsCtx?.workDir) candidates.push(String(wsCtx.workDir).trim());
   if (wsCtx?.wsId && wsCtx.wsId !== wsCtx?.workDir) candidates.push(String(wsCtx.wsId).trim());
+  for (const cand of candidates) {
+    if (!cand) continue;
+    const normCand = cand.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    const tmpMarker = `/.scratch/workspaces/${normCand}/`;
+    const tmpPos = norm.lastIndexOf(tmpMarker);
+    if (tmpPos >= 0) {
+      const rel = norm.slice(tmpPos + tmpMarker.length);
+      return rel ? `[tmp] ${rel}` : '[tmp]';
+    }
+  }
   for (const cand of candidates) {
     if (!cand) continue;
     const marker = `/workspaces/${cand.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}/`;
@@ -4262,8 +4475,9 @@ function formatToolOutputText(payload) {
       else if (typeof item?.text === 'string') parts.push(item.text);
     });
   }
-  if (!parts.length && payload.rawInput) {
-    parts.push(typeof payload.rawInput === 'string' ? payload.rawInput : JSON.stringify(payload.rawInput, null, 2));
+  const toolInput = payload.rawInput ?? payload.args;
+  if (!parts.length && toolInput) {
+    parts.push(typeof toolInput === 'string' ? toolInput : JSON.stringify(toolInput, null, 2));
   }
   return parts.join('\n');
 }
@@ -4328,6 +4542,7 @@ function ingestSessionUpdate(rec, opts = {}) {
     if (!fromHistory && skey === lc.sessionKey) {
       lc.turnStreaming = false;
       lc._localTurnEndedAt = Date.now();
+      lc._localTurnEndedItemId = rec.item_id || lc.activeItemId || null;
       resetAcpTurnTimingState();
       closeOpenTurnsInSessionBucket(lc, skey, { failed: false });
       markAcpRuntimeIdleInMemory(lc, {
@@ -4393,6 +4608,7 @@ function ingestSessionUpdate(rec, opts = {}) {
     turn.hasCompletionEvent = false;
     if (!fromHistory && skey === lc.sessionKey) {
       lc._localTurnEndedAt = null;
+      lc._localTurnEndedItemId = null;
     }
     if (rec.timestamp) turn.startedAt = rec.timestamp;
     const parsedPrompt = splitAcpUserPrompt(extractAcpText(payload), payload?.injected_context);
@@ -4412,6 +4628,19 @@ function ingestSessionUpdate(rec, opts = {}) {
       hasModelMeta,
       fromHistory ? null : skey
     );
+    if (!fromHistory && rec.item_id) {
+      if (skey === lc.sessionKey || !lc.activeItemId) {
+        lc.activeItemId = rec.item_id;
+      }
+      const patchedQueued = patchConsoleItemStatusInMemory(lc, rec.item_id, 'RUNNING');
+      if (patchedQueued) {
+        renderConsoleQueuedItemsBar();
+        renderConsoleSubSessionsBar();
+      }
+      if (lc.wsId && skey === 'main') {
+        scheduleConsoleDetailRefresh(lc.wsId, 300);
+      }
+    }
     if (!fromHistory && skey === lc.sessionKey && rec.seq > 0) {
       lc.turnStreaming = true;
       lc.activeTurnStartedAt = turn.startedAt || new Date().toISOString();
@@ -4430,6 +4659,7 @@ function ingestSessionUpdate(rec, opts = {}) {
       if (skey === lc.sessionKey) {
         lc.turnStreaming = true;
         lc._localTurnEndedAt = null;
+        lc._localTurnEndedItemId = null;
       }
     }
     turn.thoughtText += extractAcpText(payload);
@@ -4443,6 +4673,7 @@ function ingestSessionUpdate(rec, opts = {}) {
       if (skey === lc.sessionKey) {
         lc.turnStreaming = true;
         lc._localTurnEndedAt = null;
+        lc._localTurnEndedItemId = null;
       }
     }
     turn.assistantText += extractAcpText(payload);
@@ -4454,25 +4685,29 @@ function ingestSessionUpdate(rec, opts = {}) {
       turn.completed = false;
       lc.turnStreaming = true;
       lc._localTurnEndedAt = null;
+      lc._localTurnEndedItemId = null;
     }
   } else if (kind === 'TOOL_CALL' || kind === 'TOOL_CALL_UPDATE') {
     if (!fromHistory && skey === lc.sessionKey) {
       turn.completed = false;
       lc.turnStreaming = true;
       lc._localTurnEndedAt = null;
+      lc._localTurnEndedItemId = null;
     }
     const execId = String(payload.toolCallId || payload.id || `exec-${rec.seq || makeKey('t')}`);
+    const toolInput = payload.rawInput ?? payload.args;
+    const resolvedTargetLoc =
+      Array.isArray(payload.locations) && payload.locations[0]?.path
+        ? payload.locations[0].path
+        : (toolInput?.path || toolInput?.file_path || toolInput?.command || toolInput?.cmd || '');
     let ex = lc.executions.find(x => x.exec_id === execId);
     if (!ex) {
-      const targetLoc = Array.isArray(payload.locations) && payload.locations[0]?.path
-        ? payload.locations[0].path
-        : (payload.rawInput?.path || payload.rawInput?.command || '');
       ex = {
         exec_id: execId,
         session_key: skey,
         kind: String(payload.kind || '').toLowerCase() === 'execute' ? 'command' : 'tool',
         name: payload.title || payload.name || payload.toolName || 'tool_call',
-        target: targetLoc,
+        target: resolvedTargetLoc,
         status: normalizeExecStatus(payload.status),
         timestamp: rec.timestamp || '',
         turn: turnIdx,
@@ -4483,6 +4718,7 @@ function ingestSessionUpdate(rec, opts = {}) {
     } else {
       if (payload.title) ex.name = payload.title;
       if (payload.status) ex.status = normalizeExecStatus(payload.status);
+      if (!ex.target && resolvedTargetLoc) ex.target = resolvedTargetLoc;
       const nextOut = formatToolOutputText(payload);
       if (nextOut) ex.output = nextOut;
     }
@@ -4525,6 +4761,7 @@ function ingestSessionUpdate(rec, opts = {}) {
     if (!fromHistory && skey === lc.sessionKey) {
       lc.turnStreaming = false;
       lc._localTurnEndedAt = Date.now();
+      lc._localTurnEndedItemId = rec.item_id || lc.activeItemId || null;
       resetAcpTurnTimingState();
       // Guard against orphaned optimistic turns when local/backend turn_index diverge.
       closeOpenTurnsInSessionBucket(lc, skey, { failed: Boolean(payload.error) });
@@ -4550,15 +4787,33 @@ function setInnerHtmlIfChanged(el, html) {
 }
 
 let _consoleRenderRafId = 0;
+let _consoleRenderTimerId = 0;
+let _lastConsoleRenderAt = 0;
+const CONSOLE_RENDER_MIN_INTERVAL_MS = 80;
 function scheduleConsoleRender() {
   if (!state.liveConsole?.open) return;
-  if (_consoleRenderRafId) return;
-  _consoleRenderRafId = requestAnimationFrame(() => {
-    _consoleRenderRafId = 0;
-    if (state.liveConsole?.open) {
-      renderConsoleOutput();
-    }
-  });
+  if (_consoleRenderRafId || _consoleRenderTimerId) return;
+  const now =
+    typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+  const elapsed = now - _lastConsoleRenderAt;
+  const scheduleRaf = () => {
+    _consoleRenderTimerId = 0;
+    if (!state.liveConsole?.open || _consoleRenderRafId) return;
+    _consoleRenderRafId = requestAnimationFrame(() => {
+      _consoleRenderRafId = 0;
+      if (state.liveConsole?.open) {
+        renderConsoleOutput();
+      }
+    });
+  };
+  if (elapsed >= CONSOLE_RENDER_MIN_INTERVAL_MS) {
+    scheduleRaf();
+  } else {
+    _consoleRenderTimerId = setTimeout(
+      scheduleRaf,
+      Math.max(0, CONSOLE_RENDER_MIN_INTERVAL_MS - elapsed)
+    );
+  }
 }
 
 function syncWorkspaceConsoleHeaderMeta() {
@@ -5024,9 +5279,98 @@ function workspaceStatusToIdleItemStatus(wsStatus) {
   return 'SESSION_IDLE';
 }
 
+function computeConsoleWorkspaceSyncSig(ws) {
+  if (!ws) return '';
+  return [
+    ws.status || '',
+    ws.current_epoch ?? '',
+    ws.active_task_id || '',
+    ws.active_item_id || '',
+    ws.context_revision ?? '',
+    ws.head_commit_sha || '',
+    ws.version ?? '',
+    ws.updated_at || '',
+  ].join('|');
+}
+
+function patchConsoleItemStatusInMemory(lc, itemId, nextStatus) {
+  if (!lc || !itemId || !nextStatus || !Array.isArray(lc.detail?.items)) return false;
+  const upper = String(nextStatus).toUpperCase();
+  const target = lc.detail.items.find(it => it.item_id === itemId);
+  if (!target || target.status === upper) return false;
+  target.status = upper;
+  return true;
+}
+
+function reconcileConsoleDetailItemsWithSnapshot(lc, detail, snap) {
+  if (!lc || !snap || !Array.isArray(detail?.items)) return false;
+  const summary = snap.items_runtime_summary;
+  const snapWsStatus = String(snap.workspace_status || '').toUpperCase();
+  const snapSaysIdle =
+    ['IDLE', 'PAUSED', 'BLOCKED', 'COMPLETED', 'UNBOUND'].includes(snapWsStatus) &&
+    !(
+      Array.isArray(snap.sessions) &&
+      snap.sessions.some(s => String(s.status || '').toUpperCase() === 'RUNNING')
+    );
+  let patched = false;
+  detail.items.forEach(it => {
+    const rtTuple = summary?.[it.item_id];
+    const rtStatus = Array.isArray(rtTuple) ? String(rtTuple[0] || '').toUpperCase() : '';
+    if (
+      ['READY', 'PENDING', 'PAUSED'].includes(it.status) &&
+      ['RUNNING', 'AWAITING_INPUT', 'COMPLETED', 'FAILED', 'SKIPPED', 'SESSION_IDLE'].includes(
+        rtStatus
+      )
+    ) {
+      it.status = rtStatus;
+      patched = true;
+    } else if (
+      ['READY', 'PENDING', 'PAUSED'].includes(it.status) &&
+      snapWsStatus === 'ACTIVE' &&
+      !snapSaysIdle &&
+      snap.active_item_id === it.item_id
+    ) {
+      it.status = 'RUNNING';
+      patched = true;
+    }
+  });
+  return patched;
+}
+
 function applyFetchedConsoleState(wsId, detail, snap) {
   const lc = state.liveConsole;
   if (!lc || lc.wsId !== wsId || !lc.open) return;
+
+  if (detail) {
+    lc.detail = detail;
+    lc._lastDetailFetchedAt = Date.now();
+    if (detail.workspace) {
+      lc._lastSyncedWsSig = computeConsoleWorkspaceSyncSig(detail.workspace);
+    }
+  }
+  if (snap) {
+    lc.snapshot = snap;
+  }
+  pruneDestroyedEphemeralSubSessions(lc);
+
+  const detailActiveItemId =
+    (Array.isArray(detail?.items) &&
+      detail.items.find(it => ['RUNNING', 'AWAITING_INPUT'].includes(it.status))?.item_id) ||
+    (detail?.workspace?.status === 'ACTIVE' ? detail.workspace.active_item_id : null) ||
+    null;
+  const snapActiveItemId =
+    (Array.isArray(snap?.sessions) &&
+      snap.sessions.find(s => String(s.status || '').toUpperCase() === 'RUNNING')?.active_item_id) ||
+    (snap?.workspace_status === 'ACTIVE' ? snap.active_item_id : null) ||
+    null;
+  if (
+    lc._localTurnEndedItemId &&
+    ((detailActiveItemId && detailActiveItemId !== lc._localTurnEndedItemId) ||
+      (snapActiveItemId && snapActiveItemId !== lc._localTurnEndedItemId))
+  ) {
+    lc._localTurnEndedAt = null;
+    lc._localTurnEndedItemId = null;
+  }
 
   const snapWsStatus = snap?.workspace_status || '';
   const snapHasRunningSession = Boolean(
@@ -5047,14 +5391,6 @@ function applyFetchedConsoleState(wsId, detail, snap) {
   const inSubmitGrace = Boolean(
     lc._sendingTurn || (lc._turnSubmittedAt && Date.now() - lc._turnSubmittedAt < 6000)
   );
-
-  if (detail) {
-    lc.detail = detail;
-  }
-  if (snap) {
-    lc.snapshot = snap;
-  }
-  pruneDestroyedEphemeralSubSessions(lc);
 
   const detailWsStatus = detail?.workspace?.status || '';
   const detailHasRunningAcp = Boolean(
@@ -5095,15 +5431,21 @@ function applyFetchedConsoleState(wsId, detail, snap) {
       itemStatus: resolvedItemStatus,
     });
     scheduleIdleDetailResync(wsId, 1500);
-  } else if (
-    ['IDLE', 'PAUSED', 'BLOCKED', 'COMPLETED', 'UNBOUND'].includes(lc.wsStatus) &&
-    !detailHasRunningAcp &&
-    !snapHasRunningSession
-  ) {
-    lc._localTurnEndedAt = null;
-    if (lc._idleResyncTimer) {
-      clearTimeout(lc._idleResyncTimer);
-      lc._idleResyncTimer = null;
+  } else {
+    if (reconcileConsoleDetailItemsWithSnapshot(lc, lc.detail, snap)) {
+      scheduleConsoleDetailRefresh(wsId, 500);
+    }
+    if (
+      ['IDLE', 'PAUSED', 'BLOCKED', 'COMPLETED', 'UNBOUND'].includes(lc.wsStatus) &&
+      !detailHasRunningAcp &&
+      !snapHasRunningSession
+    ) {
+      lc._localTurnEndedAt = null;
+      lc._localTurnEndedItemId = null;
+      if (lc._idleResyncTimer) {
+        clearTimeout(lc._idleResyncTimer);
+        lc._idleResyncTimer = null;
+      }
     }
   }
 }
@@ -6150,54 +6492,135 @@ function renderToolsPane() {
 
   const listEl = document.getElementById('wc-tools-list');
   if (listEl) {
-    listEl.innerHTML = filtered.length
-      ? filtered.map(ex => {
-          const sel = ex.exec_id === lc.selectedExecId;
-          const badge = ex.status === 'running'
-            ? '<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 font-semibold text-[10px]">运行中</span>'
-            : ex.status === 'awaiting_approval'
-              ? '<span class="px-1.5 py-0.5 rounded bg-violet-100 text-violet-700 font-semibold text-[10px]">待审批</span>'
-              : ex.status === 'blocked'
-                ? '<span class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 font-semibold text-[10px]">已拦截</span>'
-                : ex.status === 'stopped' || ex.status === 'failed'
-                  ? `<span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold text-[10px]">${ex.status === 'failed' ? '失败' : '已停止'}</span>`
-                  : '<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold text-[10px]">完成</span>';
-          return `
-            <div data-select-exec="${esc(ex.exec_id)}" class="p-2.5 cursor-pointer hover:bg-slate-50 flex items-center justify-between gap-2 ${sel ? 'bg-indigo-50/70 border-l-2 border-indigo-600' : ''}">
-              <div class="min-w-0">
-                <div class="flex items-center gap-1.5">
-                  <span class="badge-mono text-[10px] px-1 py-0.5 rounded bg-slate-100 text-slate-600">${ex.kind === 'command' ? 'CMD' : 'TOOL'}</span>
-                  <span class="badge-mono font-semibold text-slate-800 truncate">${esc(ex.name)}</span>
+    const listSig =
+      `${lc.toolsFilter}|${lc.selectedExecId || ''}|` +
+      filtered
+        .map(
+          ex =>
+            `${ex.exec_id}:${ex.status}:${ex.kind}:${ex.name}:${ex.target || ''}:${ex.detail || ''}:${ex.timestamp || ''}`
+        )
+        .join('|');
+    if (listEl._toolsListSig !== listSig) {
+      listEl._toolsListSig = listSig;
+      listEl.innerHTML = filtered.length
+        ? filtered.map(ex => {
+            const sel = ex.exec_id === lc.selectedExecId;
+            const badge = ex.status === 'running'
+              ? '<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 font-semibold text-[10px]">运行中</span>'
+              : ex.status === 'awaiting_approval'
+                ? '<span class="px-1.5 py-0.5 rounded bg-violet-100 text-violet-700 font-semibold text-[10px]">待审批</span>'
+                : ex.status === 'blocked'
+                  ? '<span class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 font-semibold text-[10px]">已拦截</span>'
+                  : ex.status === 'stopped' || ex.status === 'failed'
+                    ? `<span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold text-[10px]">${ex.status === 'failed' ? '失败' : '已停止'}</span>`
+                    : '<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold text-[10px]">完成</span>';
+            return `
+              <div data-select-exec="${esc(ex.exec_id)}" class="p-2.5 cursor-pointer hover:bg-slate-50 flex items-center justify-between gap-2 ${sel ? 'bg-indigo-50/70 border-l-2 border-indigo-600' : ''}">
+                <div class="min-w-0">
+                  <div class="flex items-center gap-1.5">
+                    <span class="badge-mono text-[10px] px-1 py-0.5 rounded bg-slate-100 text-slate-600">${ex.kind === 'command' ? 'CMD' : 'TOOL'}</span>
+                    <span class="badge-mono font-semibold text-slate-800 truncate">${esc(ex.name)}</span>
+                  </div>
+                  <div class="text-[10px] text-slate-500 truncate mt-0.5">${esc(ex.target || ex.detail || ex.timestamp || '')}</div>
                 </div>
-                <div class="text-[10px] text-slate-500 truncate mt-0.5">${esc(ex.target || ex.detail || ex.timestamp || '')}</div>
+                <div class="shrink-0">${badge}</div>
               </div>
-              <div class="shrink-0">${badge}</div>
-            </div>
-          `;
-        }).join('')
-      : '<div class="p-4 text-center text-slate-400">当前无命令或工具记录</div>';
+            `;
+          }).join('')
+        : '<div class="p-4 text-center text-slate-400">当前无命令或工具记录</div>';
+    }
   }
 
   const detailEl = document.getElementById('wc-tool-detail');
   if (!detailEl) return;
   const selEx = listAll.find(e => e.exec_id === lc.selectedExecId);
   if (!selEx) {
-    detailEl.innerHTML = '<div class="flex-1 flex items-center justify-center text-slate-400 p-4">选择上方命令或工具查看实时输出与详情</div>';
+    if (detailEl._toolDetailSig !== 'NONE') {
+      detailEl._toolDetailSig = 'NONE';
+      detailEl.innerHTML = '<div class="flex-1 flex items-center justify-center text-slate-400 p-4">选择上方命令或工具查看实时输出与详情</div>';
+    }
     return;
   }
+  const w = getConsoleWorkspace();
+  const wsCtx = {
+    wsId: lc.wsId,
+    workDir: w?.work_dir || lc.wsId,
+    activeDataDir: w?.active_data_dir || '',
+  };
+  let previewTarget = null;
+  if (selEx.target && selEx.kind !== 'command') {
+    const resolved = resolveWorkspaceFileLink(selEx.target, wsCtx);
+    if (resolved.scope && resolved.relPath && !resolved.isDir) {
+      previewTarget = { scope: resolved.scope, path: resolved.relPath };
+    } else {
+      const relCand = normalizeRelativeWorkspacePath(selEx.target, '');
+      if (relCand) previewTarget = { scope: 'workspace', path: relCand };
+    }
+  }
+  const canQuickPreviewTarget = Boolean(
+    lc.wsId && previewTarget && isRichPreviewableKind(feDetectKind(previewTarget.path))
+  );
   const outputText = selEx.output || (lc.channel === 'pty' && selEx.kind === 'command'
     ? lc.chunks.map(c => c.text).join('')
     : '(暂无输出内容)');
+  const detailSig = `${selEx.exec_id}:${selEx.status}:${selEx.turn || 0}:${lc.interactive ? 1 : 0}:${canQuickPreviewTarget ? previewTarget.path : ''}:${outputText.length}:${fnv1a32Hex(outputText)}`;
+  if (detailEl._toolDetailSig === detailSig) return;
+  detailEl._toolDetailSig = detailSig;
   detailEl.innerHTML = `
     <div class="px-3.5 py-2 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0">
       <div class="min-w-0">
         <div class="badge-mono font-bold text-slate-900 truncate">${esc(selEx.name)}</div>
         <div class="text-slate-500 truncate">${esc(selEx.target || selEx.detail || '')} · Turn #${selEx.turn || 0}</div>
       </div>
-      ${selEx.status === 'running' && lc.interactive ? '<button type="button" data-action="wc-interrupt-turn" class="px-2 py-1 rounded bg-rose-600 text-white font-semibold shrink-0">中断执行</button>' : ''}
+      <div class="flex items-center gap-1.5 shrink-0">
+        ${canQuickPreviewTarget ? `<button type="button" data-action="wc-open-ws-file" data-ws-id="${esc(lc.wsId)}" data-scope="${esc(previewTarget.scope)}" data-path="${esc(previewTarget.path)}" class="px-2 py-1 rounded border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-semibold">实时预览</button>` : ''}
+        ${selEx.status === 'running' && lc.interactive ? '<button type="button" data-action="wc-interrupt-turn" class="px-2 py-1 rounded bg-rose-600 text-white font-semibold">中断执行</button>' : ''}
+      </div>
     </div>
     <pre class="console-screen flex-1 overflow-y-auto p-3 text-[11px] whitespace-pre-wrap break-words">${esc(outputText)}</pre>
   `;
+}
+
+function computeAcpTurnRenderSig(turn, lc, w, execById) {
+  if (!turn || !turn.completed) return null;
+  const attSig = (turn.attachments || [])
+    .map(a => `${a.rel_path || ''}:${a.filename || ''}:${a.size_bytes || 0}`)
+    .join(',');
+  const planSig = (turn.planEntries || [])
+    .map(p => `${p.status || ''}:${p.content || p.title || ''}`)
+    .join(',');
+  const execSig = (turn.execIds || [])
+    .map(id => {
+      const ex = execById.get(id);
+      return ex ? `${id}:${ex.status}:${ex.kind}:${ex.name}:${ex.target || ''}` : id;
+    })
+    .join(',');
+  const ans = String(turn.assistantText || '');
+  return [
+    lc.wsId || '',
+    lc.sessionKey || '',
+    lc.agentProfile || '',
+    w?.work_dir || '',
+    w?.active_data_dir || '',
+    turn.turnIndex,
+    turn.optimisticFailed ? 1 : 0,
+    turn.timestamp || '',
+    turn.modelId || '',
+    turn.modelName || '',
+    turn.thoughtLevel || '',
+    turn.thoughtLevelName || '',
+    lc._openThoughts?.[turn.turnIndex] ? 1 : 0,
+    lc._openSysCtx?.[turn.turnIndex] ? 1 : 0,
+    lc._expandedExecTurns?.[turn.turnIndex] ? 1 : 0,
+    (turn.userText || '').length,
+    (turn.systemContext || '').length,
+    attSig,
+    (turn.thoughtText || '').length,
+    planSig,
+    execSig,
+    ans.length,
+    ans.slice(-64),
+  ].join('\x1f');
 }
 
 function renderAcpTurnCard(turn) {
@@ -6207,6 +6630,7 @@ function renderAcpTurnCard(turn) {
     wsId: lc.wsId,
     workDir: w?.work_dir || lc.wsId,
     activeDataDir: w?.active_data_dir || '',
+    source: 'auto',
   };
   const { userText: cleanUserText, systemContext } = splitAcpUserPrompt(
     turn.userText,
@@ -6445,7 +6869,7 @@ function renderConsolePromptQueueBar() {
   const q = Array.isArray(lc.queuedPrompts) ? lc.queuedPrompts : [];
   if (!lc.open || lc.channel !== 'acp' || q.length === 0) {
     bar.classList.add('hidden');
-    bar.innerHTML = '';
+    setInnerHtmlIfChanged(bar, '');
     return;
   }
   if (typeof lc.selectedQueueIdx !== 'number' || lc.selectedQueueIdx < 0 || lc.selectedQueueIdx >= q.length) {
@@ -6485,7 +6909,9 @@ function renderConsolePromptQueueBar() {
   }).join('');
 
   bar.classList.remove('hidden');
-  bar.innerHTML = `
+  setInnerHtmlIfChanged(
+    bar,
+    `
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="flex items-center gap-2 font-semibold text-indigo-950">
         <span>⏳ 提交队列 (${q.length})</span>
@@ -6498,19 +6924,28 @@ function renderConsolePromptQueueBar() {
       </div>
     </div>
     <div class="max-h-32 overflow-y-auto space-y-1">${rowsHtml}</div>
-  `;
+  `
+  );
 }
 
 function renderConsoleOutput() {
+  if (_consoleRenderTimerId) {
+    clearTimeout(_consoleRenderTimerId);
+    _consoleRenderTimerId = 0;
+  }
   if (_consoleRenderRafId) {
     cancelAnimationFrame(_consoleRenderRafId);
     _consoleRenderRafId = 0;
   }
+  _lastConsoleRenderAt =
+    typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
   const lc = state.liveConsole;
   if (!lc.open) return;
   syncWorkspaceConsoleHeaderMeta();
   renderWorkspaceConsoleControls();
   renderConsoleBanner();
+  renderConsoleQueuedItemsBar();
+  renderConsoleSubSessionsBar();
 
   const vp = document.getElementById('wc-primary-viewport');
   if (vp) {
@@ -6591,6 +7026,8 @@ function renderConsoleOutput() {
         existingMap.forEach((node, key) => {
           if (!activeKeys.has(key)) node.remove();
         });
+        const w = getConsoleWorkspace();
+        const execById = new Map((lc.executions || []).map(e => [e.exec_id, e]));
         let prevNode = null;
         for (const idx of bucket.turnOrder) {
           const key = String(idx);
@@ -6605,8 +7042,15 @@ function renderConsoleOutput() {
             vp.insertBefore(node, expectedCursor);
           }
           prevNode = node;
-          const cardHtml = renderAcpTurnCard(bucket.turns[idx]);
-          setInnerHtmlIfChanged(node, cardHtml);
+          const sig = computeAcpTurnRenderSig(bucket.turns[idx], lc, w, execById);
+          if (sig === null || node._turnSig !== sig) {
+            const cardHtml = renderAcpTurnCard(bucket.turns[idx]);
+            setInnerHtmlIfChanged(node, cardHtml);
+            node._turnSig = sig;
+            hydrateWorkspaceInlineImages(node);
+          } else if (node.querySelector('figure[data-ws-inline-img="1"] [data-inline-img-slot="1"]')) {
+            hydrateWorkspaceInlineImages(node);
+          }
         }
         const expectedQueuePos = prevNode ? prevNode.nextElementSibling : vp.firstElementChild;
         if (qHost !== expectedQueuePos) {
@@ -6837,14 +7281,32 @@ function scheduleSubSessionDetailRefresh(wsId) {
   _subSessionDetailRefreshTimer = setTimeout(async () => {
     _subSessionDetailRefreshTimer = null;
     if (!state.liveConsole.open || state.liveConsole.wsId !== wsId) return;
+    const reqSeq = (state.liveConsole._detailReqSeq = (state.liveConsole._detailReqSeq || 0) + 1);
     try {
       const [detail, snap] = await Promise.all([
         api.getWorkspaceDetail(wsId),
         api.getWorkspaceRuntime(wsId, 50).catch(() => null),
       ]);
-      if (!state.liveConsole.open || state.liveConsole.wsId !== wsId) return;
-      if (detail) state.liveConsole.detail = detail;
+      if (
+        !state.liveConsole.open ||
+        state.liveConsole.wsId !== wsId ||
+        state.liveConsole._detailReqSeq !== reqSeq
+      ) {
+        return;
+      }
+      if (detail) {
+        state.liveConsole.detail = detail;
+        state.liveConsole._lastDetailFetchedAt = Date.now();
+        if (detail.workspace) {
+          state.liveConsole._lastSyncedWsSig = computeConsoleWorkspaceSyncSig(detail.workspace);
+        }
+      }
       if (snap) state.liveConsole.snapshot = snap;
+      reconcileConsoleDetailItemsWithSnapshot(
+        state.liveConsole,
+        state.liveConsole.detail,
+        state.liveConsole.snapshot
+      );
       renderWorkspaceConsoleControls();
       renderConsoleQueuedItemsBar();
       renderConsoleSubSessionsBar();
@@ -7573,6 +8035,7 @@ async function connectConsoleSse(isRetry = false) {
     es.addEventListener('state_changed', ev => {
       try {
         const data = JSON.parse(ev.data);
+        const prevActiveItemId = state.liveConsole.activeItemId;
         if (typeof data.epoch === 'number') state.liveConsole.epoch = data.epoch;
         if (data.active_item_id) state.liveConsole.activeItemId = data.active_item_id;
         if (data.workspace_status) state.liveConsole.wsStatus = data.workspace_status;
@@ -7580,24 +8043,32 @@ async function connectConsoleSse(isRetry = false) {
           state.liveConsole.pendingInteraction = null;
           renderConsoleInteraction();
         }
+        const patchedItem = patchConsoleItemStatusInMemory(
+          state.liveConsole,
+          data.active_item_id,
+          data.item_status
+        );
         if (data.workspace_status === 'ACTIVE' && data.item_status === 'RUNNING') {
           state.liveConsole._turnSubmittedAt = null;
           state.liveConsole._localTurnEndedAt = null;
+          state.liveConsole._localTurnEndedItemId = null;
           if (state.liveConsole._idleResyncTimer) {
             clearTimeout(state.liveConsole._idleResyncTimer);
             state.liveConsole._idleResyncTimer = null;
           }
         }
-        if (
+        const isIdleOrTerminalTransition =
           data.item_status === 'SESSION_IDLE' ||
           data.workspace_status === 'IDLE' ||
           ['BLOCKED', 'PAUSED', 'COMPLETED'].includes(data.workspace_status) ||
-          ['FAILED', 'PAUSED', 'COMPLETED', 'SKIPPED'].includes(data.item_status)
-        ) {
+          ['FAILED', 'PAUSED', 'COMPLETED', 'SKIPPED'].includes(data.item_status);
+        if (isIdleOrTerminalTransition) {
           const isFailureState =
             data.workspace_status === 'BLOCKED' || data.item_status === 'FAILED';
           state.liveConsole.turnStreaming = false;
           state.liveConsole._localTurnEndedAt = Date.now();
+          state.liveConsole._localTurnEndedItemId =
+            data.active_item_id || state.liveConsole.activeItemId || null;
           resetAcpTurnTimingState();
           markAcpRuntimeIdleInMemory(state.liveConsole, {
             itemId: data.active_item_id,
@@ -7614,6 +8085,19 @@ async function connectConsoleSse(isRetry = false) {
             failed: isFailureState,
           });
           refreshConsoleDetailAsync(wsId);
+          if (
+            Array.isArray(state.liveConsole.detail?.items) &&
+            state.liveConsole.detail.items.some(it => ['READY', 'PENDING'].includes(it.status))
+          ) {
+            scheduleConsoleDetailRefresh(wsId, 600);
+          }
+        } else if (
+          patchedItem ||
+          (data.active_item_id && data.active_item_id !== prevActiveItemId) ||
+          (data.workspace_status === 'ACTIVE' && data.item_status === 'RUNNING') ||
+          data.item_status === 'AWAITING_INPUT'
+        ) {
+          scheduleConsoleDetailRefresh(wsId, 250);
         }
         reconcileActiveAcpRuntimeState();
         syncLiveConsoleInteractiveState();
@@ -7695,6 +8179,7 @@ async function loadSessionHistoryIntoConsole(wsId, sessionKey) {
 
 async function openLiveConsole(wsId, opts = {}) {
   clearConsolePendingAttachments();
+  clearConsoleDetailDelayTimer();
   closeWsDetail();
   closeContextDrawer();
   closeHostDrawer();
@@ -7733,6 +8218,9 @@ async function openLiveConsole(wsId, opts = {}) {
     _jumpingBottomUntil: 0,
     _turnSubmittedAt: null,
     _localTurnEndedAt: null,
+    _localTurnEndedItemId: null,
+    _lastSyncedWsSig: '',
+    _lastDetailFetchedAt: 0,
     _idleResyncTimer: null,
     _urgentInterrupting: false,
     _urgentSeq: 0,
@@ -7787,13 +8275,19 @@ async function openLiveConsole(wsId, opts = {}) {
   renderConsoleInteraction();
   renderConsoleQueuedItemsBar();
   window.scrollTo({ top: 0, behavior: 'smooth' });
-  loadWorkspaceGitStatus(wsId, { refreshRemote: false, scope: 'all', silent: true });
+  setTimeout(() => {
+    if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
+      loadWorkspaceGitStatus(wsId, { refreshRemote: false, scope: 'all', silent: true });
+    }
+  }, 400);
 
+  const prefetchSessionKey = opts.sessionKey || 'main';
   const needsNodes = !state.nodesLoaded;
-  const [detailRes, snapRes, wsResRes, nodesRes] = await Promise.allSettled([
+  const [detailRes, snapRes, wsResRes, prefetchedHistRes, nodesRes] = await Promise.allSettled([
     api.getWorkspaceDetail(wsId),
     api.getWorkspaceRuntime(wsId, 200),
     api.getWorkspaceResources(wsId),
+    api.getWorkspaceSessionHistory(wsId, prefetchSessionKey),
     ...(needsNodes ? [api.getNodes()] : []),
   ]);
   if (state.liveConsole.wsId !== wsId || !state.liveConsole.open) return;
@@ -7810,6 +8304,11 @@ async function openLiveConsole(wsId, opts = {}) {
   }
   state.liveConsole.detail = detail;
   state.liveConsole.snapshot = snap;
+  state.liveConsole._lastDetailFetchedAt = detail ? Date.now() : 0;
+  state.liveConsole._lastSyncedWsSig = detail?.workspace
+    ? computeConsoleWorkspaceSyncSig(detail.workspace)
+    : '';
+  reconcileConsoleDetailItemsWithSnapshot(state.liveConsole, detail, snap);
 
   if (detail?.workspace) {
     state.liveConsole.wsStatus = detail.workspace.status;
@@ -7868,7 +8367,19 @@ async function openLiveConsole(wsId, opts = {}) {
     });
   }
 
-  const hist = await loadSessionHistoryIntoConsole(wsId, state.liveConsole.sessionKey);
+  let hist = null;
+  if (
+    state.liveConsole.sessionKey === prefetchSessionKey &&
+    prefetchedHistRes.status === 'fulfilled' &&
+    prefetchedHistRes.value
+  ) {
+    hist = prefetchedHistRes.value;
+    if (Array.isArray(hist?.events)) {
+      hist.events.forEach(ev => ingestSessionUpdate(ev, { fromHistory: true }));
+    }
+  } else {
+    hist = await loadSessionHistoryIntoConsole(wsId, state.liveConsole.sessionKey);
+  }
   if (state.liveConsole.wsId !== wsId || !state.liveConsole.open) return;
 
   reconcileActiveAcpRuntimeState();
@@ -7905,6 +8416,15 @@ async function openLiveConsole(wsId, opts = {}) {
 
 function closeLiveConsole() {
   clearConsolePendingAttachments();
+  clearConsoleDetailDelayTimer();
+  if (_consoleRenderTimerId) {
+    clearTimeout(_consoleRenderTimerId);
+    _consoleRenderTimerId = 0;
+  }
+  if (_consoleRenderRafId) {
+    cancelAnimationFrame(_consoleRenderRafId);
+    _consoleRenderRafId = 0;
+  }
   disconnectConsoleSse();
   stopAcpStatusTicker();
   state.liveConsole.open = false;
@@ -7925,14 +8445,69 @@ async function sendConsoleCommand(payload) {
   });
 }
 
+const _consoleDetailInFlightWsIds = new Set();
+const _consoleDetailPendingWsIds = new Set();
+let _consoleDetailDelayTimer = null;
+let _consoleDetailDelayWsId = null;
+let _consoleDetailDelayAt = 0;
+
+function clearConsoleDetailDelayTimer() {
+  if (_consoleDetailDelayTimer) {
+    clearTimeout(_consoleDetailDelayTimer);
+    _consoleDetailDelayTimer = null;
+  }
+  _consoleDetailDelayWsId = null;
+  _consoleDetailDelayAt = 0;
+  if (_subSessionDetailRefreshTimer) {
+    clearTimeout(_subSessionDetailRefreshTimer);
+    _subSessionDetailRefreshTimer = null;
+  }
+}
+
+function scheduleConsoleDetailRefresh(wsId, delayMs = 250) {
+  if (!wsId) return;
+  const targetAt = Date.now() + Math.max(0, Number(delayMs) || 0);
+  if (_consoleDetailDelayTimer && _consoleDetailDelayWsId === wsId && _consoleDetailDelayAt >= targetAt) {
+    return;
+  }
+  if (_consoleDetailDelayTimer) {
+    clearTimeout(_consoleDetailDelayTimer);
+    _consoleDetailDelayTimer = null;
+  }
+  _consoleDetailDelayWsId = wsId;
+  _consoleDetailDelayAt = targetAt;
+  const waitMs = Math.max(0, targetAt - Date.now());
+  _consoleDetailDelayTimer = setTimeout(() => {
+    const target = _consoleDetailDelayWsId;
+    _consoleDetailDelayTimer = null;
+    _consoleDetailDelayWsId = null;
+    _consoleDetailDelayAt = 0;
+    if (target && state.liveConsole.open && state.liveConsole.wsId === target) {
+      refreshConsoleDetailAsync(target);
+    }
+  }, waitMs);
+}
+
 function refreshConsoleDetailAsync(wsId) {
   if (!wsId) return;
+  if (_consoleDetailInFlightWsIds.has(wsId)) {
+    _consoleDetailPendingWsIds.add(wsId);
+    return;
+  }
+  _consoleDetailInFlightWsIds.add(wsId);
+  const reqSeq = (state.liveConsole._detailReqSeq = (state.liveConsole._detailReqSeq || 0) + 1);
   Promise.allSettled([
     api.getWorkspaceDetail(wsId),
     api.getWorkspaceRuntime(wsId, 200),
   ])
     .then(([detailRes, snapRes]) => {
-      if (state.liveConsole.wsId !== wsId || !state.liveConsole.open) return;
+      if (
+        state.liveConsole.wsId !== wsId ||
+        !state.liveConsole.open ||
+        state.liveConsole._detailReqSeq !== reqSeq
+      ) {
+        return;
+      }
       const prevBusy = deriveAcpExecutionStatus().isBusy;
       const detail = detailRes.status === 'fulfilled' ? detailRes.value : null;
       const snap = snapRes.status === 'fulfilled' ? snapRes.value : null;
@@ -7952,7 +8527,21 @@ function refreshConsoleDetailAsync(wsId) {
         drainQueuedAcpPromptIfReady();
       }
     })
-    .catch(() => {});
+    .catch(() => {})
+    .finally(() => {
+      _consoleDetailInFlightWsIds.delete(wsId);
+      if (_consoleDetailPendingWsIds.delete(wsId)) {
+        if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
+          refreshConsoleDetailAsync(wsId);
+        }
+      } else if (_consoleDetailPendingWsIds.size > 0) {
+        const nextWsId = _consoleDetailPendingWsIds.values().next().value;
+        _consoleDetailPendingWsIds.delete(nextWsId);
+        if (state.liveConsole.open && state.liveConsole.wsId === nextWsId) {
+          refreshConsoleDetailAsync(nextWsId);
+        }
+      }
+    });
 }
 
 async function submitAcpWorkspaceTurn(promptText, opts = {}) {
@@ -7989,6 +8578,7 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
   lc._sendingTurn = true;
   lc._turnSubmittedAt = Date.now();
   lc._localTurnEndedAt = null;
+  lc._localTurnEndedItemId = null;
   if (lc._idleResyncTimer) {
     clearTimeout(lc._idleResyncTimer);
     lc._idleResyncTimer = null;
@@ -8224,6 +8814,13 @@ async function releaseWorkspaceHost() {
 
 async function openContextDrawer(wsId, selectedFile = null) {
   state.openCtxWsId = wsId;
+  state.ctxMediaSeq++;
+  const mediaSeq = state.ctxMediaSeq;
+  revokeObjectUrlSafely(state.ctxMediaUrl);
+  state.ctxMediaUrl = null;
+  state.ctxMediaPath = selectedFile || null;
+  state.ctxMediaLoading = false;
+  state.ctxMediaError = null;
   const el = document.getElementById('context-drawer-backdrop');
   if (el) {
     el.classList.remove('hidden');
@@ -8239,18 +8836,60 @@ async function openContextDrawer(wsId, selectedFile = null) {
       api.getWorkspaceContext(wsId, selectedFile),
       api.getWorkspaceStates(wsId).catch(() => []),
     ]);
+    if (state.openCtxWsId !== wsId || state.ctxMediaSeq !== mediaSeq) return;
     state.ctxData = data;
     state.ctxStates = Array.isArray(states) ? states : [];
+    const selPath = data?.selected_file || null;
+    const selKind = selPath ? feDetectKind(selPath) : null;
+    if (selPath && selKind === 'svg' && typeof data.selected_file_content === 'string') {
+      const svgBlob = new Blob([data.selected_file_content], { type: 'image/svg+xml' });
+      state.ctxMediaUrl = URL.createObjectURL(svgBlob);
+      state.ctxMediaPath = selPath;
+    } else if (selPath && (selKind === 'image' || (selKind === 'svg' && data.selected_file_content == null))) {
+      state.ctxMediaLoading = true;
+      state.ctxMediaPath = selPath;
+      renderContextDrawer();
+      api
+        .fetchWorkspaceFileBlob(wsId, selPath, { scope: 'workspace', source: 'git' })
+        .then(({ blob, contentType }) => {
+          if (state.openCtxWsId !== wsId || state.ctxMediaSeq !== mediaSeq) return;
+          const isSvg = selKind === 'svg' || /^image\/svg\+xml/i.test(contentType || '');
+          const safeBlob = isSvg && blob.type !== 'image/svg+xml'
+            ? new Blob([blob], { type: 'image/svg+xml' })
+            : blob;
+          revokeObjectUrlSafely(state.ctxMediaUrl);
+          state.ctxMediaUrl = URL.createObjectURL(safeBlob);
+          state.ctxMediaLoading = false;
+          state.ctxMediaError = null;
+          renderContextDrawer();
+        })
+        .catch(err => {
+          if (state.openCtxWsId !== wsId || state.ctxMediaSeq !== mediaSeq) return;
+          state.ctxMediaLoading = false;
+          state.ctxMediaError = err?.message || '读取图像失败';
+          renderContextDrawer();
+        });
+      return;
+    }
     renderContextDrawer();
   } catch (err) {
+    if (state.openCtxWsId !== wsId || state.ctxMediaSeq !== mediaSeq) return;
     if (body) body.innerHTML = `<div class="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-700">${esc(err.message)}</div>`;
   }
 }
 
 function closeContextDrawer() {
+  state.ctxMediaSeq++;
+  revokeObjectUrlSafely(state.ctxMediaUrl);
+  state.ctxMediaUrl = null;
+  state.ctxMediaPath = null;
+  state.ctxMediaLoading = false;
+  state.ctxMediaError = null;
   state.openCtxWsId = null;
   state.ctxData = null;
   state.ctxStates = null;
+  const body = document.getElementById('ctx-drawer-body');
+  if (body) body.innerHTML = '';
   const el = document.getElementById('context-drawer-backdrop');
   if (el) {
     el.classList.add('hidden');
@@ -8362,29 +9001,88 @@ function renderContextDrawer() {
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-52 overflow-y-auto">
         ${files.map(f => `
           <button type="button" data-action="preview-ctx-file" data-ws-id="${esc(data.workspace_id)}" data-file="${esc(f.path)}" class="px-2.5 py-1.5 rounded-lg border text-left flex items-center justify-between gap-2 ${data.selected_file === f.path ? 'border-indigo-400 bg-indigo-50 text-indigo-800' : 'border-slate-200 bg-white hover:bg-slate-50'}">
-            <span class="badge-mono truncate">${esc(f.path)}</span>
+            <span class="inline-flex items-center gap-1.5 min-w-0">${feFileIcon({ isDir: false, path: f.path })}<span class="badge-mono truncate">${esc(f.path)}</span></span>
             <span class="text-[10px] text-slate-400 shrink-0">${esc(formatBytes(f.size_bytes))}</span>
           </button>
         `).join('') || '<div class="text-slate-400 col-span-full">该提交树为空</div>'}
       </div>
-      ${data.selected_file ? `
-        <div class="pt-2 space-y-1">
-          <div class="flex items-center justify-between gap-2">
-            <div class="badge-mono font-semibold text-slate-800">文件预览：${esc(data.selected_file)}</div>
-            <div class="flex items-center gap-1.5">
-              ${data.selected_file_content != null ? `<button type="button" data-action="copy-text" data-copy="${esc(data.selected_file_content)}" class="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-[11px]">复制</button>` : ''}
-              ${
-                canEditCtx && !selectedIsSystem
-                  ? `<button type="button" data-action="del-ctx-file" data-ws-id="${esc(data.workspace_id)}" data-file="${esc(data.selected_file)}" class="px-2 py-0.5 rounded border border-rose-200 text-rose-600 text-[11px] hover:bg-rose-50">移除此文档</button>`
-                  : ''
-              }
+      ${data.selected_file ? (() => {
+        const selPath = data.selected_file;
+        const selKind = feDetectKind(selPath);
+        const selHasText = typeof data.selected_file_content === 'string';
+        const showRenderSwitch =
+          (selKind === 'markdown' || selKind === 'html' || selKind === 'svg') &&
+          (selHasText || (selKind === 'svg' && state.ctxMediaUrl));
+        const isRendered = state.ctxViewMode !== 'raw';
+        let previewBlock = `<pre class="bg-slate-900 text-slate-100 p-3 rounded-lg font-mono text-[11px] overflow-x-auto max-h-72">${esc(data.selected_file_content ?? '(无法以 UTF-8 预览或文件为空)')}</pre>`;
+
+        if (selKind === 'image' || (selKind === 'svg' && isRendered && (state.ctxMediaLoading || state.ctxMediaError || (state.ctxMediaUrl && state.ctxMediaPath === selPath)))) {
+          if (state.ctxMediaLoading) {
+            previewBlock = '<div class="p-6 rounded-lg border border-slate-200 bg-white text-center text-slate-400">正在加载图片预览...</div>';
+          } else if (state.ctxMediaError) {
+            previewBlock = `<div class="p-4 rounded-lg border border-rose-200 bg-rose-50 text-rose-700">图片加载失败：${esc(state.ctxMediaError)}</div>`;
+          } else if (state.ctxMediaUrl && state.ctxMediaPath === selPath) {
+            previewBlock = `<div class="fe-media-canvas p-4 rounded-lg border border-slate-200 flex items-center justify-center max-h-80 overflow-auto"><img src="${state.ctxMediaUrl}" alt="${esc(selPath)}" class="max-w-full max-h-72 object-contain" /></div>`;
+          }
+        } else if (selKind === 'markdown' && selHasText && isRendered) {
+          previewBlock = `<div id="ctx-md-rendered" class="fe-md-view p-4 rounded-lg border border-slate-200 bg-white max-h-80 overflow-y-auto">${feRenderMarkdownSafe(data.selected_file_content, {
+            wsId: data.workspace_id,
+            scope: 'workspace',
+            baseDir: feParentDir(selPath),
+            workDir: ws?.work_dir || data.workspace_id,
+            activeDataDir: ws?.active_data_dir || '',
+            source: 'git',
+            allowRelativeLinks: true,
+          })}</div>`;
+        } else if (selKind === 'html' && selHasText && isRendered) {
+          previewBlock = `<div class="space-y-1.5"><div class="flex items-center justify-between text-[10px] text-slate-500"><label class="inline-flex items-center gap-1 cursor-pointer"><input id="ctx-html-scripts-chk" type="checkbox" ${state.ctxHtmlAllowScripts ? 'checked' : ''} /> 沙箱允许脚本</label><span>sandbox=&quot;${state.ctxHtmlAllowScripts ? 'allow-scripts' : ''}&quot; · 隔离同源</span></div><div class="fe-html-frame-wrap"><iframe id="ctx-html-iframe" class="w-full h-72 border border-slate-200 rounded bg-white" sandbox="${state.ctxHtmlAllowScripts ? 'allow-scripts' : ''}" referrerpolicy="no-referrer" title="上下文 HTML 沙箱预览"></iframe></div></div>`;
+        }
+
+        return `
+          <div class="pt-2 space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2 min-w-0">
+                <div class="badge-mono font-semibold text-slate-800 truncate">文件预览：${esc(selPath)}</div>
+                ${showRenderSwitch ? `
+                  <div class="inline-flex p-0.5 rounded-lg bg-slate-200/80 border border-slate-200 gap-0.5 text-[10px]">
+                    <button type="button" data-ctx-view="rendered" class="seg-pill${isRendered ? ' active' : ''} px-2 py-0.5 rounded font-semibold">渲染预览</button>
+                    <button type="button" data-ctx-view="raw" class="seg-pill${!isRendered ? ' active' : ''} px-2 py-0.5 rounded font-semibold text-slate-600">源码</button>
+                  </div>
+                ` : ''}
+              </div>
+              <div class="flex items-center gap-1.5">
+                <button type="button" data-action="ctx-open-quick-preview" data-ws-id="${esc(data.workspace_id)}" data-file="${esc(selPath)}" class="px-2 py-0.5 rounded border border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50 text-[11px] font-medium">大窗预览</button>
+                ${selHasText ? `<button type="button" data-action="copy-text" data-copy="${esc(data.selected_file_content)}" class="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-[11px]">复制</button>` : ''}
+                ${
+                  canEditCtx && !selectedIsSystem
+                    ? `<button type="button" data-action="del-ctx-file" data-ws-id="${esc(data.workspace_id)}" data-file="${esc(selPath)}" class="px-2 py-0.5 rounded border border-rose-200 text-rose-600 text-[11px] hover:bg-rose-50">移除此文档</button>`
+                    : ''
+                }
+              </div>
             </div>
+            ${previewBlock}
           </div>
-          <pre class="bg-slate-900 text-slate-100 p-3 rounded-lg font-mono text-[11px] overflow-x-auto max-h-72">${esc(data.selected_file_content ?? '(无法以 UTF-8 预览或文件为空)')}</pre>
-        </div>
-      ` : ''}
+        `;
+      })() : ''}
     </div>
   `;
+
+  if (data.selected_file && feDetectKind(data.selected_file) === 'html' && state.ctxViewMode !== 'raw' && typeof data.selected_file_content === 'string') {
+    applySandboxedHtmlIframe(document.getElementById('ctx-html-iframe'), data.selected_file_content, state.ctxHtmlAllowScripts);
+  }
+  if (data.selected_file && feDetectKind(data.selected_file) === 'markdown' && state.ctxViewMode !== 'raw') {
+    hydrateWorkspaceInlineImages(document.getElementById('ctx-md-rendered'));
+  }
+  body.querySelectorAll('[data-ctx-view]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.ctxViewMode = btn.getAttribute('data-ctx-view') || 'rendered';
+      renderContextDrawer();
+    });
+  });
+  body.querySelector('#ctx-html-scripts-chk')?.addEventListener('change', e => {
+    state.ctxHtmlAllowScripts = Boolean(e.target.checked);
+    renderContextDrawer();
+  });
 
   body.querySelector('#ctx-add-md-btn')?.addEventListener('click', () => {
     body.querySelector('#ctx-add-md-input')?.click();
@@ -10930,15 +11628,25 @@ document.addEventListener('click', async e => {
       const prompt = btn.dataset.prompt || '';
       if (prompt) await submitAcpWorkspaceTurn(prompt);
     } else if (action === 'wc-open-ws-file') {
-      const wsId = state.liveConsole.wsId;
+      const wsId = btn.dataset.wsId || state.liveConsole.wsId || (feState.open ? feState.wsId : '') || '';
       const filePath = btn.dataset.path || '';
       const scope = btn.dataset.scope || 'workspace';
+      const source = btn.dataset.source || 'auto';
       if (wsId && filePath) {
-        if (state.liveConsole.fullscreen) {
-          state.liveConsole.fullscreen = false;
-          syncWorkspaceConsoleHeaderMeta();
+        const forceExplorer = Boolean(e.ctrlKey || e.metaKey || e.shiftKey);
+        if (!forceExplorer && isRichPreviewableKind(feDetectKind(filePath))) {
+          await openQuickFilePreview(wsId, { path: filePath, scope, source });
+        } else {
+          const modalEl = document.getElementById('ws-file-preview-modal');
+          if (modalEl && !modalEl.classList.contains('hidden')) {
+            closeModal('ws-file-preview-modal');
+          }
+          if (state.liveConsole.fullscreen) {
+            state.liveConsole.fullscreen = false;
+            syncWorkspaceConsoleHeaderMeta();
+          }
+          await openWorkspaceFilesView(wsId, { path: filePath, scope });
         }
-        await openWorkspaceFilesView(wsId, { path: filePath, scope });
       }
     } else if (action === 'wc-toggle-turn-execs') {
       const turnNum = Number(btn.dataset.turn);
@@ -11007,11 +11715,16 @@ document.addEventListener('click', async e => {
       const p = btn.dataset.path;
       const wsId = state.liveConsole.wsId;
       if (p && wsId) {
-        if (state.liveConsole.fullscreen) {
-          state.liveConsole.fullscreen = false;
-          syncWorkspaceConsoleHeaderMeta();
+        const forceExplorer = Boolean(e.ctrlKey || e.metaKey || e.shiftKey);
+        if (!forceExplorer && isRichPreviewableKind(feDetectKind(p))) {
+          await openQuickFilePreview(wsId, { scope: 'workspace', path: p, source: 'auto' });
+        } else {
+          if (state.liveConsole.fullscreen) {
+            state.liveConsole.fullscreen = false;
+            syncWorkspaceConsoleHeaderMeta();
+          }
+          await openWorkspaceFilesView(wsId, { scope: 'workspace', path: p });
         }
-        await openWorkspaceFilesView(wsId, { scope: 'workspace', path: p });
       }
     } else if (action === 'wc-cancel-queue') {
       const idx = Number(btn.dataset.idx);
@@ -11070,6 +11783,12 @@ document.addEventListener('click', async e => {
       await openContextDrawer(btn.dataset.id);
     } else if (action === 'preview-ctx-file') {
       await openContextDrawer(btn.dataset.wsId, btn.dataset.file);
+    } else if (action === 'ctx-open-quick-preview') {
+      await openQuickFilePreview(btn.dataset.wsId, {
+        scope: 'workspace',
+        path: btn.dataset.file,
+        source: 'git',
+      });
     } else if (action === 'del-ctx-file') {
       state.ctxData = await api.deleteWorkspaceContextFile(btn.dataset.wsId, btn.dataset.file);
       renderContextDrawer();
@@ -11754,11 +12473,23 @@ const feState = {
   entryMeta: {}, // relPath -> WorkspaceFileEntry
   selectedPath: '',
   mdViewMode: 'rendered',
+  htmlViewMode: 'rendered',
+  htmlViewport: 'auto', // 'auto' | 'desktop' | 'mobile'
+  htmlAllowScripts: false,
+  htmlFullText: null,
+  htmlFullTooLarge: false,
+  svgViewMode: 'rendered',
   jsonViewMode: 'pretty',
   codeWrap: false,
   largeMode: 'head',
   mediaDarkBg: false,
   mediaZoom: 100,
+  mediaFitMode: true,
+  mediaNaturalSize: null,
+  _lastMediaSig: '',
+  _manualRefreshGen: 0,
+  _editHtmlDebounceTimer: null,
+  _editMdDebounceTimer: null,
   fullscreen: false,
   treeWidth: 300,
   treeLoading: false,
@@ -11834,19 +12565,22 @@ function feCanEditWorkspaceFiles(ws) {
   return isBuiltin && ws.status !== 'MIGRATING';
 }
 
+function revokeObjectUrlSafely(url) {
+  if (!url) return;
+  try {
+    URL.revokeObjectURL(url);
+  } catch (_) {}
+}
+
 function feRevokeSvgUrl() {
-  if (feState.svgObjectUrl) {
-    try {
-      URL.revokeObjectURL(feState.svgObjectUrl);
-    } catch (_) {}
-    feState.svgObjectUrl = null;
-  }
-  if (feState.imgObjectUrl) {
-    try {
-      URL.revokeObjectURL(feState.imgObjectUrl);
-    } catch (_) {}
-    feState.imgObjectUrl = null;
-  }
+  revokeObjectUrlSafely(feState.svgObjectUrl);
+  feState.svgObjectUrl = null;
+  revokeObjectUrlSafely(feState.imgObjectUrl);
+  feState.imgObjectUrl = null;
+  feState.htmlFullText = null;
+  feState.htmlFullTooLarge = false;
+  feState.mediaNaturalSize = null;
+  feState._lastMediaSig = '';
 }
 
 function feSyncAutoRefreshTimer() {
@@ -11863,15 +12597,381 @@ function feSyncAutoRefreshTimer() {
   }
 }
 
+const MAX_RICH_PREVIEW_BLOB_BYTES = 5 * 1024 * 1024;
+const WS_INLINE_IMG_CACHE_MAX = 40;
+const WS_INLINE_IMG_KEY_SEP = '\x1f';
+let wsInlineImgCacheEpoch = 0;
+const wsInlineImgCache = new Map();
+const wsInlineImgInflight = new Map();
+
+function fnv1a32Hex(raw) {
+  const s = String(raw ?? '');
+  let sample = s;
+  if (s.length > 65536) {
+    const mid = Math.floor(s.length / 2);
+    sample = s.slice(0, 16384) + s.slice(mid - 8192, mid + 8192) + s.slice(-16384);
+  }
+  let h = 0x811c9dc5;
+  for (let i = 0; i < sample.length; i++) {
+    h ^= sample.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return `${s.length}:${h.toString(16)}`;
+}
+
+function injectSandboxedHtmlCsp(htmlText, allowScripts = false) {
+  const src = String(htmlText ?? '');
+  const cspDirective = [
+    "default-src 'none'",
+    "connect-src 'none'",
+    "form-action 'none'",
+    "base-uri 'none'",
+    "frame-src 'none'",
+    "object-src 'none'",
+    'img-src data: blob: https: http:',
+    "style-src 'unsafe-inline' data: https: http:",
+    'font-src data: https: http:',
+    'media-src data: blob:',
+  ];
+  if (allowScripts) {
+    cspDirective.push("script-src 'unsafe-inline'");
+  }
+  const metaTag = `<meta http-equiv="Content-Security-Policy" content="${cspDirective.join('; ')};">`;
+  const headOpenRe = /<head(?:\s[^>]*)?>/i;
+  if (headOpenRe.test(src)) {
+    return src.replace(headOpenRe, m => `${m}${metaTag}`);
+  }
+  const htmlOpenRe = /<html(?:\s[^>]*)?>/i;
+  if (htmlOpenRe.test(src)) {
+    return src.replace(htmlOpenRe, m => `${m}<head>${metaTag}</head>`);
+  }
+  const doctypeRe = /^\s*<!doctype\b[^>]*>/i;
+  if (doctypeRe.test(src)) {
+    return src.replace(doctypeRe, m => `${m}<head>${metaTag}</head>`);
+  }
+  return `${metaTag}${src}`;
+}
+
+function applySandboxedHtmlIframe(iframeEl, htmlText, allowScripts = false) {
+  if (!iframeEl) return;
+  const scriptsEnabled = Boolean(allowScripts);
+  // Security invariant: never combine allow-scripts with allow-same-origin or allow-top-navigation.
+  const sandboxVal = scriptsEnabled ? 'allow-scripts' : '';
+  const src = injectSandboxedHtmlCsp(htmlText, scriptsEnabled);
+  if (iframeEl.getAttribute('referrerpolicy') !== 'no-referrer') {
+    iframeEl.setAttribute('referrerpolicy', 'no-referrer');
+  }
+  if (iframeEl._lastSandbox !== sandboxVal || iframeEl.getAttribute('sandbox') !== sandboxVal) {
+    iframeEl.setAttribute('sandbox', sandboxVal);
+    iframeEl._lastSandbox = sandboxVal;
+  }
+  if (iframeEl._lastSrcdoc !== src) {
+    iframeEl.srcdoc = src;
+    iframeEl._lastSrcdoc = src;
+  }
+}
+
+async function fetchRichPreviewData(
+  wsId,
+  filePath,
+  {
+    scope = 'workspace',
+    source = 'auto',
+    largeMode = 'head',
+    prevData = null,
+    prevMediaSig = '',
+    prevObjectUrl = null,
+    entryMeta = null,
+    silent = false,
+  } = {}
+) {
+  if (feDetectKind(filePath) === 'image') {
+    const buildMetaSig = m =>
+      m ? [wsId, scope, filePath, m.size_bytes ?? '', m.mtime || '', m.sha256 || ''].join('\x1f') : '';
+    let latestMeta = null;
+    if (silent && prevObjectUrl) {
+      latestMeta = await api
+        .getWorkspaceFileContent(wsId, filePath, { scope, mode: 'head', source })
+        .catch(() => null);
+      const nextSig = buildMetaSig(latestMeta || entryMeta);
+      if (latestMeta && nextSig && nextSig === prevMediaSig) {
+        return { unchanged: true };
+      }
+    }
+    const [{ blob, contentType }, probedMeta] = await Promise.all([
+      api.fetchWorkspaceFileBlob(wsId, filePath, { scope, source }),
+      latestMeta
+        ? Promise.resolve(latestMeta)
+        : api.getWorkspaceFileContent(wsId, filePath, { scope, mode: 'head', source }).catch(() => null),
+    ]);
+    const effMeta = probedMeta || entryMeta;
+    const metaSig =
+      buildMetaSig(effMeta) || [wsId, scope, filePath, blob.size].join('\x1f');
+    const nextUrl = URL.createObjectURL(blob);
+    return {
+      unchanged: false,
+      kind: 'image',
+      imgObjectUrl: nextUrl,
+      svgObjectUrl: null,
+      mediaSig: metaSig,
+      htmlFullText: null,
+      htmlFullTooLarge: false,
+      contentData: {
+        is_binary: false,
+        mime_type: contentType || effMeta?.mime_type || 'image/*',
+        size_bytes: blob.size,
+        mtime: effMeta?.mtime || null,
+        sha256: effMeta?.sha256 || null,
+      },
+    };
+  }
+
+  const data = await api.getWorkspaceFileContent(wsId, filePath, {
+    scope,
+    mode: largeMode,
+    source,
+  });
+  const sameHash =
+    prevData &&
+    data &&
+    prevData.size_bytes === data.size_bytes &&
+    prevData.mtime === data.mtime &&
+    prevData.mode === data.mode &&
+    prevData.truncated === data.truncated &&
+    ((prevData.sha256 && data.sha256 && prevData.sha256 === data.sha256) ||
+      (!prevData.sha256 &&
+        !data.sha256 &&
+        typeof prevData.content === 'string' &&
+        typeof data.content === 'string' &&
+        fnv1a32Hex(prevData.content) === fnv1a32Hex(data.content)));
+  if (silent && sameHash) {
+    return { unchanged: true };
+  }
+
+  const kind = feDetectKind(filePath, data);
+  let nextSvgUrl = null;
+  let htmlFullText = null;
+  let htmlFullTooLarge = false;
+
+  if (kind === 'svg' && data && !data.is_binary) {
+    if (data.truncated && data.size_bytes <= MAX_RICH_PREVIEW_BLOB_BYTES) {
+      const { blob } = await api.fetchWorkspaceFileBlob(wsId, filePath, { scope, source });
+      const svgBlob = blob.type === 'image/svg+xml' ? blob : new Blob([blob], { type: 'image/svg+xml' });
+      nextSvgUrl = URL.createObjectURL(svgBlob);
+    } else if (!data.truncated && typeof data.content === 'string') {
+      const svgBlob = new Blob([data.content], { type: 'image/svg+xml' });
+      nextSvgUrl = URL.createObjectURL(svgBlob);
+    }
+  } else if (kind === 'html' && data && !data.is_binary) {
+    if (!data.truncated) {
+      htmlFullText = data.content || '';
+    } else if (data.size_bytes <= MAX_RICH_PREVIEW_BLOB_BYTES) {
+      const { blob } = await api.fetchWorkspaceFileBlob(wsId, filePath, { scope, source });
+      htmlFullText = await blob.text();
+    } else {
+      htmlFullTooLarge = true;
+    }
+  }
+
+  return {
+    unchanged: false,
+    kind,
+    contentData: data,
+    imgObjectUrl: null,
+    svgObjectUrl: nextSvgUrl,
+    mediaSig: '',
+    htmlFullText,
+    htmlFullTooLarge,
+  };
+}
+
+function buildMediaPreviewHtml({
+  url,
+  alt,
+  sizeBytes,
+  isSvg = false,
+  naturalSize = null,
+  darkBg = false,
+  zoom = 100,
+  fitMode = true,
+  viewMode = 'rendered',
+  rawContent = '',
+  truncBanner = '',
+  truncated = false,
+  codeWrap = false,
+  prefix = 'fe',
+}) {
+  const dimsText = naturalSize ? `${naturalSize.width} × ${naturalSize.height} px` : '';
+  const svgSwitchHtml = isSvg
+    ? '<div class="flex items-center justify-between gap-2 mb-2">' +
+      '<div class="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5">' +
+      `<button type="button" data-${prefix}-svg="rendered" class="seg-pill${viewMode === 'rendered' ? ' active' : ''} px-2.5 py-1 rounded-md font-semibold">渲染预览</button>` +
+      `<button type="button" data-${prefix}-svg="raw" class="seg-pill${viewMode === 'raw' ? ' active' : ''} px-2.5 py-1 rounded-md font-semibold">SVG 源码</button>` +
+      '</div><span class="text-[11px] text-slate-400">通过安全 &lt;img&gt; 上下文隔离脚本渲染</span></div>'
+    : '';
+
+  if (isSvg && viewMode === 'raw') {
+    const txt = rawContent || '';
+    return (
+      svgSwitchHtml +
+      truncBanner +
+      '<div class="rounded-xl border border-slate-200 overflow-hidden">' +
+      '<div class="px-3 py-1.5 bg-slate-800 text-slate-200 flex items-center justify-between text-[11px]">' +
+      `<span>SVG 源码 (${txt.split('\n').length} 行)</span>` +
+      `<label class="inline-flex items-center gap-1 cursor-pointer"><input type="checkbox" id="${prefix}-code-wrap-chk" ${codeWrap ? 'checked' : ''} /> 自动换行</label>` +
+      `</div><div class="fe-code-lines${codeWrap ? ' wrap' : ''} max-h-[520px] overflow-auto py-2.5">${feRenderCodeLines(txt, 'code', 'svg')}</div></div>`
+    );
+  }
+
+  if (isSvg && !url) {
+    return (
+      svgSwitchHtml +
+      '<div class="p-6 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 space-y-2">' +
+      `<div class="font-bold">SVG 文件较大 (${formatBytes(sizeBytes)})，超过内联图形渲染上限 (5 MB)</div>` +
+      '<div class="text-[11px]">请切换「SVG 源码」查看局部内容或点击「下载原文件」。</div>' +
+      '</div>'
+    );
+  }
+
+  const useFitClass = fitMode && zoom === 100;
+  const imgStyle = useFitClass
+    ? ''
+    : naturalSize && naturalSize.width > 0
+      ? `width:${Math.max(1, Math.round((naturalSize.width * zoom) / 100))}px;height:auto;max-width:none;`
+      : `width:${zoom}%;height:auto;max-width:none;`;
+  return (
+    svgSwitchHtml +
+    (truncated && isSvg ? '<div class="px-3 py-1.5 mb-2 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 text-[11px]">已自动拉取完整 SVG 矢量文件进行无损渲染。</div>' : '') +
+    '<div class="rounded-xl border border-slate-200 overflow-hidden">' +
+    '<div class="px-3 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px]">' +
+    `<div class="flex items-center gap-2"><span>${isSvg ? 'SVG 安全预览' : '图片预览'} (${formatBytes(sizeBytes)})</span><span id="${prefix}-media-dims" class="badge-mono text-slate-500">${esc(dimsText)}</span></div>` +
+    '<div class="flex flex-wrap items-center gap-1.5">' +
+    `<button type="button" id="${prefix}-media-bg-btn" class="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100">${darkBg ? '浅色背景' : '深色背景'}</button>` +
+    `<button type="button" data-${prefix}-zoom-fit="1" class="px-2 py-0.5 rounded border ${fitMode ? 'border-indigo-300 bg-indigo-50 text-indigo-700 font-semibold' : 'border-slate-200 bg-white hover:bg-slate-100'}">适应</button>` +
+    `<button type="button" data-${prefix}-zoom-set="100" class="px-2 py-0.5 rounded border ${!fitMode && zoom === 100 ? 'border-indigo-300 bg-indigo-50 text-indigo-700 font-semibold' : 'border-slate-200 bg-white hover:bg-slate-100'}">100%</button>` +
+    `<button type="button" data-${prefix}-zoom="-25" class="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100">－</button>` +
+    `<span class="badge-mono min-w-[38px] text-center">${zoom}%</span>` +
+    `<button type="button" data-${prefix}-zoom="25" class="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100">＋</button>` +
+    '</div></div>' +
+    `<div class="fe-media-canvas${darkBg ? ' dark-bg' : ''} p-6 min-h-[260px] flex overflow-auto">` +
+    `<img id="${prefix}-media-img" src="${url}" alt="${esc(alt)}" class="${useFitClass ? 'fit-mode' : ''}" style="${imgStyle}" />` +
+    '</div></div>'
+  );
+}
+
+function bindMediaImageHandlers(prefix, st) {
+  const img = document.getElementById(`${prefix}-media-img`);
+  if (!img) return;
+  const updateDims = () => {
+    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+      st.mediaNaturalSize = { width: img.naturalWidth, height: img.naturalHeight };
+      const dimEl = document.getElementById(`${prefix}-media-dims`);
+      if (dimEl) dimEl.textContent = `${img.naturalWidth} × ${img.naturalHeight} px`;
+      if (!st.mediaFitMode) {
+        const px = Math.max(1, Math.round((img.naturalWidth * (st.mediaZoom || 100)) / 100));
+        img.style.width = `${px}px`;
+      }
+      if (prefix === 'qfp' && typeof syncQuickFilePreviewSub === 'function') {
+        syncQuickFilePreviewSub();
+      }
+    }
+  };
+  const onErr = () => {
+    const canvas = img.parentElement;
+    if (canvas) {
+      canvas.innerHTML = '<div class="text-rose-600 font-medium text-center m-auto">⚠ 图像解码或加载失败</div>';
+    }
+  };
+  if (img.complete) {
+    if (img.naturalWidth > 0) updateDims();
+    else onErr();
+  }
+  img.addEventListener('load', updateDims);
+  img.addEventListener('error', onErr);
+}
+
+function buildHtmlPreviewHtml({
+  rawContent = '',
+  fullText = null,
+  tooLarge = false,
+  sizeBytes = 0,
+  viewMode = 'rendered',
+  viewport = 'auto',
+  allowScripts = false,
+  truncBanner = '',
+  truncated = false,
+  codeWrap = false,
+  prefix = 'fe',
+  frameId = 'fe-html-iframe',
+}) {
+  const modeBar =
+    '<div class="flex flex-wrap items-center justify-between gap-2 mb-2">' +
+    '<div class="flex flex-wrap items-center gap-2">' +
+    '<div class="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5">' +
+    `<button type="button" data-${prefix}-html="rendered" class="seg-pill${viewMode === 'rendered' ? ' active' : ''} px-2.5 py-1 rounded-md font-semibold">渲染预览</button>` +
+    `<button type="button" data-${prefix}-html="raw" class="seg-pill${viewMode === 'raw' ? ' active' : ''} px-2.5 py-1 rounded-md font-semibold">HTML 源码</button>` +
+    '</div>' +
+    (viewMode === 'rendered'
+      ? '<div class="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5 text-[11px]">' +
+        `<button type="button" data-${prefix}-html-vp="auto" class="seg-pill${viewport === 'auto' ? ' active' : ''} px-2 py-0.5 rounded font-medium">自适应</button>` +
+        `<button type="button" data-${prefix}-html-vp="desktop" class="seg-pill${viewport === 'desktop' ? ' active' : ''} px-2 py-0.5 rounded font-medium">桌面 1280</button>` +
+        `<button type="button" data-${prefix}-html-vp="mobile" class="seg-pill${viewport === 'mobile' ? ' active' : ''} px-2 py-0.5 rounded font-medium">移动 390</button>` +
+        '</div>' +
+        `<label class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-slate-200 bg-white cursor-pointer select-none text-[11px]"><input type="checkbox" id="${prefix}-html-scripts-chk" ${allowScripts ? 'checked' : ''} /> <span>沙箱脚本</span></label>`
+      : '') +
+    '</div>' +
+    `<span class="text-[11px] text-slate-500">已启用严格隔离沙箱 (${allowScripts ? 'allow-scripts · 禁用网络/同源访问' : '纯静态无脚本 · 禁用网络/同源访问'})</span>` +
+    '</div>';
+
+  if (viewMode === 'raw') {
+    const txt = rawContent || '';
+    return (
+      modeBar +
+      truncBanner +
+      '<div class="rounded-xl border border-slate-200 overflow-hidden">' +
+      '<div class="px-3 py-1.5 bg-slate-800 text-slate-200 flex items-center justify-between text-[11px]">' +
+      `<span>HTML 源码视图 · ${txt.split('\n').length} 行</span>` +
+      `<label class="inline-flex items-center gap-1 cursor-pointer"><input type="checkbox" id="${prefix}-code-wrap-chk" ${codeWrap ? 'checked' : ''} /> 自动换行</label>` +
+      `</div><div class="fe-code-lines${codeWrap ? ' wrap' : ''} max-h-[520px] overflow-auto py-2.5">${feRenderCodeLines(txt, 'code', 'html')}</div></div>`
+    );
+  }
+
+  if (tooLarge || fullText === null) {
+    return (
+      modeBar +
+      '<div class="p-6 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 space-y-2">' +
+      `<div class="font-bold">HTML 文件体积过大 (${formatBytes(sizeBytes)})，超过在线完整渲染上限 (5 MB)</div>` +
+      '<div class="text-[11px]">请切换「HTML 源码」查看截取源码，或点击「下载原文件」在本地浏览器打开。</div>' +
+      '</div>'
+    );
+  }
+
+  const vpCls = viewport === 'desktop' ? ' vp-desktop' : viewport === 'mobile' ? ' vp-mobile' : '';
+  const largeNote = truncated
+    ? '<div class="px-3 py-1.5 mb-2 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 text-[11px]">已自动拉取完整 HTML 文档进行沙箱渲染。</div>'
+    : '';
+  return (
+    modeBar +
+    largeNote +
+    `<div class="fe-html-frame-wrap"><iframe id="${frameId}" class="fe-html-iframe${vpCls}" sandbox="${allowScripts ? 'allow-scripts' : ''}" referrerpolicy="no-referrer" title="HTML 安全沙箱预览"></iframe></div>`
+  );
+}
+
 function feDetectKind(filePath, contentResp = null) {
   const lower = String(filePath || '').toLowerCase();
-  if (/\.(png|jpe?g|webp|gif|bmp|ico)$/.test(lower)) return 'image';
+  const mime = String(contentResp?.mime_type || '').toLowerCase();
+  if (/\.(png|jpe?g|webp|gif|bmp|ico|avif)$/.test(lower)) return 'image';
   if (contentResp?.is_binary) return 'binary';
   if (lower.endsWith('.md') || lower.endsWith('.markdown')) return 'markdown';
+  if (lower.endsWith('.html') || lower.endsWith('.htm') || mime.startsWith('text/html')) return 'html';
+  if (lower.endsWith('.svg') || mime === 'image/svg+xml') return 'svg';
   if (lower.endsWith('.json') || lower.endsWith('.ndjson')) return 'json';
-  if (lower.endsWith('.svg')) return 'svg';
   if (contentResp?.truncated || lower.endsWith('.log')) return 'log_or_code';
   return 'code';
+}
+
+function isRichPreviewableKind(kind) {
+  return kind === 'markdown' || kind === 'image' || kind === 'svg' || kind === 'html';
 }
 
 function feFileIcon(node) {
@@ -11887,10 +12987,13 @@ function feFileIcon(node) {
   if (lower.endsWith('.md') || lower.endsWith('.markdown')) {
     return tag('MD', 'bg-indigo-50 text-indigo-700 border-indigo-200');
   }
+  if (lower.endsWith('.html') || lower.endsWith('.htm')) {
+    return tag('HTML', 'bg-orange-50 text-orange-700 border-orange-200');
+  }
   if (lower.endsWith('.json') || lower.endsWith('.ndjson')) {
     return tag('JSON', 'bg-cyan-50 text-cyan-700 border-cyan-200');
   }
-  if (/\.(svg|png|jpe?g|webp|gif|bmp|ico)$/.test(lower)) {
+  if (/\.(svg|png|jpe?g|webp|gif|bmp|ico|avif)$/.test(lower)) {
     return tag('IMG', 'bg-violet-50 text-violet-700 border-violet-200');
   }
   if (/\.(tar\.gz|tgz|zip|gz|bin|exe)$/.test(lower)) {
@@ -11922,6 +13025,145 @@ function feZoneBadge(zone, relPath = '') {
   return '<span class="px-1.5 py-0.5 rounded-full border border-slate-200 bg-slate-100 text-slate-700 text-[10px] font-semibold">工作区文件</span>';
 }
 
+function renderWorkspaceFileLinkButton(labelHtml, scope, relPath, opts = null, lineAnchor = '') {
+  const kind = feDetectKind(relPath);
+  const icon = kind === 'markdown' ? '📝' : kind === 'image' || kind === 'svg' ? '🖼' : kind === 'html' ? '🌐' : '📄';
+  const kindCls = kind === 'markdown' ? 'kind-md' : kind === 'image' || kind === 'svg' ? 'kind-img' : kind === 'html' ? 'kind-html' : '';
+  const tip = `${relPath}${lineAnchor || ''}（点击${isRichPreviewableKind(kind) ? '即时预览' : '在文件浏览器中查看'}）`;
+  return `<button type="button" data-action="wc-open-ws-file" ${opts?.wsId ? `data-ws-id="${esc(opts.wsId)}"` : ''} data-scope="${esc(scope)}" data-path="${esc(relPath)}" data-source="${esc(opts?.source || 'auto')}" title="${esc(tip)}" class="acp-file-link ${kindCls}">${icon} ${labelHtml}${lineAnchor ? `<span class="opacity-65 ml-0.5">${esc(lineAnchor)}</span>` : ''}</button>`;
+}
+
+function renderWorkspaceInlineImageFigure(altHtml, scope, relPath, opts, rawCaption = '') {
+  const wsId = opts?.wsId || '';
+  const srcMode = opts?.source || 'auto';
+  const captionText = altHtml || esc(rawCaption || relPath);
+  const openBtn = wsId
+    ? `<button type="button" data-action="wc-open-ws-file" data-ws-id="${esc(wsId)}" data-scope="${esc(scope)}" data-path="${esc(relPath)}" data-source="${esc(srcMode)}" class="text-indigo-600 hover:underline font-medium shrink-0">大图预览</button>`
+    : '';
+  return `<figure class="ws-inline-img-card" data-ws-inline-img="1" data-ws-id="${esc(wsId)}" data-scope="${esc(scope)}" data-path="${esc(relPath)}" data-source="${esc(srcMode)}"><div class="ws-inline-img-placeholder" data-inline-img-slot="1">🖼 正在加载工作区图片 <span class="badge-mono">${esc(relPath)}</span> ...</div><figcaption class="ws-inline-img-caption"><span class="truncate">${captionText}</span>${openBtn}</figcaption></figure>`;
+}
+
+function invalidateWsInlineImgCache(wsId = null, scope = null, relPath = null) {
+  wsInlineImgCacheEpoch++;
+  for (const [key, entry] of wsInlineImgCache.entries()) {
+    const matchWs = !wsId || entry.wsId === wsId;
+    const matchScope = !scope || entry.scope === scope;
+    const matchPath = !relPath || entry.relPath === relPath;
+    if (matchWs && matchScope && matchPath) {
+      if (entry?.url) {
+        try { URL.revokeObjectURL(entry.url); } catch (_) {}
+      }
+      wsInlineImgCache.delete(key);
+    }
+  }
+}
+
+async function hydrateWorkspaceInlineImages(container) {
+  if (!container || typeof container.querySelectorAll !== 'function') return;
+  const figures = Array.from(container.querySelectorAll('figure[data-ws-inline-img="1"]'));
+  if (!figures.length) return;
+
+  await Promise.all(figures.map(async fig => {
+    const wsId = fig.getAttribute('data-ws-id');
+    const scope = fig.getAttribute('data-scope') || 'workspace';
+    const relPath = fig.getAttribute('data-path') || '';
+    const source = fig.getAttribute('data-source') || 'auto';
+    if (!wsId || !relPath) return;
+
+    const cacheKey = [wsId, scope, source, relPath].join(WS_INLINE_IMG_KEY_SEP);
+    if (fig.dataset.imgLoadedKey === cacheKey && wsInlineImgCache.has(cacheKey)) return;
+
+    const slot = fig.querySelector('[data-inline-img-slot="1"]');
+    if (!slot) return;
+
+    const applyUrl = url => {
+      if (!fig.isConnected) return;
+      const altText = fig.querySelector('figcaption span')?.textContent || relPath;
+      const img = document.createElement('img');
+      img.src = url;
+      img.alt = altText;
+      img.className = 'ws-inline-img-thumb cursor-zoom-in';
+      img.title = `${relPath}（点击即时大图预览）`;
+      img.addEventListener('click', () => {
+        if (typeof openQuickFilePreview === 'function') {
+          openQuickFilePreview(wsId, { scope, path: relPath, source });
+        }
+      });
+      slot.replaceWith(img);
+      fig.dataset.imgLoadedKey = cacheKey;
+    };
+
+    const cached = wsInlineImgCache.get(cacheKey);
+    if (cached?.url) {
+      wsInlineImgCache.delete(cacheKey);
+      wsInlineImgCache.set(cacheKey, cached);
+      applyUrl(cached.url);
+      return;
+    }
+
+    const startEpoch = wsInlineImgCacheEpoch;
+    let req = wsInlineImgInflight.get(cacheKey);
+    if (!req) {
+      req = api
+        .fetchWorkspaceFileBlob(wsId, relPath, { scope, source })
+        .then(({ blob, contentType }) => {
+          const isSvg = relPath.toLowerCase().endsWith('.svg') || /^image\/svg\+xml/i.test(contentType || '');
+          const safeBlob = isSvg && blob.type !== 'image/svg+xml'
+            ? new Blob([blob], { type: 'image/svg+xml' })
+            : blob;
+          if (safeBlob.size > MAX_RICH_PREVIEW_BLOB_BYTES) {
+            throw new Error(`图片体积超过内联预览上限 (${formatBytes(safeBlob.size)})`);
+          }
+          const url = URL.createObjectURL(safeBlob);
+          if (startEpoch !== wsInlineImgCacheEpoch) {
+            revokeObjectUrlSafely(url);
+            throw new Error('图片缓存已失效，请重试');
+          }
+          if (wsInlineImgCache.size >= WS_INLINE_IMG_CACHE_MAX) {
+            const oldestKey = wsInlineImgCache.keys().next().value;
+            const oldest = wsInlineImgCache.get(oldestKey);
+            wsInlineImgCache.delete(oldestKey);
+            if (oldest?.url) {
+              try { URL.revokeObjectURL(oldest.url); } catch (_) {}
+            }
+          }
+          const entry = {
+            wsId,
+            scope,
+            source,
+            relPath,
+            url,
+            sizeBytes: safeBlob.size,
+            contentType: safeBlob.type || contentType || '',
+          };
+          wsInlineImgCache.set(cacheKey, entry);
+          return entry;
+        })
+        .finally(() => {
+          wsInlineImgInflight.delete(cacheKey);
+        });
+      wsInlineImgInflight.set(cacheKey, req);
+    }
+
+    try {
+      const entry = await req;
+      applyUrl(entry.url);
+    } catch (err) {
+      if (slot && fig.isConnected) {
+        slot.innerHTML =
+          `⚠ 图片加载失败 (${esc(relPath)}): ${esc(err?.message || '无法读取')} ` +
+          '<button type="button" data-inline-img-retry="1" class="ml-1.5 px-1.5 py-0.5 rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 text-[10px]">重试</button>';
+        slot.querySelector('[data-inline-img-retry]')?.addEventListener('click', ev => {
+          ev.stopPropagation();
+          wsInlineImgCache.delete(cacheKey);
+          slot.innerHTML = `🖼 正在加载工作区图片 <span class="badge-mono">${esc(relPath)}</span> ...`;
+          hydrateWorkspaceInlineImages(container);
+        });
+      }
+    }
+  }));
+}
+
 function feRenderMarkdownSafe(mdText, opts = null) {
   const lines = String(mdText || '').replace(/\r\n/g, '\n').split('\n');
   const html = [];
@@ -11932,22 +13174,154 @@ function feRenderMarkdownSafe(mdText, opts = null) {
   let inTable = false;
   let tableRows = [];
   const inlineFmt = s => {
-    let out = esc(s)
-      .replace(/`([^`]+)`/g, '<code>$1</code>')
+    const tokens = [];
+    const stash = frag => {
+      const idx = tokens.length;
+      tokens.push(frag);
+      return `\uE000TK${idx}\uE001`;
+    };
+    const expandTokens = str => {
+      let cur = String(str || '');
+      for (let pass = 0; pass < 4 && cur.indexOf('\uE000TK') !== -1; pass++) {
+        cur = cur.replace(/\uE000TK(\d+)\uE001/g, (_, idx) => tokens[Number(idx)] ?? '');
+      }
+      return cur;
+    };
+    const toPlainEscapedText = str =>
+      expandTokens(str)
+        .replace(/<[^>]*>/g, '')
+        .replace(/"/g, '&quot;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .trim();
+    const sanitizeLinkInnerHtml = frag =>
+      expandTokens(frag)
+        .replace(/<a\b[^>]*>([\s\S]*?)<\/a>/gi, '$1')
+        .replace(/<button\b[^>]*>[\s\S]*?<\/button>/gi, '');
+    const replaceMarkdownBracketLinks = (text, isImage, replacer) => {
+      const MAX_URL_LEN = 2048;
+      let res = '';
+      let i = 0;
+      while (i < text.length) {
+        let openBracket = -1;
+        if (isImage) {
+          if (text[i] === '!' && text[i + 1] === '[') openBracket = i + 1;
+        } else if (text[i] === '[' && (i === 0 || text[i - 1] !== '!')) {
+          openBracket = i;
+        }
+        if (openBracket === -1) {
+          res += text[i++];
+          continue;
+        }
+        const closeBracket = text.indexOf(']', openBracket + 1);
+        if (
+          closeBracket === -1 ||
+          (!isImage && closeBracket === openBracket + 1) ||
+          text[closeBracket + 1] !== '('
+        ) {
+          res += text[i++];
+          continue;
+        }
+        let depth = 1;
+        let k = closeBracket + 2;
+        let validUrl = true;
+        while (k < text.length && depth > 0 && k - (closeBracket + 2) <= MAX_URL_LEN) {
+          const ch = text[k];
+          if (ch === '(') depth++;
+          else if (ch === ')') depth--;
+          else if (/\s/.test(ch)) {
+            validUrl = false;
+            break;
+          }
+          k++;
+        }
+        if (!validUrl || depth !== 0) {
+          res += text[i++];
+          continue;
+        }
+        const innerLabel = text.slice(openBracket + 1, closeBracket);
+        const rawEscUrl = text.slice(closeBracket + 2, k - 1);
+        if (!rawEscUrl) {
+          res += text[i++];
+          continue;
+        }
+        res += replacer(innerLabel, rawEscUrl);
+        i = k;
+      }
+      return res;
+    };
+
+    let out = esc(String(s || '').replace(/[\uE000\uE001]/g, ''));
+    out = out.replace(/`([^`]+)`/g, (_, codeBody) => stash(`<code>${codeBody}</code>`));
+
+    // Render Markdown images before links so `!` is never left dangling
+    out = replaceMarkdownBracketLinks(out, true, (altHtml, escapedUrl) => {
+      const rawUrl = escapedUrl.replace(/&amp;/g, '&').trim();
+      const safeAltAttr = toPlainEscapedText(altHtml);
+      const safeCaption = expandTokens(altHtml);
+      if (/^https?:\/\//i.test(rawUrl)) {
+        return stash(
+          `<figure class="ws-inline-img-card"><a href="${esc(rawUrl)}" target="_blank" rel="noopener noreferrer" class="block"><img src="${esc(rawUrl)}" alt="${safeAltAttr}" loading="lazy" referrerpolicy="no-referrer" class="ws-inline-img-thumb" /></a>${safeCaption ? `<figcaption class="ws-inline-img-caption"><span>${safeCaption}</span></figcaption>` : ''}</figure>`
+        );
+      }
+      if (/^file:\/\//i.test(rawUrl)) {
+        const resolved = resolveWorkspaceFileLink(rawUrl, opts);
+        if (opts?.wsId && resolved.scope && resolved.relPath && !resolved.isDir) {
+          const k = feDetectKind(resolved.relPath);
+          if (k === 'image' || k === 'svg') {
+            return stash(renderWorkspaceInlineImageFigure(safeCaption, resolved.scope, resolved.relPath, opts, resolved.relPath));
+          }
+          return stash(renderWorkspaceFileLinkButton(safeCaption || esc(resolved.relPath), resolved.scope, resolved.relPath, opts, resolved.lineAnchor));
+        }
+        return stash(`<span class="acp-file-chip" title="${esc(resolved.fullPath || rawUrl)}">🖼 ${safeCaption || esc(resolved.relPath || rawUrl)}</span>`);
+      }
+      if (/^(javascript|vbscript|data):/i.test(rawUrl) || rawUrl.startsWith('//')) {
+        return stash(`<span class="acp-file-chip">🚫 ${safeCaption || '已拦截不安全图片链接'}</span>`);
+      }
+      if (opts?.wsId) {
+        const normRel = normalizeRelativeWorkspacePath(rawUrl, opts.baseDir || '');
+        if (normRel) {
+          const k = feDetectKind(normRel);
+          if (k === 'image' || k === 'svg') {
+            return stash(renderWorkspaceInlineImageFigure(safeCaption, opts.scope || 'workspace', normRel, opts, normRel));
+          }
+          return stash(renderWorkspaceFileLinkButton(safeCaption || esc(normRel), opts.scope || 'workspace', normRel, opts));
+        }
+      }
+      return stash(`<span class="acp-file-chip">🖼 ${safeCaption || esc(rawUrl)}</span>`);
+    });
+
+    out = replaceMarkdownBracketLinks(out, false, (label, escapedUrl) => {
+      const rawUrl = escapedUrl.replace(/&amp;/g, '&').trim();
+      const safeLabelHtml = sanitizeLinkInnerHtml(label);
+      if (/^https?:\/\//i.test(rawUrl)) {
+        return stash(`<a href="${esc(rawUrl)}" target="_blank" rel="noopener noreferrer">${safeLabelHtml}</a>`);
+      }
+      if (/^file:\/\//i.test(rawUrl)) {
+        const resolved = resolveWorkspaceFileLink(rawUrl, opts);
+        if (resolved.scope && resolved.relPath && !resolved.isDir) {
+          return stash(renderWorkspaceFileLinkButton(safeLabelHtml, resolved.scope, resolved.relPath, opts, resolved.lineAnchor));
+        }
+        return stash(`<span class="acp-file-chip" title="${esc(resolved.fullPath || rawUrl)}">${resolved.isDir ? '📁' : '📄'} ${safeLabelHtml}</span>`);
+      }
+      if (/^(javascript|vbscript|data):/i.test(rawUrl) || rawUrl.startsWith('//')) {
+        return stash(`<span>${safeLabelHtml}</span>`);
+      }
+      if (opts?.wsId && opts?.allowRelativeLinks && !rawUrl.startsWith('#')) {
+        const hashPos = rawUrl.indexOf('#');
+        const lineAnchor = hashPos >= 0 ? rawUrl.slice(hashPos) : '';
+        const normRel = normalizeRelativeWorkspacePath(rawUrl, opts.baseDir || '');
+        if (normRel) {
+          return stash(renderWorkspaceFileLinkButton(safeLabelHtml, opts.scope || 'workspace', normRel, opts, lineAnchor));
+        }
+      }
+      return `[${expandTokens(label)}](${escapedUrl})`;
+    });
+
+    out = out
       .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
       .replace(/(^|[^\*])\*([^\s*][^*]*?)\*/g, '$1<em>$2</em>');
-    out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) =>
-      `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`
-    );
-    out = out.replace(/\[([^\]]+)\]\((file:\/\/[^\s)]+)\)/g, (_, label, escapedUrl) => {
-      const rawUrl = escapedUrl.replace(/&amp;/g, '&');
-      const resolved = resolveWorkspaceFileLink(rawUrl, opts);
-      if (resolved.scope && resolved.relPath && !resolved.isDir) {
-        const tip = `${resolved.relPath}${resolved.lineAnchor || ''}`;
-        return `<button type="button" data-action="wc-open-ws-file" data-scope="${esc(resolved.scope)}" data-path="${esc(resolved.relPath)}" title="${esc(tip)}" class="acp-file-link">📄 ${label}${resolved.lineAnchor ? `<span class="opacity-65 ml-0.5">${esc(resolved.lineAnchor)}</span>` : ''}</button>`;
-      }
-      return `<span class="acp-file-chip" title="${esc(resolved.fullPath || rawUrl)}">${resolved.isDir ? '📁' : '📄'} ${label}</span>`;
-    });
+    out = expandTokens(out);
     return out;
   };
   const renderCodeBlock = codeStr =>
@@ -12027,7 +13401,11 @@ function feRenderMarkdownSafe(mdText, opts = null) {
     else if (/^##\s+/.test(t)) html.push(`<h2>${inlineFmt(t.slice(3))}</h2>`);
     else if (/^#\s+/.test(t)) html.push(`<h1>${inlineFmt(t.slice(2))}</h1>`);
     else if (/^>\s+/.test(t)) html.push(`<blockquote>${inlineFmt(t.slice(2))}</blockquote>`);
-    else html.push(`<p>${inlineFmt(t)}</p>`);
+    else {
+      const renderedLine = inlineFmt(t);
+      if (/^<figure\b[\s\S]*<\/figure>$/.test(renderedLine)) html.push(renderedLine);
+      else html.push(`<p>${renderedLine}</p>`);
+    }
   });
   flushList();
   flushTable();
@@ -12319,8 +13697,40 @@ function feRenderStatusBanners(w, treeResp) {
 }
 
 async function openWorkspaceFilesView(wsId, opts = {}) {
+  if (
+    feState.open &&
+    feState.editing &&
+    feState.editDraft !== feState.editOriginal &&
+    !opts._confirmedDiscard &&
+    typeof feConfirmDiscardIfDirty === 'function'
+  ) {
+    feConfirmDiscardIfDirty(() => openWorkspaceFilesView(wsId, { ...opts, _confirmedDiscard: true }));
+    return;
+  }
   closeWsDetail();
   closeContextDrawer();
+  if (state.liveConsole?.open) {
+    clearConsolePendingAttachments();
+    clearConsoleDetailDelayTimer();
+    if (_consoleRenderTimerId) {
+      clearTimeout(_consoleRenderTimerId);
+      _consoleRenderTimerId = 0;
+    }
+    if (_consoleRenderRafId) {
+      cancelAnimationFrame(_consoleRenderRafId);
+      _consoleRenderRafId = 0;
+    }
+    state.liveConsole.open = false;
+    state.liveConsole.fullscreen = false;
+    disconnectConsoleSse();
+    document.getElementById('wc-main-card')?.classList.remove('wc-fullscreen');
+    document.getElementById('wc-exit-fullscreen-btn')?.classList.add('hidden');
+    document.getElementById('wc-fs-title')?.classList.add('hidden');
+  }
+  clearTimeout(feState._editHtmlDebounceTimer);
+  feState._editHtmlDebounceTimer = null;
+  clearTimeout(feState._editMdDebounceTimer);
+  feState._editMdDebounceTimer = null;
   feRevokeSvgUrl();
   feState.open = true;
   feState.wsId = wsId;
@@ -12466,9 +13876,11 @@ async function feLoadDirLevel(dirPath, { append = false, renderAfter = true } = 
 async function loadWorkspaceFilesTree({ preservePath = true, isAutoRefresh = false } = {}) {
   if (!feState.open || !feState.wsId) return;
   const seq = ++feState.treeSeq;
-  feState.treeLoading = true;
-  feState.treeError = null;
-  renderWorkspaceFilesView();
+  if (!isAutoRefresh) {
+    feState.treeLoading = true;
+    feState.treeError = null;
+    renderWorkspaceFilesView();
+  }
 
   try {
     if (!preservePath) {
@@ -12522,7 +13934,7 @@ async function loadWorkspaceFilesTree({ preservePath = true, isAutoRefresh = fal
 
     const selMeta = feState.entryMeta[feState.selectedPath];
     if (selMeta && !selMeta.is_dir && !feState.editing) {
-      await loadWorkspaceFilePreview(selMeta.path, { resetLargeMode: !preservePath });
+      await loadWorkspaceFilePreview(selMeta.path, { resetLargeMode: !preservePath, silent: isAutoRefresh });
     } else if (feState.selectedPath && !selMeta && feState.selectedPath !== 'tmp') {
       // Selected path might be inside a freshly created/edited nested dir: inspect preview unless it's a dir
       if (feState.dirCache[feState.selectedPath]) {
@@ -12530,7 +13942,7 @@ async function loadWorkspaceFilesTree({ preservePath = true, isAutoRefresh = fal
         feState.contentError = null;
         renderWorkspaceFilesView();
       } else {
-        await loadWorkspaceFilePreview(feState.selectedPath, { resetLargeMode: !preservePath });
+        await loadWorkspaceFilePreview(feState.selectedPath, { resetLargeMode: !preservePath, silent: isAutoRefresh });
       }
     } else {
       if (!feState.editing) {
@@ -12596,52 +14008,61 @@ async function feRunSearch({ renderAfter = true } = {}) {
   }
 }
 
-async function loadWorkspaceFilePreview(filePath, { resetLargeMode = false } = {}) {
+async function loadWorkspaceFilePreview(filePath, { resetLargeMode = false, silent = false } = {}) {
   if (!feState.open || !feState.wsId || !filePath) return;
   if (resetLargeMode) feState.largeMode = 'head';
   const seq = ++feState.contentSeq;
-  feState.contentLoading = true;
-  feState.contentError = null;
-  feState.contentData = null;
-  feState.editing = false;
-  feRevokeSvgUrl();
-  renderWorkspaceFilesView();
+  const keepExistingPreview = Boolean(silent && feState.contentData && !feState.contentError);
+  if (!keepExistingPreview) {
+    feState.contentLoading = true;
+    feState.contentError = null;
+    feState.contentData = null;
+    feState.editing = false;
+    feRevokeSvgUrl();
+    renderWorkspaceFilesView();
+  }
 
   try {
-    if (feDetectKind(filePath) === 'image') {
-      const { blob, contentType } = await api.fetchWorkspaceFileBlob(feState.wsId, filePath, {
-        scope: feState.scope,
-        source: feEffectiveRequestSource(),
-      });
-      if (seq !== feState.contentSeq || feState.selectedPath !== filePath || !feState.open) return;
-      feState.imgObjectUrl = URL.createObjectURL(blob);
-      feState.contentLoading = false;
-      feState.contentData = {
-        is_binary: false,
-        mime_type: contentType || 'image/*',
-        size_bytes: blob.size,
-      };
-      renderWorkspaceFilesView();
+    const fetched = await fetchRichPreviewData(feState.wsId, filePath, {
+      scope: feState.scope,
+      source: feEffectiveRequestSource(),
+      largeMode: feState.largeMode,
+      prevData: feState.contentData,
+      prevMediaSig: feState._lastMediaSig,
+      prevObjectUrl: feState.imgObjectUrl,
+      entryMeta: feState.entryMeta[filePath] || null,
+      silent: keepExistingPreview,
+    });
+    if (seq !== feState.contentSeq || feState.selectedPath !== filePath || !feState.open) {
+      revokeObjectUrlSafely(fetched?.imgObjectUrl);
+      revokeObjectUrlSafely(fetched?.svgObjectUrl);
       return;
     }
-
-    const data = await api.getWorkspaceFileContent(feState.wsId, filePath, {
-      scope: feState.scope,
-      mode: feState.largeMode,
-      source: feEffectiveRequestSource(),
-    });
-    if (seq !== feState.contentSeq || feState.selectedPath !== filePath || !feState.open) return;
-    feState.contentLoading = false;
-    feState.contentData = data;
-    if (data && !data.is_binary && data.mime_type === 'image/svg+xml' && typeof data.content === 'string') {
-      const blob = new Blob([data.content], { type: 'image/svg+xml' });
-      feState.svgObjectUrl = URL.createObjectURL(blob);
+    if (fetched.unchanged) {
+      if (keepExistingPreview) renderWorkspaceFilesView();
+      return;
     }
+    const oldSvg = feState.svgObjectUrl;
+    const oldImg = feState.imgObjectUrl;
+    feState.contentLoading = false;
+    feState.contentError = null;
+    feState.contentData = fetched.contentData;
+    feState.svgObjectUrl = fetched.svgObjectUrl;
+    feState.imgObjectUrl = fetched.imgObjectUrl;
+    feState.htmlFullText = fetched.htmlFullText;
+    feState.htmlFullTooLarge = Boolean(fetched.htmlFullTooLarge);
+    feState._lastMediaSig = fetched.mediaSig || '';
+    feState.mediaNaturalSize = null;
+    invalidateWsInlineImgCache(feState.wsId, feState.scope, filePath);
     renderWorkspaceFilesView();
+    if (oldSvg && oldSvg !== feState.svgObjectUrl) revokeObjectUrlSafely(oldSvg);
+    if (oldImg && oldImg !== feState.imgObjectUrl) revokeObjectUrlSafely(oldImg);
   } catch (err) {
     if (seq !== feState.contentSeq || feState.selectedPath !== filePath || !feState.open) return;
+    feRevokeSvgUrl();
     feState.contentLoading = false;
     feState.contentError = err.message;
+    feState.contentData = null;
     renderWorkspaceFilesView();
   }
 }
@@ -13108,6 +14529,7 @@ function renderWorkspaceFilesView() {
   document.getElementById('fe-breadcrumbs').innerHTML = crumbs;
 
   if (feState.selectedPath === 'tmp' && !isLive && !isDataScope) {
+    contentEl._feContentSig = '';
     contentEl.innerHTML =
       '<div class="p-8 rounded-2xl border border-slate-200 bg-slate-50 text-center space-y-2.5">' +
       '<div class="font-bold text-sm text-slate-900">tmp/ 目录在检查点快照模式下不可用</div>' +
@@ -13121,6 +14543,7 @@ function renderWorkspaceFilesView() {
   const isSelectedDir = !feState.selectedPath || Boolean(selMeta?.is_dir) || Boolean(feState.dirCache[feState.selectedPath]);
 
   if (isSelectedDir && !feState.editing) {
+    contentEl._feContentSig = '';
     const dirKey = feState.selectedPath || '';
     const dirCache = feState.dirCache[dirKey];
     let info = '';
@@ -13180,6 +14603,8 @@ function renderWorkspaceFilesView() {
   const hasText = Boolean(fData && !fData.is_binary && typeof fData.content === 'string');
   const editableFile =
     canEditWs && !feIsProtectedPath(feState.selectedPath) && fData && !fData.is_binary && !fData.truncated;
+  const previewKind = fData ? feDetectKind(feState.selectedPath, fData) : feDetectKind(feState.selectedPath);
+  const showQuickPrevBtn = Boolean(!feState.editing && fData && isRichPreviewableKind(previewKind));
 
   const metaCard =
     '<div class="p-3 rounded-xl border border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">' +
@@ -13188,6 +14613,9 @@ function renderWorkspaceFilesView() {
     `<div class="text-[11px] text-slate-500 mt-1">大小：<span class="badge-mono">${formatBytes(fSize)}</span> · 修改时间：<span class="badge-mono">${esc(fMtime)}</span>${fData?.mime_type ? ` · 类型：<span class="badge-mono">${esc(fData.mime_type)}</span>` : ''} · ${isDataScope || !editableFile ? '只读' : '可在线编辑'}</div>` +
     '</div>' +
     '<div class="flex flex-wrap gap-1.5">' +
+    (showQuickPrevBtn
+      ? '<button type="button" id="fe-open-quick-preview-btn" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50 font-semibold">大窗预览</button>'
+      : '') +
     (editableFile && !feState.editing
       ? '<button type="button" id="fe-start-edit-btn" class="px-3 py-1 rounded-lg bg-emerald-600 text-white font-semibold hover:bg-emerald-700">编辑文件</button>'
       : '') +
@@ -13198,16 +14626,29 @@ function renderWorkspaceFilesView() {
     `<button type="button" data-fe-download="${esc(feState.selectedPath)}" class="px-3 py-1 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">下载原文件</button>` +
     '</div></div>';
 
+  const mdRenderOpts = {
+    wsId: feState.wsId,
+    scope: feState.scope,
+    baseDir: feParentDir(feState.selectedPath),
+    workDir: w?.work_dir || feState.wsId,
+    activeDataDir: w?.active_data_dir || '',
+    source: feEffectiveRequestSource(),
+    allowRelativeLinks: true,
+  };
+
   if (feState.editing && feState.editPath === feState.selectedPath) {
+    contentEl._feContentSig = '';
     const isMd = /\.(md|markdown)$/i.test(feState.editPath);
+    const isHtml = /\.(html|htm)$/i.test(feState.editPath);
+    const supportsSplit = isMd || isHtml;
     const dirty = feState.editDraft !== feState.editOriginal;
     const editorToolbar =
       '<div class="p-2.5 rounded-xl border border-indigo-200 bg-indigo-50/70 flex flex-wrap items-center justify-between gap-2">' +
       '<div class="flex items-center gap-2">' +
       `<span id="fe-editor-dirty-badge" class="px-2 py-0.5 rounded-full text-[11px] font-semibold ${dirty ? 'bg-amber-100 text-amber-900 border border-amber-300' : 'bg-white text-slate-600 border border-slate-200'}">${dirty ? '● 未保存更改' : '已与控制面同步'}</span>` +
       '<span class="text-[11px] text-slate-600">快捷键 Ctrl+S 保存</span>' +
-      (isMd
-        ? `<button type="button" id="fe-toggle-md-split" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-white text-indigo-700 font-medium">${feState.editMdSplit ? '隐藏右侧实时预览' : '开启 Markdown 分栏预览'}</button>`
+      (supportsSplit
+        ? `<button type="button" id="fe-toggle-md-split" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-white text-indigo-700 font-medium">${feState.editMdSplit ? '隐藏右侧实时预览' : `开启 ${isHtml ? 'HTML' : 'Markdown'} 分栏预览`}</button>`
         : '') +
       '</div>' +
       '<div class="flex flex-wrap items-center gap-1.5">' +
@@ -13216,33 +14657,76 @@ function renderWorkspaceFilesView() {
       `<button type="button" id="fe-edit-save-btn" ${feState.editSaving ? 'disabled' : ''} class="px-3.5 py-1 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700 disabled:opacity-40">${feState.editSaving ? '提交中...' : '保存并同步 (Ctrl+S)'}</button>` +
       '</div></div>';
 
-    const editBody =
-      isMd && feState.editMdSplit
-        ? `<div class="fe-editor-split"><textarea id="fe-editor-textarea" class="fe-editor-ta">${esc(feState.editDraft)}</textarea><div id="fe-editor-md-live" class="fe-md-view p-4 rounded-xl border border-slate-200 bg-white max-h-[540px] overflow-auto">${feRenderMarkdownSafe(feState.editDraft)}</div></div>`
-        : `<textarea id="fe-editor-textarea" class="fe-editor-ta">${esc(feState.editDraft)}</textarea>`;
+    let editBody = `<textarea id="fe-editor-textarea" class="fe-editor-ta">${esc(feState.editDraft)}</textarea>`;
+    if (isMd && feState.editMdSplit) {
+      editBody = `<div class="fe-editor-split"><textarea id="fe-editor-textarea" class="fe-editor-ta">${esc(feState.editDraft)}</textarea><div id="fe-editor-md-live" class="fe-md-view p-4 rounded-xl border border-slate-200 bg-white max-h-[540px] overflow-auto">${feRenderMarkdownSafe(feState.editDraft, mdRenderOpts)}</div></div>`;
+    } else if (isHtml && feState.editMdSplit) {
+      editBody = `<div class="fe-editor-split"><textarea id="fe-editor-textarea" class="fe-editor-ta">${esc(feState.editDraft)}</textarea><div class="rounded-xl border border-slate-200 bg-white overflow-hidden flex flex-col"><div class="px-3 py-1.5 border-b border-slate-200 bg-slate-50 text-[11px] text-slate-600 flex items-center justify-between gap-2"><span>HTML 沙箱实时预览</span><div class="flex items-center gap-2"><label class="inline-flex items-center gap-1 cursor-pointer select-none"><input type="checkbox" id="fe-editor-html-scripts-chk" ${feState.htmlAllowScripts ? 'checked' : ''} /> <span>沙箱脚本</span></label><span id="fe-editor-html-sandbox-badge" class="badge-mono text-[10px] text-slate-400">sandbox=&quot;${feState.htmlAllowScripts ? 'allow-scripts' : ''}&quot;</span></div></div><iframe id="fe-editor-html-live" class="fe-html-iframe flex-1 border-0 rounded-none shadow-none" sandbox="${feState.htmlAllowScripts ? 'allow-scripts' : ''}" referrerpolicy="no-referrer" title="HTML 实时编辑沙箱预览"></iframe></div></div>`;
+    }
 
     contentEl.innerHTML = metaCard + editorToolbar + editBody;
+    if (isMd && feState.editMdSplit) {
+      hydrateWorkspaceInlineImages(document.getElementById('fe-editor-md-live'));
+    } else if (isHtml && feState.editMdSplit) {
+      applySandboxedHtmlIframe(document.getElementById('fe-editor-html-live'), feState.editDraft, feState.htmlAllowScripts);
+    }
     return;
   }
 
   if (feState.contentLoading) {
+    contentEl._feContentSig = '';
     contentEl.innerHTML = `${metaCard}<div class="p-10 rounded-xl border border-slate-200 text-center text-slate-400">正在加载文件内容...</div>`;
     return;
   }
   if (feState.contentError) {
+    contentEl._feContentSig = '';
     contentEl.innerHTML = `${metaCard}<div class="p-6 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 space-y-2"><div class="font-bold">读取文件失败</div><div>${esc(feState.contentError)}</div><button type="button" id="fe-retry-content-btn" class="px-3 py-1 rounded-lg bg-rose-600 text-white font-semibold">重试</button></div>`;
     return;
   }
   if (!fData) {
+    contentEl._feContentSig = '';
     contentEl.innerHTML = metaCard;
     return;
   }
 
+  const contentSig = [
+    feState.wsId,
+    feState.scope,
+    feEffectiveRequestSource(),
+    feState.selectedPath,
+    feState._manualRefreshGen,
+    editableFile ? 1 : 0,
+    canEditWs ? 1 : 0,
+    fSize,
+    fMtime,
+    fData.sha256 || '',
+    fData.content ? fnv1a32Hex(fData.content) : '',
+    fData.mode || '',
+    fData.truncated ? 1 : 0,
+    feState.imgObjectUrl || '',
+    feState.svgObjectUrl || '',
+    feState.htmlFullTooLarge ? 'ERR' : (feState.htmlFullText != null ? fnv1a32Hex(feState.htmlFullText) : ''),
+    feState.mdViewMode,
+    feState.htmlViewMode,
+    feState.htmlViewport,
+    feState.htmlAllowScripts ? 1 : 0,
+    feState.svgViewMode,
+    feState.jsonViewMode,
+    feState.codeWrap ? 1 : 0,
+    feState.mediaDarkBg ? 1 : 0,
+    feState.mediaZoom,
+    feState.mediaFitMode ? 1 : 0,
+  ].join('|');
+  if (contentEl._feContentSig === contentSig) {
+    return;
+  }
+  contentEl._feContentSig = contentSig;
+
   let bodyHtml = '';
-  const kind = feDetectKind(feState.selectedPath, fData);
+  const kind = previewKind;
   const truncBanner = fData.truncated
     ? '<div class="px-3.5 py-2.5 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 flex flex-wrap items-center justify-between gap-2">' +
-      `<span>文件体积 <b class="badge-mono">${formatBytes(fData.size_bytes)}</b> 超过在线预览上限，当前仅截取<b>${fData.mode === 'tail' ? '尾部 64 KB' : '头部 256 KB'}</b>（返回 ${formatBytes(fData.preview_bytes)}）；完整内容请点击「下载原文件」。</span>` +
+      `<span>文件体积 <b class="badge-mono">${formatBytes(fData.size_bytes)}</b> 超过在线文本预览上限，当前仅截取<b>${fData.mode === 'tail' ? '尾部 64 KB' : '头部 256 KB'}</b>（返回 ${formatBytes(fData.preview_bytes)}）；完整内容请点击「下载原文件」。</span>` +
       '<div class="inline-flex p-0.5 rounded-lg bg-amber-100 gap-0.5">' +
       `<button type="button" data-fe-large="head" class="px-2.5 py-1 rounded font-semibold ${fData.mode !== 'tail' ? 'bg-white text-amber-900 shadow-sm' : 'text-amber-800'}">头部 256 KB</button>` +
       `<button type="button" data-fe-large="tail" class="px-2.5 py-1 rounded font-semibold ${fData.mode === 'tail' ? 'bg-white text-amber-900 shadow-sm' : 'text-amber-800'}">尾部 64 KB</button>` +
@@ -13258,34 +14742,49 @@ function renderWorkspaceFilesView() {
       `<button type="button" data-fe-download="${esc(feState.selectedPath)}" class="px-4 py-1.5 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700">下载原文件 (${formatBytes(fData.size_bytes)})</button>` +
       '</div>';
   } else if (kind === 'image' && feState.imgObjectUrl) {
-    bodyHtml =
-      '<div class="rounded-xl border border-slate-200 overflow-hidden">' +
-      '<div class="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-[11px]">' +
-      `<span>图片预览 (${formatBytes(fData.size_bytes)})</span>` +
-      '<div class="flex items-center gap-1.5">' +
-      `<button type="button" id="fe-media-bg-btn" class="px-2 py-0.5 rounded border border-slate-200 bg-white">${feState.mediaDarkBg ? '浅色背景' : '深色背景'}</button>` +
-      '<button type="button" data-fe-zoom="-20" class="px-2 py-0.5 rounded border border-slate-200 bg-white">－</button>' +
-      `<span class="badge-mono">${feState.mediaZoom}%</span>` +
-      '<button type="button" data-fe-zoom="20" class="px-2 py-0.5 rounded border border-slate-200 bg-white">＋</button>' +
-      '</div></div>' +
-      `<div class="fe-media-canvas${feState.mediaDarkBg ? ' dark-bg' : ''} p-6 min-h-[260px] flex items-center justify-center overflow-auto">` +
-      `<img src="${feState.imgObjectUrl}" alt="${esc(feState.selectedPath)}" style="transform:scale(${feState.mediaZoom / 100});transform-origin:center;transition:transform 150ms ease;max-width:100%;" />` +
-      '</div></div>';
-  } else if (kind === 'svg' && feState.svgObjectUrl) {
-    bodyHtml =
-      truncBanner +
-      '<div class="rounded-xl border border-slate-200 overflow-hidden">' +
-      '<div class="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-[11px]">' +
-      `<span>SVG 安全预览 (${formatBytes(fData.size_bytes)})</span>` +
-      '<div class="flex items-center gap-1.5">' +
-      `<button type="button" id="fe-media-bg-btn" class="px-2 py-0.5 rounded border border-slate-200 bg-white">${feState.mediaDarkBg ? '浅色背景' : '深色背景'}</button>` +
-      '<button type="button" data-fe-zoom="-20" class="px-2 py-0.5 rounded border border-slate-200 bg-white">－</button>' +
-      `<span class="badge-mono">${feState.mediaZoom}%</span>` +
-      '<button type="button" data-fe-zoom="20" class="px-2 py-0.5 rounded border border-slate-200 bg-white">＋</button>' +
-      '</div></div>' +
-      `<div class="fe-media-canvas${feState.mediaDarkBg ? ' dark-bg' : ''} p-6 min-h-[260px] flex items-center justify-center overflow-auto">` +
-      `<img src="${feState.svgObjectUrl}" alt="${esc(feState.selectedPath)}" style="transform:scale(${feState.mediaZoom / 100});transform-origin:center;transition:transform 150ms ease;max-width:100%;" />` +
-      '</div></div>';
+    bodyHtml = buildMediaPreviewHtml({
+      url: feState.imgObjectUrl,
+      alt: feState.selectedPath,
+      sizeBytes: fData.size_bytes,
+      isSvg: false,
+      naturalSize: feState.mediaNaturalSize,
+      darkBg: feState.mediaDarkBg,
+      zoom: feState.mediaZoom,
+      fitMode: feState.mediaFitMode,
+      prefix: 'fe',
+    });
+  } else if (kind === 'svg') {
+    bodyHtml = buildMediaPreviewHtml({
+      url: feState.svgObjectUrl,
+      alt: feState.selectedPath,
+      sizeBytes: fData.size_bytes,
+      isSvg: true,
+      naturalSize: feState.mediaNaturalSize,
+      darkBg: feState.mediaDarkBg,
+      zoom: feState.mediaZoom,
+      fitMode: feState.mediaFitMode,
+      viewMode: feState.svgViewMode,
+      rawContent: fData.content || '',
+      truncBanner,
+      truncated: Boolean(fData.truncated),
+      codeWrap: feState.codeWrap,
+      prefix: 'fe',
+    });
+  } else if (kind === 'html') {
+    bodyHtml = buildHtmlPreviewHtml({
+      rawContent: fData.content || '',
+      fullText: feState.htmlFullText,
+      tooLarge: feState.htmlFullTooLarge,
+      sizeBytes: fData.size_bytes,
+      viewMode: feState.htmlViewMode,
+      viewport: feState.htmlViewport,
+      allowScripts: feState.htmlAllowScripts,
+      truncBanner,
+      truncated: Boolean(fData.truncated),
+      codeWrap: feState.codeWrap,
+      prefix: 'fe',
+      frameId: 'fe-html-iframe',
+    });
   } else if (kind === 'markdown' && !fData.truncated) {
     const rawText = fData.content || '';
     bodyHtml =
@@ -13296,7 +14795,7 @@ function renderWorkspaceFilesView() {
       `</div><span class="text-[11px] text-slate-400">安全 HTML 转义渲染${editableFile ? ' · 可点击「编辑文件」' : '（只读）'}</span></div>`;
     bodyHtml +=
       feState.mdViewMode === 'rendered'
-        ? `<div class="fe-md-view p-5 rounded-xl border border-slate-200 bg-white">${feRenderMarkdownSafe(rawText)}</div>`
+        ? `<div class="fe-md-view p-5 rounded-xl border border-slate-200 bg-white">${feRenderMarkdownSafe(rawText, mdRenderOpts)}</div>`
         : `<div class="rounded-xl border border-slate-200 overflow-hidden"><div class="fe-code-lines max-h-[520px] overflow-auto py-2.5">${feRenderCodeLines(rawText, 'code', 'md')}</div></div>`;
   } else if (kind === 'json' && !fData.truncated) {
     const rawJson = fData.content || '';
@@ -13326,6 +14825,13 @@ function renderWorkspaceFilesView() {
   }
 
   contentEl.innerHTML = metaCard + bodyHtml;
+  if (kind === 'html' && feState.htmlViewMode === 'rendered' && !feState.htmlFullTooLarge && feState.htmlFullText !== null) {
+    applySandboxedHtmlIframe(document.getElementById('fe-html-iframe'), feState.htmlFullText, feState.htmlAllowScripts);
+  } else if (kind === 'markdown' && feState.mdViewMode === 'rendered') {
+    hydrateWorkspaceInlineImages(contentEl);
+  } else if (kind === 'image' || (kind === 'svg' && feState.svgViewMode === 'rendered')) {
+    bindMediaImageHandlers('fe', feState);
+  }
 }
 
 async function feSelectPath(path, openDir = true, _confirmedDiscard = false) {
@@ -13864,6 +15370,24 @@ document.addEventListener('click', async e => {
     renderWorkspaceFilesView();
     return;
   }
+  const htmlBtn = e.target.closest('[data-fe-html]');
+  if (htmlBtn) {
+    feState.htmlViewMode = htmlBtn.getAttribute('data-fe-html');
+    renderWorkspaceFilesView();
+    return;
+  }
+  const htmlVpBtn = e.target.closest('[data-fe-html-vp]');
+  if (htmlVpBtn) {
+    feState.htmlViewport = htmlVpBtn.getAttribute('data-fe-html-vp');
+    renderWorkspaceFilesView();
+    return;
+  }
+  const svgBtn = e.target.closest('[data-fe-svg]');
+  if (svgBtn) {
+    feState.svgViewMode = svgBtn.getAttribute('data-fe-svg');
+    renderWorkspaceFilesView();
+    return;
+  }
   const jsBtn = e.target.closest('[data-fe-json]');
   if (jsBtn) {
     feState.jsonViewMode = jsBtn.getAttribute('data-fe-json');
@@ -13876,15 +15400,40 @@ document.addEventListener('click', async e => {
     await loadWorkspaceFilePreview(feState.selectedPath, { resetLargeMode: false });
     return;
   }
+  const fitBtn = e.target.closest('[data-fe-zoom-fit]');
+  if (fitBtn) {
+    feState.mediaFitMode = true;
+    feState.mediaZoom = 100;
+    renderWorkspaceFilesView();
+    return;
+  }
+  const setZmBtn = e.target.closest('[data-fe-zoom-set]');
+  if (setZmBtn) {
+    feState.mediaFitMode = false;
+    feState.mediaZoom = Math.max(25, Math.min(400, Number(setZmBtn.getAttribute('data-fe-zoom-set')) || 100));
+    renderWorkspaceFilesView();
+    return;
+  }
   const zmBtn = e.target.closest('[data-fe-zoom]');
   if (zmBtn) {
-    feState.mediaZoom = Math.max(60, Math.min(180, feState.mediaZoom + Number(zmBtn.getAttribute('data-fe-zoom'))));
+    feState.mediaFitMode = false;
+    feState.mediaZoom = Math.max(25, Math.min(400, feState.mediaZoom + Number(zmBtn.getAttribute('data-fe-zoom'))));
     renderWorkspaceFilesView();
     return;
   }
   if (e.target.id === 'fe-media-bg-btn') {
     feState.mediaDarkBg = !feState.mediaDarkBg;
     renderWorkspaceFilesView();
+    return;
+  }
+  if (e.target.id === 'fe-open-quick-preview-btn') {
+    if (feState.wsId && feState.selectedPath) {
+      await openQuickFilePreview(feState.wsId, {
+        scope: feState.scope,
+        path: feState.selectedPath,
+        source: feEffectiveRequestSource(),
+      });
+    }
     return;
   }
   if (e.target.id === 'fe-inline-to-live') {
@@ -13898,6 +15447,8 @@ document.addEventListener('click', async e => {
     return;
   }
   if (e.target.id === 'fe-retry-content-btn') {
+    feState._manualRefreshGen++;
+    invalidateWsInlineImgCache(feState.wsId, feState.scope, feState.selectedPath);
     await loadWorkspaceFilePreview(feState.selectedPath, { resetLargeMode: false });
     return;
   }
@@ -13931,6 +15482,8 @@ document.addEventListener('click', async e => {
     return;
   }
   if (e.target.id === 'fe-refresh-btn') {
+    feState._manualRefreshGen++;
+    invalidateWsInlineImgCache(feState.wsId, feState.scope);
     await Promise.all([
       loadWorkspaceFilesTree({ preservePath: true }),
       loadWorkspaceGitStatus(feState.wsId, { refreshRemote: false, scope: 'all', silent: true }),
@@ -14013,7 +15566,33 @@ document.addEventListener('input', e => {
     }
     const livePreview = document.getElementById('fe-editor-md-live');
     if (livePreview) {
-      livePreview.innerHTML = feRenderMarkdownSafe(feState.editDraft);
+      clearTimeout(feState._editMdDebounceTimer);
+      feState._editMdDebounceTimer = setTimeout(() => {
+        const mdEl = document.getElementById('fe-editor-md-live');
+        if (mdEl && feState.editing) {
+          const w = feCurrentWorkspace();
+          mdEl.innerHTML = feRenderMarkdownSafe(feState.editDraft, {
+            wsId: feState.wsId,
+            scope: feState.scope,
+            baseDir: feParentDir(feState.editPath || feState.selectedPath),
+            workDir: w?.work_dir || feState.wsId,
+            activeDataDir: w?.active_data_dir || '',
+            source: feEffectiveRequestSource(),
+            allowRelativeLinks: true,
+          });
+          hydrateWorkspaceInlineImages(mdEl);
+        }
+      }, 120);
+    }
+    const liveHtmlFrame = document.getElementById('fe-editor-html-live');
+    if (liveHtmlFrame) {
+      clearTimeout(feState._editHtmlDebounceTimer);
+      feState._editHtmlDebounceTimer = setTimeout(() => {
+        const frameNow = document.getElementById('fe-editor-html-live');
+        if (frameNow && feState.editing) {
+          applySandboxedHtmlIframe(frameNow, feState.editDraft, feState.htmlAllowScripts);
+        }
+      }, 250);
     }
   }
 });
@@ -14035,7 +15614,7 @@ document.addEventListener('change', async e => {
         }
       }
     }
-    const binaryExtRe = /\.(png|jpe?g|gif|webp|bmp|ico|pdf|zip|gz|tar|7z|rar|exe|dll|so|dylib|bin|woff2?|ttf|otf|mp3|mp4|wav|mov)$/i;
+    const binaryExtRe = /\.(png|jpe?g|gif|webp|bmp|avif|ico|pdf|zip|gz|tar|7z|rar|exe|dll|so|dylib|bin|woff2?|ttf|otf|mp3|mp4|wav|mov)$/i;
     try {
       const upserts = [];
       let totalBatchBytes = 0;
@@ -14100,6 +15679,19 @@ document.addEventListener('change', async e => {
   } else if (e.target.id === 'fe-code-wrap-chk') {
     feState.codeWrap = e.target.checked;
     renderWorkspaceFilesView();
+  } else if (e.target.id === 'fe-html-scripts-chk') {
+    feState.htmlAllowScripts = Boolean(e.target.checked);
+    renderWorkspaceFilesView();
+  } else if (e.target.id === 'fe-editor-html-scripts-chk') {
+    feState.htmlAllowScripts = Boolean(e.target.checked);
+    const frameNow = document.getElementById('fe-editor-html-live');
+    if (frameNow && feState.editing) {
+      applySandboxedHtmlIframe(frameNow, feState.editDraft, feState.htmlAllowScripts);
+    }
+    const badgeEl = document.getElementById('fe-editor-html-sandbox-badge');
+    if (badgeEl) {
+      badgeEl.textContent = `sandbox="${feState.htmlAllowScripts ? 'allow-scripts' : ''}"`;
+    }
   }
 });
 
@@ -14145,6 +15737,7 @@ document.addEventListener('keydown', e => {
   }
   const modalOrder = [
     'draft-att-preview-modal',
+    'ws-file-preview-modal',
     'draft-reroute-modal',
     'draft-cleanup-modal',
     'draft-followup-modal',
@@ -14171,6 +15764,11 @@ document.addEventListener('keydown', e => {
   for (const id of modalOrder) {
     const el = document.getElementById(id);
     if (el && !el.classList.contains('hidden')) {
+      if (id === 'ws-file-preview-modal' && qfpState.fullscreen) {
+        qfpState.fullscreen = false;
+        renderQuickFilePreview();
+        return;
+      }
       closeModal(id);
       return;
     }
@@ -14423,18 +16021,26 @@ function syncCredInputType(el) {
 
 function populateCredentialPickers() {
   const httpCompatCreds = state.credentials.filter(c => c.kind !== 'SSH_KEY');
-  const opts = ['<option value="">凭据库...</option>'].concat(
-    httpCompatCreds.map(
-      c =>
-        `<option value="${esc(c.credential_id)}">${esc(c.name)} (${esc(c.kind)} · ${esc(c.masked_preview || '')})</option>`
-    )
-  );
-  const html = opts.join('');
+  const credSig = httpCompatCreds
+    .map(c => `${c.credential_id}:${c.name}:${c.kind}:${c.masked_preview || ''}`)
+    .join('|');
+  let optsHtml = null;
   ['cw-ext-cred-pick', 'cw-pds-cred-pick', 'pm-pds-cred-pick'].forEach(id => {
     const el = document.getElementById(id);
-    if (el) {
+    if (el && el.dataset.credSig !== credSig) {
+      if (optsHtml === null) {
+        optsHtml = ['<option value="">凭据库...</option>']
+          .concat(
+            httpCompatCreds.map(
+              c =>
+                `<option value="${esc(c.credential_id)}">${esc(c.name)} (${esc(c.kind)} · ${esc(c.masked_preview || '')})</option>`
+            )
+          )
+          .join('');
+      }
+      el.dataset.credSig = credSig;
       const prev = el.value;
-      el.innerHTML = html;
+      el.innerHTML = optsHtml;
       el.value = prev;
     }
   });
@@ -16424,6 +18030,531 @@ function openCreateWorkspacePrefill(draft) {
   openModal('create-workspace-modal');
 }
 
+if (typeof window !== 'undefined') {
+  window.feRenderMarkdownSafe = feRenderMarkdownSafe;
+}
+
+const qfpState = {
+  open: false,
+  wsId: null,
+  scope: 'workspace',
+  path: '',
+  requestedSource: 'auto',
+  largeMode: 'head',
+  mdViewMode: 'rendered',
+  htmlViewMode: 'rendered',
+  htmlViewport: 'auto',
+  htmlAllowScripts: false,
+  svgViewMode: 'rendered',
+  jsonViewMode: 'pretty',
+  codeWrap: false,
+  mediaDarkBg: false,
+  mediaZoom: 100,
+  mediaFitMode: true,
+  mediaNaturalSize: null,
+  fullscreen: false,
+  autoRefresh: false,
+  autoRefreshTimer: null,
+  loading: false,
+  error: null,
+  contentData: null,
+  imgObjectUrl: null,
+  svgObjectUrl: null,
+  htmlFullText: null,
+  htmlFullTooLarge: false,
+  _lastMediaSig: '',
+  _lastRenderSig: '',
+  _manualRefreshGen: 0,
+  seq: 0,
+};
+
+function syncQuickFilePreviewSub() {
+  const subEl = document.getElementById('qfp-sub');
+  if (!subEl) return;
+  const scopeLabel = qfpState.scope === 'data' ? '中间数据' : qfpState.scope === 'tmp' ? '临时目录' : '工作区';
+  const fData = qfpState.contentData;
+  const subParts = [qfpState.wsId || '--', scopeLabel];
+  if (fData) {
+    subParts.push(formatBytes(fData.size_bytes));
+    if (fData.mime_type) subParts.push(fData.mime_type);
+    if (fData.mtime) subParts.push(`修改: ${fData.mtime}`);
+  }
+  if (qfpState.mediaNaturalSize) {
+    subParts.push(`${qfpState.mediaNaturalSize.width}×${qfpState.mediaNaturalSize.height}`);
+  }
+  subEl.textContent = subParts.join(' · ');
+}
+
+function qfpSyncAutoRefreshTimer() {
+  if (qfpState.autoRefreshTimer) {
+    clearInterval(qfpState.autoRefreshTimer);
+    qfpState.autoRefreshTimer = null;
+  }
+  if (qfpState.open && qfpState.autoRefresh) {
+    qfpState.autoRefreshTimer = setInterval(() => {
+      if (qfpState.open && qfpState.autoRefresh && !document.hidden) {
+        loadQuickFilePreview({ silent: true });
+      }
+    }, 4000);
+  }
+}
+
+function qfpRevokeUrls() {
+  revokeObjectUrlSafely(qfpState.imgObjectUrl);
+  qfpState.imgObjectUrl = null;
+  revokeObjectUrlSafely(qfpState.svgObjectUrl);
+  qfpState.svgObjectUrl = null;
+}
+
+function closeQuickFilePreview() {
+  qfpState.open = false;
+  qfpState.fullscreen = false;
+  qfpState.seq++;
+  qfpSyncAutoRefreshTimer();
+  qfpRevokeUrls();
+  qfpState.contentData = null;
+  qfpState.htmlFullText = null;
+  qfpState.htmlFullTooLarge = false;
+  qfpState.mediaNaturalSize = null;
+  qfpState._lastMediaSig = '';
+  qfpState._lastRenderSig = '';
+  document.getElementById('ws-file-preview-modal')?.classList.remove('qfp-fullscreen-backdrop');
+  document.getElementById('qfp-dialog')?.classList.remove('qfp-fullscreen');
+  const bodyEl = document.getElementById('qfp-body');
+  if (bodyEl) bodyEl.innerHTML = '';
+}
+
+function qfpEffectiveSource() {
+  if (qfpState.scope === 'data' || qfpState.scope === 'tmp') return 'live';
+  return qfpState.requestedSource || 'auto';
+}
+
+function renderQuickFilePreview() {
+  if (!qfpState.open) return;
+  const modalEl = document.getElementById('ws-file-preview-modal');
+  const dialogEl = document.getElementById('qfp-dialog');
+  const badgeEl = document.getElementById('qfp-kind-badge');
+  const titleEl = document.getElementById('qfp-title');
+  const fsBtn = document.getElementById('qfp-fullscreen-btn');
+  const bodyEl = document.getElementById('qfp-body');
+  if (!bodyEl) return;
+
+  if (modalEl) modalEl.classList.toggle('qfp-fullscreen-backdrop', Boolean(qfpState.fullscreen));
+  if (dialogEl) dialogEl.classList.toggle('qfp-fullscreen', Boolean(qfpState.fullscreen));
+  if (fsBtn) fsBtn.textContent = qfpState.fullscreen ? '退出全屏' : '全屏';
+  if (titleEl) titleEl.textContent = qfpState.path || '--';
+
+  const kind = feDetectKind(qfpState.path, qfpState.contentData);
+  const badgeMeta =
+    kind === 'html'
+      ? ['HTML', 'bg-orange-50 text-orange-700 border-orange-200']
+      : kind === 'svg'
+        ? ['SVG', 'bg-violet-50 text-violet-700 border-violet-200']
+        : kind === 'image'
+          ? ['IMG', 'bg-violet-50 text-violet-700 border-violet-200']
+          : kind === 'markdown'
+            ? ['MD', 'bg-indigo-50 text-indigo-700 border-indigo-200']
+            : kind === 'json'
+              ? ['JSON', 'bg-cyan-50 text-cyan-700 border-cyan-200']
+              : ['FILE', 'bg-slate-100 text-slate-700 border-slate-200'];
+  if (badgeEl) {
+    badgeEl.textContent = badgeMeta[0];
+    badgeEl.className = `badge-mono text-[10px] font-bold px-1.5 py-0.5 rounded border ${badgeMeta[1]} shrink-0`;
+  }
+
+  const fData = qfpState.contentData;
+  syncQuickFilePreviewSub();
+
+  if (qfpState.loading && !fData) {
+    qfpState._lastRenderSig = '';
+    bodyEl.innerHTML = '<div class="h-full flex items-center justify-center text-slate-400">正在加载实时预览...</div>';
+    return;
+  }
+  if (qfpState.error) {
+    qfpState._lastRenderSig = '';
+    bodyEl.innerHTML = `<div class="p-6 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 space-y-2"><div class="font-bold">加载预览失败</div><div>${esc(qfpState.error)}</div><button type="button" id="qfp-retry-inline-btn" class="px-3 py-1 rounded-lg bg-rose-600 text-white font-semibold">重试</button></div>`;
+    return;
+  }
+  if (!fData) {
+    qfpState._lastRenderSig = '';
+    bodyEl.innerHTML = '';
+    return;
+  }
+
+  const renderSig = [
+    qfpState.wsId,
+    qfpState.scope,
+    qfpState.path,
+    qfpState._manualRefreshGen,
+    fData.size_bytes,
+    fData.mtime || '',
+    fData.sha256 || '',
+    fData.content ? fnv1a32Hex(fData.content) : '',
+    fData.mode || '',
+    fData.truncated ? 1 : 0,
+    qfpState.imgObjectUrl || '',
+    qfpState.svgObjectUrl || '',
+    qfpState.htmlFullTooLarge ? 'ERR' : (qfpState.htmlFullText != null ? fnv1a32Hex(qfpState.htmlFullText) : ''),
+    qfpState.mdViewMode,
+    qfpState.htmlViewMode,
+    qfpState.htmlViewport,
+    qfpState.htmlAllowScripts ? 1 : 0,
+    qfpState.svgViewMode,
+    qfpState.jsonViewMode,
+    qfpState.codeWrap ? 1 : 0,
+    qfpState.mediaDarkBg ? 1 : 0,
+    qfpState.mediaZoom,
+    qfpState.mediaFitMode ? 1 : 0,
+  ].join('|');
+  if (qfpState._lastRenderSig === renderSig) {
+    return;
+  }
+  qfpState._lastRenderSig = renderSig;
+
+  const truncBanner = fData.truncated
+    ? '<div class="px-3.5 py-2.5 mb-2 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 flex flex-wrap items-center justify-between gap-2">' +
+      `<span>文件体积 <b class="badge-mono">${formatBytes(fData.size_bytes)}</b> 超过在线文本预览上限，当前仅截取<b>${fData.mode === 'tail' ? '尾部 64 KB' : '头部 256 KB'}</b>；完整内容请点击「下载原文件」。</span>` +
+      '<div class="inline-flex p-0.5 rounded-lg bg-amber-100 gap-0.5">' +
+      `<button type="button" data-qfp-large="head" class="px-2.5 py-1 rounded font-semibold ${fData.mode !== 'tail' ? 'bg-white text-amber-900 shadow-sm' : 'text-amber-800'}">头部 256 KB</button>` +
+      `<button type="button" data-qfp-large="tail" class="px-2.5 py-1 rounded font-semibold ${fData.mode === 'tail' ? 'bg-white text-amber-900 shadow-sm' : 'text-amber-800'}">尾部 64 KB</button>` +
+      '</div></div>'
+    : '';
+
+  const ws = state.allWorkspaces.find(w => w.workspace_id === qfpState.wsId) || state.workspaces.find(w => w.workspace_id === qfpState.wsId);
+  const mdOpts = {
+    wsId: qfpState.wsId,
+    scope: qfpState.scope,
+    baseDir: feParentDir(qfpState.path),
+    workDir: ws?.work_dir || qfpState.wsId,
+    activeDataDir: ws?.active_data_dir || '',
+    source: qfpEffectiveSource(),
+    allowRelativeLinks: true,
+  };
+
+  let html = '';
+  if (kind === 'binary') {
+    html =
+      '<div class="p-8 rounded-2xl border border-slate-200 bg-slate-50 text-center space-y-2">' +
+      '<div class="font-bold text-sm text-slate-900">二进制或非文本文件不支持在线预览</div>' +
+      `<div class="text-slate-600">类型：<code class="badge-mono">${esc(fData.mime_type)}</code> · 大小：<code class="badge-mono">${formatBytes(fData.size_bytes)}</code></div>` +
+      '</div>';
+  } else if (kind === 'image' && qfpState.imgObjectUrl) {
+    html = buildMediaPreviewHtml({
+      url: qfpState.imgObjectUrl,
+      alt: qfpState.path,
+      sizeBytes: fData.size_bytes,
+      isSvg: false,
+      naturalSize: qfpState.mediaNaturalSize,
+      darkBg: qfpState.mediaDarkBg,
+      zoom: qfpState.mediaZoom,
+      fitMode: qfpState.mediaFitMode,
+      prefix: 'qfp',
+    });
+  } else if (kind === 'svg') {
+    html = buildMediaPreviewHtml({
+      url: qfpState.svgObjectUrl,
+      alt: qfpState.path,
+      sizeBytes: fData.size_bytes,
+      isSvg: true,
+      naturalSize: qfpState.mediaNaturalSize,
+      darkBg: qfpState.mediaDarkBg,
+      zoom: qfpState.mediaZoom,
+      fitMode: qfpState.mediaFitMode,
+      viewMode: qfpState.svgViewMode,
+      rawContent: fData.content || '',
+      truncBanner,
+      truncated: Boolean(fData.truncated),
+      codeWrap: qfpState.codeWrap,
+      prefix: 'qfp',
+    });
+  } else if (kind === 'html') {
+    html = buildHtmlPreviewHtml({
+      rawContent: fData.content || '',
+      fullText: qfpState.htmlFullText,
+      tooLarge: qfpState.htmlFullTooLarge,
+      sizeBytes: fData.size_bytes,
+      viewMode: qfpState.htmlViewMode,
+      viewport: qfpState.htmlViewport,
+      allowScripts: qfpState.htmlAllowScripts,
+      truncBanner,
+      truncated: Boolean(fData.truncated),
+      codeWrap: qfpState.codeWrap,
+      prefix: 'qfp',
+      frameId: 'qfp-html-iframe',
+    });
+  } else if (kind === 'markdown' && !fData.truncated) {
+    const rawText = fData.content || '';
+    html =
+      '<div class="flex items-center justify-between gap-2 mb-2">' +
+      '<div class="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5">' +
+      `<button type="button" data-qfp-md="rendered" class="seg-pill${qfpState.mdViewMode === 'rendered' ? ' active' : ''} px-2.5 py-1 rounded-md font-semibold">渲染预览</button>` +
+      `<button type="button" data-qfp-md="raw" class="seg-pill${qfpState.mdViewMode === 'raw' ? ' active' : ''} px-2.5 py-1 rounded-md font-semibold">Markdown 源码</button>` +
+      '</div><span class="text-[11px] text-slate-400">安全 Markdown 实时渲染（点击图/链接可跳转或放大）</span></div>';
+    html +=
+      qfpState.mdViewMode === 'rendered'
+        ? `<div class="fe-md-view p-5 rounded-xl border border-slate-200 bg-white">${feRenderMarkdownSafe(rawText, mdOpts)}</div>`
+        : `<div class="rounded-xl border border-slate-200 overflow-hidden"><div class="fe-code-lines max-h-[64vh] overflow-auto py-2.5">${feRenderCodeLines(rawText, 'code', 'md')}</div></div>`;
+  } else if (kind === 'json' && !fData.truncated) {
+    const rawJson = fData.content || '';
+    let pretty = rawJson;
+    try {
+      pretty = JSON.stringify(JSON.parse(rawJson), null, 2);
+    } catch (_) {}
+    const txt = qfpState.jsonViewMode === 'pretty' ? pretty : rawJson.replace(/\s+/g, ' ');
+    html =
+      '<div class="rounded-xl border border-slate-200 overflow-hidden">' +
+      '<div class="px-3 py-1.5 bg-slate-800 text-slate-200 flex items-center justify-between text-[11px]">' +
+      '<div class="inline-flex p-0.5 rounded bg-slate-700 gap-0.5">' +
+      `<button type="button" data-qfp-json="pretty" class="px-2 py-0.5 rounded font-semibold ${qfpState.jsonViewMode === 'pretty' ? 'bg-white text-indigo-700' : 'text-slate-300'}">格式化高亮</button>` +
+      `<button type="button" data-qfp-json="raw" class="px-2 py-0.5 rounded font-semibold ${qfpState.jsonViewMode === 'raw' ? 'bg-white text-indigo-700' : 'text-slate-300'}">紧凑原始文本</button>` +
+      `</div><span>JSON · ${txt.split('\n').length} 行</span></div>` +
+      `<div class="fe-code-lines max-h-[64vh] overflow-auto py-2.5">${feRenderCodeLines(txt, 'json', 'json')}</div></div>`;
+  } else {
+    const txt = fData.content || '';
+    const ext = qfpState.path.includes('.') ? qfpState.path.split('.').pop().toUpperCase() : 'TEXT';
+    html =
+      truncBanner +
+      '<div class="rounded-xl border border-slate-200 overflow-hidden">' +
+      '<div class="px-3 py-1.5 bg-slate-800 text-slate-200 flex items-center justify-between text-[11px]">' +
+      `<span>文本 / 源码视图 (${esc(ext)}) · ${txt.split('\n').length} 行</span>` +
+      `<label class="inline-flex items-center gap-1 cursor-pointer"><input type="checkbox" id="qfp-code-wrap-chk" ${qfpState.codeWrap ? 'checked' : ''} /> 自动换行</label>` +
+      `</div><div class="fe-code-lines${qfpState.codeWrap ? ' wrap' : ''} max-h-[64vh] overflow-auto py-2.5">${feRenderCodeLines(txt, kind, ext.toLowerCase())}</div></div>`;
+  }
+
+  bodyEl.innerHTML = html;
+  if (kind === 'html' && qfpState.htmlViewMode === 'rendered' && !qfpState.htmlFullTooLarge && qfpState.htmlFullText !== null) {
+    applySandboxedHtmlIframe(document.getElementById('qfp-html-iframe'), qfpState.htmlFullText, qfpState.htmlAllowScripts);
+  } else if (kind === 'markdown' && qfpState.mdViewMode === 'rendered') {
+    hydrateWorkspaceInlineImages(bodyEl);
+  } else if (kind === 'image' || (kind === 'svg' && qfpState.svgViewMode === 'rendered')) {
+    bindMediaImageHandlers('qfp', qfpState);
+  }
+}
+
+async function loadQuickFilePreview({ silent = false } = {}) {
+  if (!qfpState.open || !qfpState.wsId || !qfpState.path) return;
+  const seq = ++qfpState.seq;
+  const targetPath = qfpState.path;
+  const targetWsId = qfpState.wsId;
+  const keepExisting = Boolean(silent && qfpState.contentData && !qfpState.error);
+  if (!keepExisting) {
+    qfpState.loading = true;
+    qfpState.error = null;
+    qfpState.contentData = null;
+    qfpState.htmlFullText = null;
+    qfpState.htmlFullTooLarge = false;
+    qfpRevokeUrls();
+    renderQuickFilePreview();
+  }
+
+  try {
+    const entryMeta = feState.open && feState.wsId === targetWsId && feState.scope === qfpState.scope
+      ? feState.entryMeta[targetPath] || null
+      : null;
+    const fetched = await fetchRichPreviewData(targetWsId, targetPath, {
+      scope: qfpState.scope,
+      source: qfpEffectiveSource(),
+      largeMode: qfpState.largeMode,
+      prevData: qfpState.contentData,
+      prevMediaSig: qfpState._lastMediaSig,
+      prevObjectUrl: qfpState.imgObjectUrl,
+      entryMeta,
+      silent: keepExisting,
+    });
+    if (!qfpState.open || seq !== qfpState.seq || qfpState.path !== targetPath) {
+      revokeObjectUrlSafely(fetched?.imgObjectUrl);
+      revokeObjectUrlSafely(fetched?.svgObjectUrl);
+      return;
+    }
+    if (fetched.unchanged) return;
+    const oldImg = qfpState.imgObjectUrl;
+    const oldSvg = qfpState.svgObjectUrl;
+    qfpState.loading = false;
+    qfpState.error = null;
+    qfpState.contentData = fetched.contentData;
+    qfpState.imgObjectUrl = fetched.imgObjectUrl;
+    qfpState.svgObjectUrl = fetched.svgObjectUrl;
+    qfpState.htmlFullText = fetched.htmlFullText;
+    qfpState.htmlFullTooLarge = Boolean(fetched.htmlFullTooLarge);
+    qfpState._lastMediaSig = fetched.mediaSig || '';
+    qfpState.mediaNaturalSize = null;
+    invalidateWsInlineImgCache(targetWsId, qfpState.scope, targetPath);
+    renderQuickFilePreview();
+    if (oldImg && oldImg !== qfpState.imgObjectUrl) revokeObjectUrlSafely(oldImg);
+    if (oldSvg && oldSvg !== qfpState.svgObjectUrl) revokeObjectUrlSafely(oldSvg);
+  } catch (err) {
+    if (!qfpState.open || seq !== qfpState.seq || qfpState.path !== targetPath) return;
+    qfpRevokeUrls();
+    qfpState.loading = false;
+    qfpState.error = err.message || '加载失败';
+    qfpState.contentData = null;
+    qfpState.htmlFullText = null;
+    qfpState.htmlFullTooLarge = false;
+    qfpState._lastMediaSig = '';
+    qfpState._lastRenderSig = '';
+    renderQuickFilePreview();
+  }
+}
+
+async function openQuickFilePreview(wsId, { path, scope = 'workspace', source = 'auto' } = {}) {
+  const cleanPath = String(path || '').replace(/^\/+|\/+$/g, '');
+  if (!wsId || !cleanPath) return;
+  qfpRevokeUrls();
+  qfpState.open = true;
+  qfpState.wsId = wsId;
+  qfpState.scope = scope === 'data' ? 'data' : scope === 'tmp' ? 'tmp' : 'workspace';
+  qfpState.path = cleanPath;
+  qfpState.requestedSource = source || 'auto';
+  qfpState.largeMode = 'head';
+  qfpState.fullscreen = false;
+  qfpState.mdViewMode = 'rendered';
+  qfpState.htmlViewMode = 'rendered';
+  qfpState.htmlViewport = 'auto';
+  qfpState.htmlAllowScripts = false;
+  qfpState.svgViewMode = 'rendered';
+  qfpState.jsonViewMode = 'pretty';
+  qfpState.mediaZoom = 100;
+  qfpState.mediaFitMode = true;
+  qfpState.contentData = null;
+  qfpState.error = null;
+  qfpState.htmlFullText = null;
+  qfpState.htmlFullTooLarge = false;
+  qfpState.mediaNaturalSize = null;
+  qfpState._lastMediaSig = '';
+  qfpState._lastRenderSig = '';
+  const chk = document.getElementById('qfp-autorefresh-chk');
+  if (chk) chk.checked = Boolean(qfpState.autoRefresh);
+  qfpSyncAutoRefreshTimer();
+  openModal('ws-file-preview-modal');
+  await loadQuickFilePreview({ silent: false });
+}
+
+document.getElementById('md-preview-mode-rendered')?.addEventListener('click', () => {
+  state._mdPreviewMode = 'rendered';
+  renderMdPreviewModal();
+});
+document.getElementById('md-preview-mode-raw')?.addEventListener('click', () => {
+  state._mdPreviewMode = 'raw';
+  renderMdPreviewModal();
+});
+
+document.getElementById('qfp-autorefresh-chk')?.addEventListener('change', e => {
+  qfpState.autoRefresh = Boolean(e.target.checked);
+  qfpSyncAutoRefreshTimer();
+});
+document.getElementById('qfp-refresh-btn')?.addEventListener('click', () => {
+  qfpState._manualRefreshGen++;
+  invalidateWsInlineImgCache(qfpState.wsId, qfpState.scope, qfpState.path);
+  loadQuickFilePreview({ silent: false });
+});
+document.getElementById('qfp-fullscreen-btn')?.addEventListener('click', () => {
+  qfpState.fullscreen = !qfpState.fullscreen;
+  renderQuickFilePreview();
+});
+document.getElementById('qfp-open-explorer-btn')?.addEventListener('click', async () => {
+  const wsId = qfpState.wsId;
+  const scope = qfpState.scope;
+  const path = qfpState.path;
+  closeModal('ws-file-preview-modal');
+  if (state.liveConsole?.fullscreen) {
+    state.liveConsole.fullscreen = false;
+    syncWorkspaceConsoleHeaderMeta();
+  }
+  if (wsId && path) {
+    await openWorkspaceFilesView(wsId, { scope, path });
+  }
+});
+document.getElementById('qfp-download-btn')?.addEventListener('click', async () => {
+  if (!qfpState.wsId || !qfpState.path) return;
+  try {
+    const info = await api.downloadWorkspaceFile(qfpState.wsId, qfpState.path, {
+      scope: qfpState.scope,
+      source: qfpEffectiveSource(),
+    });
+    toast(`已下载原文件：${info.filename} (${formatBytes(info.sizeBytes)})`);
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+document.getElementById('qfp-body')?.addEventListener('click', async e => {
+  if (e.target.id === 'qfp-retry-inline-btn') {
+    qfpState._manualRefreshGen++;
+    invalidateWsInlineImgCache(qfpState.wsId, qfpState.scope, qfpState.path);
+    await loadQuickFilePreview({ silent: false });
+    return;
+  }
+  const mdBtn = e.target.closest('[data-qfp-md]');
+  if (mdBtn) {
+    qfpState.mdViewMode = mdBtn.getAttribute('data-qfp-md');
+    renderQuickFilePreview();
+    return;
+  }
+  const htmlBtn = e.target.closest('[data-qfp-html]');
+  if (htmlBtn) {
+    qfpState.htmlViewMode = htmlBtn.getAttribute('data-qfp-html');
+    renderQuickFilePreview();
+    return;
+  }
+  const vpBtn = e.target.closest('[data-qfp-html-vp]');
+  if (vpBtn) {
+    qfpState.htmlViewport = vpBtn.getAttribute('data-qfp-html-vp');
+    renderQuickFilePreview();
+    return;
+  }
+  const svgBtn = e.target.closest('[data-qfp-svg]');
+  if (svgBtn) {
+    qfpState.svgViewMode = svgBtn.getAttribute('data-qfp-svg');
+    renderQuickFilePreview();
+    return;
+  }
+  const jsBtn = e.target.closest('[data-qfp-json]');
+  if (jsBtn) {
+    qfpState.jsonViewMode = jsBtn.getAttribute('data-qfp-json');
+    renderQuickFilePreview();
+    return;
+  }
+  const lgBtn = e.target.closest('[data-qfp-large]');
+  if (lgBtn) {
+    qfpState.largeMode = lgBtn.getAttribute('data-qfp-large');
+    await loadQuickFilePreview({ silent: false });
+    return;
+  }
+  const fitBtn = e.target.closest('[data-qfp-zoom-fit]');
+  if (fitBtn) {
+    qfpState.mediaFitMode = true;
+    qfpState.mediaZoom = 100;
+    renderQuickFilePreview();
+    return;
+  }
+  const setZmBtn = e.target.closest('[data-qfp-zoom-set]');
+  if (setZmBtn) {
+    qfpState.mediaFitMode = false;
+    qfpState.mediaZoom = Math.max(25, Math.min(400, Number(setZmBtn.getAttribute('data-qfp-zoom-set')) || 100));
+    renderQuickFilePreview();
+    return;
+  }
+  const zmBtn = e.target.closest('[data-qfp-zoom]');
+  if (zmBtn) {
+    qfpState.mediaFitMode = false;
+    qfpState.mediaZoom = Math.max(25, Math.min(400, qfpState.mediaZoom + Number(zmBtn.getAttribute('data-qfp-zoom'))));
+    renderQuickFilePreview();
+    return;
+  }
+  if (e.target.id === 'qfp-media-bg-btn') {
+    qfpState.mediaDarkBg = !qfpState.mediaDarkBg;
+    renderQuickFilePreview();
+  }
+});
+document.getElementById('qfp-body')?.addEventListener('change', e => {
+  if (e.target.id === 'qfp-html-scripts-chk') {
+    qfpState.htmlAllowScripts = Boolean(e.target.checked);
+    renderQuickFilePreview();
+  } else if (e.target.id === 'qfp-code-wrap-chk') {
+    qfpState.codeWrap = Boolean(e.target.checked);
+    renderQuickFilePreview();
+  }
+});
+
 draftsMod = initDraftsModule({
   api,
   state,
@@ -16438,9 +18569,13 @@ draftsMod = initDraftsModule({
   openLiveConsole,
   openCreateWorkspacePrefill,
   stripPreviewMarkdown: stripConsolePreviewMarkdown,
+  renderMarkdownSafe: feRenderMarkdownSafe,
+  applySandboxedHtmlIframe,
 });
 
 [
+  'ws-file-preview-modal',
+  'md-preview-modal',
   'quick-capture-modal',
   'draft-merge-modal',
   'draft-dispatch-modal',

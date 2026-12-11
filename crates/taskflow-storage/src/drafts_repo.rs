@@ -1,4 +1,4 @@
-use crate::repo::{TaskFlowRepo, db_err, now_utc_str};
+use crate::repo::{TaskFlowRepo, db_err, now_utc_str, parse_utc};
 use chrono::Utc;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::de::DeserializeOwned;
@@ -5199,6 +5199,7 @@ struct UndispatchedDraftAuditRow {
     status: String,
     dispatch_history_json: String,
     reopen_count: i64,
+    created_at: String,
     updated_at: String,
 }
 
@@ -5266,7 +5267,7 @@ async fn scan_orphaned_draft_dispatches_conn(
 ) -> TaskFlowResult<(u64, Vec<OrphanedDraftDispatchCandidate>)> {
     let drafts: Vec<UndispatchedDraftAuditRow> = sqlx::query_as(
         r#"
-        SELECT draft_id, status, dispatch_history_json, reopen_count, updated_at
+        SELECT draft_id, status, dispatch_history_json, reopen_count, created_at, updated_at
         FROM draft_entries
         WHERE status IN ('CAPTURED', 'TRIAGED')
           AND (dispatched_item_id IS NULL OR TRIM(dispatched_item_id) = '')
@@ -5281,6 +5282,23 @@ async fn scan_orphaned_draft_dispatches_conn(
     if drafts.is_empty() {
         return Ok((0, Vec::new()));
     }
+    let min_created_at = drafts
+        .iter()
+        .filter_map(|d| parse_utc(&d.created_at))
+        .min()
+        .map(|dt| {
+            (dt - chrono::Duration::minutes(5))
+                .format("%Y-%m-%dT%H:%M:%SZ")
+                .to_string()
+        })
+        .unwrap_or_else(|| {
+            drafts
+                .iter()
+                .map(|d| d.created_at.as_str())
+                .min()
+                .unwrap_or("")
+                .replace(' ', "T")
+        });
 
     let items: Vec<CandidateOrphanItemRow> = sqlx::query_as(
         r#"
@@ -5290,6 +5308,7 @@ async fn scan_orphaned_draft_dispatches_conn(
         FROM task_items i
         JOIN work_tasks t ON t.task_id = i.task_id
         WHERE i.status != 'SKIPPED'
+          AND REPLACE(i.updated_at, ' ', 'T') >= ?
           AND NOT EXISTS (
               SELECT 1 FROM draft_entries d2
               WHERE d2.dispatched_item_id = i.item_id
@@ -5303,6 +5322,7 @@ async fn scan_orphaned_draft_dispatches_conn(
         ORDER BY i.updated_at DESC, i.item_id DESC
         "#,
     )
+    .bind(min_created_at)
     .fetch_all(&mut *conn)
     .await
     .map_err(db_err)?;
@@ -5659,4 +5679,131 @@ async fn plan_cleanup_candidates_conn(
         sample_entries,
         physical_paths_to_delete,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use taskflow_proto::{
+        CreateWorkspaceRequest, ExecutionDriverMode, GitRepoSource, InteractionTimeoutPolicy,
+        WorkspaceRetentionPolicy,
+    };
+
+    #[tokio::test]
+    async fn audit_orphaned_draft_dispatches_handles_space_separated_sqlite_timestamps() {
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        let (ws, _) = repo
+            .create_workspace(
+                CreateWorkspaceRequest {
+                    workspace_id: Some("WS-ORPHAN-TS".into()),
+                    name: "Orphan TS".into(),
+                    owner_group: "default".into(),
+                    common_goal: "test".into(),
+                    retention_policy: WorkspaceRetentionPolicy::default(),
+                    git_source: GitRepoSource::default(),
+                    default_input_timeout: InteractionTimeoutPolicy::default(),
+                    allow_auto_plan_mutation: false,
+                    priority: TaskPriority::P2,
+                    required_slots: 1,
+                    disk_quota_mb: 1024,
+                    affinity_tags: vec![],
+                    routing_keywords: vec![],
+                    assigned_node_id: None,
+                    work_dir: None,
+                    seed_files: vec![],
+                    process_data_store: None,
+                    resource_bindings: vec![],
+                    default_acp_model: None,
+                    default_acp_thought_level: None,
+                },
+                Some("work-orphan-ts"),
+            )
+            .await
+            .unwrap();
+
+        let d_space_orphan = repo
+            .create_draft(CreateDraftRecord {
+                draft_id: Some("DRF-ORPHAN-SPACE-TS".into()),
+                raw_content: "space timestamp orphan".into(),
+                source: DraftSource::WebQuick,
+                source_token_id: None,
+                external_ref: None,
+                title: Some("Space TS Orphan".into()),
+                domain: Some(DraftDomain::Work),
+                kind: Some(DraftKind::Todo),
+                tags: vec![],
+                priority: Some(TaskPriority::P2),
+                initial_locked_fields: None,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let wt_space = repo
+            .create_work_task(
+                &ws.workspace_id,
+                CreateWorkTaskRequest {
+                    task_id: None,
+                    seq_order: None,
+                    name: "Space TS Task".into(),
+                    goal_description: "test".into(),
+                    priority: TaskPriority::P2,
+                    task_params: json!({ "source_draft_id": d_space_orphan.draft_id }),
+                },
+            )
+            .await
+            .unwrap();
+        let it_space = repo
+            .create_task_item(
+                &ws.workspace_id,
+                &wt_space.task_id,
+                CreateTaskItemRequest {
+                    item_id: None,
+                    step_index: None,
+                    name: "Space TS Item".into(),
+                    depends_on: vec![],
+                    exec_type: "PROCESS".into(),
+                    driver_mode: ExecutionDriverMode::AcpAgent,
+                    driver_config: Some(json!({
+                        "agent_profile": "agy",
+                        "session_key": "draft-spacets",
+                        "session_mode": "SINGLE_TURN",
+                        "prompt": format!("【来自 L0 临时草案 {} 的正式分派】", d_space_orphan.draft_id),
+                    })),
+                    exec_command: String::new(),
+                    quiesce_hook_cmd: None,
+                    env_overrides: Default::default(),
+                    resumable: true,
+                    cross_platform: true,
+                },
+            )
+            .await
+            .unwrap();
+
+        let space_item_ts = d_space_orphan
+            .created_at
+            .replace('T', " ")
+            .trim_end_matches('Z')
+            .to_string();
+        sqlx::query("UPDATE task_items SET updated_at = ? WHERE item_id = ?")
+            .bind(&space_item_ts)
+            .bind(&it_space.item_id)
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+
+        let repaired = repo
+            .audit_and_reconcile_orphaned_draft_dispatches(true)
+            .await
+            .unwrap();
+        assert_eq!(repaired.anomalies_found, 1);
+        assert_eq!(repaired.anomalies_repaired, 1);
+        assert_eq!(
+            repo.get_draft(&d_space_orphan.draft_id)
+                .await
+                .unwrap()
+                .status,
+            DraftStatus::Dispatched
+        );
+    }
 }

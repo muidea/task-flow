@@ -299,7 +299,7 @@ struct AutoSchedulerHandler {
     idle_dispatch_cooldowns: HashMap<String, DateTime<Utc>>,
 }
 
-const IDLE_DISPATCH_RECOVERY_COOLDOWN_SECS: i64 = 15;
+const IDLE_DISPATCH_RECOVERY_COOLDOWN_SECS: i64 = 5;
 
 #[async_trait]
 impl SerialHandler for AutoSchedulerHandler {

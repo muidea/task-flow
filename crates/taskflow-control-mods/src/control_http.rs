@@ -1352,12 +1352,14 @@ async fn get_workspace(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let workspace = lease.get_workspace(&ws_id).await?;
-    let tasks = lease.list_work_tasks(&ws_id).await?;
-    let items = lease.list_workspace_items(&ws_id).await?;
-    let states = lease.list_workspace_states(&ws_id).await?;
-    let migrations = lease.list_workspace_migrations(&ws_id, 50).await?;
-    let dispatched_drafts_by_item = lease.list_dispatched_drafts_by_item(&ws_id).await?;
-    let linked_drafts = lease.list_workspace_linked_drafts(&ws_id).await?;
+    let (tasks, items, states, migrations, dispatched_drafts_by_item, linked_drafts) = tokio::try_join!(
+        lease.list_work_tasks(&ws_id),
+        lease.list_workspace_items(&ws_id),
+        lease.list_workspace_states(&ws_id),
+        lease.list_workspace_migrations(&ws_id, 50),
+        lease.list_dispatched_drafts_by_item(&ws_id),
+        lease.list_workspace_linked_drafts(&ws_id),
+    )?;
     Ok(Json(WorkspaceDetailResponse {
         workspace,
         tasks,
@@ -2005,7 +2007,7 @@ fn build_control_cache_data_git_status(ws: &Workspace, error: Option<String>) ->
     }
 }
 
-fn cross_check_builtin_workspace_git_status(
+async fn cross_check_builtin_workspace_git_status(
     s: &HttpState,
     ws: &Workspace,
     repo: &mut RepoGitStatus,
@@ -2044,11 +2046,12 @@ fn cross_check_builtin_workspace_git_status(
     }
 
     // Prefer exact commit ancestry check against local builtin_git bare repo.
-    let exact_behind = s
-        .git_handle
-        .acquire()
-        .ok()
-        .and_then(|gl| gl.count_commits_ahead(&ws.workspace_id, base_sha, ctrl_sha));
+    let exact_behind = if let Ok(gl) = s.git_handle.acquire() {
+        gl.count_commits_ahead_async(&ws.workspace_id, base_sha, ctrl_sha)
+            .await
+    } else {
+        None
+    };
 
     let behind = match exact_behind {
         // Control SHA is equal to or an ancestor of node's SHA (DB slightly lagging behind a fresh push).
@@ -2222,7 +2225,8 @@ async fn get_workspace_git_status(
                     if !q.scope.includes_workspace() {
                         live.workspace_repo = build_control_cache_workspace_git_status(&ws, None);
                     } else {
-                        cross_check_builtin_workspace_git_status(&s, &ws, &mut live.workspace_repo);
+                        cross_check_builtin_workspace_git_status(&s, &ws, &mut live.workspace_repo)
+                            .await;
                     }
                     if !q.scope.includes_data() {
                         live.data_repo = build_control_cache_data_git_status(&ws, None);
@@ -5814,6 +5818,11 @@ async fn get_workspace_session_history(
     let mut meta_bytes: Option<Vec<u8>> = None;
     let mut jsonl_bytes: Option<Vec<u8>> = None;
 
+    const MAX_HISTORY_EVENTS: usize = 2000;
+    const HISTORY_TAIL_BYTES: usize = 8 * 1024 * 1024;
+    const HISTORY_FALLBACK_TAIL_BYTES: usize = 32 * 1024 * 1024;
+    let mut tail_truncated = false;
+
     if can_live {
         if let Some(ref n) = node {
             let dl_path = format!("/agent/v1/workspaces/{}/files/download", ws.workspace_id);
@@ -5836,20 +5845,39 @@ async fn get_workspace_session_history(
                     }
                 }
             }
-            if let Ok(resp) =
-                agent_files_request_with(&s.int_http, &s.cluster_token, &n.node.endpoint, &dl_path)
-                    .query(&[
-                        ("path", jsonl_rel.clone()),
-                        ("work_dir", ws.work_dir.clone()),
-                    ])
-                    .send()
-                    .await
-            {
-                if resp.status().is_success() {
-                    if let Ok(b) = resp.bytes().await {
-                        jsonl_bytes = Some(b.to_vec());
-                        got_live = true;
+            for tail_limit in [HISTORY_TAIL_BYTES, HISTORY_FALLBACK_TAIL_BYTES] {
+                if let Ok(resp) = agent_files_request_with(
+                    &s.int_http,
+                    &s.cluster_token,
+                    &n.node.endpoint,
+                    &dl_path,
+                )
+                .query(&[
+                    ("path", jsonl_rel.clone()),
+                    ("work_dir", ws.work_dir.clone()),
+                    ("tail_bytes", tail_limit.to_string()),
+                ])
+                .send()
+                .await
+                {
+                    if resp.status().is_success() {
+                        let has_trunc_hdr =
+                            resp.headers().contains_key("x-taskflow-tail-truncated");
+                        if let Ok(b) = resp.bytes().await {
+                            tail_truncated = has_trunc_hdr || b.len() > tail_limit;
+                            let bytes_vec = b.to_vec();
+                            let found_complete_line = !tail_truncated || bytes_vec.contains(&b'\n');
+                            jsonl_bytes = Some(bytes_vec);
+                            got_live = true;
+                            if found_complete_line {
+                                break;
+                            }
+                        }
+                    } else {
+                        break;
                     }
+                } else {
+                    break;
                 }
             }
             if got_live {
@@ -5879,25 +5907,62 @@ async fn get_workspace_session_history(
         }
     }
 
-    const MAX_HISTORY_EVENTS: usize = 2000;
-    let meta = meta_bytes.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-    let mut events = Vec::new();
-    if let Some(raw) = jsonl_bytes {
-        let text = String::from_utf8_lossy(&raw);
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(rec) = serde_json::from_str::<SessionUpdateRecord>(trimmed) {
-                events.push(rec);
+    let (meta, events) = tokio::task::spawn_blocking(move || {
+        let meta = meta_bytes.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let mut events = Vec::new();
+        if let Some(raw) = jsonl_bytes {
+            let tail_cap = if source == WorkspaceFileSource::AgentLive {
+                HISTORY_FALLBACK_TAIL_BYTES
+            } else {
+                HISTORY_TAIL_BYTES
+            };
+            let parse_tail = |buf: &[u8],
+                              limit: usize,
+                              truncated_hdr: bool|
+             -> Vec<SessionUpdateRecord> {
+                let mut is_trunc = truncated_hdr;
+                let trimmed_raw = if buf.len() > limit {
+                    is_trunc = true;
+                    &buf[buf.len() - limit..]
+                } else {
+                    buf
+                };
+                let slice = if is_trunc {
+                    match trimmed_raw.iter().position(|&b| b == b'\n') {
+                        Some(pos) => &trimmed_raw[pos + 1..],
+                        None => &[][..],
+                    }
+                } else {
+                    trimmed_raw
+                };
+                let text = String::from_utf8_lossy(slice);
+                let mut parsed = Vec::new();
+                for line in text.rsplit('\n') {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(mut rec) = serde_json::from_str::<SessionUpdateRecord>(trimmed) {
+                        taskflow_proto::compact_session_update_payload(rec.kind, &mut rec.payload);
+                        parsed.push(rec);
+                        if parsed.len() >= MAX_HISTORY_EVENTS {
+                            break;
+                        }
+                    }
+                }
+                parsed.reverse();
+                parsed
+            };
+            events = parse_tail(&raw, tail_cap, tail_truncated);
+            if events.is_empty() && source != WorkspaceFileSource::AgentLive && raw.len() > tail_cap
+            {
+                events = parse_tail(&raw, raw.len(), false);
             }
         }
-    }
-    if events.len() > MAX_HISTORY_EVENTS {
-        let drop_cnt = events.len() - MAX_HISTORY_EVENTS;
-        events.drain(..drop_cnt);
-    }
+        (meta, events)
+    })
+    .await
+    .map_err(|e| TaskFlowError::Internal(format!("parse session history task error: {e}")))?;
 
     Ok(Json(WorkspaceSessionHistoryResponse {
         workspace_id: ws_id,

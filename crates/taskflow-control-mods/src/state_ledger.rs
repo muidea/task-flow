@@ -1077,7 +1077,7 @@ impl SerialHandler for StateLedgerHandler {
                     let req_item_error = msg.req.item_error.clone();
                     let _ = self.tasks.spawn(move |_cancel| async move {
                         if item_done || item_session_idle || deferred_pref.is_some() {
-                            const CONFLICT_BACKOFF_MS: [u64; 2] = [150, 400];
+                            const CONFLICT_BACKOFF_MS: [u64; 4] = [150, 350, 700, 1200];
                             let mut attempt = 0usize;
                             let res = loop {
                                 let attempt_res = dispatch_next_runnable_item_inner(

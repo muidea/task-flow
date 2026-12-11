@@ -1627,14 +1627,48 @@
 
   <!-- Markdown / Supplemental Doc Preview Modal -->
   <div id="md-preview-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-50">
-    <div class="bg-white rounded-2xl max-w-2xl w-full max-h-[85vh] flex flex-col overflow-hidden shadow-2xl text-xs">
-      <div class="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50">
-        <span id="md-preview-title" class="font-bold font-mono text-slate-800 truncate">--</span>
-        <button type="button" data-close-modal="md-preview-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50">关闭</button>
+    <div class="bg-white rounded-2xl max-w-3xl w-full max-h-[85vh] flex flex-col overflow-hidden shadow-2xl text-xs">
+      <div class="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50 shrink-0">
+        <span id="md-preview-title" class="font-bold font-mono text-slate-800 truncate min-w-0">--</span>
+        <div class="flex items-center gap-2 shrink-0">
+          <div class="inline-flex p-0.5 rounded-lg bg-slate-200/80 border border-slate-200 gap-0.5">
+            <button type="button" id="md-preview-mode-rendered" class="seg-pill active px-2.5 py-1 rounded-md font-semibold text-[11px]">渲染预览</button>
+            <button type="button" id="md-preview-mode-raw" class="seg-pill px-2.5 py-1 rounded-md font-semibold text-[11px] text-slate-600">源码</button>
+          </div>
+          <button type="button" data-close-modal="md-preview-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50">关闭</button>
+        </div>
       </div>
-      <div class="p-5 overflow-y-auto">
-        <pre id="md-preview-body" class="bg-slate-900 text-slate-100 p-4 rounded-xl font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words"></pre>
+      <div class="p-5 overflow-y-auto flex-1 min-h-0">
+        <div id="md-preview-rendered" class="fe-md-view p-5 rounded-xl border border-slate-200 bg-white"></div>
+        <pre id="md-preview-body" class="hidden bg-slate-900 text-slate-100 p-4 rounded-xl font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words"></pre>
       </div>
+    </div>
+  </div>
+
+  <!-- Unified Quick File Preview Modal (Markdown / Images / SVG / Sandboxed HTML) -->
+  <div id="ws-file-preview-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/60 p-3 sm:p-5 z-[56]">
+    <div id="qfp-dialog" class="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-5xl h-[88vh] flex flex-col overflow-hidden text-xs">
+      <div class="px-4 py-3 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div class="min-w-0 flex-1">
+          <div class="flex items-center gap-2 min-w-0">
+            <span id="qfp-kind-badge" class="badge-mono text-[10px] font-bold px-1.5 py-0.5 rounded border bg-slate-100 text-slate-700 border-slate-200 shrink-0">--</span>
+            <span id="qfp-title" class="font-bold font-mono text-slate-900 truncate">--</span>
+          </div>
+          <div id="qfp-sub" class="text-[11px] text-slate-500 mt-0.5 truncate badge-mono">--</div>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+          <label class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-white cursor-pointer select-none text-[11px] font-medium">
+            <input id="qfp-autorefresh-chk" type="checkbox" class="rounded border-slate-300" />
+            <span>自动刷新</span>
+          </label>
+          <button type="button" id="qfp-refresh-btn" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 font-medium text-[11px]">刷新</button>
+          <button type="button" id="qfp-open-explorer-btn" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-semibold text-[11px]">在文件浏览器中打开</button>
+          <button type="button" id="qfp-download-btn" class="px-2.5 py-1 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 font-semibold text-[11px]">下载原文件</button>
+          <button type="button" id="qfp-fullscreen-btn" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 font-medium text-[11px]">全屏</button>
+          <button type="button" data-close-modal="ws-file-preview-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 font-medium text-[11px]">关闭</button>
+        </div>
+      </div>
+      <div id="qfp-body" class="flex-1 min-h-0 overflow-auto p-4 bg-white"></div>
     </div>
   </div>
 

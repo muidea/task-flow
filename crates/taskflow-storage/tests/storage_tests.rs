@@ -10311,3 +10311,220 @@ async fn reconcile_restarted_agent_job_expires_stale_draining_and_applying_jobs_
         NodeAdminStatus::Online
     );
 }
+
+#[tokio::test]
+async fn recompute_rollup_skips_unchanged_completed_task_updates() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("node-rollup-1".into()),
+        name: "Rollup Node".into(),
+        endpoint: "http://127.0.0.1:9101".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec![],
+        max_slots: 4,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo {
+            os_family: "linux".into(),
+            ..Default::default()
+        }),
+    })
+    .await
+    .unwrap();
+
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-ROLLUP-SKIP".into()),
+                name: "Rollup Skip".into(),
+                owner_group: "core".into(),
+                common_goal: "Preserve unchanged completed task timestamps".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 1024,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let task_a = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: Some("TSK-ROLLUP-A".into()),
+                seq_order: Some(1),
+                name: "Task A".into(),
+                goal_description: "Completed first".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let item_a = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task_a.task_id,
+            CreateTaskItemRequest {
+                item_id: Some("ITM-ROLLUP-A1".into()),
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "Step A1".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::StructuredIpc,
+                driver_config: None,
+                exec_command: "true".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    let task_b = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: Some("TSK-ROLLUP-B".into()),
+                seq_order: Some(2),
+                name: "Task B".into(),
+                goal_description: "Completed later".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let item_b = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task_b.task_id,
+            CreateTaskItemRequest {
+                item_id: Some("ITM-ROLLUP-B1".into()),
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "Step B1".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::StructuredIpc,
+                driver_config: None,
+                exec_command: "true".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    let order = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-rollup-1".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "test".into(),
+                reason: "assign".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &order.order_id,
+            Some("node-rollup-1"),
+            WorkspaceStatus::Active,
+        )
+        .await
+        .unwrap();
+    let tok = ws.instance_token.clone().unwrap();
+
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: 1,
+            context_revision: 1,
+            instance_token: tok.clone(),
+            git_branch: "ws/WS-ROLLUP-SKIP/epoch-1".into(),
+            git_commit_sha: sha1_hex('a'),
+            context_digest_sha256: sha256_hex('b'),
+            trigger_task_id: Some(task_a.task_id.clone()),
+            trigger_item_id: Some(item_a.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("node-rollup-1".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            structured_outcome: Some(json!({})),
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            runtime_seq: 0,
+        },
+    )
+    .await
+    .unwrap();
+
+    let task_a_before = repo.get_work_task(&task_a.task_id).await.unwrap();
+    assert_eq!(task_a_before.status, TaskStatus::Completed);
+    assert_eq!(task_a_before.progress_pct, 100);
+    assert!(task_a_before.completed_at.is_some());
+
+    // Wait >1s so RFC3339 seconds tick over before Task B settles.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+    repo.commit_authoritative_state(
+        &ws.workspace_id,
+        CommitWorkspaceStateRequest {
+            epoch: 1,
+            context_revision: 2,
+            instance_token: tok,
+            git_branch: "ws/WS-ROLLUP-SKIP/epoch-1".into(),
+            git_commit_sha: sha1_hex('c'),
+            context_digest_sha256: sha256_hex('d'),
+            trigger_task_id: Some(task_b.task_id.clone()),
+            trigger_item_id: Some(item_b.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("node-rollup-1".into()),
+            commit_reason: CommitReason::TaskOutcome,
+            item_status: Some(TaskItemStatus::Completed),
+            item_progress_pct: Some(100),
+            structured_outcome: Some(json!({})),
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            runtime_seq: 0,
+        },
+    )
+    .await
+    .unwrap();
+
+    let task_a_after = repo.get_work_task(&task_a.task_id).await.unwrap();
+    let task_b_after = repo.get_work_task(&task_b.task_id).await.unwrap();
+    assert_eq!(task_b_after.status, TaskStatus::Completed);
+    assert_eq!(task_a_after.updated_at, task_a_before.updated_at);
+    assert_eq!(task_a_after.completed_at, task_a_before.completed_at);
+}

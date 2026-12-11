@@ -258,7 +258,7 @@ pub(crate) fn now_utc_str() -> String {
     Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
-fn parse_utc(ts: &str) -> Option<DateTime<Utc>> {
+pub(crate) fn parse_utc(ts: &str) -> Option<DateTime<Utc>> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(ts) {
         return Some(dt.with_timezone(&Utc));
     }
@@ -4453,11 +4453,34 @@ impl TaskFlowRepo {
         workspace_id: &str,
         allow_workspace_completed: bool,
     ) -> TaskFlowResult<()> {
-        let task_rows: Vec<WorkTaskRow> = sqlx::query_as(
+        #[derive(FromRow)]
+        struct RollupTaskRow {
+            task_id: String,
+            status: String,
+            progress_pct: i32,
+            completed_at: Option<String>,
+        }
+
+        #[derive(FromRow)]
+        struct RollupItemRow {
+            item_id: String,
+            task_id: String,
+            depends_on_json: String,
+            status: String,
+            progress_pct: i32,
+        }
+
+        struct RollupItem {
+            item_id: String,
+            task_id: String,
+            depends_on: Vec<String>,
+            status: TaskItemStatus,
+            progress_pct: u8,
+        }
+
+        let task_rows: Vec<RollupTaskRow> = sqlx::query_as(
             r#"
-            SELECT task_id, workspace_id, seq_order, name, goal_description,
-                   priority, status, progress_pct, task_params_json,
-                   created_at, updated_at, completed_at
+            SELECT task_id, status, progress_pct, completed_at
             FROM work_tasks
             WHERE workspace_id = ?
             ORDER BY seq_order ASC, task_id ASC
@@ -4468,12 +4491,9 @@ impl TaskFlowRepo {
         .await
         .map_err(db_err)?;
 
-        let item_rows: Vec<TaskItemRow> = sqlx::query_as(
+        let item_rows: Vec<RollupItemRow> = sqlx::query_as(
             r#"
-            SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
-                   name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
-                   env_overrides_json, resumable, cross_platform, status, progress_pct,
-                   structured_outcome_json, last_error, started_at, updated_at, completed_at
+            SELECT item_id, task_id, depends_on_json, status, progress_pct
             FROM task_items
             WHERE workspace_id = ?
             ORDER BY step_index ASC, item_id ASC
@@ -4484,10 +4504,21 @@ impl TaskFlowRepo {
         .await
         .map_err(db_err)?;
 
-        let mut items: Vec<TaskItem> = item_rows
-            .into_iter()
-            .map(TaskItemRow::into_model)
-            .collect::<TaskFlowResult<Vec<_>>>()?;
+        let mut items: Vec<RollupItem> = Vec::with_capacity(item_rows.len());
+        for r in item_rows {
+            let status = TaskItemStatus::parse(&r.status).ok_or_else(|| {
+                TaskFlowError::Internal(format!("bad task_item status {}", r.status))
+            })?;
+            let depends_on: Vec<String> =
+                serde_json::from_str(&r.depends_on_json).unwrap_or_default();
+            items.push(RollupItem {
+                item_id: r.item_id,
+                task_id: r.task_id,
+                depends_on,
+                status,
+                progress_pct: r.progress_pct.clamp(0, 100) as u8,
+            });
+        }
 
         let satisfied: HashSet<String> = items
             .iter()
@@ -4514,9 +4545,14 @@ impl TaskFlowRepo {
 
         let mut task_statuses = Vec::with_capacity(task_rows.len());
         for t_row in task_rows {
-            let task = t_row.into_model()?;
-            let t_items: Vec<&TaskItem> =
-                items.iter().filter(|i| i.task_id == task.task_id).collect();
+            let cur_status = TaskStatus::parse(&t_row.status).ok_or_else(|| {
+                TaskFlowError::Internal(format!("bad work_task status {}", t_row.status))
+            })?;
+            let cur_progress = t_row.progress_pct.clamp(0, 100) as u8;
+            let t_items: Vec<&RollupItem> = items
+                .iter()
+                .filter(|i| i.task_id == t_row.task_id)
+                .collect();
             let (new_status, progress_pct) = if t_items.is_empty() {
                 (TaskStatus::Pending, 0u8)
             } else {
@@ -4557,26 +4593,31 @@ impl TaskFlowRepo {
                 (st, avg_pct)
             };
 
-            let completed_at = if new_status == TaskStatus::Completed {
-                Some(now.clone())
-            } else {
-                None
-            };
-            sqlx::query(
-                r#"
-                UPDATE work_tasks
-                SET status = ?, progress_pct = ?, completed_at = COALESCE(?, completed_at), updated_at = ?
-                WHERE task_id = ?
-                "#,
-            )
-            .bind(new_status.as_str())
-            .bind(progress_pct as i32)
-            .bind(&completed_at)
-            .bind(&now)
-            .bind(&task.task_id)
-            .execute(&mut **tx)
-            .await
-            .map_err(db_err)?;
+            let needs_update = cur_status != new_status
+                || cur_progress != progress_pct
+                || (new_status == TaskStatus::Completed && t_row.completed_at.is_none());
+            if needs_update {
+                let completed_at = if new_status == TaskStatus::Completed {
+                    Some(now.clone())
+                } else {
+                    None
+                };
+                sqlx::query(
+                    r#"
+                    UPDATE work_tasks
+                    SET status = ?, progress_pct = ?, completed_at = COALESCE(?, completed_at), updated_at = ?
+                    WHERE task_id = ?
+                    "#,
+                )
+                .bind(new_status.as_str())
+                .bind(progress_pct as i32)
+                .bind(&completed_at)
+                .bind(&now)
+                .bind(&t_row.task_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(db_err)?;
+            }
 
             task_statuses.push(new_status);
         }

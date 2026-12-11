@@ -130,9 +130,17 @@ export function initDraftsModule(ctx) {
     openLiveConsole,
     openCreateWorkspacePrefill,
     stripPreviewMarkdown,
+    renderMarkdownSafe,
+    applySandboxedHtmlIframe: applySandboxedHtmlIframeFn,
   } = ctx;
   const cleanPreviewMd =
     typeof stripPreviewMarkdown === 'function' ? stripPreviewMarkdown : stripDraftPreviewMarkdown;
+  const safeMdRenderer =
+    typeof renderMarkdownSafe === 'function'
+      ? renderMarkdownSafe
+      : (typeof window !== 'undefined' && typeof window.feRenderMarkdownSafe === 'function'
+          ? window.feRenderMarkdownSafe
+          : null);
 
   const ds = {
     subTab: 'PENDING',
@@ -166,6 +174,7 @@ export function initDraftsModule(ctx) {
     detailTab: 'organized',
     dispatchDraft: null,
     dispatchTasks: [],
+    dispatchTasksCache: {},
     completeDraft: null,
     followupDraft: null,
     cleanupTab: 'manual',
@@ -191,6 +200,7 @@ export function initDraftsModule(ctx) {
     qcMentionState: null,
     previewUrls: [],
     wsFilterSig: '',
+    _lastInboxSig: '',
     searchTimer: null,
     triagePollTimer: null,
     staleMatchCount: 0,
@@ -200,6 +210,9 @@ export function initDraftsModule(ctx) {
     detailDirty: false,
     detailPendingUpdate: null,
     listReqSeq: 0,
+    attPreviewSeq: 0,
+    dispatchRenderSeq: 0,
+    attHtmlAllowScripts: false,
   };
 
   const QC_DRAFT_STORAGE_KEY = 'taskflow_qc_draft_text_v1';
@@ -295,7 +308,10 @@ export function initDraftsModule(ctx) {
 
   function cleanupModal(id) {
     if (id === 'draft-att-preview-modal') {
+      ds.attPreviewSeq++;
       revokePreviewUrl();
+      const bodyEl = document.getElementById('draft-att-prev-body');
+      if (bodyEl) bodyEl.innerHTML = '';
     } else if (id === 'draft-detail-drawer') {
       ds.activeDraft = null;
       ds.detailDirty = false;
@@ -392,7 +408,9 @@ export function initDraftsModule(ctx) {
       const query = onDraftsTab ? buildListQuery() : { limit: 1 };
       const [resp, cfg] = await Promise.all([
         api.listDrafts(query),
-        api.getDraftTriageSettings().catch(() => ds.triageSettings),
+        ds.triageSettings
+          ? Promise.resolve(ds.triageSettings)
+          : api.getDraftTriageSettings().catch(() => ds.triageSettings),
       ]);
       if (seq !== ds.listReqSeq) return;
       ds.counts = resp.counts || ds.counts;
@@ -602,6 +620,98 @@ export function initDraftsModule(ctx) {
     `;
   }
 
+  function computeInboxSig(wsList, c) {
+    const wsSig = wsList.map(w => `${w.workspace_id}:${w.name}:${w.status}`).join('|');
+    const cSig = [
+      c.pending || 0,
+      c.dispatched || 0,
+      c.dispatched_attention || 0,
+      c.dispatched_awaiting_review || 0,
+      c.completed || 0,
+      c.kept || 0,
+      c.merged || 0,
+      c.archived || 0,
+      c.all || 0,
+      c.with_attachments || 0,
+    ].join(',');
+    const selSig = Array.from(ds.selectedIds).sort().join(',');
+    const entriesSig = ds.entries
+      .map(d => {
+        const ex = d.execution || {};
+        const attSig = (d.attachments || [])
+          .map(a => `${a.attachment_id}:${a.handover_status || ''}`)
+          .join(',');
+        return [
+          d.draft_id,
+          d.status,
+          d.updated_at || '',
+          d.triage_status || '',
+          d.triage_error || '',
+          d.title || '',
+          (d.organized_summary || '').length,
+          (d.raw_content || '').length,
+          (d.tags || []).join(','),
+          d.domain || '',
+          d.kind || '',
+          d.priority || '',
+          d.source || '',
+          d.matched_workspace_id || '',
+          d.match_confidence ?? '',
+          d.match_reason || '',
+          d.match_stale ? 1 : 0,
+          (d.user_locked_fields || []).join(','),
+          d.reopen_count || 0,
+          d.followup_count || 0,
+          (d.action_items || []).length,
+          (d.action_items_done || []).map(b => (b ? '1' : '0')).join(''),
+          attSig,
+          d.dispatched_workspace_id || '',
+          d.dispatched_task_id || '',
+          d.dispatched_item_id || '',
+          d.dispatched_session_key || '',
+          d.dispatched_commit_sha || '',
+          d.dispatched_mode || '',
+          d.subsession_reclaim_status || '',
+          d.last_review_status || '',
+          d.last_review_note || '',
+          d.main_review_summary || '',
+          d.resolution_summary || '',
+          d.completed_by || '',
+          d.completed_at || '',
+          d.merged_into_draft_id || '',
+          ex.workspace_name || '',
+          ex.summary_state || '',
+          ex.item_status || '',
+          ex.item_progress_pct ?? '',
+          ex.task_progress_pct ?? '',
+          ex.session_key || '',
+          ex.subsession_reclaim_status || '',
+          ex.outcome_preview || '',
+          ex.last_error || '',
+          ex.main_review_summary || '',
+          ex.item_waiting_reason || '',
+          ex.pending_interaction?.interaction_id || '',
+        ].join(':');
+      })
+      .join('|');
+    return [
+      ds.subTab,
+      ds.domain,
+      ds.kind,
+      ds.workspace,
+      ds.execState,
+      ds.hasAttachments ? 1 : 0,
+      ds.search,
+      ds.staleMatchCount,
+      ds.exhausted ? 1 : 0,
+      ds.pageLimit,
+      cSig,
+      wsSig,
+      selSig,
+      entriesSig,
+    ].join('\x1f');
+  }
+
   function renderInbox() {
     const wsList = allWorkspaces();
     const wsFilter = document.getElementById('draft-filter-workspace');
@@ -618,6 +728,16 @@ export function initDraftsModule(ctx) {
       wsFilter.value = cur;
     }
 
+    const c = ds.counts || {};
+    const listElCheck = document.getElementById('draft-list');
+    if (listElCheck) {
+      const inboxSig = computeInboxSig(wsList, c);
+      if (ds._lastInboxSig === inboxSig) {
+        return;
+      }
+      ds._lastInboxSig = inboxSig;
+    }
+
     const attBtn = document.getElementById('draft-filter-att-btn');
     if (attBtn) {
       attBtn.setAttribute('aria-pressed', ds.hasAttachments ? 'true' : 'false');
@@ -626,7 +746,6 @@ export function initDraftsModule(ctx) {
         : 'px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium';
     }
 
-    const c = ds.counts || {};
     const kpi = document.getElementById('draft-kpi-grid');
     if (kpi) {
       const attn = Number(c.dispatched_attention || 0);
@@ -1666,9 +1785,10 @@ export function initDraftsModule(ctx) {
       } else {
         toast(`已保存 ${created.draft_id}，正在后台自动整理…`);
       }
-      await loadDraftsView();
       if (created.status === 'DISPATCHED' && typeof refreshData === 'function') {
-        await refreshData();
+        await Promise.all([loadDraftsView(), refreshData()]);
+      } else {
+        await loadDraftsView();
       }
     } catch (err) {
       setQcError(`保存失败：${err.message}（正文与附件已保留，可直接修改或点击重试）`);
@@ -1681,9 +1801,27 @@ export function initDraftsModule(ctx) {
   }
 
   // ---------- Attachment Authenticated Preview ----------
+  const MAX_DRAFT_HTML_PREVIEW_BYTES = 5 * 1024 * 1024;
+  const MAX_DRAFT_MD_PREVIEW_BYTES = 512 * 1024;
+
+  function renderSandboxedDraftHtml(iframeEl, htmlText, allowScripts) {
+    if (!iframeEl) return;
+    if (typeof applySandboxedHtmlIframeFn === 'function') {
+      applySandboxedHtmlIframeFn(iframeEl, htmlText, Boolean(allowScripts));
+      return;
+    }
+    const sandboxVal = allowScripts ? 'allow-scripts' : '';
+    const cspMeta = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'; object-src 'none'; img-src data: blob: https: http:; style-src 'unsafe-inline' data: https: http:; font-src data: https: http:; media-src data: blob:;${allowScripts ? " script-src 'unsafe-inline';" : ''}">`;
+    iframeEl.setAttribute('sandbox', sandboxVal);
+    iframeEl.setAttribute('referrerpolicy', 'no-referrer');
+    iframeEl.srcdoc = `${cspMeta}${String(htmlText ?? '')}`;
+  }
+
   async function openAttachmentPreview(draftId, attId) {
+    const reqSeq = ++ds.attPreviewSeq;
     try {
       const draft = ds.entries.find(x => x.draft_id === draftId) || (await api.getDraft(draftId));
+      if (reqSeq !== ds.attPreviewSeq) return;
       const att = (draft.attachments || []).find(a => a.attachment_id === attId);
       if (!att) {
         toast('未找到该附件记录', true);
@@ -1691,6 +1829,7 @@ export function initDraftsModule(ctx) {
       }
       revokePreviewUrl();
       const { blob, contentType } = await api.fetchDraftAttachmentBlob(draftId, attId, { inline: true });
+      if (reqSeq !== ds.attPreviewSeq) return;
       const dlBlob = new Blob([blob], { type: 'application/octet-stream' });
       const dlUrl = URL.createObjectURL(dlBlob);
       ds.previewUrls.push(dlUrl);
@@ -1700,20 +1839,85 @@ export function initDraftsModule(ctx) {
       const bodyEl = document.getElementById('draft-att-prev-body');
       if (!bodyEl) return;
 
-      const isSafeImg = /^image\/(png|jpeg|webp|gif)/i.test(contentType);
-      const isText = /^text\/|application\/json/i.test(contentType);
+      const fnameLower = String(att.original_filename || '').toLowerCase();
+      const isSvg = /^image\/svg\+xml/i.test(contentType) || fnameLower.endsWith('.svg');
+      const isSafeImg =
+        /^image\/(png|jpeg|webp|gif|bmp|avif|x-icon|vnd\.microsoft\.icon|svg\+xml)/i.test(contentType) ||
+        /\.(png|jpe?g|webp|gif|bmp|avif|ico|svg)$/.test(fnameLower);
+      const isHtml = !isSafeImg && (/^text\/html/i.test(contentType) || /\.html?$/.test(fnameLower));
+      const isMd = !isSafeImg && !isHtml && (/^text\/markdown/i.test(contentType) || /\.(md|markdown)$/.test(fnameLower));
+      const isText = /^text\/|application\/json|application\/xml/i.test(contentType) || isHtml || isMd;
       let inner = '';
+      let htmlSourceText = null;
+      let htmlRenderReady = false;
+      let mdRenderReady = false;
+      ds.attHtmlAllowScripts = false;
       if (isSafeImg) {
-        const imgUrl = URL.createObjectURL(blob);
+        const imgBlob = isSvg && blob.type !== 'image/svg+xml'
+          ? new Blob([blob], { type: 'image/svg+xml' })
+          : blob;
+        const imgUrl = URL.createObjectURL(imgBlob);
+        if (reqSeq !== ds.attPreviewSeq) {
+          URL.revokeObjectURL(imgUrl);
+          return;
+        }
         ds.previewUrls.push(imgUrl);
-        inner = `<img src="${imgUrl}" alt="${esc(att.original_filename)}" class="max-w-full rounded-xl border border-slate-200 mx-auto" />`;
+        inner = `<div class="fe-media-canvas p-4 rounded-xl border border-slate-200 flex items-center justify-center"><img src="${imgUrl}" alt="${esc(att.original_filename)}" class="max-w-full max-h-[55vh] rounded-lg object-contain mx-auto" /></div>`;
+      } else if (isHtml) {
+        if (blob.size > MAX_DRAFT_HTML_PREVIEW_BYTES) {
+          inner = `<div class="p-6 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 space-y-1"><div class="font-bold">HTML 附件体积较大 (${(blob.size / (1024 * 1024)).toFixed(2)} MB)，超过在线预览上限 (5 MB)</div><div class="text-[11px]">请点击上方「下载文件」后在本地打开查看。</div></div>`;
+        } else {
+          htmlSourceText = await blob.text();
+          if (reqSeq !== ds.attPreviewSeq) return;
+          htmlRenderReady = true;
+          inner = `
+            <div class="space-y-2">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5 text-[11px]">
+                  <button type="button" id="draft-att-mode-rendered" class="seg-pill active px-2.5 py-1 rounded-md font-semibold">渲染预览</button>
+                  <button type="button" id="draft-att-mode-raw" class="seg-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">HTML 源码</button>
+                </div>
+                <div class="flex items-center gap-2 text-[10px] text-slate-500">
+                  <label class="inline-flex items-center gap-1 cursor-pointer select-none text-slate-600"><input type="checkbox" id="draft-att-html-scripts-chk" /> <span>沙箱脚本</span></label>
+                  <span id="draft-att-html-sandbox-badge">纯静态无脚本 · 禁用网络/同源</span>
+                </div>
+              </div>
+              <div id="draft-att-render-box" class="fe-html-frame-wrap">
+                <iframe id="draft-att-html-iframe" class="w-full h-[55vh] border border-slate-200 rounded-lg bg-white" sandbox="" referrerpolicy="no-referrer" title="HTML 附件沙箱预览"></iframe>
+              </div>
+              <pre id="draft-att-raw-box" class="hidden bg-slate-900 text-slate-100 p-4 rounded-xl badge-mono text-[11px] whitespace-pre-wrap break-words max-h-[55vh] overflow-y-auto">${esc(htmlSourceText.slice(0, 128000))}</pre>
+            </div>
+          `;
+        }
+      } else if (isMd && safeMdRenderer) {
+        if (blob.size > MAX_DRAFT_MD_PREVIEW_BYTES) {
+          inner = `<div class="p-6 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 space-y-1"><div class="font-bold">Markdown 附件超过在线渲染上限 (512 KB)</div><div class="text-[11px]">请点击上方「下载文件」后查看完整文档。</div></div>`;
+        } else {
+          const mdText = await blob.text();
+          if (reqSeq !== ds.attPreviewSeq) return;
+          mdRenderReady = true;
+          inner = `
+            <div class="space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <div class="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 gap-0.5 text-[11px]">
+                  <button type="button" id="draft-att-mode-rendered" class="seg-pill active px-2.5 py-1 rounded-md font-semibold">渲染预览</button>
+                  <button type="button" id="draft-att-mode-raw" class="seg-pill px-2.5 py-1 rounded-md font-semibold text-slate-600">Markdown 源码</button>
+                </div>
+              </div>
+              <div id="draft-att-render-box" class="fe-md-view p-4 rounded-xl border border-slate-200 bg-white max-h-[55vh] overflow-y-auto">${safeMdRenderer(mdText)}</div>
+              <pre id="draft-att-raw-box" class="hidden bg-slate-900 text-slate-100 p-4 rounded-xl badge-mono text-[11px] whitespace-pre-wrap break-words max-h-[55vh] overflow-y-auto">${esc(mdText.slice(0, 128000))}</pre>
+            </div>
+          `;
+        }
       } else if (isText) {
-        const text = await blob.text();
-        inner = `<pre class="bg-slate-900 text-slate-100 p-4 rounded-xl badge-mono text-[11px] whitespace-pre-wrap break-words max-h-[55vh] overflow-y-auto">${esc(text.slice(0, 64000))}</pre>`;
+        const text = await blob.slice(0, 64 * 1024).text();
+        if (reqSeq !== ds.attPreviewSeq) return;
+        inner = `<pre class="bg-slate-900 text-slate-100 p-4 rounded-xl badge-mono text-[11px] whitespace-pre-wrap break-words max-h-[55vh] overflow-y-auto">${esc(text)}</pre>`;
       } else {
         inner = `<div class="p-4 rounded-xl bg-slate-50 border border-slate-200 text-slate-600">该文件类型不支持内联预览，请点击下方下载按钮查看。</div>`;
       }
 
+      if (reqSeq !== ds.attPreviewSeq) return;
       bodyEl.innerHTML = `
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex flex-wrap items-center gap-1.5">
@@ -1725,6 +1929,42 @@ export function initDraftsModule(ctx) {
         </div>
         ${inner}
       `;
+      if (htmlRenderReady && htmlSourceText != null) {
+        const iframeEl = document.getElementById('draft-att-html-iframe');
+        renderSandboxedDraftHtml(iframeEl, htmlSourceText, ds.attHtmlAllowScripts);
+        const chk = document.getElementById('draft-att-html-scripts-chk');
+        const badgeEl = document.getElementById('draft-att-html-sandbox-badge');
+        chk?.addEventListener('change', () => {
+          ds.attHtmlAllowScripts = Boolean(chk.checked);
+          renderSandboxedDraftHtml(
+            document.getElementById('draft-att-html-iframe'),
+            htmlSourceText,
+            ds.attHtmlAllowScripts
+          );
+          if (badgeEl) {
+            badgeEl.textContent = ds.attHtmlAllowScripts
+              ? 'allow-scripts · 禁用网络/同源访问'
+              : '纯静态无脚本 · 禁用网络/同源';
+          }
+        });
+      }
+      if (htmlRenderReady || mdRenderReady) {
+        const rBtn = document.getElementById('draft-att-mode-rendered');
+        const wBtn = document.getElementById('draft-att-mode-raw');
+        const rBox = document.getElementById('draft-att-render-box');
+        const wBox = document.getElementById('draft-att-raw-box');
+        const setMode = mode => {
+          const isRendered = mode !== 'raw';
+          rBtn?.classList.toggle('active', isRendered);
+          rBtn?.classList.toggle('text-slate-600', !isRendered);
+          wBtn?.classList.toggle('active', !isRendered);
+          wBtn?.classList.toggle('text-slate-600', isRendered);
+          rBox?.classList.toggle('hidden', !isRendered);
+          wBox?.classList.toggle('hidden', isRendered);
+        };
+        rBtn?.addEventListener('click', () => setMode('rendered'));
+        wBtn?.addEventListener('click', () => setMode('raw'));
+      }
       openModal('draft-att-preview-modal');
     } catch (err) {
       toast(`加载附件失败: ${err.message}`, true);
@@ -2676,6 +2916,7 @@ export function initDraftsModule(ctx) {
     try {
       const d = await api.getDraft(draftId);
       ds.dispatchDraft = d;
+      ds.dispatchTasksCache = {};
       const wsList = allWorkspaces();
       const prefs = readDispatchPrefs();
       const initialWsId =
@@ -2695,6 +2936,7 @@ export function initDraftsModule(ctx) {
   }
 
   async function renderDispatchModal(selectedWsId, selectedMode, handoverChecked) {
+    const reqSeq = ++ds.dispatchRenderSeq;
     const d = ds.dispatchDraft;
     if (!d) return;
     const wsList = allWorkspaces();
@@ -2703,11 +2945,18 @@ export function initDraftsModule(ctx) {
     const effectiveMode = !wsList.length ? 'NEW_WORKSPACE_PREFILL' : selectedMode;
     let tasks = [];
     if (ws && effectiveMode === 'WORK_TASK') {
-      try {
-        const det = await api.getWorkspaceDetail(ws.workspace_id);
-        tasks = det.tasks || [];
-      } catch (_) {}
+      if (Array.isArray(ds.dispatchTasksCache[ws.workspace_id])) {
+        tasks = ds.dispatchTasksCache[ws.workspace_id];
+      } else {
+        try {
+          const det = await api.getWorkspaceDetail(ws.workspace_id);
+          if (reqSeq !== ds.dispatchRenderSeq || ds.dispatchDraft?.draft_id !== d.draft_id) return;
+          tasks = det.tasks || [];
+          ds.dispatchTasksCache[ws.workspace_id] = tasks;
+        } catch (_) {}
+      }
     }
+    if (reqSeq !== ds.dispatchRenderSeq || ds.dispatchDraft?.draft_id !== d.draft_id) return;
     ds.dispatchTasks = tasks;
 
     const isPrefill = effectiveMode === 'NEW_WORKSPACE_PREFILL';
@@ -2846,7 +3095,11 @@ export function initDraftsModule(ctx) {
     }
 
     const btn = document.getElementById('draft-dispatch-confirm-btn');
-    if (btn) btn.disabled = true;
+    const prevBtnLabel = btn ? btn.textContent : '';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '分派中...';
+    }
     try {
       const resp = await api.dispatchDraft(d.draft_id, {
         workspace_id: wsId,
@@ -2868,10 +3121,13 @@ export function initDraftsModule(ctx) {
       } else {
         toast(`分派成功（${resp.node_sync_state}）${resp.handover_dir ? ` · 已交接至 ${resp.handover_dir}` : ''}`);
       }
-      await Promise.all([loadDraftsView(), refreshData()]);
       if (jumpConsole && wsId && typeof openLiveConsole === 'function') {
         const sk = resp.draft?.dispatched_session_key || undefined;
         await openLiveConsole(wsId, sk ? { channel: 'acp', sessionKey: sk } : {});
+        loadDraftsView().catch(() => {});
+        if (typeof refreshData === 'function') refreshData().catch(() => {});
+      } else {
+        await Promise.all([loadDraftsView(), refreshData()]);
       }
     } catch (err) {
       const fresh = await api.getDraft(d.draft_id).catch(() => null);
@@ -2885,7 +3141,10 @@ export function initDraftsModule(ctx) {
         toast(`正式分派失败: ${err.message}`, true);
       }
     } finally {
-      if (btn) btn.disabled = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = prevBtnLabel;
+      }
     }
   }
 

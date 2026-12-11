@@ -6,7 +6,7 @@ use axum::{
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use flate2::{
     Compression, Decompress, FlushDecompress, Status as FlateStatus,
-    read::{GzDecoder, ZlibDecoder},
+    read::{MultiGzDecoder, ZlibDecoder},
     write::ZlibEncoder,
 };
 use modorch::{prelude::*, *};
@@ -31,7 +31,7 @@ use taskflow_proto::{
     normalize_and_validate_seed_path, reject_reserved_dir_as_file_path, validate_seed_files_batch,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
+use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock};
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
@@ -179,9 +179,14 @@ impl Initiator for BuiltinGitInitiator {
     }
 }
 
+enum CommitFileEntry {
+    ExistingOid(String),
+    NewBytes(Vec<u8>),
+}
+
 struct ControlCommitBase {
     effective_parent: Option<String>,
-    files: BTreeMap<String, Vec<u8>>,
+    files: BTreeMap<String, CommitFileEntry>,
     modes: BTreeMap<String, &'static str>,
 }
 
@@ -268,11 +273,48 @@ pub enum WorkspaceFileOp {
     },
 }
 
+const MAX_OID_SHA256_CACHE_ENTRIES: usize = 8192;
+
+#[derive(Default)]
+struct BoundedSha256Cache {
+    map: HashMap<String, String>,
+    order: VecDeque<String>,
+    max_entries: usize,
+}
+
+impl BoundedSha256Cache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn get(&self, oid: &str) -> Option<&String> {
+        self.map.get(oid)
+    }
+
+    fn insert(&mut self, oid: String, sha: String) {
+        if self.map.contains_key(&oid) {
+            return;
+        }
+        while self.order.len() >= self.max_entries {
+            if let Some(evicted) = self.order.pop_front() {
+                self.map.remove(&evicted);
+            }
+        }
+        self.order.push_back(oid.clone());
+        self.map.insert(oid, sha);
+    }
+}
+
 pub struct BuiltinGitService {
     config: BuiltinGitConfig,
     repos_dir: PathBuf,
-    locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    locks: Mutex<HashMap<String, Arc<RwLock<()>>>>,
     tokens: RwLock<HashMap<String, ScopedGitToken>>,
+    oid_sha256_cache: Arc<std::sync::Mutex<BoundedSha256Cache>>,
     default_http_port: AtomicU16,
 }
 
@@ -287,6 +329,9 @@ impl BuiltinGitService {
             repos_dir,
             locks: Mutex::new(HashMap::new()),
             tokens: RwLock::new(HashMap::new()),
+            oid_sha256_cache: Arc::new(std::sync::Mutex::new(BoundedSha256Cache::new(
+                MAX_OID_SHA256_CACHE_ENTRIES,
+            ))),
             default_http_port: AtomicU16::new(8080),
         })
     }
@@ -329,11 +374,11 @@ impl BuiltinGitService {
         format!("{base}/git/{clean_ws}.git")
     }
 
-    async fn workspace_lock(&self, workspace_id: &str) -> Arc<Mutex<()>> {
+    async fn workspace_lock(&self, workspace_id: &str) -> Arc<RwLock<()>> {
         let mut map = self.locks.lock().await;
         Arc::clone(
             map.entry(workspace_id.to_string())
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
+                .or_insert_with(|| Arc::new(RwLock::new(()))),
         )
     }
 
@@ -353,26 +398,57 @@ impl BuiltinGitService {
     }
 
     pub async fn ensure_repo(&self, workspace_id: &str) -> TaskFlowResult<PathBuf> {
-        let clean = Self::validate_workspace_id(workspace_id)?;
-        let ws_lock = self.workspace_lock(clean).await;
-        let _guard = ws_lock.lock().await;
-        let repo = self.repo_path(clean)?;
-        Self::init_bare_repo_on_disk(&repo)?;
-        Ok(repo)
+        let clean = Self::validate_workspace_id(workspace_id)?.to_string();
+        let ws_lock = self.workspace_lock(&clean).await;
+        let _guard = ws_lock.write_owned().await;
+        let repo = self.repo_path(&clean)?;
+        let repo_ret = repo.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = _guard;
+            Self::init_bare_repo_on_disk(&repo)
+        })
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("ensure_repo task failed: {e}")))??;
+        Ok(repo_ret)
     }
 
     pub async fn delete_repo(&self, workspace_id: &str) -> TaskFlowResult<()> {
-        let clean = Self::validate_workspace_id(workspace_id)?;
-        self.revoke_workspace_tokens(clean).await;
-        let ws_lock = self.workspace_lock(clean).await;
-        let _guard = ws_lock.lock().await;
-        let repo = self.repo_path(clean)?;
-        if repo.exists() {
-            fs::remove_dir_all(&repo).map_err(|e| {
-                TaskFlowError::Internal(format!("remove bare repo {clean} failed: {e}"))
-            })?;
-        }
+        let clean = Self::validate_workspace_id(workspace_id)?.to_string();
+        self.revoke_workspace_tokens(&clean).await;
+        let ws_lock = self.workspace_lock(&clean).await;
+        let _guard = ws_lock.write_owned().await;
+        let repo = self.repo_path(&clean)?;
+        tokio::task::spawn_blocking(move || {
+            let _guard = _guard;
+            if repo.exists() {
+                fs::remove_dir_all(&repo).map_err(|e| {
+                    TaskFlowError::Internal(format!("remove bare repo {clean} failed: {e}"))
+                })?;
+            }
+            Ok::<_, TaskFlowError>(())
+        })
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("delete_repo task failed: {e}")))??;
         Ok(())
+    }
+
+    fn bare_repo_initialized(repo: &Path) -> bool {
+        repo.join("HEAD").is_file()
+            && repo.join("config").is_file()
+            && repo.join("objects").is_dir()
+            && repo.join("refs").join("heads").is_dir()
+            && repo.join("refs").join("tags").is_dir()
+    }
+
+    fn write_file_atomic_if_missing(dst: &Path, content: &[u8]) -> std::io::Result<()> {
+        if dst.exists() {
+            return Ok(());
+        }
+        let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+        let name = dst.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+        let tmp = parent.join(format!(".{name}.tmp-{}", Uuid::new_v4().simple()));
+        fs::write(&tmp, content)?;
+        atomic_rename_with_retry(&tmp, dst)
     }
 
     fn init_bare_repo_on_disk(repo: &Path) -> TaskFlowResult<()> {
@@ -383,19 +459,37 @@ impl BuiltinGitService {
         fs::create_dir_all(repo.join("refs").join("tags"))
             .map_err(|e| TaskFlowError::Internal(format!("create refs/tags dir: {e}")))?;
         let head = repo.join("HEAD");
-        if !head.exists() {
-            fs::write(&head, b"ref: refs/heads/main\n")
-                .map_err(|e| TaskFlowError::Internal(format!("write HEAD: {e}")))?;
-        }
+        Self::write_file_atomic_if_missing(&head, b"ref: refs/heads/main\n")
+            .map_err(|e| TaskFlowError::Internal(format!("write HEAD: {e}")))?;
         let config_path = repo.join("config");
-        if !config_path.exists() {
-            fs::write(
-                &config_path,
-                b"[core]\n\trepositoryformatversion = 0\n\tfilemode = false\n\tbare = true\n",
-            )
-            .map_err(|e| TaskFlowError::Internal(format!("write config: {e}")))?;
-        }
+        Self::write_file_atomic_if_missing(
+            &config_path,
+            b"[core]\n\trepositoryformatversion = 0\n\tfilemode = false\n\tbare = true\n",
+        )
+        .map_err(|e| TaskFlowError::Internal(format!("write config: {e}")))?;
         Ok(())
+    }
+
+    async fn acquire_initialized_read_guard(
+        &self,
+        clean_ws: &str,
+        repo: &Path,
+    ) -> TaskFlowResult<OwnedRwLockReadGuard<()>> {
+        let ws_lock = self.workspace_lock(clean_ws).await;
+        let guard = ws_lock.clone().read_owned().await;
+        if Self::bare_repo_initialized(repo) {
+            return Ok(guard);
+        }
+        drop(guard);
+        let write_guard = ws_lock.clone().write_owned().await;
+        let repo_for_init = repo.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let _wg = write_guard;
+            Self::init_bare_repo_on_disk(&repo_for_init)
+        })
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("init bare repo task failed: {e}")))??;
+        Ok(ws_lock.read_owned().await)
     }
 
     // -------------------------------------------------------------------------
@@ -501,29 +595,34 @@ impl BuiltinGitService {
         workspace_id: &str,
         current_epoch: i64,
     ) -> TaskFlowResult<usize> {
-        let clean_ws = Self::validate_workspace_id(workspace_id)?;
-        let ws_lock = self.workspace_lock(clean_ws).await;
-        let _guard = ws_lock.lock().await;
-        let repo = self.repo_path(clean_ws)?;
-        let epoch_dir = repo.join("refs").join("heads").join("ws").join(clean_ws);
-        if !epoch_dir.exists() {
-            return Ok(0);
-        }
+        let clean_ws = Self::validate_workspace_id(workspace_id)?.to_string();
+        let ws_lock = self.workspace_lock(&clean_ws).await;
+        let _guard = ws_lock.write_owned().await;
+        let repo = self.repo_path(&clean_ws)?;
         let keep = self.config.keep_recent_epochs as i64;
-        let mut removed = 0usize;
-        if let Ok(entries) = fs::read_dir(&epoch_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if let Some(num_str) = name.strip_prefix("epoch-") {
-                    if let Ok(ep) = num_str.parse::<i64>() {
-                        if ep + keep < current_epoch && fs::remove_file(entry.path()).is_ok() {
-                            removed += 1;
-                        }
+        tokio::task::spawn_blocking(move || {
+            let _guard = _guard;
+            let epoch_dir = repo.join("refs").join("heads").join("ws").join(&clean_ws);
+            if !epoch_dir.exists() {
+                return Ok(0);
+            }
+            let mut removed = 0usize;
+            if let Ok(entries) = fs::read_dir(&epoch_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if let Some(num_str) = name.strip_prefix("epoch-")
+                        && let Ok(ep) = num_str.parse::<i64>()
+                        && ep + keep < current_epoch
+                        && fs::remove_file(entry.path()).is_ok()
+                    {
+                        removed += 1;
                     }
                 }
             }
-        }
-        Ok(removed)
+            Ok(removed)
+        })
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("prune_old_epochs task failed: {e}")))?
     }
 
     // -------------------------------------------------------------------------
@@ -545,32 +644,37 @@ impl BuiltinGitService {
         if svc != "git-upload-pack" && svc != "git-receive-pack" {
             return plain_err(StatusCode::FORBIDDEN, "unsupported git service");
         }
+        let svc = svc.to_string();
 
         let clean_ws = match Self::validate_workspace_id(workspace_id) {
             Ok(c) => c.to_string(),
             Err(e) => return plain_err(StatusCode::BAD_REQUEST, &e.to_string()),
         };
 
-        let ws_lock = self.workspace_lock(&clean_ws).await;
-        let _guard = ws_lock.lock().await;
         let repo = match self.repo_path(&clean_ws) {
             Ok(r) => r,
             Err(e) => return plain_err(StatusCode::BAD_REQUEST, &e.to_string()),
         };
-        if let Err(e) = Self::init_bare_repo_on_disk(&repo) {
-            return plain_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-        }
-
-        let refs = match Self::collect_refs(&repo) {
-            Ok(r) => r,
+        let _guard = match self.acquire_initialized_read_guard(&clean_ws, &repo).await {
+            Ok(g) => g,
+            Err(e) => return plain_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        };
+        let res = tokio::task::spawn_blocking(move || {
+            let _guard = _guard;
+            let refs = Self::collect_refs(&repo).map_err(|e| e.to_string())?;
+            let (head_symref, head_oid) = Self::select_advertised_head(&repo, &refs);
+            Ok::<_, String>((refs, head_symref, head_oid))
+        })
+        .await;
+        let (refs, head_symref, head_oid) = match res {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => return plain_err(StatusCode::INTERNAL_SERVER_ERROR, &e),
             Err(e) => return plain_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         };
 
         let mut out = Vec::new();
         write_pkt_line(&mut out, format!("# service={svc}\n").as_bytes());
         out.extend_from_slice(b"0000");
-
-        let (head_symref, head_oid) = Self::select_advertised_head(&repo, &refs);
         let caps = if svc == "git-upload-pack" {
             // Advertise multi_ack/no-done so stateless-rpc `git upload-pack` completes
             // incremental `have` negotiation without interleaving raw `ACK` lines into
@@ -634,26 +738,20 @@ impl BuiltinGitService {
             Ok(c) => c.to_string(),
             Err(e) => return plain_err(StatusCode::BAD_REQUEST, &e.to_string()),
         };
-        let payload = match maybe_gunzip(headers, &body) {
+        let payload = match maybe_gunzip_async(headers, body, self.config.max_pack_size_bytes).await
+        {
             Ok(p) => p,
-            Err(e) => return plain_err(StatusCode::BAD_REQUEST, &e.to_string()),
+            Err((status, msg)) => return plain_err(status, &msg),
         };
-        if self.config.max_pack_size_bytes > 0 && payload.len() > self.config.max_pack_size_bytes {
-            return plain_err(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "pack payload exceeds max_pack_size_bytes",
-            );
-        }
 
-        let ws_lock = self.workspace_lock(&clean_ws).await;
-        let guard = ws_lock.lock_owned().await;
         let repo = match self.repo_path(&clean_ws) {
             Ok(r) => r,
             Err(e) => return plain_err(StatusCode::BAD_REQUEST, &e.to_string()),
         };
-        if let Err(e) = Self::init_bare_repo_on_disk(&repo) {
-            return plain_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-        }
+        let guard = match self.acquire_initialized_read_guard(&clean_ws, &repo).await {
+            Ok(g) => g,
+            Err(e) => return plain_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        };
 
         let (wants, haves, caps, saw_done) = match parse_upload_pack_request(&payload) {
             Ok(v) => v,
@@ -697,8 +795,8 @@ impl BuiltinGitService {
     async fn try_native_git_upload_pack_stream(
         repo: PathBuf,
         payload: Vec<u8>,
-        guard: OwnedMutexGuard<()>,
-    ) -> Result<Response, OwnedMutexGuard<()>> {
+        guard: OwnedRwLockReadGuard<()>,
+    ) -> Result<Response, OwnedRwLockReadGuard<()>> {
         let mut cmd = tokio::process::Command::new("git");
         cmd.arg("-c")
             .arg("safe.directory=*")
@@ -866,7 +964,7 @@ impl BuiltinGitService {
         wants: Vec<String>,
         haves: HashSet<String>,
         sideband_max_chunk: Option<usize>,
-        guard: OwnedMutexGuard<()>,
+        guard: OwnedRwLockReadGuard<()>,
     ) -> Response {
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
         tokio::task::spawn_blocking(move || {
@@ -939,19 +1037,15 @@ impl BuiltinGitService {
             Ok(c) => c.to_string(),
             Err(e) => return plain_err(StatusCode::BAD_REQUEST, &e.to_string()),
         };
-        let payload = match maybe_gunzip(headers, &body) {
+        let payload = match maybe_gunzip_async(headers, body, self.config.max_pack_size_bytes).await
+        {
             Ok(p) => p,
-            Err(e) => return plain_err(StatusCode::BAD_REQUEST, &e.to_string()),
+            Err((status, msg)) => return plain_err(status, &msg),
         };
-        if self.config.max_pack_size_bytes > 0 && payload.len() > self.config.max_pack_size_bytes {
-            return plain_err(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "pack payload exceeds max_pack_size_bytes",
-            );
-        }
 
+        let max_pack_bytes = self.config.max_pack_size_bytes;
         let ws_lock = self.workspace_lock(&clean_ws).await;
-        let guard = ws_lock.lock_owned().await;
+        let guard = ws_lock.write_owned().await;
         let repo = match self.repo_path(&clean_ws) {
             Ok(r) => r,
             Err(e) => return plain_err(StatusCode::BAD_REQUEST, &e.to_string()),
@@ -968,8 +1062,13 @@ impl BuiltinGitService {
                 Err(e) => return plain_err(StatusCode::BAD_REQUEST, &e.to_string()),
             };
 
+            let max_obj_bytes = if max_pack_bytes > 0 {
+                max_pack_bytes.max(64 * 1024 * 1024)
+            } else {
+                256 * 1024 * 1024
+            };
             let unpack_res = if pack_slice.starts_with(b"PACK") {
-                Self::unpack_packfile_into_repo(&repo, pack_slice)
+                Self::unpack_packfile_into_repo(&repo, pack_slice, max_obj_bytes)
             } else {
                 Ok(0)
             };
@@ -1054,18 +1153,24 @@ impl BuiltinGitService {
         workspace_id: &str,
         commit_oid: &str,
     ) -> TaskFlowResult<Vec<ContextFileEntry>> {
-        let clean_ws = Self::validate_workspace_id(workspace_id)?;
-        let ws_lock = self.workspace_lock(clean_ws).await;
-        let _guard = ws_lock.lock().await;
-        let repo = self.repo_path(clean_ws)?;
-        if !repo.exists() {
-            return Ok(Vec::new());
-        }
-        let tree_oid = Self::commit_tree_oid(&repo, commit_oid)?;
-        let mut files = Vec::new();
-        Self::walk_tree_entries(&repo, &tree_oid, "", &mut files)?;
-        files.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(files)
+        let clean_ws = Self::validate_workspace_id(workspace_id)?.to_string();
+        let ws_lock = self.workspace_lock(&clean_ws).await;
+        let _guard = ws_lock.read_owned().await;
+        let repo = self.repo_path(&clean_ws)?;
+        let commit_oid = commit_oid.to_string();
+        tokio::task::spawn_blocking(move || {
+            let _guard = _guard;
+            if !repo.exists() {
+                return Ok(Vec::new());
+            }
+            let tree_oid = Self::commit_tree_oid(&repo, &commit_oid)?;
+            let mut files = Vec::new();
+            Self::walk_tree_entries(&repo, &tree_oid, "", &mut files)?;
+            files.sort_by(|a, b| a.path.cmp(&b.path));
+            Ok(files)
+        })
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("list_files_at_commit task failed: {e}")))?
     }
 
     pub async fn list_dir_entries_at_commit(
@@ -1077,159 +1182,167 @@ impl BuiltinGitService {
         limit: usize,
         offset: usize,
     ) -> TaskFlowResult<(Vec<WorkspaceFileEntry>, usize, bool)> {
-        let clean_ws = Self::validate_workspace_id(workspace_id)?;
+        let clean_ws = Self::validate_workspace_id(workspace_id)?.to_string();
         let clean_dir =
             normalize_and_validate_dir_path(Some(dir)).map_err(TaskFlowError::InvalidRequest)?;
-        let ws_lock = self.workspace_lock(clean_ws).await;
-        let _guard = ws_lock.lock().await;
-        let repo = self.repo_path(clean_ws)?;
-        if !repo.exists() {
-            let mut entries = Vec::new();
-            if clean_dir.is_empty() {
-                entries.push(WorkspaceFileEntry {
-                    name: "artifacts".to_string(),
-                    path: "artifacts".to_string(),
-                    is_dir: true,
-                    zone: WorkspaceFileZone::Artifacts,
-                    size_bytes: 0,
-                    mtime: None,
-                    hidden: false,
-                    has_children: Some(false),
-                    ignored: false,
-                });
+        let ws_lock = self.workspace_lock(&clean_ws).await;
+        let _guard = ws_lock.read_owned().await;
+        let repo = self.repo_path(&clean_ws)?;
+        let commit_oid = commit_oid.to_string();
+        tokio::task::spawn_blocking(move || {
+            let _guard = _guard;
+            if !repo.exists() {
+                let mut entries = Vec::new();
+                if clean_dir.is_empty() {
+                    entries.push(WorkspaceFileEntry {
+                        name: "artifacts".to_string(),
+                        path: "artifacts".to_string(),
+                        is_dir: true,
+                        zone: WorkspaceFileZone::Artifacts,
+                        size_bytes: 0,
+                        mtime: None,
+                        hidden: false,
+                        has_children: Some(false),
+                        ignored: false,
+                    });
+                }
+                let total = entries.len();
+                return Ok((entries, total, false));
             }
-            let total = entries.len();
-            return Ok((entries, total, false));
-        }
 
-        let root_tree_oid = Self::commit_tree_oid(&repo, commit_oid)?;
-        let target_tree_oid = if clean_dir.is_empty() {
-            Some(root_tree_oid.clone())
-        } else {
-            Self::find_tree_oid(&repo, &root_tree_oid, &clean_dir)?
-        };
+            let root_tree_oid = Self::commit_tree_oid(&repo, &commit_oid)?;
+            let target_tree_oid = if clean_dir.is_empty() {
+                Some(root_tree_oid.clone())
+            } else {
+                Self::find_tree_oid(&repo, &root_tree_oid, &clean_dir)?
+            };
 
-        let Some(tree_oid) = target_tree_oid else {
-            if Self::find_blob_in_tree(&repo, &root_tree_oid, &clean_dir)?.is_some() {
+            let Some(tree_oid) = target_tree_oid else {
+                if Self::find_blob_in_tree(&repo, &root_tree_oid, &clean_dir)?.is_some() {
+                    return Err(TaskFlowError::InvalidRequest(format!(
+                        "path '{clean_dir}' is not a directory"
+                    )));
+                }
+                if clean_dir == "artifacts" {
+                    return Ok((Vec::new(), 0, false));
+                }
+                return Err(TaskFlowError::NotFound(format!(
+                    "directory '{clean_dir}' not found in commit {commit_oid}"
+                )));
+            };
+
+            let (kind, data) = Self::read_loose_object(&repo, &tree_oid)?;
+            if kind != GitObjKind::Tree {
                 return Err(TaskFlowError::InvalidRequest(format!(
                     "path '{clean_dir}' is not a directory"
                 )));
             }
-            if clean_dir == "artifacts" {
-                return Ok((Vec::new(), 0, false));
+
+            struct RawSnapshotItem {
+                name: String,
+                rel_path: String,
+                oid: String,
+                is_dir: bool,
+                zone: WorkspaceFileZone,
+                hidden: bool,
             }
-            return Err(TaskFlowError::NotFound(format!(
-                "directory '{clean_dir}' not found in commit {commit_oid}"
-            )));
-        };
 
-        let (kind, data) = Self::read_loose_object(&repo, &tree_oid)?;
-        if kind != GitObjKind::Tree {
-            return Err(TaskFlowError::InvalidRequest(format!(
-                "path '{clean_dir}' is not a directory"
-            )));
-        }
-
-        struct RawSnapshotItem {
-            name: String,
-            rel_path: String,
-            oid: String,
-            is_dir: bool,
-            zone: WorkspaceFileZone,
-            hidden: bool,
-        }
-
-        let mut raw_items = Vec::new();
-        let mut saw_artifacts = false;
-        for (mode, name, oid) in Self::parse_tree_entries(&data)? {
-            if name.eq_ignore_ascii_case(".git") {
-                continue;
-            }
-            let rel_path = if clean_dir.is_empty() {
-                name.clone()
-            } else {
-                format!("{clean_dir}/{name}")
-            };
-            if rel_path == "artifacts" {
-                saw_artifacts = true;
-            }
-            let (zone, hidden) = classify_workspace_file_zone(&rel_path);
-            if hidden && !include_hidden {
-                continue;
-            }
-            let is_dir = mode == "40000" || mode == "040000";
-            raw_items.push(RawSnapshotItem {
-                name,
-                rel_path,
-                oid,
-                is_dir,
-                zone,
-                hidden,
-            });
-        }
-
-        if clean_dir.is_empty() && !saw_artifacts {
-            raw_items.push(RawSnapshotItem {
-                name: "artifacts".to_string(),
-                rel_path: "artifacts".to_string(),
-                oid: String::new(),
-                is_dir: true,
-                zone: WorkspaceFileZone::Artifacts,
-                hidden: false,
-            });
-        }
-
-        raw_items.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| {
-                    a.name
-                        .to_ascii_lowercase()
-                        .cmp(&b.name.to_ascii_lowercase())
-                })
-                .then_with(|| a.name.cmp(&b.name))
-        });
-
-        let total_in_dir = raw_items.len();
-        let bounded_limit = limit.clamp(1, 1000);
-        let bounded_offset = offset.min(total_in_dir);
-        let slice_end = (bounded_offset + bounded_limit).min(total_in_dir);
-        let has_more = slice_end < total_in_dir;
-
-        let paged = raw_items[bounded_offset..slice_end]
-            .iter()
-            .map(|item| {
-                let size_bytes = if item.is_dir || item.oid.is_empty() {
-                    0
-                } else if let Ok((GitObjKind::Blob, blob)) =
-                    Self::read_loose_object(&repo, &item.oid)
-                {
-                    blob.len() as u64
-                } else {
-                    0
-                };
-                let has_children = item.is_dir.then(|| {
-                    if item.oid.is_empty() {
-                        false
-                    } else {
-                        Self::tree_has_visible_child(&repo, &item.oid, include_hidden)
-                    }
-                });
-                WorkspaceFileEntry {
-                    name: item.name.clone(),
-                    path: item.rel_path.clone(),
-                    is_dir: item.is_dir,
-                    zone: item.zone,
-                    size_bytes,
-                    mtime: None,
-                    hidden: item.hidden,
-                    has_children,
-                    ignored: false,
+            let mut raw_items = Vec::new();
+            let mut saw_artifacts = false;
+            for (mode, name, oid) in Self::parse_tree_entries(&data)? {
+                if name.eq_ignore_ascii_case(".git") {
+                    continue;
                 }
-            })
-            .collect();
+                let rel_path = if clean_dir.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{clean_dir}/{name}")
+                };
+                if rel_path == "artifacts" {
+                    saw_artifacts = true;
+                }
+                let (zone, hidden) = classify_workspace_file_zone(&rel_path);
+                if hidden && !include_hidden {
+                    continue;
+                }
+                let is_dir = mode == "40000" || mode == "040000";
+                raw_items.push(RawSnapshotItem {
+                    name,
+                    rel_path,
+                    oid,
+                    is_dir,
+                    zone,
+                    hidden,
+                });
+            }
 
-        Ok((paged, total_in_dir, has_more))
+            if clean_dir.is_empty() && !saw_artifacts {
+                raw_items.push(RawSnapshotItem {
+                    name: "artifacts".to_string(),
+                    rel_path: "artifacts".to_string(),
+                    oid: String::new(),
+                    is_dir: true,
+                    zone: WorkspaceFileZone::Artifacts,
+                    hidden: false,
+                });
+            }
+
+            raw_items.sort_by(|a, b| {
+                b.is_dir
+                    .cmp(&a.is_dir)
+                    .then_with(|| {
+                        a.name
+                            .to_ascii_lowercase()
+                            .cmp(&b.name.to_ascii_lowercase())
+                    })
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+
+            let total_in_dir = raw_items.len();
+            let bounded_limit = limit.clamp(1, 1000);
+            let bounded_offset = offset.min(total_in_dir);
+            let slice_end = (bounded_offset + bounded_limit).min(total_in_dir);
+            let has_more = slice_end < total_in_dir;
+
+            let paged = raw_items[bounded_offset..slice_end]
+                .iter()
+                .map(|item| {
+                    let size_bytes = if item.is_dir || item.oid.is_empty() {
+                        0
+                    } else if let Ok((GitObjKind::Blob, sz)) =
+                        Self::read_loose_object_header(&repo, &item.oid)
+                    {
+                        sz
+                    } else {
+                        0
+                    };
+                    let has_children = item.is_dir.then(|| {
+                        if item.oid.is_empty() {
+                            false
+                        } else {
+                            Self::tree_has_visible_child(&repo, &item.oid, include_hidden)
+                        }
+                    });
+                    WorkspaceFileEntry {
+                        name: item.name.clone(),
+                        path: item.rel_path.clone(),
+                        is_dir: item.is_dir,
+                        zone: item.zone,
+                        size_bytes,
+                        mtime: None,
+                        hidden: item.hidden,
+                        has_children,
+                        ignored: false,
+                    }
+                })
+                .collect();
+
+            Ok((paged, total_in_dir, has_more))
+        })
+        .await
+        .map_err(|e| {
+            TaskFlowError::Internal(format!("list_dir_entries_at_commit task failed: {e}"))
+        })?
     }
 
     pub async fn search_files_at_commit(
@@ -1294,15 +1407,21 @@ impl BuiltinGitService {
                 "invalid relative context path '{rel_path}'"
             )));
         }
-        let clean_ws = Self::validate_workspace_id(workspace_id)?;
-        let ws_lock = self.workspace_lock(clean_ws).await;
-        let _guard = ws_lock.lock().await;
-        let repo = self.repo_path(clean_ws)?;
-        if !repo.exists() {
-            return Ok(None);
-        }
-        let tree_oid = Self::commit_tree_oid(&repo, commit_oid)?;
-        Self::find_blob_in_tree(&repo, &tree_oid, &clean_rel)
+        let clean_ws = Self::validate_workspace_id(workspace_id)?.to_string();
+        let ws_lock = self.workspace_lock(&clean_ws).await;
+        let _guard = ws_lock.read_owned().await;
+        let repo = self.repo_path(&clean_ws)?;
+        let commit_oid = commit_oid.to_string();
+        tokio::task::spawn_blocking(move || {
+            let _guard = _guard;
+            if !repo.exists() {
+                return Ok(None);
+            }
+            let tree_oid = Self::commit_tree_oid(&repo, &commit_oid)?;
+            Self::find_blob_in_tree(&repo, &tree_oid, &clean_rel)
+        })
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("read_file_at_commit task failed: {e}")))?
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1319,54 +1438,70 @@ impl BuiltinGitService {
         deletes: &[String],
         commit_message: &str,
     ) -> TaskFlowResult<ControlContextCommitOutput> {
-        let clean_ws = Self::validate_workspace_id(workspace_id)?;
-        let clean_branch = Self::validate_target_branch(branch)?;
+        let clean_ws = Self::validate_workspace_id(workspace_id)?.to_string();
+        let clean_branch = Self::validate_target_branch(branch)?.to_string();
         let validated_upserts = validate_seed_files_batch(upserts)?;
         let mut validated_deletes = Vec::with_capacity(deletes.len());
         for d in deletes {
             validated_deletes.push(normalize_and_validate_seed_path(d)?);
         }
 
-        let ws_lock = self.workspace_lock(clean_ws).await;
-        let _guard = ws_lock.lock().await;
-        let repo = self.repo_path(clean_ws)?;
-        Self::init_bare_repo_on_disk(&repo)?;
+        let ws_lock = self.workspace_lock(&clean_ws).await;
+        let _guard = ws_lock.write_owned().await;
+        let repo = self.repo_path(&clean_ws)?;
+        let parent_commit_oid = parent_commit_oid.map(str::to_string);
+        let common_goal = common_goal.to_string();
+        let retention_policy = retention_policy.clone();
+        let commit_message = commit_message.to_string();
+        let oid_sha256_cache = self.oid_sha256_cache.clone();
 
-        let ControlCommitBase {
-            effective_parent,
-            mut files,
-            mut modes,
-        } = Self::resolve_control_commit_parent_and_tree(&repo, clean_branch, parent_commit_oid)?;
+        tokio::task::spawn_blocking(move || {
+            let _guard = _guard;
+            Self::init_bare_repo_on_disk(&repo)?;
 
-        for del_path in validated_deletes {
-            if files.remove(&del_path).is_none() {
-                return Err(TaskFlowError::NotFound(format!(
-                    "context file '{del_path}' not found in workspace {clean_ws}"
-                )));
+            let ControlCommitBase {
+                effective_parent,
+                mut files,
+                mut modes,
+            } = Self::resolve_control_commit_parent_and_tree(
+                &repo,
+                &clean_branch,
+                parent_commit_oid.as_deref(),
+            )?;
+
+            for del_path in validated_deletes {
+                if files.remove(&del_path).is_none() {
+                    return Err(TaskFlowError::NotFound(format!(
+                        "context file '{del_path}' not found in workspace {clean_ws}"
+                    )));
+                }
+                modes.remove(&del_path);
             }
-            modes.remove(&del_path);
-        }
-        for up in validated_upserts {
-            files.insert(up.path, up.content.into_bytes());
-        }
+            for up in validated_upserts {
+                files.insert(up.path, CommitFileEntry::NewBytes(up.content.into_bytes()));
+            }
 
-        Self::finalize_control_commit(
-            &repo,
-            clean_ws,
-            clean_branch,
-            effective_parent.as_deref(),
-            epoch,
-            new_context_revision,
-            common_goal,
-            retention_policy,
-            files,
-            &modes,
-            commit_message,
-        )
+            Self::finalize_control_commit(
+                &repo,
+                &clean_ws,
+                &clean_branch,
+                effective_parent.as_deref(),
+                epoch,
+                new_context_revision,
+                &common_goal,
+                &retention_policy,
+                files,
+                &modes,
+                &commit_message,
+                &oid_sha256_cache,
+            )
+        })
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("commit_workspace_files task failed: {e}")))?
     }
 
     fn ensure_no_ancestor_file_conflict(
-        files: &BTreeMap<String, Vec<u8>>,
+        files: &BTreeMap<String, CommitFileEntry>,
         target: &str,
     ) -> TaskFlowResult<()> {
         let mut cur = String::new();
@@ -1398,241 +1533,273 @@ impl BuiltinGitService {
         ops: &[WorkspaceFileOp],
         commit_message: &str,
     ) -> TaskFlowResult<(ControlContextCommitOutput, Vec<String>)> {
-        let clean_ws = Self::validate_workspace_id(workspace_id)?;
-        let clean_branch = Self::validate_target_branch(branch)?;
+        let clean_ws = Self::validate_workspace_id(workspace_id)?.to_string();
+        let clean_branch = Self::validate_target_branch(branch)?.to_string();
         if ops.is_empty() {
             return Err(TaskFlowError::InvalidRequest(
                 "workspace file mutation requires at least one operation".into(),
             ));
         }
 
-        let ws_lock = self.workspace_lock(clean_ws).await;
-        let _guard = ws_lock.lock().await;
-        let repo = self.repo_path(clean_ws)?;
-        Self::init_bare_repo_on_disk(&repo)?;
+        let ws_lock = self.workspace_lock(&clean_ws).await;
+        let _guard = ws_lock.write_owned().await;
+        let repo = self.repo_path(&clean_ws)?;
+        let parent_commit_oid = parent_commit_oid.map(str::to_string);
+        let common_goal = common_goal.to_string();
+        let retention_policy = retention_policy.clone();
+        let ops_owned = ops.to_vec();
+        let commit_message = commit_message.to_string();
+        let oid_sha256_cache = self.oid_sha256_cache.clone();
 
-        let ControlCommitBase {
-            effective_parent,
-            mut files,
-            mut modes,
-        } = Self::resolve_control_commit_parent_and_tree(&repo, clean_branch, parent_commit_oid)?;
+        tokio::task::spawn_blocking(move || {
+            let _guard = _guard;
+            Self::init_bare_repo_on_disk(&repo)?;
 
-        let mut changed_paths = Vec::new();
-        for op in ops {
-            match op {
-                WorkspaceFileOp::Upsert {
-                    path,
-                    content,
-                    base_sha256,
-                } => {
-                    let clean_path = normalize_and_validate_editable_workspace_path(path)?;
-                    reject_reserved_dir_as_file_path(&clean_path)?;
-                    Self::ensure_no_ancestor_file_conflict(&files, &clean_path)?;
-                    let dir_prefix = format!("{clean_path}/");
-                    if files.keys().any(|k| k.starts_with(&dir_prefix)) {
-                        return Err(TaskFlowError::Conflict(format!(
-                            "cannot overwrite existing directory '{clean_path}' with a file"
-                        )));
-                    }
-                    if let Some(expected_sha) = base_sha256
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        let current_sha = files.get(&clean_path).map(|b| sha256_hex_bytes(b));
-                        if current_sha.as_deref() != Some(expected_sha) {
+            let ControlCommitBase {
+                effective_parent,
+                mut files,
+                mut modes,
+            } = Self::resolve_control_commit_parent_and_tree(
+                &repo,
+                &clean_branch,
+                parent_commit_oid.as_deref(),
+            )?;
+
+            let mut changed_paths = Vec::new();
+            for op in &ops_owned {
+                match op {
+                    WorkspaceFileOp::Upsert {
+                        path,
+                        content,
+                        base_sha256,
+                    } => {
+                        let clean_path = normalize_and_validate_editable_workspace_path(path)?;
+                        reject_reserved_dir_as_file_path(&clean_path)?;
+                        Self::ensure_no_ancestor_file_conflict(&files, &clean_path)?;
+                        let dir_prefix = format!("{clean_path}/");
+                        if files.keys().any(|k| k.starts_with(&dir_prefix)) {
                             return Err(TaskFlowError::Conflict(format!(
-                                "file '{clean_path}' changed concurrently on control plane (expected sha256 {expected_sha}, got {:?})",
-                                current_sha
+                                "cannot overwrite existing directory '{clean_path}' with a file"
                             )));
                         }
-                    }
-                    if content.len() > 2 * 1024 * 1024 {
-                        return Err(TaskFlowError::InvalidRequest(format!(
-                            "file '{clean_path}' exceeds 2 MiB online edit limit"
-                        )));
-                    }
-                    files.insert(clean_path.clone(), content.as_bytes().to_vec());
-                    changed_paths.push(clean_path);
-                }
-                WorkspaceFileOp::UpsertBytes { path, content } => {
-                    let clean_path = normalize_and_validate_editable_workspace_path(path)?;
-                    reject_reserved_dir_as_file_path(&clean_path)?;
-                    Self::ensure_no_ancestor_file_conflict(&files, &clean_path)?;
-                    let dir_prefix = format!("{clean_path}/");
-                    if files.keys().any(|k| k.starts_with(&dir_prefix)) {
-                        return Err(TaskFlowError::Conflict(format!(
-                            "cannot overwrite existing directory '{clean_path}' with a file"
-                        )));
-                    }
-                    if content.len() > 20 * 1024 * 1024 {
-                        return Err(TaskFlowError::InvalidRequest(format!(
-                            "attachment '{clean_path}' exceeds 20 MiB single-file limit"
-                        )));
-                    }
-                    files.insert(clean_path.clone(), content.clone());
-                    changed_paths.push(clean_path);
-                }
-                WorkspaceFileOp::Mkdir { path } => {
-                    let clean_dir = normalize_and_validate_editable_workspace_path(path)?;
-                    Self::ensure_no_ancestor_file_conflict(&files, &clean_dir)?;
-                    let prefix = format!("{clean_dir}/");
-                    let has_any = files.keys().any(|k| k.starts_with(&prefix));
-                    if files.contains_key(&clean_dir) {
-                        return Err(TaskFlowError::Conflict(format!(
-                            "cannot create directory '{clean_dir}': file already exists"
-                        )));
-                    }
-                    if has_any {
-                        return Err(TaskFlowError::Conflict(format!(
-                            "directory '{clean_dir}' already exists"
-                        )));
-                    }
-                    let keep_path = format!("{clean_dir}/.gitkeep");
-                    files.insert(keep_path.clone(), Vec::new());
-                    changed_paths.push(keep_path);
-                }
-                WorkspaceFileOp::Rename { from_path, to_path } => {
-                    let clean_from = normalize_and_validate_editable_workspace_path(from_path)?;
-                    let clean_to = normalize_and_validate_editable_workspace_path(to_path)?;
-                    let from_is_file = files.contains_key(&clean_from);
-                    let prefix_from = format!("{clean_from}/");
-                    let from_is_dir =
-                        !from_is_file && files.keys().any(|k| k.starts_with(&prefix_from));
-                    if !from_is_file && !from_is_dir {
-                        return Err(TaskFlowError::NotFound(format!(
-                            "source path '{clean_from}' not found"
-                        )));
-                    }
-                    if clean_from == clean_to {
-                        return Err(TaskFlowError::InvalidRequest(format!(
-                            "source and destination '{clean_to}' are identical"
-                        )));
-                    }
-                    Self::ensure_no_ancestor_file_conflict(&files, &clean_to)?;
-                    if from_is_file {
-                        reject_reserved_dir_as_file_path(&clean_to)?;
-                        if files.contains_key(&clean_to)
-                            || files.keys().any(|k| k.starts_with(&format!("{clean_to}/")))
+                        if let Some(expected_sha) = base_sha256
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
                         {
-                            return Err(TaskFlowError::Conflict(format!(
-                                "destination '{clean_to}' already exists"
-                            )));
-                        }
-                        let bytes = files.remove(&clean_from).expect("exists");
-                        if let Some(m) = modes.remove(&clean_from) {
-                            modes.insert(clean_to.clone(), m);
-                        }
-                        files.insert(clean_to.clone(), bytes);
-                        changed_paths.push(clean_from);
-                        changed_paths.push(clean_to);
-                    } else {
-                        if clean_to.starts_with(&prefix_from) {
-                            return Err(TaskFlowError::InvalidRequest(format!(
-                                "cannot rename directory '{clean_from}' into itself '{clean_to}'"
-                            )));
-                        }
-                        let moving: Vec<String> = files
-                            .keys()
-                            .filter(|k| k.starts_with(&prefix_from))
-                            .cloned()
-                            .collect();
-                        let prefix_to = format!("{clean_to}/");
-                        if files.contains_key(&clean_to)
-                            || files.keys().any(|k| k.starts_with(&prefix_to))
-                        {
-                            return Err(TaskFlowError::Conflict(format!(
-                                "destination directory '{clean_to}' already exists"
-                            )));
-                        }
-                        for old_k in moving {
-                            let suffix = &old_k[prefix_from.len()..];
-                            let new_k = format!("{clean_to}/{suffix}");
-                            if let Some(bytes) = files.remove(&old_k) {
-                                if let Some(m) = modes.remove(&old_k) {
-                                    modes.insert(new_k.clone(), m);
+                            let current_sha = match files.get(&clean_path) {
+                                Some(CommitFileEntry::NewBytes(b)) => Some(sha256_hex_bytes(b)),
+                                Some(CommitFileEntry::ExistingOid(oid)) => {
+                                    Some(Self::stream_loose_blob_sha256(&repo, oid)?)
                                 }
-                                files.insert(new_k.clone(), bytes);
-                                changed_paths.push(old_k);
-                                changed_paths.push(new_k);
+                                None => None,
+                            };
+                            if current_sha.as_deref() != Some(expected_sha) {
+                                return Err(TaskFlowError::Conflict(format!(
+                                    "file '{clean_path}' changed concurrently on control plane (expected sha256 {expected_sha}, got {:?})",
+                                    current_sha
+                                )));
+                            }
+                        }
+                        if content.len() > 2 * 1024 * 1024 {
+                            return Err(TaskFlowError::InvalidRequest(format!(
+                                "file '{clean_path}' exceeds 2 MiB online edit limit"
+                            )));
+                        }
+                        files.insert(
+                            clean_path.clone(),
+                            CommitFileEntry::NewBytes(content.as_bytes().to_vec()),
+                        );
+                        changed_paths.push(clean_path);
+                    }
+                    WorkspaceFileOp::UpsertBytes { path, content } => {
+                        let clean_path = normalize_and_validate_editable_workspace_path(path)?;
+                        reject_reserved_dir_as_file_path(&clean_path)?;
+                        Self::ensure_no_ancestor_file_conflict(&files, &clean_path)?;
+                        let dir_prefix = format!("{clean_path}/");
+                        if files.keys().any(|k| k.starts_with(&dir_prefix)) {
+                            return Err(TaskFlowError::Conflict(format!(
+                                "cannot overwrite existing directory '{clean_path}' with a file"
+                            )));
+                        }
+                        if content.len() > 20 * 1024 * 1024 {
+                            return Err(TaskFlowError::InvalidRequest(format!(
+                                "attachment '{clean_path}' exceeds 20 MiB single-file limit"
+                            )));
+                        }
+                        files.insert(
+                            clean_path.clone(),
+                            CommitFileEntry::NewBytes(content.clone()),
+                        );
+                        changed_paths.push(clean_path);
+                    }
+                    WorkspaceFileOp::Mkdir { path } => {
+                        let clean_dir = normalize_and_validate_editable_workspace_path(path)?;
+                        Self::ensure_no_ancestor_file_conflict(&files, &clean_dir)?;
+                        let prefix = format!("{clean_dir}/");
+                        let has_any = files.keys().any(|k| k.starts_with(&prefix));
+                        if files.contains_key(&clean_dir) {
+                            return Err(TaskFlowError::Conflict(format!(
+                                "cannot create directory '{clean_dir}': file already exists"
+                            )));
+                        }
+                        if has_any {
+                            return Err(TaskFlowError::Conflict(format!(
+                                "directory '{clean_dir}' already exists"
+                            )));
+                        }
+                        let keep_path = format!("{clean_dir}/.gitkeep");
+                        files.insert(keep_path.clone(), CommitFileEntry::NewBytes(Vec::new()));
+                        changed_paths.push(keep_path);
+                    }
+                    WorkspaceFileOp::Rename { from_path, to_path } => {
+                        let clean_from =
+                            normalize_and_validate_editable_workspace_path(from_path)?;
+                        let clean_to = normalize_and_validate_editable_workspace_path(to_path)?;
+                        let from_is_file = files.contains_key(&clean_from);
+                        let prefix_from = format!("{clean_from}/");
+                        let from_is_dir =
+                            !from_is_file && files.keys().any(|k| k.starts_with(&prefix_from));
+                        if !from_is_file && !from_is_dir {
+                            return Err(TaskFlowError::NotFound(format!(
+                                "source path '{clean_from}' not found"
+                            )));
+                        }
+                        if clean_from == clean_to {
+                            return Err(TaskFlowError::InvalidRequest(format!(
+                                "source and destination '{clean_to}' are identical"
+                            )));
+                        }
+                        Self::ensure_no_ancestor_file_conflict(&files, &clean_to)?;
+                        if from_is_file {
+                            reject_reserved_dir_as_file_path(&clean_to)?;
+                            if files.contains_key(&clean_to)
+                                || files.keys().any(|k| k.starts_with(&format!("{clean_to}/")))
+                            {
+                                return Err(TaskFlowError::Conflict(format!(
+                                    "destination '{clean_to}' already exists"
+                                )));
+                            }
+                            let entry = files.remove(&clean_from).expect("exists");
+                            if let Some(m) = modes.remove(&clean_from) {
+                                modes.insert(clean_to.clone(), m);
+                            }
+                            files.insert(clean_to.clone(), entry);
+                            changed_paths.push(clean_from);
+                            changed_paths.push(clean_to);
+                        } else {
+                            if clean_to.starts_with(&prefix_from) {
+                                return Err(TaskFlowError::InvalidRequest(format!(
+                                    "cannot rename directory '{clean_from}' into itself '{clean_to}'"
+                                )));
+                            }
+                            let moving: Vec<String> = files
+                                .keys()
+                                .filter(|k| k.starts_with(&prefix_from))
+                                .cloned()
+                                .collect();
+                            let prefix_to = format!("{clean_to}/");
+                            if files.contains_key(&clean_to)
+                                || files.keys().any(|k| k.starts_with(&prefix_to))
+                            {
+                                return Err(TaskFlowError::Conflict(format!(
+                                    "destination directory '{clean_to}' already exists"
+                                )));
+                            }
+                            for old_k in moving {
+                                let suffix = &old_k[prefix_from.len()..];
+                                let new_k = format!("{clean_to}/{suffix}");
+                                if let Some(entry) = files.remove(&old_k) {
+                                    if let Some(m) = modes.remove(&old_k) {
+                                        modes.insert(new_k.clone(), m);
+                                    }
+                                    files.insert(new_k.clone(), entry);
+                                    changed_paths.push(old_k);
+                                    changed_paths.push(new_k);
+                                }
+                            }
+                        }
+                    }
+                    WorkspaceFileOp::Delete { path, recursive } => {
+                        let clean_path = normalize_and_validate_editable_workspace_path(path)?;
+                        if files.remove(&clean_path).is_some() {
+                            modes.remove(&clean_path);
+                            changed_paths.push(clean_path);
+                        } else {
+                            let prefix = format!("{clean_path}/");
+                            let under: Vec<String> = files
+                                .keys()
+                                .filter(|k| k.starts_with(&prefix))
+                                .cloned()
+                                .collect();
+                            if under.is_empty() {
+                                return Err(TaskFlowError::NotFound(format!(
+                                    "file or directory '{clean_path}' not found"
+                                )));
+                            }
+                            let own_keep = format!("{clean_path}/.gitkeep");
+                            let non_empty = under.iter().any(|k| k != &own_keep);
+                            if !*recursive && non_empty {
+                                return Err(TaskFlowError::InvalidRequest(format!(
+                                    "directory '{clean_path}' is not empty; pass recursive=true to delete"
+                                )));
+                            }
+                            for k in under {
+                                files.remove(&k);
+                                modes.remove(&k);
+                                changed_paths.push(k);
+                            }
+                        }
+                    }
+                    WorkspaceFileOp::PurgeEphemeralSession { session_key } => {
+                        let clean_sk = taskflow_proto::sanitize_session_key(session_key);
+                        if !taskflow_proto::is_ephemeral_subsession_key(&clean_sk) {
+                            return Err(TaskFlowError::InvalidRequest(format!(
+                                "refusing to purge non-ephemeral session '{clean_sk}'"
+                            )));
+                        }
+                        for rel in [
+                            format!(".taskflow/sessions/{clean_sk}.meta.json"),
+                            format!(".taskflow/sessions/{clean_sk}.jsonl"),
+                        ] {
+                            if files.remove(&rel).is_some() {
+                                modes.remove(&rel);
+                                changed_paths.push(rel);
                             }
                         }
                     }
                 }
-                WorkspaceFileOp::Delete { path, recursive } => {
-                    let clean_path = normalize_and_validate_editable_workspace_path(path)?;
-                    if files.remove(&clean_path).is_some() {
-                        modes.remove(&clean_path);
-                        changed_paths.push(clean_path);
-                    } else {
-                        let prefix = format!("{clean_path}/");
-                        let under: Vec<String> = files
-                            .keys()
-                            .filter(|k| k.starts_with(&prefix))
-                            .cloned()
-                            .collect();
-                        if under.is_empty() {
-                            return Err(TaskFlowError::NotFound(format!(
-                                "file or directory '{clean_path}' not found"
-                            )));
-                        }
-                        let own_keep = format!("{clean_path}/.gitkeep");
-                        let non_empty = under.iter().any(|k| k != &own_keep);
-                        if !recursive && non_empty {
-                            return Err(TaskFlowError::InvalidRequest(format!(
-                                "directory '{clean_path}' is not empty; pass recursive=true to delete"
-                            )));
-                        }
-                        for k in under {
-                            files.remove(&k);
-                            modes.remove(&k);
-                            changed_paths.push(k);
-                        }
-                    }
-                }
-                WorkspaceFileOp::PurgeEphemeralSession { session_key } => {
-                    let clean_sk = taskflow_proto::sanitize_session_key(session_key);
-                    if !taskflow_proto::is_ephemeral_subsession_key(&clean_sk) {
-                        return Err(TaskFlowError::InvalidRequest(format!(
-                            "refusing to purge non-ephemeral session '{clean_sk}'"
-                        )));
-                    }
-                    for rel in [
-                        format!(".taskflow/sessions/{clean_sk}.meta.json"),
-                        format!(".taskflow/sessions/{clean_sk}.jsonl"),
-                    ] {
-                        if files.remove(&rel).is_some() {
-                            modes.remove(&rel);
-                            changed_paths.push(rel);
-                        }
-                    }
-                }
             }
-        }
 
-        if changed_paths.is_empty() {
-            return Err(TaskFlowError::InvalidRequest(
-                "workspace file mutation produced no changes".into(),
-            ));
-        }
+            if changed_paths.is_empty() {
+                return Err(TaskFlowError::InvalidRequest(
+                    "workspace file mutation produced no changes".into(),
+                ));
+            }
 
-        changed_paths.sort();
-        changed_paths.dedup();
+            changed_paths.sort();
+            changed_paths.dedup();
 
-        let out = Self::finalize_control_commit(
-            &repo,
-            clean_ws,
-            clean_branch,
-            effective_parent.as_deref(),
-            epoch,
-            new_context_revision,
-            common_goal,
-            retention_policy,
-            files,
-            &modes,
-            commit_message,
-        )?;
-        Ok((out, changed_paths))
+            let out = Self::finalize_control_commit(
+                &repo,
+                &clean_ws,
+                &clean_branch,
+                effective_parent.as_deref(),
+                epoch,
+                new_context_revision,
+                &common_goal,
+                &retention_policy,
+                files,
+                &modes,
+                &commit_message,
+                &oid_sha256_cache,
+            )?;
+            Ok((out, changed_paths))
+        })
+        .await
+        .map_err(|e| {
+            TaskFlowError::Internal(format!("mutate_workspace_files_extended task failed: {e}"))
+        })?
     }
 
     fn resolve_control_commit_parent_and_tree(
@@ -1661,7 +1828,7 @@ impl BuiltinGitService {
                 )));
             }
             let tree_oid = Self::commit_tree_oid(repo, expected)?;
-            Self::collect_tree_blobs(repo, &tree_oid, "", &mut files, &mut modes)?;
+            Self::collect_tree_entries(repo, &tree_oid, "", &mut files, &mut modes)?;
             return Ok(ControlCommitBase {
                 effective_parent: Some(expected.to_string()),
                 files,
@@ -1671,10 +1838,11 @@ impl BuiltinGitService {
 
         if let Some(head_sha) = cur_head {
             let tree_oid = Self::commit_tree_oid(repo, &head_sha)?;
-            Self::collect_tree_blobs(repo, &tree_oid, "", &mut files, &mut modes)?;
+            Self::collect_tree_entries(repo, &tree_oid, "", &mut files, &mut modes)?;
             let is_rev0_init = files
                 .get(".taskflow/context.json")
-                .and_then(|b| serde_json::from_slice::<WorkspaceContextFile>(b).ok())
+                .and_then(|e| Self::read_commit_entry_bytes(repo, e).ok())
+                .and_then(|b| serde_json::from_slice::<WorkspaceContextFile>(&b).ok())
                 .is_some_and(|ctx| ctx.context_revision == 0);
             if is_rev0_init {
                 return Ok(ControlCommitBase {
@@ -1721,9 +1889,10 @@ impl BuiltinGitService {
         new_context_revision: i64,
         common_goal: &str,
         retention_policy: &WorkspaceRetentionPolicy,
-        mut files: BTreeMap<String, Vec<u8>>,
+        mut files: BTreeMap<String, CommitFileEntry>,
         modes: &BTreeMap<String, &'static str>,
         commit_message: &str,
+        oid_sha256_cache: &Arc<std::sync::Mutex<BoundedSha256Cache>>,
     ) -> TaskFlowResult<ControlContextCommitOutput> {
         let refname = format!("refs/heads/{clean_branch}");
         let ref_path = repo.join(&refname);
@@ -1739,8 +1908,12 @@ impl BuiltinGitService {
             }
         }
         // Keep `.gitignore` consistent with `GitWorkspaceService::ensure_workspace_layout`.
-        let mut gitignore = files
-            .get(".gitignore")
+        let existing_gitignore_bytes = match files.get(".gitignore") {
+            Some(entry) => Self::read_commit_entry_bytes(repo, entry).ok(),
+            None => None,
+        };
+        let mut gitignore = existing_gitignore_bytes
+            .as_deref()
             .and_then(|b| std::str::from_utf8(b).ok())
             .unwrap_or("")
             .to_string();
@@ -1754,6 +1927,7 @@ impl BuiltinGitService {
             ".taskflow/**/*.tmp",
             "tmp/",
         ];
+        let mut gitignore_changed = existing_gitignore_bytes.is_none();
         for line in required_lines {
             if !gitignore.lines().any(|l| l.trim() == line) {
                 if !gitignore.is_empty() && !gitignore.ends_with('\n') {
@@ -1761,18 +1935,65 @@ impl BuiltinGitService {
                 }
                 gitignore.push_str(line);
                 gitignore.push('\n');
+                gitignore_changed = true;
             }
         }
-        files.insert(".gitignore".to_string(), gitignore.into_bytes());
+        if gitignore_changed {
+            files.insert(
+                ".gitignore".to_string(),
+                CommitFileEntry::NewBytes(gitignore.into_bytes()),
+            );
+        }
 
         let existing_ctx = files
             .get(".taskflow/context.json")
-            .and_then(|b| serde_json::from_slice::<WorkspaceContextFile>(b).ok());
+            .and_then(|e| Self::read_commit_entry_bytes(repo, e).ok())
+            .and_then(|b| serde_json::from_slice::<WorkspaceContextFile>(&b).ok());
 
+        let mut needed_oids: Vec<String> = Vec::new();
+        for (rel, entry) in &files {
+            if rel != ".gitignore"
+                && !rel.starts_with(".taskflow/")
+                && let CommitFileEntry::ExistingOid(oid) = entry
+            {
+                needed_oids.push(oid.clone());
+            }
+        }
+        let mut cached_sha256s: HashMap<String, String> = HashMap::new();
+        if !needed_oids.is_empty()
+            && let Ok(cache) = oid_sha256_cache.lock()
+        {
+            for oid in &needed_oids {
+                if let Some(sha) = cache.get(oid) {
+                    cached_sha256s.insert(oid.clone(), sha.clone());
+                }
+            }
+        }
+        let mut newly_hashed_oids: Vec<(String, String)> = Vec::new();
         let mut retained_files_hashes = BTreeMap::new();
-        for (rel, bytes) in &files {
+        for (rel, entry) in &files {
             if rel != ".gitignore" && !rel.starts_with(".taskflow/") {
-                retained_files_hashes.insert(rel.clone(), sha256_hex_bytes(bytes));
+                let sha = match entry {
+                    CommitFileEntry::NewBytes(bytes) => sha256_hex_bytes(bytes),
+                    CommitFileEntry::ExistingOid(oid) => {
+                        if let Some(hit) = cached_sha256s.get(oid) {
+                            hit.clone()
+                        } else {
+                            let computed = Self::stream_loose_blob_sha256(repo, oid)?;
+                            cached_sha256s.insert(oid.clone(), computed.clone());
+                            newly_hashed_oids.push((oid.clone(), computed.clone()));
+                            computed
+                        }
+                    }
+                };
+                retained_files_hashes.insert(rel.clone(), sha);
+            }
+        }
+        if !newly_hashed_oids.is_empty()
+            && let Ok(mut cache) = oid_sha256_cache.lock()
+        {
+            for (oid, sha) in newly_hashed_oids {
+                cache.insert(oid, sha);
             }
         }
 
@@ -1803,10 +2024,17 @@ impl BuiltinGitService {
         let ctx_bytes = serde_json::to_vec_pretty(&updated_ctx).map_err(|e| {
             TaskFlowError::Internal(format!("serialize .taskflow/context.json: {e}"))
         })?;
-        files.insert(".taskflow/context.json".to_string(), ctx_bytes);
+        files.insert(
+            ".taskflow/context.json".to_string(),
+            CommitFileEntry::NewBytes(ctx_bytes),
+        );
 
-        let context_digest_sha256 = compute_in_memory_context_digest(&files);
-        let root_tree_oid = Self::write_tree_map(repo, &files, modes)?;
+        let context_digest_sha256 = Self::compute_context_digest_from_entries(repo, &files)?;
+        let file_refs: BTreeMap<&str, &CommitFileEntry> =
+            files.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        let mode_refs: BTreeMap<&str, &'static str> =
+            modes.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+        let root_tree_oid = Self::write_tree_map(repo, &file_refs, &mode_refs)?;
 
         let ts = Utc::now().timestamp();
         let mut commit_payload = String::new();
@@ -1887,48 +2115,76 @@ impl BuiltinGitService {
         expected_current_oid: Option<&str>,
         previous_oid: Option<&str>,
     ) -> TaskFlowResult<()> {
-        let clean_ws = Self::validate_workspace_id(workspace_id)?;
-        let clean_branch = branch.trim().trim_start_matches("refs/heads/");
-        if clean_branch.is_empty()
-            || clean_branch.starts_with('/')
-            || clean_branch.ends_with('/')
-            || clean_branch.contains("..")
-            || clean_branch.contains('\\')
-            || clean_branch.contains('\0')
-        {
-            return Err(TaskFlowError::InvalidRequest(format!(
-                "invalid target branch '{branch}'"
-            )));
-        }
-        let ws_lock = self.workspace_lock(clean_ws).await;
-        let _guard = ws_lock.lock().await;
-        let repo = self.repo_path(clean_ws)?;
-        let ref_path = repo.join("refs").join("heads").join(clean_branch);
-        if let Some(exp_cur) = expected_current_oid {
-            if !ref_path.exists() {
-                return Ok(());
+        let clean_ws = Self::validate_workspace_id(workspace_id)?.to_string();
+        let clean_branch = Self::validate_target_branch(branch)?.to_string();
+        let ws_lock = self.workspace_lock(&clean_ws).await;
+        let _guard = ws_lock.write_owned().await;
+        let repo = self.repo_path(&clean_ws)?;
+        let expected_current_oid = expected_current_oid.map(str::to_string);
+        let previous_oid = previous_oid.map(str::to_string);
+        tokio::task::spawn_blocking(move || {
+            let _guard = _guard;
+            let ref_path = repo.join("refs").join("heads").join(&clean_branch);
+            if let Some(exp_cur) = expected_current_oid.as_deref() {
+                if !ref_path.exists() {
+                    return Ok(());
+                }
+                let cur = fs::read_to_string(&ref_path).unwrap_or_default();
+                if cur.trim() != exp_cur.trim() {
+                    return Ok(());
+                }
             }
-            let cur = fs::read_to_string(&ref_path).unwrap_or_default();
-            if cur.trim() != exp_cur.trim() {
-                return Ok(());
-            }
-        }
-        if let Some(prev) = previous_oid.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(parent_dir) = ref_path.parent() {
-                fs::create_dir_all(parent_dir)
+            if let Some(prev) = previous_oid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(parent_dir) = ref_path.parent() {
+                    fs::create_dir_all(parent_dir)
+                        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+                }
+                let tmp_ref = ref_path.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
+                if let Err(e) = fs::write(&tmp_ref, format!("{prev}\n")) {
+                    let _ = fs::remove_file(&tmp_ref);
+                    return Err(TaskFlowError::Internal(e.to_string()));
+                }
+                atomic_rename_with_retry(&tmp_ref, &ref_path)
                     .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+            } else if ref_path.exists() {
+                fs::remove_file(&ref_path).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
             }
-            let tmp_ref = ref_path.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
-            if let Err(e) = fs::write(&tmp_ref, format!("{prev}\n")) {
-                let _ = fs::remove_file(&tmp_ref);
-                return Err(TaskFlowError::Internal(e.to_string()));
-            }
-            atomic_rename_with_retry(&tmp_ref, &ref_path)
-                .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-        } else if ref_path.exists() {
-            fs::remove_file(&ref_path).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("rollback_branch_ref task failed: {e}")))?
+    }
+
+    /// Asynchronous wrapper for [`count_commits_ahead`] that executes BFS on `spawn_blocking`.
+    pub async fn count_commits_ahead_async(
+        &self,
+        workspace_id: &str,
+        base_oid: &str,
+        tip_oid: &str,
+    ) -> Option<u32> {
+        let base = base_oid.trim().to_string();
+        let tip = tip_oid.trim().to_string();
+        if base.is_empty() || tip.is_empty() {
+            return None;
         }
-        Ok(())
+        if base == tip {
+            return Some(0);
+        }
+        let clean_ws = Self::validate_workspace_id(workspace_id).ok()?.to_string();
+        let ws_lock = self.workspace_lock(&clean_ws).await;
+        let guard = ws_lock.read_owned().await;
+        let repo = self.repo_path(&clean_ws).ok()?;
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            Self::count_commits_ahead_in_repo(&repo, &base, &tip)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// Counts commits reachable from `tip_oid` that are not reachable from `base_oid`
@@ -1941,6 +2197,11 @@ impl BuiltinGitService {
         base_oid: &str,
         tip_oid: &str,
     ) -> Option<u32> {
+        let repo = self.repo_path(workspace_id).ok()?;
+        Self::count_commits_ahead_in_repo(&repo, base_oid, tip_oid)
+    }
+
+    fn count_commits_ahead_in_repo(repo: &Path, base_oid: &str, tip_oid: &str) -> Option<u32> {
         const MAX_SCAN: usize = 1024;
         let base = base_oid.trim();
         let tip = tip_oid.trim();
@@ -1950,9 +2211,8 @@ impl BuiltinGitService {
         if base == tip {
             return Some(0);
         }
-        let repo = self.repo_path(workspace_id).ok()?;
         let read_parents = |oid: &str| -> Option<Vec<String>> {
-            let (kind, data) = Self::read_loose_object(&repo, oid).ok()?;
+            let (kind, data) = Self::read_loose_object(repo, oid).ok()?;
             if kind != GitObjKind::Commit {
                 return None;
             }
@@ -2020,11 +2280,11 @@ impl BuiltinGitService {
         Some(count)
     }
 
-    fn collect_tree_blobs(
+    fn collect_tree_entries(
         repo: &Path,
         tree_oid: &str,
         prefix: &str,
-        out: &mut BTreeMap<String, Vec<u8>>,
+        out: &mut BTreeMap<String, CommitFileEntry>,
         modes: &mut BTreeMap<String, &'static str>,
     ) -> TaskFlowResult<()> {
         let (kind, data) = Self::read_loose_object(repo, tree_oid)?;
@@ -2040,64 +2300,75 @@ impl BuiltinGitService {
                 format!("{prefix}/{name}")
             };
             if mode == "40000" || mode == "040000" {
-                Self::collect_tree_blobs(repo, &oid, &full_path, out, modes)?;
+                Self::collect_tree_entries(repo, &oid, &full_path, out, modes)?;
+            } else if mode == "160000" {
+                continue;
             } else {
-                let (bkind, blob) = Self::read_loose_object(repo, &oid)?;
-                if bkind == GitObjKind::Blob {
-                    if mode == "100755" || mode == "755" {
-                        modes.insert(full_path.clone(), "100755");
-                    }
-                    out.insert(full_path, blob);
+                if mode == "100755" || mode == "755" {
+                    modes.insert(full_path.clone(), "100755");
                 }
+                out.insert(full_path, CommitFileEntry::ExistingOid(oid));
             }
         }
         Ok(())
     }
 
-    fn write_tree_map(
+    fn write_tree_map<'a>(
         repo: &Path,
-        files: &BTreeMap<String, Vec<u8>>,
-        modes: &BTreeMap<String, &'static str>,
+        files: &BTreeMap<&'a str, &'a CommitFileEntry>,
+        modes: &BTreeMap<&'a str, &'static str>,
     ) -> TaskFlowResult<String> {
-        type DirTreeEntries =
-            BTreeMap<String, (BTreeMap<String, Vec<u8>>, BTreeMap<String, &'static str>)>;
-        let mut blobs_here: Vec<(&str, &[u8], &'static str)> = Vec::new();
-        let mut subdirs: DirTreeEntries = BTreeMap::new();
+        type DirTreeEntries<'b> = BTreeMap<
+            &'b str,
+            (
+                BTreeMap<&'b str, &'b CommitFileEntry>,
+                BTreeMap<&'b str, &'static str>,
+            ),
+        >;
+        let mut blobs_here: Vec<(&str, &CommitFileEntry, &'static str)> = Vec::new();
+        let mut subdirs: DirTreeEntries<'a> = BTreeMap::new();
 
-        for (rel, bytes) in files {
+        for (&rel, &entry) in files {
             let mode = modes.get(rel).copied().unwrap_or("100644");
             if let Some((head, rest)) = rel.split_once('/') {
-                let entry = subdirs.entry(head.to_string()).or_default();
-                entry.0.insert(rest.to_string(), bytes.clone());
+                let dir_entry = subdirs.entry(head).or_default();
+                dir_entry.0.insert(rest, entry);
                 if mode != "100644" {
-                    entry.1.insert(rest.to_string(), mode);
+                    dir_entry.1.insert(rest, mode);
                 }
             } else {
-                blobs_here.push((rel.as_str(), bytes.as_slice(), mode));
+                blobs_here.push((rel, entry, mode));
             }
         }
 
         // Git canonical tree entry ordering: file entries sort by `name`, dir entries by `name/`.
-        struct RawTreeEntry {
+        struct RawTreeEntry<'b> {
             sort_key: String,
             mode: &'static str,
-            name: String,
+            name: &'b str,
             oid_bytes: [u8; 20],
         }
 
-        let mut entries: Vec<RawTreeEntry> = Vec::with_capacity(blobs_here.len() + subdirs.len());
-        for (name, bytes, mode) in blobs_here {
+        let mut entries: Vec<RawTreeEntry<'a>> =
+            Vec::with_capacity(blobs_here.len() + subdirs.len());
+        for (name, entry, mode) in blobs_here {
             if subdirs.contains_key(name) {
                 return Err(TaskFlowError::InvalidRequest(format!(
                     "path collision between file and directory '{name}'"
                 )));
             }
-            let oid_hex = Self::write_loose_object(repo, GitObjKind::Blob, bytes)?;
+            let oid_bytes = match entry {
+                CommitFileEntry::ExistingOid(oid) => hex_decode_oid(oid)?,
+                CommitFileEntry::NewBytes(bytes) => {
+                    let oid_hex = Self::write_loose_object(repo, GitObjKind::Blob, bytes)?;
+                    hex_decode_oid(&oid_hex)?
+                }
+            };
             entries.push(RawTreeEntry {
                 sort_key: name.to_string(),
                 mode,
-                name: name.to_string(),
-                oid_bytes: hex_decode_oid(&oid_hex)?,
+                name,
+                oid_bytes,
             });
         }
         for (dir_name, (sub_files, sub_modes)) in subdirs {
@@ -2391,6 +2662,210 @@ impl BuiltinGitService {
         Ok((kind, content))
     }
 
+    fn read_retry_eintr(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            match reader.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn read_loose_object_header(repo: &Path, oid_hex: &str) -> TaskFlowResult<(GitObjKind, u64)> {
+        let path = Self::object_path(repo, oid_hex)?;
+        if !path.exists() {
+            return Err(TaskFlowError::NotFound(format!(
+                "git object {oid_hex} not found"
+            )));
+        }
+        let file = fs::File::open(&path).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let mut decoder = ZlibDecoder::new(std::io::BufReader::new(file));
+        let mut hdr = Vec::with_capacity(64);
+        let mut chunk = [0u8; 64];
+        loop {
+            let n = Self::read_retry_eintr(&mut decoder, &mut chunk).map_err(|e| {
+                TaskFlowError::GitSyncFailed(format!("corrupt loose object {oid_hex}: {e}"))
+            })?;
+            if n == 0 {
+                return Err(TaskFlowError::GitSyncFailed(
+                    "invalid loose object header".into(),
+                ));
+            }
+            hdr.extend_from_slice(&chunk[..n]);
+            if let Some(nul_pos) = hdr.iter().position(|&b| b == 0) {
+                let header_str = std::str::from_utf8(&hdr[..nul_pos]).map_err(|_| {
+                    TaskFlowError::GitSyncFailed("non-utf8 git object header".into())
+                })?;
+                let (kind_str, size_str) = header_str.split_once(' ').ok_or_else(|| {
+                    TaskFlowError::GitSyncFailed("malformed git object header".into())
+                })?;
+                let kind = GitObjKind::parse(kind_str).ok_or_else(|| {
+                    TaskFlowError::GitSyncFailed(format!("unknown git object kind '{kind_str}'"))
+                })?;
+                let expected_size: u64 = size_str
+                    .parse()
+                    .map_err(|_| TaskFlowError::GitSyncFailed("invalid git object size".into()))?;
+                return Ok((kind, expected_size));
+            }
+            if hdr.len() > 256 {
+                return Err(TaskFlowError::GitSyncFailed(
+                    "oversized git object header".into(),
+                ));
+            }
+        }
+    }
+
+    fn read_commit_entry_bytes(repo: &Path, entry: &CommitFileEntry) -> TaskFlowResult<Vec<u8>> {
+        match entry {
+            CommitFileEntry::NewBytes(bytes) => Ok(bytes.clone()),
+            CommitFileEntry::ExistingOid(oid) => {
+                let (kind, data) = Self::read_loose_object(repo, oid)?;
+                if kind != GitObjKind::Blob {
+                    return Err(TaskFlowError::GitSyncFailed(format!(
+                        "expected blob for {oid}"
+                    )));
+                }
+                Ok(data)
+            }
+        }
+    }
+
+    fn stream_loose_blob_with(
+        repo: &Path,
+        oid_hex: &str,
+        mut on_part: impl FnMut(Option<u64>, &[u8]),
+    ) -> TaskFlowResult<()> {
+        let path = Self::object_path(repo, oid_hex)?;
+        if !path.exists() {
+            return Err(TaskFlowError::NotFound(format!(
+                "git object {oid_hex} not found"
+            )));
+        }
+        let file = fs::File::open(&path).map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+        let mut decoder = ZlibDecoder::new(std::io::BufReader::new(file));
+        let mut hdr = Vec::with_capacity(64);
+        let mut chunk = [0u8; 64];
+        let (expected_size, remainder_start) = loop {
+            let n = Self::read_retry_eintr(&mut decoder, &mut chunk).map_err(|e| {
+                TaskFlowError::GitSyncFailed(format!("corrupt loose object {oid_hex}: {e}"))
+            })?;
+            if n == 0 {
+                return Err(TaskFlowError::GitSyncFailed(
+                    "invalid loose object header".into(),
+                ));
+            }
+            hdr.extend_from_slice(&chunk[..n]);
+            if let Some(nul_pos) = hdr.iter().position(|&b| b == 0) {
+                let header_str = std::str::from_utf8(&hdr[..nul_pos]).map_err(|_| {
+                    TaskFlowError::GitSyncFailed("non-utf8 git object header".into())
+                })?;
+                let (kind_str, size_str) = header_str.split_once(' ').ok_or_else(|| {
+                    TaskFlowError::GitSyncFailed("malformed git object header".into())
+                })?;
+                let kind = GitObjKind::parse(kind_str).ok_or_else(|| {
+                    TaskFlowError::GitSyncFailed(format!("unknown git object kind '{kind_str}'"))
+                })?;
+                if kind != GitObjKind::Blob {
+                    return Err(TaskFlowError::GitSyncFailed(format!(
+                        "expected blob for {oid_hex}"
+                    )));
+                }
+                let expected_size: u64 = size_str
+                    .parse()
+                    .map_err(|_| TaskFlowError::GitSyncFailed("invalid git object size".into()))?;
+                break (expected_size, nul_pos + 1);
+            }
+            if hdr.len() > 256 {
+                return Err(TaskFlowError::GitSyncFailed(
+                    "oversized git object header".into(),
+                ));
+            }
+        };
+        on_part(Some(expected_size), &[]);
+        let tail = &hdr[remainder_start..];
+        let mut read_total: u64 = tail.len() as u64;
+        if read_total > expected_size {
+            return Err(TaskFlowError::GitSyncFailed(format!(
+                "git object {oid_hex} size mismatch"
+            )));
+        }
+        if !tail.is_empty() {
+            on_part(None, tail);
+        }
+        let mut stream_buf = [0u8; 64 * 1024];
+        loop {
+            match Self::read_retry_eintr(&mut decoder, &mut stream_buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    read_total = read_total.saturating_add(n as u64);
+                    if read_total > expected_size {
+                        return Err(TaskFlowError::GitSyncFailed(format!(
+                            "git object {oid_hex} size mismatch"
+                        )));
+                    }
+                    on_part(None, &stream_buf[..n]);
+                }
+                Err(e) => {
+                    return Err(TaskFlowError::GitSyncFailed(format!(
+                        "corrupt loose object {oid_hex}: {e}"
+                    )));
+                }
+            }
+        }
+        if read_total != expected_size {
+            return Err(TaskFlowError::GitSyncFailed(format!(
+                "git object {oid_hex} size mismatch"
+            )));
+        }
+        Ok(())
+    }
+
+    fn stream_loose_blob_sha256(repo: &Path, oid_hex: &str) -> TaskFlowResult<String> {
+        let mut hasher = Sha256::new();
+        Self::stream_loose_blob_with(repo, oid_hex, |_, chunk| {
+            if !chunk.is_empty() {
+                hasher.update(chunk);
+            }
+        })?;
+        Ok(hex_encode(&hasher.finalize()))
+    }
+
+    fn compute_context_digest_from_entries(
+        repo: &Path,
+        files: &BTreeMap<String, CommitFileEntry>,
+    ) -> TaskFlowResult<String> {
+        let mut hasher = Sha256::new();
+        for (rel, entry) in files {
+            if is_context_digest_excluded_path(rel) {
+                continue;
+            }
+            match entry {
+                CommitFileEntry::NewBytes(bytes) => {
+                    hasher.update(rel.as_bytes());
+                    hasher.update([0u8]);
+                    hasher.update((bytes.len() as u64).to_be_bytes());
+                    hasher.update([0u8]);
+                    hasher.update(bytes);
+                }
+                CommitFileEntry::ExistingOid(oid) => {
+                    Self::stream_loose_blob_with(repo, oid, |maybe_len, chunk| {
+                        if let Some(len) = maybe_len {
+                            hasher.update(rel.as_bytes());
+                            hasher.update([0u8]);
+                            hasher.update(len.to_be_bytes());
+                            hasher.update([0u8]);
+                        }
+                        if !chunk.is_empty() {
+                            hasher.update(chunk);
+                        }
+                    })?;
+                }
+            }
+        }
+        Ok(hex_encode(&hasher.finalize()))
+    }
+
     fn commit_tree_oid(repo: &Path, commit_oid: &str) -> TaskFlowResult<String> {
         let (kind, data) = Self::read_loose_object(repo, commit_oid)?;
         if kind != GitObjKind::Commit {
@@ -2466,10 +2941,12 @@ impl BuiltinGitService {
             };
             if mode == "40000" || mode == "040000" {
                 Self::walk_tree_entries(repo, &oid, &full_path, out)?;
-            } else if let Ok((GitObjKind::Blob, blob)) = Self::read_loose_object(repo, &oid) {
+            } else if let Ok((GitObjKind::Blob, size_bytes)) =
+                Self::read_loose_object_header(repo, &oid)
+            {
                 out.push(ContextFileEntry {
                     path: full_path,
-                    size_bytes: blob.len() as u64,
+                    size_bytes,
                 });
             }
         }
@@ -2657,7 +3134,11 @@ impl BuiltinGitService {
         Ok(oids)
     }
 
-    fn unpack_packfile_into_repo(repo: &Path, pack: &[u8]) -> TaskFlowResult<usize> {
+    fn unpack_packfile_into_repo(
+        repo: &Path,
+        pack: &[u8],
+        max_obj_bytes: usize,
+    ) -> TaskFlowResult<usize> {
         if pack.len() < 32 || &pack[..4] != b"PACK" {
             return Err(TaskFlowError::GitSyncFailed("invalid PACK header".into()));
         }
@@ -2685,7 +3166,7 @@ impl BuiltinGitService {
             Ref { base_oid: String, delta: Vec<u8> },
         }
 
-        let mut offset_to_oid: HashMap<usize, String> = HashMap::with_capacity(count);
+        let mut offset_to_oid: HashMap<usize, String> = HashMap::with_capacity(count.min(4096));
         let mut base_cache = PackBaseCache::new(8 * 1024 * 1024, 64);
         let mut pending: Vec<(usize, PendingDelta)> = Vec::new();
 
@@ -2709,6 +3190,11 @@ impl BuiltinGitService {
                         "truncated object header".into(),
                     ));
                 }
+                if shift >= usize::BITS as usize {
+                    return Err(TaskFlowError::GitSyncFailed(
+                        "PACK object header size overflow".into(),
+                    ));
+                }
                 let b = pack[pos];
                 pos += 1;
                 size |= ((b & 0x7f) as usize) << shift;
@@ -2725,7 +3211,8 @@ impl BuiltinGitService {
                         4 => GitObjKind::Tag,
                         _ => unreachable!(),
                     };
-                    let (consumed, data) = inflate_pack_entry(&pack[pos..body_end], size)?;
+                    let (consumed, data) =
+                        inflate_pack_entry(&pack[pos..body_end], size, max_obj_bytes)?;
                     pos += consumed;
                     let oid = Self::write_loose_object(repo, kind, &data)?;
                     offset_to_oid.insert(entry_offset, oid.clone());
@@ -2745,12 +3232,19 @@ impl BuiltinGitService {
                         }
                         b = pack[pos];
                         pos += 1;
-                        back_off = ((back_off + 1) << 7) | ((b & 0x7f) as usize);
+                        back_off = back_off
+                            .checked_add(1)
+                            .and_then(|v| v.checked_shl(7))
+                            .map(|v| v | ((b & 0x7f) as usize))
+                            .ok_or_else(|| {
+                                TaskFlowError::GitSyncFailed("OFS_DELTA offset overflow".into())
+                            })?;
                     }
                     let base_offset = entry_offset.checked_sub(back_off).ok_or_else(|| {
                         TaskFlowError::GitSyncFailed("invalid OFS_DELTA back offset".into())
                     })?;
-                    let (consumed, delta) = inflate_pack_entry(&pack[pos..body_end], size)?;
+                    let (consumed, delta) =
+                        inflate_pack_entry(&pack[pos..body_end], size, max_obj_bytes)?;
                     pos += consumed;
                     pending.push((entry_offset, PendingDelta::Ofs { base_offset, delta }));
                 }
@@ -2761,7 +3255,8 @@ impl BuiltinGitService {
                     }
                     let base_oid = hex_encode(&pack[pos..pos + 20]);
                     pos += 20;
-                    let (consumed, delta) = inflate_pack_entry(&pack[pos..body_end], size)?;
+                    let (consumed, delta) =
+                        inflate_pack_entry(&pack[pos..body_end], size, max_obj_bytes)?;
                     pos += consumed;
                     pending.push((entry_offset, PendingDelta::Ref { base_oid, delta }));
                 }
@@ -2784,7 +3279,7 @@ impl BuiltinGitService {
                             .cloned()
                             .and_then(|oid| base_cache.get_or_load(repo, &oid));
                         if let Some((kind, base_bytes)) = base_resolved {
-                            let data = apply_git_delta(&base_bytes, delta)?;
+                            let data = apply_git_delta(&base_bytes, delta, max_obj_bytes)?;
                             let oid = Self::write_loose_object(repo, kind, &data)?;
                             offset_to_oid.insert(entry_offset, oid.clone());
                             base_cache.insert(oid, kind, data);
@@ -2795,7 +3290,7 @@ impl BuiltinGitService {
                     }
                     PendingDelta::Ref { base_oid, delta } => {
                         if let Some((kind, base_bytes)) = base_cache.get_or_load(repo, base_oid) {
-                            let data = apply_git_delta(&base_bytes, delta)?;
+                            let data = apply_git_delta(&base_bytes, delta, max_obj_bytes)?;
                             let oid = Self::write_loose_object(repo, kind, &data)?;
                             offset_to_oid.insert(entry_offset, oid.clone());
                             base_cache.insert(oid, kind, data);
@@ -2992,15 +3487,29 @@ fn encode_pack_obj_header(out: &mut Vec<u8>, type_id: u8, mut size: usize) {
     }
 }
 
-fn inflate_pack_entry(input: &[u8], expected_size: usize) -> TaskFlowResult<(usize, Vec<u8>)> {
+fn inflate_pack_entry(
+    input: &[u8],
+    expected_size: usize,
+    max_obj_bytes: usize,
+) -> TaskFlowResult<(usize, Vec<u8>)> {
+    if expected_size > max_obj_bytes {
+        return Err(TaskFlowError::GitSyncFailed(format!(
+            "PACK entry declared size {expected_size} exceeds limit {max_obj_bytes}"
+        )));
+    }
     let mut decomp = Decompress::new(true);
-    let mut out = vec![0u8; expected_size.max(64)];
+    let mut out = vec![0u8; expected_size.clamp(64, 64 * 1024)];
     let mut total_out = 0usize;
     let mut total_in = 0usize;
 
     loop {
         if total_out == out.len() {
-            out.resize(out.len().saturating_mul(2).max(1024), 0);
+            let next_len = out
+                .len()
+                .saturating_mul(2)
+                .min(expected_size.saturating_add(64))
+                .max(out.len().saturating_add(64));
+            out.resize(next_len, 0);
         }
         let before_in = decomp.total_in();
         let before_out = decomp.total_out();
@@ -3013,8 +3522,15 @@ fn inflate_pack_entry(input: &[u8], expected_size: usize) -> TaskFlowResult<(usi
             .map_err(|e| {
                 TaskFlowError::GitSyncFailed(format!("zlib pack decompress error: {e}"))
             })?;
-        total_in += (decomp.total_in() - before_in) as usize;
-        total_out += (decomp.total_out() - before_out) as usize;
+        let consumed_in = (decomp.total_in() - before_in) as usize;
+        let produced_out = (decomp.total_out() - before_out) as usize;
+        total_in += consumed_in;
+        total_out += produced_out;
+        if total_out > expected_size {
+            return Err(TaskFlowError::GitSyncFailed(format!(
+                "PACK entry exceeded expected size {expected_size}"
+            )));
+        }
         match status {
             FlateStatus::StreamEnd => {
                 out.truncate(total_out);
@@ -3026,7 +3542,7 @@ fn inflate_pack_entry(input: &[u8], expected_size: usize) -> TaskFlowResult<(usi
                 return Ok((total_in, out));
             }
             FlateStatus::Ok | FlateStatus::BufError => {
-                if total_in >= input.len() && total_out != expected_size {
+                if consumed_in == 0 && produced_out == 0 && total_out < out.len() {
                     return Err(TaskFlowError::GitSyncFailed(
                         "unexpected EOF while inflating PACK entry".into(),
                     ));
@@ -3036,7 +3552,7 @@ fn inflate_pack_entry(input: &[u8], expected_size: usize) -> TaskFlowResult<(usi
     }
 }
 
-fn apply_git_delta(base: &[u8], delta: &[u8]) -> TaskFlowResult<Vec<u8>> {
+fn apply_git_delta(base: &[u8], delta: &[u8], max_obj_bytes: usize) -> TaskFlowResult<Vec<u8>> {
     let (src_size, mut pos) = read_delta_varint(delta, 0)?;
     if src_size != base.len() {
         return Err(TaskFlowError::GitSyncFailed(format!(
@@ -3045,9 +3561,14 @@ fn apply_git_delta(base: &[u8], delta: &[u8]) -> TaskFlowResult<Vec<u8>> {
         )));
     }
     let (dst_size, next_pos) = read_delta_varint(delta, pos)?;
+    if dst_size > max_obj_bytes {
+        return Err(TaskFlowError::GitSyncFailed(format!(
+            "delta result size {dst_size} exceeds limit {max_obj_bytes}"
+        )));
+    }
     pos = next_pos;
 
-    let mut out = Vec::with_capacity(dst_size);
+    let mut out = Vec::with_capacity(dst_size.min(64 * 1024));
     while pos < delta.len() {
         let cmd = delta[pos];
         pos += 1;
@@ -3086,15 +3607,15 @@ fn apply_git_delta(base: &[u8], delta: &[u8]) -> TaskFlowResult<Vec<u8>> {
                 copy_len = 0x10000;
             }
             let end = copy_off.saturating_add(copy_len);
-            if end > base.len() {
+            if end > base.len() || out.len().saturating_add(copy_len) > dst_size {
                 return Err(TaskFlowError::GitSyncFailed(
-                    "delta copy out of base bounds".into(),
+                    "delta copy out of bounds".into(),
                 ));
             }
             out.extend_from_slice(&base[copy_off..end]);
         } else if cmd != 0 {
             let lit_len = cmd as usize;
-            if pos + lit_len > delta.len() {
+            if pos + lit_len > delta.len() || out.len().saturating_add(lit_len) > dst_size {
                 return Err(delta_eof());
             }
             out.extend_from_slice(&delta[pos..pos + lit_len]);
@@ -3123,6 +3644,9 @@ fn read_delta_varint(buf: &[u8], mut pos: usize) -> TaskFlowResult<(usize, usize
     let mut val = 0usize;
     let mut shift = 0usize;
     loop {
+        if shift >= usize::BITS as usize {
+            return Err(TaskFlowError::GitSyncFailed("delta varint overflow".into()));
+        }
         let b = *buf.get(pos).ok_or_else(delta_eof)?;
         pos += 1;
         val |= ((b & 0x7f) as usize) << shift;
@@ -3265,19 +3789,50 @@ fn parse_receive_pack_request(
     Ok((commands, caps, &payload[pos..]))
 }
 
-fn maybe_gunzip(headers: &HeaderMap, body: &[u8]) -> TaskFlowResult<Vec<u8>> {
+async fn maybe_gunzip_async(
+    headers: &HeaderMap,
+    body: Bytes,
+    max_bytes: usize,
+) -> Result<Vec<u8>, (StatusCode, String)> {
     let is_gzip = headers
         .get(header::CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|s| s.eq_ignore_ascii_case("gzip"));
     if !is_gzip {
+        if max_bytes > 0 && body.len() > max_bytes {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "pack payload exceeds max_pack_size_bytes".into(),
+            ));
+        }
         return Ok(body.to_vec());
     }
-    let mut dec = GzDecoder::new(body);
-    let mut out = Vec::new();
-    dec.read_to_end(&mut out)
-        .map_err(|e| TaskFlowError::InvalidRequest(format!("gzip decode error: {e}")))?;
-    Ok(out)
+    tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        if max_bytes > 0 {
+            let mut dec = MultiGzDecoder::new(&body[..]).take((max_bytes as u64).saturating_add(1));
+            dec.read_to_end(&mut out)
+                .map_err(|e| (StatusCode::BAD_REQUEST, format!("gzip decode error: {e}")))?;
+            if out.len() > max_bytes {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "pack payload exceeds max_pack_size_bytes".into(),
+                ));
+            }
+        } else {
+            let mut dec = MultiGzDecoder::new(&body[..]);
+            dec.read_to_end(&mut out)
+                .map_err(|e| (StatusCode::BAD_REQUEST, format!("gzip decode error: {e}")))?;
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("gunzip task failed: {e}"),
+        )
+    })?
 }
 
 fn extract_auth_token(raw_header: &str) -> Option<String> {
@@ -3368,22 +3923,26 @@ fn hex_decode_oid(oid_hex: &str) -> TaskFlowResult<[u8; 20]> {
     Ok(out)
 }
 
+fn is_context_digest_excluded_path(rel: &str) -> bool {
+    rel == ".git"
+        || rel.starts_with(".git/")
+        || rel == ".taskflow/runtime_state.json"
+        || rel == ".taskflow/runtime_epoch"
+        || rel == ".taskflow/runtime"
+        || rel.starts_with(".taskflow/runtime/")
+        || rel == ".taskflow/runtime.staging"
+        || rel.starts_with(".taskflow/runtime.staging/")
+        || rel == ".taskflow/runtime.old"
+        || rel.starts_with(".taskflow/runtime.old/")
+        || rel == "tmp"
+        || rel.starts_with("tmp/")
+}
+
+#[cfg(test)]
 fn compute_in_memory_context_digest(files: &BTreeMap<String, Vec<u8>>) -> String {
     let mut hasher = Sha256::new();
     for (rel, bytes) in files {
-        if rel == ".git"
-            || rel.starts_with(".git/")
-            || rel == ".taskflow/runtime_state.json"
-            || rel == ".taskflow/runtime_epoch"
-            || rel == ".taskflow/runtime"
-            || rel.starts_with(".taskflow/runtime/")
-            || rel == ".taskflow/runtime.staging"
-            || rel.starts_with(".taskflow/runtime.staging/")
-            || rel == ".taskflow/runtime.old"
-            || rel.starts_with(".taskflow/runtime.old/")
-            || rel == "tmp"
-            || rel.starts_with("tmp/")
-        {
+        if is_context_digest_excluded_path(rel) {
             continue;
         }
         hasher.update(rel.as_bytes());
@@ -4428,9 +4987,11 @@ mod tests {
             let clean_ws = BuiltinGitService::validate_workspace_id(&ws_repo)
                 .unwrap()
                 .to_string();
-            let payload = maybe_gunzip(&headers, &body).unwrap();
+            let payload = maybe_gunzip_async(&headers, body, git.config.max_pack_size_bytes)
+                .await
+                .unwrap();
             let ws_lock = git.workspace_lock(&clean_ws).await;
-            let guard = ws_lock.lock_owned().await;
+            let guard = ws_lock.read_owned().await;
             let repo = git.repo_path(&clean_ws).unwrap();
             let (wants, haves, caps, saw_done) = parse_upload_pack_request(&payload).unwrap();
             if !saw_done || wants.is_empty() {
@@ -4528,7 +5089,7 @@ mod tests {
         // Early cancellation: dropping the streaming Body must release ws_lock promptly.
         let repo = svc.repo_path("WS-STREAM-1").unwrap();
         let ws_lock = svc.workspace_lock("WS-STREAM-1").await;
-        let guard = ws_lock.clone().lock_owned().await;
+        let guard = ws_lock.clone().read_owned().await;
         let resp = BuiltinGitService::spawn_rust_upload_pack_stream(
             repo,
             vec![c2.commit_sha.clone()],
@@ -4537,12 +5098,12 @@ mod tests {
             guard,
         );
         drop(resp);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ws_lock.lock())
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ws_lock.write())
             .await
             .expect("ws_lock must be released promptly when streaming response is dropped");
 
         // Sanity check full stream bytes and legacy `side-band` (<=1000B pkt-line) framing.
-        let guard2 = ws_lock.lock_owned().await;
+        let guard2 = ws_lock.read_owned().await;
         let resp2 = BuiltinGitService::spawn_rust_upload_pack_stream(
             svc.repo_path("WS-STREAM-1").unwrap(),
             vec![c2.commit_sha],
@@ -4913,9 +5474,11 @@ mod tests {
             let clean_ws = BuiltinGitService::validate_workspace_id(&ws_repo)
                 .unwrap()
                 .to_string();
-            let payload = maybe_gunzip(&headers, &body).unwrap();
+            let payload = maybe_gunzip_async(&headers, body, git.config.max_pack_size_bytes)
+                .await
+                .unwrap();
             let ws_lock = git.workspace_lock(&clean_ws).await;
-            let guard = ws_lock.lock_owned().await;
+            let guard = ws_lock.read_owned().await;
             let repo = git.repo_path(&clean_ws).unwrap();
             let (wants, haves, caps, saw_done) = parse_upload_pack_request(&payload).unwrap();
             if wants.is_empty() || !saw_done {
@@ -5045,5 +5608,191 @@ mod tests {
         .to_string();
         assert_eq!(fetched_sha, expected_tip);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn structural_sharing_commit_preserves_untouched_blob_oid_and_digest_parity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = BuiltinGitService::new(BuiltinGitConfig {
+            repos_dir: tmp.path().join("repos").to_string_lossy().to_string(),
+            keep_recent_epochs: 1,
+            default_token_ttl_secs: 600,
+            ..Default::default()
+        })
+        .unwrap();
+        svc.ensure_repo("WS-STRUCT-1").await.unwrap();
+        let repo = svc.repo_path("WS-STRUCT-1").unwrap();
+        let branch = "ws/WS-STRUCT-1/epoch-1";
+
+        let big_bytes: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+        let (out1, _) = svc
+            .mutate_workspace_files_extended(
+                "WS-STRUCT-1",
+                branch,
+                None,
+                1,
+                1,
+                "structural sharing goal",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                &[
+                    WorkspaceFileOp::UpsertBytes {
+                        path: "assets/big.bin".into(),
+                        content: big_bytes.clone(),
+                    },
+                    WorkspaceFileOp::UpsertBytes {
+                        path: "notes/a.txt".into(),
+                        content: b"version-1\n".to_vec(),
+                    },
+                ],
+                "commit rev 1",
+            )
+            .await
+            .unwrap();
+
+        let extract_blob_oids = |commit_sha: &str| -> BTreeMap<String, String> {
+            let tree = BuiltinGitService::commit_tree_oid(&repo, commit_sha).unwrap();
+            let mut entries = BTreeMap::new();
+            let mut modes = BTreeMap::new();
+            BuiltinGitService::collect_tree_entries(&repo, &tree, "", &mut entries, &mut modes)
+                .unwrap();
+            entries
+                .into_iter()
+                .filter_map(|(p, e)| match e {
+                    CommitFileEntry::ExistingOid(oid) => Some((p, oid)),
+                    CommitFileEntry::NewBytes(_) => None,
+                })
+                .collect()
+        };
+
+        let oids_rev1 = extract_blob_oids(&out1.commit_sha);
+        let big_oid_rev1 = oids_rev1.get("assets/big.bin").cloned().unwrap();
+
+        let (out2, _) = svc
+            .mutate_workspace_files_extended(
+                "WS-STRUCT-1",
+                branch,
+                Some(&out1.commit_sha),
+                1,
+                2,
+                "structural sharing goal",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                &[
+                    WorkspaceFileOp::UpsertBytes {
+                        path: "notes/a.txt".into(),
+                        content: b"version-2-updated\n".to_vec(),
+                    },
+                    WorkspaceFileOp::UpsertBytes {
+                        path: "drafts/DRF-1/DRAFT.md".into(),
+                        content: b"# Draft 1\n".to_vec(),
+                    },
+                ],
+                "commit rev 2",
+            )
+            .await
+            .unwrap();
+
+        let oids_rev2 = extract_blob_oids(&out2.commit_sha);
+        assert_eq!(
+            oids_rev2.get("assets/big.bin").map(String::as_str),
+            Some(big_oid_rev1.as_str()),
+            "untouched large blob OID must be reused across commits"
+        );
+
+        let tree2 = BuiltinGitService::commit_tree_oid(&repo, &out2.commit_sha).unwrap();
+        let mut entries2 = BTreeMap::new();
+        let mut modes2 = BTreeMap::new();
+        BuiltinGitService::collect_tree_entries(&repo, &tree2, "", &mut entries2, &mut modes2)
+            .unwrap();
+        let mut full_files = BTreeMap::new();
+        for (rel, entry) in entries2 {
+            let bytes = BuiltinGitService::read_commit_entry_bytes(&repo, &entry).unwrap();
+            full_files.insert(rel, bytes);
+        }
+        assert_eq!(
+            out2.context_digest_sha256,
+            compute_in_memory_context_digest(&full_files),
+            "streaming context digest must match in-memory byte-for-byte digest"
+        );
+
+        let listed = svc
+            .list_files_at_commit("WS-STRUCT-1", &out2.commit_sha)
+            .await
+            .unwrap();
+        let big_entry = listed
+            .iter()
+            .find(|e| e.path == "assets/big.bin")
+            .expect("assets/big.bin present in listing");
+        assert_eq!(big_entry.size_bytes, big_bytes.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn maybe_gunzip_rejects_gzip_bomb_over_max_bytes() {
+        use flate2::write::GzEncoder;
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&vec![b'A'; 64 * 1024]).unwrap();
+        let compressed = enc.finish().unwrap();
+        assert!(compressed.len() < 1024);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        let err = super::maybe_gunzip_async(&headers, Bytes::from(compressed), 1024)
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[test]
+    fn pack_inflate_and_delta_guards_fail_fast_without_hang_or_overflow() {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(b"hello world!").unwrap();
+        let full_zlib = enc.finish().unwrap();
+        // Strip the 4-byte Adler-32 trailer so total_out hits expected_size=12 without StreamEnd
+        let truncated = &full_zlib[..full_zlib.len() - 4];
+        let err = super::inflate_pack_entry(truncated, 12, 1024 * 1024).unwrap_err();
+        assert!(err.to_string().contains("unexpected EOF"), "{err}");
+
+        let over_varint = vec![0x80u8; 16];
+        let err = super::read_delta_varint(&over_varint, 0).unwrap_err();
+        assert!(err.to_string().contains("overflow"), "{err}");
+
+        let mut cache = super::BoundedSha256Cache::new(2);
+        cache.insert("oid1".into(), "sha1".into());
+        cache.insert("oid2".into(), "sha2".into());
+        cache.insert("oid3".into(), "sha3".into());
+        assert!(cache.get("oid1").is_none());
+        assert_eq!(cache.get("oid2").map(String::as_str), Some("sha2"));
+        assert_eq!(cache.get("oid3").map(String::as_str), Some("sha3"));
+    }
+
+    #[test]
+    fn collect_tree_entries_skips_gitlinks_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        BuiltinGitService::init_bare_repo_on_disk(repo).unwrap();
+        let blob_oid =
+            BuiltinGitService::write_loose_object(repo, GitObjKind::Blob, b"hi").unwrap();
+        let decode_hex = |s: &str| -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let sub_oid_bytes = decode_hex("0123456789abcdef0123456789abcdef01234567");
+        let blob_oid_bytes = decode_hex(&blob_oid);
+
+        let mut raw_tree = Vec::new();
+        raw_tree.extend_from_slice(b"100644 a.txt\0");
+        raw_tree.extend_from_slice(&blob_oid_bytes);
+        raw_tree.extend_from_slice(b"160000 submod\0");
+        raw_tree.extend_from_slice(&sub_oid_bytes);
+        let tree_oid =
+            BuiltinGitService::write_loose_object(repo, GitObjKind::Tree, &raw_tree).unwrap();
+
+        let mut files = BTreeMap::new();
+        let mut modes = BTreeMap::new();
+        BuiltinGitService::collect_tree_entries(repo, &tree_oid, "", &mut files, &mut modes)
+            .unwrap();
+        assert!(files.contains_key("a.txt"));
+        assert!(!files.contains_key("submod"));
     }
 }

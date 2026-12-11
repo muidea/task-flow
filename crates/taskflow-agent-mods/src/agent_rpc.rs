@@ -1459,14 +1459,33 @@ async fn get_workspace_file_download(
     verify_cluster_token(&s.cluster_token, &headers)?;
     let ws_id = validate_workspace_id_segment(&ws_id)?;
     let git_handle = s.git_handle.clone();
-    let (std_file, content_disposition, mime_type) = tokio::task::spawn_blocking(move || {
-        let git = git_handle
-            .acquire()
-            .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-        git.open_scoped_file_for_download_live(&ws_id, q.work_dir.as_deref(), q.scope, &q.path)
-    })
-    .await
-    .map_err(|e| TaskFlowError::Internal(format!("open download task join error: {e}")))??;
+    let tail_bytes = q.tail_bytes;
+    let (std_file, content_disposition, mime_type, tail_truncated) =
+        tokio::task::spawn_blocking(move || {
+            let git = git_handle
+                .acquire()
+                .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+            let (mut std_file, content_disposition, mime_type) = git
+                .open_scoped_file_for_download_live(
+                    &ws_id,
+                    q.work_dir.as_deref(),
+                    q.scope,
+                    &q.path,
+                )?;
+            let mut truncated = false;
+            if let Some(tail) = tail_bytes.filter(|&n| n > 0)
+                && let Ok(meta) = std_file.metadata()
+                && meta.len() > tail
+            {
+                use std::io::{Seek, SeekFrom};
+                if std_file.seek(SeekFrom::Start(meta.len() - tail)).is_ok() {
+                    truncated = true;
+                }
+            }
+            Ok::<_, TaskFlowError>((std_file, content_disposition, mime_type, truncated))
+        })
+        .await
+        .map_err(|e| TaskFlowError::Internal(format!("open download task join error: {e}")))??;
 
     let file = tokio::fs::File::from_std(std_file);
     let stream = try_unfold(
@@ -1481,12 +1500,16 @@ async fn get_workspace_file_download(
         },
     );
 
-    Response::builder()
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime_type)
         .header(header::CONTENT_DISPOSITION, content_disposition)
         .header("X-Content-Type-Options", "nosniff")
-        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CACHE_CONTROL, "no-store");
+    if tail_truncated {
+        builder = builder.header("X-TaskFlow-Tail-Truncated", "1");
+    }
+    builder
         .body(Body::from_stream(stream))
         .map_err(|e| TaskFlowError::Internal(format!("build download response failed: {e}")).into())
 }
