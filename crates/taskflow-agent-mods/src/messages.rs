@@ -4,8 +4,8 @@ use taskflow_proto::{
     ActivateWorkspaceRequest, AgentTriageRequest, AgentWorkspaceActionRequest, ConsoleStreamEvent,
     ExecuteWorkspaceItemRequest, GcWorkspaceRequest, PrefetchWorkspaceRequest, PushDataRepoRequest,
     QuiesceWorkspaceRequest, RefreshDataRepoRequest, SyncDataRepoConfigRequest,
-    SyncWorkspaceFilesRequest, SyncWorkspaceResourcesRequest, TaskFlowError, TaskFlowResult,
-    WorkspaceInputCommand,
+    SyncWorkspaceFilesRequest, SyncWorkspaceMetadataRequest, SyncWorkspaceResourcesRequest,
+    TaskFlowError, TaskFlowResult, WorkspaceInputCommand,
 };
 use tokio::sync::broadcast;
 
@@ -35,6 +35,9 @@ pub struct WorkspaceRefreshDataRepoMsg(pub RefreshDataRepoRequest);
 
 #[derive(Debug, Clone)]
 pub struct WorkspaceSyncDataRepoConfigMsg(pub SyncDataRepoConfigRequest);
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceSyncMetadataMsg(pub SyncWorkspaceMetadataRequest);
 
 #[derive(Debug, Clone)]
 pub struct WorkspaceFencedEvent {

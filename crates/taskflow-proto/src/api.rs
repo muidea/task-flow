@@ -487,6 +487,8 @@ pub struct CreateWorkspaceRequest {
     pub default_acp_model: Option<String>,
     #[serde(default)]
     pub default_acp_thought_level: Option<String>,
+    #[serde(default)]
+    pub context_manifest: Option<WorkspaceContextManifest>,
 }
 
 fn default_owner_group() -> String {
@@ -519,6 +521,8 @@ pub struct PatchWorkspaceRequest {
     pub default_acp_model: Option<String>,
     #[serde(default)]
     pub default_acp_thought_level: Option<String>,
+    #[serde(default)]
+    pub context_manifest: Option<WorkspaceContextManifest>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1062,6 +1066,8 @@ pub struct RepoGitStatus {
     #[serde(default)]
     pub remote_checked_at: Option<String>,
     #[serde(default)]
+    pub diff_stat_summary: Option<String>,
+    #[serde(default)]
     pub error: Option<String>,
 }
 
@@ -1094,6 +1100,7 @@ impl RepoGitStatus {
             behind_count: None,
             remote_checked_live: false,
             remote_checked_at: None,
+            diff_stat_summary: None,
             error: None,
         }
     }
@@ -1107,6 +1114,44 @@ pub struct WorkspaceGitStatusQuery {
     pub scope: GitStatusScopeFilter,
     #[serde(default)]
     pub force: bool,
+    #[serde(default)]
+    pub include_diff_stat: bool,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HarvestAuditQuery {
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SyncDeliveryStateRequest {
+    #[serde(default)]
+    pub draft_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub commit_sha: Option<String>,
+    #[serde(default)]
+    pub release_tag: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncDeliveryStateResponse {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub updated_draft_ids: Vec<String>,
+    #[serde(default)]
+    pub flushed_draft_md_ids: Vec<String>,
+    #[serde(default)]
+    pub deferred_draft_md_flush: bool,
+    #[serde(default)]
+    pub commit_sha: Option<String>,
+    #[serde(default)]
+    pub release_tag: Option<String>,
+    pub synced_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

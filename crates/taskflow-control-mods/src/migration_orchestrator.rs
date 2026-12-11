@@ -1103,6 +1103,8 @@ async fn activate_on_target(
                 .filter(|u| !u.is_empty())
                 .map(|u| u.trim_end_matches('/').to_string()),
             orchestrator_token: Some(lease.derive_orchestrator_token(&ws_after.workspace_id)),
+            context_manifest: ws_after.context_manifest.clone(),
+            metadata_version: ws_after.metadata_version,
         },
         scoped_git_token: scoped_tok,
         resolved_resources,

@@ -1010,17 +1010,30 @@ impl SerialHandler for StateLedgerHandler {
                             let mut summary = crate::subsession_lifecycle::extract_outcome_preview(
                                 msg.req.structured_outcome.as_ref(),
                             );
-                            if summary.is_none()
+                            let mut reported_turn_id =
+                                crate::subsession_lifecycle::extract_outcome_turn_id(
+                                    msg.req.structured_outcome.as_ref(),
+                                );
+                            if (summary.is_none() || reported_turn_id.is_none())
                                 && let Ok(it) = lease.get_task_item(trigger_item_id).await
                             {
-                                summary = crate::subsession_lifecycle::extract_outcome_preview(
-                                    it.structured_outcome.as_ref(),
-                                );
+                                if summary.is_none() {
+                                    summary = crate::subsession_lifecycle::extract_outcome_preview(
+                                        it.structured_outcome.as_ref(),
+                                    );
+                                }
+                                if reported_turn_id.is_none() {
+                                    reported_turn_id =
+                                        crate::subsession_lifecycle::extract_outcome_turn_id(
+                                            it.structured_outcome.as_ref(),
+                                        );
+                                }
                             }
                             if let Ok(reclaimed) = lease
                                 .complete_main_subsession_reclaim(
                                     &msg.workspace_id,
                                     trigger_item_id,
+                                    reported_turn_id.as_deref(),
                                     summary.as_deref(),
                                 )
                                 .await
@@ -1153,6 +1166,34 @@ impl SerialHandler for StateLedgerHandler {
                                 req_item_error.as_deref(),
                             )
                             .await;
+                        let can_flush_delivery_md = if let Ok(lease) = repo_handle.acquire() {
+                            lease
+                                .get_workspace(&ws_id)
+                                .await
+                                .map(|w| {
+                                    !matches!(
+                                        w.status,
+                                        WorkspaceStatus::Active
+                                            | WorkspaceStatus::AwaitingInput
+                                            | WorkspaceStatus::Migrating
+                                    )
+                                })
+                                .unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        if can_flush_delivery_md {
+                            let _ = crate::subsession_lifecycle::flush_pending_delivery_markdown_for_workspace(
+                                &repo_handle,
+                                git_handle.as_ref(),
+                                &http,
+                                &cluster_token,
+                                advertise_url.as_deref(),
+                                &ws_id,
+                                None,
+                            )
+                            .await;
+                        }
                         if !triggered_followup
                             && let (Some(st), Some(ref trigger_item_id)) =
                                 (req_item_status, req_trigger_item_id)
@@ -1828,6 +1869,8 @@ pub(crate) async fn reactivate_fenced_workspace(
                 .filter(|u| !u.is_empty())
                 .map(|u| u.trim_end_matches('/').to_string()),
             orchestrator_token: Some(lease.derive_orchestrator_token(&ws.workspace_id)),
+            context_manifest: ws.context_manifest.clone(),
+            metadata_version: ws.metadata_version,
         },
         scoped_git_token: effective_scoped_tok,
         resolved_resources,
@@ -1983,11 +2026,95 @@ pub(crate) async fn maybe_auto_review_and_followup_draft(
         return false;
     }
 
+    let ws_opt = lease.get_workspace(workspace_id).await.ok();
+    let common_goal = ws_opt
+        .as_ref()
+        .map(|w| w.common_goal.clone())
+        .filter(|s| !s.trim().is_empty());
+    let mut t0_buf = String::new();
+    if let Some(ref ws) = ws_opt
+        && let GitRepoSource::BuiltinManaged { .. } = ws.git_source
+        && let Some(ref head_sha) = ws.head_commit_sha
+        && let Some(gh) = git_handle
+        && let Ok(gl) = gh.acquire()
+    {
+        let effective_manifest = ws.context_manifest.clone().unwrap_or_default();
+        for rel in effective_manifest.tier0_charter_files.iter().take(2) {
+            if let Ok(Some(bytes)) = gl.read_file_at_commit(workspace_id, head_sha, rel).await {
+                let text = String::from_utf8_lossy(&bytes);
+                let clean = text.trim();
+                if !clean.is_empty() {
+                    if !t0_buf.is_empty() {
+                        t0_buf.push_str("\n---\n");
+                    }
+                    let take = clean.chars().take(1200).collect::<String>();
+                    t0_buf.push_str(&format!("[{rel}]\n{take}"));
+                    if t0_buf.chars().count() >= 1500 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let t0_charter_excerpt = if t0_buf.is_empty() {
+        None
+    } else {
+        Some(t0_buf.chars().take(1500).collect())
+    };
+    let diff_stat_summary = if let Some(ref ws) = ws_opt
+        && !matches!(
+            ws.status,
+            WorkspaceStatus::Unbound | WorkspaceStatus::Migrating
+        )
+        && let Some(ref node_id) = ws.assigned_node_id
+        && let Ok(node) = lease.get_node(node_id).await
+        && node.node.admin_status == taskflow_proto::NodeAdminStatus::Online
+        && node.node.health_status == taskflow_proto::NodeHealthStatus::Healthy
+        && !node.node.endpoint.trim().is_empty()
+        && !node.node.endpoint.starts_with("sim://")
+        && let Some(gh) = git_handle
+    {
+        crate::control_http::fetch_live_workspace_git_status(
+            repo_handle,
+            gh,
+            http,
+            cluster_token,
+            control_advertise_url,
+            ws,
+            &node,
+            &taskflow_proto::WorkspaceGitStatusQuery {
+                refresh_remote: false,
+                scope: taskflow_proto::GitStatusScopeFilter::Data,
+                force: false,
+                include_diff_stat: true,
+                base_sha: None,
+            },
+            std::time::Duration::from_secs(3),
+        )
+        .await
+        .ok()
+        .and_then(|res| {
+            res.data_repo
+                .diff_stat_summary
+                .or(res.workspace_repo.diff_stat_summary)
+        })
+    } else {
+        None
+    };
+
+    let evidence = crate::draft_triage::AutoReviewEvidence {
+        turn_harvest: completed_item.turn_harvest.clone(),
+        diff_stat_summary,
+        t0_charter_excerpt,
+        common_goal,
+    };
+
     let verdict = crate::draft_triage::review_completed_draft_execution(
         &lease,
         &draft,
         &completed_item,
         &settings,
+        Some(&evidence),
     )
     .await;
 

@@ -4436,8 +4436,17 @@ export function initDraftsModule(ctx) {
     }
   });
 
+  function openDispatchedForWorkspace(wsId) {
+    ds.subTab = 'DISPATCHED';
+    ds.workspace = wsId || 'ALL';
+    ds.execState = 'ALL';
+    ds.hasAttachments = false;
+    loadDraftsView();
+  }
+
   return {
     loadDraftsView,
+    openDispatchedForWorkspace,
     refreshDraftsBadge,
     openQuickCapture,
     cleanupModal,

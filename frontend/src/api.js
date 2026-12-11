@@ -941,4 +941,18 @@ export class TaskFlowApiClient {
       body: JSON.stringify({}),
     });
   }
+
+  getWorkspaceHarvestAudit(wsId, { refresh = false } = {}) {
+    const flag = refresh ? 'true' : 'false';
+    return this._request(
+      `/workspaces/${encodeURIComponent(wsId)}/harvest-audit?refresh=${flag}`
+    );
+  }
+
+  syncWorkspaceDeliveryState(wsId, payload = {}) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/sync-delivery-state`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  }
 }

@@ -48,14 +48,14 @@ use taskflow_proto::{
     CredentialReferencesResponse, CredentialSummary, DataRepoStatusSummary,
     DeleteSharedResourceResponse, DeleteWorkspaceFileQuery, DispatchWorkspaceFilesRequest,
     ExecuteWorkspaceItemRequest, GcWorkspaceRequest, GitRemoteSyncState, GitRepoScope,
-    GitRepoSource, GitStatusSource, HostedWorkspaceSnapshot, HostingMode,
-    ListManagedSubsessionsResponse, ManagedSubsessionReviewDecision, ManagedSubsessionStatus,
-    MigrateWorkspaceRequest, MigrationMode, MigrationOrder, MkdirWorkspaceFileRequest,
-    NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest, NodeHeartbeatResponse,
-    PatchCredentialRequest, PatchNodeRequest, PatchSharedResourceRequest, PatchTaskItemRequest,
-    PatchWorkTaskRequest, PatchWorkspaceRequest, PreviewWorkspaceResourcesRequest,
-    ProcessDataStoreConfig, PushDataRepoRequest, PushDataRepoResponse,
-    PutWorkspaceFileContentRequest, PutWorkspaceResourcesRequest,
+    GitRepoSource, GitStatusSource, HarvestAuditCheckItem, HarvestAuditLevel, HarvestAuditQuery,
+    HostedWorkspaceSnapshot, HostingMode, ListManagedSubsessionsResponse,
+    ManagedSubsessionReviewDecision, ManagedSubsessionStatus, MigrateWorkspaceRequest,
+    MigrationMode, MigrationOrder, MkdirWorkspaceFileRequest, NodeAdminStatus, NodeHealthStatus,
+    NodeHeartbeatRequest, NodeHeartbeatResponse, PatchCredentialRequest, PatchNodeRequest,
+    PatchSharedResourceRequest, PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest,
+    PreviewWorkspaceResourcesRequest, ProcessDataStoreConfig, PushDataRepoRequest,
+    PushDataRepoResponse, PutWorkspaceFileContentRequest, PutWorkspaceResourcesRequest,
     ReclaimWorkspaceSubsessionsRequest, ReclaimWorkspaceSubsessionsResponse,
     RefreshDataRepoRequest, RefreshDataRepoResponse, ReleaseManifest, RenameWorkspaceFileRequest,
     RepoGitStatus, ReportWorkspaceStatusRequest, ReviewManagedSubsessionRequest,
@@ -63,8 +63,9 @@ use taskflow_proto::{
     RuntimeSnapshotQuery, SessionUpdateRecord, SharedResource, SharedResourceListQuery,
     SharedResourceMutationResponse, SharedResourceReferencesResponse, StreamTicketResponse,
     SubmitProposalsRequest, SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse,
-    SyncDataRepoConfigRequest, SyncDataRepoConfigResponse, SyncWorkspaceFilesRequest,
-    SyncWorkspaceFilesResponse, SyncWorkspaceResourcesApiRequest, TaskFlowError, TaskItem,
+    SyncDataRepoConfigRequest, SyncDataRepoConfigResponse, SyncDeliveryStateRequest,
+    SyncDeliveryStateResponse, SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse,
+    SyncWorkspaceMetadataRequest, SyncWorkspaceResourcesApiRequest, TaskFlowError, TaskItem,
     TaskItemAction, TaskItemActionRequest, TaskItemStatus, TaskPriority,
     TriggerControlUpdateRequest, TriggerNodeUpdateRequest, TurnAttachmentRef, UpdateCheckRequest,
     UpdateJob, UpdateRole, UpdateStatusResponse, UploadChatAttachmentsResponse,
@@ -74,13 +75,14 @@ use taskflow_proto::{
     WorkspaceFileDownloadQuery, WorkspaceFileEntry, WorkspaceFileMutationResponse,
     WorkspaceFileScope, WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
     WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceFileZone, WorkspaceGitStatusQuery,
-    WorkspaceGitStatusResponse, WorkspaceInputAck, WorkspaceInputCommand, WorkspaceInputPayload,
-    WorkspaceListQuery, WorkspaceRecoveryContextResponse, WorkspaceResourcesView,
-    WorkspaceSessionHistoryResponse, WorkspaceStatus, WorkspaceTmpStatsResponse,
-    build_content_disposition_attachment, classify_workspace_file_zone,
-    decode_bounded_utf8_preview, detect_is_binary, guess_mime_type, is_ephemeral_subsession_key,
-    normalize_and_validate_dir_path, normalize_and_validate_workspace_file_path,
-    resolve_preview_mode_and_limit, sanitize_git_url_for_display, sanitize_session_key,
+    WorkspaceGitStatusResponse, WorkspaceHarvestAuditReport, WorkspaceInputAck,
+    WorkspaceInputCommand, WorkspaceInputPayload, WorkspaceListQuery,
+    WorkspaceRecoveryContextResponse, WorkspaceResourcesView, WorkspaceSessionHistoryResponse,
+    WorkspaceStatus, WorkspaceTmpStatsResponse, build_content_disposition_attachment,
+    classify_workspace_file_zone, decode_bounded_utf8_preview, detect_is_binary, guess_mime_type,
+    is_ephemeral_subsession_key, normalize_and_validate_dir_path,
+    normalize_and_validate_workspace_file_path, resolve_preview_mode_and_limit,
+    sanitize_git_url_for_display, sanitize_session_key,
     topics::{
         CONTROL_ITEMS_ACTION, CONTROL_NODES_HEARTBEAT, CONTROL_NODES_PATCH, CONTROL_NODES_REGISTER,
         CONTROL_PROPOSALS_SUBMIT, CONTROL_WORKSPACES_ACTION, CONTROL_WORKSPACES_REPORT,
@@ -650,6 +652,14 @@ fn build_router(state: HttpState) -> Router {
         .route(
             "/api/v1/workspaces/{ws_id}/git-status",
             get(get_workspace_git_status),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/sync-delivery-state",
+            post(post_sync_workspace_delivery_state),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/harvest-audit",
+            get(get_workspace_harvest_audit),
         )
         .route(
             "/api/v1/workspaces/{ws_id}/actions",
@@ -1421,6 +1431,15 @@ async fn patch_workspace(
     check_admin_auth(&s, &headers)?;
     validate_process_data_store(req.process_data_store.as_ref())?;
     let pds_patched = req.process_data_store.is_some();
+    let metadata_patched = req.name.is_some()
+        || req.common_goal.is_some()
+        || req.retention_policy.is_some()
+        || req.routing_keywords.is_some()
+        || req.affinity_tags.is_some()
+        || req.context_manifest.is_some()
+        || req.priority.is_some()
+        || req.default_acp_model.is_some()
+        || req.default_acp_thought_level.is_some();
     let catalog_relevant = req.name.is_some()
         || req.common_goal.is_some()
         || req.routing_keywords.is_some()
@@ -1430,7 +1449,7 @@ async fn patch_workspace(
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
     let mut updated = lease.patch_workspace(&ws_id, req).await?;
-    if pds_patched
+    let online_node_ep = if (pds_patched || metadata_patched)
         && updated.status != WorkspaceStatus::Unbound
         && let Some(ref node_id) = updated.assigned_node_id
         && let Ok(node) = lease.get_node(node_id).await
@@ -1439,6 +1458,12 @@ async fn patch_workspace(
         && !node.node.endpoint.trim().is_empty()
         && !node.node.endpoint.starts_with("sim://")
     {
+        Some(node.node.endpoint)
+    } else {
+        None
+    };
+
+    if pds_patched && let Some(ref ep) = online_node_ep {
         let resolved_pds = crate::resource_sync::resolve_workspace_pds_for_agent(
             &lease,
             updated.process_data_store.as_ref(),
@@ -1454,16 +1479,11 @@ async fn patch_workspace(
             "/agent/v1/workspaces/{}/data-repo/config",
             updated.workspace_id
         );
-        if let Ok(resp) = agent_files_post_with(
-            &s.int_http,
-            &s.cluster_token,
-            &node.node.endpoint,
-            &url_path,
-        )
-        .timeout(Duration::from_secs(5))
-        .json(&sync_req)
-        .send()
-        .await
+        if let Ok(resp) = agent_files_post_with(&s.int_http, &s.cluster_token, ep, &url_path)
+            .timeout(Duration::from_secs(5))
+            .json(&sync_req)
+            .send()
+            .await
             && resp.status().is_success()
             && let Ok(parsed) = resp.json::<SyncDataRepoConfigResponse>().await
             && lease
@@ -1480,6 +1500,35 @@ async fn patch_workspace(
             && let Ok(fresh) = lease.get_workspace(&updated.workspace_id).await
         {
             updated = fresh;
+        }
+    }
+
+    if metadata_patched && let Some(ref ep) = online_node_ep {
+        let meta_req = SyncWorkspaceMetadataRequest {
+            workspace_id: updated.workspace_id.clone(),
+            epoch: updated.current_epoch,
+            instance_token: updated.instance_token.clone().unwrap_or_default(),
+            name: Some(updated.name.clone()),
+            common_goal: Some(updated.common_goal.clone()),
+            retention_policy: Some(updated.retention_policy.clone()),
+            context_manifest: updated.context_manifest.clone(),
+            metadata_version: updated.metadata_version,
+        };
+        let url_path = format!(
+            "/agent/v1/workspaces/{}/metadata/sync",
+            updated.workspace_id
+        );
+        if let Err(err) = agent_files_post_with(&s.int_http, &s.cluster_token, ep, &url_path)
+            .timeout(Duration::from_secs(5))
+            .json(&meta_req)
+            .send()
+            .await
+        {
+            tracing::warn!(
+                workspace_id = %updated.workspace_id,
+                error = %err,
+                "best-effort workspace metadata/sync push failed"
+            );
         }
     }
     if catalog_relevant {
@@ -1962,6 +2011,7 @@ fn build_control_cache_workspace_git_status(
         behind_count: None,
         remote_checked_live: false,
         remote_checked_at: None,
+        diff_stat_summary: None,
         error,
     }
 }
@@ -2003,6 +2053,7 @@ fn build_control_cache_data_git_status(ws: &Workspace, error: Option<String>) ->
         behind_count: None,
         remote_checked_live: false,
         remote_checked_at: None,
+        diff_stat_summary: None,
         error,
     }
 }
@@ -2077,34 +2128,18 @@ async fn cross_check_builtin_workspace_git_status(
     }
 }
 
-async fn get_workspace_git_status(
-    State(s): State<HttpState>,
-    headers: HeaderMap,
-    Path(ws_id): Path<String>,
-    Query(q): Query<WorkspaceGitStatusQuery>,
-) -> Result<Json<WorkspaceGitStatusResponse>, AppHttpError> {
-    check_admin_auth(&s, &headers)?;
-    let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
-    let checked_at = chrono::Utc::now().to_rfc3339();
-
-    if !can_live || node.is_none() {
-        let notice = if ws.status == WorkspaceStatus::Migrating {
-            "工作区正在迁移中，暂不执行实时 Git 检测".to_string()
-        } else if ws.assigned_node_id.is_none() {
-            "工作区尚未绑定节点，当前展示控制面缓存".to_string()
-        } else {
-            "承载节点离线或不可用，当前展示控制面缓存".to_string()
-        };
-        return Ok(Json(WorkspaceGitStatusResponse {
-            workspace_id: ws.workspace_id.clone(),
-            node_id: ws.assigned_node_id.clone(),
-            checked_at,
-            workspace_repo: build_control_cache_workspace_git_status(&ws, Some(notice.clone())),
-            data_repo: build_control_cache_data_git_status(&ws, Some(notice)),
-        }));
-    }
-
-    let n = node.expect("checked Some");
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_live_workspace_git_status(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: &ServiceHandle<BuiltinGitService>,
+    http: &reqwest::Client,
+    cluster_token: &str,
+    control_advertise_url: Option<&str>,
+    ws: &Workspace,
+    n: &WorkerNodeView,
+    q: &WorkspaceGitStatusQuery,
+    timeout: Duration,
+) -> Result<WorkspaceGitStatusResponse, String> {
     let (
         workspace_git_repo_url,
         workspace_base_ref,
@@ -2118,11 +2153,11 @@ async fn get_workspace_git_status(
                 base_ref.clone()
             };
             let (url, tok) = if q.scope.includes_workspace() && q.refresh_remote {
-                if let Ok(gl) = s.git_handle.acquire() {
+                if let Ok(gl) = git_handle.acquire() {
                     let _ = gl.ensure_repo(&ws.workspace_id).await;
                     let u = gl.resolve_git_repo_url(
                         &ws.workspace_id,
-                        s.control_advertise_url.as_deref(),
+                        control_advertise_url,
                         &n.node.endpoint,
                     );
                     let t = gl
@@ -2146,7 +2181,7 @@ async fn get_workspace_git_status(
             repo_url, base_ref, ..
         } => {
             let tok = if q.scope.includes_workspace() && q.refresh_remote {
-                if let Ok(lease) = s.repo_handle.acquire() {
+                if let Ok(lease) = repo_handle.acquire() {
                     crate::resource_sync::resolve_external_git_token(&lease, &ws.git_source, None)
                         .await
                 } else {
@@ -2172,7 +2207,7 @@ async fn get_workspace_git_status(
         .filter(|s| !s.trim().is_empty());
 
     let resolved_pds = if q.scope.includes_data() && q.refresh_remote {
-        if let Ok(lease) = s.repo_handle.acquire() {
+        if let Ok(lease) = repo_handle.acquire() {
             crate::resource_sync::resolve_workspace_pds_for_agent(
                 &lease,
                 ws.process_data_store.as_ref(),
@@ -2203,80 +2238,104 @@ async fn get_workspace_git_status(
         workspace_scoped_git_token,
         process_data_store: resolved_pds,
         data_expected_branch,
+        include_diff_stat: q.include_diff_stat,
+        base_sha: q.base_sha.clone(),
     };
 
     let url_path = format!("/agent/v1/workspaces/{}/git-status", ws.workspace_id);
-    let rpc_res = agent_files_post_with(
-        &s.stream_http,
-        &s.cluster_token,
-        &n.node.endpoint,
-        &url_path,
-    )
-    .timeout(Duration::from_secs(25))
-    .json(&agent_req)
-    .send()
-    .await;
+    let rpc_res = agent_files_post_with(http, cluster_token, &n.node.endpoint, &url_path)
+        .timeout(timeout)
+        .json(&agent_req)
+        .send()
+        .await;
 
     match rpc_res {
         Ok(resp) if resp.status().is_success() => {
             match resp.json::<WorkspaceGitStatusResponse>().await {
                 Ok(mut live) => {
                     live.node_id = Some(n.node.node_id.clone());
-                    if !q.scope.includes_workspace() {
-                        live.workspace_repo = build_control_cache_workspace_git_status(&ws, None);
-                    } else {
-                        cross_check_builtin_workspace_git_status(&s, &ws, &mut live.workspace_repo)
-                            .await;
-                    }
-                    if !q.scope.includes_data() {
-                        live.data_repo = build_control_cache_data_git_status(&ws, None);
-                    }
-                    Ok(Json(live))
+                    Ok(live)
                 }
-                Err(e) => {
-                    let msg = format!("解析节点 Git 状态响应失败，已回退为控制面缓存: {e}");
-                    Ok(Json(WorkspaceGitStatusResponse {
-                        workspace_id: ws.workspace_id.clone(),
-                        node_id: ws.assigned_node_id.clone(),
-                        checked_at,
-                        workspace_repo: build_control_cache_workspace_git_status(
-                            &ws,
-                            Some(msg.clone()),
-                        ),
-                        data_repo: build_control_cache_data_git_status(&ws, Some(msg)),
-                    }))
-                }
+                Err(e) => Err(format!(
+                    "解析节点 Git 状态响应失败，已回退为控制面缓存: {e}"
+                )),
             }
         }
         Ok(resp) => {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            let msg = format!(
+            Err(format!(
                 "节点 Git 状态接口返回 {status}，已回退为控制面缓存{}",
                 if body.trim().is_empty() {
                     String::new()
                 } else {
                     format!(": {}", body.chars().take(120).collect::<String>())
                 }
-            );
-            Ok(Json(WorkspaceGitStatusResponse {
-                workspace_id: ws.workspace_id.clone(),
-                node_id: ws.assigned_node_id.clone(),
-                checked_at,
-                workspace_repo: build_control_cache_workspace_git_status(&ws, Some(msg.clone())),
-                data_repo: build_control_cache_data_git_status(&ws, Some(msg)),
-            }))
+            ))
         }
-        Err(e) => {
-            let msg = format!("节点暂不可达，已回退为控制面缓存: {e}");
-            Ok(Json(WorkspaceGitStatusResponse {
-                workspace_id: ws.workspace_id.clone(),
-                node_id: ws.assigned_node_id.clone(),
-                checked_at,
-                workspace_repo: build_control_cache_workspace_git_status(&ws, Some(msg.clone())),
-                data_repo: build_control_cache_data_git_status(&ws, Some(msg)),
-            }))
+        Err(e) => Err(format!("节点暂不可达，已回退为控制面缓存: {e}")),
+    }
+}
+
+async fn get_workspace_git_status(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Query(q): Query<WorkspaceGitStatusQuery>,
+) -> Result<Json<WorkspaceGitStatusResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let (ws, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
+    let checked_at = chrono::Utc::now().to_rfc3339();
+
+    if !can_live || node.is_none() {
+        let notice = if ws.status == WorkspaceStatus::Migrating {
+            "工作区正在迁移中，暂不执行实时 Git 检测".to_string()
+        } else if ws.assigned_node_id.is_none() {
+            "工作区尚未绑定节点，当前展示控制面缓存".to_string()
+        } else {
+            "承载节点离线或不可用，当前展示控制面缓存".to_string()
+        };
+        return Ok(Json(WorkspaceGitStatusResponse {
+            workspace_id: ws.workspace_id.clone(),
+            node_id: ws.assigned_node_id.clone(),
+            checked_at,
+            workspace_repo: build_control_cache_workspace_git_status(&ws, Some(notice.clone())),
+            data_repo: build_control_cache_data_git_status(&ws, Some(notice)),
+        }));
+    }
+
+    let n = node.expect("checked Some");
+    match fetch_live_workspace_git_status(
+        &s.repo_handle,
+        &s.git_handle,
+        &s.stream_http,
+        &s.cluster_token,
+        s.control_advertise_url.as_deref(),
+        &ws,
+        &n,
+        &q,
+        Duration::from_secs(25),
+    )
+    .await
+    {
+        Ok(mut live) => {
+            if !q.scope.includes_workspace() {
+                live.workspace_repo = build_control_cache_workspace_git_status(&ws, None);
+            } else {
+                cross_check_builtin_workspace_git_status(&s, &ws, &mut live.workspace_repo).await;
+            }
+            if !q.scope.includes_data() {
+                live.data_repo = build_control_cache_data_git_status(&ws, None);
+            }
+            Ok(Json(live))
         }
+        Err(msg) => Ok(Json(WorkspaceGitStatusResponse {
+            workspace_id: ws.workspace_id.clone(),
+            node_id: ws.assigned_node_id.clone(),
+            checked_at,
+            workspace_repo: build_control_cache_workspace_git_status(&ws, Some(msg.clone())),
+            data_repo: build_control_cache_data_git_status(&ws, Some(msg)),
+        })),
     }
 }
 
@@ -3989,7 +4048,664 @@ async fn post_clean_workspace_tmp(
     }
     let parsed = serde_json::from_slice::<CleanWorkspaceTmpResponse>(&bytes)
         .map_err(|e| TaskFlowError::Internal(format!("decode tmp/clean response: {e}")))?;
+    if let Ok(lease) = s.repo_handle.acquire() {
+        let _ = lease
+            .update_workspace_harvest_audit(&ws.workspace_id, None)
+            .await;
+    }
     Ok(Json(parsed))
+}
+
+fn normalize_validated_commit_sha(raw: Option<&str>) -> Result<Option<String>, AppHttpError> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if !(7..=40).contains(&val.len()) || !val.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(TaskFlowError::InvalidRequest(
+            "commit_sha must be 7-40 ASCII hexadecimal characters".into(),
+        )
+        .into());
+    }
+    Ok(Some(val.to_ascii_lowercase()))
+}
+
+fn normalize_validated_release_tag(raw: Option<&str>) -> Result<Option<String>, AppHttpError> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if val.len() > 64
+        || val.starts_with('-')
+        || val.starts_with('/')
+        || val.ends_with('/')
+        || val.contains("..")
+        || !val
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/' | '+' | '@'))
+    {
+        return Err(TaskFlowError::InvalidRequest(
+            "release_tag contains unsupported or unsafe characters".into(),
+        )
+        .into());
+    }
+    Ok(Some(val.to_string()))
+}
+
+async fn post_sync_workspace_delivery_state(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Json(req): Json<SyncDeliveryStateRequest>,
+) -> Result<Json<SyncDeliveryStateResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let commit_sha = normalize_validated_commit_sha(req.commit_sha.as_deref())?;
+    let release_tag = normalize_validated_release_tag(req.release_tag.as_deref())?;
+    if commit_sha.is_none() && release_tag.is_none() {
+        return Err(TaskFlowError::InvalidRequest(
+            "at least one of commit_sha or release_tag must be provided".into(),
+        )
+        .into());
+    }
+    let _note_checked = req
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.chars().count() > 500 {
+                Err(AppHttpError(TaskFlowError::InvalidRequest(
+                    "note exceeds 500 characters".into(),
+                )))
+            } else {
+                Ok(s.to_string())
+            }
+        })
+        .transpose()?;
+
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let _ws = lease.get_workspace(&ws_id).await?;
+
+    let target_ids: Vec<String> = match req.draft_ids {
+        Some(ids) => {
+            let mut dedup = Vec::new();
+            for raw_id in ids {
+                let id = raw_id.trim().to_string();
+                if !id.is_empty() && !dedup.contains(&id) {
+                    dedup.push(id);
+                }
+            }
+            if dedup.is_empty() {
+                return Err(TaskFlowError::InvalidRequest(
+                    "draft_ids cannot be empty when specified".into(),
+                )
+                .into());
+            }
+            dedup
+        }
+        None => lease
+            .list_workspace_drafts_for_delivery_sync(&ws_id, None)
+            .await?
+            .into_iter()
+            .filter(|d| d.status == taskflow_proto::DraftStatus::Dispatched)
+            .map(|d| d.draft_id)
+            .collect(),
+    };
+
+    if target_ids.is_empty() {
+        return Ok(Json(SyncDeliveryStateResponse {
+            workspace_id: ws_id,
+            updated_draft_ids: Vec::new(),
+            flushed_draft_md_ids: Vec::new(),
+            deferred_draft_md_flush: false,
+            commit_sha,
+            release_tag,
+            synced_at: chrono::Utc::now().to_rfc3339(),
+        }));
+    }
+
+    let _draft_guards =
+        crate::draft_http::acquire_sorted_draft_guards(s.dispatching_drafts.clone(), &target_ids)
+            .await?;
+    let updated_drafts = lease
+        .record_drafts_delivery_state(
+            &ws_id,
+            &target_ids,
+            commit_sha.as_deref(),
+            release_tag.as_deref(),
+        )
+        .await?;
+    let updated_ids: Vec<String> = updated_drafts.iter().map(|d| d.draft_id.clone()).collect();
+    let _ = lease.update_workspace_harvest_audit(&ws_id, None).await;
+
+    let ws_now = lease.get_workspace(&ws_id).await?;
+    let is_ws_busy = matches!(
+        ws_now.status,
+        WorkspaceStatus::Active | WorkspaceStatus::AwaitingInput | WorkspaceStatus::Migrating
+    ) || lease
+        .list_workspace_items(&ws_id)
+        .await
+        .map(|items| items.into_iter().any(|it| it.is_blocking_serial_dispatch()))
+        .unwrap_or(false);
+
+    let (flushed_ids, deferred) = if updated_ids.is_empty() {
+        (Vec::new(), false)
+    } else if is_ws_busy {
+        (Vec::new(), true)
+    } else {
+        match crate::subsession_lifecycle::flush_pending_delivery_markdown_for_workspace(
+            &s.repo_handle,
+            Some(&s.git_handle),
+            &s.int_http,
+            &s.cluster_token,
+            s.control_advertise_url.as_deref(),
+            &ws_id,
+            Some(&updated_ids),
+        )
+        .await
+        {
+            Ok(flushed) => (flushed, false),
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id = %ws_id,
+                    error = %err,
+                    "sync-delivery-state deferred DRAFT.md flush after DB commit"
+                );
+                (Vec::new(), true)
+            }
+        }
+    };
+
+    Ok(Json(SyncDeliveryStateResponse {
+        workspace_id: ws_id,
+        updated_draft_ids: updated_ids,
+        flushed_draft_md_ids: flushed_ids,
+        deferred_draft_md_flush: deferred,
+        commit_sha,
+        release_tag,
+        synced_at: chrono::Utc::now().to_rfc3339(),
+    }))
+}
+
+fn escalate_audit_level(current: &mut HarvestAuditLevel, target: HarvestAuditLevel) {
+    match (*current, target) {
+        (_, HarvestAuditLevel::Drift) => *current = HarvestAuditLevel::Drift,
+        (HarvestAuditLevel::Healthy, HarvestAuditLevel::Attention) => {
+            *current = HarvestAuditLevel::Attention
+        }
+        _ => {}
+    }
+}
+
+async fn get_workspace_harvest_audit(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Query(q): Query<HarvestAuditQuery>,
+) -> Result<Json<WorkspaceHarvestAuditReport>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    let lease = s
+        .repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let ws = lease.get_workspace(&ws_id).await?;
+
+    if !q.refresh
+        && let Some(mut cached) = ws.last_harvest_audit.clone()
+        && let Some(ref ts) = ws.last_harvest_audited_at
+        && let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(ts)
+    {
+        let age = chrono::Utc::now() - parsed.with_timezone(&chrono::Utc);
+        if age < chrono::Duration::seconds(30) {
+            cached.cached = true;
+            return Ok(Json(cached));
+        }
+    }
+
+    let (_, node, can_live) = resolve_workspace_file_target(&s, &ws_id).await?;
+    let live_node = node
+        .as_ref()
+        .filter(|n| can_live && !n.node.endpoint.starts_with("sim://"));
+    let node_online = live_node.is_some();
+
+    let items = lease.list_workspace_items(&ws_id).await.unwrap_or_default();
+    let ws_drafts = lease
+        .list_workspace_drafts_for_delivery_sync(&ws_id, None)
+        .await
+        .unwrap_or_default();
+    let subsessions = lease
+        .list_workspace_managed_subsessions(&ws_id)
+        .await
+        .unwrap_or_default();
+
+    let mut level = HarvestAuditLevel::Healthy;
+    let mut checks = Vec::with_capacity(5);
+
+    // 1. outcome_integrity
+    let mut completed_with_gaps = Vec::new();
+    let mut completed_missing_harvest = Vec::new();
+    let mut has_blocked = false;
+    let mut recent_completed: Vec<_> = items
+        .iter()
+        .filter(|it| it.status == TaskItemStatus::Completed)
+        .collect();
+    recent_completed.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    for it in recent_completed.into_iter().take(10) {
+        if let Some(ref th) = it.turn_harvest {
+            let ga = th
+                .goal_alignment
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase();
+            if ga == "BLOCKED" {
+                has_blocked = true;
+            }
+            if ga == "PARTIAL" || ga == "BLOCKED" || !th.open_items.is_empty() {
+                completed_with_gaps.push(format!(
+                    "{} (goal_alignment={}, open_items={})",
+                    it.item_id,
+                    if ga.is_empty() { "UNSET" } else { ga.as_str() },
+                    th.open_items.len()
+                ));
+            }
+        } else {
+            completed_missing_harvest.push(it.item_id.clone());
+        }
+    }
+    if !completed_with_gaps.is_empty() {
+        escalate_audit_level(
+            &mut level,
+            if has_blocked {
+                HarvestAuditLevel::Drift
+            } else {
+                HarvestAuditLevel::Attention
+            },
+        );
+        checks.push(HarvestAuditCheckItem {
+            key: "outcome_integrity".into(),
+            title: "轮次收割完整性".into(),
+            status: "WARN".into(),
+            summary: format!(
+                "发现 {} 个已完成执行项存在 PARTIAL/BLOCKED 或未闭环条目",
+                completed_with_gaps.len()
+            ),
+            details: completed_with_gaps,
+        });
+    } else if !completed_missing_harvest.is_empty() {
+        escalate_audit_level(&mut level, HarvestAuditLevel::Attention);
+        checks.push(HarvestAuditCheckItem {
+            key: "outcome_integrity".into(),
+            title: "轮次收割完整性".into(),
+            status: "INFO".into(),
+            summary: format!(
+                "{} 个已完成执行项缺少结构化 TurnHarvest 记录",
+                completed_missing_harvest.len()
+            ),
+            details: completed_missing_harvest,
+        });
+    } else {
+        checks.push(HarvestAuditCheckItem {
+            key: "outcome_integrity".into(),
+            title: "轮次收割完整性".into(),
+            status: "OK".into(),
+            summary: "近期已完成执行项均已结构化收割且无未闭环条目".into(),
+            details: Vec::new(),
+        });
+    }
+
+    // 2. draft_action_sync
+    let dispatched_drafts: Vec<_> = ws_drafts
+        .iter()
+        .filter(|d| d.status == taskflow_proto::DraftStatus::Dispatched)
+        .collect();
+    let pending_dispatched_drafts = dispatched_drafts.len() as u32;
+    let mut reclaim_failed = Vec::new();
+    let mut reclaim_pending = Vec::new();
+    let mut gaps_found = Vec::new();
+    let mut awaiting_delivery_sync = Vec::new();
+
+    for d in &dispatched_drafts {
+        match d.subsession_reclaim_status {
+            Some(taskflow_proto::SubsessionReclaimStatus::ReclaimFailed) => {
+                reclaim_failed.push(d.draft_id.clone());
+            }
+            Some(
+                taskflow_proto::SubsessionReclaimStatus::PendingMainReclaim
+                | taskflow_proto::SubsessionReclaimStatus::MainReclaiming,
+            ) => {
+                reclaim_pending.push(d.draft_id.clone());
+            }
+            _ => {}
+        }
+        if d.last_review_status.as_deref() == Some("GAPS_FOUND") {
+            gaps_found.push(d.draft_id.clone());
+        } else if d.delivered_commit_sha.is_none()
+            && ws.data_repo_head_sha.is_some()
+            && d.dispatched_item_id.as_deref().is_some_and(|iid| {
+                items
+                    .iter()
+                    .any(|it| it.item_id == iid && it.status == TaskItemStatus::Completed)
+            })
+        {
+            awaiting_delivery_sync.push(d.draft_id.clone());
+        }
+    }
+
+    if !reclaim_failed.is_empty() || !gaps_found.is_empty() {
+        escalate_audit_level(
+            &mut level,
+            if !reclaim_failed.is_empty() {
+                HarvestAuditLevel::Drift
+            } else {
+                HarvestAuditLevel::Attention
+            },
+        );
+        let mut details = Vec::new();
+        if !reclaim_failed.is_empty() {
+            details.push(format!("回收失败: {}", reclaim_failed.join(", ")));
+        }
+        if !gaps_found.is_empty() {
+            details.push(format!("审查发现遗漏: {}", gaps_found.join(", ")));
+        }
+        checks.push(HarvestAuditCheckItem {
+            key: "draft_action_sync".into(),
+            title: "草案与交付状态同步".into(),
+            status: "WARN".into(),
+            summary: format!(
+                "{} 个已分派草案存在异常或待补全项",
+                reclaim_failed.len() + gaps_found.len()
+            ),
+            details,
+        });
+    } else if !reclaim_pending.is_empty() || !awaiting_delivery_sync.is_empty() {
+        escalate_audit_level(&mut level, HarvestAuditLevel::Attention);
+        let mut details = Vec::new();
+        if !reclaim_pending.is_empty() {
+            details.push(format!("待主会话回收: {}", reclaim_pending.join(", ")));
+        }
+        if !awaiting_delivery_sync.is_empty() {
+            details.push(format!(
+                "待同步交付 Commit: {}",
+                awaiting_delivery_sync.join(", ")
+            ));
+        }
+        checks.push(HarvestAuditCheckItem {
+            key: "draft_action_sync".into(),
+            title: "草案与交付状态同步".into(),
+            status: "INFO".into(),
+            summary: format!(
+                "{} 个已分派草案等待收口或同步交付状态（保持 DISPATCHED 供人工终验）",
+                reclaim_pending.len() + awaiting_delivery_sync.len()
+            ),
+            details,
+        });
+    } else {
+        checks.push(HarvestAuditCheckItem {
+            key: "draft_action_sync".into(),
+            title: "草案与交付状态同步".into(),
+            status: "OK".into(),
+            summary: if pending_dispatched_drafts == 0 {
+                "当前工作区无待处理 DISPATCHED 草案".into()
+            } else {
+                format!("{pending_dispatched_drafts} 个已分派草案状态与交付记录已对齐")
+            },
+            details: Vec::new(),
+        });
+    }
+
+    // 3. data_repo_anchor_parity & 4. tmp_dir_cleanliness (only live probed on refresh=true)
+    let mut tmp_reclaimable_bytes = 0u64;
+    if ws.process_data_store.as_ref().is_none_or(|p| !p.enabled) {
+        checks.push(HarvestAuditCheckItem {
+            key: "data_repo_anchor_parity".into(),
+            title: "数据仓库基线与脏工作区核对".into(),
+            status: "SKIPPED".into(),
+            summary: "工作区未启用独立数据目录（process_data_store），已跳过".into(),
+            details: Vec::new(),
+        });
+    } else if !q.refresh {
+        checks.push(HarvestAuditCheckItem {
+            key: "data_repo_anchor_parity".into(),
+            title: "数据仓库基线与脏工作区核对".into(),
+            status: "SKIPPED".into(),
+            summary: "缓存检查未触发实时节点探测（可点击刷新触发 ?refresh=true）".into(),
+            details: Vec::new(),
+        });
+    } else if let Some(n) = live_node {
+        match fetch_live_workspace_git_status(
+            &s.repo_handle,
+            &s.git_handle,
+            &s.int_http,
+            &s.cluster_token,
+            s.control_advertise_url.as_deref(),
+            &ws,
+            n,
+            &WorkspaceGitStatusQuery {
+                refresh_remote: false,
+                scope: taskflow_proto::GitStatusScopeFilter::Data,
+                force: false,
+                include_diff_stat: true,
+                base_sha: None,
+            },
+            Duration::from_secs(3),
+        )
+        .await
+        {
+            Ok(live) => {
+                let db_sha = ws.data_repo_head_sha.as_deref();
+                let live_sha = live.data_repo.head_sha.as_deref();
+                let cfg_branch = ws
+                    .process_data_store
+                    .as_ref()
+                    .and_then(|p| p.effective_branch());
+                let live_branch = live.data_repo.branch.as_deref();
+                if let (Some(cfg_br), Some(live_br)) = (cfg_branch.as_deref(), live_branch)
+                    && cfg_br != live_br
+                {
+                    escalate_audit_level(&mut level, HarvestAuditLevel::Drift);
+                    checks.push(HarvestAuditCheckItem {
+                        key: "data_repo_anchor_parity".into(),
+                        title: "数据仓库基线与脏工作区核对".into(),
+                        status: "WARN".into(),
+                        summary: format!(
+                            "节点数据仓库分支 ({live_br}) 与配置分支 ({cfg_br}) 不一致"
+                        ),
+                        details: live.data_repo.diff_stat_summary.into_iter().collect(),
+                    });
+                } else if let (Some(a), Some(b)) = (db_sha, live_sha)
+                    && a != b
+                {
+                    escalate_audit_level(&mut level, HarvestAuditLevel::Drift);
+                    checks.push(HarvestAuditCheckItem {
+                        key: "data_repo_anchor_parity".into(),
+                        title: "数据仓库基线与脏工作区核对".into(),
+                        status: "WARN".into(),
+                        summary: format!("节点数据仓库 HEAD ({b}) 与控制面记录 ({a}) 不一致"),
+                        details: live.data_repo.diff_stat_summary.into_iter().collect(),
+                    });
+                } else if live.data_repo.has_uncommitted_changes
+                    || live.data_repo.ahead_count.unwrap_or(0) > 0
+                {
+                    escalate_audit_level(&mut level, HarvestAuditLevel::Attention);
+                    let mut details = Vec::new();
+                    if let Some(ds) = live.data_repo.diff_stat_summary {
+                        details.push(ds);
+                    }
+                    checks.push(HarvestAuditCheckItem {
+                        key: "data_repo_anchor_parity".into(),
+                        title: "数据仓库基线与脏工作区核对".into(),
+                        status: "WARN".into(),
+                        summary: format!(
+                            "数据仓库存在 {} 项未提交变更或 {} 个待推送提交",
+                            live.data_repo.dirty_count,
+                            live.data_repo.ahead_count.unwrap_or(0)
+                        ),
+                        details,
+                    });
+                } else {
+                    checks.push(HarvestAuditCheckItem {
+                        key: "data_repo_anchor_parity".into(),
+                        title: "数据仓库基线与脏工作区核对".into(),
+                        status: "OK".into(),
+                        summary: format!(
+                            "数据目录与控制面基线一致（dirty=0, sha={}）",
+                            live_sha.unwrap_or("-")
+                        ),
+                        details: Vec::new(),
+                    });
+                }
+            }
+            Err(err) => {
+                checks.push(HarvestAuditCheckItem {
+                    key: "data_repo_anchor_parity".into(),
+                    title: "数据仓库基线与脏工作区核对".into(),
+                    status: "SKIPPED".into(),
+                    summary: format!("节点探测超时或不可达，已降级跳过: {err}"),
+                    details: Vec::new(),
+                });
+            }
+        }
+    } else {
+        checks.push(HarvestAuditCheckItem {
+            key: "data_repo_anchor_parity".into(),
+            title: "数据仓库基线与脏工作区核对".into(),
+            status: "SKIPPED".into(),
+            summary: "工作区未绑定在线健康节点或处于迁移中，已跳过实时数据目录探测".into(),
+            details: Vec::new(),
+        });
+    }
+
+    if !q.refresh {
+        checks.push(HarvestAuditCheckItem {
+            key: "tmp_dir_cleanliness".into(),
+            title: "临时目录 ($TASKFLOW_TMP_DIR) 整洁度".into(),
+            status: "SKIPPED".into(),
+            summary: "缓存检查未触发实时节点探测（可点击刷新触发 ?refresh=true）".into(),
+            details: Vec::new(),
+        });
+    } else if let Some(n) = live_node {
+        let url_path = format!("/agent/v1/workspaces/{}/tmp/stats", ws.workspace_id);
+        let probe =
+            agent_files_request_with(&s.int_http, &s.cluster_token, &n.node.endpoint, &url_path)
+                .timeout(Duration::from_secs(3))
+                .query(&[("work_dir", ws.work_dir.as_str())])
+                .send()
+                .await;
+        match probe {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(stats) = resp.json::<WorkspaceTmpStatsResponse>().await {
+                    tmp_reclaimable_bytes = stats.total_bytes;
+                    if stats.file_count > 0 || stats.total_bytes > 0 {
+                        escalate_audit_level(&mut level, HarvestAuditLevel::Attention);
+                        checks.push(HarvestAuditCheckItem {
+                            key: "tmp_dir_cleanliness".into(),
+                            title: "临时目录 ($TASKFLOW_TMP_DIR) 整洁度".into(),
+                            status: "WARN".into(),
+                            summary: format!(
+                                "临时目录存在 {} 个残留文件 / {} 字节，可按需清理",
+                                stats.file_count, stats.total_bytes
+                            ),
+                            details: Vec::new(),
+                        });
+                    } else {
+                        checks.push(HarvestAuditCheckItem {
+                            key: "tmp_dir_cleanliness".into(),
+                            title: "临时目录 ($TASKFLOW_TMP_DIR) 整洁度".into(),
+                            status: "OK".into(),
+                            summary: "临时目录为空，无需清理".into(),
+                            details: Vec::new(),
+                        });
+                    }
+                } else {
+                    checks.push(HarvestAuditCheckItem {
+                        key: "tmp_dir_cleanliness".into(),
+                        title: "临时目录 ($TASKFLOW_TMP_DIR) 整洁度".into(),
+                        status: "SKIPPED".into(),
+                        summary: "解析节点临时目录统计失败，已跳过".into(),
+                        details: Vec::new(),
+                    });
+                }
+            }
+            _ => {
+                checks.push(HarvestAuditCheckItem {
+                    key: "tmp_dir_cleanliness".into(),
+                    title: "临时目录 ($TASKFLOW_TMP_DIR) 整洁度".into(),
+                    status: "SKIPPED".into(),
+                    summary: "节点临时目录统计请求超时或不可达，已降级跳过".into(),
+                    details: Vec::new(),
+                });
+            }
+        }
+    } else {
+        checks.push(HarvestAuditCheckItem {
+            key: "tmp_dir_cleanliness".into(),
+            title: "临时目录 ($TASKFLOW_TMP_DIR) 整洁度".into(),
+            status: "SKIPPED".into(),
+            summary: "工作区未绑定在线健康节点或处于迁移中，已跳过临时目录探测".into(),
+            details: Vec::new(),
+        });
+    }
+
+    // 5. orphan_subsessions
+    let stuck_subs: Vec<String> = subsessions
+        .iter()
+        .filter(|sub| {
+            matches!(
+                sub.status,
+                ManagedSubsessionStatus::PendingMainReview | ManagedSubsessionStatus::Reviewing
+            )
+        })
+        .map(|sub| format!("{} ({:?})", sub.subsession_id, sub.status))
+        .collect();
+    if !stuck_subs.is_empty() || !reclaim_failed.is_empty() {
+        escalate_audit_level(
+            &mut level,
+            if !reclaim_failed.is_empty() {
+                HarvestAuditLevel::Drift
+            } else {
+                HarvestAuditLevel::Attention
+            },
+        );
+        let mut details = stuck_subs.clone();
+        for d in &reclaim_failed {
+            details.push(format!("draft reclaim failed: {d}"));
+        }
+        checks.push(HarvestAuditCheckItem {
+            key: "orphan_subsessions".into(),
+            title: "孤立子会话与回收队列".into(),
+            status: "WARN".into(),
+            summary: format!(
+                "{} 个受控子会话或草案回收待处理",
+                stuck_subs.len() + reclaim_failed.len()
+            ),
+            details,
+        });
+    } else {
+        checks.push(HarvestAuditCheckItem {
+            key: "orphan_subsessions".into(),
+            title: "孤立子会话与回收队列".into(),
+            status: "OK".into(),
+            summary: "无滞留或孤立的子会话待回收".into(),
+            details: Vec::new(),
+        });
+    }
+
+    let report = WorkspaceHarvestAuditReport {
+        workspace_id: ws_id.clone(),
+        level,
+        audited_at: chrono::Utc::now().to_rfc3339(),
+        cached: false,
+        node_online,
+        pending_dispatched_drafts,
+        tmp_reclaimable_bytes,
+        checks,
+    };
+    let _ = lease
+        .update_workspace_harvest_audit(&ws_id, Some(&report))
+        .await;
+    Ok(Json(report))
 }
 
 async fn post_workspace_action(
@@ -5453,6 +6169,7 @@ pub(crate) async fn execute_prepared_workspace_turn(
                 thought_level: preflight.req_thought_level.clone(),
                 attachments: preflight.attachments.clone(),
                 system_context: main_system_context,
+                turn_id: None,
             },
         };
         let input_res: Result<WorkspaceInputAck, AppHttpError> =
@@ -6985,6 +7702,10 @@ mod tests {
             node_synced_resource_digest: None,
             default_acp_model: None,
             default_acp_thought_level: None,
+            metadata_version: 1,
+            context_manifest: None,
+            last_harvest_audit: None,
+            last_harvest_audited_at: None,
             active_task_id: None,
             active_item_id: None,
             pending_interaction: None,

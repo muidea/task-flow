@@ -6,12 +6,12 @@ use crate::{
         WorkspacePrefetchMsg, WorkspacePushDataRepoMsg, WorkspaceQuiesceMsg,
         WorkspaceRefreshDataRepoMsg, WorkspaceRuntimeQueryMsg, WorkspaceStreamSubscribeMsg,
         WorkspaceStreamSubscription, WorkspaceSyncDataRepoConfigMsg, WorkspaceSyncFilesMsg,
-        WorkspaceSyncResourcesMsg, WorkspacesSnapshotMsg, decode_reply,
+        WorkspaceSyncMetadataMsg, WorkspaceSyncResourcesMsg, WorkspacesSnapshotMsg, decode_reply,
     },
     session_supervisor::{
         AGENT_TRIAGE_RUN, AGENT_WORKSPACE_DATA_CONFIG_SYNC, AGENT_WORKSPACE_DATA_PUSH,
-        AGENT_WORKSPACE_DATA_REFRESH, AGENT_WORKSPACE_INPUT, AGENT_WORKSPACE_RUNTIME_QUERY,
-        AGENT_WORKSPACE_STREAM_SUB, AGENT_WORKSPACE_SYNC_FILES,
+        AGENT_WORKSPACE_DATA_REFRESH, AGENT_WORKSPACE_INPUT, AGENT_WORKSPACE_METADATA_SYNC,
+        AGENT_WORKSPACE_RUNTIME_QUERY, AGENT_WORKSPACE_STREAM_SUB, AGENT_WORKSPACE_SYNC_FILES,
     },
 };
 use axum::{
@@ -51,8 +51,9 @@ use taskflow_proto::{
     QuiesceWorkspaceRequest, QuiesceWorkspaceResponse, RefreshDataRepoRequest,
     RefreshDataRepoResponse, RuntimeSnapshotQuery, SyncDataRepoConfigRequest,
     SyncDataRepoConfigResponse, SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse,
-    SyncWorkspaceResourcesRequest, SyncWorkspaceResourcesResponse, TaskFlowError, TaskFlowResult,
-    UpdateRole, UploadChatAttachmentsResponse, WorkspaceAction, WorkspaceFileContentQuery,
+    SyncWorkspaceMetadataRequest, SyncWorkspaceMetadataResponse, SyncWorkspaceResourcesRequest,
+    SyncWorkspaceResourcesResponse, TaskFlowError, TaskFlowResult, UpdateRole,
+    UploadChatAttachmentsResponse, WorkspaceAction, WorkspaceFileContentQuery,
     WorkspaceFileContentResponse, WorkspaceFileDownloadQuery, WorkspaceFileScope,
     WorkspaceFileSearchQuery, WorkspaceFileSearchResponse, WorkspaceFileSource,
     WorkspaceFileTreeQuery, WorkspaceFileTreeResponse, WorkspaceGitStatusResponse,
@@ -318,6 +319,10 @@ impl Module for AgentRpcModule {
             .route(
                 "/agent/v1/workspaces/{ws_id}/data-repo/config",
                 post(post_sync_data_repo_config),
+            )
+            .route(
+                "/agent/v1/workspaces/{ws_id}/metadata/sync",
+                post(post_sync_workspace_metadata),
             )
             .route(
                 "/agent/v1/workspaces/{ws_id}/tmp/stats",
@@ -1075,6 +1080,8 @@ async fn get_workspace_files_tree(
                     fallback_base_ref: None,
                     git_repo_url_for_auth: None,
                     scoped_git_token: None,
+                    include_diff_stat: false,
+                    base_sha: None,
                 };
                 let st = git.inspect_repo_git_status(&root, &opts).await;
                 let disk_used_mb = git
@@ -1294,6 +1301,35 @@ async fn post_sync_data_repo_config(
             WorkspaceSyncDataRepoConfigMsg(req),
             MessageOptions {
                 lane_key: Some(format!("data-repo:{ws_id}")),
+                ..Default::default()
+            },
+        )
+        .map_err(map_err)?;
+    let reply = handle
+        .wait(Duration::from_secs(30))
+        .await
+        .map_err(map_err)?;
+    Ok(Json(decode_reply(reply)?))
+}
+
+async fn post_sync_workspace_metadata(
+    State(s): State<AgentRpcState>,
+    headers: HeaderMap,
+    AxumPath(ws_id): AxumPath<String>,
+    Json(mut req): Json<SyncWorkspaceMetadataRequest>,
+) -> Result<Json<SyncWorkspaceMetadataResponse>, RpcHttpError> {
+    verify_cluster_token(&s.cluster_token, &headers)?;
+    reject_if_upgrading(&s.upgrade_in_progress)?;
+    let ws_id = validate_workspace_id_segment(&ws_id)?;
+    req.workspace_id = ws_id.clone();
+    let handle = s
+        .external
+        .request::<_, Value>(
+            AGENT_WORKSPACE_METADATA_SYNC,
+            Destination::Component(ComponentRef::module("session-supervisor")),
+            WorkspaceSyncMetadataMsg(req),
+            MessageOptions {
+                lane_key: Some(format!("ws:{ws_id}")),
                 ..Default::default()
             },
         )

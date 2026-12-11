@@ -448,6 +448,8 @@ pub struct AcpDriverConfig {
     pub attachments: Vec<TurnAttachmentRef>,
     #[serde(default)]
     pub system_context: Option<String>,
+    #[serde(default)]
+    pub turn_id: Option<String>,
 }
 
 fn default_acp_profile_id() -> String {
@@ -468,8 +470,139 @@ impl Default for AcpDriverConfig {
             agent_name: None,
             attachments: Vec::new(),
             system_context: None,
+            turn_id: None,
         }
     }
+}
+
+fn default_metadata_version() -> i64 {
+    1
+}
+
+fn default_tier0_charter_files() -> Vec<String> {
+    vec!["artifacts/product_spec_and_ui_invariants.md".to_string()]
+}
+
+fn default_tier2_index_files() -> Vec<String> {
+    vec![
+        "README.md".to_string(),
+        "artifacts/delivery_status_and_release_checklist.md".to_string(),
+    ]
+}
+
+fn default_reanchor_turn_interval() -> u32 {
+    10
+}
+
+fn default_reanchor_delta_bytes() -> u64 {
+    131_072
+}
+
+/// Per-feature context mapping inside T1 so active tasks pull only relevant specs & test guards.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct FeatureContextEntry {
+    pub feature_key: String,
+    #[serde(default)]
+    pub match_keywords: Vec<String>,
+    #[serde(default)]
+    pub spec_files: Vec<String>,
+    #[serde(default)]
+    pub test_commands: Vec<String>,
+}
+
+/// Stratified T0–T3 workspace context manifest & re-anchor cadence configuration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceContextManifest {
+    #[serde(default = "default_tier0_charter_files")]
+    pub tier0_charter_files: Vec<String>,
+    #[serde(default = "default_tier2_index_files")]
+    pub tier2_index_files: Vec<String>,
+    #[serde(default)]
+    pub feature_context_map: Vec<FeatureContextEntry>,
+    #[serde(default = "default_reanchor_turn_interval")]
+    pub reanchor_turn_interval: u32,
+    #[serde(default = "default_reanchor_delta_bytes")]
+    pub reanchor_delta_bytes: u64,
+}
+
+impl Default for WorkspaceContextManifest {
+    fn default() -> Self {
+        Self {
+            tier0_charter_files: default_tier0_charter_files(),
+            tier2_index_files: default_tier2_index_files(),
+            feature_context_map: Vec::new(),
+            reanchor_turn_interval: default_reanchor_turn_interval(),
+            reanchor_delta_bytes: default_reanchor_delta_bytes(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct TurnHarvestDeliverables {
+    #[serde(default)]
+    pub workspace_docs: Vec<String>,
+    #[serde(default)]
+    pub data_repo_commit: Option<String>,
+    #[serde(default)]
+    pub release_tag: Option<String>,
+}
+
+/// Structured end-of-turn harvest extracted by Agent from `taskflow-harvest` block or `FINAL_SEGMENT`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct TurnHarvestRecord {
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// `"PASS"` | `"INTENTIONAL_CHANGE"` | `"PARTIAL"` | `"BLOCKED"`
+    #[serde(default)]
+    pub goal_alignment: Option<String>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub deliverables: TurnHarvestDeliverables,
+    #[serde(default)]
+    pub verification: Vec<String>,
+    #[serde(default)]
+    pub open_items: Vec<String>,
+    /// `"STRUCTURED_BLOCK"` | `"FINAL_SEGMENT"`
+    #[serde(default)]
+    pub source_kind: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum HarvestAuditLevel {
+    #[default]
+    Healthy,
+    Attention,
+    Drift,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HarvestAuditCheckItem {
+    pub key: String,
+    pub title: String,
+    /// `"OK"` | `"INFO"` | `"WARN"` | `"SKIPPED"`
+    pub status: String,
+    pub summary: String,
+    #[serde(default)]
+    pub details: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceHarvestAuditReport {
+    pub workspace_id: String,
+    pub level: HarvestAuditLevel,
+    pub audited_at: String,
+    #[serde(default)]
+    pub cached: bool,
+    #[serde(default)]
+    pub node_online: bool,
+    #[serde(default)]
+    pub pending_dispatched_drafts: u32,
+    #[serde(default)]
+    pub tmp_reclaimable_bytes: u64,
+    #[serde(default)]
+    pub checks: Vec<HarvestAuditCheckItem>,
 }
 
 /// Sanitize a persistent session key into a safe `[A-Za-z0-9_-]{1,48}` filename stem.
@@ -785,6 +918,14 @@ pub struct Workspace {
     pub last_error: Option<String>,
     #[serde(default)]
     pub runtime_seq: u64,
+    #[serde(default = "default_metadata_version")]
+    pub metadata_version: i64,
+    #[serde(default)]
+    pub context_manifest: Option<WorkspaceContextManifest>,
+    #[serde(default)]
+    pub last_harvest_audit: Option<WorkspaceHarvestAuditReport>,
+    #[serde(default)]
+    pub last_harvest_audited_at: Option<String>,
     pub version: i64,
     pub created_at: String,
     pub updated_at: String,
@@ -828,6 +969,8 @@ pub struct TaskItem {
     pub status: TaskItemStatus,
     pub progress_pct: u8,
     pub structured_outcome: Option<Value>,
+    #[serde(default)]
+    pub turn_harvest: Option<TurnHarvestRecord>,
     pub last_error: Option<String>,
     pub started_at: Option<String>,
     pub updated_at: String,
@@ -1124,6 +1267,8 @@ pub enum WorkspaceInputPayload {
         attachments: Vec<TurnAttachmentRef>,
         #[serde(default)]
         system_context: Option<String>,
+        #[serde(default)]
+        turn_id: Option<String>,
     },
     CompleteSessionTurn {
         session_key: String,

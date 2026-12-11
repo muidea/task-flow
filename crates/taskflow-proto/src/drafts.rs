@@ -476,7 +476,13 @@ pub struct DraftEntry {
     #[serde(default)]
     pub main_review_item_id: Option<String>,
     #[serde(default)]
+    pub main_review_turn_id: Option<String>,
+    #[serde(default)]
     pub main_review_summary: Option<String>,
+    #[serde(default)]
+    pub delivered_commit_sha: Option<String>,
+    #[serde(default)]
+    pub delivered_release_tag: Option<String>,
     #[serde(default)]
     pub execution: Option<DraftExecutionSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

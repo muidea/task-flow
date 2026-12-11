@@ -19,9 +19,10 @@ use taskflow_proto::{
     PatchNodeRequest, PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest,
     PendingInteraction, ProcessDataStoreConfig, ProposedTaskItem, ReleaseManifest,
     ReportWorkspaceStatusRequest, SessionMode, TaskFlowError, TaskFlowResult, TaskItem,
-    TaskItemAction, TaskItemStatus, TaskPriority, TaskStatus, UpdateJob, UpdateJobStatus,
-    UpdateRole, WorkTask, WorkerNode, WorkerNodeView, Workspace, WorkspaceAction,
-    WorkspaceListQuery, WorkspaceRetentionPolicy, WorkspaceStatus, normalize_and_validate_work_dir,
+    TaskItemAction, TaskItemStatus, TaskPriority, TaskStatus, TurnHarvestRecord, UpdateJob,
+    UpdateJobStatus, UpdateRole, WorkTask, WorkerNode, WorkerNodeView, Workspace, WorkspaceAction,
+    WorkspaceContextManifest, WorkspaceHarvestAuditReport, WorkspaceListQuery,
+    WorkspaceRetentionPolicy, WorkspaceStatus, normalize_and_validate_work_dir,
     sanitize_git_url_for_display, sanitize_session_key, validate_process_data_store_config,
     validate_seed_files_batch,
 };
@@ -118,6 +119,10 @@ struct WorkspaceRow {
     pending_interaction_json: Option<String>,
     last_error: Option<String>,
     runtime_seq: i64,
+    metadata_version: i64,
+    context_manifest_json: Option<String>,
+    last_harvest_audit_json: Option<String>,
+    last_harvest_audited_at: Option<String>,
     version: i64,
     created_at: String,
     updated_at: String,
@@ -158,6 +163,7 @@ struct TaskItemRow {
     status: String,
     progress_pct: i32,
     structured_outcome_json: Option<String>,
+    turn_harvest_json: Option<String>,
     last_error: Option<String>,
     started_at: Option<String>,
     updated_at: String,
@@ -415,6 +421,14 @@ impl WorkspaceRow {
             .process_data_store_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok());
+        let context_manifest: Option<WorkspaceContextManifest> = self
+            .context_manifest_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
+        let last_harvest_audit: Option<WorkspaceHarvestAuditReport> = self
+            .last_harvest_audit_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
         Ok(Workspace {
             workspace_id: self.workspace_id,
             name: self.name,
@@ -454,6 +468,10 @@ impl WorkspaceRow {
             pending_interaction,
             last_error: self.last_error,
             runtime_seq: self.runtime_seq.max(0) as u64,
+            metadata_version: self.metadata_version.max(1),
+            context_manifest,
+            last_harvest_audit,
+            last_harvest_audited_at: self.last_harvest_audited_at,
             version: self.version,
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -504,6 +522,10 @@ impl TaskItemRow {
             .structured_outcome_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok());
+        let turn_harvest: Option<TurnHarvestRecord> = self
+            .turn_harvest_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
         Ok(TaskItem {
             item_id: self.item_id,
             task_id: self.task_id,
@@ -522,6 +544,7 @@ impl TaskItemRow {
             status,
             progress_pct: self.progress_pct.clamp(0, 100) as u8,
             structured_outcome,
+            turn_harvest,
             last_error: self.last_error,
             started_at: self.started_at,
             updated_at: self.updated_at,
@@ -601,7 +624,9 @@ const WORKSPACE_SELECT: &str = r#"
            resource_bundle_digest, node_synced_resource_digest,
            default_acp_model, default_acp_thought_level,
            active_task_id, active_item_id, pending_interaction_json,
-           last_error, runtime_seq, version, created_at, updated_at
+           last_error, runtime_seq, metadata_version, context_manifest_json,
+           last_harvest_audit_json, last_harvest_audited_at,
+           version, created_at, updated_at
     FROM workspaces
 "#;
 
@@ -1555,6 +1580,9 @@ impl TaskFlowRepo {
             validate_seed_files_batch(&req.seed_files)?;
         }
         validate_retention_policy(&req.retention_policy)?;
+        if let Some(ref manifest) = req.context_manifest {
+            validate_context_manifest(manifest)?;
+        }
 
         if let Some(key) = idempotency_key {
             let existing: Option<(String,)> =
@@ -1610,6 +1638,10 @@ impl TaskFlowRepo {
         let initial_data_branch = normalized_data_store
             .as_ref()
             .and_then(ProcessDataStoreConfig::effective_branch);
+        let context_manifest_json = req
+            .context_manifest
+            .as_ref()
+            .and_then(|m| serde_json::to_string(m).ok());
         let (default_acp_model, default_acp_thought_level) = Self::normalize_workspace_acp_defaults(
             req.default_acp_model,
             req.default_acp_thought_level,
@@ -1651,9 +1683,10 @@ impl TaskFlowRepo {
                 priority, required_slots, disk_quota_mb, affinity_tags_json, routing_keywords_json,
                 process_data_store_json, data_repo_branch,
                 default_acp_model, default_acp_thought_level,
+                context_manifest_json, metadata_version,
                 status, assigned_node_id, current_epoch, context_revision,
                 version, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'UNBOUND', NULL, 0, 0, 1, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'UNBOUND', NULL, 0, 0, 1, ?, ?)
             "#,
         )
         .bind(&workspace_id)
@@ -1674,6 +1707,7 @@ impl TaskFlowRepo {
         .bind(&initial_data_branch)
         .bind(&default_acp_model)
         .bind(&default_acp_thought_level)
+        .bind(&context_manifest_json)
         .bind(&now)
         .bind(&now)
         .execute(&mut *tx)
@@ -1709,6 +1743,9 @@ impl TaskFlowRepo {
     ) -> TaskFlowResult<Workspace> {
         if let Some(ref pol) = req.retention_policy {
             validate_retention_policy(pol)?;
+        }
+        if let Some(ref manifest) = req.context_manifest {
+            validate_context_manifest(manifest)?;
         }
         let mut tx = self.begin_write().await?;
         let ws = sqlx::query_as::<_, WorkspaceRow>(&format!(
@@ -1770,9 +1807,23 @@ impl TaskFlowRepo {
             None => ws.work_dir,
         };
 
+        let metadata_bumped = req.name.is_some()
+            || req.common_goal.is_some()
+            || req.retention_policy.is_some()
+            || req.context_manifest.is_some();
+        let next_metadata_version = if metadata_bumped {
+            ws.metadata_version.max(1).saturating_add(1)
+        } else {
+            ws.metadata_version.max(1)
+        };
+        let pds_patched = req.process_data_store.is_some();
         let name = req.name.unwrap_or(ws.name);
         let common_goal = req.common_goal.unwrap_or(ws.common_goal);
         let retention_policy = req.retention_policy.unwrap_or(ws.retention_policy);
+        let context_manifest = req.context_manifest.or(ws.context_manifest);
+        let context_manifest_json = context_manifest
+            .as_ref()
+            .and_then(|m| serde_json::to_string(m).ok());
         let default_input_timeout = req
             .default_input_timeout
             .unwrap_or(ws.default_input_timeout);
@@ -1916,6 +1967,9 @@ impl TaskFlowRepo {
                 active_data_dir = ?, data_repo_branch = ?, data_repo_head_sha = ?,
                 data_repo_dirty_count = ?, data_disk_used_mb = ?,
                 default_acp_model = ?, default_acp_thought_level = ?,
+                metadata_version = ?, context_manifest_json = ?,
+                last_harvest_audit_json = CASE WHEN ? THEN NULL ELSE last_harvest_audit_json END,
+                last_harvest_audited_at = CASE WHEN ? THEN NULL ELSE last_harvest_audited_at END,
                 updated_at = ?, version = version + 1
             WHERE workspace_id = ?
             "#,
@@ -1937,6 +1991,10 @@ impl TaskFlowRepo {
         .bind(data_disk_used_mb)
         .bind(&default_acp_model)
         .bind(&default_acp_thought_level)
+        .bind(next_metadata_version)
+        .bind(&context_manifest_json)
+        .bind(metadata_bumped || pds_patched)
+        .bind(metadata_bumped || pds_patched)
         .bind(&now)
         .bind(workspace_id)
         .execute(&mut *tx)
@@ -1949,7 +2007,7 @@ impl TaskFlowRepo {
                 SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
                        name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                        env_overrides_json, resumable, cross_platform, status, progress_pct,
-                       structured_outcome_json, last_error, started_at, updated_at, completed_at
+                       structured_outcome_json, turn_harvest_json, last_error, started_at, updated_at, completed_at
                 FROM task_items
                 WHERE workspace_id = ?
                   AND driver_mode = 'ACP_AGENT'
@@ -2840,7 +2898,7 @@ impl TaskFlowRepo {
             SELECT i.item_id, i.task_id, i.workspace_id, i.step_index, i.depends_on_json,
                    i.name, i.exec_type, i.driver_mode, i.driver_config_json, i.exec_command, i.quiesce_hook_cmd,
                    i.env_overrides_json, i.resumable, i.cross_platform, i.status, i.progress_pct,
-                   i.structured_outcome_json, i.last_error, i.started_at, i.updated_at, i.completed_at
+                   i.structured_outcome_json, i.turn_harvest_json, i.last_error, i.started_at, i.updated_at, i.completed_at
             FROM task_items i
             JOIN work_tasks t ON i.task_id = t.task_id
             WHERE i.workspace_id = ?
@@ -2861,7 +2919,7 @@ impl TaskFlowRepo {
             SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
                    name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                    env_overrides_json, resumable, cross_platform, status, progress_pct,
-                   structured_outcome_json, last_error, started_at, updated_at, completed_at
+                   structured_outcome_json, turn_harvest_json, last_error, started_at, updated_at, completed_at
             FROM task_items
             WHERE task_id = ?
             ORDER BY step_index ASC, item_id ASC
@@ -2880,7 +2938,7 @@ impl TaskFlowRepo {
             SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
                    name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                    env_overrides_json, resumable, cross_platform, status, progress_pct,
-                   structured_outcome_json, last_error, started_at, updated_at, completed_at
+                   structured_outcome_json, turn_harvest_json, last_error, started_at, updated_at, completed_at
             FROM task_items
             WHERE item_id = ?
             "#,
@@ -3651,7 +3709,7 @@ impl TaskFlowRepo {
             SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
                    name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                    env_overrides_json, resumable, cross_platform, status, progress_pct,
-                   structured_outcome_json, last_error, started_at, updated_at, completed_at
+                   structured_outcome_json, turn_harvest_json, last_error, started_at, updated_at, completed_at
             FROM task_items
             WHERE workspace_id = ?
             ORDER BY step_index ASC, item_id ASC
@@ -3851,6 +3909,7 @@ impl TaskFlowRepo {
             agent_name: None,
             attachments: attachments.to_vec(),
             system_context: None,
+            turn_id: None,
         };
         let cfg_json = serde_json::to_string(&cfg).map_err(|e| {
             TaskFlowError::Internal(format!("serialize ACP driver_config failed: {e}"))
@@ -4094,6 +4153,7 @@ impl TaskFlowRepo {
             UPDATE task_items
             SET status = 'RUNNING',
                 structured_outcome_json = NULL,
+                turn_harvest_json = NULL,
                 updated_at = ?
             WHERE item_id = ?
               AND workspace_id = ?
@@ -4181,7 +4241,7 @@ impl TaskFlowRepo {
             SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
                    name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                    env_overrides_json, resumable, cross_platform, status, progress_pct,
-                   structured_outcome_json, last_error, started_at, updated_at, completed_at
+                   structured_outcome_json, turn_harvest_json, last_error, started_at, updated_at, completed_at
             FROM task_items
             WHERE workspace_id = ? AND status = 'SESSION_IDLE' AND driver_mode = 'ACP_AGENT'
             "#,
@@ -4276,7 +4336,7 @@ impl TaskFlowRepo {
             SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
                    name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                    env_overrides_json, resumable, cross_platform, status, progress_pct,
-                   structured_outcome_json, last_error, started_at, updated_at, completed_at
+                   structured_outcome_json, turn_harvest_json, last_error, started_at, updated_at, completed_at
             FROM task_items
             WHERE workspace_id = ? AND status = 'SESSION_IDLE' AND driver_mode = 'ACP_AGENT'
             "#,
@@ -4359,7 +4419,7 @@ impl TaskFlowRepo {
             SELECT item_id, task_id, workspace_id, step_index, depends_on_json,
                    name, exec_type, driver_mode, driver_config_json, exec_command, quiesce_hook_cmd,
                    env_overrides_json, resumable, cross_platform, status, progress_pct,
-                   structured_outcome_json, last_error, started_at, updated_at, completed_at
+                   structured_outcome_json, turn_harvest_json, last_error, started_at, updated_at, completed_at
             FROM task_items
             WHERE item_id = ?
             "#,
@@ -4939,6 +4999,15 @@ impl TaskFlowRepo {
                 } else {
                     None
                 };
+                let turn_harvest_json = if allow_meta_enrichment {
+                    req.structured_outcome
+                        .as_ref()
+                        .and_then(|v| v.get("turn_harvest"))
+                        .and_then(|hv| serde_json::from_value::<TurnHarvestRecord>(hv.clone()).ok())
+                        .and_then(|r| serde_json::to_string(&r).ok())
+                } else {
+                    None
+                };
                 let err_bind = if allow_meta_enrichment {
                     req.item_error.clone()
                 } else {
@@ -4965,6 +5034,7 @@ impl TaskFlowRepo {
                     SET status = COALESCE(?, status),
                         progress_pct = COALESCE(?, progress_pct),
                         structured_outcome_json = COALESCE(?, structured_outcome_json),
+                        turn_harvest_json = COALESCE(?, turn_harvest_json),
                         last_error = COALESCE(?, last_error),
                         started_at = COALESCE(started_at, ?),
                         completed_at = COALESCE(?, completed_at),
@@ -4975,6 +5045,7 @@ impl TaskFlowRepo {
                 .bind(&item_status_bind)
                 .bind(pct_bind)
                 .bind(outcome_json)
+                .bind(turn_harvest_json)
                 .bind(&err_bind)
                 .bind(&started_at_opt)
                 .bind(&completed_at)
@@ -4998,6 +5069,10 @@ impl TaskFlowRepo {
         } else {
             req.trigger_item_id.as_ref()
         };
+        let invalidate_audit = req.context_revision > current_rev
+            || req
+                .item_status
+                .is_some_and(|s| s.is_terminal() || s == TaskItemStatus::SessionIdle);
         sqlx::query(
             r#"
             UPDATE workspaces
@@ -5011,6 +5086,8 @@ impl TaskFlowRepo {
                 active_task_id = COALESCE(?, active_task_id),
                 active_item_id = COALESCE(?, active_item_id),
                 runtime_seq = CASE WHEN ? > runtime_seq THEN ? ELSE runtime_seq END,
+                last_harvest_audit_json = CASE WHEN ? THEN NULL ELSE last_harvest_audit_json END,
+                last_harvest_audited_at = CASE WHEN ? THEN NULL ELSE last_harvest_audited_at END,
                 updated_at = ?,
                 version = version + 1
             WHERE workspace_id = ?
@@ -5027,6 +5104,8 @@ impl TaskFlowRepo {
         .bind(active_item_bind)
         .bind(commit_seq_bind)
         .bind(commit_seq_bind)
+        .bind(invalidate_audit)
+        .bind(invalidate_audit)
         .bind(&now)
         .bind(workspace_id)
         .execute(&mut *tx)
@@ -6375,6 +6454,78 @@ impl TaskFlowRepo {
         tx.commit().await.map_err(db_err)?;
         Ok(true)
     }
+
+    pub async fn update_workspace_harvest_audit(
+        &self,
+        workspace_id: &str,
+        report: Option<&WorkspaceHarvestAuditReport>,
+    ) -> TaskFlowResult<()> {
+        let (json_val, audited_at) = match report {
+            Some(rep) => {
+                let raw = serde_json::to_string(rep).map_err(|e| {
+                    TaskFlowError::Internal(format!("serialize harvest audit: {e}"))
+                })?;
+                (Some(raw), Some(rep.audited_at.clone()))
+            }
+            None => (None, None),
+        };
+        let mut tx = self.begin_write().await?;
+        sqlx::query(
+            r#"
+            UPDATE workspaces
+            SET last_harvest_audit_json = ?,
+                last_harvest_audited_at = ?
+            WHERE workspace_id = ?
+            "#,
+        )
+        .bind(&json_val)
+        .bind(&audited_at)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+}
+
+fn validate_safe_rel_path(path: &str, field_name: &str) -> TaskFlowResult<()> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "empty path in {field_name}"
+        )));
+    }
+    if trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains("..")
+        || trimmed.chars().nth(1) == Some(':')
+    {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "unsafe relative path '{path}' in {field_name}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_context_manifest(manifest: &WorkspaceContextManifest) -> TaskFlowResult<()> {
+    for p in &manifest.tier0_charter_files {
+        validate_safe_rel_path(p, "context_manifest.tier0_charter_files")?;
+    }
+    for p in &manifest.tier2_index_files {
+        validate_safe_rel_path(p, "context_manifest.tier2_index_files")?;
+    }
+    for entry in &manifest.feature_context_map {
+        if entry.feature_key.trim().is_empty() {
+            return Err(TaskFlowError::InvalidRequest(
+                "context_manifest feature_key cannot be empty".into(),
+            ));
+        }
+        for p in &entry.spec_files {
+            validate_safe_rel_path(p, "context_manifest.feature_context_map.spec_files")?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_retention_policy(policy: &WorkspaceRetentionPolicy) -> TaskFlowResult<()> {

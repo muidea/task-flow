@@ -1712,6 +1712,7 @@ mod tests {
                         resource_bindings: vec![],
                         default_acp_model: None,
                         default_acp_thought_level: None,
+                        context_manifest: None,
                     },
                     None,
                 )

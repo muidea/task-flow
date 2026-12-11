@@ -104,6 +104,10 @@ pub struct WorkspaceRuntimeSpec {
     pub orchestrator_api_url: Option<String>,
     #[serde(default)]
     pub orchestrator_token: Option<String>,
+    #[serde(default)]
+    pub context_manifest: Option<WorkspaceContextManifest>,
+    #[serde(default)]
+    pub metadata_version: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -339,6 +343,34 @@ pub struct SyncDataRepoConfigResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncWorkspaceMetadataRequest {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub epoch: i64,
+    #[serde(default)]
+    pub instance_token: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub common_goal: Option<String>,
+    #[serde(default)]
+    pub retention_policy: Option<WorkspaceRetentionPolicy>,
+    #[serde(default)]
+    pub context_manifest: Option<WorkspaceContextManifest>,
+    #[serde(default)]
+    pub metadata_version: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncWorkspaceMetadataResponse {
+    pub workspace_id: String,
+    pub synced: bool,
+    pub goal_changed: bool,
+    pub checkpoint_triggered: bool,
+    pub synced_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RefreshDataRepoResponse {
     pub workspace_id: String,
     pub data_repo_branch: String,
@@ -410,6 +442,10 @@ pub struct AgentWorkspaceGitStatusRequest {
     pub process_data_store: Option<ProcessDataStoreConfig>,
     #[serde(default)]
     pub data_expected_branch: Option<String>,
+    #[serde(default)]
+    pub include_diff_stat: bool,
+    #[serde(default)]
+    pub base_sha: Option<String>,
 }
 
 impl std::fmt::Debug for AgentWorkspaceGitStatusRequest {
@@ -441,6 +477,8 @@ impl std::fmt::Debug for AgentWorkspaceGitStatusRequest {
                 &self.process_data_store.as_ref().map(|p| p.enabled),
             )
             .field("data_expected_branch", &self.data_expected_branch)
+            .field("include_diff_stat", &self.include_diff_stat)
+            .field("base_sha", &self.base_sha)
             .finish()
     }
 }

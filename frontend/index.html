@@ -582,6 +582,7 @@
                 <span id="wc-hosting-badge" class="px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-slate-100 text-slate-700">--</span>
                 <span id="wc-sse-badge" class="px-2 py-0.5 rounded-full border border-slate-200 bg-white text-slate-600 text-[11px]">未连接</span>
                 <span id="wc-git-pill" class="hidden inline-flex items-center gap-1"></span>
+                <span id="wc-harvest-audit-pill" class="hidden inline-flex items-center gap-1"></span>
               </div>
 
               <div class="flex flex-wrap items-center gap-1.5 shrink-0">
@@ -2363,6 +2364,22 @@
         <button type="button" data-close-modal="draft-att-preview-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">关闭</button>
       </div>
       <div id="draft-att-prev-body" class="p-5 overflow-y-auto space-y-3"></div>
+    </div>
+  </div>
+
+  <div id="harvest-audit-modal" class="fixed inset-0 hidden items-center justify-center bg-slate-900/50 p-4 z-[58]">
+    <div class="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden text-xs">
+      <div class="px-5 py-3 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
+        <div class="flex items-center gap-2 min-w-0">
+          <span id="harvest-audit-modal-title" class="font-bold text-slate-900 text-sm truncate">回收与目标对齐健康核对</span>
+          <span id="harvest-audit-modal-badge" class="hidden px-2 py-0.5 rounded-full text-[11px] font-semibold"></span>
+        </div>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button type="button" data-harvest-action="refresh" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-semibold">实时刷新</button>
+          <button type="button" data-close-modal="harvest-audit-modal" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">关闭</button>
+        </div>
+      </div>
+      <div id="harvest-audit-modal-body" class="p-5 overflow-y-auto flex-1 space-y-3"></div>
     </div>
   </div>
 

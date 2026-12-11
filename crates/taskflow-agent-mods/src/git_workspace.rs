@@ -87,6 +87,8 @@ pub struct InspectRepoGitStatusOpts {
     pub fallback_base_ref: Option<String>,
     pub git_repo_url_for_auth: Option<String>,
     pub scoped_git_token: Option<String>,
+    pub include_diff_stat: bool,
+    pub base_sha: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -3104,6 +3106,7 @@ impl GitWorkspaceService {
             behind_count: None,
             remote_checked_live: false,
             remote_checked_at: None,
+            diff_stat_summary: None,
             error: None,
         };
 
@@ -3220,6 +3223,17 @@ impl GitWorkspaceService {
         // Branch / HEAD state.
         let head_sha = self.read_head_sha(dir).await;
         status.head_sha = head_sha.clone();
+        if opts.include_diff_stat {
+            status.diff_stat_summary = self
+                .collect_repo_diff_stat(
+                    dir,
+                    status.dirty_count,
+                    status.head_sha.as_deref(),
+                    opts.base_sha.as_deref(),
+                    &status.dirty_sample,
+                )
+                .await;
+        }
         let symbolic_branch = self
             .run_git_with_timeout(
                 dir,
@@ -3642,6 +3656,147 @@ impl GitWorkspaceService {
         status
     }
 
+    async fn collect_repo_diff_stat(
+        &self,
+        dir: &Path,
+        dirty_count: u32,
+        head_sha: Option<&str>,
+        base_sha: Option<&str>,
+        dirty_sample: &[GitDirtyFileEntry],
+    ) -> Option<String> {
+        const DIFF_TIMEOUT: Duration = Duration::from_secs(3);
+        const MAX_DIFF_STAT_BYTES: usize = 4096;
+
+        let is_excluded_path = |p: &str| -> bool {
+            let norm = p.trim().replace('\\', "/");
+            norm == ".taskflow/runtime"
+                || norm.starts_with(".taskflow/runtime/")
+                || norm == "ssh"
+                || norm.starts_with("ssh/")
+                || norm.contains("/ssh/")
+        };
+
+        let mut parts: Vec<String> = Vec::new();
+        if dirty_count > 0 {
+            if head_sha.is_some()
+                && let Ok(stat) = self
+                    .run_git_with_timeout(
+                        dir,
+                        &[],
+                        &[
+                            "--no-optional-locks",
+                            "diff",
+                            "--stat",
+                            "HEAD",
+                            "--",
+                            ".",
+                            ":(exclude).taskflow/runtime",
+                            ":(exclude)ssh",
+                        ],
+                        DIFF_TIMEOUT,
+                    )
+                    .await
+                && !stat.trim().is_empty()
+            {
+                parts.push(stat.trim().to_string());
+            }
+            let untracked: Vec<&str> = dirty_sample
+                .iter()
+                .filter(|e| e.code == "??" && !is_excluded_path(&e.path))
+                .map(|e| e.path.as_str())
+                .take(20)
+                .collect();
+            if !untracked.is_empty() {
+                parts.push(format!("Untracked files: {}", untracked.join(", ")));
+            }
+        } else if let Some(h) = head_sha {
+            let valid_base = base_sha.map(str::trim).filter(|s| {
+                (7..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+            });
+            if let Some(base) = valid_base
+                && base != h
+                && self
+                    .run_git_with_timeout(
+                        dir,
+                        &[],
+                        &["cat-file", "-e", &format!("{base}^{{commit}}")],
+                        DIFF_TIMEOUT,
+                    )
+                    .await
+                    .is_ok()
+            {
+                let range = format!("{base}..HEAD");
+                if let Ok(stat) = self
+                    .run_git_with_timeout(
+                        dir,
+                        &[],
+                        &[
+                            "--no-optional-locks",
+                            "diff",
+                            "--stat",
+                            &range,
+                            "--",
+                            ".",
+                            ":(exclude).taskflow/runtime",
+                            ":(exclude)ssh",
+                        ],
+                        DIFF_TIMEOUT,
+                    )
+                    .await
+                    && !stat.trim().is_empty()
+                {
+                    parts.push(stat.trim().to_string());
+                }
+            } else if let Ok(stat) = self
+                .run_git_with_timeout(
+                    dir,
+                    &[],
+                    &[
+                        "--no-optional-locks",
+                        "show",
+                        "--stat",
+                        "--oneline",
+                        "-n",
+                        "1",
+                        "HEAD",
+                        "--",
+                        ".",
+                        ":(exclude).taskflow/runtime",
+                        ":(exclude)ssh",
+                    ],
+                    DIFF_TIMEOUT,
+                )
+                .await
+                && !stat.trim().is_empty()
+            {
+                parts.push(stat.trim().to_string());
+            }
+        }
+
+        if parts.is_empty() {
+            return None;
+        }
+        let redactor = crate::runtime_resources::SecretRedactor::empty();
+        let redacted = redactor.redact_str(&parts.join("\n"));
+        if redacted.len() <= MAX_DIFF_STAT_BYTES {
+            Some(redacted)
+        } else {
+            const SUFFIX: &str = "\n...[truncated]";
+            let budget = MAX_DIFF_STAT_BYTES.saturating_sub(SUFFIX.len());
+            let mut cut = 0usize;
+            for (idx, ch) in redacted.char_indices() {
+                let next = idx + ch.len_utf8();
+                if next > budget {
+                    break;
+                }
+                cut = next;
+            }
+            let mut out = redacted[..cut].to_string();
+            out.push_str(SUFFIX);
+            Some(out)
+        }
+    }
+
     pub async fn inspect_workspace_git_status(
         &self,
         req: &AgentWorkspaceGitStatusRequest,
@@ -3662,6 +3817,8 @@ impl GitWorkspaceService {
                     fallback_base_ref: req.workspace_base_ref.clone(),
                     git_repo_url_for_auth: req.workspace_git_repo_url.clone(),
                     scoped_git_token: req.workspace_scoped_git_token.clone(),
+                    include_diff_stat: req.include_diff_stat,
+                    base_sha: None,
                 };
                 self.inspect_repo_git_status(&ws_dir, &opts).await
             } else {
@@ -3690,6 +3847,8 @@ impl GitWorkspaceService {
                             fallback_base_ref: Some(pds.base_ref.clone()),
                             git_repo_url_for_auth: Some(pds.git_repo_url.clone()),
                             scoped_git_token: pds.credential_ref.clone(),
+                            include_diff_stat: req.include_diff_stat,
+                            base_sha: req.base_sha.clone(),
                         };
                         self.inspect_repo_git_status(&data_dir, &opts).await
                     }
@@ -3723,6 +3882,7 @@ impl GitWorkspaceService {
                         behind_count: None,
                         remote_checked_live: false,
                         remote_checked_at: None,
+                        diff_stat_summary: None,
                         error: Some("中间数据目录尚未在节点检出".to_string()),
                     },
                 }
@@ -6711,6 +6871,8 @@ mod tests {
                     fallback_base_ref: None,
                     git_repo_url_for_auth: None,
                     scoped_git_token: None,
+                    include_diff_stat: false,
+                    base_sha: None,
                 },
             )
             .await;
@@ -6736,6 +6898,8 @@ mod tests {
                     fallback_base_ref: None,
                     git_repo_url_for_auth: None,
                     scoped_git_token: None,
+                    include_diff_stat: false,
+                    base_sha: None,
                 },
             )
             .await;
@@ -6756,6 +6920,8 @@ mod tests {
                     fallback_base_ref: None,
                     git_repo_url_for_auth: None,
                     scoped_git_token: None,
+                    include_diff_stat: false,
+                    base_sha: None,
                 },
             )
             .await;
@@ -6791,6 +6957,8 @@ mod tests {
                     fallback_base_ref: None,
                     git_repo_url_for_auth: None,
                     scoped_git_token: None,
+                    include_diff_stat: false,
+                    base_sha: None,
                 },
             )
             .await;
@@ -6821,6 +6989,8 @@ mod tests {
                     fallback_base_ref: None,
                     git_repo_url_for_auth: None,
                     scoped_git_token: None,
+                    include_diff_stat: false,
+                    base_sha: None,
                 },
             )
             .await;
@@ -6866,6 +7036,8 @@ mod tests {
                     fallback_base_ref: None,
                     git_repo_url_for_auth: None,
                     scoped_git_token: None,
+                    include_diff_stat: false,
+                    base_sha: None,
                 },
             )
             .await;
@@ -6915,6 +7087,8 @@ mod tests {
             fallback_base_ref: Some("main".to_string()),
             git_repo_url_for_auth: None,
             scoped_git_token: None,
+            include_diff_stat: false,
+            base_sha: None,
         };
 
         let st_unpushed_branch = svc.inspect_repo_git_status(&clone1, &mk_opts(true)).await;
@@ -7156,6 +7330,8 @@ mod tests {
             fallback_base_ref: Some("main".to_string()),
             git_repo_url_for_auth: None,
             scoped_git_token: None,
+            include_diff_stat: false,
+            base_sha: None,
         };
         let first = svc.inspect_repo_git_status(&work, &opts).await;
         assert_eq!(first.sync_state, GitRemoteSyncState::NoTrackingRef);
@@ -7836,6 +8012,8 @@ mod tests {
                 default_acp_thought_level: None,
                 orchestrator_api_url: None,
                 orchestrator_token: None,
+                context_manifest: None,
+                metadata_version: 1,
             },
             scoped_git_token: None,
             resolved_resources: None,
@@ -8793,6 +8971,8 @@ mod tests {
                 default_acp_thought_level: None,
                 orchestrator_api_url: None,
                 orchestrator_token: None,
+                context_manifest: None,
+                metadata_version: 1,
             },
             scoped_git_token: None,
             resolved_resources: None,

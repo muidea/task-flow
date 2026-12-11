@@ -57,6 +57,16 @@ fn clip_preview(text: &str, max_chars: usize) -> String {
 
 pub(crate) fn extract_outcome_preview(val: Option<&Value>) -> Option<String> {
     let v = val?;
+    if let Some(s) = v
+        .get("turn_harvest")
+        .and_then(|th| th.get("summary"))
+        .and_then(Value::as_str)
+    {
+        let clean = s.trim();
+        if !clean.is_empty() {
+            return Some(clip_preview(clean, 500));
+        }
+    }
     for key in ["response_preview", "summary", "message", "output_preview"] {
         if let Some(s) = v.get(key).and_then(Value::as_str) {
             let clean = s.trim();
@@ -66,6 +76,14 @@ pub(crate) fn extract_outcome_preview(val: Option<&Value>) -> Option<String> {
         }
     }
     None
+}
+
+pub(crate) fn extract_outcome_turn_id(val: Option<&Value>) -> Option<String> {
+    val?.get("turn_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 fn reclaim_status_label(status: Option<SubsessionReclaimStatus>) -> &'static str {
@@ -566,20 +584,44 @@ async fn reconcile_main_reclaiming_drafts(lease: &TaskFlowRepo, workspace_id: &s
                         main_item_running = true;
                         continue;
                     }
+                    let reported_turn_id =
+                        extract_outcome_turn_id(mitem.structured_outcome.as_ref());
+                    let all_group_legacy = group.iter().all(|d| d.main_review_turn_id.is_none());
+                    let turn_id_matches = !all_group_legacy
+                        && reported_turn_id.as_deref().is_some_and(|tid| {
+                            group
+                                .iter()
+                                .any(|d| d.main_review_turn_id.as_deref() == Some(tid))
+                        });
                     if mitem.status == TaskItemStatus::SessionIdle {
-                        let latest_draft_updated_at = group
-                            .iter()
-                            .map(|d| d.updated_at.as_str())
-                            .max()
-                            .unwrap_or("");
-                        if mitem.updated_at.as_str() < latest_draft_updated_at {
-                            main_item_running = true;
-                            continue;
+                        if !all_group_legacy {
+                            if !turn_id_matches {
+                                main_item_running = true;
+                                continue;
+                            }
+                        } else {
+                            let latest_draft_updated_at = group
+                                .iter()
+                                .map(|d| d.updated_at.as_str())
+                                .max()
+                                .unwrap_or("");
+                            if mitem.updated_at.as_str() < latest_draft_updated_at {
+                                main_item_running = true;
+                                continue;
+                            }
                         }
+                    } else if !all_group_legacy && !turn_id_matches {
+                        main_item_running = true;
+                        continue;
                     }
                     let preview = extract_outcome_preview(mitem.structured_outcome.as_ref());
                     let _ = lease
-                        .complete_main_subsession_reclaim(workspace_id, &mid, preview.as_deref())
+                        .complete_main_subsession_reclaim(
+                            workspace_id,
+                            &mid,
+                            reported_turn_id.as_deref(),
+                            preview.as_deref(),
+                        )
                         .await;
                 } else if matches!(
                     mitem.status,
@@ -1062,10 +1104,12 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
     };
 
     let created_new_item = !reused_idle && !ws_items.iter().any(|it| it.item_id == item.item_id);
+    let review_turn_id = format!("trv_{}", Uuid::new_v4().simple());
 
-    // Persist `main_review_item_id` BEFORE calling Agent so fast mock-ACP commits never race.
+    // Persist `main_review_item_id` and `main_review_turn_id` BEFORE calling Agent so fast
+    // mock-ACP commits never race.
     if let Err(err) = lease
-        .set_drafts_main_review_item_id(&claimed_ids, &item.item_id)
+        .set_drafts_main_review_item_id(&claimed_ids, &item.item_id, Some(&review_turn_id))
         .await
     {
         if created_new_item {
@@ -1091,6 +1135,7 @@ pub(crate) async fn reclaim_workspace_subsessions_inner(
         &prompt,
         sys_ctx.as_deref(),
         "main-reclaim",
+        Some(&review_turn_id),
     )
     .await;
 
@@ -1149,6 +1194,7 @@ async fn dispatch_prepared_main_turn(
     prompt: &str,
     sys_ctx: Option<&str>,
     idem_prefix: &str,
+    turn_id: Option<&str>,
 ) -> TaskFlowResult<MainWakeOutcome> {
     let lease = repo_handle
         .acquire()
@@ -1158,6 +1204,7 @@ async fn dispatch_prepared_main_turn(
     cfg.session_key = Some("main".to_string());
     cfg.prompt = prompt.to_string();
     cfg.system_context = sys_ctx.map(str::to_string);
+    cfg.turn_id = turn_id.map(str::to_string);
     let updated_item = lease
         .patch_task_item(
             &item.item_id,
@@ -1238,6 +1285,7 @@ async fn dispatch_prepared_main_turn(
                 thought_level: cfg.thought_level.clone(),
                 attachments: Vec::new(),
                 system_context: sys_ctx.map(str::to_string),
+                turn_id: turn_id.map(str::to_string),
             },
         };
         let input_url = format!("{ep}/agent/v1/workspaces/{}/input", ws_latest.workspace_id);
@@ -1576,8 +1624,129 @@ fn upsert_draft_status_block(existing: &str, block: &str) -> String {
     out
 }
 
+fn strip_status_timestamp_line(markdown: &str) -> String {
+    markdown
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("- 更新时间："))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn extract_turn_harvest_record(
+    item_opt: Option<&taskflow_proto::TaskItem>,
+    structured_outcome: Option<&Value>,
+) -> Option<taskflow_proto::TurnHarvestRecord> {
+    if let Some(th) = item_opt.and_then(|it| it.turn_harvest.as_ref()) {
+        return Some(th.clone());
+    }
+    structured_outcome
+        .and_then(|v| v.get("turn_harvest"))
+        .and_then(|v| serde_json::from_value::<taskflow_proto::TurnHarvestRecord>(v.clone()).ok())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_draft_execution_status_block(
+    ws: &taskflow_proto::Workspace,
+    draft: &DraftEntry,
+    trigger_item_id: &str,
+    item_status: TaskItemStatus,
+    turn_harvest: Option<&taskflow_proto::TurnHarvestRecord>,
+    preview: &str,
+    item_error: Option<&str>,
+) -> String {
+    let task_id = draft
+        .dispatched_task_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("-");
+    let session_key = draft.dispatched_session_key.as_deref().unwrap_or("main");
+    let data_branch = ws.data_repo_branch.as_deref().unwrap_or("-");
+    let data_sha = ws.data_repo_head_sha.as_deref().unwrap_or("-");
+    let delivery_line =
+        if draft.delivered_commit_sha.is_some() || draft.delivered_release_tag.is_some() {
+            format!(
+                "- 交付版本：commit={} | release={}\n",
+                draft.delivered_commit_sha.as_deref().unwrap_or("-"),
+                draft.delivered_release_tag.as_deref().unwrap_or("-"),
+            )
+        } else if data_sha != "-" {
+            format!("- 交付状态：pending_commit @ `{data_sha}`（尚待 sync-delivery-state 确认）\n")
+        } else {
+            String::new()
+        };
+
+    let harvest_lines = if let Some(th) = turn_harvest {
+        let mut buf = String::new();
+        if let Some(ref ga) = th.goal_alignment {
+            let ga_clean = ga.trim();
+            if !ga_clean.is_empty() {
+                buf.push_str(&format!("- 目标对齐：{ga_clean}\n"));
+            }
+        }
+        if !th.deliverables.workspace_docs.is_empty() {
+            let docs: Vec<&str> = th
+                .deliverables
+                .workspace_docs
+                .iter()
+                .take(8)
+                .map(String::as_str)
+                .collect();
+            buf.push_str(&format!("- 更新文档：{}\n", docs.join(", ")));
+        }
+        if th.deliverables.data_repo_commit.is_some() || th.deliverables.release_tag.is_some() {
+            buf.push_str(&format!(
+                "- Harvest 声明交付：commit={} | release={}\n",
+                th.deliverables.data_repo_commit.as_deref().unwrap_or("-"),
+                th.deliverables.release_tag.as_deref().unwrap_or("-"),
+            ));
+        }
+        if !th.verification.is_empty() {
+            let checks: Vec<&str> = th.verification.iter().take(8).map(String::as_str).collect();
+            buf.push_str(&format!("- 门禁验证：{}\n", checks.join(", ")));
+        }
+        if !th.open_items.is_empty() {
+            let open: Vec<&str> = th.open_items.iter().take(6).map(String::as_str).collect();
+            buf.push_str(&format!("- 未闭环项：{}\n", open.join("；")));
+        }
+        buf
+    } else {
+        String::new()
+    };
+
+    let err_line = item_error
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("- 最近错误：{}\n", clip_preview(s, 300)))
+        .unwrap_or_default();
+    let effective_preview = if !preview.trim().is_empty() {
+        preview.trim()
+    } else if let Some(th) = turn_harvest {
+        th.summary.trim()
+    } else {
+        ""
+    };
+    let preview_line = if effective_preview.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "- 产出摘要：{}\n",
+            clip_preview(&effective_preview.replace('\n', " "), 500)
+        )
+    };
+    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    format!(
+        "## 最新执行状态\n\
+         - 执行项状态：{item_status:?}\n\
+         - 任务 / 执行项：{task_id} / {trigger_item_id}\n\
+         - 会话通道：{session_key}\n\
+         - Outcome 记录：`.taskflow/outcomes/{task_id}.json`\n\
+         - 数据仓库分支 / Commit：`{data_branch}` @ `{data_sha}`\n\
+         {delivery_line}{harvest_lines}{err_line}{preview_line}- 更新时间：{now}"
+    )
+}
+
 /// Refreshes `drafts/<DRF-ID>/DRAFT.md` with structured post-task execution status, outcome path,
-/// and data-repo commit SHA whenever a draft-linked task item finishes.
+/// structured turn harvest details, and data-repo commit SHA whenever a draft-linked task item finishes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn refresh_draft_handover_status_if_linked(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
@@ -1600,7 +1769,7 @@ pub(crate) async fn refresh_draft_handover_status_if_linked(
     let Ok(gl) = gh.acquire() else {
         return;
     };
-    let Ok(Some(draft)) = lease
+    let Ok(Some(mut draft)) = lease
         .find_dispatched_draft_by_item(workspace_id, trigger_item_id)
         .await
     else {
@@ -1625,12 +1794,11 @@ pub(crate) async fn refresh_draft_handover_status_if_linked(
     let existing = String::from_utf8_lossy(&raw_bytes).to_string();
 
     let item_opt = lease.get_task_item(trigger_item_id).await.ok();
-    let task_id = draft
-        .dispatched_task_id
-        .as_deref()
-        .or_else(|| item_opt.as_ref().map(|i| i.task_id.as_str()))
-        .unwrap_or("-");
-    let session_key = draft.dispatched_session_key.as_deref().unwrap_or("main");
+    if draft.dispatched_task_id.is_none()
+        && let Some(ref it) = item_opt
+    {
+        draft.dispatched_task_id = Some(it.task_id.clone());
+    }
     let preview = extract_outcome_preview(structured_outcome)
         .or_else(|| {
             item_opt
@@ -1638,31 +1806,18 @@ pub(crate) async fn refresh_draft_handover_status_if_linked(
                 .and_then(|it| extract_outcome_preview(it.structured_outcome.as_ref()))
         })
         .unwrap_or_default();
-    let data_branch = ws.data_repo_branch.as_deref().unwrap_or("-");
-    let data_sha = ws.data_repo_head_sha.as_deref().unwrap_or("-");
-    let err_line = item_error
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| format!("- 最近错误：{}\n", clip_preview(s, 300)))
-        .unwrap_or_default();
-    let preview_line = if preview.is_empty() {
-        String::new()
-    } else {
-        format!("- 产出摘要：{}\n", preview.replace('\n', " "))
-    };
-    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    let status_block = format!(
-        "## 最新执行状态\n\
-         - 执行项状态：{status:?}\n\
-         - 任务 / 执行项：{task_id} / {trigger_item_id}\n\
-         - 会话通道：{session_key}\n\
-         - Outcome 记录：`.taskflow/outcomes/{task_id}.json`\n\
-         - 数据仓库分支 / Commit：`{data_branch}` @ `{data_sha}`\n\
-         {err_line}{preview_line}- 更新时间：{now}",
-        status = item_status,
+    let turn_harvest = extract_turn_harvest_record(item_opt.as_ref(), structured_outcome);
+    let status_block = build_draft_execution_status_block(
+        &ws,
+        &draft,
+        trigger_item_id,
+        item_status,
+        turn_harvest.as_ref(),
+        &preview,
+        item_error,
     );
     let updated = upsert_draft_status_block(&existing, &status_block);
-    if updated == existing {
+    if strip_status_timestamp_line(&updated) == strip_status_timestamp_line(&existing) {
         return;
     }
 
@@ -1689,6 +1844,125 @@ pub(crate) async fn refresh_draft_handover_status_if_linked(
             "best-effort DRAFT.md post-task refresh failed"
         );
     }
+}
+
+/// Flushes DB-recorded delivery state (`delivered_commit_sha` / `delivered_release_tag`) back into
+/// workspace `drafts/<DRF-ID>/DRAFT.md` in one batch commit when workspace is not busy.
+/// Returns the draft IDs whose `DRAFT.md` files were updated.
+pub(crate) async fn flush_pending_delivery_markdown_for_workspace(
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    http: &reqwest::Client,
+    cluster_token: &str,
+    control_advertise_url: Option<&str>,
+    workspace_id: &str,
+    draft_ids: Option<&[String]>,
+) -> TaskFlowResult<Vec<String>> {
+    let lease = repo_handle
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+    let ws = lease.get_workspace(workspace_id).await?;
+    let GitRepoSource::BuiltinManaged { .. } = ws.git_source else {
+        return Ok(Vec::new());
+    };
+    let Some(ref head_sha) = ws.head_commit_sha else {
+        return Ok(Vec::new());
+    };
+    let Some(gh) = git_handle else {
+        return Ok(Vec::new());
+    };
+    let gl = gh
+        .acquire()
+        .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
+
+    let candidates = lease
+        .list_workspace_drafts_for_delivery_sync(workspace_id, draft_ids)
+        .await?;
+    let mut ops = Vec::new();
+    let mut flushed_ids = Vec::new();
+
+    for mut draft in candidates {
+        if draft.delivered_commit_sha.is_none() && draft.delivered_release_tag.is_none() {
+            continue;
+        }
+        let md_path = format!("drafts/{}/DRAFT.md", draft.draft_id);
+        let Ok(Some(raw_bytes)) = gl
+            .read_file_at_commit(workspace_id, head_sha, &md_path)
+            .await
+        else {
+            continue;
+        };
+        let existing = String::from_utf8_lossy(&raw_bytes).to_string();
+        let trigger_item_id = draft
+            .dispatched_item_id
+            .clone()
+            .unwrap_or_else(|| "-".to_string());
+        let item_opt = if trigger_item_id != "-" {
+            lease.get_task_item(&trigger_item_id).await.ok()
+        } else {
+            None
+        };
+        if draft.dispatched_task_id.is_none()
+            && let Some(ref it) = item_opt
+        {
+            draft.dispatched_task_id = Some(it.task_id.clone());
+        }
+        let item_status = item_opt
+            .as_ref()
+            .map(|it| it.status)
+            .unwrap_or(TaskItemStatus::Completed);
+        let item_error = item_opt.as_ref().and_then(|it| it.last_error.clone());
+        let preview = item_opt
+            .as_ref()
+            .and_then(|it| extract_outcome_preview(it.structured_outcome.as_ref()))
+            .unwrap_or_default();
+        let turn_harvest = extract_turn_harvest_record(
+            item_opt.as_ref(),
+            item_opt
+                .as_ref()
+                .and_then(|it| it.structured_outcome.as_ref()),
+        );
+        let status_block = build_draft_execution_status_block(
+            &ws,
+            &draft,
+            &trigger_item_id,
+            item_status,
+            turn_harvest.as_ref(),
+            &preview,
+            item_error.as_deref(),
+        );
+        let updated = upsert_draft_status_block(&existing, &status_block);
+        if strip_status_timestamp_line(&updated) == strip_status_timestamp_line(&existing) {
+            continue;
+        }
+        flushed_ids.push(draft.draft_id.clone());
+        ops.push(WorkspaceFileOp::UpsertBytes {
+            path: md_path,
+            content: updated.into_bytes(),
+        });
+    }
+
+    if ops.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    commit_and_sync_workspace_ops_best_effort(
+        repo_handle,
+        git_handle,
+        http,
+        cluster_token,
+        control_advertise_url,
+        workspace_id,
+        ops,
+        &format!(
+            "chore(taskflow): sync delivery status for {} drafts",
+            flushed_ids.len()
+        ),
+        true,
+    )
+    .await?;
+
+    Ok(flushed_ids)
 }
 
 fn build_managed_subsession_review_prompt(
@@ -1907,6 +2181,7 @@ async fn trigger_main_review_for_managed_subsessions(
         &prompt,
         sys_ctx.as_deref(),
         "sub-review",
+        None,
     )
     .await;
 
@@ -2142,14 +2417,21 @@ pub(crate) async fn handle_report_item_status_subsession_lifecycle(
         return;
     }
 
-    let summary = lease
-        .get_task_item(active_item_id)
-        .await
-        .ok()
-        .and_then(|it| extract_outcome_preview(it.structured_outcome.as_ref()));
+    let (summary, turn_id) = match lease.get_task_item(active_item_id).await {
+        Ok(it) => (
+            extract_outcome_preview(it.structured_outcome.as_ref()),
+            extract_outcome_turn_id(it.structured_outcome.as_ref()),
+        ),
+        Err(_) => (None, None),
+    };
 
     let mut should_reclaim = lease
-        .complete_main_subsession_reclaim(workspace_id, active_item_id, summary.as_deref())
+        .complete_main_subsession_reclaim(
+            workspace_id,
+            active_item_id,
+            turn_id.as_deref(),
+            summary.as_deref(),
+        )
         .await
         .is_ok_and(|list| !list.is_empty());
 

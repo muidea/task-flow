@@ -2585,17 +2585,32 @@ pub struct DraftExecutionReviewVerdict {
     pub provider: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct AutoReviewEvidence {
+    pub turn_harvest: Option<taskflow_proto::TurnHarvestRecord>,
+    pub diff_stat_summary: Option<String>,
+    pub t0_charter_excerpt: Option<String>,
+    pub common_goal: Option<String>,
+}
+
 fn extract_item_outcome_text(item: &TaskItem) -> String {
-    let Some(ref val) = item.structured_outcome else {
-        return String::new();
-    };
     let mut parts = Vec::new();
+    if let Some(ref th) = item.turn_harvest {
+        let s = th.summary.trim();
+        if !s.is_empty() {
+            parts.push(s.to_string());
+        }
+    }
+    let Some(ref val) = item.structured_outcome else {
+        return parts.join("\n");
+    };
     for key in ["response_preview", "summary", "message", "output_preview"] {
         if let Some(s) = val
             .get(key)
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            && !parts.iter().any(|existing| existing == s)
         {
             parts.push(s.to_string());
         }
@@ -2610,13 +2625,13 @@ fn extract_item_outcome_text(item: &TaskItem) -> String {
 }
 
 /// Deterministic fallback completeness check used when `LLM_API` is unavailable or disabled.
-/// Conservative by design so normal completed executions pass without triggering loops.
-pub fn run_rules_execution_review(
+/// Conservative by design so normal completed executions pass without triggering loops, while
+/// flagging structured `TurnHarvestRecord` `PARTIAL`/`BLOCKED`/non-empty `open_items` or explicit gaps.
+pub fn run_rules_execution_review_with_evidence(
     draft: &DraftEntry,
     completed_item: &TaskItem,
+    evidence: Option<&AutoReviewEvidence>,
 ) -> DraftExecutionReviewVerdict {
-    let outcome_text = extract_item_outcome_text(completed_item);
-    let trimmed = outcome_text.trim();
     let unchecked_actions: Vec<String> = draft
         .action_items
         .iter()
@@ -2630,6 +2645,70 @@ pub fn run_rules_execution_review(
             }
         })
         .collect();
+
+    let turn_harvest = evidence
+        .and_then(|e| e.turn_harvest.as_ref())
+        .or(completed_item.turn_harvest.as_ref());
+    if let Some(th) = turn_harvest {
+        let status_upper = th
+            .goal_alignment
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        let has_open_items = th.open_items.iter().any(|it| !it.trim().is_empty());
+        if status_upper == "PARTIAL" || status_upper == "BLOCKED" || has_open_items {
+            let status_label = if status_upper.is_empty() {
+                "UNSET"
+            } else {
+                status_upper.as_str()
+            };
+            let mut missing = Vec::new();
+            if status_upper == "PARTIAL" || status_upper == "BLOCKED" {
+                missing.push(format!("结构化目标对齐状态为 {status_upper}"));
+            }
+            for item in &th.open_items {
+                let clean = item.trim();
+                if !clean.is_empty() && missing.len() < 6 {
+                    missing.push(clean.to_string());
+                }
+            }
+            if missing.is_empty() {
+                missing.push("存在未闭环条目（open_items）".to_string());
+            }
+            let detail_list = th
+                .open_items
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .enumerate()
+                .map(|(i, s)| format!("{}. {}", i + 1, s))
+                .collect::<Vec<_>>();
+            let instruction = if detail_list.is_empty() {
+                format!(
+                    "结构化收割显示本轮执行目标对齐为 {status_label}。请基于已有改动继续补齐全部未闭环实现与测试验证，直至 `goal_alignment=PASS` 且无遗漏项。"
+                )
+            } else {
+                format!(
+                    "结构化收割检测到以下未闭环项（当前目标对齐：{status_label}），请逐项补齐并完成验证：\n{}",
+                    detail_list.join("\n")
+                )
+            };
+            return DraftExecutionReviewVerdict {
+                passed: false,
+                missing_points: missing,
+                summary: format!(
+                    "规则核验检测到结构化未闭环状态（goal_alignment={status_label}, open_items={}），触发补充执行。",
+                    th.open_items.len()
+                ),
+                followup_instruction: Some(instruction),
+                provider: "RULES".into(),
+            };
+        }
+    }
+
+    let outcome_text = extract_item_outcome_text(completed_item);
+    let trimmed = outcome_text.trim();
 
     if trimmed.chars().count() < 8 {
         let mut missing =
@@ -2703,21 +2782,19 @@ pub fn run_rules_execution_review(
     }
 }
 
-/// Review whether a completed `WORK_TASK` execution covered the draft requirements.
-/// Uses the configured `LLM_API` when available, gracefully falling back to deterministic rules.
-pub async fn review_completed_draft_execution(
-    repo: &TaskFlowRepo,
+pub fn run_rules_execution_review(
     draft: &DraftEntry,
     completed_item: &TaskItem,
-    settings: &DraftTriageSettings,
 ) -> DraftExecutionReviewVerdict {
-    if settings.mode != DraftTriageMode::LlmApi {
-        return run_rules_execution_review(draft, completed_item);
-    }
+    run_rules_execution_review_with_evidence(draft, completed_item, None)
+}
 
-    let (raw_clipped, _) = clip_head_tail_chars(&draft.raw_content, 6000);
-    let outcome_text = extract_item_outcome_text(completed_item);
-    let (outcome_clipped, _) = clip_head_tail_chars(&outcome_text, 4000);
+fn build_bounded_review_user_prompt(
+    draft: &DraftEntry,
+    completed_item: &TaskItem,
+    evidence: Option<&AutoReviewEvidence>,
+) -> String {
+    const MAX_PROMPT_BYTES: usize = 12 * 1024;
     let action_items_json: Vec<Value> = draft
         .action_items
         .iter()
@@ -2727,26 +2804,114 @@ pub async fn review_completed_draft_execution(
             json!({ "index": i + 1, "item": text, "checked": done })
         })
         .collect();
+    let outcome_text = extract_item_outcome_text(completed_item);
+    let effective_harvest = evidence
+        .and_then(|e| e.turn_harvest.as_ref())
+        .or(completed_item.turn_harvest.as_ref());
+
+    for (raw_lim, org_lim, out_lim, t0_lim, diff_lim) in [
+        (2600usize, 1200usize, 2200usize, 1500usize, 1500usize),
+        (1600, 800, 1400, 1000, 900),
+        (900, 400, 900, 600, 0),
+    ] {
+        let (raw_clipped, _) = clip_head_tail_chars(&draft.raw_content, raw_lim);
+        let organized_clipped = draft
+            .organized_summary
+            .as_deref()
+            .map(|s| clip_head_tail_chars(s, org_lim).0);
+        let (outcome_clipped, _) = clip_head_tail_chars(&outcome_text, out_lim);
+        let common_goal = evidence
+            .and_then(|e| e.common_goal.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| clip_head_tail_chars(s, 600).0);
+        let t0_excerpt = evidence
+            .and_then(|e| e.t0_charter_excerpt.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| clip_head_tail_chars(s, t0_lim).0);
+        let diff_stat = if diff_lim > 0 {
+            evidence
+                .and_then(|e| e.diff_stat_summary.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| clip_head_tail_chars(s, diff_lim).0)
+        } else {
+            None
+        };
+        let harvest_val = effective_harvest.map(|th| {
+            let (sum_c, _) = clip_head_tail_chars(&th.summary, out_lim.min(800));
+            json!({
+                "scope": th.scope,
+                "goal_alignment": th.goal_alignment,
+                "summary": sum_c,
+                "deliverables": {
+                    "workspace_docs": th.deliverables.workspace_docs.iter().take(8).collect::<Vec<_>>(),
+                    "data_repo_commit": th.deliverables.data_repo_commit,
+                    "release_tag": th.deliverables.release_tag,
+                },
+                "verification": th.verification.iter().take(8).collect::<Vec<_>>(),
+                "open_items": th.open_items.iter().take(8).collect::<Vec<_>>(),
+                "source_kind": th.source_kind,
+            })
+        });
+        let payload = json!({
+            "tier0_goal_and_charter": {
+                "common_goal": common_goal,
+                "t0_charter_excerpt": t0_excerpt,
+            },
+            "draft_id": draft.draft_id,
+            "title": draft.title,
+            "organized_summary": organized_clipped,
+            "raw_content": raw_clipped,
+            "action_items": action_items_json,
+            "followup_round": draft.followup_count,
+            "turn_harvest": harvest_val,
+            "data_repo_diff_stat_summary": diff_stat,
+            "execution_outcome_summary": outcome_clipped,
+        })
+        .to_string();
+        if payload.len() <= MAX_PROMPT_BYTES {
+            return payload;
+        }
+    }
+
+    let (min_raw, _) = clip_head_tail_chars(&draft.raw_content, 400);
+    let (min_out, _) = clip_head_tail_chars(&outcome_text, 600);
+    json!({
+        "draft_id": draft.draft_id,
+        "title": draft.title,
+        "raw_content": min_raw,
+        "followup_round": draft.followup_count,
+        "execution_outcome_summary": min_out,
+    })
+    .to_string()
+}
+
+/// Review whether a completed `WORK_TASK` execution covered the draft requirements and Tier-0
+/// workspace invariants. Uses `LLM_API` when available, gracefully falling back to rules.
+/// Never automatically marks a `DISPATCHED` draft `COMPLETED` (human sign-off always remains).
+pub async fn review_completed_draft_execution(
+    repo: &TaskFlowRepo,
+    draft: &DraftEntry,
+    completed_item: &TaskItem,
+    settings: &DraftTriageSettings,
+    evidence: Option<&AutoReviewEvidence>,
+) -> DraftExecutionReviewVerdict {
+    if settings.mode != DraftTriageMode::LlmApi {
+        return run_rules_execution_review_with_evidence(draft, completed_item, evidence);
+    }
 
     let system_prompt = "You are a strict software delivery reviewer for TaskFlow. \
-Compare the original draft requirements and action items against the execution outcome summary. \
-Only flag `passed: false` when there is clear, concrete evidence of omitted requirements, unfinished work, or missing implementation/verification. \
-Do NOT invent nitpicks when the summary reasonably indicates completion. \
+Evaluate against the tiered workspace context: \
+Tier-0 (`tier0_goal_and_charter`) invariants are mandatory constraints; Tier-1 draft requirements & `action_items` must align with Tier-0. \
+Use objective evidence first (`turn_harvest.goal_alignment`, `turn_harvest.deliverables`, `turn_harvest.verification`, `turn_harvest.open_items`, and `data_repo_diff_stat_summary`) over optimistic prose. \
+Flag `passed: false` when `goal_alignment` is PARTIAL/BLOCKED, `open_items` is non-empty, changes violate Tier-0 invariants, or required implementation/verification is clearly missing. \
+Note that passing auto-review only clears `PASSED` for human final inspection and NEVER auto-completes the draft. \
+Do NOT invent nitpicks when evidence supports completion. \
 Return ONLY a single JSON object with keys: \
 `passed` (boolean), `missing_points` (array of concise Chinese strings, empty when passed=true), \
 `summary` (concise Chinese verdict <= 200 chars), \
 `followup_instruction` (actionable Chinese supplement instruction when passed=false, or null when passed=true).";
 
-    let user_prompt = json!({
-        "draft_id": draft.draft_id,
-        "title": draft.title,
-        "organized_summary": draft.organized_summary,
-        "raw_content": raw_clipped,
-        "action_items": action_items_json,
-        "followup_round": draft.followup_count,
-        "execution_outcome_summary": outcome_clipped,
-    })
-    .to_string();
+    let user_prompt = build_bounded_review_user_prompt(draft, completed_item, evidence);
 
     match invoke_llm_api(repo, settings, system_prompt, &user_prompt).await {
         Ok(val) => {
@@ -2815,7 +2980,7 @@ Return ONLY a single JSON object with keys: \
                 draft_id = %draft.draft_id,
                 "LLM execution review response missing boolean `passed`; falling back to rules"
             );
-            run_rules_execution_review(draft, completed_item)
+            run_rules_execution_review_with_evidence(draft, completed_item, evidence)
         }
         Err(err) => {
             tracing::warn!(
@@ -2823,7 +2988,7 @@ Return ONLY a single JSON object with keys: \
                 error = %err,
                 "LLM execution review failed; falling back to rules"
             );
-            run_rules_execution_review(draft, completed_item)
+            run_rules_execution_review_with_evidence(draft, completed_item, evidence)
         }
     }
 }
@@ -2875,6 +3040,10 @@ mod tests {
             node_synced_resource_digest: None,
             default_acp_model: None,
             default_acp_thought_level: None,
+            metadata_version: 1,
+            context_manifest: None,
+            last_harvest_audit: None,
+            last_harvest_audited_at: None,
             active_task_id: None,
             active_item_id: None,
             pending_interaction: None,
@@ -2936,7 +3105,10 @@ mod tests {
             subsession_reclaimed_at: None,
             subsession_destroyed_at: None,
             main_review_item_id: None,
+            main_review_turn_id: None,
             main_review_summary: None,
+            delivered_commit_sha: None,
+            delivered_release_tag: None,
             execution: None,
             submit_notice: None,
             attachments: vec![],
@@ -3005,6 +3177,7 @@ mod tests {
                     resource_bindings: vec![],
                     default_acp_model: None,
                     default_acp_thought_level: None,
+                    context_manifest: None,
                 },
                 None,
             )
@@ -3116,7 +3289,10 @@ mod tests {
             subsession_reclaimed_at: None,
             subsession_destroyed_at: None,
             main_review_item_id: None,
+            main_review_turn_id: None,
             main_review_summary: None,
+            delivered_commit_sha: None,
+            delivered_release_tag: None,
             execution: None,
             submit_notice: None,
             attachments: vec![],
@@ -3875,6 +4051,7 @@ mod tests {
             status: taskflow_proto::TaskItemStatus::Completed,
             progress_pct: 100,
             structured_outcome: outcome,
+            turn_harvest: None,
             last_error: None,
             started_at: None,
             updated_at: String::new(),
@@ -3902,6 +4079,79 @@ mod tests {
         );
         assert!(v_ok.passed);
         assert!(v_ok.followup_instruction.is_none());
+    }
+
+    #[test]
+    fn rules_execution_review_flags_partial_harvest_and_bounds_prompt() {
+        let mut draft = mk_draft(&"需求细节 ".repeat(3000));
+        draft.organized_summary = Some("整理摘要 ".repeat(1500));
+        let mut item = TaskItem {
+            item_id: "ITM-TH".into(),
+            task_id: "TSK-TH".into(),
+            workspace_id: "WS-1".into(),
+            step_index: 1,
+            name: "step".into(),
+            depends_on: vec![],
+            exec_type: "PROCESS".into(),
+            driver_mode: taskflow_proto::ExecutionDriverMode::AcpAgent,
+            driver_config: None,
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: true,
+            cross_platform: true,
+            status: taskflow_proto::TaskItemStatus::Completed,
+            progress_pct: 100,
+            structured_outcome: Some(json!({"response_preview": "已完成主要改动"})),
+            turn_harvest: Some(taskflow_proto::TurnHarvestRecord {
+                scope: Some("TSK-TH".into()),
+                goal_alignment: Some("PARTIAL".into()),
+                summary: "完成后端接口但尚未补齐前端单测".into(),
+                deliverables: taskflow_proto::TurnHarvestDeliverables {
+                    workspace_docs: vec!["artifacts/product_spec_and_ui_invariants.md".into()],
+                    data_repo_commit: Some("abc1234".into()),
+                    release_tag: None,
+                },
+                verification: vec!["cargo check".into()],
+                open_items: vec!["补充前端 v25_anchor_and_harvest.test.mjs".into()],
+                source_kind: "STRUCTURED_BLOCK".into(),
+            }),
+            last_error: None,
+            started_at: None,
+            updated_at: String::new(),
+            completed_at: None,
+        };
+
+        let verdict = run_rules_execution_review(&draft, &item);
+        assert!(!verdict.passed);
+        assert!(
+            verdict
+                .followup_instruction
+                .as_deref()
+                .unwrap_or("")
+                .contains("v25_anchor_and_harvest")
+        );
+
+        let evidence = AutoReviewEvidence {
+            turn_harvest: item.turn_harvest.clone(),
+            diff_stat_summary: Some(" src/lib.rs | 120 +++\n".repeat(400)),
+            t0_charter_excerpt: Some("T0 Red Line ".repeat(500)),
+            common_goal: Some("Core Goal ".repeat(300)),
+        };
+        let bounded = build_bounded_review_user_prompt(&draft, &item, Some(&evidence));
+        assert!(
+            bounded.len() <= 12 * 1024,
+            "review prompt exceeded 12 KiB: {} bytes",
+            bounded.len()
+        );
+        let _: Value = serde_json::from_str(&bounded).expect("must remain valid JSON");
+
+        if let Some(ref mut th) = item.turn_harvest {
+            th.goal_alignment = Some("PASS".into());
+            th.open_items.clear();
+        }
+        let pass_verdict = run_rules_execution_review(&draft, &item);
+        assert!(pass_verdict.passed);
     }
 
     #[test]

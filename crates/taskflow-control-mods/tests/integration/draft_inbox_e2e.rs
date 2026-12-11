@@ -429,6 +429,7 @@ async fn e2e_draft_capture_triage_merge_and_dispatch_attachment_handover() {
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -721,6 +722,7 @@ async fn e2e_draft_capture_triage_merge_and_dispatch_attachment_handover() {
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -1107,6 +1109,7 @@ async fn e2e_webhook_ingest_idempotency_auth_isolation_and_llm_triage() {
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -1378,6 +1381,7 @@ async fn e2e_v24_draft_lifecycle_sync_prefill_batch_and_terminal_cleanup() {
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -1559,6 +1563,7 @@ async fn e2e_v24_draft_lifecycle_sync_prefill_batch_and_terminal_cleanup() {
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -2062,6 +2067,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -2692,6 +2698,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -3661,6 +3668,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -4070,6 +4078,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -4645,6 +4654,7 @@ async fn e2e_async_draft_reedit_workspace_auto_rematch_and_reroute() {
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -4730,6 +4740,7 @@ async fn e2e_async_draft_reedit_workspace_auto_rematch_and_reroute() {
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -5079,6 +5090,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -6404,6 +6416,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -6568,6 +6581,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -7136,6 +7150,7 @@ async fn e2e_draft_dispatch_routes_to_main_marks_workspace_active_and_refreshes_
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -7383,6 +7398,7 @@ async fn e2e_main_managed_controlled_subsession_brief_execute_rework_accept_and_
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -7860,6 +7876,7 @@ async fn e2e_task_complete_auto_archives_process_data_store_on_mainline_branch()
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -8163,6 +8180,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         resource_bindings: vec![],
         default_acp_model: None,
         default_acp_thought_level: None,
+        context_manifest: None,
     };
 
     let ws_a: Workspace = client
@@ -9040,6 +9058,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -9518,6 +9537,967 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
         );
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
+
+    shutdown_app(agent_h).await;
+    shutdown_app(ctrl_h).await;
+}
+
+fn v25_run_git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {:?} in {:?} failed: {}",
+        args,
+        dir,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[tokio::test]
+async fn e2e_v25_metadata_sync_checkpoint_parity_and_cached_harvest_audit() {
+    use taskflow_proto::{
+        FeatureContextEntry, PatchWorkspaceRequest, PutWorkspaceFileContentRequest, Workspace,
+        WorkspaceContextManifest, WorkspaceFileContentResponse, WorkspaceGitStatusResponse,
+        WorkspaceHarvestAuditReport,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ctrl_root = tmp.path().join("control");
+    let node_ws = tmp.path().join("node-ws");
+    let node_scratch = tmp.path().join("node-scratch");
+    let adm = "adm-v25-meta";
+    let cls = "cls-v25-meta";
+
+    let (ctrl_h, ctrl_url) =
+        start_control_with_scheduler(&ctrl_root, Some(adm), Some(cls), true).await;
+    let (agent_h, _) = start_agent(
+        "node-v25-meta",
+        &node_ws,
+        &node_scratch,
+        &ctrl_url,
+        Some(cls),
+        "",
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_for_node(&client, &ctrl_url, adm, "node-v25-meta").await;
+
+    // 1. UNBOUND workspace must degrade live node audit checks cleanly to SKIPPED without 500s.
+    let ws_unbound: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: Some("ws-v25-unbound".into()),
+            name: "v25-unbound".into(),
+            owner_group: "core".into(),
+            common_goal: "unbound baseline".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some("ws-v25-unbound".into()),
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let audit_unbound: WorkspaceHarvestAuditReport = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/harvest-audit?refresh=true",
+            ws_unbound.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!audit_unbound.node_online);
+    for key in ["data_repo_anchor_parity", "tmp_dir_cleanliness"] {
+        let chk = audit_unbound
+            .checks
+            .iter()
+            .find(|c| c.key == key)
+            .unwrap_or_else(|| panic!("missing check {key}"));
+        assert_eq!(
+            chk.status, "SKIPPED",
+            "check {key} should be SKIPPED when UNBOUND: {chk:?}"
+        );
+    }
+
+    // 2. Create & bind a live workspace -> patch common_goal & context_manifest -> verify
+    //    metadata_version++, clean checkpoint to `.taskflow/context.json`, and no rollback on sync_files.
+    let ws_live: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: Some("ws-v25-live".into()),
+            name: "v25-live".into(),
+            owner_group: "core".into(),
+            common_goal: "initial goal v1".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some("ws-v25-live".into()),
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ws_live.metadata_version, 1);
+
+    let ord: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws_live.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-v25-meta".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "tester".into(),
+            reason: "bind ws_live".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord.order_id).await;
+
+    let new_manifest = WorkspaceContextManifest {
+        tier0_charter_files: vec!["artifacts/charter.md".into()],
+        tier2_index_files: vec!["README.md".into()],
+        feature_context_map: vec![FeatureContextEntry {
+            feature_key: "harvest-audit".into(),
+            match_keywords: vec!["harvest".into()],
+            spec_files: vec!["docs/audit.md".into()],
+            test_commands: vec!["cargo test".into()],
+        }],
+        reanchor_turn_interval: 5,
+        reanchor_delta_bytes: 65_536,
+    };
+    let patched: Workspace = client
+        .patch(format!(
+            "{ctrl_url}/api/v1/workspaces/{}",
+            ws_live.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&PatchWorkspaceRequest {
+            common_goal: Some("Pinned T0 Charter Goal v2.5".into()),
+            context_manifest: Some(new_manifest.clone()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patched.metadata_version, 2);
+    assert_eq!(patched.common_goal, "Pinned T0 Charter Goal v2.5");
+    assert_eq!(patched.context_manifest.as_ref(), Some(&new_manifest));
+
+    // Confirm IDLE checkpoint wrote updated `common_goal` cleanly to `.taskflow/context.json`
+    // and left zero uncommitted changes.
+    let mut synced_ctx_ok = false;
+    let mut ws_local_path = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    while tokio::time::Instant::now() < deadline {
+        let gs: WorkspaceGitStatusResponse = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/git-status?scope=workspace",
+                ws_live.workspace_id
+            ))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(ref lp) = gs.workspace_repo.local_path {
+            ws_local_path = Some(std::path::PathBuf::from(lp));
+            let ctx_path = std::path::Path::new(lp).join(".taskflow/context.json");
+            if let Ok(raw) = std::fs::read_to_string(&ctx_path)
+                && raw.contains("Pinned T0 Charter Goal v2.5")
+                && !gs.workspace_repo.has_uncommitted_changes
+            {
+                synced_ctx_ok = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(
+        synced_ctx_ok,
+        "IDLE checkpoint after /metadata/sync must update .taskflow/context.json cleanly without dirty tree"
+    );
+
+    // Trigger Control -> Agent file sync (`PUT /files/content`) and verify `common_goal` is NOT rolled back.
+    client
+        .put(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/content",
+            ws_live.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&PutWorkspaceFileContentRequest {
+            path: "notes/parity.md".into(),
+            content: "sync parity check\n".into(),
+            base_sha256: None,
+            base_commit_sha: None,
+            message: Some("write parity note".into()),
+            auto_dispatch: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let parity_note: WorkspaceFileContentResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/content",
+            ws_live.workspace_id
+        ))
+        .bearer_auth(adm)
+        .query(&[("scope", "workspace"), ("path", "notes/parity.md")])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(parity_note.content.as_deref(), Some("sync parity check\n"));
+
+    let ctx_after_sync =
+        std::fs::read_to_string(ws_local_path.unwrap().join(".taskflow/context.json")).unwrap();
+    assert!(
+        ctx_after_sync.contains("Pinned T0 Charter Goal v2.5"),
+        "sync_files must NOT revert patched common_goal in .taskflow/context.json: {ctx_after_sync}"
+    );
+
+    // 3. Verify 30s DB cache vs `?refresh=true` on `harvest-audit`.
+    let audit1: WorkspaceHarvestAuditReport = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/harvest-audit?refresh=false",
+            ws_live.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !audit1.cached,
+        "first audit call populates cache (cached=false)"
+    );
+
+    let audit2: WorkspaceHarvestAuditReport = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/harvest-audit?refresh=false",
+            ws_live.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        audit2.cached,
+        "second ?refresh=false within 30s must hit cache"
+    );
+
+    let audit3: WorkspaceHarvestAuditReport = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/harvest-audit?refresh=true",
+            ws_live.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!audit3.cached, "?refresh=true must bypass cache");
+    assert!(audit3.node_online);
+    let tmp_chk = audit3
+        .checks
+        .iter()
+        .find(|c| c.key == "tmp_dir_cleanliness")
+        .unwrap();
+    assert_eq!(tmp_chk.status, "OK");
+
+    shutdown_app(agent_h).await;
+    shutdown_app(ctrl_h).await;
+}
+
+#[tokio::test]
+async fn e2e_v25_evidence_auto_review_diff_stat_and_two_stage_delivery_sync() {
+    use taskflow_proto::{
+        CreateDraftRequest, DataRepoSyncPolicy, DispatchDraftRequest, DispatchDraftResponse,
+        DraftDispatchMode, DraftDomain, DraftEntry, DraftKind, DraftSource, DraftStatus,
+        DraftTriageMode, DraftTriageSettings, ProcessDataStoreConfig, SubmitWorkspaceTurnRequest,
+        SubmitWorkspaceTurnResponse, SyncDeliveryStateRequest, SyncDeliveryStateResponse,
+        TaskItemStatus, UpdateDraftTriageSettingsRequest, Workspace, WorkspaceDetailResponse,
+        WorkspaceFileContentResponse, WorkspaceGitStatusResponse,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ctrl_root = tmp.path().join("control");
+    let node_ws = tmp.path().join("node-ws");
+    let node_scratch = tmp.path().join("node-scratch");
+    let data_remote = tmp.path().join("data-remote.git");
+    let data_seed = tmp.path().join("data-seed");
+    std::fs::create_dir_all(&data_remote).unwrap();
+    std::fs::create_dir_all(&data_seed).unwrap();
+
+    // Seed bare data repo on `main`.
+    v25_run_git(&data_remote, &["init", "--bare", "-b", "main"]);
+    v25_run_git(&data_seed, &["init", "-b", "main"]);
+    v25_run_git(&data_seed, &["config", "user.name", "Seed Bot"]);
+    v25_run_git(&data_seed, &["config", "user.email", "seed@localhost"]);
+    let remote_url = format!("file://{}", data_remote.to_string_lossy());
+    v25_run_git(&data_seed, &["remote", "add", "origin", &remote_url]);
+    std::fs::write(data_seed.join("README.md"), "# Data Repo\n").unwrap();
+    v25_run_git(&data_seed, &["add", "-A"]);
+    v25_run_git(&data_seed, &["commit", "-m", "initial data commit"]);
+    v25_run_git(&data_seed, &["push", "-u", "origin", "main"]);
+
+    let mock_script = tmp.path().join("mock_v25_acp.py");
+    let script_code = r#"#!/usr/bin/env python3
+import sys, json, time
+
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+sid_counter = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method == "session/new":
+        sid_counter += 1
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "sessionId": f"mock-sid-{sid_counter}",
+                "configOptions": []
+            }
+        })
+    elif method == "session/load":
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        blocks = params.get("prompt") or []
+        text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        if "SLOW_TURN_HOLD_2500MS" in text:
+            time.sleep(2.5)
+            reply = "慢速会话执行完成，请核验结果。"
+        elif "V25_PARTIAL_FIRST" in text and "第 1 轮补充执行" not in text:
+            reply = (
+                "已完成核心代码改动，等待补齐回归用例。\n\n"
+                "```taskflow-harvest\n"
+                '{"goal_alignment":"PARTIAL","summary":"已完成核心实现但待补测","deliverables":{"workspace_docs":["docs/spec.md"]},"verification":["cargo check"],"open_items":["补齐回归测试"]}\n'
+                "```"
+            )
+        elif "第 1 轮补充执行" in text:
+            reply = (
+                "已补充全部测试用例并完成门禁验证。\n\n"
+                "```taskflow-harvest\n"
+                '{"goal_alignment":"PASS","summary":"已补齐回归测试并通过全部门禁","deliverables":{"workspace_docs":["docs/spec.md"]},"verification":["cargo test"],"open_items":[]}\n'
+                "```"
+            )
+        else:
+            reply = f"已完成常规轮次执行：{text[:60]}"
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": reply}
+                }
+            }
+        })
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#;
+    std::fs::write(&mock_script, script_code).unwrap();
+    let profiles_toml = format!(
+        r#"
+[[modules.session-supervisor.config.agent_profiles]]
+id = "mock-acp"
+name = "Mock ACP"
+command = "python3"
+args = ["-u", "{}"]
+default_permission_mode = "AUTO_IN_WORKSPACE"
+"#,
+        toml_path(&mock_script)
+    );
+
+    let adm = "adm-v25-rev";
+    let cls = "cls-v25-rev";
+    let (ctrl_h, ctrl_url) =
+        start_control_with_scheduler(&ctrl_root, Some(adm), Some(cls), true).await;
+    let (agent_h, _) = start_agent(
+        "node-v25-rev",
+        &node_ws,
+        &node_scratch,
+        &ctrl_url,
+        Some(cls),
+        &profiles_toml,
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_for_node(&client, &ctrl_url, adm, "node-v25-rev").await;
+
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: Some("ws-v25-rev".into()),
+            name: "v25-review-sync".into(),
+            owner_group: "core".into(),
+            common_goal: "verify evidence review and two-stage delivery sync".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P1,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some("ws-v25-rev".into()),
+            seed_files: vec![],
+            process_data_store: Some(ProcessDataStoreConfig {
+                enabled: true,
+                git_repo_url: remote_url,
+                base_ref: "main".into(),
+                work_branch: Some("main".into()),
+                sync_policy: DataRepoSyncPolicy::ManualPushOnly,
+                required_disk_mb: 0,
+                storage_tags: Vec::new(),
+                clone_depth: None,
+                credential_ref: None,
+            }),
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ord: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-v25-rev".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "tester".into(),
+            reason: "bind ws".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord.order_id).await;
+
+    // 1. Verify `/git-status?scope=data&include_diff_stat=true` returns bounded `diff_stat_summary`.
+    let gs_init: WorkspaceGitStatusResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/git-status?scope=data&include_diff_stat=false",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let data_dir = std::path::PathBuf::from(gs_init.data_repo.local_path.as_deref().unwrap());
+    std::fs::write(
+        data_dir.join("README.md"),
+        "# Data Repo\nv2.5 diff stat line\n",
+    )
+    .unwrap();
+
+    let gs_diff: WorkspaceGitStatusResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/git-status?scope=data&include_diff_stat=true",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ds = gs_diff
+        .data_repo
+        .diff_stat_summary
+        .as_deref()
+        .expect("include_diff_stat=true must populate diff_stat_summary");
+    assert!(
+        ds.contains("README.md"),
+        "diff_stat_summary missing README.md: {ds}"
+    );
+    assert!(
+        ds.len() <= 4096,
+        "diff_stat_summary exceeded 4 KiB: {}",
+        ds.len()
+    );
+
+    // Restore clean README before follow-up tests.
+    v25_run_git(&data_dir, &["checkout", "--", "README.md"]);
+
+    // 2. Enable RULES auto-review & dispatch WORK_TASK draft returning PARTIAL first pass ->
+    //    auto-triggers follow-up -> second pass returns PASS -> stays DISPATCHED (`PASSED`).
+    let cfg: DraftTriageSettings = client
+        .put(format!("{ctrl_url}/api/v1/drafts/triage-settings"))
+        .bearer_auth(adm)
+        .json(&UpdateDraftTriageSettingsRequest {
+            mode: DraftTriageMode::RulesOnly,
+            auto_review_enabled: Some(true),
+            auto_review_max_followups: Some(1),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cfg.auto_review_enabled);
+
+    let draft: DraftEntry = client
+        .post(format!("{ctrl_url}/api/v1/drafts"))
+        .bearer_auth(adm)
+        .json(&CreateDraftRequest {
+            raw_content: "V25_PARTIAL_FIRST 核验 TurnHarvest PARTIAL 自动触发补充执行".into(),
+            source: Some(DraftSource::WebQuick),
+            title: Some("v2.5 证据化审查测试".into()),
+            domain: Some(DraftDomain::Work),
+            kind: Some(DraftKind::Todo),
+            tags: None,
+            priority: Some(TaskPriority::P1),
+            auto_triage: Some(false),
+            async_triage: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let _: DispatchDraftResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/drafts/{}/dispatch",
+            draft.draft_id
+        ))
+        .bearer_auth(adm)
+        .json(&DispatchDraftRequest {
+            workspace_id: ws.workspace_id.clone(),
+            mode: DraftDispatchMode::WorkTask,
+            existing_task_id: None,
+            task_name: Some("v2.5 草案执行".into()),
+            agent_profile: Some("mock-acp".into()),
+            session_target: None,
+            trigger_immediately: Some(true),
+            handover_attachments: Some(true),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let review_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let settled_draft: DraftEntry = loop {
+        let cur: DraftEntry = client
+            .get(format!("{ctrl_url}/api/v1/drafts/{}", draft.draft_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if cur.followup_count >= 1 && cur.last_review_status.as_deref() == Some("PASSED") {
+            assert_eq!(
+                cur.status,
+                DraftStatus::Dispatched,
+                "auto_review PASSED must NEVER auto-complete a DISPATCHED draft"
+            );
+            break cur;
+        }
+        assert!(
+            tokio::time::Instant::now() < review_deadline,
+            "timed out waiting for PARTIAL harvest follow-up & PASSED settlement: {cur:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    };
+
+    let det: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let followup_item_id = settled_draft.dispatched_item_id.as_deref().unwrap();
+    let followup_item = det
+        .items
+        .iter()
+        .find(|i| i.item_id == followup_item_id)
+        .unwrap();
+    assert_eq!(followup_item.status, TaskItemStatus::Completed);
+    let th = followup_item
+        .turn_harvest
+        .as_ref()
+        .expect("completed item must persist TurnHarvestRecord");
+    assert_eq!(th.goal_alignment.as_deref(), Some("PASS"));
+
+    // 3. Verify `sync-delivery-state` validation + ACTIVE deferral + IDLE flush.
+    let bad_sha_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/sync-delivery-state",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&SyncDeliveryStateRequest {
+            draft_ids: Some(vec![draft.draft_id.clone()]),
+            commit_sha: Some("not-hex!".into()),
+            release_tag: None,
+            note: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_sha_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Hold workspace in ACTIVE using SLOW_TURN_HOLD_2500MS.
+    let _: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "SLOW_TURN_HOLD_2500MS hold active".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("mock-acp".into()),
+            permission_mode: None,
+            model: None,
+            thought_level: None,
+            target_node_id: None,
+            idempotency_key: Some("v25-slow-hold".into()),
+            attachments: Vec::new(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let active_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let cur_det: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if cur_det.workspace.status == taskflow_proto::WorkspaceStatus::Active {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < active_deadline,
+            "workspace did not enter ACTIVE during slow turn: {:?}",
+            cur_det.workspace.status
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let sync_deferred: SyncDeliveryStateResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/sync-delivery-state",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&SyncDeliveryStateRequest {
+            draft_ids: Some(vec![draft.draft_id.clone()]),
+            commit_sha: Some("deadbeef1234".into()),
+            release_tag: Some("v0.2.0-rc.50".into()),
+            note: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        sync_deferred.updated_draft_ids,
+        vec![draft.draft_id.clone()]
+    );
+    assert!(sync_deferred.deferred_draft_md_flush);
+    assert!(sync_deferred.flushed_draft_md_ids.is_empty());
+
+    let db_after_deferred: DraftEntry = client
+        .get(format!("{ctrl_url}/api/v1/drafts/{}", draft.draft_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(db_after_deferred.status, DraftStatus::Dispatched);
+    assert_eq!(
+        db_after_deferred.delivered_commit_sha.as_deref(),
+        Some("deadbeef1234")
+    );
+    assert_eq!(
+        db_after_deferred.delivered_release_tag.as_deref(),
+        Some("v0.2.0-rc.50")
+    );
+
+    // Wait for slow turn to finish -> workspace returns to IDLE and deferred flush updates DRAFT.md.
+    let md_path = format!("drafts/{}/DRAFT.md", draft.draft_id);
+    let flush_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let cur_det: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let md_resp: WorkspaceFileContentResponse = client
+            .get(format!(
+                "{ctrl_url}/api/v1/workspaces/{}/files/content",
+                ws.workspace_id
+            ))
+            .bearer_auth(adm)
+            .query(&[("scope", "workspace"), ("path", md_path.as_str())])
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let txt = md_resp.content.unwrap_or_default();
+        if cur_det.workspace.status == taskflow_proto::WorkspaceStatus::Idle
+            && txt.contains("deadbeef1234")
+            && txt.contains("v0.2.0-rc.50")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < flush_deadline,
+            "deferred DRAFT.md flush did not settle after slow turn (ws={:?}, md={txt})",
+            cur_det.workspace.status
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    // Subsequent sync while IDLE flushes immediately (`deferred_draft_md_flush == false`).
+    let sync_immediate: SyncDeliveryStateResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/sync-delivery-state",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&SyncDeliveryStateRequest {
+            draft_ids: Some(vec![draft.draft_id.clone()]),
+            commit_sha: Some("cafe5678".into()),
+            release_tag: Some("v0.2.0-rc.51".into()),
+            note: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!sync_immediate.deferred_draft_md_flush);
+    assert_eq!(
+        sync_immediate.flushed_draft_md_ids,
+        vec![draft.draft_id.clone()]
+    );
+
+    let md_final: WorkspaceFileContentResponse = client
+        .get(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/files/content",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .query(&[("scope", "workspace"), ("path", md_path.as_str())])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let final_txt = md_final.content.unwrap_or_default();
+    assert!(final_txt.contains("cafe5678"));
+    assert!(final_txt.contains("v0.2.0-rc.51"));
+
+    let draft_final: DraftEntry = client
+        .get(format!("{ctrl_url}/api/v1/drafts/{}", draft.draft_id))
+        .bearer_auth(adm)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(draft_final.status, DraftStatus::Dispatched);
 
     shutdown_app(agent_h).await;
     shutdown_app(ctrl_h).await;

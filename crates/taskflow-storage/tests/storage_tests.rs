@@ -114,6 +114,7 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -149,6 +150,7 @@ async fn workspace_three_tier_dag_rollup_migration_and_fencing() {
         resource_bindings: vec![],
         default_acp_model: None,
         default_acp_thought_level: None,
+        context_manifest: None,
     };
     let (ws, created1) = repo
         .create_workspace(ws_req.clone(), Some("req-ws-1"))
@@ -490,6 +492,7 @@ async fn migration_handover_gc_and_slot_checks() {
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -776,6 +779,7 @@ async fn accept_proposed_items_idempotent_compensation_and_skip_from_running() {
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -1057,6 +1061,7 @@ async fn delete_workspace_rejects_active_migration_in_prefetch_phase() {
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -1137,6 +1142,7 @@ async fn heartbeat_completes_activating_migration_even_after_fast_workspace_comp
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -1262,6 +1268,7 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
                         resource_bindings: vec![],
                         default_acp_model: None,
                         default_acp_thought_level: None,
+                        context_manifest: None,
                     },
                     None,
                 )
@@ -1354,6 +1361,7 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -1384,6 +1392,7 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -1415,6 +1424,7 @@ async fn concurrent_wal_writes_and_work_dir_and_running_status_guard() {
                     resource_bindings: vec![],
                     default_acp_model: None,
                     default_acp_thought_level: None,
+                    context_manifest: None,
                 },
                 None,
             )
@@ -1630,6 +1640,7 @@ async fn pause_resume_reconciles_completed_and_resets_paused_items() {
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -1746,6 +1757,7 @@ async fn pause_resume_reconciles_completed_and_resets_paused_items() {
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -1882,6 +1894,7 @@ async fn acp_driver_config_persists_and_ensure_session_turn_reuses_idle_item() {
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -1969,6 +1982,7 @@ async fn acp_driver_config_persists_and_ensure_session_turn_reuses_idle_item() {
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -2104,6 +2118,7 @@ async fn next_runnable_item_preferring_and_pending_acp_turn_reuse() {
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -2277,6 +2292,7 @@ async fn node_view_distinguishes_hosted_vs_busy_workspaces() {
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -2362,6 +2378,7 @@ async fn node_view_distinguishes_hosted_vs_busy_workspaces() {
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -2473,6 +2490,7 @@ async fn failed_item_with_ready_sibling_rolls_up_to_blocked_and_heartbeat_heals_
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -2711,6 +2729,7 @@ async fn pds_admission_patch_guards_and_authoritative_data_sha_persistence() {
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -2754,6 +2773,7 @@ async fn pds_admission_patch_guards_and_authoritative_data_sha_persistence() {
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -2991,6 +3011,7 @@ async fn pds_blank_work_branch_follows_base_ref_and_allows_non_active_branch_pat
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -3179,6 +3200,7 @@ async fn blocked_workspace_recovery_restores_failed_acp_and_pty_items() {
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -3322,6 +3344,7 @@ async fn blocked_workspace_recovery_restores_failed_acp_and_pty_items() {
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -3444,6 +3467,7 @@ async fn workspace_routing_keywords_persist_and_patch() {
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -4095,6 +4119,7 @@ async fn draft_lifecycle_auto_completion_reopen_checklist_and_terminal_cleanup()
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -4900,6 +4925,7 @@ async fn test_next_runnable_item_allows_ready_item_when_other_session_is_idle() 
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -5140,6 +5166,7 @@ async fn test_session_config_option_sync_and_background_reclaim_status_cleanup()
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -5340,6 +5367,7 @@ async fn ensure_session_turn_item_handles_attachment_only_and_clears_stale_attac
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -5426,6 +5454,7 @@ async fn workspace_acp_defaults_create_patch_clear_and_orchestrator_normalizatio
                 resource_bindings: vec![],
                 default_acp_model: Some("  gemini-pro-orchestrator-neon  ".into()),
                 default_acp_thought_level: Some("high".into()),
+                context_manifest: None,
             },
             None,
         )
@@ -5792,13 +5821,18 @@ async fn draft_subsession_lifecycle_state_machine_and_recovery() {
         Some(SubsessionReclaimStatus::PendingMainReclaim)
     );
 
-    repo.set_drafts_main_review_item_id(std::slice::from_ref(&d_passed.draft_id), "main-item-1")
-        .await
-        .unwrap();
+    repo.set_drafts_main_review_item_id(
+        std::slice::from_ref(&d_passed.draft_id),
+        "main-item-1",
+        None,
+    )
+    .await
+    .unwrap();
     let reclaimed = repo
         .complete_main_subsession_reclaim(
             "ws-sub",
             "main-item-1",
+            None,
             Some("main verified and organized deliverables"),
         )
         .await
@@ -5828,11 +5862,15 @@ async fn draft_subsession_lifecycle_state_machine_and_recovery() {
         .await
         .unwrap();
     assert_eq!(claimed_plain.len(), 1);
-    repo.set_drafts_main_review_item_id(std::slice::from_ref(&d_plain.draft_id), "main-item-2")
-        .await
-        .unwrap();
+    repo.set_drafts_main_review_item_id(
+        std::slice::from_ref(&d_plain.draft_id),
+        "main-item-2",
+        None,
+    )
+    .await
+    .unwrap();
     let reclaimed_plain = repo
-        .complete_main_subsession_reclaim("ws-sub", "main-item-2", Some("plain accepted"))
+        .complete_main_subsession_reclaim("ws-sub", "main-item-2", None, Some("plain accepted"))
         .await
         .unwrap();
     assert_eq!(
@@ -5916,9 +5954,13 @@ async fn draft_subsession_lifecycle_state_machine_and_recovery() {
     repo.claim_pending_main_reclaim_drafts("ws-sub", None)
         .await
         .unwrap();
-    repo.set_drafts_main_review_item_id(std::slice::from_ref(&d_fail.draft_id), "main-item-fail")
-        .await
-        .unwrap();
+    repo.set_drafts_main_review_item_id(
+        std::slice::from_ref(&d_fail.draft_id),
+        "main-item-fail",
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         repo.fail_main_subsession_reclaim("ws-sub", "main-item-fail", "simulated error")
             .await
@@ -6099,9 +6141,13 @@ async fn draft_subsession_reopen_followup_main_and_idle_running_helpers() {
     repo.claim_pending_main_reclaim_drafts("ws-reopen-sub", None)
         .await
         .unwrap();
-    repo.set_drafts_main_review_item_id(std::slice::from_ref(&d_reopen.draft_id), "main-itm-r")
-        .await
-        .unwrap();
+    repo.set_drafts_main_review_item_id(
+        std::slice::from_ref(&d_reopen.draft_id),
+        "main-itm-r",
+        None,
+    )
+    .await
+    .unwrap();
 
     let reopened = repo.reopen_draft(&d_reopen.draft_id).await.unwrap();
     assert_eq!(reopened.status, DraftStatus::Triaged);
@@ -6183,6 +6229,7 @@ async fn draft_subsession_reopen_followup_main_and_idle_running_helpers() {
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -6347,6 +6394,7 @@ async fn report_workspace_status_only_bumps_version_on_state_change() {
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -6520,6 +6568,7 @@ async fn draft_dispatch_work_task_atomic_commits_and_rolls_back_cleanly() {
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -6812,6 +6861,7 @@ async fn draft_dispatch_acp_turn_atomic_commits_and_rolls_back_cleanly() {
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -7117,6 +7167,7 @@ async fn draft_followup_atomic_rolls_back_on_cas_mismatch() {
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -7314,6 +7365,7 @@ async fn draft_dispatch_consistency_audit_and_reconcile_repairs_orphans_without_
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -7824,6 +7876,7 @@ async fn item_dispatched_running_heartbeat_reconcile_subsessions_and_branch_norm
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 priority: TaskPriority::P2,
+                context_manifest: None,
             },
             None,
         )
@@ -8423,6 +8476,7 @@ async fn causal_runtime_seq_centralized_fsm_and_pre_checkpoint_completion_atomic
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 priority: TaskPriority::P2,
+                context_manifest: None,
             },
             None,
         )
@@ -9055,6 +9109,7 @@ async fn causal_runtime_seq_centralized_fsm_and_pre_checkpoint_completion_atomic
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 priority: TaskPriority::P2,
+                context_manifest: None,
             },
             None,
         )
@@ -9352,6 +9407,7 @@ async fn single_turn_session_idle_blocks_serial_dispatch_while_late_distinct_out
             status,
             progress_pct: 0,
             structured_outcome: None,
+            turn_harvest: None,
             last_error: None,
             started_at: None,
             updated_at: "2026-12-11T00:00:00Z".into(),
@@ -9435,6 +9491,7 @@ async fn single_turn_session_idle_blocks_serial_dispatch_while_late_distinct_out
                 default_acp_model: None,
                 default_acp_thought_level: None,
                 priority: TaskPriority::P2,
+                context_manifest: None,
             },
             None,
         )
@@ -9842,6 +9899,7 @@ async fn next_auto_dispatchable_item_skips_failed_dependents_but_allows_independ
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -10358,6 +10416,7 @@ async fn recompute_rollup_skips_unchanged_completed_task_updates() {
                 resource_bindings: vec![],
                 default_acp_model: None,
                 default_acp_thought_level: None,
+                context_manifest: None,
             },
             None,
         )
@@ -10527,4 +10586,165 @@ async fn recompute_rollup_skips_unchanged_completed_task_updates() {
     assert_eq!(task_b_after.status, TaskStatus::Completed);
     assert_eq!(task_a_after.updated_at, task_a_before.updated_at);
     assert_eq!(task_a_after.completed_at, task_a_before.completed_at);
+}
+
+#[tokio::test]
+async fn main_review_turn_id_isolates_concurrent_and_same_second_reclaims() {
+    use taskflow_proto::{
+        DraftDispatchMode, DraftDomain, DraftKind, DraftSource, SubsessionReclaimStatus,
+    };
+    use taskflow_storage::{CreateDraftRecord, DraftDispatchRecord};
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+
+    repo.create_workspace(
+        CreateWorkspaceRequest {
+            workspace_id: Some("ws-turn-iso".into()),
+            name: "Turn Isolation".into(),
+            owner_group: "default".into(),
+            common_goal: "Verify UUID turn_id isolation".into(),
+            retention_policy: WorkspaceRetentionPolicy::default(),
+            git_source: GitRepoSource::default(),
+            default_input_timeout: InteractionTimeoutPolicy::default(),
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 1024,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    let mk_reclaiming = |title: &str, sk: &str| {
+        let repo = &repo;
+        let title = title.to_string();
+        let sk = sk.to_string();
+        async move {
+            let d = repo
+                .create_draft(CreateDraftRecord {
+                    draft_id: None,
+                    raw_content: format!("{title} raw"),
+                    source: DraftSource::WebQuick,
+                    source_token_id: None,
+                    external_ref: None,
+                    title: Some(title),
+                    domain: Some(DraftDomain::Work),
+                    kind: Some(DraftKind::Todo),
+                    tags: vec![],
+                    priority: None,
+                    initial_locked_fields: None,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            repo.mark_draft_dispatched(DraftDispatchRecord {
+                draft_id: d.draft_id.clone(),
+                dispatched_mode: DraftDispatchMode::WorkTask,
+                workspace_id: "ws-turn-iso".into(),
+                task_id: Some("tsk-sub".into()),
+                item_id: Some(format!("itm-{sk}")),
+                session_key: Some(sk.clone()),
+                commit_sha: None,
+                attachment_updates: vec![],
+            })
+            .await
+            .unwrap();
+            repo.mark_draft_subsession_pending_reclaim(&d.draft_id, &format!("itm-{sk}"))
+                .await
+                .unwrap();
+            repo.claim_pending_main_reclaim_drafts(
+                "ws-turn-iso",
+                Some(std::slice::from_ref(&d.draft_id)),
+            )
+            .await
+            .unwrap();
+            d.draft_id
+        }
+    };
+
+    let d_a = mk_reclaiming("Draft Turn A", "draft-ta").await;
+    let d_b = mk_reclaiming("Draft Turn B", "draft-tb").await;
+
+    // Both drafts share the persistent `main` review item ID in the same second, but carry
+    // distinct UUID `main_review_turn_id` values.
+    repo.set_drafts_main_review_item_id(std::slice::from_ref(&d_a), "main-shared", Some("trv_a"))
+        .await
+        .unwrap();
+    repo.set_drafts_main_review_item_id(std::slice::from_ref(&d_b), "main-shared", Some("trv_b"))
+        .await
+        .unwrap();
+
+    // Missing `turn_id` MUST NOT settle drafts carrying a specific `main_review_turn_id`.
+    let settled_none = repo
+        .complete_main_subsession_reclaim("ws-turn-iso", "main-shared", None, Some("stale turn"))
+        .await
+        .unwrap();
+    assert!(settled_none.is_empty());
+
+    // Unknown `turn_id` settles neither.
+    let settled_other = repo
+        .complete_main_subsession_reclaim(
+            "ws-turn-iso",
+            "main-shared",
+            Some("trv_other"),
+            Some("other turn"),
+        )
+        .await
+        .unwrap();
+    assert!(settled_other.is_empty());
+
+    // Turn A completion settles ONLY Draft A with Summary A.
+    let settled_a = repo
+        .complete_main_subsession_reclaim(
+            "ws-turn-iso",
+            "main-shared",
+            Some("trv_a"),
+            Some("Summary for Turn A"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(settled_a.len(), 1);
+    assert_eq!(settled_a[0].draft_id, d_a);
+    assert_eq!(
+        settled_a[0].main_review_summary.as_deref(),
+        Some("Summary for Turn A")
+    );
+    assert_eq!(settled_a[0].main_review_turn_id, None);
+
+    let b_mid = repo.get_draft(&d_b).await.unwrap();
+    assert_eq!(
+        b_mid.subsession_reclaim_status,
+        Some(SubsessionReclaimStatus::MainReclaiming)
+    );
+    assert_eq!(b_mid.main_review_turn_id.as_deref(), Some("trv_b"));
+    assert_eq!(b_mid.main_review_summary, None);
+
+    // Turn B completion settles Draft B with Summary B.
+    let settled_b = repo
+        .complete_main_subsession_reclaim(
+            "ws-turn-iso",
+            "main-shared",
+            Some("trv_b"),
+            Some("Summary for Turn B"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(settled_b.len(), 1);
+    assert_eq!(settled_b[0].draft_id, d_b);
+    assert_eq!(
+        settled_b[0].main_review_summary.as_deref(),
+        Some("Summary for Turn B")
+    );
+    assert_eq!(settled_b[0].main_review_turn_id, None);
 }

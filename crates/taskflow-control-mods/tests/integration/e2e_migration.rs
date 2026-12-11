@@ -552,6 +552,7 @@ async fn e2e_v2_workspace_sanitizer_sse_live_migration_and_bounce_back_gc() {
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -895,6 +896,7 @@ print("IPC item finished cleanly", flush=True)
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -1196,6 +1198,7 @@ async fn e2e_v2_cold_takeover_fencing_node_busy_and_auth_tokens() {
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -1442,6 +1445,7 @@ time.sleep(30)
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -1755,6 +1759,7 @@ async fn e2e_supplemental_seed_files_create_mutate_delete_and_dispatch() {
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -1987,6 +1992,7 @@ async fn e2e_fixed_work_dir_tmp_artifacts_and_running_status_sync() {
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -2277,6 +2283,7 @@ async fn e2e_readonly_workspace_file_explorer_live_and_git_snapshot() {
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -2624,6 +2631,7 @@ async fn e2e_paused_and_completed_workspace_input_and_migration_guards() {
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -2771,6 +2779,7 @@ async fn e2e_paused_and_completed_workspace_input_and_migration_guards() {
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -2995,6 +3004,7 @@ async fn e2e_paused_and_completed_workspace_input_and_migration_guards() {
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -3456,6 +3466,7 @@ MOCK_ACP_NODE = "node-b"
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -4019,6 +4030,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -4464,6 +4476,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -4560,6 +4573,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -4966,6 +4980,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -5431,6 +5446,7 @@ async fn e2e_process_data_dir_migration_and_readonly_browsing() {
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -5736,6 +5752,7 @@ async fn e2e_workspace_online_edit_dispatch_running_pending_and_conflict() {
         resource_bindings: vec![],
         default_acp_model: None,
         default_acp_thought_level: None,
+        context_manifest: None,
     };
     let ws: Workspace = client
         .post(format!("{ctrl_url}/api/v1/workspaces"))
@@ -6097,6 +6114,7 @@ async fn e2e_online_edit_while_active_auto_reconciles_on_task_completion() {
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -6430,6 +6448,7 @@ async fn e2e_paused_migration_flushes_data_dir_before_handover() {
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         },
         CreateTaskItemRequest {
             item_id: None,
@@ -6677,6 +6696,7 @@ async fn test_checkpoint_and_pause_refresh_git_token_after_control_restart() {
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -6897,6 +6917,7 @@ async fn test_checkpoint_and_pause_refresh_git_token_after_control_restart() {
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -7213,6 +7234,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await
@@ -7560,6 +7582,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             resource_bindings: vec![],
             default_acp_model: None,
             default_acp_thought_level: None,
+            context_manifest: None,
         })
         .send()
         .await

@@ -277,6 +277,10 @@ const state = {
   wsGitStatusSeq: {},
   wsGitStatusInflight: {},
   wsGitDirtyExpanded: {},
+  wsHarvestAuditById: {},
+  wsHarvestAuditLoading: {},
+  wsHarvestAuditModalWsId: null,
+  wsHarvestAuditSyncing: false,
   wsResPreviewTab: 'cheat',
   cwResourceBindings: [],
   bindModalCtx: {
@@ -367,6 +371,8 @@ function closeModal(id) {
       inp.value = '';
       syncCredInputType(inp);
     }
+  } else if (id === 'harvest-audit-modal') {
+    state.wsHarvestAuditModalWsId = null;
   }
   draftsMod?.cleanupModal?.(id);
 }
@@ -3138,6 +3144,197 @@ function renderWorkspaceConsoleGitPill() {
   }
 }
 
+function formatHarvestAuditLevelMeta(level) {
+  const key = String(level || '').toUpperCase();
+  if (key === 'DRIFT') {
+    return {
+      label: '存在偏移',
+      pillCls: 'border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100',
+      badgeCls: 'border border-rose-200 bg-rose-50 text-rose-700',
+    };
+  }
+  if (key === 'ATTENTION') {
+    return {
+      label: '待收口',
+      pillCls: 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100',
+      badgeCls: 'border border-amber-200 bg-amber-50 text-amber-800',
+    };
+  }
+  return {
+    label: '对齐健康',
+    pillCls: 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100',
+    badgeCls: 'border border-emerald-200 bg-emerald-50 text-emerald-700',
+  };
+}
+
+function formatHarvestBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
+async function loadWorkspaceHarvestAudit(wsId, opts = {}) {
+  if (!wsId) return null;
+  const refresh = Boolean(opts.refresh);
+  const silent = opts.silent !== false;
+  state.wsHarvestAuditLoading[wsId] = true;
+  if (state.wsHarvestAuditModalWsId === wsId) {
+    renderHarvestAuditModal(wsId);
+  }
+  try {
+    const report = await api.getWorkspaceHarvestAudit(wsId, { refresh });
+    if (report && report.workspace_id) {
+      state.wsHarvestAuditById[wsId] = report;
+    }
+    return report;
+  } catch (err) {
+    if (!silent) {
+      toast(`加载回收审计失败: ${err.message}`, true);
+    }
+    return null;
+  } finally {
+    state.wsHarvestAuditLoading[wsId] = false;
+    if (state.liveConsole.wsId === wsId) {
+      renderWorkspaceConsoleHarvestAuditPill();
+    }
+    if (state.wsHarvestAuditModalWsId === wsId) {
+      renderHarvestAuditModal(wsId);
+    }
+  }
+}
+
+function renderWorkspaceConsoleHarvestAuditPill() {
+  const pill = document.getElementById('wc-harvest-audit-pill');
+  if (!pill) return;
+  const wsId = state.liveConsole?.wsId;
+  if (!wsId) {
+    pill.classList.add('hidden');
+    setInnerHtmlIfChanged(pill, '');
+    return;
+  }
+  const report = state.wsHarvestAuditById[wsId];
+  if (!report) {
+    pill.classList.add('hidden');
+    setInnerHtmlIfChanged(pill, '');
+    return;
+  }
+  const meta = formatHarvestAuditLevelMeta(report.level);
+  const pending = Number(report.pending_dispatched_drafts || 0);
+  const suffix = pending > 0 ? ` · ${pending} 待验收` : '';
+  const html = `<button type="button" data-open-harvest-audit="${esc(wsId)}" class="px-2 py-0.5 rounded-full border text-[11px] font-semibold ${meta.pillCls}" title="查看工作区轮次收割、交付同步与清理审计">回收健康: ${esc(meta.label)}${esc(suffix)}</button>`;
+  pill.classList.remove('hidden');
+  setInnerHtmlIfChanged(pill, html);
+}
+
+function renderHarvestAuditModal(wsId) {
+  const targetWsId = wsId || state.wsHarvestAuditModalWsId;
+  const titleEl = document.getElementById('harvest-audit-modal-title');
+  const badgeEl = document.getElementById('harvest-audit-modal-badge');
+  const bodyEl = document.getElementById('harvest-audit-modal-body');
+  if (!bodyEl) return;
+
+  const report = targetWsId ? state.wsHarvestAuditById[targetWsId] : null;
+  const loading = Boolean(targetWsId && state.wsHarvestAuditLoading[targetWsId]);
+  const ws = (state.allWorkspaces || state.workspaces || []).find(w => w.workspace_id === targetWsId);
+  if (titleEl) {
+    titleEl.textContent = ws ? `${ws.name} · 回收健康核对` : `回收与目标对齐健康核对 (${targetWsId || '-'})`;
+  }
+  if (badgeEl) {
+    if (report) {
+      const meta = formatHarvestAuditLevelMeta(report.level);
+      badgeEl.className = `px-2 py-0.5 rounded-full text-[11px] font-semibold ${meta.badgeCls}`;
+      badgeEl.textContent = `${meta.label} (${report.level})`;
+    } else {
+      badgeEl.className = 'hidden';
+      badgeEl.textContent = '';
+    }
+  }
+
+  if (!report) {
+    bodyEl.innerHTML = `<div class="py-8 text-center text-slate-500">${loading ? '正在采集回收健康审计数据…' : '暂无审计数据，点击右上角「实时刷新」获取最新状态。'}</div>`;
+    return;
+  }
+
+  const statusMeta = st => {
+    const k = String(st || '').toUpperCase();
+    if (k === 'OK') return { label: 'OK', cls: 'border-emerald-200 bg-emerald-50 text-emerald-700' };
+    if (k === 'INFO') return { label: 'INFO', cls: 'border-indigo-200 bg-indigo-50 text-indigo-700' };
+    if (k === 'WARN') return { label: 'WARN', cls: 'border-amber-200 bg-amber-50 text-amber-800' };
+    return { label: 'SKIPPED', cls: 'border-slate-200 bg-slate-100 text-slate-600' };
+  };
+
+  const checksHtml = (report.checks || [])
+    .map(chk => {
+      const sm = statusMeta(chk.status);
+      const detailsHtml =
+        Array.isArray(chk.details) && chk.details.length
+          ? `<ul class="mt-1.5 space-y-0.5 text-[11px] text-slate-600 list-disc list-inside">${chk.details
+              .map(d => `<li class="break-words">${esc(String(d))}</li>`)
+              .join('')}</ul>`
+          : '';
+      return `
+        <div class="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-1">
+          <div class="flex items-center justify-between gap-2">
+            <div class="font-semibold text-slate-800">${esc(chk.title || chk.key)} <span class="badge-mono text-[10px] text-slate-400 font-normal">${esc(chk.key)}</span></div>
+            <span class="px-2 py-0.5 rounded-full border text-[10px] font-bold ${sm.cls}">${esc(sm.label)}</span>
+          </div>
+          <div class="text-slate-700">${esc(chk.summary || '')}</div>
+          ${detailsHtml}
+        </div>
+      `;
+    })
+    .join('');
+
+  const defaultSha = esc(ws?.data_repo_head_sha || '');
+  const syncing = Boolean(state.wsHarvestAuditSyncing);
+  bodyEl.innerHTML = `
+    <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+      <div class="p-2.5 rounded-xl border border-slate-200 bg-white">
+        <div class="text-[10px] text-slate-400">审计来源</div>
+        <div class="font-semibold text-slate-800 mt-0.5">${report.cached ? '30s 缓存命中' : '实时核验'}${loading ? ' · 刷新中…' : ''}</div>
+      </div>
+      <div class="p-2.5 rounded-xl border border-slate-200 bg-white">
+        <div class="text-[10px] text-slate-400">承载节点在线</div>
+        <div class="font-semibold ${report.node_online ? 'text-emerald-700' : 'text-slate-500'} mt-0.5">${report.node_online ? '在线健康' : '离线 / 未绑定'}</div>
+      </div>
+      <div class="p-2.5 rounded-xl border border-slate-200 bg-white">
+        <div class="text-[10px] text-slate-400">DISPATCHED 草案</div>
+        <div class="font-semibold text-slate-800 mt-0.5">${Number(report.pending_dispatched_drafts || 0)} 项</div>
+      </div>
+      <div class="p-2.5 rounded-xl border border-slate-200 bg-white">
+        <div class="text-[10px] text-slate-400">TMP 可回收空间</div>
+        <div class="font-semibold text-slate-800 mt-0.5">${esc(formatHarvestBytes(report.tmp_reclaimable_bytes))}</div>
+      </div>
+    </div>
+    <div class="text-[11px] text-slate-400">最近审计时间：${esc(report.audited_at || '-')}</div>
+    <div class="space-y-2">${checksHtml}</div>
+    <div class="p-3 rounded-xl border border-slate-200 bg-white space-y-2.5">
+      <div class="font-semibold text-slate-800">两阶段交付状态同步（同步 Commit / 发布 Tag 至工作区 DRAFT.md）</div>
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+        <input id="ha-sync-commit-inp" type="text" value="${defaultSha}" placeholder="7-40 位数据仓 Commit SHA（可选）" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 badge-mono text-xs" />
+        <input id="ha-sync-tag-inp" type="text" placeholder="发布 Release Tag，如 v0.2.0-rc.50（可选）" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 badge-mono text-xs" />
+      </div>
+      <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button type="button" data-harvest-action="clean-tmp" class="px-2.5 py-1.5 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 font-semibold">清理 tmp</button>
+          <button type="button" data-harvest-action="open-drafts" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 font-semibold">跳转待结单草案</button>
+        </div>
+        <button type="button" data-harvest-action="sync-delivery" ${syncing ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800 font-semibold disabled:opacity-50">${syncing ? '同步中…' : '同步交付状态'}</button>
+      </div>
+    </div>
+  `;
+}
+
+function openHarvestAuditModal(wsId) {
+  if (!wsId) return;
+  state.wsHarvestAuditModalWsId = wsId;
+  renderHarvestAuditModal(wsId);
+  openModal('harvest-audit-modal');
+  loadWorkspaceHarvestAudit(wsId, { refresh: false, silent: false });
+}
+
 function closeWsDetail() {
   state.openWsId = null;
   state.wsDetail = null;
@@ -4228,6 +4425,7 @@ function splitAcpUserPrompt(rawText, injectedContext) {
   const trimmedStart = raw.trimStart();
   const hasPreamble =
     trimmedStart.startsWith('[TaskFlow Directory Layout]') ||
+    trimmedStart.startsWith('[TaskFlow Goal & Contract Anchor]') ||
     trimmedStart.startsWith('[Shared Resources & Credentials]') ||
     trimmedStart.startsWith('[TaskFlow Migrated Session Resume Context]');
   if (hasPreamble) {
@@ -4246,6 +4444,7 @@ function summarizeInjectedContextTags(sysCtx) {
   const txt = String(sysCtx || '');
   const tags = [];
   if (txt.includes('[TaskFlow Directory Layout]')) tags.push('目录布局');
+  if (txt.includes('[TaskFlow Goal & Contract Anchor]')) tags.push('目标契约锚点');
   if (txt.includes('[Shared Resources & Credentials]')) tags.push('共享资源与凭据');
   if (txt.includes('[TaskFlow Migrated Session Resume Context]')) tags.push('迁移续接上下文');
   return tags.length ? tags : ['运行上下文'];
@@ -4900,6 +5099,7 @@ function syncWorkspaceConsoleHeaderMeta() {
   }
   renderWorkspaceConsolePendingBanner();
   renderWorkspaceConsoleGitPill();
+  renderWorkspaceConsoleHarvestAuditPill();
   syncFullscreenBodyLock();
 }
 
@@ -8278,6 +8478,7 @@ async function openLiveConsole(wsId, opts = {}) {
   setTimeout(() => {
     if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
       loadWorkspaceGitStatus(wsId, { refreshRemote: false, scope: 'all', silent: true });
+      loadWorkspaceHarvestAudit(wsId, { refresh: false, silent: true });
     }
   }, 400);
 
@@ -8525,6 +8726,9 @@ function refreshConsoleDetailAsync(wsId) {
       }
       if (!nextBusy) {
         drainQueuedAcpPromptIfReady();
+        if (prevBusy) {
+          loadWorkspaceHarvestAudit(wsId, { refresh: false, silent: true });
+        }
       }
     })
     .catch(() => {})
@@ -15538,6 +15742,66 @@ document.addEventListener('click', async e => {
     }
     return;
   }
+  const harvestBtn = e.target.closest('[data-open-harvest-audit]');
+  if (harvestBtn) {
+    const wsId = harvestBtn.getAttribute('data-open-harvest-audit');
+    if (wsId) openHarvestAuditModal(wsId);
+    return;
+  }
+  const harvestActBtn = e.target.closest('[data-harvest-action]');
+  if (harvestActBtn) {
+    const act = harvestActBtn.getAttribute('data-harvest-action');
+    const wsId = state.wsHarvestAuditModalWsId || state.liveConsole?.wsId;
+    if (!wsId) return;
+    if (act === 'refresh') {
+      await loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: false });
+    } else if (act === 'clean-tmp') {
+      try {
+        await api.cleanWorkspaceTmp(wsId);
+        toast('工作区临时目录已清理');
+        await loadWorkspaceHarvestAudit(wsId, { refresh: true, silent: false });
+      } catch (err) {
+        toast(`清理临时目录失败: ${err.message}`, true);
+      }
+    } else if (act === 'open-drafts') {
+      closeModal('harvest-audit-modal');
+      if (state.liveConsole?.fullscreen) {
+        state.liveConsole.fullscreen = false;
+        syncWorkspaceConsoleHeaderMeta();
+      }
+      switchTab('drafts');
+      draftsMod?.openDispatchedForWorkspace?.(wsId);
+    } else if (act === 'sync-delivery') {
+      const commitSha = String(document.getElementById('ha-sync-commit-inp')?.value || '').trim();
+      const releaseTag = String(document.getElementById('ha-sync-tag-inp')?.value || '').trim();
+      if (!commitSha && !releaseTag) {
+        toast('请至少填写 Commit SHA 或 Release Tag', true);
+        return;
+      }
+      state.wsHarvestAuditSyncing = true;
+      renderHarvestAuditModal(wsId);
+      try {
+        const res = await api.syncWorkspaceDeliveryState(wsId, {
+          commit_sha: commitSha || null,
+          release_tag: releaseTag || null,
+        });
+        const cnt = Array.isArray(res?.updated_draft_ids) ? res.updated_draft_ids.length : 0;
+        const msg = res?.deferred_draft_md_flush
+          ? `已落库交付状态（${cnt} 份草案）；工作区运行中，将在空闲后自动回刷 DRAFT.md`
+          : `已同步 ${cnt} 份草案交付状态并刷新 DRAFT.md`;
+        toast(msg);
+        await loadWorkspaceHarvestAudit(wsId, { refresh: false, silent: false });
+      } catch (err) {
+        toast(`同步交付状态失败: ${err.message}`, true);
+      } finally {
+        state.wsHarvestAuditSyncing = false;
+        if (state.wsHarvestAuditModalWsId === wsId) {
+          renderHarvestAuditModal(wsId);
+        }
+      }
+    }
+    return;
+  }
   const openFilesBtn = e.target.closest('[data-git-open-files]');
   if (openFilesBtn) {
     const wsId = openFilesBtn.getAttribute('data-git-open-files');
@@ -18583,6 +18847,7 @@ draftsMod = initDraftsModule({
   'draft-followup-modal',
   'draft-cleanup-modal',
   'draft-att-preview-modal',
+  'harvest-audit-modal',
   'draft-detail-drawer',
   'draft-triage-settings-drawer',
   'draft-webhook-drawer',

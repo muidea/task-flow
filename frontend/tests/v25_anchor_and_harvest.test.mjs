@@ -1,0 +1,318 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const FRONTEND_DIR = path.resolve(__dirname, '..');
+
+const apiCodeRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/api.js'), 'utf8');
+const appCodeRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/app.js'), 'utf8');
+const draftsCodeRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/drafts.js'), 'utf8');
+const indexHtmlRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'index.html'), 'utf8');
+
+function createV25ConsoleHarness() {
+  const domById = new Map();
+  const toasts = [];
+
+  function makeClassList(el) {
+    return {
+      add(...cls) {
+        const set = new Set((el.className || '').split(/\s+/).filter(Boolean));
+        cls.forEach(c => c && set.add(c));
+        el.className = Array.from(set).join(' ');
+      },
+      remove(...cls) {
+        const rm = new Set(cls);
+        el.className = (el.className || '').split(/\s+/).filter(c => c && !rm.has(c)).join(' ');
+      },
+      contains(c) {
+        return (el.className || '').split(/\s+/).includes(c);
+      },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (this.contains(c)) { this.remove(c); return false; }
+          this.add(c); return true;
+        }
+        if (force) { this.add(c); return true; }
+        this.remove(c); return false;
+      },
+    };
+  }
+
+  function createEl(tagName = 'div', id = '') {
+    const el = {
+      tagName: String(tagName).toUpperCase(),
+      id,
+      className: '',
+      attributes: {},
+      dataset: {},
+      style: {},
+      value: '',
+      checked: false,
+      disabled: false,
+      children: [],
+      _innerHTML: '',
+      _textContent: '',
+      get innerHTML() { return this._innerHTML; },
+      set innerHTML(v) { this._innerHTML = String(v ?? ''); },
+      get textContent() { return this._textContent; },
+      set textContent(v) { this._textContent = String(v ?? ''); },
+      appendChild(child) {
+        this.children.push(child);
+        if (id === 'toast-box') {
+          toasts.push({
+            msg: child.textContent,
+            isError: String(child.className || '').includes('bg-rose-700'),
+          });
+        }
+        return child;
+      },
+      remove() {},
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; },
+      setAttribute(k, v) { this.attributes[k] = String(v); },
+      addEventListener() {},
+      dispatchEvent() {},
+      closest() { return null; },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+    };
+    el.classList = makeClassList(el);
+    return el;
+  }
+
+  const tagWithIdRe = /<([a-zA-Z0-9-]+)([^>]*\bid="([a-zA-Z0-9_-]+)"[^>]*)>/g;
+  let im;
+  while ((im = tagWithIdRe.exec(indexHtmlRaw)) !== null) {
+    const [, tName, , idVal] = im;
+    if (!domById.has(idVal)) domById.set(idVal, createEl(tName, idVal));
+  }
+  if (!domById.has('toast-box')) domById.set('toast-box', createEl('div', 'toast-box'));
+
+  let blobId = 1;
+  class MockBlob {
+    constructor(parts = [], opts = {}) {
+      this.parts = parts;
+      this.type = opts.type || '';
+      this.size = 0;
+    }
+  }
+
+  const sandbox = {
+    console,
+    Math,
+    Date,
+    JSON,
+    Set,
+    Map,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Error,
+    URLSearchParams,
+    Uint8Array,
+    Promise,
+    encodeURIComponent,
+    decodeURIComponent,
+    Blob: MockBlob,
+    URL: {
+      createObjectURL: b => `blob:mock/${blobId++}:${b?.type || ''}`,
+      revokeObjectURL: () => {},
+    },
+    navigator: { clipboard: { writeText: async () => {} } },
+    localStorage: {
+      _m: {},
+      getItem(k) { return this._m[k] || null; },
+      setItem(k, v) { this._m[k] = String(v); },
+      removeItem(k) { delete this._m[k]; },
+    },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+    confirm: () => true,
+    EventSource: class { addEventListener() {} close() {} },
+    document: {
+      body: createEl('body', ''),
+      hidden: false,
+      activeElement: null,
+      createElement: t => createEl(t, ''),
+      getElementById: id => domById.get(id) || null,
+      querySelector: sel => (sel.startsWith('#') ? domById.get(sel.slice(1)) || null : null),
+      querySelectorAll: () => [],
+      addEventListener() {},
+    },
+    window: null,
+    Event: class Event { constructor(t) { this.type = t; } },
+    TaskFlowApiClient: class MockApi {},
+  };
+  sandbox.window = sandbox;
+  sandbox.location = { hash: '' };
+  sandbox.history = { replaceState() {}, pushState() {} };
+  sandbox.window.location = sandbox.location;
+  sandbox.window.history = sandbox.history;
+  sandbox.window.scrollTo = () => {};
+  sandbox.window.addEventListener = () => {};
+
+  vm.createContext(sandbox);
+
+  const draftsSource = draftsCodeRaw.replace(/export\s+function\s+initDraftsModule/, 'function initDraftsModule');
+  vm.runInContext(draftsSource, sandbox, { filename: 'drafts.js' });
+
+  const strippedApp = appCodeRaw
+    .replace(/^\s*import\s+.*?;?\s*$/gm, '')
+    .concat(
+      '\n;globalThis.__appHooks = { state, splitAcpUserPrompt, summarizeInjectedContextTags, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal };\n'
+    );
+  vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
+
+  return {
+    app: sandbox.__appHooks,
+    domById,
+    toasts,
+  };
+}
+
+test('splitAcpUserPrompt and summarizeInjectedContextTags cleanly strip Goal & Contract Anchor preamble', () => {
+  const { app } = createV25ConsoleHarness();
+  const promptWithAnchor = [
+    '[TaskFlow Goal & Contract Anchor]',
+    '[T0 Charter (Weight 100)] Goal: Keep CSP & queue invariants clean.',
+    '[T1 Scope (Weight 80)] task=TSK-1 item=ITM-1 | Accept: 1. Implement audit',
+    '',
+    '[Current Instruction]',
+    '请补充前端控制台审计弹窗验证',
+  ].join('\n');
+
+  const split1 = app.splitAcpUserPrompt(promptWithAnchor, '');
+  assert.equal(split1.userText, '请补充前端控制台审计弹窗验证');
+  assert.match(split1.systemContext, /\[TaskFlow Goal & Contract Anchor\]/);
+  const tags1 = app.summarizeInjectedContextTags(split1.systemContext);
+  assert.ok(tags1.includes('目标契约锚点'), `expected 目标契约锚点 tag, got ${JSON.stringify(tags1)}`);
+
+  const comboPrompt = [
+    '[TaskFlow Directory Layout]',
+    '- Workspace dir: /tmp/ws',
+    '',
+    '[TaskFlow Goal & Contract Anchor]',
+    '[T0 Charter (Weight 100)] Must obey product invariants.',
+    '',
+    '[Current Instruction]',
+    '修复并运行回归测试',
+  ].join('\n');
+  const split2 = app.splitAcpUserPrompt(comboPrompt, '');
+  assert.equal(split2.userText, '修复并运行回归测试');
+  const tags2 = app.summarizeInjectedContextTags(split2.systemContext);
+  assert.ok(tags2.includes('目录布局'));
+  assert.ok(tags2.includes('目标契约锚点'));
+});
+
+test('renderWorkspaceConsoleHarvestAuditPill and renderHarvestAuditModal stay CSP-safe and render SKIPPED checks', () => {
+  const { app, domById } = createV25ConsoleHarness();
+  const { state } = app;
+  const pill = domById.get('wc-harvest-audit-pill');
+  const modalBody = domById.get('harvest-audit-modal-body');
+  const modalBadge = domById.get('harvest-audit-modal-badge');
+  assert.ok(pill, 'wc-harvest-audit-pill must exist in index.html');
+  assert.ok(modalBody, 'harvest-audit-modal-body must exist in index.html');
+
+  state.liveConsole.wsId = 'WS-V25';
+  state.allWorkspaces = [{ workspace_id: 'WS-V25', name: '<img src=x onerror=alert(1)>', data_repo_head_sha: 'abc1234' }];
+
+  for (const [level, label] of [
+    ['HEALTHY', '对齐健康'],
+    ['ATTENTION', '待收口'],
+    ['DRIFT', '存在偏移'],
+  ]) {
+    state.wsHarvestAuditById['WS-V25'] = {
+      workspace_id: 'WS-V25',
+      level,
+      audited_at: '2026-12-11T15:00:00Z',
+      cached: level === 'HEALTHY',
+      node_online: level !== 'ATTENTION',
+      pending_dispatched_drafts: level === 'HEALTHY' ? 0 : 2,
+      tmp_reclaimable_bytes: 2048,
+      checks: [
+        { key: 'outcome_integrity', title: '轮次收割完整性', status: 'OK', summary: '正常', details: [] },
+        { key: 'draft_action_sync', title: '草案与交付状态同步', status: 'INFO', summary: '2 个等待终验', details: ['DRF-1'] },
+        { key: 'data_repo_anchor_parity', title: '数据仓库核对', status: 'SKIPPED', summary: '节点离线已跳过', details: ['<script>bad()</script>'] },
+        { key: 'tmp_dir_cleanliness', title: '临时目录整洁度', status: 'WARN', summary: '残留 2048 B', details: [] },
+        { key: 'orphan_subsessions', title: '孤立子会话', status: 'OK', summary: '无孤儿会话', details: [] },
+      ],
+    };
+
+    app.renderWorkspaceConsoleHarvestAuditPill();
+    assert.equal(pill.classList.contains('hidden'), false);
+    assert.ok(pill.innerHTML.includes(label), `pill missing ${label}`);
+    assert.ok(!/onclick\s*=/i.test(pill.innerHTML), 'pill HTML must not contain inline handlers');
+  }
+
+  app.renderHarvestAuditModal('WS-V25');
+  assert.ok(modalBadge.textContent.includes('DRIFT'));
+  assert.ok(modalBody.innerHTML.includes('SKIPPED'));
+  assert.ok(modalBody.innerHTML.includes('outcome_integrity'));
+  assert.ok(modalBody.innerHTML.includes('orphan_subsessions'));
+  assert.ok(modalBody.innerHTML.includes('data-harvest-action="sync-delivery"'));
+  assert.ok(modalBody.innerHTML.includes('&lt;script&gt;bad()&lt;/script&gt;'));
+  assert.ok(!/onclick\s*=/i.test(modalBody.innerHTML), 'modal HTML must not contain inline handlers');
+  assert.ok(!/onclick\s*=/i.test(indexHtmlRaw.slice(indexHtmlRaw.indexOf('harvest-audit-modal'))));
+});
+
+test('TaskFlowApiClient harvest-audit and sync-delivery-state endpoints serialize expected HTTP requests', async () => {
+  const calls = [];
+  const apiSandbox = {
+    URLSearchParams,
+    encodeURIComponent,
+    decodeURIComponent,
+    Error,
+    String,
+    JSON,
+    Object,
+    FormData: class {},
+    fetch: async (url, init) => {
+      calls.push({ url, init });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, url }),
+      };
+    },
+  };
+  apiSandbox.window = undefined;
+  vm.createContext(apiSandbox);
+  vm.runInContext(
+    `${apiCodeRaw.replace(/export\s+class\s+TaskFlowApiClient/, 'class TaskFlowApiClient')}\n;globalThis.TaskFlowApiClient = TaskFlowApiClient;`,
+    apiSandbox,
+    { filename: 'api.js' }
+  );
+
+  const client = new apiSandbox.TaskFlowApiClient('http://127.0.0.1:18080/api/v1');
+  client.setAdminToken('adm-secret');
+
+  await client.getWorkspaceHarvestAudit('WS/1', { refresh: false });
+  await client.getWorkspaceHarvestAudit('WS/1', { refresh: true });
+  await client.syncWorkspaceDeliveryState('WS/1', {
+    draft_ids: ['DRF-1'],
+    commit_sha: '0123abcd',
+    release_tag: 'v0.2.0-rc.50',
+  });
+
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0].url, 'http://127.0.0.1:18080/api/v1/workspaces/WS%2F1/harvest-audit?refresh=false');
+  assert.equal(calls[0].init.headers.Authorization, 'Bearer adm-secret');
+  assert.equal(calls[1].url, 'http://127.0.0.1:18080/api/v1/workspaces/WS%2F1/harvest-audit?refresh=true');
+  assert.equal(calls[2].url, 'http://127.0.0.1:18080/api/v1/workspaces/WS%2F1/sync-delivery-state');
+  assert.equal(calls[2].init.method, 'POST');
+  assert.deepEqual(JSON.parse(calls[2].init.body), {
+    draft_ids: ['DRF-1'],
+    commit_sha: '0123abcd',
+    release_tag: 'v0.2.0-rc.50',
+  });
+});

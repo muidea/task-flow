@@ -140,7 +140,7 @@ pub(crate) fn draft_routes() -> Router<HttpState> {
         )
 }
 
-struct DispatchDraftGuard {
+pub(crate) struct DispatchDraftGuard {
     set: Arc<Mutex<HashSet<String>>>,
     draft_id: String,
 }
@@ -175,7 +175,7 @@ impl Drop for DispatchDraftGuard {
     }
 }
 
-async fn acquire_sorted_draft_guards(
+pub(crate) async fn acquire_sorted_draft_guards(
     set: Arc<Mutex<HashSet<String>>>,
     draft_ids: &[String],
 ) -> TaskFlowResult<Vec<DispatchDraftGuard>> {
@@ -4701,6 +4701,10 @@ mod tests {
             node_synced_resource_digest: None,
             default_acp_model: Some("gemini-4-neon".into()),
             default_acp_thought_level: Some("medium".into()),
+            metadata_version: 1,
+            context_manifest: None,
+            last_harvest_audit: None,
+            last_harvest_audited_at: None,
             active_task_id: None,
             active_item_id: None,
             pending_interaction: None,
