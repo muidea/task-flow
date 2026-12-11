@@ -572,10 +572,16 @@ impl BuiltinGitService {
 
         let (head_symref, head_oid) = Self::select_advertised_head(&repo, &refs);
         let caps = if svc == "git-upload-pack" {
+            // Advertise multi_ack/no-done so stateless-rpc `git upload-pack` completes
+            // incremental `have` negotiation without interleaving raw `ACK` lines into
+            // the client's sideband stream.
             if let Some(ref sym) = head_symref {
-                format!("side-band-64k ofs-delta symref=HEAD:{sym} agent=taskflow-builtin-git/2.0")
+                format!(
+                    "multi_ack thin-pack side-band side-band-64k ofs-delta multi_ack_detailed no-done symref=HEAD:{sym} agent=taskflow-builtin-git/2.0"
+                )
             } else {
-                "side-band-64k ofs-delta agent=taskflow-builtin-git/2.0".to_string()
+                "multi_ack thin-pack side-band side-band-64k ofs-delta multi_ack_detailed no-done agent=taskflow-builtin-git/2.0"
+                    .to_string()
             }
         } else {
             "report-status delete-refs ofs-delta agent=taskflow-builtin-git/2.0".to_string()
@@ -654,23 +660,38 @@ impl BuiltinGitService {
             Err(e) => return plain_err(StatusCode::BAD_REQUEST, &e.to_string()),
         };
 
-        if !saw_done || wants.is_empty() {
+        if wants.is_empty() {
+            let mut resp_bytes = Vec::new();
+            write_pkt_line(&mut resp_bytes, b"NAK\n");
+            return ok_git_response("application/x-git-upload-pack-result", resp_bytes);
+        }
+
+        // Prefer native `git upload-pack --stateless-rpc` for both initial clones and incremental
+        // `have` fetches (multi-round deep-history negotiation and packed object deltas).
+        let guard =
+            match Self::try_native_git_upload_pack_stream(repo.clone(), payload, guard).await {
+                Ok(resp) => return resp,
+                Err(returned_guard) => returned_guard,
+            };
+
+        if !saw_done {
             let mut resp_bytes = Vec::new();
             write_pkt_line(&mut resp_bytes, b"NAK\n");
             return ok_git_response("application/x-git-upload-pack-result", resp_bytes);
         }
 
         let sideband_max_chunk = sideband_max_chunk_from_caps(&caps);
-        let guard = if haves.is_empty() {
-            match Self::try_native_git_upload_pack_stream(repo.clone(), payload, guard).await {
-                Ok(resp) => return resp,
-                Err(returned_guard) => returned_guard,
-            }
-        } else {
-            guard
-        };
-
         Self::spawn_rust_upload_pack_stream(repo, wants, haves, sideband_max_chunk, guard)
+    }
+
+    async fn collect_captured_stderr(task: Option<tokio::task::JoinHandle<String>>) -> String {
+        let Some(task) = task else {
+            return String::new();
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(2), task).await {
+            Ok(Ok(s)) => s,
+            _ => String::new(),
+        }
     }
 
     async fn try_native_git_upload_pack_stream(
@@ -692,7 +713,7 @@ impl BuiltinGitService {
             .arg(&repo)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
         #[cfg(windows)]
         {
@@ -713,6 +734,26 @@ impl BuiltinGitService {
         let Some(mut stdout) = child.stdout.take() else {
             return Err(guard);
         };
+        let mut stderr_task = child.stderr.take().map(|mut stderr| {
+            tokio::spawn(async move {
+                const MAX_STDERR_CAPTURE: usize = 4096;
+                let mut captured = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    match stderr.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let rem = MAX_STDERR_CAPTURE.saturating_sub(captured.len());
+                            if rem > 0 {
+                                let take = n.min(rem);
+                                captured.extend_from_slice(&buf[..take]);
+                            }
+                        }
+                    }
+                }
+                String::from_utf8_lossy(&captured).trim().to_string()
+            })
+        });
 
         // Feed stdin asynchronously so large have-lists never deadlock against stdout buffering.
         tokio::spawn(async move {
@@ -724,15 +765,27 @@ impl BuiltinGitService {
         let first_n = match stdout.read(&mut first_buf).await {
             Ok(n) if n > 0 => n,
             Ok(_) => {
-                let _ = child.wait().await;
-                tracing::debug!(
+                let status = child.wait().await;
+                let stderr_snippet = Self::collect_captured_stderr(stderr_task.take()).await;
+                tracing::warn!(
+                    repo = %repo.display(),
+                    status = ?status,
+                    stderr = %stderr_snippet,
                     "native git upload-pack produced empty stdout; falling back to builtin stream"
                 );
                 return Err(guard);
             }
             Err(e) => {
                 let _ = child.kill().await;
-                tracing::debug!(error = %e, "native git upload-pack stdout read failed; falling back to builtin stream");
+                let status = child.wait().await;
+                let stderr_snippet = Self::collect_captured_stderr(stderr_task.take()).await;
+                tracing::warn!(
+                    repo = %repo.display(),
+                    status = ?status,
+                    error = %e,
+                    stderr = %stderr_snippet,
+                    "native git upload-pack stdout read failed; falling back to builtin stream"
+                );
                 return Err(guard);
             }
         };
@@ -744,6 +797,9 @@ impl BuiltinGitService {
             let mut child = child;
             if tx.send(Ok(Bytes::from(first_buf))).await.is_err() {
                 let _ = child.kill().await;
+                if let Some(t) = stderr_task.take() {
+                    t.abort();
+                }
                 return;
             }
             let mut buf = vec![0u8; 65536];
@@ -751,12 +807,25 @@ impl BuiltinGitService {
                 tokio::select! {
                     _ = tx.closed() => {
                         let _ = child.kill().await;
+                        if let Some(t) = stderr_task.take() {
+                            t.abort();
+                        }
                         break;
                     }
                     res = stdout.read(&mut buf) => {
                         match res {
                             Ok(0) => {
-                                let _ = child.wait().await;
+                                let status = child.wait().await;
+                                let stderr_snippet =
+                                    Self::collect_captured_stderr(stderr_task.take()).await;
+                                if !matches!(&status, Ok(s) if s.success()) {
+                                    tracing::warn!(
+                                        repo = %repo.display(),
+                                        status = ?status,
+                                        stderr = %stderr_snippet,
+                                        "native git upload-pack exited non-zero after streaming"
+                                    );
+                                }
                                 break;
                             }
                             Ok(n) => {
@@ -766,12 +835,18 @@ impl BuiltinGitService {
                                     .is_err()
                                 {
                                     let _ = child.kill().await;
+                                    if let Some(t) = stderr_task.take() {
+                                        t.abort();
+                                    }
                                     break;
                                 }
                             }
                             Err(e) => {
                                 let _ = tx.send(Err(e)).await;
                                 let _ = child.kill().await;
+                                if let Some(t) = stderr_task.take() {
+                                    t.abort();
+                                }
                                 break;
                             }
                         }
@@ -4642,5 +4717,333 @@ mod tests {
             !src_tmp.exists(),
             "atomic_rename_with_retry must remove temp file after permanent rename error"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handle_upload_pack_handles_deep_history_and_packed_incremental_fetch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = Arc::new(
+            BuiltinGitService::new(BuiltinGitConfig {
+                repos_dir: tmp.path().join("repos").to_string_lossy().to_string(),
+                keep_recent_epochs: 2,
+                default_token_ttl_secs: 600,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        svc.ensure_repo("WS-INC-PACK").await.unwrap();
+
+        let branch = "ws/WS-INC-PACK/epoch-1";
+        let mut parent_sha: Option<String> = None;
+        for rev in 1..=36 {
+            let (out, _) = svc
+                .mutate_workspace_files_extended(
+                    "WS-INC-PACK",
+                    branch,
+                    parent_sha.as_deref(),
+                    1,
+                    rev,
+                    "deep packed incremental fetch",
+                    &WorkspaceRetentionPolicy::ContextOnly,
+                    &[WorkspaceFileOp::UpsertBytes {
+                        path: format!("notes/rev-{rev}.txt"),
+                        content: format!("revision {rev}\n").into_bytes(),
+                    }],
+                    &format!("commit rev {rev}"),
+                )
+                .await
+                .unwrap();
+            parent_sha = Some(out.commit_sha);
+        }
+
+        let app = Router::new()
+            .route("/git/{ws_repo}/info/refs", get(info_refs_ep))
+            .route("/git/{ws_repo}/git-upload-pack", post(upload_pack_ep))
+            .with_state(Arc::clone(&svc));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tok = svc
+            .issue_scoped_token("WS-INC-PACK", "node-1", 1, Some(300))
+            .await;
+        let url = format!("http://{addr}/git/WS-INC-PACK.git");
+        let auth_hdr = format!("http.extraHeader=Authorization: Bearer {tok}");
+        let git_no_proxy = || {
+            let mut c = Command::new("git");
+            c.stdin(std::process::Stdio::null())
+                .env_remove("http_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("https_proxy")
+                .env_remove("HTTPS_PROXY")
+                .env("NO_PROXY", "*")
+                .env("no_proxy", "*")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GCM_INTERACTIVE", "never")
+                .env("GIT_ASKPASS", "");
+            c
+        };
+
+        let clone_dir = tmp.path().join("cloned-deep");
+        let clone_out = git_no_proxy()
+            .args([
+                "-c",
+                &auth_hdr,
+                "clone",
+                "--branch",
+                branch,
+                &url,
+                clone_dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            clone_out.status.success(),
+            "clone failed: {}",
+            String::from_utf8_lossy(&clone_out.stderr)
+        );
+
+        // Advance remote past 36 commits and repack all loose objects into packfiles.
+        for rev in 37..=38 {
+            let (out, _) = svc
+                .mutate_workspace_files_extended(
+                    "WS-INC-PACK",
+                    branch,
+                    parent_sha.as_deref(),
+                    1,
+                    rev,
+                    "deep packed incremental fetch",
+                    &WorkspaceRetentionPolicy::ContextOnly,
+                    &[WorkspaceFileOp::UpsertBytes {
+                        path: format!("notes/rev-{rev}.txt"),
+                        content: format!("revision {rev}\n").into_bytes(),
+                    }],
+                    &format!("commit rev {rev}"),
+                )
+                .await
+                .unwrap();
+            parent_sha = Some(out.commit_sha);
+        }
+        let expected_tip = parent_sha.unwrap();
+        let bare = svc.repo_path("WS-INC-PACK").unwrap();
+        let repack_out = Command::new("git")
+            .args(["repack", "-ad"])
+            .current_dir(&bare)
+            .output()
+            .unwrap();
+        assert!(
+            repack_out.status.success(),
+            "repack failed: {}",
+            String::from_utf8_lossy(&repack_out.stderr)
+        );
+
+        let fetch_spec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+        let fetch_out = git_no_proxy()
+            .args(["-c", &auth_hdr, "fetch", "origin", &fetch_spec])
+            .current_dir(&clone_dir)
+            .output()
+            .unwrap();
+        assert!(
+            fetch_out.status.success(),
+            "packed incremental fetch failed: {}",
+            String::from_utf8_lossy(&fetch_out.stderr)
+        );
+        let fetched_sha = String::from_utf8_lossy(
+            &Command::new("git")
+                .args(["rev-parse", &format!("refs/remotes/origin/{branch}")])
+                .current_dir(&clone_dir)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        assert_eq!(fetched_sha, expected_tip);
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rust_upload_pack_fallback_stays_compatible_with_multi_ack_advertisement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = Arc::new(
+            BuiltinGitService::new(BuiltinGitConfig {
+                repos_dir: tmp.path().join("repos").to_string_lossy().to_string(),
+                keep_recent_epochs: 2,
+                default_token_ttl_secs: 600,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        svc.ensure_repo("WS-FALLBACK").await.unwrap();
+
+        let branch = "ws/WS-FALLBACK/epoch-1";
+        let mut parent_sha: Option<String> = None;
+        for rev in 1..=3 {
+            let (out, _) = svc
+                .mutate_workspace_files_extended(
+                    "WS-FALLBACK",
+                    branch,
+                    parent_sha.as_deref(),
+                    1,
+                    rev,
+                    "rust fallback compat",
+                    &WorkspaceRetentionPolicy::ContextOnly,
+                    &[WorkspaceFileOp::UpsertBytes {
+                        path: format!("notes/rev-{rev}.txt"),
+                        content: format!("revision {rev}\n").into_bytes(),
+                    }],
+                    &format!("commit rev {rev}"),
+                )
+                .await
+                .unwrap();
+            parent_sha = Some(out.commit_sha);
+        }
+
+        async fn rust_fallback_upload_pack_ep(
+            State(git): State<Arc<BuiltinGitService>>,
+            AxumPath(ws_repo): AxumPath<String>,
+            headers: HeaderMap,
+            body: Bytes,
+        ) -> Response {
+            if let Err(err) = git.verify_token(&ws_repo, &headers).await {
+                return unauthorized_git_response(&err.to_string());
+            }
+            let clean_ws = BuiltinGitService::validate_workspace_id(&ws_repo)
+                .unwrap()
+                .to_string();
+            let payload = maybe_gunzip(&headers, &body).unwrap();
+            let ws_lock = git.workspace_lock(&clean_ws).await;
+            let guard = ws_lock.lock_owned().await;
+            let repo = git.repo_path(&clean_ws).unwrap();
+            let (wants, haves, caps, saw_done) = parse_upload_pack_request(&payload).unwrap();
+            if wants.is_empty() || !saw_done {
+                let mut resp_bytes = Vec::new();
+                write_pkt_line(&mut resp_bytes, b"NAK\n");
+                return ok_git_response("application/x-git-upload-pack-result", resp_bytes);
+            }
+            let sideband_max_chunk = sideband_max_chunk_from_caps(&caps);
+            BuiltinGitService::spawn_rust_upload_pack_stream(
+                repo,
+                wants,
+                haves,
+                sideband_max_chunk,
+                guard,
+            )
+        }
+
+        let app = Router::new()
+            .route("/git/{ws_repo}/info/refs", get(info_refs_ep))
+            .route(
+                "/git/{ws_repo}/git-upload-pack",
+                post(rust_fallback_upload_pack_ep),
+            )
+            .with_state(Arc::clone(&svc));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tok = svc
+            .issue_scoped_token("WS-FALLBACK", "node-1", 1, Some(300))
+            .await;
+        let mut auth_headers = HeaderMap::new();
+        auth_headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {tok}")).unwrap(),
+        );
+        let info_resp = svc
+            .handle_info_refs("WS-FALLBACK.git", Some("git-upload-pack"), &auth_headers)
+            .await;
+        let info_bytes = axum::body::to_bytes(info_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let info_text = String::from_utf8_lossy(&info_bytes);
+        assert!(info_text.contains("multi_ack_detailed"));
+        assert!(info_text.contains("no-done"));
+
+        let url = format!("http://{addr}/git/WS-FALLBACK.git");
+        let auth_hdr = format!("http.extraHeader=Authorization: Bearer {tok}");
+        let git_no_proxy = || {
+            let mut c = Command::new("git");
+            c.stdin(std::process::Stdio::null())
+                .env_remove("http_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("https_proxy")
+                .env_remove("HTTPS_PROXY")
+                .env("NO_PROXY", "*")
+                .env("no_proxy", "*")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GCM_INTERACTIVE", "never")
+                .env("GIT_ASKPASS", "");
+            c
+        };
+
+        let clone_dir = tmp.path().join("cloned-fallback");
+        let clone_out = git_no_proxy()
+            .args([
+                "-c",
+                &auth_hdr,
+                "clone",
+                "--branch",
+                branch,
+                &url,
+                clone_dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            clone_out.status.success(),
+            "fallback clone failed: {}",
+            String::from_utf8_lossy(&clone_out.stderr)
+        );
+
+        for rev in 4..=5 {
+            let (out, _) = svc
+                .mutate_workspace_files_extended(
+                    "WS-FALLBACK",
+                    branch,
+                    parent_sha.as_deref(),
+                    1,
+                    rev,
+                    "rust fallback compat",
+                    &WorkspaceRetentionPolicy::ContextOnly,
+                    &[WorkspaceFileOp::UpsertBytes {
+                        path: format!("notes/rev-{rev}.txt"),
+                        content: format!("revision {rev}\n").into_bytes(),
+                    }],
+                    &format!("commit rev {rev}"),
+                )
+                .await
+                .unwrap();
+            parent_sha = Some(out.commit_sha);
+        }
+        let expected_tip = parent_sha.unwrap();
+
+        let fetch_spec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+        let fetch_out = git_no_proxy()
+            .args(["-c", &auth_hdr, "fetch", "origin", &fetch_spec])
+            .current_dir(&clone_dir)
+            .output()
+            .unwrap();
+        assert!(
+            fetch_out.status.success(),
+            "fallback incremental fetch failed: {}",
+            String::from_utf8_lossy(&fetch_out.stderr)
+        );
+        let fetched_sha = String::from_utf8_lossy(
+            &Command::new("git")
+                .args(["rev-parse", &format!("refs/remotes/origin/{branch}")])
+                .current_dir(&clone_dir)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        assert_eq!(fetched_sha, expected_tip);
+        server.abort();
     }
 }

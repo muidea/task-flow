@@ -4518,8 +4518,9 @@ impl GitWorkspaceService {
             let _ = self.ensure_git_origin(&dir, git_repo_url).await;
         }
         let auth = Self::git_auth_env(git_repo_url, scoped_git_token);
-        const MAX_RECONCILE_ATTEMPTS: usize = 3;
+        const MAX_RECONCILE_ATTEMPTS: usize = 5;
         let mut attempt = 0usize;
+        let mut ancestor_retry_used = false;
         loop {
             match self
                 .run_git(&dir, &auth, &["push", "origin", &refspec])
@@ -4527,33 +4528,134 @@ impl GitWorkspaceService {
             {
                 Ok(_) => break,
                 Err(push_err) => {
-                    if is_git_auth_error(&push_err) || attempt >= MAX_RECONCILE_ATTEMPTS {
-                        return Err(push_err);
-                    }
-                    attempt += 1;
-                    // Reconcile if Control advanced the epoch branch concurrently (e.g. ManualEdit while RUNNING).
-                    let _ = self.ensure_git_origin(&dir, git_repo_url).await;
-                    let fetch_spec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
-                    if self
-                        .run_git(&dir, &auth, &["fetch", "origin", &fetch_spec])
-                        .await
-                        .is_err()
+                    if is_git_auth_error(&push_err)
+                        || !is_reconcilable_push_rejection(&push_err)
+                        || attempt >= MAX_RECONCILE_ATTEMPTS
                     {
                         return Err(push_err);
                     }
-                    let remote_ref = format!("refs/remotes/origin/{branch}");
-                    let Ok(remote_sha) = self.run_git(&dir, &[], &["rev-parse", &remote_ref]).await
-                    else {
-                        return Err(push_err);
+                    attempt += 1;
+                    if attempt >= 2 {
+                        tokio::time::sleep(Duration::from_millis((attempt as u64 - 1) * 80)).await;
+                    }
+                    // Reconcile if Control advanced the epoch branch concurrently (e.g. ManualEdit while RUNNING).
+                    let _ = self.ensure_git_origin(&dir, git_repo_url).await;
+                    let fetch_spec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+                    let named_remote_ref = format!("refs/remotes/origin/{branch}");
+                    let fetched_ref = match self
+                        .run_git(&dir, &auth, &["fetch", "origin", &fetch_spec])
+                        .await
+                    {
+                        Ok(_) => named_remote_ref.as_str(),
+                        Err(primary_fetch_err) => {
+                            if is_remote_unreachable_or_timeout_error(&primary_fetch_err) {
+                                tracing::warn!(
+                                    workspace_id = %workspace_id,
+                                    epoch,
+                                    attempt,
+                                    branch = %branch,
+                                    error = %primary_fetch_err,
+                                    "checkpoint reconcile primary fetch hit auth/network error; skipping FETCH_HEAD fallback"
+                                );
+                                return Err(TaskFlowError::GitSyncFailed(format!(
+                                    "checkpoint push failed ({push_err}) and auto-reconcile fetch failed: {primary_fetch_err}"
+                                )));
+                            }
+                            tracing::warn!(
+                                workspace_id = %workspace_id,
+                                epoch,
+                                attempt,
+                                branch = %branch,
+                                error = %primary_fetch_err,
+                                "checkpoint reconcile fetch to refs/remotes failed; retrying via FETCH_HEAD"
+                            );
+                            let fallback_refspec = format!("refs/heads/{branch}");
+                            if let Err(fallback_fetch_err) = self
+                                .run_git(
+                                    &dir,
+                                    &auth,
+                                    &[
+                                        "fetch",
+                                        "--refmap=",
+                                        "--no-tags",
+                                        "origin",
+                                        &fallback_refspec,
+                                    ],
+                                )
+                                .await
+                            {
+                                tracing::warn!(
+                                    workspace_id = %workspace_id,
+                                    epoch,
+                                    attempt,
+                                    branch = %branch,
+                                    primary_error = %primary_fetch_err,
+                                    fallback_error = %fallback_fetch_err,
+                                    "checkpoint reconcile fallback fetch failed"
+                                );
+                                return Err(TaskFlowError::GitSyncFailed(format!(
+                                    "checkpoint push failed ({push_err}) and auto-reconcile fetch failed: {fallback_fetch_err} (primary: {primary_fetch_err})"
+                                )));
+                            }
+                            "FETCH_HEAD"
+                        }
                     };
-                    if remote_sha == sha {
-                        return Err(push_err);
+                    let remote_sha = match self
+                        .run_git(&dir, &[], &["rev-parse", fetched_ref])
+                        .await
+                    {
+                        Ok(s) => s,
+                        Err(rev_err) => {
+                            tracing::warn!(
+                                workspace_id = %workspace_id,
+                                epoch,
+                                attempt,
+                                fetched_ref = %fetched_ref,
+                                error = %rev_err,
+                                "checkpoint reconcile rev-parse failed after fetch"
+                            );
+                            return Err(TaskFlowError::GitSyncFailed(format!(
+                                "checkpoint push failed ({push_err}) and auto-reconcile rev-parse failed: {rev_err}"
+                            )));
+                        }
+                    };
+                    let is_already_ancestor = remote_sha == sha
+                        || self
+                            .run_git(
+                                &dir,
+                                &[],
+                                &["merge-base", "--is-ancestor", &remote_sha, "HEAD"],
+                            )
+                            .await
+                            .is_ok();
+                    if is_already_ancestor {
+                        if ancestor_retry_used {
+                            tracing::warn!(
+                                workspace_id = %workspace_id,
+                                epoch,
+                                attempt,
+                                remote_sha = %remote_sha,
+                                local_sha = %sha,
+                                "checkpoint reconcile saw remote ref already ancestor of HEAD repeatedly; aborting"
+                            );
+                            return Err(push_err);
+                        }
+                        ancestor_retry_used = true;
+                        tracing::warn!(
+                            workspace_id = %workspace_id,
+                            epoch,
+                            attempt,
+                            remote_sha = %remote_sha,
+                            local_sha = %sha,
+                            "checkpoint reconcile saw remote ref already ancestor of HEAD; retrying push once"
+                        );
+                        continue;
                     }
                     let remote_ctx = self
                         .run_git_raw(
                             &dir,
                             &[],
-                            &["show", &format!("{remote_ref}:.taskflow/context.json")],
+                            &["show", &format!("{remote_sha}:.taskflow/context.json")],
                         )
                         .await
                         .ok()
@@ -4579,7 +4681,7 @@ impl GitWorkspaceService {
                                 "--no-commit",
                                 "--no-ff",
                                 "--allow-unrelated-histories",
-                                &remote_ref,
+                                &remote_sha,
                             ],
                         )
                         .await
@@ -4612,7 +4714,7 @@ impl GitWorkspaceService {
                                         .run_git(
                                             &dir,
                                             &[],
-                                            &["cat-file", "-e", &format!("{remote_ref}:{p}")],
+                                            &["cat-file", "-e", &format!("{remote_sha}:{p}")],
                                         )
                                         .await
                                         .is_ok();
@@ -4625,7 +4727,7 @@ impl GitWorkspaceService {
                                                 .await
                                                 .is_ok()
                                     } else if exists_remote {
-                                        self.run_git(&dir, &[], &["checkout", &remote_ref, "--", p])
+                                        self.run_git(&dir, &[], &["checkout", &remote_sha, "--", p])
                                             .await
                                             .is_ok()
                                             && self
@@ -4651,7 +4753,7 @@ impl GitWorkspaceService {
                                 // For user/authoritative files, never silently overwrite local changes with remote:
                                 // preserve local version in place AND save remote version as a conflict sidecar
                                 // under `artifacts/conflicts/` when both sides exist and differ.
-                                let spec_remote = format!("{remote_ref}:{p}");
+                                let spec_remote = format!("{remote_sha}:{p}");
                                 let exists_remote = self
                                     .run_git(&dir, &[], &["cat-file", "-e", &spec_remote])
                                     .await
@@ -4691,7 +4793,7 @@ impl GitWorkspaceService {
                                         .is_ok()
                                         && self.run_git(&dir, &[], &["add", "--", p]).await.is_ok()
                                 } else if exists_remote {
-                                    self.run_git(&dir, &[], &["checkout", &remote_ref, "--", p])
+                                    self.run_git(&dir, &[], &["checkout", &remote_sha, "--", p])
                                         .await
                                         .is_ok()
                                         && self.run_git(&dir, &[], &["add", "--", p]).await.is_ok()
@@ -6267,6 +6369,40 @@ pub fn is_git_auth_error(err: &TaskFlowError) -> bool {
         || lower.contains("status 401")
         || lower.contains("status 403")
         || lower.contains("unauthorized")
+}
+
+fn is_reconcilable_push_rejection(err: &TaskFlowError) -> bool {
+    if is_git_auth_error(err) {
+        return false;
+    }
+    let TaskFlowError::GitSyncFailed(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("fetch first")
+        || lower.contains("non-fast-forward")
+        || lower.contains("updates were rejected")
+        || lower.contains("[rejected]")
+        || lower.contains("stale info")
+}
+
+fn is_remote_unreachable_or_timeout_error(err: &TaskFlowError) -> bool {
+    if is_git_auth_error(err) {
+        return true;
+    }
+    let TaskFlowError::GitSyncFailed(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("connection refused")
+        || lower.contains("could not resolve host")
+        || lower.contains("unable to access")
+        || lower.contains("failed to connect")
+        || lower.contains("connection reset")
+        || lower.contains("repository not found")
+        || lower.contains("does not appear to be a git repository")
 }
 
 #[cfg(test)]
@@ -8561,6 +8697,472 @@ mod tests {
             out.workspace_dir
                 .join("subsessions/SUB-1/BRIEF.md")
                 .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn checkpoint_push_reconciles_via_fetch_head_fallback_and_surfaces_fetch_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("remote.git");
+        let seed = tmp.path().join("seed");
+        let peer = tmp.path().join("peer");
+        let ws_root = tmp.path().join("agent-ws");
+        let ws_dir = ws_root.join("workspaces/WS-RECON-DF");
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: ws_root.to_string_lossy().to_string(),
+            ..Default::default()
+        });
+
+        svc.run_git(tmp.path(), &[], &["init", "--bare", "remote.git"])
+            .await
+            .unwrap();
+        svc.run_git(tmp.path(), &[], &["init", "seed"])
+            .await
+            .unwrap();
+        svc.configure_git_repo_identity(&seed).await.unwrap();
+        svc.run_git(&seed, &[], &["checkout", "-B", "ws/WS-RECON-DF/epoch-1"])
+            .await
+            .unwrap();
+        GitWorkspaceService::ensure_workspace_layout(&seed)
+            .await
+            .unwrap();
+        let ctx0 = WorkspaceContextFile {
+            schema_version: "2.0".into(),
+            workspace_id: "WS-RECON-DF".into(),
+            epoch: 1,
+            context_revision: 1,
+            common_goal: "df fallback".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            shared_facts: json!({}),
+            completed_task_refs: Default::default(),
+            active_execution: None,
+            retained_files_hashes: Default::default(),
+            process_data_anchor: None,
+            updated_at: "2026-12-11T00:00:00Z".into(),
+        };
+        GitWorkspaceService::write_context_file_atomic(&seed, &ctx0)
+            .await
+            .unwrap();
+        svc.run_git(&seed, &[], &["add", "-A"]).await.unwrap();
+        svc.run_git(&seed, &[], &["commit", "-m", "rev 1"])
+            .await
+            .unwrap();
+        svc.run_git(
+            &seed,
+            &[],
+            &["remote", "add", "origin", &bare.to_string_lossy()],
+        )
+        .await
+        .unwrap();
+        svc.run_git(&seed, &[], &["push", "origin", "ws/WS-RECON-DF/epoch-1"])
+            .await
+            .unwrap();
+
+        svc.run_git(
+            tmp.path(),
+            &[],
+            &[
+                "clone",
+                "--branch",
+                "ws/WS-RECON-DF/epoch-1",
+                &bare.to_string_lossy(),
+                peer.to_str().unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+        svc.configure_git_repo_identity(&peer).await.unwrap();
+
+        std::fs::create_dir_all(ws_dir.parent().unwrap()).unwrap();
+        svc.run_git(
+            ws_dir.parent().unwrap(),
+            &[],
+            &[
+                "clone",
+                "--branch",
+                "ws/WS-RECON-DF/epoch-1",
+                &bare.to_string_lossy(),
+                ws_dir.to_string_lossy().as_ref(),
+            ],
+        )
+        .await
+        .unwrap();
+        svc.configure_git_repo_identity(&ws_dir).await.unwrap();
+
+        // Advance remote concurrently.
+        std::fs::create_dir_all(peer.join("drafts/DRF-DF")).unwrap();
+        std::fs::write(peer.join("drafts/DRF-DF/DRAFT.md"), "# DF Reconcile\n").unwrap();
+        let mut peer_ctx = GitWorkspaceService::read_context_file(&peer).await.unwrap();
+        peer_ctx.context_revision = 4;
+        GitWorkspaceService::write_context_file_atomic(&peer, &peer_ctx)
+            .await
+            .unwrap();
+        svc.run_git(&peer, &[], &["add", "-A"]).await.unwrap();
+        svc.run_git(&peer, &[], &["commit", "-m", "remote rev 4"])
+            .await
+            .unwrap();
+        svc.run_git(&peer, &[], &["push", "origin", "ws/WS-RECON-DF/epoch-1"])
+            .await
+            .unwrap();
+
+        // Plant a valid-OID D/F conflict blocking `.git/refs/remotes/origin/ws/WS-RECON-DF/epoch-1`
+        // so the primary remote-tracking fetch fails and `FETCH_HEAD` fallback must take over.
+        let head_sha = svc
+            .run_git(&ws_dir, &[], &["rev-parse", "HEAD"])
+            .await
+            .unwrap();
+        let conflicting_parent = ws_dir.join(".git/refs/remotes/origin/ws/WS-RECON-DF");
+        if conflicting_parent.exists() {
+            std::fs::remove_dir_all(&conflicting_parent).unwrap();
+        }
+        std::fs::create_dir_all(conflicting_parent.parent().unwrap()).unwrap();
+        std::fs::write(&conflicting_parent, format!("{}\n", head_sha.trim())).unwrap();
+
+        std::fs::create_dir_all(ws_dir.join(".taskflow/sessions")).unwrap();
+        std::fs::write(ws_dir.join(".taskflow/sessions/main.jsonl"), "{\"t\":1}\n").unwrap();
+
+        let out = svc
+            .checkpoint_push_with_anchor(
+                "WS-RECON-DF",
+                &ws_dir,
+                1,
+                2,
+                "df fallback",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                None,
+                None,
+                None,
+                None,
+                CommitReason::TaskOutcome,
+                &bare.to_string_lossy(),
+                None,
+            )
+            .await
+            .expect("checkpoint_push_with_anchor must succeed via FETCH_HEAD fallback");
+        assert!(ws_dir.join("drafts/DRF-DF/DRAFT.md").exists());
+        assert!(out.context_file.context_revision >= 5);
+
+        // Non-rejection errors (such as missing remote repo) must fail fast with raw push error
+        // without triggering auto-reconcile fetches.
+        std::fs::write(ws_dir.join(".taskflow/sessions/main.jsonl"), "{\"t\":2}\n").unwrap();
+        let broken_url = tmp.path().join("does-not-exist.git");
+        let err = svc
+            .checkpoint_push_with_anchor(
+                "WS-RECON-DF",
+                &ws_dir,
+                1,
+                6,
+                "df fallback",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                None,
+                None,
+                None,
+                None,
+                CommitReason::TaskOutcome,
+                &broken_url.to_string_lossy(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            !err.to_string().contains("auto-reconcile fetch failed"),
+            "non-rejection push failure must skip reconcile fetch, got {err:?}"
+        );
+
+        // When a genuine (fetch first) push rejection triggers reconcile and the remote upload-pack
+        // returns an HTTP 500/network error, surface the fetch diagnostic and skip FETCH_HEAD fallback.
+        use axum::{
+            Router,
+            extract::{Query as AxumQuery, State as AxumState},
+            http::{HeaderValue, StatusCode, header},
+            response::Response,
+            routing::get,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Deserialize)]
+        struct ServiceQ {
+            service: Option<String>,
+        }
+        let pkt_line = |data: &[u8]| -> Vec<u8> {
+            let mut out = format!("{:04x}", data.len() + 4).into_bytes();
+            out.extend_from_slice(data);
+            out
+        };
+        let upload_pack_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&upload_pack_hits);
+        let branch_name = "refs/heads/ws/WS-RECON-DF/epoch-1".to_string();
+        let app = Router::new()
+            .route(
+                "/repo.git/info/refs",
+                get(
+                    move |AxumState(hits): AxumState<Arc<AtomicUsize>>,
+                          AxumQuery(q): AxumQuery<ServiceQ>| async move {
+                        let svc_name = q.service.unwrap_or_default();
+                        if svc_name == "git-upload-pack" {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            let mut resp = Response::new(axum::body::Body::from(
+                                "simulated upload-pack 500",
+                            ));
+                            *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                            return resp;
+                        }
+                        let dummy_sha = "1111111111111111111111111111111111111111";
+                        let mut body = pkt_line(format!("# service={svc_name}\n").as_bytes());
+                        body.extend_from_slice(b"0000");
+                        let cap_line = format!(
+                            "{dummy_sha} {branch_name}\0report-status delete-refs ofs-delta agent=taskflow-test/1.0\n"
+                        );
+                        body.extend_from_slice(&pkt_line(cap_line.as_bytes()));
+                        body.extend_from_slice(b"0000");
+                        let mut resp = Response::new(axum::body::Body::from(body));
+                        *resp.status_mut() = StatusCode::OK;
+                        resp.headers_mut().insert(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static("application/x-git-receive-pack-advertisement"),
+                        );
+                        resp
+                    },
+                ),
+            )
+            .with_state(hits_clone);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        std::fs::write(ws_dir.join(".taskflow/sessions/main.jsonl"), "{\"t\":3}\n").unwrap();
+        let http_url = format!("http://{addr}/repo.git");
+        let err = svc
+            .checkpoint_push_with_anchor(
+                "WS-RECON-DF",
+                &ws_dir,
+                1,
+                7,
+                "df fallback",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                None,
+                None,
+                None,
+                None,
+                CommitReason::TaskOutcome,
+                &http_url,
+                None,
+            )
+            .await
+            .unwrap_err();
+        server.abort();
+        assert!(
+            err.to_string().contains("auto-reconcile fetch failed"),
+            "expected fetch diagnostic in error, got {err:?}"
+        );
+        assert_eq!(
+            upload_pack_hits.load(Ordering::SeqCst),
+            1,
+            "network/500 fetch failure must skip FETCH_HEAD fallback fetch"
+        );
+    }
+
+    #[tokio::test]
+    async fn checkpoint_push_bounds_already_ancestor_retries_and_classifies_errors() {
+        assert!(is_reconcilable_push_rejection(
+            &TaskFlowError::GitSyncFailed(
+                "! [rejected] HEAD -> refs/heads/ws/WS-1/epoch-1 (fetch first)".into()
+            )
+        ));
+        assert!(is_reconcilable_push_rejection(
+            &TaskFlowError::GitSyncFailed(
+                "! [rejected] HEAD -> refs/heads/ws/WS-1/epoch-1 (non-fast-forward)".into()
+            )
+        ));
+        assert!(!is_reconcilable_push_rejection(
+            &TaskFlowError::GitSyncFailed("http 401 unauthorized".into())
+        ));
+        assert!(!is_reconcilable_push_rejection(
+            &TaskFlowError::GitSyncFailed(
+                "HTTP 413 pack payload exceeds max_pack_size_bytes".into()
+            )
+        ));
+        assert!(!is_reconcilable_push_rejection(
+            &TaskFlowError::GitSyncFailed("Connection timed out after 180s".into())
+        ));
+
+        assert!(is_remote_unreachable_or_timeout_error(
+            &TaskFlowError::GitSyncFailed("fatal: unable to access '...': HTTP 500".into())
+        ));
+        assert!(is_remote_unreachable_or_timeout_error(
+            &TaskFlowError::GitSyncFailed("Connection timed out".into())
+        ));
+        assert!(is_remote_unreachable_or_timeout_error(
+            &TaskFlowError::GitSyncFailed("HTTP Basic: Access denied (403)".into())
+        ));
+        assert!(!is_remote_unreachable_or_timeout_error(
+            &TaskFlowError::GitSyncFailed(
+                "error: cannot lock ref 'refs/remotes/origin/ws/x'".into()
+            )
+        ));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("agent-ws");
+        let ws_dir = ws_root.join("workspaces/WS-ANC-LIMIT");
+        let svc = GitWorkspaceService::new(&GitWorkspaceConfig {
+            workspace_root: ws_root.to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        svc.run_git(&ws_dir, &[], &["init"]).await.unwrap();
+        svc.configure_git_repo_identity(&ws_dir).await.unwrap();
+        svc.run_git(&ws_dir, &[], &["checkout", "-B", "ws/WS-ANC-LIMIT/epoch-1"])
+            .await
+            .unwrap();
+        GitWorkspaceService::ensure_workspace_layout(&ws_dir)
+            .await
+            .unwrap();
+        let ctx1 = WorkspaceContextFile {
+            schema_version: "2.0".into(),
+            workspace_id: "WS-ANC-LIMIT".into(),
+            epoch: 1,
+            context_revision: 1,
+            common_goal: "ancestor bound".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            shared_facts: json!({}),
+            completed_task_refs: Default::default(),
+            active_execution: None,
+            retained_files_hashes: Default::default(),
+            process_data_anchor: None,
+            updated_at: "2026-12-11T00:00:00Z".into(),
+        };
+        GitWorkspaceService::write_context_file_atomic(&ws_dir, &ctx1)
+            .await
+            .unwrap();
+        svc.run_git(&ws_dir, &[], &["add", "-A"]).await.unwrap();
+        svc.run_git(&ws_dir, &[], &["commit", "-m", "rev 1"])
+            .await
+            .unwrap();
+        let anc_sha = svc
+            .run_git(&ws_dir, &[], &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .trim()
+            .to_string();
+
+        use axum::{
+            Router,
+            body::Bytes,
+            extract::{Query as AxumQuery, State as AxumState},
+            http::{HeaderValue, StatusCode, header},
+            response::Response,
+            routing::{get, post},
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Deserialize)]
+        struct ServiceQ {
+            service: Option<String>,
+        }
+        #[derive(Clone)]
+        struct MockState {
+            anc_sha: String,
+            branch_ref: String,
+            receive_pack_posts: Arc<AtomicUsize>,
+        }
+        let pkt_line = |data: &[u8]| -> Vec<u8> {
+            let mut out = format!("{:04x}", data.len() + 4).into_bytes();
+            out.extend_from_slice(data);
+            out
+        };
+        let posts = Arc::new(AtomicUsize::new(0));
+        let state = MockState {
+            anc_sha,
+            branch_ref: "refs/heads/ws/WS-ANC-LIMIT/epoch-1".into(),
+            receive_pack_posts: Arc::clone(&posts),
+        };
+        let app = Router::new()
+            .route(
+                "/repo.git/info/refs",
+                get(
+                    move |AxumState(st): AxumState<MockState>,
+                          AxumQuery(q): AxumQuery<ServiceQ>| async move {
+                        let svc_name = q.service.unwrap_or_default();
+                        let mut body = pkt_line(format!("# service={svc_name}\n").as_bytes());
+                        body.extend_from_slice(b"0000");
+                        let (caps, ctype) = if svc_name == "git-upload-pack" {
+                            (
+                                "multi_ack side-band-64k ofs-delta agent=taskflow-test/1.0",
+                                "application/x-git-upload-pack-advertisement",
+                            )
+                        } else {
+                            (
+                                "report-status delete-refs ofs-delta agent=taskflow-test/1.0",
+                                "application/x-git-receive-pack-advertisement",
+                            )
+                        };
+                        let line = format!("{} {}\0{caps}\n", st.anc_sha, st.branch_ref);
+                        body.extend_from_slice(&pkt_line(line.as_bytes()));
+                        body.extend_from_slice(b"0000");
+                        let mut resp = Response::new(axum::body::Body::from(body));
+                        *resp.status_mut() = StatusCode::OK;
+                        resp.headers_mut()
+                            .insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
+                        resp
+                    },
+                ),
+            )
+            .route(
+                "/repo.git/git-receive-pack",
+                post(
+                    move |AxumState(st): AxumState<MockState>, _body: Bytes| async move {
+                        st.receive_pack_posts.fetch_add(1, Ordering::SeqCst);
+                        let mut body = pkt_line(b"unpack ok\n");
+                        body.extend_from_slice(&pkt_line(
+                            format!("ng {} non-fast-forward\n", st.branch_ref).as_bytes(),
+                        ));
+                        body.extend_from_slice(b"0000");
+                        let mut resp = Response::new(axum::body::Body::from(body));
+                        *resp.status_mut() = StatusCode::OK;
+                        resp.headers_mut().insert(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static("application/x-git-receive-pack-result"),
+                        );
+                        resp
+                    },
+                ),
+            )
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        std::fs::create_dir_all(ws_dir.join(".taskflow/sessions")).unwrap();
+        std::fs::write(ws_dir.join(".taskflow/sessions/main.jsonl"), "{\"t\":1}\n").unwrap();
+        let http_url = format!("http://{addr}/repo.git");
+        let err = svc
+            .checkpoint_push_with_anchor(
+                "WS-ANC-LIMIT",
+                &ws_dir,
+                1,
+                2,
+                "ancestor bound",
+                &WorkspaceRetentionPolicy::ContextOnly,
+                None,
+                None,
+                None,
+                None,
+                CommitReason::TaskOutcome,
+                &http_url,
+                None,
+            )
+            .await
+            .unwrap_err();
+        server.abort();
+        assert!(is_reconcilable_push_rejection(&err), "got {err:?}");
+        assert_eq!(
+            posts.load(Ordering::SeqCst),
+            2,
+            "is_already_ancestor retry must execute at most once (initial push + 1 retry)"
         );
     }
 }
