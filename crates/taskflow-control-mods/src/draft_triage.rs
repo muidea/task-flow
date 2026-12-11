@@ -17,6 +17,8 @@ use taskflow_updater::resolve_outbound_proxy;
 const MAX_LLM_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_LLM_TRIAGE_CONTENT_CHARS: usize = 24_000;
 const DEFAULT_LLM_MAX_TOKENS: u32 = 2048;
+const DEFAULT_REASONING_LLM_MAX_TOKENS: u32 = 4096;
+const MAX_LLM_MAX_TOKENS: u32 = 16384;
 
 fn clip_head_tail_chars(input: &str, max_chars: usize) -> (String, bool) {
     let total_chars = input.chars().count();
@@ -1635,7 +1637,27 @@ fn is_llm_output_truncated(resp_json: &Value) -> bool {
         || resp_json
             .pointer("/incomplete_details/reason")
             .and_then(Value::as_str)
-            == Some("max_output_tokens")
+            .is_some_and(|r| r.contains("token") || r.contains("length"))
+        || (resp_json.get("status").and_then(Value::as_str) == Some("incomplete")
+            && resp_json
+                .pointer("/incomplete_details/reason")
+                .and_then(Value::as_str)
+                .is_none())
+}
+
+fn is_reasoning_llm_model(api_style: &str, model: &str) -> bool {
+    if api_style == "responses" {
+        return true;
+    }
+    let lower = model.trim().to_ascii_lowercase();
+    lower.contains("reasoner")
+        || lower.contains("deepseek-flash")
+        || lower.contains("deepseek-r1")
+        || lower.contains("thinking")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+        || lower.starts_with("gpt-5")
 }
 
 struct ResolvedLlmConfig {
@@ -1647,6 +1669,7 @@ struct ResolvedLlmConfig {
     token: String,
     max_tokens: u32,
     json_mode: bool,
+    reasoning_effort: Option<String>,
 }
 
 async fn resolve_llm_endpoint_config(
@@ -1689,15 +1712,34 @@ async fn resolve_llm_endpoint_config(
         &model,
     );
     let endpoint_url = normalize_llm_endpoint_url(&endpoint_url, &api_style);
+    let default_max_tokens = if is_reasoning_llm_model(&api_style, &model) {
+        DEFAULT_REASONING_LLM_MAX_TOKENS
+    } else {
+        DEFAULT_LLM_MAX_TOKENS
+    };
     let max_tokens = extra_meta
         .get("max_tokens")
+        .or_else(|| extra_meta.get("max_output_tokens"))
         .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(DEFAULT_LLM_MAX_TOKENS)
-        .clamp(512, 8192);
+        .unwrap_or(default_max_tokens)
+        .clamp(512, MAX_LLM_MAX_TOKENS);
     let json_mode = !extra_meta
         .get("json_mode")
         .map(|s| s.trim().to_ascii_lowercase())
         .is_some_and(|v| matches!(v.as_str(), "false" | "0" | "off" | "no"));
+    let reasoning_effort = if api_style == "responses" {
+        match extra_meta
+            .get("reasoning_effort")
+            .or_else(|| extra_meta.get("reasoning"))
+            .map(|s| s.trim().to_ascii_lowercase())
+        {
+            Some(val) if matches!(val.as_str(), "" | "off" | "default" | "auto") => None,
+            Some(val) => Some(val),
+            None => Some("low".to_string()),
+        }
+    } else {
+        None
+    };
 
     let mut api_token_cred: Option<(String, String, String)> = None;
     for slot in &credential_slots {
@@ -1730,6 +1772,7 @@ async fn resolve_llm_endpoint_config(
         token,
         max_tokens,
         json_mode,
+        reasoning_effort,
     })
 }
 
@@ -1765,6 +1808,68 @@ async fn send_llm_post(
     Ok((status, payload_text))
 }
 
+fn build_llm_request_body(
+    cfg: &ResolvedLlmConfig,
+    system_prompt: &str,
+    user_prompt: &str,
+    max_tokens: u32,
+    include_json_mode: bool,
+    include_reasoning: bool,
+    include_temperature: bool,
+) -> Value {
+    if cfg.api_style == "anthropic" {
+        json!({
+            "model": cfg.model,
+            "max_tokens": max_tokens,
+            "system": system_prompt,
+            "messages": [{ "role": "user", "content": user_prompt }]
+        })
+    } else if cfg.api_style == "responses" {
+        let mut req_obj = json!({
+            "model": cfg.model,
+            "instructions": system_prompt,
+            "input": user_prompt,
+            "max_output_tokens": max_tokens
+        });
+        if let Some(map) = req_obj.as_object_mut() {
+            if include_temperature {
+                map.insert("temperature".to_string(), json!(0.1));
+            }
+            if include_json_mode && cfg.json_mode {
+                map.insert(
+                    "text".to_string(),
+                    json!({ "format": { "type": "json_object" } }),
+                );
+            }
+            if include_reasoning && let Some(effort) = cfg.reasoning_effort.as_deref() {
+                map.insert("reasoning".to_string(), json!({ "effort": effort }));
+            }
+        }
+        req_obj
+    } else {
+        let mut req_obj = json!({
+            "model": cfg.model,
+            "max_tokens": max_tokens,
+            "messages": [
+                { "role": "system", "content": system_prompt },
+                { "role": "user", "content": user_prompt }
+            ]
+        });
+        if let Some(map) = req_obj.as_object_mut() {
+            if include_temperature {
+                map.insert("temperature".to_string(), json!(0.1));
+            }
+            if include_json_mode && cfg.json_mode {
+                map.insert(
+                    "response_format".to_string(),
+                    json!({ "type": "json_object" }),
+                );
+            }
+        }
+        req_obj
+    }
+}
+
 async fn invoke_llm_api(
     repo: &TaskFlowRepo,
     settings: &DraftTriageSettings,
@@ -1775,107 +1880,108 @@ async fn invoke_llm_api(
     let timeout = Duration::from_secs(settings.llm_timeout_secs.clamp(5, 180));
     let client = build_triage_http_client(&cfg.endpoint_url, timeout).await?;
 
-    let mut body = if cfg.api_style == "anthropic" {
-        json!({
-            "model": cfg.model,
-            "max_tokens": cfg.max_tokens,
-            "system": system_prompt,
-            "messages": [{ "role": "user", "content": user_prompt }]
-        })
-    } else if cfg.api_style == "responses" {
-        let mut req_obj = json!({
-            "model": cfg.model,
-            "instructions": system_prompt,
-            "input": user_prompt,
-            "temperature": 0.1,
-            "max_output_tokens": cfg.max_tokens
-        });
-        if cfg.json_mode
-            && let Some(map) = req_obj.as_object_mut()
-        {
-            map.insert(
-                "text".to_string(),
-                json!({ "format": { "type": "json_object" } }),
-            );
-        }
-        req_obj
-    } else {
-        let mut req_obj = json!({
-            "model": cfg.model,
-            "temperature": 0.1,
-            "max_tokens": cfg.max_tokens,
-            "messages": [
-                { "role": "system", "content": system_prompt },
-                { "role": "user", "content": user_prompt }
-            ]
-        });
-        if cfg.json_mode
-            && let Some(map) = req_obj.as_object_mut()
-        {
-            map.insert(
-                "response_format".to_string(),
-                json!({ "type": "json_object" }),
-            );
-        }
-        req_obj
-    };
+    let mut active_max_tokens = cfg.max_tokens;
+    let mut did_escalate_tokens = false;
+    let mut include_json_mode = cfg.json_mode;
+    let mut include_reasoning = cfg.reasoning_effort.is_some();
+    let mut include_temperature = true;
 
-    let (mut status, mut payload_text) = send_llm_post(&client, &cfg, &body).await?;
-    if cfg.api_style != "anthropic"
-        && cfg.json_mode
-        && matches!(
-            status,
-            reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNPROCESSABLE_ENTITY
-        )
-        && let Some(map) = body.as_object_mut()
-    {
-        if cfg.api_style == "responses" {
-            map.remove("text");
-        } else {
-            map.remove("response_format");
-        }
-        (status, payload_text) = send_llm_post(&client, &cfg, &body).await?;
-    }
+    loop {
+        let body = build_llm_request_body(
+            &cfg,
+            system_prompt,
+            user_prompt,
+            active_max_tokens,
+            include_json_mode,
+            include_reasoning,
+            include_temperature,
+        );
+        let (mut status, mut payload_text) = send_llm_post(&client, &cfg, &body).await?;
 
-    if !status.is_success() {
-        let safe_url = cfg
-            .endpoint_url
-            .split(['?', '#'])
-            .next()
-            .unwrap_or(&cfg.endpoint_url);
-        return Err(TaskFlowError::Internal(format!(
-            "LLM endpoint ({safe_url}) returned HTTP {status}: {}",
-            payload_text.chars().take(240).collect::<String>()
-        )));
-    }
-    let resp_json: Value = serde_json::from_str(&payload_text)
-        .map_err(|e| TaskFlowError::Internal(format!("LLM response is not JSON: {e}")))?;
-
-    let raw_text = match extract_llm_assistant_text(&resp_json, &cfg.api_style) {
-        Ok(text) => text,
-        Err(err) => {
-            if is_llm_output_truncated(&resp_json) {
-                return Err(TaskFlowError::Internal(format!(
-                    "LLM output truncated at max_tokens={} before completing JSON object; consider raising extra_meta max_tokens",
-                    cfg.max_tokens
-                )));
+        // Strip rejected optional parameters progressively on 400/422 compatibility errors.
+        for _ in 0..3 {
+            if !matches!(
+                status,
+                reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNPROCESSABLE_ENTITY
+            ) {
+                break;
             }
-            return Err(err);
+            let lower_err = payload_text.to_ascii_lowercase();
+            let mut changed = false;
+            if include_reasoning
+                && (lower_err.contains("reasoning") || lower_err.contains("effort"))
+            {
+                include_reasoning = false;
+                changed = true;
+            } else if include_temperature && lower_err.contains("temperature") {
+                include_temperature = false;
+                changed = true;
+            } else if include_json_mode && cfg.api_style != "anthropic" {
+                include_json_mode = false;
+                changed = true;
+            } else if include_reasoning {
+                include_reasoning = false;
+                changed = true;
+            } else if include_temperature {
+                include_temperature = false;
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+            let retry_body = build_llm_request_body(
+                &cfg,
+                system_prompt,
+                user_prompt,
+                active_max_tokens,
+                include_json_mode,
+                include_reasoning,
+                include_temperature,
+            );
+            (status, payload_text) = send_llm_post(&client, &cfg, &retry_body).await?;
         }
-    };
-    extract_json_object(&raw_text).ok_or_else(|| {
+
+        if !status.is_success() {
+            let safe_url = cfg
+                .endpoint_url
+                .split(['?', '#'])
+                .next()
+                .unwrap_or(&cfg.endpoint_url);
+            return Err(TaskFlowError::Internal(format!(
+                "LLM endpoint ({safe_url}) returned HTTP {status}: {}",
+                payload_text.chars().take(240).collect::<String>()
+            )));
+        }
+        let resp_json: Value = serde_json::from_str(&payload_text)
+            .map_err(|e| TaskFlowError::Internal(format!("LLM response is not JSON: {e}")))?;
+
+        let raw_res = extract_llm_assistant_text(&resp_json, &cfg.api_style);
+        if let Ok(ref raw_text) = raw_res
+            && let Some(parsed) = extract_json_object(raw_text)
+        {
+            return Ok(parsed);
+        }
         if is_llm_output_truncated(&resp_json) {
-            TaskFlowError::Internal(format!(
-                "LLM output truncated at max_tokens={} before completing JSON object; consider raising extra_meta max_tokens",
-                cfg.max_tokens
-            ))
-        } else {
-            TaskFlowError::Internal(format!(
+            if !did_escalate_tokens && active_max_tokens < MAX_LLM_MAX_TOKENS {
+                did_escalate_tokens = true;
+                active_max_tokens = active_max_tokens
+                    .saturating_mul(2)
+                    .clamp(4096, MAX_LLM_MAX_TOKENS);
+                continue;
+            }
+            return Err(TaskFlowError::Internal(format!(
+                "LLM output truncated at max_tokens={} before completing JSON object; consider raising extra_meta max_tokens (or lowering reasoning_effort)",
+                active_max_tokens
+            )));
+        }
+        return match raw_res {
+            Ok(raw_text) => Err(TaskFlowError::Internal(format!(
                 "LLM text did not contain valid JSON object: {}",
                 raw_text.chars().take(200).collect::<String>()
-            ))
-        }
-    })
+            ))),
+            Err(err) => Err(err),
+        };
+    }
 }
 
 fn select_acp_triage_node(
@@ -3172,13 +3278,13 @@ mod tests {
         let rf_log = seen_resp_fmt.lock().unwrap().clone();
         assert_eq!(rf_log, vec![true, true, false]);
 
-        // 3. Output cut off by finish_reason="length" emits clear max_tokens error.
+        // 3. Output cut off by finish_reason="length" auto-escalates once and emits clear max_tokens error.
         reject_json_mode.store(false, Ordering::SeqCst);
         force_length_trunc.store(true, Ordering::SeqCst);
         let err = invoke_llm_api(&repo, &settings, "sys", "usr")
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("max_tokens=2048"));
+        assert!(err.to_string().contains("max_tokens=4096"));
 
         srv.abort();
     }
@@ -3388,7 +3494,11 @@ mod tests {
             );
             assert_eq!(
                 reqs[0].get("max_output_tokens").and_then(Value::as_u64),
-                Some(2048)
+                Some(4096)
+            );
+            assert_eq!(
+                reqs[0].pointer("/reasoning/effort").and_then(Value::as_str),
+                Some("low")
             );
             assert_eq!(
                 reqs[0].pointer("/text/format/type").and_then(Value::as_str),
@@ -3409,13 +3519,334 @@ mod tests {
             assert!(reqs[2].get("text").is_none());
         }
 
-        // 3. incomplete_details.reason="max_output_tokens" emits clear max_tokens diagnostic.
+        // 3. incomplete_details.reason="max_output_tokens" escalates once and emits clear max_tokens diagnostic.
         reject_text_fmt.store(false, Ordering::SeqCst);
         force_incomplete.store(true, Ordering::SeqCst);
         let err = invoke_llm_api(&repo, &settings, "sys_inst", "usr_input")
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("max_tokens=2048"));
+        assert!(err.to_string().contains("max_tokens=8192"));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn invoke_llm_api_auto_escalates_max_tokens_on_truncation_and_recovers() {
+        use axum::{Json, Router, routing::post};
+        use reqwest::StatusCode;
+        use std::sync::{Arc, Mutex};
+        use taskflow_proto::{
+            CreateCredentialRequest, CreateSharedResourceRequest, ResourceCredentialSlot,
+        };
+
+        let seen_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_requests);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/responses",
+            post(move |Json(payload): Json<Value>| {
+                let seen_clone = Arc::clone(&seen_clone);
+                async move {
+                    let max_out = payload
+                        .get("max_output_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    seen_clone.lock().unwrap().push(payload);
+                    if max_out <= 4096 {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "status": "incomplete",
+                                "incomplete_details": { "reason": "max_output_tokens" },
+                                "output": [{ "type": "reasoning", "summary": [] }]
+                            })),
+                        )
+                    } else {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "status": "completed",
+                                "output_text": "{\"title\":\"Recovered Flash\",\"domain\":\"WORK\"}"
+                            })),
+                        )
+                    }
+                }
+            }),
+        );
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        repo.create_credential(CreateCredentialRequest {
+            credential_id: Some("CRED-ESC".into()),
+            name: "Esc Key".into(),
+            owner_group: "ai".into(),
+            tags: vec![],
+            description: String::new(),
+            payload: CredentialSecretPayload::ApiToken {
+                token: "sk-esc-test".into(),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: None,
+            },
+        })
+        .await
+        .unwrap();
+
+        let mut meta = BTreeMap::new();
+        meta.insert("api_style".into(), "responses".into());
+        meta.insert("model".into(), "deepseek-flash".into());
+        repo.create_shared_resource(CreateSharedResourceRequest {
+            resource_id: Some("RES-ESC".into()),
+            name: "DeepSeek Flash Esc".into(),
+            default_alias: "res_esc".into(),
+            owner_group: "ai".into(),
+            tags: vec![],
+            description: String::new(),
+            spec: SharedResourceSpec::Endpoint {
+                protocol: "http".into(),
+                endpoint_url: format!("http://{addr}"),
+                environment: Some("test".into()),
+                credential_slots: vec![ResourceCredentialSlot {
+                    role: "api_key".into(),
+                    credential_id: "CRED-ESC".into(),
+                    note: String::new(),
+                }],
+                extra_meta: meta,
+            },
+        })
+        .await
+        .unwrap();
+
+        let settings = repo
+            .update_draft_triage_settings(UpdateDraftTriageSettingsRequest {
+                mode: DraftTriageMode::LlmApi,
+                llm_endpoint_resource_id: Some("RES-ESC".into()),
+                llm_model_override: None,
+                llm_timeout_secs: Some(15),
+                enable_vision_for_images: Some(false),
+                acp_agent_profile: None,
+                acp_preferred_node_id: None,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let out = invoke_llm_api(&repo, &settings, "sys", "usr")
+            .await
+            .unwrap();
+        assert_eq!(
+            out.get("title").and_then(Value::as_str),
+            Some("Recovered Flash")
+        );
+        {
+            let reqs = seen_requests.lock().unwrap();
+            assert_eq!(reqs.len(), 2);
+            assert_eq!(
+                reqs[0].get("max_output_tokens").and_then(Value::as_u64),
+                Some(4096)
+            );
+            assert_eq!(
+                reqs[1].get("max_output_tokens").and_then(Value::as_u64),
+                Some(8192)
+            );
+            assert_eq!(
+                reqs[0].pointer("/reasoning/effort").and_then(Value::as_str),
+                Some("low")
+            );
+            assert_eq!(
+                reqs[1].pointer("/reasoning/effort").and_then(Value::as_str),
+                Some("low")
+            );
+        }
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn invoke_llm_api_respects_reasoning_effort_override_and_strips_rejected_reasoning_param()
+    {
+        use axum::{Json, Router, routing::post};
+        use reqwest::StatusCode;
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+        use taskflow_proto::{
+            CreateCredentialRequest, CreateSharedResourceRequest, ResourceCredentialSlot,
+        };
+
+        let reject_reasoning = Arc::new(AtomicBool::new(false));
+        let reject_clone = Arc::clone(&reject_reasoning);
+        let seen_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_requests);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/responses",
+            post(move |Json(payload): Json<Value>| {
+                let reject_clone = Arc::clone(&reject_clone);
+                let seen_clone = Arc::clone(&seen_clone);
+                async move {
+                    let has_reasoning = payload.get("reasoning").is_some();
+                    seen_clone.lock().unwrap().push(payload);
+                    if reject_clone.load(Ordering::SeqCst) && has_reasoning {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({
+                                "error": { "message": "unknown parameter: reasoning" }
+                            })),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "status": "completed",
+                            "output_text": "{\"ok\":true}"
+                        })),
+                    )
+                }
+            }),
+        );
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        repo.create_credential(CreateCredentialRequest {
+            credential_id: Some("CRED-OVR".into()),
+            name: "Override Key".into(),
+            owner_group: "ai".into(),
+            tags: vec![],
+            description: String::new(),
+            payload: CredentialSecretPayload::ApiToken {
+                token: "sk-ovr-test".into(),
+                scheme: "Bearer".into(),
+                header_name: "Authorization".into(),
+                endpoint_hint: None,
+            },
+        })
+        .await
+        .unwrap();
+
+        let mk_ep = |res_id: &str, alias: &str, extra_meta: BTreeMap<String, String>| {
+            CreateSharedResourceRequest {
+                resource_id: Some(res_id.into()),
+                name: res_id.into(),
+                default_alias: alias.into(),
+                owner_group: "ai".into(),
+                tags: vec![],
+                description: String::new(),
+                spec: SharedResourceSpec::Endpoint {
+                    protocol: "http".into(),
+                    endpoint_url: format!("http://{addr}"),
+                    environment: Some("test".into()),
+                    credential_slots: vec![ResourceCredentialSlot {
+                        role: "api_key".into(),
+                        credential_id: "CRED-OVR".into(),
+                        note: String::new(),
+                    }],
+                    extra_meta,
+                },
+            }
+        };
+
+        // 1. reasoning_effort=none and max_tokens=12000 forwarded as-is.
+        let mut meta_none = BTreeMap::new();
+        meta_none.insert("api_style".into(), "responses".into());
+        meta_none.insert("model".into(), "deepseek-flash".into());
+        meta_none.insert("max_tokens".into(), "12000".into());
+        meta_none.insert("reasoning_effort".into(), "none".into());
+        repo.create_shared_resource(mk_ep("RES-NONE", "res_none", meta_none))
+            .await
+            .unwrap();
+        let settings_none = repo
+            .update_draft_triage_settings(UpdateDraftTriageSettingsRequest {
+                mode: DraftTriageMode::LlmApi,
+                llm_endpoint_resource_id: Some("RES-NONE".into()),
+                llm_timeout_secs: Some(15),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let v1 = invoke_llm_api(&repo, &settings_none, "sys", "usr")
+            .await
+            .unwrap();
+        assert_eq!(v1.get("ok").and_then(Value::as_bool), Some(true));
+
+        // 2. reasoning_effort=off omits reasoning object, and max_tokens=32000 clamps to 16384.
+        let mut meta_off = BTreeMap::new();
+        meta_off.insert("api_style".into(), "responses".into());
+        meta_off.insert("model".into(), "deepseek-flash".into());
+        meta_off.insert("max_tokens".into(), "32000".into());
+        meta_off.insert("reasoning_effort".into(), "off".into());
+        repo.create_shared_resource(mk_ep("RES-OFF", "res_off", meta_off))
+            .await
+            .unwrap();
+        let settings_off = repo
+            .update_draft_triage_settings(UpdateDraftTriageSettingsRequest {
+                mode: DraftTriageMode::LlmApi,
+                llm_endpoint_resource_id: Some("RES-OFF".into()),
+                llm_timeout_secs: Some(15),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let v2 = invoke_llm_api(&repo, &settings_off, "sys", "usr")
+            .await
+            .unwrap();
+        assert_eq!(v2.get("ok").and_then(Value::as_bool), Some(true));
+
+        // 3. Default reasoning.effort="low" stripped cleanly if upstream returns HTTP 400 rejecting reasoning.
+        let mut meta_def = BTreeMap::new();
+        meta_def.insert("api_style".into(), "responses".into());
+        meta_def.insert("model".into(), "deepseek-flash".into());
+        repo.create_shared_resource(mk_ep("RES-REJ", "res_rej", meta_def))
+            .await
+            .unwrap();
+        let settings_rej = repo
+            .update_draft_triage_settings(UpdateDraftTriageSettingsRequest {
+                mode: DraftTriageMode::LlmApi,
+                llm_endpoint_resource_id: Some("RES-REJ".into()),
+                llm_timeout_secs: Some(15),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        reject_reasoning.store(true, Ordering::SeqCst);
+        let v3 = invoke_llm_api(&repo, &settings_rej, "sys", "usr")
+            .await
+            .unwrap();
+        assert_eq!(v3.get("ok").and_then(Value::as_bool), Some(true));
+
+        {
+            let reqs = seen_requests.lock().unwrap();
+            assert_eq!(reqs.len(), 4);
+            assert_eq!(
+                reqs[0].get("max_output_tokens").and_then(Value::as_u64),
+                Some(12000)
+            );
+            assert_eq!(
+                reqs[0].pointer("/reasoning/effort").and_then(Value::as_str),
+                Some("none")
+            );
+            assert_eq!(
+                reqs[1].get("max_output_tokens").and_then(Value::as_u64),
+                Some(16384)
+            );
+            assert!(reqs[1].get("reasoning").is_none());
+            assert_eq!(
+                reqs[2].pointer("/reasoning/effort").and_then(Value::as_str),
+                Some("low")
+            );
+            assert!(reqs[3].get("reasoning").is_none());
+            assert_eq!(
+                reqs[3].pointer("/text/format/type").and_then(Value::as_str),
+                Some("json_object")
+            );
+        }
 
         srv.abort();
     }
@@ -3708,5 +4139,20 @@ mod tests {
                 .map(|c| c.workspace_id.as_str()),
             Some("WS-20261208-30A0A3")
         );
+    }
+
+    #[test]
+    fn is_llm_output_truncated_respects_non_token_incomplete_reason() {
+        assert!(!is_llm_output_truncated(&json!({
+            "status": "incomplete",
+            "incomplete_details": { "reason": "content_filter" }
+        })));
+        assert!(is_llm_output_truncated(&json!({
+            "status": "incomplete",
+            "incomplete_details": { "reason": "max_output_tokens" }
+        })));
+        assert!(is_llm_output_truncated(&json!({
+            "status": "incomplete"
+        })));
     }
 }

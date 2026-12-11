@@ -21,6 +21,12 @@ use taskflow_updater::{
 };
 use uuid::Uuid;
 
+fn is_stale_manifest_download_error(err: &str) -> bool {
+    err.contains("size mismatch")
+        || err.contains("sha256 mismatch")
+        || err.contains("returned HTTP 404")
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpdateCoordinatorConfig {
     #[serde(default = "default_enabled")]
@@ -552,32 +558,105 @@ impl UpdateCoordinator {
         })
     }
 
-    async fn resolve_manifest(
+    async fn resolve_manifest_with_source(
         &self,
         repo: &TaskFlowRepo,
         target_version: Option<&str>,
         allow_prerelease: bool,
-    ) -> TaskFlowResult<ReleaseManifest> {
+    ) -> TaskFlowResult<(ReleaseManifest, bool)> {
         if let Some(ver) = target_version {
-            let clean = ver.trim().trim_start_matches('v').trim_start_matches('V');
+            let clean = ver.trim().trim_start_matches(['v', 'V']);
             if let Some(cached) = repo.get_release_cache(clean).await? {
-                return Ok(cached);
+                return Ok((cached, true));
             }
         } else if let Some((cached, _)) = repo.get_latest_release_cache().await? {
-            return Ok(cached);
+            return Ok((cached, true));
         }
         let fetched = self
             .check_latest_release(repo, Some(allow_prerelease))
             .await?;
         if let Some(ver) = target_version {
-            let clean = ver.trim().trim_start_matches('v').trim_start_matches('V');
+            let clean = ver.trim().trim_start_matches(['v', 'V']);
             if fetched.version != clean {
                 return Err(TaskFlowError::NotFound(format!(
                     "release version {clean} not found"
                 )));
             }
         }
-        Ok(fetched)
+        Ok((fetched, false))
+    }
+
+    async fn fetch_release_by_tag(
+        &self,
+        repo: &TaskFlowRepo,
+        clean_version: &str,
+    ) -> TaskFlowResult<ReleaseManifest> {
+        let api_base = self.config.github_api_base.trim_end_matches('/');
+        let tag_candidates = [format!("v{clean_version}"), clean_version.to_string()];
+        let mut last_status = None;
+        for tag in tag_candidates {
+            let gh_url = format!(
+                "{api_base}/repos/{}/releases/tags/{tag}",
+                self.config.github_repo
+            );
+            let ext_http = self.ext_http_for(&gh_url).await?;
+            let resp = self
+                .apply_github_auth(ext_http.get(&gh_url))
+                .send()
+                .await
+                .map_err(|e| {
+                    TaskFlowError::UpdateFailed(format!(
+                        "github release tag '{tag}' query failed: {e}"
+                    ))
+                })?;
+            if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                last_status = Some(resp.status());
+                continue;
+            }
+            if !resp.status().is_success() {
+                return Err(TaskFlowError::UpdateFailed(format!(
+                    "github release tag '{tag}' returned HTTP {}",
+                    resp.status()
+                )));
+            }
+            let release_obj: serde_json::Value = resp.json().await.map_err(|e| {
+                TaskFlowError::UpdateFailed(format!("parse github tag release JSON failed: {e}"))
+            })?;
+            let manifest = self
+                .parse_github_release_into_manifest(&release_obj)
+                .await?;
+            repo.save_release_cache(&manifest).await?;
+            return Ok(manifest);
+        }
+        if let Some(status) = last_status {
+            return Err(TaskFlowError::NotFound(format!(
+                "github release for version {clean_version} returned HTTP {status}"
+            )));
+        }
+        Err(TaskFlowError::NotFound(format!(
+            "release version {clean_version} not found"
+        )))
+    }
+
+    async fn refresh_manifest_from_github(
+        &self,
+        repo: &TaskFlowRepo,
+        target_version: Option<&str>,
+        allow_prerelease: bool,
+    ) -> TaskFlowResult<ReleaseManifest> {
+        let latest_res = self
+            .check_latest_release(repo, Some(allow_prerelease))
+            .await;
+        let Some(ver) = target_version else {
+            return latest_res;
+        };
+        let clean = ver.trim().trim_start_matches(['v', 'V']);
+        if let Ok(ref fetched) = latest_res
+            && fetched.version == clean
+        {
+            return Ok(fetched.clone());
+        }
+        self.fetch_release_by_tag(repo, clean).await
     }
 
     fn extract_artifact_dest(
@@ -629,8 +708,8 @@ impl UpdateCoordinator {
         platform: &str,
         role: UpdateRole,
     ) -> TaskFlowResult<(ReleaseManifest, PathBuf, ArtifactEntry)> {
-        let manifest = self
-            .resolve_manifest(repo, version, allow_prerelease)
+        let (manifest, from_cache) = self
+            .resolve_manifest_with_source(repo, version, allow_prerelease)
             .await?;
         let (entry, dest) = self.extract_artifact_dest(&manifest, platform, role)?;
 
@@ -642,19 +721,68 @@ impl UpdateCoordinator {
 
         if !already_valid {
             let ext_http = self.ext_http_for(&entry.url).await?;
-            download_and_verify(
+            let download_res = download_and_verify(
                 &ext_http,
                 &entry.url,
                 &dest,
                 &entry.sha256,
-                if entry.size_bytes > 0 {
-                    Some(entry.size_bytes)
-                } else {
-                    None
-                },
+                (entry.size_bytes > 0).then_some(entry.size_bytes),
             )
-            .await
-            .map_err(TaskFlowError::UpdateFailed)?;
+            .await;
+
+            if let Err(first_err) = download_res {
+                if from_cache && is_stale_manifest_download_error(&first_err) {
+                    tracing::warn!(
+                        version = %manifest.version,
+                        platform = %platform,
+                        role = ?role,
+                        error = %first_err,
+                        "cached release artifact mismatch; refreshing manifest from GitHub once"
+                    );
+                    let fresh_manifest = match self
+                        .refresh_manifest_from_github(repo, version, allow_prerelease)
+                        .await
+                    {
+                        Ok(m) => m,
+                        Err(refresh_err) => {
+                            tracing::warn!(
+                                version = %manifest.version,
+                                error = %refresh_err,
+                                "failed refreshing release manifest after artifact mismatch"
+                            );
+                            return Err(TaskFlowError::UpdateFailed(format!(
+                                "{first_err} (manifest refresh failed: {refresh_err})"
+                            )));
+                        }
+                    };
+                    let (fresh_entry, fresh_dest) =
+                        self.extract_artifact_dest(&fresh_manifest, platform, role)?;
+                    if fresh_entry.url == entry.url
+                        && fresh_entry.sha256.eq_ignore_ascii_case(&entry.sha256)
+                        && fresh_entry.size_bytes == entry.size_bytes
+                    {
+                        return Err(TaskFlowError::UpdateFailed(first_err));
+                    }
+                    let fresh_valid = fresh_dest.is_file()
+                        && !fresh_entry.sha256.trim().is_empty()
+                        && sha256_file(&fresh_dest)
+                            .is_ok_and(|s| s == fresh_entry.sha256.trim().to_ascii_lowercase());
+                    if !fresh_valid {
+                        let fresh_http = self.ext_http_for(&fresh_entry.url).await?;
+                        download_and_verify(
+                            &fresh_http,
+                            &fresh_entry.url,
+                            &fresh_dest,
+                            &fresh_entry.sha256,
+                            (fresh_entry.size_bytes > 0).then_some(fresh_entry.size_bytes),
+                        )
+                        .await
+                        .map_err(TaskFlowError::UpdateFailed)?;
+                    }
+                    return Ok((fresh_manifest, fresh_dest, fresh_entry));
+                }
+                return Err(TaskFlowError::UpdateFailed(first_err));
+            }
         }
 
         Ok((manifest, dest, entry))
@@ -1659,5 +1787,305 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, TaskFlowError::NodeBusy(_)), "{err:?}");
+    }
+
+    async fn spawn_update_proxy_mock(
+        handler: impl Fn(&str) -> (&'static str, &'static str, Vec<u8>) + Send + Sync + 'static,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_srv = seen.clone();
+        let handler = Arc::new(handler);
+
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_c = seen_srv.clone();
+                let handler_c = handler.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req_text = String::from_utf8_lossy(&buf);
+                    let first_line = req_text.lines().next().unwrap_or("");
+                    let target = first_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("")
+                        .to_string();
+                    seen_c.lock().unwrap().push(target.clone());
+                    let (status_line, ctype, body) = handler_c(&target);
+                    let hdr = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+        (addr, seen, task)
+    }
+
+    #[tokio::test]
+    async fn ensure_cached_artifact_refreshes_stale_manifest_once_on_size_or_sha_mismatch() {
+        let new_bytes: &'static [u8] = b"republished-taskflow-control-windows-binary-v2";
+        let new_sha = sha256_bytes(new_bytes);
+        let stale_bytes: &'static [u8] = b"old-bytes";
+        let stale_sha = sha256_bytes(stale_bytes);
+        let target_ver = "0.2.0-rc.46";
+        let filename = "taskflow-control-windows-x86_64.exe";
+        let asset_url = format!("http://github-dl.invalid/{filename}");
+
+        let stale_manifest = ReleaseManifest {
+            schema_version: "1".into(),
+            repo: "muidea/task-flow".into(),
+            tag: format!("v{target_ver}"),
+            version: target_ver.into(),
+            prerelease: true,
+            published_at: "2026-12-10T23:40:43Z".into(),
+            notes_url: String::new(),
+            notes_summary: String::new(),
+            min_compatible_control_version: "0.1.0".into(),
+            artifacts: BTreeMap::from([(
+                "windows-x86_64".to_string(),
+                PlatformArtifacts {
+                    control: Some(ArtifactEntry {
+                        filename: filename.into(),
+                        url: asset_url.clone(),
+                        sha256: stale_sha,
+                        size_bytes: stale_bytes.len() as u64,
+                    }),
+                    agent: None,
+                },
+            )]),
+        };
+        let fresh_manifest = ReleaseManifest {
+            published_at: "2026-12-11T03:28:41Z".into(),
+            artifacts: BTreeMap::from([(
+                "windows-x86_64".to_string(),
+                PlatformArtifacts {
+                    control: Some(ArtifactEntry {
+                        filename: filename.into(),
+                        url: asset_url.clone(),
+                        sha256: new_sha.clone(),
+                        size_bytes: new_bytes.len() as u64,
+                    }),
+                    agent: None,
+                },
+            )]),
+            ..stale_manifest.clone()
+        };
+        let fresh_manifest_json = serde_json::to_vec(&fresh_manifest).unwrap();
+        let release_obj = serde_json::json!({
+            "tag_name": format!("v{target_ver}"),
+            "draft": false,
+            "prerelease": true,
+            "assets": [{
+                "name": "release-manifest.json",
+                "browser_download_url": "http://github-dl.invalid/release-manifest.json"
+            }]
+        });
+        let releases_arr_json = serde_json::to_vec(&serde_json::json!([release_obj])).unwrap();
+
+        let (proxy_addr, seen, srv) = spawn_update_proxy_mock(move |target| {
+            if target.contains("/releases") {
+                ("200 OK", "application/json", releases_arr_json.clone())
+            } else if target.ends_with("/release-manifest.json") {
+                ("200 OK", "application/json", fresh_manifest_json.clone())
+            } else if target.ends_with(filename) {
+                ("200 OK", "application/octet-stream", new_bytes.to_vec())
+            } else {
+                panic!("unexpected target: {target}");
+            }
+        })
+        .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        repo.save_release_cache(&stale_manifest).await.unwrap();
+
+        let cfg = UpdateCoordinatorConfig {
+            github_api_base: "http://github-api.invalid".into(),
+            cache_dir: tmp.path().join("cache").to_string_lossy().to_string(),
+            backup_dir: tmp.path().join("backup").to_string_lossy().to_string(),
+            state_dir: tmp.path().join("state").to_string_lossy().to_string(),
+            update_http_proxy: Some(format!("http://{proxy_addr}")),
+            ..Default::default()
+        };
+        let coord = UpdateCoordinator::new(
+            cfg,
+            HostingMode::Manual,
+            None,
+            Arc::new(RestartTrigger::new()),
+        )
+        .unwrap();
+
+        let (manifest_out, dest, entry_out) = coord
+            .ensure_cached_artifact(
+                &repo,
+                Some(target_ver),
+                true,
+                "windows-x86_64",
+                UpdateRole::Control,
+            )
+            .await
+            .expect("stale release_cache must auto-refresh once on size mismatch");
+
+        assert_eq!(entry_out.sha256, new_sha);
+        assert_eq!(entry_out.size_bytes, new_bytes.len() as u64);
+        assert_eq!(manifest_out.published_at, "2026-12-11T03:28:41Z");
+        assert_eq!(std::fs::read(&dest).unwrap(), new_bytes);
+
+        let updated_cache = repo.get_release_cache(target_ver).await.unwrap().unwrap();
+        assert_eq!(
+            updated_cache
+                .artifacts
+                .get("windows-x86_64")
+                .unwrap()
+                .control
+                .as_ref()
+                .unwrap()
+                .size_bytes,
+            new_bytes.len() as u64
+        );
+
+        let seen_reqs = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen_reqs.len(),
+            4,
+            "expected initial download + releases query + manifest + single retry download, got {seen_reqs:?}"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn ensure_cached_artifact_does_not_retry_when_fresh_manifest_matches_stale_entry() {
+        let expected_bytes: &'static [u8] = b"expected-authentic-binary-payload";
+        let expected_sha = sha256_bytes(expected_bytes);
+        let tampered_bytes: &'static [u8] = b"corrupted";
+        let target_ver = "0.2.0-rc.46";
+        let filename = "taskflow-control-windows-x86_64.exe";
+        let asset_url = format!("http://github-dl.invalid/{filename}");
+
+        let manifest = ReleaseManifest {
+            schema_version: "1".into(),
+            repo: "muidea/task-flow".into(),
+            tag: format!("v{target_ver}"),
+            version: target_ver.into(),
+            prerelease: true,
+            published_at: "2026-12-11T03:28:41Z".into(),
+            notes_url: String::new(),
+            notes_summary: String::new(),
+            min_compatible_control_version: "0.1.0".into(),
+            artifacts: BTreeMap::from([(
+                "windows-x86_64".to_string(),
+                PlatformArtifacts {
+                    control: Some(ArtifactEntry {
+                        filename: filename.into(),
+                        url: asset_url,
+                        sha256: expected_sha,
+                        size_bytes: expected_bytes.len() as u64,
+                    }),
+                    agent: None,
+                },
+            )]),
+        };
+        let manifest_json = serde_json::to_vec(&manifest).unwrap();
+        let release_obj = serde_json::json!({
+            "tag_name": format!("v{target_ver}"),
+            "draft": false,
+            "prerelease": true,
+            "assets": [{
+                "name": "release-manifest.json",
+                "browser_download_url": "http://github-dl.invalid/release-manifest.json"
+            }]
+        });
+        let releases_arr_json = serde_json::to_vec(&serde_json::json!([release_obj])).unwrap();
+
+        let (proxy_addr, seen, srv) = spawn_update_proxy_mock(move |target| {
+            if target.contains("/releases") {
+                ("200 OK", "application/json", releases_arr_json.clone())
+            } else if target.ends_with("/release-manifest.json") {
+                ("200 OK", "application/json", manifest_json.clone())
+            } else if target.ends_with(filename) {
+                (
+                    "200 OK",
+                    "application/octet-stream",
+                    tampered_bytes.to_vec(),
+                )
+            } else {
+                panic!("unexpected target: {target}");
+            }
+        })
+        .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+        repo.save_release_cache(&manifest).await.unwrap();
+
+        let cfg = UpdateCoordinatorConfig {
+            github_api_base: "http://github-api.invalid".into(),
+            cache_dir: tmp.path().join("cache").to_string_lossy().to_string(),
+            backup_dir: tmp.path().join("backup").to_string_lossy().to_string(),
+            state_dir: tmp.path().join("state").to_string_lossy().to_string(),
+            update_http_proxy: Some(format!("http://{proxy_addr}")),
+            ..Default::default()
+        };
+        let coord = UpdateCoordinator::new(
+            cfg,
+            HostingMode::Manual,
+            None,
+            Arc::new(RestartTrigger::new()),
+        )
+        .unwrap();
+
+        let err = coord
+            .ensure_cached_artifact(
+                &repo,
+                Some(target_ver),
+                true,
+                "windows-x86_64",
+                UpdateRole::Control,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TaskFlowError::UpdateFailed(ref msg) if msg.contains("size mismatch")),
+            "expected size mismatch error without retry, got {err:?}"
+        );
+
+        let bin_hits = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| t.ends_with(filename))
+            .count();
+        assert_eq!(
+            bin_hits, 1,
+            "binary download must NOT retry when refreshed manifest matches stale entry"
+        );
+        srv.abort();
     }
 }

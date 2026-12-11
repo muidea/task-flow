@@ -4171,8 +4171,9 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     assert!(t_st.is_success(), "POST /turns failed ({t_st}): {t_body}");
     let t_out: SubmitWorkspaceTurnResponse = serde_json::from_str(&t_body).unwrap();
 
+    let turn_start = tokio::time::Instant::now();
     let mut acp_done = false;
-    for _ in 0..100 {
+    for _ in 0..60 {
         let d: WorkspaceDetailResponse = client
             .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
             .bearer_auth(admin_tok)
@@ -4186,19 +4187,19 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             .items
             .iter()
             .any(|i| i.item_id == t_out.item_id && i.status == TaskItemStatus::SessionIdle);
-        let pty_still_ready = d
-            .items
-            .iter()
-            .any(|i| i.item_id == pty_leftover.item_id && i.status == TaskItemStatus::Ready);
-        if acp_idle && pty_still_ready {
+        let pty_not_preempted = d.items.iter().any(|i| {
+            i.item_id == pty_leftover.item_id
+                && matches!(i.status, TaskItemStatus::Ready | TaskItemStatus::Running)
+        });
+        if acp_idle && pty_not_preempted {
             acp_done = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(
-        acp_done,
-        "ACP turn item must run and reach SESSION_IDLE while earlier READY PTY stays READY"
+        acp_done && turn_start.elapsed() < Duration::from_secs(8),
+        "ACP turn item must run first and reach SESSION_IDLE under 8s (pty_leftover sleeps 10s, so finishing under 8s proves earlier READY PTY did not preempt it before SessionIdle auto-dispatch)"
     );
 
     let hist: WorkspaceSessionHistoryResponse = client
@@ -4230,6 +4231,17 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
 
     // Pause workspace again, shut down agent_a so Resume fails, and verify POST /turns
     // synchronously returns a non-2xx error and rolls back workspace to PAUSED with last_error.
+    let before_pause2: WorkspaceDetailResponse = client
+        .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rev_before_pause2 = before_pause2.workspace.context_revision;
+
     let pause2 = client
         .post(format!(
             "{ctrl_url}/api/v1/workspaces/{}/actions",
@@ -4261,7 +4273,9 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             .unwrap();
         last2_status = d.workspace.status;
         last2_rev = d.workspace.context_revision;
-        if d.workspace.status == WorkspaceStatus::Paused && d.workspace.context_revision >= 2 {
+        if d.workspace.status == WorkspaceStatus::Paused
+            && d.workspace.context_revision > rev_before_pause2
+        {
             paused2_ok = true;
             break;
         }

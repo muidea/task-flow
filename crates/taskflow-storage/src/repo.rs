@@ -3510,9 +3510,7 @@ impl TaskFlowRepo {
         workspace_id: &str,
     ) -> TaskFlowResult<Option<(WorkTask, TaskItem)>> {
         let items = self.list_workspace_items(workspace_id).await?;
-        let blocked_or_active = items
-            .iter()
-            .any(|it| it.is_blocking_serial_dispatch() || it.status == TaskItemStatus::Failed);
+        let blocked_or_active = items.iter().any(|it| it.is_blocking_serial_dispatch());
         if blocked_or_active {
             return Ok(None);
         }
@@ -3691,7 +3689,9 @@ impl TaskFlowRepo {
         let mut session_idle_match: Option<&TaskItem> = None;
         let mut pending_ready_match: Option<&TaskItem> = None;
         for it in &existing_items {
-            if it.is_blocking_serial_dispatch() {
+            // `WorkspaceAction::Pause` leaves interrupted items as `RUNNING` until
+            // `WorkspaceAction::Resume` resets them to `READY`, so do not block `Paused` turns.
+            if ws.status != WorkspaceStatus::Paused && it.is_blocking_serial_dispatch() {
                 return Err(TaskFlowError::Conflict(format!(
                     "workspace {workspace_id} already has active item {} in {:?}",
                     it.item_id, it.status

@@ -8923,3 +8923,602 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     shutdown_app(agent_h).await;
     shutdown_app(ctrl_h).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_queued_item_auto_dispatches_after_main_session_idle_without_deferred_queue() {
+    use taskflow_proto::{
+        CreateTaskItemRequest, CreateWorkTaskRequest, ExecutionDriverMode,
+        SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse, TaskItem, TaskItemAction,
+        TaskItemActionRequest, TaskItemStatus, WorkTask, Workspace, WorkspaceStatus,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ctrl_root = tmp.path().join("control");
+    let node_ws = tmp.path().join("node-ws");
+    let node_scratch = tmp.path().join("node-scratch");
+    let mock_script = tmp.path().join("mock_queue_acp.py");
+
+    let script_code = r#"#!/usr/bin/env python3
+import sys, json, time
+
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+sid_counter = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method == "session/new":
+        sid_counter += 1
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": f"mock-q-{sid_counter}"}})
+    elif method == "session/load":
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        blocks = params.get("prompt") or []
+        text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        if "SLOW_MAIN" in text:
+            time.sleep(1.2)
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"OK:{text[:40]}"}
+                }
+            }
+        })
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#;
+    std::fs::write(&mock_script, script_code).unwrap();
+
+    let profiles_toml = format!(
+        r#"
+[[modules.session-supervisor.config.agent_profiles]]
+id = "mock-acp"
+name = "Mock Queue ACP"
+command = "python3"
+args = ["-u", "{}"]
+default_permission_mode = "AUTO_IN_WORKSPACE"
+"#,
+        toml_path(&mock_script)
+    );
+
+    let adm = "adm-q-auto";
+    let cls = "cls-q-auto";
+    let (ctrl_h, ctrl_url) = start_control(&ctrl_root, Some(adm), Some(cls)).await;
+    let (agent_h, _) = start_agent(
+        "node-q-auto",
+        &node_ws,
+        &node_scratch,
+        &ctrl_url,
+        Some(cls),
+        &profiles_toml,
+    )
+    .await;
+    let client = no_proxy_client();
+    wait_for_node(&client, &ctrl_url, adm, "node-q-auto").await;
+
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: None,
+            name: "ws-queue-auto".into(),
+            owner_group: "core".into(),
+            common_goal: "auto dispatch queued items on SessionIdle".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 512,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: None,
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ord: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("node-q-auto".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "tester".into(),
+            reason: "bind".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord.order_id).await;
+
+    // Start slow "main" turn so workspace becomes ACTIVE.
+    let main_turn: SubmitWorkspaceTurnResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/turns",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&SubmitWorkspaceTurnRequest {
+            prompt: "SLOW_MAIN turn while queue grows".into(),
+            session_key: Some("main".into()),
+            agent_profile: Some("mock-acp".into()),
+            permission_mode: None,
+            model: None,
+            thought_level: None,
+            target_node_id: None,
+            idempotency_key: Some("q-main-1".into()),
+            attachments: Vec::new(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let active_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let det: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if det.workspace.status == WorkspaceStatus::Active {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < active_deadline,
+            "main turn should enter Active before creating queued task item"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Create a WorkTask + two TaskItems directly while "main" is ACTIVE (never uses deferred_dispatches).
+    let q_task: WorkTask = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateWorkTaskRequest {
+            task_id: None,
+            seq_order: Some(2),
+            name: "Queued Auto Task".into(),
+            goal_description: "auto execute when main goes SessionIdle".into(),
+            priority: TaskPriority::P2,
+            task_params: json!({}),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let item_auto: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws.workspace_id, q_task.task_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(1),
+            depends_on: vec![],
+            name: "Auto Queued ACP Work".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(json!({
+                "agent_profile": "mock-acp",
+                "session_key": "q-auto-1",
+                "session_mode": "SINGLE_TURN",
+                "prompt": "run auto queued item"
+            })),
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let item_manual: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws.workspace_id, q_task.task_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(2),
+            depends_on: vec![],
+            name: "Manual Only ACP Work".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(json!({
+                "agent_profile": "mock-acp",
+                "session_key": "q-manual-1",
+                "session_mode": "SINGLE_TURN",
+                "prompt": "manual only",
+                "auto_dispatch": false
+            })),
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Once SLOW_MAIN completes to SessionIdle, item_auto must auto-execute to Completed,
+    // while item_manual (auto_dispatch=false) remains Ready.
+    let auto_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let det: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let main_it = det
+            .items
+            .iter()
+            .find(|i| i.item_id == main_turn.item_id)
+            .unwrap();
+        let auto_it = det
+            .items
+            .iter()
+            .find(|i| i.item_id == item_auto.item_id)
+            .unwrap();
+        let manual_it = det
+            .items
+            .iter()
+            .find(|i| i.item_id == item_manual.item_id)
+            .unwrap();
+        if main_it.status == TaskItemStatus::SessionIdle
+            && auto_it.status == TaskItemStatus::Completed
+        {
+            assert_eq!(manual_it.status, TaskItemStatus::Ready);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < auto_deadline,
+            "queued item_auto did not auto-dispatch after main SessionIdle (ws_status={:?}, main={:?}, auto={:?}, manual={:?})",
+            det.workspace.status,
+            main_it.status,
+            auto_it.status,
+            manual_it.status
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    // Even if an unrelated historical item is Failed, an independent queued item must still
+    // auto-dispatch when "main" finishes a turn into SessionIdle.
+    let item_failed: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws.workspace_id, q_task.task_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(3),
+            depends_on: vec![],
+            name: "Unrelated Historical Fail".into(),
+            exec_type: "PTY".into(),
+            driver_mode: ExecutionDriverMode::PtyConsole,
+            driver_config: Some(json!({ "auto_dispatch": false })),
+            exec_command: "exit 1".into(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: false,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    client
+        .post(format!(
+            "{ctrl_url}/api/v1/items/{}/actions",
+            item_failed.item_id
+        ))
+        .bearer_auth(adm)
+        .json(&TaskItemActionRequest {
+            action: TaskItemAction::Start,
+            reason: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let fail_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let det: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let failed_it = det
+            .items
+            .iter()
+            .find(|i| i.item_id == item_failed.item_id)
+            .unwrap();
+        if failed_it.status == TaskItemStatus::Failed
+            && det.workspace.status == WorkspaceStatus::Blocked
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < fail_deadline,
+            "item_failed did not fail as expected (ws_status={:?}, item={:?})",
+            det.workspace.status,
+            failed_it.status
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    let item_dep_on_fail: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws.workspace_id, q_task.task_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(4),
+            depends_on: vec![item_failed.item_id.clone()],
+            name: "Dependent On Failed".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(json!({
+                "agent_profile": "mock-acp",
+                "session_key": "q-dep-fail",
+                "session_mode": "SINGLE_TURN",
+                "prompt": "must stay pending"
+            })),
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let item_kick: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws.workspace_id, q_task.task_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(5),
+            depends_on: vec![],
+            name: "Kick Independent In Blocked".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(json!({
+                "agent_profile": "mock-acp",
+                "session_key": "q-kick-fail",
+                "session_mode": "SINGLE_TURN",
+                "prompt": "kick while failed sibling exists",
+                "auto_dispatch": false
+            })),
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let item_after_fail: TaskItem = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/tasks/{}/items",
+            ws.workspace_id, q_task.task_id
+        ))
+        .bearer_auth(adm)
+        .json(&CreateTaskItemRequest {
+            item_id: None,
+            step_index: Some(6),
+            depends_on: vec![],
+            name: "Independent After Failed".into(),
+            exec_type: "PROCESS".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: Some(json!({
+                "agent_profile": "mock-acp",
+                "session_key": "q-after-fail",
+                "session_mode": "SINGLE_TURN",
+                "prompt": "run despite unrelated fail"
+            })),
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: Default::default(),
+            resumable: true,
+            cross_platform: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Manually trigger item_kick in the Blocked workspace -> completes, then item_after_fail
+    // auto-executes, while item_dep_on_fail stays Pending and item_manual stays Ready.
+    client
+        .post(format!(
+            "{ctrl_url}/api/v1/items/{}/actions",
+            item_kick.item_id
+        ))
+        .bearer_auth(adm)
+        .json(&TaskItemActionRequest {
+            action: TaskItemAction::Start,
+            reason: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let after_fail_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let det: WorkspaceDetailResponse = client
+            .get(format!("{ctrl_url}/api/v1/workspaces/{}", ws.workspace_id))
+            .bearer_auth(adm)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let kick_it = det
+            .items
+            .iter()
+            .find(|i| i.item_id == item_kick.item_id)
+            .unwrap();
+        let after_it = det
+            .items
+            .iter()
+            .find(|i| i.item_id == item_after_fail.item_id)
+            .unwrap();
+        if kick_it.status == TaskItemStatus::Completed
+            && after_it.status == TaskItemStatus::Completed
+        {
+            let failed_it = det
+                .items
+                .iter()
+                .find(|i| i.item_id == item_failed.item_id)
+                .unwrap();
+            let dep_it = det
+                .items
+                .iter()
+                .find(|i| i.item_id == item_dep_on_fail.item_id)
+                .unwrap();
+            let manual_it = det
+                .items
+                .iter()
+                .find(|i| i.item_id == item_manual.item_id)
+                .unwrap();
+            assert_eq!(failed_it.status, TaskItemStatus::Failed);
+            assert_eq!(dep_it.status, TaskItemStatus::Pending);
+            assert_eq!(manual_it.status, TaskItemStatus::Ready);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < after_fail_deadline,
+            "independent item_after_fail did not auto-execute past unrelated Failed item (ws_status={:?}, items={:?})",
+            det.workspace.status,
+            det.items
+                .iter()
+                .map(|i| format!("{}:{:?}", i.name, i.status))
+                .collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    shutdown_app(agent_h).await;
+    shutdown_app(ctrl_h).await;
+}

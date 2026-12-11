@@ -9777,3 +9777,209 @@ async fn single_turn_session_idle_blocks_serial_dispatch_while_late_distinct_out
         .expect("MultiTurn SessionIdle must still allow independent READY item_wt");
     assert_eq!(picked_wt.item_id, item_wt.item_id);
 }
+
+#[tokio::test]
+async fn next_auto_dispatchable_item_skips_failed_dependents_but_allows_independent_ready_items() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("WS-FAIL-IND".into()),
+                name: "Failed Sibling Independent Dispatch WS".into(),
+                owner_group: "dev".into(),
+                common_goal: "Independent queued items auto-dispatch past unrelated Failed items"
+                    .into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 500,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: None,
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let task = repo
+        .create_work_task(
+            &ws.workspace_id,
+            CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: Some(1),
+                name: "Mixed items".into(),
+                goal_description: "test failure isolation".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+
+    let item_failed = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "Failed Item".into(),
+                exec_type: "PTY".into(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: None,
+                exec_command: "false".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: false,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("n-fail-ind".into()),
+        name: "Fail Test Node".into(),
+        endpoint: "http://127.0.0.1:9298".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec!["acp:agy".into()],
+        max_slots: 8,
+        disk_total_mb: 50000,
+        disk_used_mb: 1000,
+        host_info: Some(HostInfo {
+            os_family: "linux".into(),
+            ..Default::default()
+        }),
+    })
+    .await
+    .unwrap();
+    let ord = repo
+        .create_migration_order(
+            &ws.workspace_id,
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("n-fail-ind".into()),
+                mode: MigrationMode::ColdTakeover,
+                operator: "test".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws, _) = repo
+        .atomic_handover_epoch(
+            &ws.workspace_id,
+            &ord.order_id,
+            Some("n-fail-ind"),
+            WorkspaceStatus::Active,
+        )
+        .await
+        .unwrap();
+    repo.report_workspace_status(
+        &ws.workspace_id,
+        ReportWorkspaceStatusRequest {
+            epoch: ws.current_epoch,
+            instance_token: ws.instance_token.clone().unwrap(),
+            status: Some(WorkspaceStatus::Active),
+            active_task_id: Some(task.task_id.clone()),
+            active_item_id: Some(item_failed.item_id.clone()),
+            item_status: Some(TaskItemStatus::Failed),
+            item_progress_pct: Some(0),
+            pending_interaction: None,
+            clear_pending_interaction: false,
+            last_error: Some("exit 1".into()),
+            disk_quota_exceeded: false,
+            runtime_seq: 1,
+            pre_checkpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let _item_dep = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(2),
+                depends_on: vec![item_failed.item_id.clone()],
+                name: "Dependent Item".into(),
+                exec_type: "PTY".into(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: None,
+                exec_command: "echo dep".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: false,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    let _item_manual = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(3),
+                depends_on: vec![],
+                name: "Manual Only Item".into(),
+                exec_type: "PTY".into(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: Some(json!({"auto_dispatch": false})),
+                exec_command: "echo manual".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: false,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    let item_independent = repo
+        .create_task_item(
+            &ws.workspace_id,
+            &task.task_id,
+            CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(4),
+                depends_on: vec![],
+                name: "Independent Ready Item".into(),
+                exec_type: "PTY".into(),
+                driver_mode: ExecutionDriverMode::PtyConsole,
+                driver_config: None,
+                exec_command: "echo ind".into(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: false,
+                cross_platform: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    let (_, picked) = repo
+        .next_auto_dispatchable_item(&ws.workspace_id)
+        .await
+        .unwrap()
+        .expect(
+            "independent ready item must remain auto-dispatchable despite unrelated Failed item",
+        );
+    assert_eq!(picked.item_id, item_independent.item_id);
+}

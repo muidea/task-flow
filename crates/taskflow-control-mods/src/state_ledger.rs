@@ -878,6 +878,7 @@ impl SerialHandler for StateLedgerHandler {
                                 WorkspaceStatus::Active
                                     | WorkspaceStatus::AwaitingInput
                                     | WorkspaceStatus::Idle
+                                    | WorkspaceStatus::Blocked
                             ) {
                                 let busy_now = ws.status == WorkspaceStatus::AwaitingInput
                                     || lease
@@ -944,8 +945,12 @@ impl SerialHandler for StateLedgerHandler {
                                 );
                             }
                         } else if msg.req.action == TaskItemAction::Skip {
-                            if matches!(ws.status, WorkspaceStatus::Active | WorkspaceStatus::Idle)
-                            {
+                            if matches!(
+                                ws.status,
+                                WorkspaceStatus::Active
+                                    | WorkspaceStatus::Idle
+                                    | WorkspaceStatus::Blocked
+                            ) {
                                 let repo_handle = self.repo_handle.clone();
                                 let git_handle = self.git_handle.clone();
                                 let dispatch_locks = self.dispatch_locks.clone();
@@ -1023,13 +1028,13 @@ impl SerialHandler for StateLedgerHandler {
                     let cluster_token = self.config.cluster_token.clone();
                     let advertise_url = self.config.control_advertise_url.clone();
                     let ws_id = msg.workspace_id.clone();
-                    let only_preferred = !item_done;
+                    let only_preferred = false;
                     let req_item_status = msg.req.item_status;
                     let req_trigger_item_id = msg.req.trigger_item_id.clone();
                     let req_structured_outcome = msg.req.structured_outcome.clone();
                     let req_item_error = msg.req.item_error.clone();
                     let _ = self.tasks.spawn(move |_cancel| async move {
-                        if item_done || deferred_pref.is_some() {
+                        if item_done || item_session_idle || deferred_pref.is_some() {
                             const CONFLICT_BACKOFF_MS: [u64; 2] = [150, 400];
                             let mut attempt = 0usize;
                             let res = loop {
@@ -1045,8 +1050,11 @@ impl SerialHandler for StateLedgerHandler {
                                     only_preferred,
                                 )
                                 .await;
-                                if item_done
-                                    && matches!(attempt_res, Err(TaskFlowError::Conflict(_)))
+                                if (item_done || item_session_idle)
+                                    && matches!(
+                                        attempt_res,
+                                        Ok(DispatchAttempt::Busy) | Err(TaskFlowError::Conflict(_))
+                                    )
                                     && let Some(&backoff_ms) = CONFLICT_BACKOFF_MS.get(attempt)
                                 {
                                     attempt += 1;
@@ -1502,7 +1510,10 @@ pub(crate) async fn dispatch_next_runnable_item_inner(
     let Ok(ws) = lease.get_workspace(workspace_id).await else {
         return Ok(DispatchAttempt::IdleOrSkipped);
     };
-    if !matches!(ws.status, WorkspaceStatus::Active | WorkspaceStatus::Idle) {
+    if !matches!(
+        ws.status,
+        WorkspaceStatus::Active | WorkspaceStatus::Idle | WorkspaceStatus::Blocked
+    ) {
         return Ok(DispatchAttempt::IdleOrSkipped);
     }
     let Some(ref node_id) = ws.assigned_node_id else {

@@ -3094,6 +3094,7 @@ export function initDraftsModule(ctx) {
             <input id="ts-model" value="${esc(cfg.llm_model_override || '')}" placeholder="模型覆盖（可选）" class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
             <input id="ts-timeout" type="number" min="5" max="180" value="${cfg.llm_timeout_secs || 25}" class="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white" />
           </div>
+          <p class="text-[11px] text-slate-500">推理模型建议在对应 ENDPOINT 的附加元信息中按需配置 <code>max_tokens=4096</code>（或 <code>8192</code>）与 <code>reasoning_effort=low</code>（支持 <code>none</code> / <code>off</code>）。</p>
         </div>
         <div class="p-3 rounded-xl border border-slate-200 space-y-2">
           <div class="font-bold text-slate-800">ACP_AGENT 只读沙箱参数</div>

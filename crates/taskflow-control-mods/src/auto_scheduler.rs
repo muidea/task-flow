@@ -214,27 +214,29 @@ impl Module for AutoSchedulerModule {
                             );
                         }
                     }
-                    // Also recover IDLE hosted workspaces that still hold missed runnable items
-                    // (e.g. after transient node outage, PENDING_SYNC, or Control restart losing
-                    // in-memory deferred dispatches).
-                    if let Ok(idle_list) = lease
-                        .list_workspaces(&WorkspaceListQuery {
-                            status: Some("IDLE".to_string()),
-                            ..Default::default()
-                        })
-                        .await
-                    {
-                        for ws in idle_list {
-                            if ws.assigned_node_id.is_some() {
-                                let _ = hub.publish(
-                                    WORKSPACE_SCHEDULABLE,
-                                    Destination::Broadcast,
-                                    WorkspaceSchedulableEvent {
-                                        workspace_id: ws.workspace_id,
-                                    },
-                                    MessageOptions::default(),
-                                    PublishPolicy::DropNewest,
-                                );
+                    // Also recover IDLE or stalled ACTIVE hosted workspaces that hold missed
+                    // runnable items with 0 active serial-blocking items (e.g. after transient
+                    // node outage, PENDING_SYNC, Conflict/Busy retry exhaustion, or Control restart).
+                    for recovery_status in ["IDLE", "ACTIVE"] {
+                        if let Ok(ws_list) = lease
+                            .list_workspaces(&WorkspaceListQuery {
+                                status: Some(recovery_status.to_string()),
+                                ..Default::default()
+                            })
+                            .await
+                        {
+                            for ws in ws_list {
+                                if ws.assigned_node_id.is_some() {
+                                    let _ = hub.publish(
+                                        WORKSPACE_SCHEDULABLE,
+                                        Destination::Broadcast,
+                                        WorkspaceSchedulableEvent {
+                                            workspace_id: ws.workspace_id,
+                                        },
+                                        MessageOptions::default(),
+                                        PublishPolicy::DropNewest,
+                                    );
+                                }
                             }
                         }
                     }
@@ -328,7 +330,7 @@ impl SerialHandler for AutoSchedulerHandler {
                     return Ok(Arc::new(()));
                 }
 
-                if ws.status == WorkspaceStatus::Idle {
+                if matches!(ws.status, WorkspaceStatus::Idle | WorkspaceStatus::Active) {
                     if self.idle_dispatch_cooldowns.contains_key(&ws.workspace_id) {
                         return Ok(Arc::new(()));
                     }
@@ -363,9 +365,10 @@ impl SerialHandler for AutoSchedulerHandler {
                     );
                     tracing::info!(
                         workspace_id = %ws.workspace_id,
+                        status = ?ws.status,
                         node_id = %node_id,
                         item_id = %next_item.item_id,
-                        "auto-scheduler recovering missed runnable item on IDLE workspace"
+                        "auto-scheduler recovering missed runnable item on hosted workspace"
                     );
                     let _ = ctx.event_hub.command(
                         CONTROL_WORKSPACES_DISPATCH_NEXT,

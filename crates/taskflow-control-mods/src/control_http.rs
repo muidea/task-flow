@@ -5220,11 +5220,12 @@ pub(crate) async fn prepare_workspace_turn_preflight(
             TaskFlowError::Conflict(format!("workspace {ws_id} is currently migrating")).into(),
         );
     }
-    if let Some(active_item) = lease
-        .list_workspace_items(ws_id)
-        .await?
-        .into_iter()
-        .find(|it| it.is_blocking_serial_dispatch())
+    if initial_ws.status != WorkspaceStatus::Paused
+        && let Some(active_item) = lease
+            .list_workspace_items(ws_id)
+            .await?
+            .into_iter()
+            .find(|it| it.is_blocking_serial_dispatch())
     {
         return Err(TaskFlowError::Conflict(format!(
             "workspace {ws_id} already has active item {} in {:?}",
