@@ -3960,6 +3960,9 @@ async fn post_push_workspace_data_repo(
             ws.data_disk_used_mb,
         )
         .await;
+    let _ = lease
+        .update_workspace_harvest_audit(&ws.workspace_id, None)
+        .await;
 
     Ok(Json(parsed))
 }
@@ -4032,6 +4035,9 @@ async fn post_refresh_workspace_data_repo(
             parsed.dirty_count,
             ws.data_disk_used_mb,
         )
+        .await;
+    let _ = lease
+        .update_workspace_harvest_audit(&ws.workspace_id, None)
         .await;
 
     Ok(Json(parsed))
@@ -4181,7 +4187,7 @@ async fn post_sync_workspace_delivery_state(
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    let _ws = lease.get_workspace(&ws_id).await?;
+    let ws = lease.get_workspace(&ws_id).await?;
 
     let target_ids: Vec<String> = match req.draft_ids {
         Some(ids) => {
@@ -4216,13 +4222,28 @@ async fn post_sync_workspace_delivery_state(
             }
             matched_ids
         }
-        None => lease
-            .list_workspace_drafts_for_delivery_sync(&ws_id, None)
-            .await?
-            .into_iter()
-            .filter(|d| d.status == taskflow_proto::DraftStatus::Dispatched)
-            .map(|d| d.draft_id)
-            .collect(),
+        None => {
+            let items = lease.list_workspace_items(&ws_id).await.unwrap_or_default();
+            let tasks = lease.list_work_tasks(&ws_id).await.unwrap_or_default();
+            let eff_head = ws
+                .process_data_store
+                .as_ref()
+                .is_some_and(|p| p.enabled)
+                .then_some(ws.data_repo_head_sha.as_deref())
+                .flatten();
+            let dirty = ws.data_repo_dirty_count > 0;
+            lease
+                .list_workspace_drafts_for_delivery_sync(&ws_id, None)
+                .await?
+                .into_iter()
+                .filter(|d| {
+                    d.status == taskflow_proto::DraftStatus::Dispatched
+                        && is_dispatched_draft_awaiting_review(d, &items, &tasks)
+                        && draft_has_unsynced_data_delivery(d, eff_head, dirty)
+                })
+                .map(|d| d.draft_id)
+                .collect()
+        }
     };
 
     if target_ids.is_empty() {
@@ -4290,22 +4311,74 @@ fn is_dispatched_draft_awaiting_review(
     items: &[taskflow_proto::TaskItem],
     tasks: &[taskflow_proto::WorkTask],
 ) -> bool {
-    if let Some(ref iid) = d.dispatched_item_id {
-        return items
-            .iter()
-            .find(|it| &it.item_id == iid)
-            .is_some_and(|it| {
-                matches!(
-                    it.status,
-                    TaskItemStatus::Completed | TaskItemStatus::SessionIdle
-                )
-            });
+    let task_id = d
+        .dispatched_task_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(tid) = task_id
+        && !tasks.iter().any(|t| t.task_id == tid)
+    {
+        return false;
     }
-    if let Some(ref tid) = d.dispatched_task_id {
+    if let Some(iid) = d
+        .dispatched_item_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return items.iter().find(|it| it.item_id == iid).is_some_and(|it| {
+            it.status == TaskItemStatus::Completed
+                || (it.driver_mode == taskflow_proto::ExecutionDriverMode::AcpAgent
+                    && it.status == TaskItemStatus::SessionIdle
+                    && (it.is_multiturn_acp() || it.structured_outcome.is_some()))
+        });
+    }
+    if let Some(tid) = task_id {
         return tasks
             .iter()
-            .find(|t| &t.task_id == tid)
+            .find(|t| t.task_id == tid)
             .is_some_and(|t| t.status == taskflow_proto::TaskStatus::Completed);
+    }
+    false
+}
+
+fn is_dispatched_draft_attention(
+    d: &taskflow_proto::DraftEntry,
+    items: &[taskflow_proto::TaskItem],
+    tasks: &[taskflow_proto::WorkTask],
+) -> bool {
+    let task_id = d
+        .dispatched_task_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(tid) = task_id
+        && !tasks.iter().any(|t| t.task_id == tid)
+    {
+        return true;
+    }
+    if let Some(iid) = d
+        .dispatched_item_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return match items.iter().find(|it| it.item_id == iid) {
+            None => true,
+            Some(it) => matches!(
+                it.status,
+                TaskItemStatus::Failed | TaskItemStatus::AwaitingInput
+            ),
+        };
+    }
+    if let Some(tid) = task_id {
+        return tasks.iter().find(|t| t.task_id == tid).is_some_and(|t| {
+            matches!(
+                t.status,
+                taskflow_proto::TaskStatus::Failed | taskflow_proto::TaskStatus::AwaitingInput
+            )
+        });
     }
     false
 }
@@ -4315,7 +4388,17 @@ fn draft_has_unsynced_data_delivery(
     effective_data_head: Option<&str>,
     live_data_dirty: bool,
 ) -> bool {
-    if d.delivered_commit_sha.is_some() || d.delivered_release_tag.is_some() {
+    let has_commit = d
+        .delivered_commit_sha
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let has_tag = d
+        .delivered_release_tag
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if has_commit || has_tag {
         return false;
     }
     let Some(cur_head) = effective_data_head.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -4330,9 +4413,180 @@ fn draft_has_unsynced_data_delivery(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return base_sha != cur_head;
+        return !base_sha.eq_ignore_ascii_case(cur_head);
     }
     true
+}
+
+fn evaluate_outcome_integrity_check(
+    items: &[taskflow_proto::TaskItem],
+    level: &mut HarvestAuditLevel,
+) -> HarvestAuditCheckItem {
+    let mut latest_by_task: std::collections::HashMap<&str, &taskflow_proto::TaskItem> =
+        std::collections::HashMap::new();
+    for it in items {
+        if it.turn_harvest.is_none()
+            && crate::subsession_lifecycle::is_session_lifecycle_close_outcome(
+                it.structured_outcome.as_ref(),
+            )
+        {
+            continue;
+        }
+        let eligible_done_or_idle = it.status == TaskItemStatus::Completed
+            || (it.driver_mode == taskflow_proto::ExecutionDriverMode::AcpAgent
+                && it.status == TaskItemStatus::SessionIdle
+                && it.is_multiturn_acp());
+        if eligible_done_or_idle {
+            latest_by_task
+                .entry(it.task_id.as_str())
+                .and_modify(|cur| {
+                    if (it.updated_at.as_str(), it.step_index, it.item_id.as_str())
+                        > (
+                            cur.updated_at.as_str(),
+                            cur.step_index,
+                            cur.item_id.as_str(),
+                        )
+                    {
+                        *cur = it;
+                    }
+                })
+                .or_insert(it);
+        }
+    }
+    let superseded_task_ids: std::collections::HashSet<&str> = latest_by_task
+        .iter()
+        .filter_map(|(&tid, it)| {
+            let th = it.turn_harvest.as_ref()?;
+            let ga = th
+                .goal_alignment
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase();
+            let has_open = th.open_items.iter().any(|s| !s.trim().is_empty());
+            if !matches!(ga.as_str(), "PARTIAL" | "BLOCKED") && !has_open {
+                Some(tid)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut completed_with_gaps = Vec::new();
+    let mut completed_missing_outcome = Vec::new();
+    let mut completed_missing_harvest = Vec::new();
+    let mut has_blocked = false;
+    let mut recent_done_or_idle: Vec<_> = items
+        .iter()
+        .filter(|it| {
+            if it.turn_harvest.is_none()
+                && crate::subsession_lifecycle::is_session_lifecycle_close_outcome(
+                    it.structured_outcome.as_ref(),
+                )
+            {
+                return false;
+            }
+            (it.driver_mode == taskflow_proto::ExecutionDriverMode::AcpAgent
+                || it.turn_harvest.is_some())
+                && (it.status == TaskItemStatus::Completed
+                    || (it.driver_mode == taskflow_proto::ExecutionDriverMode::AcpAgent
+                        && it.status == TaskItemStatus::SessionIdle
+                        && it.is_multiturn_acp()))
+        })
+        .collect();
+    recent_done_or_idle.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| b.step_index.cmp(&a.step_index))
+            .then_with(|| b.item_id.cmp(&a.item_id))
+    });
+    for it in recent_done_or_idle.into_iter().take(10) {
+        let is_superseded = superseded_task_ids.contains(it.task_id.as_str())
+            && latest_by_task
+                .get(it.task_id.as_str())
+                .is_some_and(|latest| {
+                    (
+                        latest.updated_at.as_str(),
+                        latest.step_index,
+                        latest.item_id.as_str(),
+                    ) > (it.updated_at.as_str(), it.step_index, it.item_id.as_str())
+                });
+        if let Some(ref th) = it.turn_harvest {
+            let ga = th
+                .goal_alignment
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase();
+            let open_count = th
+                .open_items
+                .iter()
+                .filter(|s| !s.trim().is_empty())
+                .count();
+            if !is_superseded && ga == "BLOCKED" {
+                has_blocked = true;
+            }
+            if !is_superseded && (ga == "PARTIAL" || ga == "BLOCKED" || open_count > 0) {
+                completed_with_gaps.push(format!(
+                    "{} (goal_alignment={}, open_items={open_count})",
+                    it.item_id,
+                    if ga.is_empty() { "UNSET" } else { ga.as_str() },
+                ));
+            }
+        } else if !is_superseded && it.driver_mode == taskflow_proto::ExecutionDriverMode::AcpAgent
+        {
+            if it.structured_outcome.is_none() {
+                completed_missing_outcome.push(it.item_id.clone());
+            } else {
+                completed_missing_harvest.push(it.item_id.clone());
+            }
+        }
+    }
+    if !completed_with_gaps.is_empty() || !completed_missing_outcome.is_empty() {
+        escalate_audit_level(
+            level,
+            if has_blocked || !completed_missing_outcome.is_empty() {
+                HarvestAuditLevel::Drift
+            } else {
+                HarvestAuditLevel::Attention
+            },
+        );
+        let mut details = Vec::new();
+        for iid in &completed_missing_outcome {
+            details.push(format!("{iid} (missing structured_outcome)"));
+        }
+        details.extend(completed_with_gaps.clone());
+        HarvestAuditCheckItem {
+            key: "outcome_integrity".into(),
+            title: "轮次收割完整性".into(),
+            status: "WARN".into(),
+            summary: format!(
+                "发现 {} 个执行项缺少 outcome 或存在 PARTIAL/BLOCKED/未闭环条目",
+                completed_with_gaps.len() + completed_missing_outcome.len()
+            ),
+            details,
+        }
+    } else if !completed_missing_harvest.is_empty() {
+        // Legacy pre-v2.5 items that still have structured_outcome and zero open gaps report INFO
+        // for transparency without inflating the workspace badge into `待收口` (Attention).
+        HarvestAuditCheckItem {
+            key: "outcome_integrity".into(),
+            title: "轮次收割完整性".into(),
+            status: "INFO".into(),
+            summary: format!(
+                "{} 个历史 ACP 执行项缺少结构化 TurnHarvest 记录（均有 outcome 留痕）",
+                completed_missing_harvest.len()
+            ),
+            details: completed_missing_harvest,
+        }
+    } else {
+        HarvestAuditCheckItem {
+            key: "outcome_integrity".into(),
+            title: "轮次收割完整性".into(),
+            status: "OK".into(),
+            summary: "近期已完成或挂起 ACP 执行项均已结构化收割且无未闭环条目".into(),
+            details: Vec::new(),
+        }
+    }
 }
 
 async fn get_workspace_harvest_audit(
@@ -4382,153 +4636,11 @@ async fn get_workspace_harvest_audit(
     let mut any_live_probe_failed = false;
 
     // 1. outcome_integrity
-    let mut latest_completed_by_task: std::collections::HashMap<&str, &taskflow_proto::TaskItem> =
-        std::collections::HashMap::new();
-    for it in &items {
-        if it.status == TaskItemStatus::Completed {
-            latest_completed_by_task
-                .entry(it.task_id.as_str())
-                .and_modify(|cur| {
-                    if (it.updated_at.as_str(), it.step_index, it.item_id.as_str())
-                        > (
-                            cur.updated_at.as_str(),
-                            cur.step_index,
-                            cur.item_id.as_str(),
-                        )
-                    {
-                        *cur = it;
-                    }
-                })
-                .or_insert(it);
-        }
-    }
-    let superseded_task_ids: std::collections::HashSet<&str> = latest_completed_by_task
-        .iter()
-        .filter_map(|(&tid, it)| {
-            let th = it.turn_harvest.as_ref()?;
-            let ga = th
-                .goal_alignment
-                .as_deref()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_uppercase();
-            let has_open = th.open_items.iter().any(|s| !s.trim().is_empty());
-            if !matches!(ga.as_str(), "PARTIAL" | "BLOCKED") && !has_open {
-                Some(tid)
-            } else {
-                None
-            }
-        })
-        .collect();
-    let mut completed_with_gaps = Vec::new();
-    let mut completed_missing_outcome = Vec::new();
-    let mut completed_missing_harvest = Vec::new();
-    let mut has_blocked = false;
-    let mut recent_done_or_idle: Vec<_> = items
-        .iter()
-        .filter(|it| {
-            if it.turn_harvest.is_none()
-                && crate::subsession_lifecycle::is_session_lifecycle_close_outcome(
-                    it.structured_outcome.as_ref(),
-                )
-            {
-                return false;
-            }
-            it.status == TaskItemStatus::Completed
-                || (it.driver_mode == taskflow_proto::ExecutionDriverMode::AcpAgent
-                    && it.status == TaskItemStatus::SessionIdle)
-        })
-        .collect();
-    recent_done_or_idle.sort_by(|a, b| {
-        b.updated_at
-            .cmp(&a.updated_at)
-            .then_with(|| b.step_index.cmp(&a.step_index))
-            .then_with(|| b.item_id.cmp(&a.item_id))
-    });
-    for it in recent_done_or_idle.into_iter().take(10) {
-        let is_superseded = superseded_task_ids.contains(it.task_id.as_str())
-            && latest_completed_by_task
-                .get(it.task_id.as_str())
-                .is_some_and(|latest| latest.item_id != it.item_id);
-        if let Some(ref th) = it.turn_harvest {
-            let ga = th
-                .goal_alignment
-                .as_deref()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_uppercase();
-            let open_count = th
-                .open_items
-                .iter()
-                .filter(|s| !s.trim().is_empty())
-                .count();
-            if !is_superseded && ga == "BLOCKED" {
-                has_blocked = true;
-            }
-            if !is_superseded && (ga == "PARTIAL" || ga == "BLOCKED" || open_count > 0) {
-                completed_with_gaps.push(format!(
-                    "{} (goal_alignment={}, open_items={open_count})",
-                    it.item_id,
-                    if ga.is_empty() { "UNSET" } else { ga.as_str() },
-                ));
-            }
-        } else if it.driver_mode == taskflow_proto::ExecutionDriverMode::AcpAgent {
-            if it.structured_outcome.is_none() {
-                completed_missing_outcome.push(it.item_id.clone());
-            } else {
-                completed_missing_harvest.push(it.item_id.clone());
-            }
-        }
-    }
-    if !completed_with_gaps.is_empty() || !completed_missing_outcome.is_empty() {
-        escalate_audit_level(
-            &mut level,
-            if has_blocked || !completed_missing_outcome.is_empty() {
-                HarvestAuditLevel::Drift
-            } else {
-                HarvestAuditLevel::Attention
-            },
-        );
-        let mut details = Vec::new();
-        for iid in &completed_missing_outcome {
-            details.push(format!("{iid} (missing structured_outcome)"));
-        }
-        details.extend(completed_with_gaps.clone());
-        checks.push(HarvestAuditCheckItem {
-            key: "outcome_integrity".into(),
-            title: "轮次收割完整性".into(),
-            status: "WARN".into(),
-            summary: format!(
-                "发现 {} 个执行项缺少 outcome 或存在 PARTIAL/BLOCKED/未闭环条目",
-                completed_with_gaps.len() + completed_missing_outcome.len()
-            ),
-            details,
-        });
-    } else if !completed_missing_harvest.is_empty() {
-        escalate_audit_level(&mut level, HarvestAuditLevel::Attention);
-        checks.push(HarvestAuditCheckItem {
-            key: "outcome_integrity".into(),
-            title: "轮次收割完整性".into(),
-            status: "INFO".into(),
-            summary: format!(
-                "{} 个 ACP 执行项缺少结构化 TurnHarvest 记录",
-                completed_missing_harvest.len()
-            ),
-            details: completed_missing_harvest,
-        });
-    } else {
-        checks.push(HarvestAuditCheckItem {
-            key: "outcome_integrity".into(),
-            title: "轮次收割完整性".into(),
-            status: "OK".into(),
-            summary: "近期已完成或挂起 ACP 执行项均已结构化收割且无未闭环条目".into(),
-            details: Vec::new(),
-        });
-    }
+    checks.push(evaluate_outcome_integrity_check(&items, &mut level));
 
     // 3. data_repo_anchor_parity (live probed first so draft_action_sync knows live HEAD & dirty state)
     let mut live_data_head_sha: Option<String> = None;
-    let mut live_data_dirty = false;
+    let mut live_data_dirty = ws.data_repo_dirty_count > 0;
     let data_repo_check = if ws.process_data_store.as_ref().is_none_or(|p| !p.enabled) {
         HarvestAuditCheckItem {
             key: "data_repo_anchor_parity".into(),
@@ -4702,6 +4814,7 @@ async fn get_workspace_harvest_audit(
     let mut reclaim_failed = Vec::new();
     let mut reclaim_pending = Vec::new();
     let mut gaps_found = Vec::new();
+    let mut attention_dispatched = Vec::new();
     let mut awaiting_delivery_sync = Vec::new();
     let mut pending_md_flush = Vec::new();
 
@@ -4724,6 +4837,9 @@ async fn get_workspace_harvest_audit(
             }
             _ => {}
         }
+        if is_dispatched_draft_attention(d, &items, &tasks) {
+            attention_dispatched.push(d.draft_id.clone());
+        }
         if d.last_review_status.as_deref() == Some("GAPS_FOUND") {
             gaps_found.push(d.draft_id.clone());
         } else if is_dispatched_draft_awaiting_review(d, &items, &tasks)
@@ -4733,7 +4849,7 @@ async fn get_workspace_harvest_audit(
         }
     }
 
-    if !reclaim_failed.is_empty() || !gaps_found.is_empty() {
+    if !reclaim_failed.is_empty() || !gaps_found.is_empty() || !attention_dispatched.is_empty() {
         escalate_audit_level(
             &mut level,
             if !reclaim_failed.is_empty() {
@@ -4745,6 +4861,12 @@ async fn get_workspace_harvest_audit(
         let mut details = Vec::new();
         if !reclaim_failed.is_empty() {
             details.push(format!("回收失败: {}", reclaim_failed.join(", ")));
+        }
+        if !attention_dispatched.is_empty() {
+            details.push(format!(
+                "执行异常/待审批/目标已删: {}",
+                attention_dispatched.join(", ")
+            ));
         }
         if !gaps_found.is_empty() {
             details.push(format!("审查发现遗漏: {}", gaps_found.join(", ")));
@@ -4766,6 +4888,7 @@ async fn get_workspace_harvest_audit(
         }
         let unique_warn_count: std::collections::HashSet<&str> = reclaim_failed
             .iter()
+            .chain(attention_dispatched.iter())
             .chain(gaps_found.iter())
             .chain(reclaim_pending.iter())
             .chain(awaiting_delivery_sync.iter())
@@ -4806,14 +4929,19 @@ async fn get_workspace_harvest_audit(
             .chain(pending_md_flush.iter())
             .map(String::as_str)
             .collect();
+        let summary = if reclaim_pending.is_empty() && awaiting_delivery_sync.is_empty() {
+            format!("{} 个草案待回写 DRAFT.md", unique_info_count.len())
+        } else {
+            format!(
+                "{} 个草案等待收口、绑定交付状态或回写 DRAFT.md（保持 DISPATCHED 供人工终验）",
+                unique_info_count.len()
+            )
+        };
         checks.push(HarvestAuditCheckItem {
             key: "draft_action_sync".into(),
             title: "草案与交付状态同步".into(),
             status: "INFO".into(),
-            summary: format!(
-                "{} 个草案等待收口、绑定交付状态或回写 DRAFT.md（保持 DISPATCHED 供人工终验）",
-                unique_info_count.len()
-            ),
+            summary,
             details,
         });
     } else {
@@ -8333,10 +8461,17 @@ mod tests {
             mk_item("ITM-PND", "TSK-1", TaskItemStatus::Pending),
             mk_item("ITM-FAIL", "TSK-1", TaskItemStatus::Failed),
             mk_item("ITM-DONE", "TSK-2", TaskItemStatus::Completed),
-            mk_item("ITM-IDLE", "TSK-3", TaskItemStatus::SessionIdle),
+            {
+                let mut idle = mk_item("ITM-IDLE", "TSK-3", TaskItemStatus::SessionIdle);
+                idle.driver_config = Some(serde_json::json!({"session_mode": "MULTI_TURN"}));
+                idle
+            },
+            mk_item("ITM-PRE", "TSK-2", TaskItemStatus::SessionIdle),
         ];
         let tasks = vec![
             mk_task("TSK-1", TaskStatus::InProgress),
+            mk_task("TSK-2", TaskStatus::Completed),
+            mk_task("TSK-3", TaskStatus::InProgress),
             mk_task("TSK-4", TaskStatus::Completed),
         ];
 
@@ -8360,6 +8495,31 @@ mod tests {
             &items,
             &tasks
         ));
+        // Deleted task with still-present item -> false (TARGET_DELETED)
+        assert!(!super::is_dispatched_draft_awaiting_review(
+            &mk_draft(
+                "D4B",
+                Some("ITM-DONE"),
+                Some("TSK-DELETED"),
+                None,
+                None,
+                None
+            ),
+            &items,
+            &tasks
+        ));
+        // SingleTurn pre_checkpoint SessionIdle without outcome -> false
+        assert!(!super::is_dispatched_draft_awaiting_review(
+            &mk_draft("D4C", Some("ITM-PRE"), Some("TSK-2"), None, None, None),
+            &items,
+            &tasks
+        ));
+        // Empty-string item_id falls back to task_id
+        assert!(super::is_dispatched_draft_awaiting_review(
+            &mk_draft("D4D", Some(""), Some("TSK-4"), None, None, None),
+            &items,
+            &tasks
+        ));
         assert!(super::is_dispatched_draft_awaiting_review(
             &mk_draft("D5", Some("ITM-DONE"), Some("TSK-2"), None, None, None),
             &items,
@@ -8376,10 +8536,52 @@ mod tests {
             &tasks
         ));
 
-        // Same base SHA & clean data repo -> read-only / zero-delta draft does NOT require Commit/Tag sync
+        // Attention detection for FAILED / TARGET_DELETED
+        assert!(super::is_dispatched_draft_attention(
+            &mk_draft("A1", Some("ITM-FAIL"), Some("TSK-1"), None, None, None),
+            &items,
+            &tasks
+        ));
+        assert!(super::is_dispatched_draft_attention(
+            &mk_draft("A2", Some("ITM-MISSING"), Some("TSK-4"), None, None, None),
+            &items,
+            &tasks
+        ));
+        assert!(super::is_dispatched_draft_attention(
+            &mk_draft(
+                "A3",
+                Some("ITM-DONE"),
+                Some("TSK-DELETED"),
+                None,
+                None,
+                None
+            ),
+            &items,
+            &tasks
+        ));
+        assert!(!super::is_dispatched_draft_attention(
+            &mk_draft("A4", Some("ITM-DONE"), Some("TSK-2"), None, None, None),
+            &items,
+            &tasks
+        ));
+
+        // Same base SHA (including uppercase vs lowercase) & clean data repo -> false
         assert!(!super::draft_has_unsynced_data_delivery(
             &mk_draft("R1", Some("ITM-DONE"), None, Some("abc1234"), None, None),
-            Some("abc1234"),
+            Some("ABC1234"),
+            false
+        ));
+        // Blank delivered_commit_sha does NOT suppress unsynced check
+        assert!(super::draft_has_unsynced_data_delivery(
+            &mk_draft(
+                "R1B",
+                Some("ITM-DONE"),
+                None,
+                Some("abc1234"),
+                Some("   "),
+                None
+            ),
+            Some("def5678"),
             false
         ));
         // Same base SHA but dirty working tree -> needs Commit/Tag attention
@@ -8423,5 +8625,58 @@ mod tests {
             None,
             true
         ));
+
+        // outcome_integrity recency supersession & legacy missing-harvest non-escalation:
+        use taskflow_proto::{HarvestAuditLevel, TurnHarvestRecord};
+        // Case A: older PASS Completed must NOT supersede newer BLOCKED SessionIdle in same task!
+        let mut old_pass = mk_item("ITM-OLD", "TSK-CHAT", TaskItemStatus::Completed);
+        old_pass.updated_at = "2026-12-12T01:00:00Z".into();
+        old_pass.structured_outcome = Some(serde_json::json!({"ok": true}));
+        old_pass.turn_harvest = Some(TurnHarvestRecord {
+            scope: Some("TSK-CHAT".into()),
+            goal_alignment: Some("PASS".into()),
+            ..Default::default()
+        });
+        let mut new_blocked = mk_item("ITM-NEW", "TSK-CHAT", TaskItemStatus::SessionIdle);
+        new_blocked.driver_config = Some(serde_json::json!({"session_mode": "MULTI_TURN"}));
+        new_blocked.updated_at = "2026-12-12T02:00:00Z".into();
+        new_blocked.structured_outcome = Some(serde_json::json!({"ok": true}));
+        new_blocked.turn_harvest = Some(TurnHarvestRecord {
+            scope: Some("TSK-CHAT".into()),
+            goal_alignment: Some("BLOCKED".into()),
+            open_items: vec!["blocker".into()],
+            ..Default::default()
+        });
+        let mut lvl_a = HarvestAuditLevel::Healthy;
+        let chk_a =
+            super::evaluate_outcome_integrity_check(&[old_pass.clone(), new_blocked], &mut lvl_a);
+        assert_eq!(lvl_a, HarvestAuditLevel::Drift);
+        assert_eq!(chk_a.status, "WARN");
+        assert!(chk_a.details.iter().any(|d| d.contains("ITM-NEW")));
+
+        // Case B: newer clean PASS SessionIdle supersedes older BLOCKED item & older missing-harvest item
+        let mut old_missing = mk_item("ITM-LEG", "TSK-CHAT", TaskItemStatus::Completed);
+        old_missing.updated_at = "2026-12-11T00:00:00Z".into();
+        old_missing.structured_outcome = Some(serde_json::json!({"response_preview": "legacy"}));
+        let mut newer_pass = mk_item("ITM-CUR", "TSK-CHAT", TaskItemStatus::SessionIdle);
+        newer_pass.driver_config = Some(serde_json::json!({"session_mode": "MULTI_TURN"}));
+        newer_pass.updated_at = "2026-12-12T03:00:00Z".into();
+        newer_pass.structured_outcome = Some(serde_json::json!({"ok": true}));
+        newer_pass.turn_harvest = Some(TurnHarvestRecord {
+            scope: Some("TSK-CHAT".into()),
+            goal_alignment: Some("PASS".into()),
+            ..Default::default()
+        });
+        let mut lvl_b = HarvestAuditLevel::Healthy;
+        let chk_b =
+            super::evaluate_outcome_integrity_check(&[old_missing.clone(), newer_pass], &mut lvl_b);
+        assert_eq!(lvl_b, HarvestAuditLevel::Healthy);
+        assert_eq!(chk_b.status, "OK");
+
+        // Case C: legacy missing TurnHarvest (with structured_outcome) emits INFO without escalating level
+        let mut lvl_c = HarvestAuditLevel::Healthy;
+        let chk_c = super::evaluate_outcome_integrity_check(&[old_missing], &mut lvl_c);
+        assert_eq!(lvl_c, HarvestAuditLevel::Healthy);
+        assert_eq!(chk_c.status, "INFO");
     }
 }

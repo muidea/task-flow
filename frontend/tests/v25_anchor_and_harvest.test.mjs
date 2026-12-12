@@ -268,7 +268,7 @@ function createV25ConsoleHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__appHooks = { state, api, draftsMod, openModal, closeModal, loadWorkspaceHarvestAudit, openHarvestAuditModal, splitAcpUserPrompt, summarizeInjectedContextTags, splitAcpAssistantHarvest, renderAcpTurnHarvestDetails, renderAcpTurnCard, renderConsoleOutput, switchConsoleSession, openLiveConsole, ingestSessionUpdate, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal, openPatchWorkspaceModal, populateContextManifestForm, readContextManifestForm };\n'
+      '\n;globalThis.__appHooks = { state, api, draftsMod, openModal, closeModal, loadWorkspaceHarvestAudit, openHarvestAuditModal, splitAcpUserPrompt, summarizeInjectedContextTags, splitAcpAssistantHarvest, renderAcpTurnHarvestDetails, renderAcpTurnCard, renderConsoleOutput, switchConsoleSession, openLiveConsole, ingestSessionUpdate, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal, openPatchWorkspaceModal, populateContextManifestForm, readContextManifestForm, stripConsolePreviewMarkdown, collectWorkspaceSubSessions, renderConsoleSubSessionsBar };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -1085,12 +1085,23 @@ test('splitAcpAssistantHarvest and renderAcpTurnCard strip/collapse taskflow-har
   const cardStd = app.renderAcpTurnCard({
     turnIndex: 1,
     completed: true,
+    userText: '[TaskFlow Goal & Contract Anchor]\n[T0 Charter (Weight 100)] Goal: Keep CSP clean.\n\n[Current Instruction]\n排查问题',
     assistantText: stdMd,
   });
   assert.ok(cardStd.includes('已完成根因排查。'));
   assert.ok(cardStd.includes('data-turn-harvest="1"'));
   assert.ok(!cardStd.includes('data-turn-harvest="1" open'), 'harvest details must be collapsed by default');
   assert.ok(cardStd.includes('>PASS<'));
+  // Scheme A: quiet PASS renders compact header toggle and hides bottom details by default
+  assert.ok(cardStd.includes('data-action="wc-toggle-turn-harvest"'));
+  assert.ok(cardStd.includes('✓'));
+  assert.ok(cardStd.includes('收割'));
+  assert.ok(cardStd.includes('aria-expanded="false"'));
+  assert.ok(cardStd.includes('data-harvest-quiet="1"'));
+  assert.ok(cardStd.includes('class="hidden text-left"'));
+  // SysCtx disclosure uses explicit chevron
+  assert.ok(cardStd.includes('data-turn-sysctx="1"'));
+  assert.ok(cardStd.includes('group-open:hidden'));
   // Prose section itself must not include raw harvest JSON
   const prosePartStd = cardStd.split('acp-msg-prose')[1].split('</div>')[0];
   assert.ok(!prosePartStd.includes('goal_alignment'));
@@ -1104,6 +1115,8 @@ test('splitAcpAssistantHarvest and renderAcpTurnCard strip/collapse taskflow-har
     assistantText: stdMd,
   });
   assert.ok(cardStdOpen.includes('data-turn-harvest="1" open'));
+  assert.ok(cardStdOpen.includes('aria-expanded="true"'));
+  assert.ok(!cardStdOpen.includes('class="hidden text-left"'));
   app.state.liveConsole._openHarvest[1] = false;
 
   // 2. Wrapped ```json {"taskflow-harvest": {...}} exact shape from pasted-1797061438275.png
@@ -1138,7 +1151,17 @@ test('splitAcpAssistantHarvest and renderAcpTurnCard strip/collapse taskflow-har
   assert.equal(splitWrapped.harvestBlocks[0].parsed.verification.length, 2);
   const cardWrapped = app.renderAcpTurnCard({ turnIndex: 2, completed: true, assistantText: wrappedText });
   assert.ok(cardWrapped.includes('待闭环 1'));
+  assert.ok(!cardWrapped.includes('data-harvest-quiet="1"'), 'harvest with open items must stay prominent');
+  assert.ok(cardWrapped.includes('group-open:hidden'));
   assert.ok(!cardWrapped.split('acp-msg-prose')[1].split('</div>')[0].includes('"taskflow-harvest"'));
+
+  // Verify stripConsolePreviewMarkdown preserves snake_case and strips paired markdown delimiters
+  assert.equal(
+    app.stripConsolePreviewMarkdown(
+      '检查 pending_dispatched_drafts 与 summary_state=AWAITING_REVIEW、_private_var、**`foo_bar`**、`__init__` 及 _斜体_ __强调__ ~~删除~~'
+    ),
+    '检查 pending_dispatched_drafts 与 summary_state=AWAITING_REVIEW、_private_var、foo_bar、__init__ 及 斜体 强调 删除'
+  );
 
   // 3. Direct ```json with object scope and object goal_alignment
   const directVariantText = [
@@ -1310,6 +1333,8 @@ test('ACP harvest hardening: multi-block, completed/unclosed states, whitespace/
   ].join('\n');
   const cardMulti = app.renderAcpTurnCard({ turnIndex: 3, completed: true, assistantText: multiMd });
   assert.ok(cardMulti.includes('共 2 条'));
+  assert.ok(cardMulti.includes('待闭环 1'), 'must aggregate open_items across all harvest blocks');
+  assert.ok(!cardMulti.includes('data-harvest-quiet="1"'), 'non-zero earlier open_items must not be quiet');
   assert.ok(cardMulti.includes('Phase 1 summary'));
   assert.ok(cardMulti.includes('Phase 2 summary'));
   assert.ok(cardMulti.includes('gap1'));
@@ -1518,4 +1543,210 @@ test('ACP harvest hardening: multi-block, completed/unclosed states, whitespace/
   const followHtml = domById.get('draft-followup-body').innerHTML;
   assert.ok(!followHtml.includes('自动带入'));
   assert.ok(followHtml.includes('（必填）'));
+});
+
+test('cross-surface drafts UX & subsession parity: 已分派 labels, dynamic badges, AWAITING_REVIEW batch unlock, modal jump & SESSION_IDLE awaiting_review', async () => {
+  const batchCalls = [];
+  const mkDraft = (id, status, summaryState, extra = {}) => ({
+    draft_id: id,
+    title: `草案 ${id}`,
+    source: 'WEB_QUICK',
+    domain: 'WORK',
+    kind: 'TODO',
+    priority: 'P1',
+    status,
+    dispatched_workspace_id: status === 'DISPATCHED' ? 'WS-X' : null,
+    dispatched_session_key: status === 'DISPATCHED' ? 'main' : null,
+    created_at: '2026-12-12T00:00:00Z',
+    updated_at: '2026-12-12T00:00:00Z',
+    action_items: [],
+    action_items_done: [],
+    tags: [],
+    attachments: [],
+    raw_content: 'raw',
+    execution:
+      status === 'DISPATCHED'
+        ? {
+            workspace_name: 'WS-X',
+            summary_state: summaryState,
+            item_status: extra.itemStatus || (summaryState === 'AWAITING_REVIEW' ? 'COMPLETED' : summaryState),
+            outcome_preview: extra.outcomePreview || null,
+          }
+        : null,
+    ...extra,
+  });
+
+  const draftsPayload = [
+    mkDraft('DRF-REV', 'DISPATCHED', 'AWAITING_REVIEW', {
+      outcomePreview: '完成 pending_dispatched_drafts 与 **`foo_bar`** 核对',
+    }),
+    mkDraft('DRF-RUN', 'DISPATCHED', 'RUNNING'),
+    mkDraft('DRF-PAU', 'DISPATCHED', 'PAUSED'),
+    mkDraft('DRF-ERR', 'DISPATCHED', 'FAILED', { execution: { workspace_name: 'WS-X', summary_state: 'FAILED', last_error: 'boom' } }),
+    mkDraft('DRF-DEL', 'DISPATCHED', 'TARGET_DELETED'),
+    mkDraft('DRF-PND', 'TRIAGED', null),
+  ];
+
+  const { app, domById, createEl, dispatchDocEvent } = createV25ConsoleHarness({
+    listDrafts: async () => ({
+      entries: draftsPayload,
+      counts: {
+        pending: 1,
+        dispatched: 5,
+        dispatched_awaiting_review: 1,
+        dispatched_attention: 2,
+        completed: 0,
+        kept: 0,
+        merged: 0,
+        archived: 0,
+        all: 6,
+      },
+      total: 6,
+    }),
+    getDraftTriageSettings: async () => ({ mode: 'RULES_ONLY', auto_review_enabled: false }),
+    batchDraftAction: async body => {
+      batchCalls.push(body);
+      return { succeeded_ids: body.draft_ids, skipped: [], freed_bytes: 0 };
+    },
+    listWorkspaces: async () => [{ workspace_id: 'WS-X', name: 'WS-X', status: 'IDLE' }],
+    listNodes: async () => [],
+    getWorkspaceHarvestAudit: async () => ({
+      workspace_id: 'WS-X',
+      level: 'ATTENTION',
+      audited_at: '2026-12-12T00:00:00Z',
+      node_online: true,
+      pending_dispatched_drafts: 2,
+      awaiting_review_drafts: 1,
+      tmp_reclaimable_bytes: 0,
+      checks: [],
+    }),
+    getWorkspaceGitStatus: async () => null,
+  });
+
+  app.draftsMod.openDispatchedForWorkspace('WS-X', { skipLoad: true, execState: 'AWAITING_REVIEW' });
+  await app.draftsMod.loadDraftsView();
+
+  // 1. Unified 已分派 wording, dynamic card badges, and nav badge sum (1 + 1 + 2 = 4)
+  const navBadge = domById.get('nav-drafts-badge');
+  assert.equal(navBadge.textContent, '4');
+  assert.ok(navBadge.title.includes('待验收 1'));
+  const kpiHtml = domById.get('draft-kpi-grid').innerHTML;
+  const tabsHtml = domById.get('draft-status-tabs').innerHTML;
+  assert.ok(kpiHtml.includes('已分派任务') && !kpiHtml.includes('分派推进中'));
+  assert.ok(tabsHtml.includes('已分派 (5)') && !tabsHtml.includes('推进中 (5)'));
+
+  const listHtml = domById.get('draft-list').innerHTML;
+  for (const badgeLabel of ['>待验收<', '>运行中<', '>已暂停<', '>执行失败<', '>目标已删<']) {
+    assert.ok(listHtml.includes(badgeLabel), `expected card badge ${badgeLabel} in draft list`);
+  }
+  assert.ok(listHtml.includes('完成 pending_dispatched_drafts 与 foo_bar 核对'));
+
+  // 2. Checkbox enabled ONLY on AWAITING_REVIEW among DISPATCHED drafts
+  assert.ok(listHtml.includes('data-draft-select="DRF-REV"'));
+  assert.ok(!/data-draft-select="DRF-REV"[^>]*disabled\s+title=/.test(listHtml));
+  assert.ok(/data-draft-select="DRF-RUN"[^>]*disabled\s+title=/.test(listHtml));
+  assert.ok(/data-draft-select="DRF-ERR"[^>]*disabled\s+title=/.test(listHtml));
+
+  // 3. Selecting DRF-REV enables Complete only and disables Archive/Delete
+  const selRevChk = createEl('input', '');
+  selRevChk.type = 'checkbox';
+  selRevChk.checked = true;
+  selRevChk.dataset.draftSelect = 'DRF-REV';
+  selRevChk.closest = sel => (sel === '[data-draft-select]' ? selRevChk : null);
+  await dispatchDocEvent({ type: 'change', target: selRevChk, preventDefault() {} });
+
+  assert.equal(domById.get('draft-batch-bar').classList.contains('hidden'), false);
+  assert.equal(domById.get('draft-batch-complete-btn').disabled, false);
+  assert.equal(domById.get('draft-batch-archive-btn').disabled, true);
+  assert.equal(domById.get('draft-batch-delete-btn').disabled, true);
+  assert.ok(domById.get('draft-batch-hint').textContent.includes('仅支持「批量完成」'));
+
+  // Clicking Archive directly while only DRF-REV is selected must NOT call backend
+  domById.get('draft-batch-archive-btn').dispatchEvent({ type: 'click' });
+  await new Promise(r => setImmediate(r));
+  assert.equal(batchCalls.length, 0);
+
+  // Clicking Complete submits DRF-REV cleanly
+  domById.get('draft-batch-complete-btn').dispatchEvent({ type: 'click' });
+  await new Promise(r => setImmediate(r));
+  assert.equal(batchCalls.length, 1);
+  assert.equal(batchCalls[0].action, 'COMPLETE');
+  assert.deepEqual(Array.from(batchCalls[0].draft_ids), ['DRF-REV']);
+
+  // 4. Harvest Audit modal jump button label & open-drafts execState
+  app.state.wsHarvestAuditById['WS-X'] = {
+    workspace_id: 'WS-X',
+    level: 'ATTENTION',
+    audited_at: '2026-12-12T00:00:00Z',
+    node_online: true,
+    pending_dispatched_drafts: 2,
+    awaiting_review_drafts: 1,
+    tmp_reclaimable_bytes: 0,
+    checks: [],
+  };
+  app.state.wsHarvestAuditModalWsId = 'WS-X';
+  app.renderHarvestAuditModal('WS-X');
+  assert.ok(domById.get('harvest-audit-modal-body').innerHTML.includes('查看待验收草案'));
+
+  // Clicking open-drafts exercises state.wsHarvestAuditById lookup and filters to AWAITING_REVIEW
+  app.draftsMod.openDispatchedForWorkspace('WS-X', { skipLoad: true, execState: 'ALL' });
+  const openDraftsBtn = createEl('button', '');
+  openDraftsBtn.setAttribute('data-harvest-action', 'open-drafts');
+  openDraftsBtn.dataset.harvestAction = 'open-drafts';
+  openDraftsBtn.closest = sel => (sel === '[data-harvest-action]' ? openDraftsBtn : null);
+  await dispatchDocEvent({ type: 'click', target: openDraftsBtn, preventDefault() {} });
+  await new Promise(r => setImmediate(r));
+  assert.ok(
+    domById.get('draft-exec-subbar').innerHTML.includes('border-indigo-500 bg-indigo-50 text-indigo-700 font-semibold">待验收'),
+    `expected AWAITING_REVIEW pill active, got: ${domById.get('draft-exec-subbar').innerHTML}`
+  );
+
+  // 5. collectWorkspaceSubSessions prioritizes awaiting_review for SESSION_IDLE DISPATCHED drafts
+  //    and hides 补充执行 when item_status === SESSION_IDLE
+  app.state.draftIndexBySession = {};
+  app.state.liveConsole = {
+    ...app.state.liveConsole,
+    open: true,
+    wsId: 'WS-X',
+    interactive: true,
+    channel: 'acp',
+    sessionKey: 'main',
+    detail: {
+      workspace: { workspace_id: 'WS-X', name: 'WS-X', status: 'IDLE' },
+      items: [
+        {
+          item_id: 'ITM-IDLE-REV',
+          name: 'ACP Draft Session',
+          driver_mode: 'ACP_AGENT',
+          status: 'SESSION_IDLE',
+          driver_config: { session_key: 'draft-idle-1', model: 'm1' },
+          structured_outcome: { response_preview: '检查 `summary_state` Done' },
+        },
+      ],
+      tasks: [],
+      linked_drafts: [
+        {
+          draft_id: 'DRF-IDLE-SUB',
+          title: 'Idle Sub Draft',
+          status: 'DISPATCHED',
+          dispatched_item_id: 'ITM-IDLE-REV',
+          dispatched_session_key: 'draft-idle-1',
+        },
+      ],
+    },
+    snapshot: {
+      sessions: [{ session_key: 'draft-idle-1', status: 'SESSION_IDLE', turn_count: 1 }],
+      executions: [],
+    },
+    turnsBySession: {},
+    sessionKeys: ['main', 'draft-idle-1'],
+  };
+  const subRows = app.collectWorkspaceSubSessions();
+  assert.equal(subRows.length, 1);
+  assert.equal(subRows[0].stateCode, 'awaiting_review');
+  app.renderConsoleSubSessionsBar();
+  const barHtml = domById.get('wc-subsessions-bar').innerHTML;
+  assert.ok(barHtml.includes('待验收'));
+  assert.ok(barHtml.includes('检查 summary_state Done'));
+  assert.ok(!barHtml.includes('补充执行'), 'SESSION_IDLE subsession must not render redundant 补充执行');
 });

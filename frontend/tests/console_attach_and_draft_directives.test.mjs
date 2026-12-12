@@ -338,9 +338,15 @@ test('parseQcDirectives & resolveQcWorkspaceQuery support @/# quoted names, bang
   assert.equal(p7.prefixDirectExecute, false);
   assert.equal(p7.cmdDirect, false);
 
-  // stripDraftPreviewMarkdown strips markdown chrome cleanly
+  // stripDraftPreviewMarkdown strips markdown chrome cleanly while preserving snake_case identifiers
   assert.equal(
     drafts.stripDraftPreviewMarkdown('# 标题\n- **粗体** 与 `code` 及 [链接](https://a.b)'),
     '标题 粗体 与 code 及 链接'
+  );
+  assert.equal(
+    drafts.stripDraftPreviewMarkdown(
+      '检查 pending_dispatched_drafts 与 summary_state=AWAITING_REVIEW、_private_var、**`foo_bar`**、`__init__` 及 _斜体_ __强调__ ~~删除~~'
+    ),
+    '检查 pending_dispatched_drafts 与 summary_state=AWAITING_REVIEW、_private_var、foo_bar、__init__ 及 斜体 强调 删除'
   );
 });

@@ -4,15 +4,27 @@
  */
 
 function stripDraftPreviewMarkdown(raw) {
-  return String(raw || '')
+  const codeSpans = [];
+  let s = String(raw || '')
     .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/`([^`]*)`/g, '$1')
+    .replace(/`([^`\n]*)`/g, (_, code) => {
+      const idx = codeSpans.push(code) - 1;
+      return `\u0000CODE${idx}\u0000`;
+    });
+  s = s
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
     .replace(/^\s{0,3}(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+\.\s+)/gm, '')
-    .replace(/[*_~]{1,3}([^*_~]+)[*_~]{1,3}/g, '$1')
+    .replace(/\*\*\*([^*\n]+)\*\*\*/g, '$1')
+    .replace(/\*\*([^*\n]+)\*\*/g, '$1')
+    .replace(/(^|[^\w])__([^_\n]+)__(?=[^\w]|$)/g, '$1$2')
+    .replace(/~~([^~\n]+)~~/g, '$1')
+    .replace(/(^|[^\w*])\*([^*\n]+)\*(?=[^\w*]|$)/g, '$1$2')
+    .replace(/(^|[^\w])_([^_\n]+)_(?=[^\w]|$)/g, '$1$2')
+    .replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeSpans[Number(idx)] ?? '')
     .replace(/\s+/g, ' ')
     .trim();
+  return s;
 }
 
 function isSyntheticL1DispatchHint(item) {
@@ -54,12 +66,41 @@ const KIND_META = {
 const STATUS_META = {
   CAPTURED: { label: '待整理', cls: 'bg-amber-50 text-amber-700 border-amber-200' },
   TRIAGED: { label: '已整理待确认', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
-  DISPATCHED: { label: '推进中', cls: 'bg-teal-50 text-teal-700 border-teal-200' },
+  DISPATCHED: { label: '已分派', cls: 'bg-teal-50 text-teal-700 border-teal-200' },
   COMPLETED: { label: '已完成', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
   KEPT: { label: '备忘保留', cls: 'bg-cyan-50 text-cyan-700 border-cyan-200' },
   MERGED: { label: '已合并溯源', cls: 'bg-slate-100 text-slate-600 border-slate-200' },
   ARCHIVED: { label: '已归档', cls: 'bg-slate-100 text-slate-500 border-slate-200' },
 };
+
+function resolveDraftCardStatusMeta(d) {
+  if (d?.status === 'DISPATCHED') {
+    const st = d.execution?.summary_state || 'QUEUED';
+    switch (st) {
+      case 'AWAITING_REVIEW':
+        return { label: '待验收', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' };
+      case 'RUNNING':
+        return { label: '运行中', cls: 'bg-teal-50 text-teal-700 border-teal-200' };
+      case 'QUEUED':
+        return { label: '排队中', cls: 'bg-sky-50 text-sky-700 border-sky-200' };
+      case 'PAUSED':
+        return { label: '已暂停', cls: 'bg-slate-100 text-slate-700 border-slate-300' };
+      case 'AWAITING_INPUT':
+        return { label: '待审批', cls: 'bg-violet-50 text-violet-700 border-violet-200' };
+      case 'FAILED':
+        return { label: '执行失败', cls: 'bg-rose-50 text-rose-700 border-rose-200' };
+      case 'TARGET_DELETED':
+        return { label: '目标已删', cls: 'bg-amber-50 text-amber-800 border-amber-300' };
+      default:
+        return STATUS_META.DISPATCHED;
+    }
+  }
+  return STATUS_META[d?.status] || STATUS_META.CAPTURED;
+}
+
+function isDraftSelectableForBatch(d) {
+  return Boolean(d) && (d.status !== 'DISPATCHED' || d.execution?.summary_state === 'AWAITING_REVIEW');
+}
 
 const EXEC_STATE_META = {
   RUNNING: { label: '运行中', cls: 'bg-teal-50 text-teal-700 border-teal-200', dot: 'bg-teal-500 animate-pulse' },
@@ -154,7 +195,11 @@ export function initDraftsModule(ctx) {
     stripPreviewMarkdown,
     renderMarkdownSafe,
     applySandboxedHtmlIframe: applySandboxedHtmlIframeFn,
+    onDraftsMutated,
   } = ctx;
+  const notifyDraftsMutated = wsId => {
+    if (typeof onDraftsMutated === 'function') onDraftsMutated(wsId || null);
+  };
   const cleanPreviewMd =
     typeof stripPreviewMarkdown === 'function' ? stripPreviewMarkdown : stripDraftPreviewMarkdown;
   const safeMdRenderer =
@@ -358,7 +403,7 @@ export function initDraftsModule(ctx) {
   function pruneSelectedIds() {
     const eligible = new Set(
       (ds.entries || [])
-        .filter(d => d.status !== 'DISPATCHED')
+        .filter(isDraftSelectableForBatch)
         .map(d => d.draft_id)
     );
     for (const id of Array.from(ds.selectedIds)) {
@@ -386,13 +431,18 @@ export function initDraftsModule(ctx) {
 
   function updateBadges() {
     const pending = Number(ds.counts?.pending || 0);
+    const awaitingReview = Number(ds.counts?.dispatched_awaiting_review || 0);
     const attention = Number(ds.counts?.dispatched_attention || 0);
     const navBadge = document.getElementById('nav-drafts-badge');
     if (navBadge) {
-      const totalBadge = pending + attention;
+      const totalBadge = pending + awaitingReview + attention;
       navBadge.textContent = String(totalBadge);
       navBadge.classList.toggle('hidden', totalBadge === 0);
-      navBadge.title = attention > 0 ? `待处理 ${pending}，推进中需关注 ${attention}` : `待处理 ${pending}`;
+      const parts = [];
+      if (pending > 0) parts.push(`待处理 ${pending}`);
+      if (awaitingReview > 0) parts.push(`待验收 ${awaitingReview}`);
+      if (attention > 0) parts.push(`已分派需关注 ${attention}`);
+      navBadge.title = parts.length ? parts.join('，') : '待处理 0';
     }
     const cleanable = Number(ds.counts?.cleanable_terminal || 0);
     const cleanBadge = document.getElementById('draft-cleanup-badge');
@@ -560,11 +610,11 @@ export function initDraftsModule(ctx) {
     }
     const reviewNoteLine =
       d.last_review_note && (summaryState === 'AWAITING_REVIEW' || d.last_review_status === 'GAPS_FOUND' || d.last_review_status === 'AUTO_FOLLOWUP_TRIGGERED')
-        ? `<div class="w-full mt-1 px-2.5 py-1 rounded-lg ${d.last_review_status === 'GAPS_FOUND' ? 'bg-amber-50 border border-amber-200 text-amber-900' : 'bg-white/80 border border-slate-200 text-slate-600'} text-[11px] line-clamp-2"><span class="font-semibold">核验说明：</span>${esc(d.last_review_note)}</div>`
+        ? `<div class="w-full mt-1 px-2.5 py-1 rounded-lg ${d.last_review_status === 'GAPS_FOUND' ? 'bg-amber-50 border border-amber-200 text-amber-900' : 'bg-white/80 border border-slate-200 text-slate-600'} text-[11px] line-clamp-2"><span class="font-semibold">核验说明：</span>${esc(cleanPreviewMd(d.last_review_note))}</div>`
         : '';
     const mainSummaryText = d.main_review_summary || ex.main_review_summary || '';
     const mainSummaryLine = mainSummaryText
-      ? `<div class="w-full mt-1 px-2.5 py-1 rounded-lg bg-teal-50/70 border border-teal-200 text-teal-900 text-[11px] line-clamp-2"><span class="font-semibold">main 验收回收结论：</span>${esc(mainSummaryText)}</div>`
+      ? `<div class="w-full mt-1 px-2.5 py-1 rounded-lg bg-teal-50/70 border border-teal-200 text-teal-900 text-[11px] line-clamp-2"><span class="font-semibold">main 验收回收结论：</span>${esc(cleanPreviewMd(mainSummaryText))}</div>`
       : '';
 
     let actionBtns = '';
@@ -591,6 +641,7 @@ export function initDraftsModule(ctx) {
       `;
     } else if (summaryState === 'FAILED') {
       actionBtns = `
+        <button type="button" data-draft-act="open-detail" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-rose-200 bg-white hover:bg-rose-100 text-rose-800 font-medium">详情</button>
         ${d.dispatched_item_id ? `<button type="button" data-draft-act="trigger-draft" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-semibold shadow-sm">重试执行 ▶</button>` : ''}
         ${wsId ? `<button type="button" data-draft-act="open-followup" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-sky-300 bg-white hover:bg-sky-50 text-sky-800 font-semibold">补充执行 ▶</button>` : ''}
         ${wsId ? `<button type="button" data-draft-act="jump-console" data-ws-id="${esc(wsId)}" data-session-key="${esc(sessionKey)}" class="px-2.5 py-1 rounded-lg border border-rose-200 bg-white hover:bg-rose-100 text-rose-800 font-semibold">查看控制台 ↗</button>` : ''}
@@ -599,6 +650,7 @@ export function initDraftsModule(ctx) {
       `;
     } else if (summaryState === 'TARGET_DELETED') {
       actionBtns = `
+        <button type="button" data-draft-act="open-detail" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 font-medium">详情</button>
         <button type="button" data-draft-act="archive" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 font-medium">归档</button>
         <button type="button" data-draft-act="open-reroute" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 font-semibold">⇄ 改派新工作区</button>
         <button type="button" data-draft-act="reopen" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold">退回重派 ↺</button>
@@ -612,7 +664,7 @@ export function initDraftsModule(ctx) {
         ${canTrigger ? `<button type="button" data-draft-act="trigger-draft" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-semibold shadow-sm">${triggerLabel}</button>` : ''}
         ${wsId ? `<button type="button" data-draft-act="jump-console" data-ws-id="${esc(wsId)}" data-session-key="${esc(sessionKey)}" class="px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-semibold">进入控制台 ↗</button>` : ''}
         <button type="button" data-draft-act="open-reroute" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-semibold">⇄ 改派</button>
-        <button type="button" data-draft-act="open-complete" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-semibold">验收完成 ✓</button>
+        ${summaryState !== 'RUNNING' ? `<button type="button" data-draft-act="open-complete" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-semibold">验收完成 ✓</button>` : ''}
       `;
     }
 
@@ -791,7 +843,7 @@ export function initDraftsModule(ctx) {
         </button>
         <button type="button" data-draft-kpi="DISPATCHED" class="bg-white p-4 rounded-2xl border ${ds.subTab === 'DISPATCHED' ? 'border-teal-400 ring-1 ring-teal-100' : 'border-slate-200'} shadow-sm text-left hover:border-teal-300 transition">
           <div class="text-xs text-slate-500 flex items-center justify-between gap-1">
-            <span>分派推进中</span>
+            <span>已分派任务</span>
             <span class="flex items-center gap-1">
               ${revCnt > 0 ? `<span class="px-1.5 py-0.5 rounded-full bg-indigo-100 text-indigo-700 text-[10px] font-bold">${revCnt} 待验收</span>` : ''}
               ${attn > 0 ? `<span class="px-1.5 py-0.5 rounded-full bg-rose-100 text-rose-700 text-[10px] font-bold">${attn} 需关注</span>` : ''}
@@ -804,7 +856,7 @@ export function initDraftsModule(ctx) {
         <button type="button" data-draft-kpi="COMPLETED" class="bg-white p-4 rounded-2xl border ${ds.subTab === 'COMPLETED' ? 'border-emerald-400 ring-1 ring-emerald-100' : 'border-slate-200'} shadow-sm text-left hover:border-emerald-300 transition">
           <div class="text-xs text-slate-500 flex justify-between"><span>已完成（终态可清理）</span><span>✓</span></div>
           <div class="text-2xl font-bold text-emerald-600 mt-1">${c.completed || 0}</div>
-          <div class="text-[11px] text-slate-500 mt-1">含自动完成与人工验收结单</div>
+          <div class="text-[11px] text-slate-500 mt-1">人工验收结单与工作区终态归档</div>
         </button>
         <button type="button" data-draft-kpi="WITH_ATT" class="bg-white p-4 rounded-2xl border ${ds.hasAttachments ? 'border-blue-400 ring-1 ring-blue-100' : 'border-slate-200'} shadow-sm text-left hover:border-blue-300 transition">
           <div class="text-xs text-slate-500 flex justify-between"><span>含附件草案</span><span>📎</span></div>
@@ -816,20 +868,21 @@ export function initDraftsModule(ctx) {
 
     const tabsEl = document.getElementById('draft-status-tabs');
     if (tabsEl) {
+      const revCnt = Number(c.dispatched_awaiting_review || 0);
       const attn = Number(c.dispatched_attention || 0);
       const tabs = [
-        ['PENDING', `待处理 (${c.pending || 0})`, 0],
-        ['DISPATCHED', `推进中 (${c.dispatched || 0})`, attn],
-        ['COMPLETED', `已完成 (${c.completed || 0})`, 0],
-        ['KEPT', `备忘 (${c.kept || 0})`, 0],
-        ['MERGED', `已合并 (${c.merged || 0})`, 0],
-        ['ARCHIVED', `已归档 (${c.archived || 0})`, 0],
-        ['ALL', `全部 (${c.all || 0})`, 0],
+        ['PENDING', `待处理 (${c.pending || 0})`, 0, 0],
+        ['DISPATCHED', `已分派 (${c.dispatched || 0})`, revCnt, attn],
+        ['COMPLETED', `已完成 (${c.completed || 0})`, 0, 0],
+        ['KEPT', `备忘 (${c.kept || 0})`, 0, 0],
+        ['MERGED', `已合并 (${c.merged || 0})`, 0, 0],
+        ['ARCHIVED', `已归档 (${c.archived || 0})`, 0, 0],
+        ['ALL', `全部 (${c.all || 0})`, 0, 0],
       ];
       tabsEl.innerHTML = tabs
         .map(
-          ([k, label, badge]) =>
-            `<button type="button" data-draft-subtab="${k}" class="seg-pill ${ds.subTab === k ? 'active' : 'text-slate-600'} px-2.5 py-1 rounded-lg font-semibold inline-flex items-center gap-1">${esc(label)}${badge > 0 ? `<span class="px-1.5 py-0 rounded-full bg-rose-600 text-white text-[10px] leading-4">${badge}</span>` : ''}</button>`
+          ([k, label, revBadge, attnBadge]) =>
+            `<button type="button" data-draft-subtab="${k}" class="seg-pill ${ds.subTab === k ? 'active' : 'text-slate-600'} px-2.5 py-1 rounded-lg font-semibold inline-flex items-center gap-1">${esc(label)}${revBadge > 0 ? `<span class="px-1.5 py-0 rounded-full bg-indigo-600 text-white text-[10px] leading-4">${revBadge}</span>` : ''}${attnBadge > 0 ? `<span class="px-1.5 py-0 rounded-full bg-rose-600 text-white text-[10px] leading-4">${attnBadge}</span>` : ''}</button>`
         )
         .join('');
     }
@@ -841,13 +894,14 @@ export function initDraftsModule(ctx) {
         const revCnt = Number(c.dispatched_awaiting_review || 0);
         const attnCnt = Number(c.dispatched_attention || 0);
         const items = [
-          ['ALL', '全部推进中'],
+          ['ALL', '全部已分派'],
           ['ATTENTION', attnCnt > 0 ? `需关注 (${attnCnt})` : '需关注（审批/失败/已删）'],
           ['AWAITING_REVIEW', revCnt > 0 ? `待验收 (${revCnt})` : '待验收'],
           ['RUNNING', '运行中'],
           ['AWAITING_INPUT', '待人工审批'],
           ['FAILED', '执行失败'],
           ['QUEUED', '排队中'],
+          ['PAUSED', '已暂停'],
           ['TARGET_DELETED', '目标已删'],
         ];
         execBar.innerHTML =
@@ -870,11 +924,15 @@ export function initDraftsModule(ctx) {
       .map(id => ds.entries.find(x => x.draft_id === id))
       .filter(Boolean);
     const selCount = selEntries.length;
+    const hasDispatchedSel = selEntries.some(x => x.status === 'DISPATCHED');
     const mergeableCount = selEntries.filter(
       x => x.status !== 'DISPATCHED' && x.status !== 'MERGED' && x.status !== 'COMPLETED'
     ).length;
     const completableCount = selEntries.filter(
-      x => x.status !== 'MERGED' && x.status !== 'COMPLETED'
+      x =>
+        x.status !== 'MERGED' &&
+        x.status !== 'COMPLETED' &&
+        (x.status !== 'DISPATCHED' || x.execution?.summary_state === 'AWAITING_REVIEW')
     ).length;
     const retriageableCount = selEntries.filter(
       x => x.status !== 'DISPATCHED' && x.status !== 'MERGED' && x.status !== 'COMPLETED'
@@ -882,12 +940,21 @@ export function initDraftsModule(ctx) {
     const keepableCount = selEntries.filter(
       x => x.status !== 'DISPATCHED' && x.status !== 'MERGED' && x.status !== 'COMPLETED' && x.status !== 'KEPT'
     ).length;
-    const archivableCount = selEntries.filter(x => x.status !== 'ARCHIVED').length;
+    const archivableCount = selEntries.filter(
+      x => x.status !== 'ARCHIVED' && x.status !== 'DISPATCHED'
+    ).length;
+    const deletableCount = selEntries.filter(x => x.status !== 'DISPATCHED').length;
     const batchBar = document.getElementById('draft-batch-bar');
     if (batchBar) {
       batchBar.classList.toggle('hidden', selCount === 0);
       const cntEl = document.getElementById('draft-batch-count');
       if (cntEl) cntEl.textContent = `已选 ${selCount} 条草案`;
+      const hintEl = document.getElementById('draft-batch-hint');
+      if (hintEl) {
+        hintEl.textContent = hasDispatchedSel
+          ? '已选含待验收草案：仅支持「批量完成」，合并/重整理/备忘/归档/删除仅对未分派草案生效'
+          : '支持批量合并、整理、结单、归档或删除';
+      }
       const setDis = (id, dis) => {
         const el = document.getElementById(id);
         if (el) {
@@ -900,6 +967,7 @@ export function initDraftsModule(ctx) {
       setDis('draft-batch-retriage-btn', retriageableCount === 0);
       setDis('draft-batch-keep-btn', keepableCount === 0);
       setDis('draft-batch-archive-btn', archivableCount === 0);
+      setDis('draft-batch-delete-btn', deletableCount === 0);
     }
 
     const listEl = document.getElementById('draft-list');
@@ -935,7 +1003,7 @@ export function initDraftsModule(ctx) {
         const isSel = ds.selectedIds.has(d.draft_id);
         const dm = DOMAIN_META[d.domain] || DOMAIN_META.OTHER;
         const km = KIND_META[d.kind] || KIND_META.NOTE;
-        const sm = STATUS_META[d.status] || STATUS_META.CAPTURED;
+        const sm = resolveDraftCardStatusMeta(d);
         const matchedWs = d.matched_workspace_id
           ? wsList.find(w => w.workspace_id === d.matched_workspace_id)
           : null;
@@ -983,7 +1051,7 @@ export function initDraftsModule(ctx) {
                   <button type="button" data-draft-act="delete" data-draft-id="${esc(d.draft_id)}" class="px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-medium">删除</button>
                 </div>
               </div>
-              ${d.resolution_summary ? `<div class="px-2.5 py-1.5 rounded-lg bg-white/90 border border-emerald-200 text-slate-700 text-[11px] line-clamp-2"><span class="font-semibold text-emerald-700">结论摘要：</span>${esc(d.resolution_summary)}</div>` : ''}
+              ${d.resolution_summary ? `<div class="px-2.5 py-1.5 rounded-lg bg-white/90 border border-emerald-200 text-slate-700 text-[11px] line-clamp-2"><span class="font-semibold text-emerald-700">结论摘要：</span>${esc(cleanPreviewMd(d.resolution_summary))}</div>` : ''}
             </div>
           `;
         } else if (d.status === 'MERGED') {
@@ -1071,12 +1139,12 @@ export function initDraftsModule(ctx) {
               </div>`
             : '';
 
-        const selectDisabled = d.status === 'DISPATCHED';
+        const selectDisabled = !isDraftSelectableForBatch(d);
         return `
           <div class="bg-white rounded-2xl border ${isSel ? 'border-indigo-500 ring-1 ring-indigo-200' : 'border-slate-200'} shadow-sm p-4 space-y-2.5 text-xs">
             <div class="flex items-start justify-between gap-3">
               <div class="flex items-start gap-2.5 min-w-0 flex-1">
-                <input type="checkbox" data-draft-select="${esc(d.draft_id)}" ${isSel ? 'checked' : ''} ${selectDisabled ? 'disabled title="推进中草案受保护，不可批量选择"' : ''} class="mt-1 rounded border-slate-300 cursor-pointer disabled:opacity-35" />
+                <input type="checkbox" data-draft-select="${esc(d.draft_id)}" ${isSel ? 'checked' : ''} ${selectDisabled ? 'disabled title="仅「待验收」状态的已分派草案支持批量验收"' : ''} class="mt-1 rounded border-slate-300 cursor-pointer disabled:opacity-35" />
                 <div class="min-w-0 flex-1 space-y-1">
                   <div class="flex flex-wrap items-center gap-1.5">
                     <code class="badge-mono text-[11px] text-slate-500">${esc(d.draft_id)}</code>
@@ -2078,7 +2146,7 @@ export function initDraftsModule(ctx) {
             </div>
             ${wsId ? `<button type="button" data-draft-act="jump-console" data-ws-id="${esc(wsId)}" data-session-key="${esc(sessionKey)}" class="px-2.5 py-1 rounded-lg bg-white border border-emerald-300 text-emerald-800 font-semibold hover:bg-emerald-100">打开工作区控制台 ↗</button>` : ''}
           </div>
-          ${d.resolution_summary ? `<div class="p-2.5 rounded-lg bg-white border border-emerald-200 text-slate-700 whitespace-pre-wrap">${esc(d.resolution_summary)}</div>` : ''}
+          ${d.resolution_summary ? `<div class="p-2.5 rounded-lg bg-white border border-emerald-200 text-slate-700 whitespace-pre-wrap">${esc(cleanPreviewMd(d.resolution_summary))}</div>` : ''}
         </div>
       `;
     }
@@ -2108,9 +2176,9 @@ export function initDraftsModule(ctx) {
         </div>
         ${pct != null ? `<div class="flex items-center gap-2"><div class="flex-1 h-1.5 rounded-full bg-slate-200 overflow-hidden"><div class="h-full rounded-full bg-teal-600" style="width:${Math.min(100, Math.max(0, pct))}%"></div></div><span class="badge-mono text-[10.5px] text-slate-600">${pct}%</span></div>` : ''}
         ${ex?.last_error ? `<div class="p-2 rounded-lg bg-rose-50 border border-rose-200 text-rose-800">${esc(ex.last_error)}</div>` : ''}
-        ${ex?.outcome_preview ? `<div class="p-2 rounded-lg bg-white border border-indigo-200 text-slate-700"><span class="font-semibold text-indigo-700">${ex?.item_status === 'SESSION_IDLE' ? '最新回复摘要：' : '执行结果摘要：'}</span>${esc(ex.outcome_preview)}</div>` : ''}
-        ${d.last_review_note ? `<div class="p-2 rounded-lg ${d.last_review_status === 'GAPS_FOUND' ? 'bg-amber-50 border border-amber-200 text-amber-900' : 'bg-white border border-slate-200 text-slate-600'}"><span class="font-semibold">核验说明：</span>${esc(d.last_review_note)}</div>` : ''}
-        ${d.main_review_summary || ex?.main_review_summary ? `<div class="p-2 rounded-lg bg-teal-50/70 border border-teal-200 text-teal-900"><span class="font-semibold">main 验收回收结论：</span>${esc(d.main_review_summary || ex?.main_review_summary)}${d.subsession_destroyed_at ? ` <span class="text-[10.5px] text-teal-700">（临时子会话已于 ${esc(fmtShortTime(d.subsession_destroyed_at))} 自动销毁）</span>` : ''}</div>` : ''}
+        ${ex?.outcome_preview ? `<div class="p-2 rounded-lg bg-white border border-indigo-200 text-slate-700"><span class="font-semibold text-indigo-700">${ex?.item_status === 'SESSION_IDLE' ? '最新回复摘要：' : '执行结果摘要：'}</span>${esc(cleanPreviewMd(ex.outcome_preview))}</div>` : ''}
+        ${d.last_review_note ? `<div class="p-2 rounded-lg ${d.last_review_status === 'GAPS_FOUND' ? 'bg-amber-50 border border-amber-200 text-amber-900' : 'bg-white border border-slate-200 text-slate-600'}"><span class="font-semibold">核验说明：</span>${esc(cleanPreviewMd(d.last_review_note))}</div>` : ''}
+        ${d.main_review_summary || ex?.main_review_summary ? `<div class="p-2 rounded-lg bg-teal-50/70 border border-teal-200 text-teal-900"><span class="font-semibold">main 验收回收结论：</span>${esc(cleanPreviewMd(d.main_review_summary || ex?.main_review_summary))}${d.subsession_destroyed_at ? ` <span class="text-[10.5px] text-teal-700">（临时子会话已于 ${esc(fmtShortTime(d.subsession_destroyed_at))} 自动销毁）</span>` : ''}</div>` : ''}
       </div>
     `;
   }
@@ -2394,16 +2462,18 @@ export function initDraftsModule(ctx) {
           Boolean(wsId) &&
           ((summarySt === 'AWAITING_REVIEW' && d.execution?.item_status !== 'SESSION_IDLE') ||
             summarySt === 'FAILED');
+        const canArchiveDispatched = summarySt === 'FAILED' || summarySt === 'TARGET_DELETED';
+        const canCompleteDispatched = summarySt !== 'RUNNING' && summarySt !== 'AWAITING_INPUT';
         footEl.innerHTML = `
           <div class="flex flex-wrap gap-2">
             <button type="button" data-draft-act="open-reroute" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-semibold">⇄ 改派</button>
             <button type="button" data-draft-act="reopen" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1.5 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 font-semibold">退回重派 ↺</button>
-            <button type="button" data-draft-act="archive" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100">归档</button>
+            ${canArchiveDispatched ? `<button type="button" data-draft-act="archive" data-draft-id="${esc(d.draft_id)}" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100">归档</button>` : ''}
           </div>
           <div class="flex flex-wrap gap-2">
             ${wsId ? `<button type="button" data-draft-act="jump-console" data-ws-id="${esc(wsId)}" data-session-key="${esc(sessionKey)}" class="px-3.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold">${consoleLabel}</button>` : ''}
             ${canFollowup ? `<button type="button" data-draft-act="open-followup" data-draft-id="${esc(d.draft_id)}" class="px-3.5 py-1.5 rounded-lg border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-800 font-semibold">补充执行 ▶</button>` : ''}
-            <button type="button" data-draft-act="open-complete" data-draft-id="${esc(d.draft_id)}" class="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold">验收完成 ✓</button>
+            ${canCompleteDispatched ? `<button type="button" data-draft-act="open-complete" data-draft-id="${esc(d.draft_id)}" class="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold">验收完成 ✓</button>` : ''}
           </div>
         `;
       } else if (d.status === 'COMPLETED') {
@@ -2514,6 +2584,7 @@ export function initDraftsModule(ctx) {
       closeModal('draft-complete-modal');
       toast(`草案 ${d.draft_id} 已标记为完成`);
       await Promise.all([loadDraftsView(), refreshData()]);
+      notifyDraftsMutated(d.dispatched_workspace_id || null);
     } catch (err) {
       toast(`标为完成失败: ${err.message}`, true);
     } finally {
@@ -2541,7 +2612,7 @@ export function initDraftsModule(ctx) {
           d.execution?.outcome_preview
             ? `<div class="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-slate-700">
                  <div class="text-[11px] font-semibold text-slate-600 mb-0.5">上一轮执行摘要</div>
-                 <div class="line-clamp-3">${esc(d.execution.outcome_preview)}</div>
+                 <div class="line-clamp-3">${esc(cleanPreviewMd(d.execution.outcome_preview))}</div>
                </div>`
             : ''
         }
@@ -2601,6 +2672,7 @@ export function initDraftsModule(ctx) {
             : '';
       toast(`已发起第 ${resp?.followup_round || 1} 轮补充执行${stateHint}`);
       await Promise.all([loadDraftsView(), refreshData()]);
+      notifyDraftsMutated(d.dispatched_workspace_id || null);
     } catch (err) {
       toast(`发起补充执行失败: ${err.message}`, true);
     } finally {
@@ -3059,7 +3131,7 @@ export function initDraftsModule(ctx) {
         <div>
           <label class="block font-semibold text-slate-700 mb-1">落地推进方式</label>
           <select id="disp-mode-sel" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white">
-            ${wsList.length ? `<option value="WORK_TASK" ${effectiveMode === 'WORK_TASK' ? 'selected' : ''}>创建 WorkTask + TaskItem（任务完成自动结单）</option><option value="ACP_TURN" ${effectiveMode === 'ACP_TURN' ? 'selected' : ''}>直接投递至 ACP 独立会话 (draft-*)</option>` : ''}
+            ${wsList.length ? `<option value="WORK_TASK" ${effectiveMode === 'WORK_TASK' ? 'selected' : ''}>创建 WorkTask + TaskItem（执行后转待验收，人工验收结单）</option><option value="ACP_TURN" ${effectiveMode === 'ACP_TURN' ? 'selected' : ''}>直接投递至 ACP 独立会话 (draft-*)</option>` : ''}
             <option value="NEW_WORKSPACE_PREFILL" ${effectiveMode === 'NEW_WORKSPACE_PREFILL' ? 'selected' : ''}>据此预填新建 Workspace</option>
           </select>
         </div>
@@ -3620,6 +3692,8 @@ export function initDraftsModule(ctx) {
         ds.selectedIds.delete(sid);
       }
       await loadDraftsView();
+      if (typeof refreshData === 'function') await refreshData();
+      notifyDraftsMutated(null);
       const okCnt = (resp.succeeded_ids || []).length;
       const skipCnt = (resp.skipped || []).length;
       const extra =
@@ -3637,14 +3711,47 @@ export function initDraftsModule(ctx) {
   }
 
   async function runBatch(action, label) {
-    const ids = Array.from(ds.selectedIds);
-    if (!ids.length) return;
+    const selectedEntries = Array.from(ds.selectedIds)
+      .map(id => ds.entries.find(x => x.draft_id === id))
+      .filter(Boolean);
+    const isEligible = x => {
+      if (action === 'COMPLETE') {
+        return (
+          x.status !== 'MERGED' &&
+          x.status !== 'COMPLETED' &&
+          (x.status !== 'DISPATCHED' || x.execution?.summary_state === 'AWAITING_REVIEW')
+        );
+      }
+      if (action === 'RETRIAGE') {
+        return x.status !== 'DISPATCHED' && x.status !== 'MERGED' && x.status !== 'COMPLETED';
+      }
+      if (action === 'KEEP') {
+        return (
+          x.status !== 'DISPATCHED' &&
+          x.status !== 'MERGED' &&
+          x.status !== 'COMPLETED' &&
+          x.status !== 'KEPT'
+        );
+      }
+      if (action === 'ARCHIVE') {
+        return x.status !== 'ARCHIVED' && x.status !== 'DISPATCHED';
+      }
+      if (action === 'DELETE') {
+        return x.status !== 'DISPATCHED';
+      }
+      return true;
+    };
+    const ids = selectedEntries.filter(isEligible).map(x => x.draft_id);
+    if (!ids.length) {
+      toast(`当前已选草案中没有支持「${label}」的条目`, true);
+      return;
+    }
     if (action === 'DELETE') {
       if (typeof openConfirm === 'function') {
         openConfirm({
           title: '批量永久删除草案',
           sub: '删除后不可恢复，但已交接至工作区 Git 的文件绝对不受影响',
-          message: `确定永久删除已选中的 ${ids.length} 条草案吗？推进中（DISPATCHED）的草案会自动受保护跳过。`,
+          message: `确定永久删除符合条件的 ${ids.length} 条草案吗？已分派（DISPATCHED）的草案已自动排除。`,
           target: `选中 ${ids.length} 条草案`,
           confirmText: `确认删除 ${ids.length} 条`,
           danger: true,
@@ -3652,7 +3759,7 @@ export function initDraftsModule(ctx) {
         });
         return;
       }
-      if (!window.confirm(`确定永久删除已选中的 ${ids.length} 条草案吗？已交接至工作区 Git 的文件不会受影响。`)) {
+      if (!window.confirm(`确定永久删除符合条件的 ${ids.length} 条草案吗？已交接至工作区 Git 的文件不会受影响。`)) {
         return;
       }
     }
@@ -4260,6 +4367,7 @@ export function initDraftsModule(ctx) {
               renderDraftDetail();
             }
             await loadDraftsView();
+            notifyDraftsMutated(targetDraft?.dispatched_workspace_id || null);
             toast(`草案 ${did} 已退回待处理`);
           } catch (err) {
             toast(`退回失败: ${err.message}`, true);
@@ -4289,10 +4397,12 @@ export function initDraftsModule(ctx) {
         await loadDraftsView();
         toast('已保留为备忘');
       } else if (act === 'archive') {
+        const archTarget = ds.entries.find(x => x.draft_id === did) || ds.activeDraft;
         await api.patchDraft(did, { status: 'ARCHIVED' });
         ds.selectedIds.delete(did);
         closeModal('draft-detail-drawer');
         await loadDraftsView();
+        notifyDraftsMutated(archTarget?.dispatched_workspace_id || null);
         toast('已归档草案');
       } else if (act === 'delete') {
         const targetDraft = ds.entries.find(x => x.draft_id === did) || ds.activeDraft;
@@ -4302,6 +4412,7 @@ export function initDraftsModule(ctx) {
             ds.selectedIds.delete(did);
             if (ds.activeDraft?.draft_id === did) closeModal('draft-detail-drawer');
             await loadDraftsView();
+            notifyDraftsMutated(targetDraft?.dispatched_workspace_id || null);
             toast('已永久删除草案');
           } catch (err) {
             toast(`删除失败: ${err.message}`, true);
@@ -4505,7 +4616,7 @@ export function initDraftsModule(ctx) {
   function openDispatchedForWorkspace(wsId, opts = {}) {
     ds.subTab = 'DISPATCHED';
     ds.workspace = wsId || 'ALL';
-    ds.execState = 'ALL';
+    ds.execState = opts?.execState || 'ALL';
     ds.domain = 'ALL';
     ds.kind = 'ALL';
     ds.search = '';

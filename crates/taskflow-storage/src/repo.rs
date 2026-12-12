@@ -519,14 +519,20 @@ impl TaskItemRow {
         let status = TaskItemStatus::parse(&self.status).ok_or_else(|| {
             TaskFlowError::Internal(format!("bad task_item status {}", self.status))
         })?;
-        let structured_outcome = self
+        let structured_outcome: Option<serde_json::Value> = self
             .structured_outcome_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok());
         let turn_harvest: Option<TurnHarvestRecord> = self
             .turn_harvest_json
             .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok());
+            .and_then(|s| serde_json::from_str(s).ok())
+            .or_else(|| {
+                structured_outcome
+                    .as_ref()
+                    .and_then(|v| v.get("turn_harvest"))
+                    .and_then(|v| serde_json::from_value::<TurnHarvestRecord>(v.clone()).ok())
+            });
         Ok(TaskItem {
             item_id: self.item_id,
             task_id: self.task_id,
@@ -1334,7 +1340,17 @@ impl TaskFlowRepo {
                 sqlx::query(
                     r#"
                     UPDATE workspaces
-                    SET active_data_dir = COALESCE(?, active_data_dir),
+                    SET last_harvest_audit_json = CASE
+                            WHEN COALESCE(?, data_repo_branch) IS NOT data_repo_branch
+                              OR COALESCE(?, data_repo_head_sha) IS NOT data_repo_head_sha
+                              OR ? IS NOT data_repo_dirty_count
+                            THEN NULL ELSE last_harvest_audit_json END,
+                        last_harvest_audited_at = CASE
+                            WHEN COALESCE(?, data_repo_branch) IS NOT data_repo_branch
+                              OR COALESCE(?, data_repo_head_sha) IS NOT data_repo_head_sha
+                              OR ? IS NOT data_repo_dirty_count
+                            THEN NULL ELSE last_harvest_audited_at END,
+                        active_data_dir = COALESCE(?, active_data_dir),
                         data_repo_branch = COALESCE(?, data_repo_branch),
                         data_repo_head_sha = COALESCE(?, data_repo_head_sha),
                         data_repo_dirty_count = ?,
@@ -1345,6 +1361,12 @@ impl TaskFlowRepo {
                     WHERE workspace_id = ?
                     "#,
                 )
+                .bind(&report.data_repo_branch)
+                .bind(&report.data_repo_head_sha)
+                .bind(report.data_repo_dirty_count as i64)
+                .bind(&report.data_repo_branch)
+                .bind(&report.data_repo_head_sha)
+                .bind(report.data_repo_dirty_count as i64)
                 .bind(&report.active_data_dir)
                 .bind(&report.data_repo_branch)
                 .bind(&report.data_repo_head_sha)
@@ -2330,6 +2352,7 @@ impl TaskFlowRepo {
             crate::drafts_repo::sync_dispatched_drafts_tx(&mut tx, workspace_id, &now, true)
                 .await?;
         }
+        crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id).await?;
 
         tx.commit().await.map_err(db_err)?;
         self.get_workspace(workspace_id).await
@@ -2388,6 +2411,7 @@ impl TaskFlowRepo {
             crate::drafts_repo::sync_dispatched_drafts_tx(&mut tx, workspace_id, &now, true)
                 .await?;
         }
+        crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id).await?;
         tx.commit().await.map_err(db_err)?;
         self.get_workspace(workspace_id).await
     }
@@ -2914,6 +2938,8 @@ impl TaskFlowRepo {
             .map_err(db_err)?;
         self.recompute_rollup_tx(&mut tx, &task.workspace_id)
             .await?;
+        crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, &task.workspace_id)
+            .await?;
         tx.commit().await.map_err(db_err)?;
         Ok(())
     }
@@ -3172,6 +3198,8 @@ impl TaskFlowRepo {
             .await
             .map_err(db_err)?;
         self.recompute_rollup_tx(&mut tx, &item.workspace_id)
+            .await?;
+        crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, &item.workspace_id)
             .await?;
         tx.commit().await.map_err(db_err)?;
         Ok(())
@@ -4085,6 +4113,8 @@ impl TaskFlowRepo {
             .await
             .map_err(db_err)?;
             self.recompute_rollup_tx(&mut tx, workspace_id).await?;
+            crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id)
+                .await?;
         }
         tx.commit().await.map_err(db_err)?;
         Ok(changed)
@@ -4376,6 +4406,8 @@ impl TaskFlowRepo {
                 .map_err(db_err)?;
             }
             self.recompute_rollup_tx(&mut tx, workspace_id).await?;
+            crate::drafts_repo::invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id)
+                .await?;
         }
         tx.commit().await.map_err(db_err)?;
         Ok(updated)

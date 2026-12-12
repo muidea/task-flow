@@ -3898,7 +3898,7 @@ function renderHarvestAuditModal(wsId, opts = {}) {
       <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
         <div class="flex flex-wrap items-center gap-1.5">
           <button type="button" data-harvest-action="clean-tmp" ${cleaning || syncing ? 'disabled' : ''} class="px-2.5 py-1.5 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 font-semibold disabled:opacity-50">${cleaning ? '清理中…' : '清理 tmp'}</button>
-          <button type="button" data-harvest-action="open-drafts" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 font-semibold">跳转待结单草案</button>
+          <button type="button" data-harvest-action="open-drafts" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 font-semibold">${awaitingReview > 0 ? '查看待验收草案' : '查看已分派草案'}</button>
         </div>
         <button type="button" data-harvest-action="sync-delivery" ${syncing || cleaning ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800 font-semibold disabled:opacity-50">${syncing ? '同步中…' : '同步交付状态'}</button>
       </div>
@@ -5612,7 +5612,24 @@ function renderAcpTurnHarvestBlockRowsFe(block, index, total) {
   `;
 }
 
-function renderAcpTurnHarvestDetails(harvestBlocks, turnIndex, isOpen, isCompleted = true) {
+function isQuietPassHarvestBlocks(harvestBlocks, isCompleted = true) {
+  if (!isCompleted || !Array.isArray(harvestBlocks) || !harvestBlocks.length) {
+    return false;
+  }
+  if (!harvestBlocks.every(b => b && !b.unclosed && b.parsed)) {
+    return false;
+  }
+  const last = harvestBlocks[harvestBlocks.length - 1];
+  const align = String(last.parsed?.goalAlignment || '').trim().toUpperCase();
+  if (align !== 'PASS') return false;
+  const totalOpen = harvestBlocks.reduce(
+    (acc, b) => acc + (Array.isArray(b.parsed?.openItems) ? b.parsed.openItems.length : 0),
+    0
+  );
+  return totalOpen === 0;
+}
+
+function renderAcpTurnHarvestDetails(harvestBlocks, turnIndex, isOpen, isCompleted = true, opts = {}) {
   if (!Array.isArray(harvestBlocks) || !harvestBlocks.length) return '';
   const last = harvestBlocks[harvestBlocks.length - 1];
   const parsed = last.parsed;
@@ -5633,9 +5650,13 @@ function renderAcpTurnHarvestDetails(harvestBlocks, turnIndex, isOpen, isComplet
     : align
       ? `<span class="px-1.5 py-0.5 rounded border font-semibold max-w-[160px] truncate ${alignCls}" title="${esc(align)}">${esc(align)}</span>`
       : '';
+  const totalOpenCount = harvestBlocks.reduce(
+    (acc, b) => acc + (Array.isArray(b?.parsed?.openItems) ? b.parsed.openItems.length : 0),
+    0
+  );
   const openCountChip =
-    parsed?.openItems?.length > 0
-      ? `<span class="px-1.5 py-0.5 rounded border bg-amber-50 border-amber-200 text-amber-800 font-medium">待闭环 ${parsed.openItems.length}</span>`
+    totalOpenCount > 0
+      ? `<span class="px-1.5 py-0.5 rounded border bg-amber-50 border-amber-200 text-amber-800 font-medium">待闭环 ${totalOpenCount}</span>`
       : '';
   const multiChip =
     harvestBlocks.length > 1
@@ -5646,9 +5667,23 @@ function renderAcpTurnHarvestDetails(harvestBlocks, turnIndex, isOpen, isComplet
     .map((b, i) => renderAcpTurnHarvestBlockRowsFe(b, i, harvestBlocks.length))
     .join('');
 
+  const quiet = opts?.quiet ?? isQuietPassHarvestBlocks(harvestBlocks, isCompleted);
+  if (quiet) {
+    return `
+    <details data-turn-harvest="${esc(String(turnIndex))}"${isOpen ? ' open' : ''} data-harvest-quiet="1" class="${isOpen ? '' : 'hidden '}text-left">
+      <summary class="sr-only">结构化收割 ${statusChip}${multiChip}</summary>
+      <div class="mt-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600 space-y-2">
+        ${blocksHtml}
+      </div>
+    </details>
+  `;
+  }
+
   return `
-    <details data-turn-harvest="${esc(String(turnIndex))}" ${isOpen ? 'open' : ''} class="text-left">
-      <summary class="inline-flex items-center gap-1.5 cursor-pointer select-none text-[10px] text-slate-500 hover:text-slate-700 px-2 py-0.5 rounded-full bg-slate-100/80 border border-slate-200/80">
+    <details data-turn-harvest="${esc(String(turnIndex))}"${isOpen ? ' open' : ''} class="group text-left">
+      <summary class="list-none inline-flex items-center gap-1.5 cursor-pointer select-none text-[10px] text-slate-600 hover:text-slate-800 px-2 py-0.5 rounded-full bg-slate-100/90 border border-slate-200">
+        <span class="text-[9px] text-slate-400 group-open:hidden">▸</span>
+        <span class="text-[9px] text-slate-400 hidden group-open:inline">▾</span>
         <span class="font-medium">结构化收割</span>
         ${statusChip}
         ${openCountChip}
@@ -7412,15 +7447,27 @@ function resolveEffortDisplayMeta({
 }
 
 function stripConsolePreviewMarkdown(raw) {
-  return String(raw || '')
+  const codeSpans = [];
+  let s = String(raw || '')
     .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/`([^`]*)`/g, '$1')
+    .replace(/`([^`\n]*)`/g, (_, code) => {
+      const idx = codeSpans.push(code) - 1;
+      return `\u0000CODE${idx}\u0000`;
+    });
+  s = s
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
     .replace(/^\s{0,3}(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+\.\s+)/gm, '')
-    .replace(/[*_~]{1,3}([^*_~]+)[*_~]{1,3}/g, '$1')
+    .replace(/\*\*\*([^*\n]+)\*\*\*/g, '$1')
+    .replace(/\*\*([^*\n]+)\*\*/g, '$1')
+    .replace(/(^|[^\w])__([^_\n]+)__(?=[^\w]|$)/g, '$1$2')
+    .replace(/~~([^~\n]+)~~/g, '$1')
+    .replace(/(^|[^\w*])\*([^*\n]+)\*(?=[^\w*]|$)/g, '$1$2')
+    .replace(/(^|[^\w])_([^_\n]+)_(?=[^\w]|$)/g, '$1$2')
+    .replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeSpans[Number(idx)] ?? '')
     .replace(/\s+/g, ' ')
     .trim();
+  return s;
 }
 
 function resolveSessionDisplayTurnCount(sessionKey) {
@@ -8586,8 +8633,10 @@ function renderAcpTurnCard(turn) {
     const isSysOpen = Boolean(lc._openSysCtx?.[turn.turnIndex]);
     const tags = summarizeInjectedContextTags(systemContext);
     return `
-      <details data-turn-sysctx="${turn.turnIndex}" ${isSysOpen ? 'open' : ''} class="text-right">
-        <summary class="inline-flex items-center gap-1 cursor-pointer select-none text-[10px] text-slate-400 hover:text-slate-600 px-2 py-0.5 rounded-full bg-slate-100/80 border border-slate-200/80">
+      <details data-turn-sysctx="${turn.turnIndex}" ${isSysOpen ? 'open' : ''} class="group text-right">
+        <summary class="list-none inline-flex items-center gap-1 cursor-pointer select-none text-[10px] text-slate-400 hover:text-slate-600 px-2 py-0.5 rounded-full bg-slate-100/80 border border-slate-200/80">
+          <span class="text-[9px] text-slate-400 group-open:hidden">▸</span>
+          <span class="text-[9px] text-slate-400 hidden group-open:inline">▾</span>
           <span>已自动注入：${esc(tags.join(' · '))}</span>
         </summary>
         <div class="mt-1 text-left rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600 badge-mono whitespace-pre-wrap break-words leading-relaxed">${esc(systemContext)}</div>
@@ -8758,11 +8807,13 @@ function renderAcpTurnCard(turn) {
   const copyAssistantText =
     trimmedAssistantBody || lastHarvest?.parsed?.summary || (lastHarvest?.raw || '');
   const isHarvestOpen = Boolean(lc._openHarvest?.[turn.turnIndex]);
+  const isQuietHarvest = isQuietPassHarvestBlocks(harvestBlocks, Boolean(turn.completed));
   const harvestHtml = renderAcpTurnHarvestDetails(
     harvestBlocks,
     turn.turnIndex,
     isHarvestOpen,
-    Boolean(turn.completed)
+    Boolean(turn.completed),
+    { quiet: isQuietHarvest }
   );
   const proseHtml = trimmedAssistantBody
     ? feRenderMarkdownSafe(trimmedAssistantBody, wsCtx)
@@ -8797,6 +8848,7 @@ function renderAcpTurnCard(turn) {
             ${activeBadge}
           </div>
           <div class="flex items-center gap-1.5">
+            ${isQuietHarvest ? `<button type="button" data-action="wc-toggle-turn-harvest" data-turn="${turn.turnIndex}" aria-expanded="${isHarvestOpen ? 'true' : 'false'}" class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border ${isHarvestOpen ? 'border-emerald-300 bg-emerald-50 text-emerald-700' : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-500 hover:text-slate-700'}" title="结构化收割已通过 (PASS)，点击${isHarvestOpen ? '收起' : '展开'}收割明细"><span class="text-emerald-600 font-bold">✓</span><span>收割</span><span class="text-[9px] text-slate-400">${isHarvestOpen ? '▾' : '▸'}</span></button>` : ''}
             ${copyAssistantText ? `<button type="button" data-action="copy-text" data-copy="${esc(copyAssistantText)}" class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-600">复制回复</button>` : ''}
             ${turn.optimisticFailed && cleanUserText ? `<button type="button" data-action="wc-retry-turn" data-prompt="${esc(cleanUserText)}" class="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold">重试发送</button>` : ''}
           </div>
@@ -9569,15 +9621,16 @@ function collectWorkspaceSubSessions() {
     const isAwaitingInput = itemSt === 'AWAITING_INPUT';
     const isQueued = ['READY', 'PENDING', 'PAUSED'].includes(itemSt);
     const isFailed = itemSt === 'FAILED';
-    const isIdleLive = Boolean(liveSess && !isRunning) || itemSt === 'SESSION_IDLE';
     const isAwaitingReview =
       !isRunning &&
       !isAwaitingInput &&
       !isQueued &&
       !isFailed &&
-      !isIdleLive &&
       Boolean(draftId) &&
-      linkedDraft?.status === 'DISPATCHED';
+      linkedDraft?.status === 'DISPATCHED' &&
+      (itemSt === 'COMPLETED' || itemSt === 'SESSION_IDLE' || !liveSess);
+    const hasLiveSession = Boolean(liveSess && !isRunning);
+    const isIdleLive = !isAwaitingReview && (hasLiveSession || itemSt === 'SESSION_IDLE');
 
     let stateCode = 'closed';
     let sortRank = 60;
@@ -9587,6 +9640,9 @@ function collectWorkspaceSubSessions() {
     } else if (isRunning) {
       stateCode = 'running';
       sortRank = 20;
+    } else if (isAwaitingReview) {
+      stateCode = 'awaiting_review';
+      sortRank = 25;
     } else if (isIdleLive) {
       stateCode = 'idle_live';
       sortRank = 30;
@@ -9596,9 +9652,6 @@ function collectWorkspaceSubSessions() {
     } else if (isQueued) {
       stateCode = 'queued';
       sortRank = 40;
-    } else if (isAwaitingReview) {
-      stateCode = 'awaiting_review';
-      sortRank = 45;
     }
 
     const turnCount =
@@ -9633,6 +9686,7 @@ function collectWorkspaceSubSessions() {
       latestItem,
       itemStatus: itemSt,
       liveSess,
+      hasLiveSession,
       turnCount,
       modelName,
       outcomePreview,
@@ -9723,7 +9777,7 @@ function renderConsoleSubSessionsBar() {
       );
       const canStart = r.stateCode === 'queued' && !wsBlockedOrPaused && unmetDeps.length === 0 && itemId;
       const canInterrupt = (r.stateCode === 'running' || r.stateCode === 'awaiting_input') && lc.interactive;
-      const canReclaim = r.stateCode === 'idle_live' && lc.interactive;
+      const canReclaim = (r.stateCode === 'idle_live' || (r.stateCode === 'awaiting_review' && r.hasLiveSession)) && lc.interactive;
       const canReviewDraft =
         Boolean(r.draftId) &&
         r.draftStatus === 'DISPATCHED' &&
@@ -9731,7 +9785,8 @@ function renderConsoleSubSessionsBar() {
       const canFollowup =
         Boolean(r.draftId) &&
         r.draftStatus === 'DISPATCHED' &&
-        ['awaiting_review', 'failed'].includes(r.stateCode);
+        ['awaiting_review', 'failed'].includes(r.stateCode) &&
+        r.itemStatus !== 'SESSION_IDLE';
       const previewTxt = r.outcomePreview
         ? stripConsolePreviewMarkdown(r.outcomePreview).slice(0, 90)
         : '';
@@ -9745,7 +9800,7 @@ function renderConsoleSubSessionsBar() {
           ${RECLAIM_BADGE_MAP[r.reclaimStatus] || ''}
           ${r.modelName ? `<span class="badge-mono text-[10px] text-indigo-700 bg-indigo-50 px-1 rounded">${esc(r.modelName)}</span>` : ''}
           ${r.turnCount ? `<span class="text-[10px] text-slate-500">${r.turnCount} 轮</span>` : ''}
-          ${previewTxt ? `<span class="text-[10px] text-slate-500 truncate max-w-[180px]" title="${esc(r.outcomePreview)}">· ${esc(previewTxt)}</span>` : ''}
+          ${previewTxt ? `<span class="text-[10px] text-slate-500 truncate max-w-[180px]" title="${esc(previewTxt)}">· ${esc(previewTxt)}</span>` : ''}
           <div class="inline-flex items-center gap-1 ml-0.5">
             ${
               isCurrent
@@ -12941,6 +12996,8 @@ document.getElementById('wc-subsessions-bar')?.addEventListener('click', async e
       renderWorkspaceConsoleControls();
       renderConsoleSubSessionsBar();
       scheduleSubSessionDetailRefresh(lc.wsId);
+      draftsMod?.refreshDraftsBadge?.();
+      loadWorkspaceHarvestAudit(lc.wsId, { refresh: true, silent: true });
     } catch (err) {
       toast(`回收子会话失败：${err.message}`, true);
     } finally {
@@ -12995,6 +13052,8 @@ document.getElementById('wc-subsessions-bar')?.addEventListener('click', async e
       if (resp?.session_key) ensureSessionBucket(resp.session_key);
       toast(`已发起补充执行${resp?.session_key ? `（子会话 ${resp.session_key}）` : ''}`);
       scheduleSubSessionDetailRefresh(lc.wsId);
+      draftsMod?.refreshDraftsBadge?.();
+      loadWorkspaceHarvestAudit(lc.wsId, { refresh: true, silent: true });
     } catch (err) {
       toast(`发起补充执行失败：${err.message}`, true);
     } finally {
@@ -13028,6 +13087,8 @@ document.getElementById('wc-subsessions-bar')?.addEventListener('click', async e
       renderWorkspaceConsoleControls();
       renderConsoleSubSessionsBar();
       scheduleSubSessionDetailRefresh(lc.wsId);
+      draftsMod?.refreshDraftsBadge?.();
+      loadWorkspaceHarvestAudit(lc.wsId, { refresh: true, silent: true });
     } catch (err) {
       toast(`验收失败：${err.message}`, true);
     } finally {
@@ -13628,6 +13689,43 @@ document.getElementById('wc-pty-size')?.addEventListener('change', async e => {
       syncConsoleJumpBottomBtn();
     }
   };
+  vp?.addEventListener(
+    'toggle',
+    e => {
+      const det = e.target;
+      if (!det || det.tagName !== 'DETAILS') return;
+      const lc = state.liveConsole;
+      if (!lc || lc.channel !== 'acp') return;
+      let turnKey = null;
+      if (det.hasAttribute('data-turn-harvest')) {
+        turnKey = det.getAttribute('data-turn-harvest');
+        lc._openHarvest = lc._openHarvest || {};
+        lc._openHarvest[turnKey] = Boolean(det.open);
+        if (det.getAttribute('data-harvest-quiet') === '1') {
+          det.classList.toggle('hidden', !det.open);
+        }
+      } else if (det.hasAttribute('data-turn-sysctx')) {
+        turnKey = det.getAttribute('data-turn-sysctx');
+        lc._openSysCtx = lc._openSysCtx || {};
+        lc._openSysCtx[turnKey] = Boolean(det.open);
+      } else if (det.hasAttribute('data-turn-thought')) {
+        turnKey = det.getAttribute('data-turn-thought');
+        lc._openThoughts = lc._openThoughts || {};
+        lc._openThoughts[turnKey] = Boolean(det.open);
+      }
+      if (turnKey != null) {
+        const cardNode = det.closest?.('[data-turn-card]');
+        const bucket = lc.turnsBySession?.[lc.sessionKey];
+        const t = bucket?.turns?.[turnKey] || bucket?.turns?.[Number(turnKey)];
+        if (cardNode && t) {
+          const execById = new Map((lc.executions || []).map(ex => [ex.exec_id, ex]));
+          const nextSig = computeAcpTurnRenderSig(t, lc, getConsoleWorkspace(), execById);
+          if (nextSig !== null) cardNode._turnSig = nextSig;
+        }
+      }
+    },
+    true
+  );
   vp?.addEventListener('wheel', cancelSmoothJump, { passive: true });
   vp?.addEventListener('touchstart', cancelSmoothJump, { passive: true });
   vp?.addEventListener('pointerdown', cancelSmoothJump, { passive: true });
@@ -13996,6 +14094,40 @@ document.addEventListener('click', async e => {
       state.liveConsole._expandedExecTurns = state.liveConsole._expandedExecTurns || {};
       state.liveConsole._expandedExecTurns[turnNum] = !state.liveConsole._expandedExecTurns[turnNum];
       renderConsoleOutput();
+    } else if (action === 'wc-toggle-turn-harvest') {
+      const turnNum = btn.dataset.turn;
+      const lc = state.liveConsole;
+      lc._openHarvest = lc._openHarvest || {};
+      const nextOpen = !Boolean(lc._openHarvest[turnNum]);
+      lc._openHarvest[turnNum] = nextOpen;
+      const cardNode = btn.closest?.('[data-turn-card]');
+      const det = Array.from(cardNode?.querySelectorAll?.('details[data-turn-harvest]') || []).find(
+        el => el.getAttribute('data-turn-harvest') === String(turnNum)
+      );
+      if (det) {
+        det.open = nextOpen;
+        if (det.getAttribute('data-harvest-quiet') === '1') {
+          det.classList.toggle('hidden', !nextOpen);
+        }
+        btn.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+        btn.className = `inline-flex items-center gap-1 px-1.5 py-0.5 rounded border ${
+          nextOpen
+            ? 'border-emerald-300 bg-emerald-50 text-emerald-700'
+            : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-500 hover:text-slate-700'
+        }`;
+        btn.title = `结构化收割已通过 (PASS)，点击${nextOpen ? '收起' : '展开'}收割明细`;
+        const arrowEl = btn.lastElementChild;
+        if (arrowEl) arrowEl.textContent = nextOpen ? '▾' : '▸';
+        const bucket = lc.turnsBySession?.[lc.sessionKey];
+        const t = bucket?.turns?.[turnNum] || bucket?.turns?.[Number(turnNum)];
+        if (cardNode && t) {
+          const execById = new Map((lc.executions || []).map(ex => [ex.exec_id, ex]));
+          const nextSig = computeAcpTurnRenderSig(t, lc, getConsoleWorkspace(), execById);
+          if (nextSig !== null) cardNode._turnSig = nextSig;
+        }
+      } else {
+        renderConsoleOutput();
+      }
     } else if (action === 'wc-select-queue') {
       const idx = Number(btn.dataset.idx);
       const q = state.liveConsole.queuedPrompts || [];
@@ -20132,7 +20264,9 @@ document.addEventListener('click', async e => {
         state.liveConsole.fullscreen = false;
         syncWorkspaceConsoleHeaderMeta();
       }
-      draftsMod?.openDispatchedForWorkspace?.(wsId, { skipLoad: true });
+      const rpt = state.wsHarvestAuditById[wsId];
+      const execState = Number(rpt?.awaiting_review_drafts || 0) > 0 ? 'AWAITING_REVIEW' : 'ALL';
+      draftsMod?.openDispatchedForWorkspace?.(wsId, { skipLoad: true, execState });
       switchTab('drafts');
     } else if (act === 'sync-delivery') {
       if (state.wsHarvestAuditSyncingByWs[wsId] || state.wsHarvestAuditCleaningByWs[wsId]) {
@@ -20170,7 +20304,7 @@ document.addEventListener('click', async e => {
         }
         const msg =
           cnt === 0
-            ? '当前工作区无待同步的 DISPATCHED 草案'
+            ? '当前工作区无待同步交付记录的已分派草案'
             : res?.deferred_draft_md_flush
               ? `已落库交付状态（${cnt} 份草案）；工作区运行中，将在空闲后自动回刷 DRAFT.md`
               : flushedCnt > 0
@@ -23329,6 +23463,12 @@ draftsMod = initDraftsModule({
   stripPreviewMarkdown: stripConsolePreviewMarkdown,
   renderMarkdownSafe: feRenderMarkdownSafe,
   applySandboxedHtmlIframe,
+  onDraftsMutated: wsId => {
+    const targetWsId = wsId || (state.liveConsole?.open ? state.liveConsole.wsId : '');
+    if (targetWsId && state.liveConsole?.open && state.liveConsole.wsId === targetWsId) {
+      loadWorkspaceHarvestAudit(targetWsId, { refresh: true, silent: true });
+    }
+  },
 });
 
 [

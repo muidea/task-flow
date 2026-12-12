@@ -12028,3 +12028,364 @@ async fn dispatched_data_repo_head_sha_capture_backfill_followup_and_reset() {
         Some("1234567abcdef")
     );
 }
+
+#[tokio::test]
+async fn draft_completed_session_idle_guards_and_harvest_audit_cache_invalidations() {
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    repo.create_workspace(
+        CreateWorkspaceRequest {
+            workspace_id: Some("ws-dguard".into()),
+            name: "WS Draft Guards".into(),
+            owner_group: "core".into(),
+            common_goal: "verify draft guards and audit invalidations".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some("ws-dguard".into()),
+            seed_files: vec![],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    repo.upsert_node(CreateNodeRequest {
+        node_id: Some("node-dg".into()),
+        name: "Node DG".into(),
+        endpoint: "http://127.0.0.1:9903".into(),
+        zone: "AZ-1".into(),
+        capability_tags: vec![],
+        max_slots: 2,
+        disk_total_mb: 10_000,
+        disk_used_mb: 100,
+        host_info: None,
+    })
+    .await
+    .unwrap();
+
+    let mk_draft = |raw: &str| {
+        repo.create_draft(taskflow_storage::CreateDraftRecord {
+            draft_id: None,
+            raw_content: raw.into(),
+            source: taskflow_proto::DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            title: Some(raw.into()),
+            domain: Some(taskflow_proto::DraftDomain::Work),
+            kind: Some(taskflow_proto::DraftKind::Todo),
+            tags: vec![],
+            priority: None,
+            initial_locked_fields: None,
+            ..Default::default()
+        })
+    };
+
+    let d1 = mk_draft("guard draft 1").await.unwrap();
+    let disp1 = repo
+        .dispatch_draft_work_task_atomic(taskflow_storage::AtomicWorkTaskDraftDispatch {
+            draft_id: d1.draft_id.clone(),
+            dispatched_mode: taskflow_proto::DraftDispatchMode::WorkTask,
+            workspace_id: "ws-dguard".into(),
+            existing_task_id: None,
+            create_task_req: Some(CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: None,
+                name: "Task DG 1".into(),
+                goal_description: "Goal DG 1".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            }),
+            create_item_req: CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "Item DG 1".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({ "session_key": "draft-dg-1", "prompt": "go" })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+            session_key: Some("draft-dg-1".into()),
+            commit_sha: None,
+            attachment_updates: vec![],
+        })
+        .await
+        .unwrap();
+
+    // 1. QUEUED DISPATCHED draft cannot be archived directly via patch_draft
+    let err_arch_queued = repo
+        .patch_draft(
+            &d1.draft_id,
+            taskflow_proto::PatchDraftRequest {
+                status: Some(taskflow_proto::DraftStatus::Archived),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err_arch_queued, TaskFlowError::Conflict(_)));
+
+    // 2. RUNNING DISPATCHED draft rejects both ARCHIVED and COMPLETED
+    let ord = repo
+        .create_migration_order(
+            "ws-dguard",
+            &MigrateWorkspaceRequest {
+                target_node_id: Some("node-dg".into()),
+                mode: MigrationMode::LiveCheckpoint,
+                operator: "admin".into(),
+                reason: "bind".into(),
+                force_takeover: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (ws_act, _) = repo
+        .atomic_handover_epoch(
+            "ws-dguard",
+            &ord.order_id,
+            Some("node-dg"),
+            WorkspaceStatus::Active,
+        )
+        .await
+        .unwrap();
+    let tok = ws_act.instance_token.clone().unwrap();
+    repo.mark_item_dispatched_running("ws-dguard", &disp1.item.item_id, ws_act.current_epoch)
+        .await
+        .unwrap();
+    assert!(matches!(
+        repo.patch_draft(
+            &d1.draft_id,
+            taskflow_proto::PatchDraftRequest {
+                status: Some(taskflow_proto::DraftStatus::Archived),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err(),
+        TaskFlowError::Conflict(_)
+    ));
+    assert!(matches!(
+        repo.patch_draft(
+            &d1.draft_id,
+            taskflow_proto::PatchDraftRequest {
+                status: Some(taskflow_proto::DraftStatus::Completed),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err(),
+        TaskFlowError::Conflict(_)
+    ));
+
+    // 3. Commit SessionIdle -> AWAITING_REVIEW; ARCHIVED still blocked, COMPLETED allowed with MANUAL_REVIEW
+    repo.commit_authoritative_state(
+        "ws-dguard",
+        CommitWorkspaceStateRequest {
+            epoch: ws_act.current_epoch,
+            context_revision: 1,
+            instance_token: tok,
+            git_branch: "ws/ep1".into(),
+            git_commit_sha: sha1_hex('c'),
+            context_digest_sha256: sha256_hex('d'),
+            trigger_task_id: Some(disp1.task.task_id.clone()),
+            trigger_item_id: Some(disp1.item.item_id.clone()),
+            active_item_cursor: json!({}),
+            purged_ephemeral_count: 0,
+            committed_by_node: Some("node-dg".into()),
+            commit_reason: CommitReason::IdleSuspend,
+            item_status: Some(TaskItemStatus::SessionIdle),
+            item_progress_pct: Some(100),
+            structured_outcome: Some(json!({ "response_preview": "idle done" })),
+            item_error: None,
+            data_repo_branch: None,
+            data_repo_commit_sha: None,
+            runtime_seq: 0,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_draft(&d1.draft_id)
+            .await
+            .unwrap()
+            .execution
+            .unwrap()
+            .summary_state,
+        "AWAITING_REVIEW"
+    );
+    assert!(matches!(
+        repo.patch_draft(
+            &d1.draft_id,
+            taskflow_proto::PatchDraftRequest {
+                status: Some(taskflow_proto::DraftStatus::Archived),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err(),
+        TaskFlowError::Conflict(_)
+    ));
+
+    let done1 = repo
+        .patch_draft(
+            &d1.draft_id,
+            taskflow_proto::PatchDraftRequest {
+                status: Some(taskflow_proto::DraftStatus::Completed),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(done1.status, taskflow_proto::DraftStatus::Completed);
+    assert_eq!(done1.completed_by.as_deref(), Some("MANUAL_REVIEW"));
+    // COMPLETED draft with SessionIdle item must report summary_state == COMPLETED and be excluded from AWAITING_REVIEW filter
+    assert_eq!(
+        done1.execution.as_ref().map(|e| e.summary_state.as_str()),
+        Some("COMPLETED")
+    );
+    let rev_list = repo
+        .list_drafts(&taskflow_proto::DraftListQuery {
+            status: Some("ALL".into()),
+            exec_state: Some("AWAITING_REVIEW".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        !rev_list.entries.iter().any(|e| e.draft_id == d1.draft_id),
+        "COMPLETED draft must not leak into exec_state=AWAITING_REVIEW list"
+    );
+
+    // 4. complete_session_idle_items_for_session & delete_task_item invalidate harvest audit,
+    //    and archiving TARGET_DELETED draft clears delivery_md_pending
+    let report = taskflow_proto::WorkspaceHarvestAuditReport {
+        workspace_id: "ws-dguard".into(),
+        level: taskflow_proto::HarvestAuditLevel::Healthy,
+        audited_at: "2026-12-12T00:00:00Z".into(),
+        cached: false,
+        node_online: true,
+        pending_dispatched_drafts: 0,
+        awaiting_review_drafts: 0,
+        tmp_reclaimable_bytes: 0,
+        checks: vec![],
+    };
+    repo.update_workspace_harvest_audit("ws-dguard", Some(&report))
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.complete_session_idle_items_for_session("ws-dguard", "draft-dg-1")
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        repo.get_workspace("ws-dguard")
+            .await
+            .unwrap()
+            .last_harvest_audit
+            .is_none(),
+        "complete_session_idle_items_for_session must invalidate harvest audit"
+    );
+
+    let d2 = mk_draft("guard draft 2").await.unwrap();
+    let disp2 = repo
+        .dispatch_draft_work_task_atomic(taskflow_storage::AtomicWorkTaskDraftDispatch {
+            draft_id: d2.draft_id.clone(),
+            dispatched_mode: taskflow_proto::DraftDispatchMode::WorkTask,
+            workspace_id: "ws-dguard".into(),
+            existing_task_id: None,
+            create_task_req: Some(CreateWorkTaskRequest {
+                task_id: None,
+                seq_order: None,
+                name: "Task DG 2".into(),
+                goal_description: "Goal DG 2".into(),
+                priority: TaskPriority::P2,
+                task_params: json!({}),
+            }),
+            create_item_req: CreateTaskItemRequest {
+                item_id: None,
+                step_index: Some(1),
+                depends_on: vec![],
+                name: "Item DG 2".into(),
+                exec_type: "PROCESS".into(),
+                driver_mode: ExecutionDriverMode::AcpAgent,
+                driver_config: Some(json!({ "session_key": "draft-dg-2", "prompt": "go2" })),
+                exec_command: String::new(),
+                quiesce_hook_cmd: None,
+                env_overrides: BTreeMap::new(),
+                resumable: true,
+                cross_platform: true,
+            },
+            session_key: Some("draft-dg-2".into()),
+            commit_sha: None,
+            attachment_updates: vec![],
+        })
+        .await
+        .unwrap();
+    repo.record_drafts_delivery_state(
+        "ws-dguard",
+        std::slice::from_ref(&d2.draft_id),
+        Some("deadbeef"),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        repo.get_draft(&d2.draft_id)
+            .await
+            .unwrap()
+            .delivery_md_pending
+    );
+
+    repo.update_workspace_harvest_audit("ws-dguard", Some(&report))
+        .await
+        .unwrap();
+    repo.delete_task_item(&disp2.item.item_id).await.unwrap();
+    assert!(
+        repo.get_workspace("ws-dguard")
+            .await
+            .unwrap()
+            .last_harvest_audit
+            .is_none(),
+        "delete_task_item must invalidate harvest audit"
+    );
+    assert_eq!(
+        repo.get_draft(&d2.draft_id)
+            .await
+            .unwrap()
+            .execution
+            .unwrap()
+            .summary_state,
+        "TARGET_DELETED"
+    );
+    let arch2 = repo
+        .patch_draft(
+            &d2.draft_id,
+            taskflow_proto::PatchDraftRequest {
+                status: Some(taskflow_proto::DraftStatus::Archived),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(arch2.status, taskflow_proto::DraftStatus::Archived);
+    assert!(!arch2.delivery_md_pending);
+}

@@ -1558,25 +1558,33 @@ async fn patch_draft(
     let _dispatch_guard =
         DispatchDraftGuard::acquire(s.dispatching_drafts.clone(), &draft_id).await?;
     let archiving = req.status == Some(DraftStatus::Archived);
+    let completing_dispatched = req.status == Some(DraftStatus::Completed);
     let trigger_retriage = req.retriage.unwrap_or(false);
     let async_triage = req.async_triage.unwrap_or(true);
     let lease = s
         .repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    let prev = if archiving {
+    let prev = if archiving || completing_dispatched {
         lease.get_draft(&draft_id).await.ok()
     } else {
         None
     };
     let mut updated = lease.patch_draft(&draft_id, req).await?;
-    if archiving
-        && let Some(d) = prev.as_ref()
+    if let Some(d) = prev.as_ref()
+        && d.status == DraftStatus::Dispatched
         && d.dispatched_session_key
             .as_deref()
             .is_some_and(is_ephemeral_draft_session_key)
     {
-        reclaim_draft_subsession_best_effort(&s, &lease, d, "archive").await;
+        if archiving {
+            reclaim_draft_subsession_best_effort(&s, &lease, d, "archive").await;
+        } else if completing_dispatched {
+            reclaim_draft_subsession_best_effort(&s, &lease, d, "complete").await;
+            if let Ok(latest) = lease.get_draft(&draft_id).await {
+                updated = latest;
+            }
+        }
     }
     if trigger_retriage
         && matches!(
@@ -3877,8 +3885,29 @@ async fn batch_draft_action(
         match req.action {
             DraftBatchAction::Complete => {
                 let prev = lease.get_draft(&id).await.ok();
+                if let Some(ref d) = prev
+                    && d.status == DraftStatus::Dispatched
+                    && matches!(
+                        d.execution.as_ref().map(|e| e.summary_state.as_str()),
+                        Some("RUNNING" | "AWAITING_INPUT")
+                    )
+                {
+                    resp.skipped.push(BatchDraftSkippedItem {
+                        draft_id: id,
+                        reason: "draft is currently running or awaiting input and cannot be batch-completed".to_string(),
+                    });
+                    continue;
+                }
+                let completed_by = if prev
+                    .as_ref()
+                    .is_some_and(|d| d.status == DraftStatus::Dispatched)
+                {
+                    "MANUAL_REVIEW"
+                } else {
+                    "MANUAL"
+                };
                 match lease
-                    .complete_draft(&id, req.resolution_summary.clone(), "MANUAL")
+                    .complete_draft(&id, req.resolution_summary.clone(), completed_by)
                     .await
                 {
                     Ok(_) => {

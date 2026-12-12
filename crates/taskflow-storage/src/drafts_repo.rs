@@ -790,7 +790,13 @@ fn derive_execution_summary_state(inp: &ExecSummaryInput<'_>) -> String {
         return match ist {
             TaskItemStatus::AwaitingInput => "AWAITING_INPUT",
             TaskItemStatus::Running => "RUNNING",
-            TaskItemStatus::SessionIdle => "AWAITING_REVIEW",
+            TaskItemStatus::SessionIdle => {
+                if inp.draft_status == DraftStatus::Completed {
+                    "COMPLETED"
+                } else {
+                    "AWAITING_REVIEW"
+                }
+            }
             TaskItemStatus::Completed => {
                 if inp.draft_status == DraftStatus::Completed {
                     "COMPLETED"
@@ -1714,6 +1720,9 @@ impl TaskFlowRepo {
 
         if let Some(ref wanted_exec) = exec_filter {
             entries.retain(|e| {
+                if e.status != DraftStatus::Dispatched {
+                    return false;
+                }
                 let Some(ref ex) = e.execution else {
                     return false;
                 };
@@ -1916,13 +1925,43 @@ impl TaskFlowRepo {
             }
             if let Some(next_st) = req.status
                 && next_st != existing.status
-                && !matches!(next_st, DraftStatus::Archived | DraftStatus::Completed)
             {
-                return Err(TaskFlowError::Conflict(format!(
-                    "cannot transition draft '{}' from DISPATCHED to {}",
-                    draft_id,
-                    next_st.as_str()
-                )));
+                if !matches!(next_st, DraftStatus::Archived | DraftStatus::Completed) {
+                    return Err(TaskFlowError::Conflict(format!(
+                        "cannot transition draft '{}' from DISPATCHED to {}",
+                        draft_id,
+                        next_st.as_str()
+                    )));
+                }
+                let mut enriched = vec![existing.clone()];
+                enrich_draft_executions_conn(&mut tx, &mut enriched).await?;
+                let summary_st = enriched
+                    .first()
+                    .and_then(|d| d.execution.as_ref())
+                    .map(|e| e.summary_state.as_str());
+                if next_st == DraftStatus::Archived
+                    && matches!(
+                        summary_st,
+                        Some(
+                            "RUNNING" | "AWAITING_INPUT" | "QUEUED" | "PAUSED" | "AWAITING_REVIEW"
+                        )
+                    )
+                {
+                    return Err(TaskFlowError::Conflict(format!(
+                        "draft '{}' is DISPATCHED ({}) and cannot be archived directly; complete or reopen it first",
+                        draft_id,
+                        summary_st.unwrap_or("ACTIVE")
+                    )));
+                }
+                if next_st == DraftStatus::Completed
+                    && matches!(summary_st, Some("RUNNING" | "AWAITING_INPUT"))
+                {
+                    return Err(TaskFlowError::Conflict(format!(
+                        "draft '{}' is currently {} and cannot be marked COMPLETED",
+                        draft_id,
+                        summary_st.unwrap_or("ACTIVE")
+                    )));
+                }
             }
         }
 
@@ -2091,10 +2130,26 @@ impl TaskFlowRepo {
             None => existing.matched_workspace_id,
         };
         let status = req.status.unwrap_or(existing.status);
-        let resolution_summary = match req.resolution_summary {
+        let mut resolution_summary = match req.resolution_summary {
             Some(s) => normalize_opt_str(Some(s)).map(|v| truncate_chars(&v, 2000)),
             None => existing.resolution_summary,
         };
+        if status == DraftStatus::Completed
+            && existing.status != DraftStatus::Completed
+            && resolution_summary.is_none()
+            && let Some(ref iid) = existing.dispatched_item_id
+            && !iid.trim().is_empty()
+        {
+            let outcome_row: Option<(Option<String>,)> =
+                sqlx::query_as("SELECT structured_outcome_json FROM task_items WHERE item_id = ?")
+                    .bind(iid)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+            if let Some((Some(outcome_json),)) = outcome_row {
+                resolution_summary = extract_outcome_preview(Some(&outcome_json), 600);
+            }
+        }
 
         let mut locked_vec: Vec<String> = locked.into_iter().collect();
         locked_vec.sort();
@@ -2103,7 +2158,13 @@ impl TaskFlowRepo {
             if status == DraftStatus::Completed && existing.status != DraftStatus::Completed {
                 (
                     existing.completed_at.or_else(|| Some(now.clone())),
-                    existing.completed_by.or_else(|| Some("MANUAL".to_string())),
+                    existing.completed_by.or_else(|| {
+                        Some(if existing.status == DraftStatus::Dispatched {
+                            "MANUAL_REVIEW".to_string()
+                        } else {
+                            "MANUAL".to_string()
+                        })
+                    }),
                 )
             } else {
                 (existing.completed_at, existing.completed_by)
@@ -2116,6 +2177,7 @@ impl TaskFlowRepo {
                 domain = ?, kind = ?, tags_json = ?, priority = ?,
                 matched_workspace_id = ?, match_confidence = ?, match_reason = ?,
                 status = ?, completed_at = ?, completed_by = ?, resolution_summary = ?,
+                delivery_md_pending = CASE WHEN ? = 'ARCHIVED' THEN 0 ELSE delivery_md_pending END,
                 user_locked_fields_json = ?, updated_at = ?
             WHERE draft_id = ?
             "#,
@@ -2136,6 +2198,7 @@ impl TaskFlowRepo {
         .bind(&completed_at)
         .bind(&completed_by)
         .bind(&resolution_summary)
+        .bind(status.as_str())
         .bind(serde_json::to_string(&locked_vec).unwrap_or_else(|_| "[]".into()))
         .bind(&now)
         .bind(draft_id)
@@ -4676,7 +4739,27 @@ impl TaskFlowRepo {
         }
         let mut tx = self.begin_write().await?;
         let now = now_utc_str();
+        let mut invalidated_ws: HashSet<String> = HashSet::new();
         for chunk in draft_ids.chunks(200) {
+            let mut ws_qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+                "SELECT DISTINCT dispatched_workspace_id FROM draft_entries WHERE subsession_reclaim_status = 'MAIN_RECLAIMING' AND dispatched_workspace_id IS NOT NULL AND draft_id IN (",
+            );
+            {
+                let mut sep = ws_qb.separated(", ");
+                for id in chunk {
+                    sep.push_bind(id);
+                }
+            }
+            ws_qb.push(")");
+            let ws_rows: Vec<(String,)> = ws_qb
+                .build_query_as()
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            for (ws_id,) in ws_rows {
+                invalidated_ws.insert(ws_id);
+            }
+
             let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
                 "UPDATE draft_entries SET subsession_reclaim_status = 'PENDING_MAIN_RECLAIM', main_review_item_id = NULL, main_review_turn_id = NULL, updated_at = ",
             );
@@ -4690,6 +4773,9 @@ impl TaskFlowRepo {
             }
             qb.push(")");
             qb.build().execute(&mut *tx).await.map_err(db_err)?;
+        }
+        for ws_id in invalidated_ws {
+            invalidate_workspace_harvest_audit_tx(&mut tx, &ws_id).await?;
         }
         tx.commit().await.map_err(db_err)?;
         Ok(())
@@ -4723,6 +4809,9 @@ impl TaskFlowRepo {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() > 0 {
+            invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id).await?;
+        }
         tx.commit().await.map_err(db_err)?;
         Ok(res.rows_affected())
     }
@@ -5527,6 +5616,9 @@ impl TaskFlowRepo {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() > 0 {
+            invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id).await?;
+        }
         tx.commit().await.map_err(db_err)?;
         Ok(res.rows_affected())
     }
@@ -5568,6 +5660,9 @@ impl TaskFlowRepo {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() > 0 {
+            invalidate_workspace_harvest_audit_tx(&mut tx, workspace_id).await?;
+        }
         tx.commit().await.map_err(db_err)?;
         Ok(res.rows_affected())
     }
