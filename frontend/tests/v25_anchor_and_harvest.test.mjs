@@ -383,6 +383,51 @@ test('renderWorkspaceConsoleHarvestAuditPill and renderHarvestAuditModal stay CS
   assert.ok(modalBody.innerHTML.includes('&lt;script&gt;bad()&lt;/script&gt;'));
   assert.ok(!/onclick\s*=/i.test(modalBody.innerHTML), 'modal HTML must not contain inline handlers');
   assert.ok(!/onclick\s*=/i.test(indexHtmlRaw.slice(indexHtmlRaw.indexOf('harvest-audit-modal'))));
+
+  // Distinguish awaiting_review_drafts vs in-flight dispatched drafts (while preserving legacy fallback)
+  state.wsHarvestAuditById['WS-V25'] = {
+    workspace_id: 'WS-V25',
+    level: 'ATTENTION',
+    audited_at: '2026-12-12T09:00:00Z',
+    cached: false,
+    node_online: true,
+    pending_dispatched_drafts: 2,
+    awaiting_review_drafts: 1,
+    tmp_reclaimable_bytes: 0,
+    checks: [],
+  };
+  app.renderWorkspaceConsoleHarvestAuditPill();
+  assert.ok(pill.innerHTML.includes('1 待验收 · 1 推进中'), `got: ${pill.innerHTML}`);
+  app.renderHarvestAuditModal('WS-V25');
+  assert.ok(modalBody.innerHTML.includes('1 待验收 · 1 推进中'), `got: ${modalBody.innerHTML}`);
+
+  state.wsHarvestAuditById['WS-V25'] = {
+    workspace_id: 'WS-V25',
+    level: 'HEALTHY',
+    audited_at: '2026-12-12T09:01:00Z',
+    cached: false,
+    node_online: true,
+    pending_dispatched_drafts: 1,
+    awaiting_review_drafts: 0,
+    tmp_reclaimable_bytes: 0,
+    checks: [],
+  };
+  app.renderWorkspaceConsoleHarvestAuditPill();
+  assert.ok(pill.innerHTML.includes('1 推进中'), `got: ${pill.innerHTML}`);
+  assert.ok(!pill.innerHTML.includes('待验收'), `in-flight-only pill should not say 待验收: ${pill.innerHTML}`);
+
+  state.wsHarvestAuditById['WS-V25'] = {
+    workspace_id: 'WS-V25',
+    level: 'ATTENTION',
+    audited_at: '2026-12-12T09:02:00Z',
+    cached: false,
+    node_online: true,
+    pending_dispatched_drafts: 2,
+    tmp_reclaimable_bytes: 0,
+    checks: [],
+  };
+  app.renderWorkspaceConsoleHarvestAuditPill();
+  assert.ok(pill.innerHTML.includes('2 待验收'), `legacy fallback should say 2 待验收: ${pill.innerHTML}`);
 });
 
 test('TaskFlowApiClient harvest-audit and sync-delivery-state endpoints serialize expected HTTP requests', async () => {

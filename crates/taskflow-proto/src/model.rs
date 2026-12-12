@@ -600,6 +600,8 @@ pub struct WorkspaceHarvestAuditReport {
     #[serde(default)]
     pub pending_dispatched_drafts: u32,
     #[serde(default)]
+    pub awaiting_review_drafts: u32,
+    #[serde(default)]
     pub tmp_reclaimable_bytes: u64,
     #[serde(default)]
     pub checks: Vec<HarvestAuditCheckItem>,

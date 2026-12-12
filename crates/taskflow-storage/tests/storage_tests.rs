@@ -10980,6 +10980,7 @@ async fn v25_delivery_sync_metadata_reclaim_isolation_manifest_caps_and_audit_in
         cached: false,
         node_online: true,
         pending_dispatched_drafts: 0,
+        awaiting_review_drafts: 0,
         tmp_reclaimable_bytes: 0,
         checks: vec![],
     };

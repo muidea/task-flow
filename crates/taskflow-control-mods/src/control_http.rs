@@ -4285,6 +4285,56 @@ fn escalate_audit_level(current: &mut HarvestAuditLevel, target: HarvestAuditLev
     }
 }
 
+fn is_dispatched_draft_awaiting_review(
+    d: &taskflow_proto::DraftEntry,
+    items: &[taskflow_proto::TaskItem],
+    tasks: &[taskflow_proto::WorkTask],
+) -> bool {
+    if let Some(ref iid) = d.dispatched_item_id {
+        return items
+            .iter()
+            .find(|it| &it.item_id == iid)
+            .is_some_and(|it| {
+                matches!(
+                    it.status,
+                    TaskItemStatus::Completed | TaskItemStatus::SessionIdle
+                )
+            });
+    }
+    if let Some(ref tid) = d.dispatched_task_id {
+        return tasks
+            .iter()
+            .find(|t| &t.task_id == tid)
+            .is_some_and(|t| t.status == taskflow_proto::TaskStatus::Completed);
+    }
+    false
+}
+
+fn draft_has_unsynced_data_delivery(
+    d: &taskflow_proto::DraftEntry,
+    effective_data_head: Option<&str>,
+    live_data_dirty: bool,
+) -> bool {
+    if d.delivered_commit_sha.is_some() || d.delivered_release_tag.is_some() {
+        return false;
+    }
+    let Some(cur_head) = effective_data_head.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if live_data_dirty {
+        return true;
+    }
+    if let Some(base_sha) = d
+        .dispatched_data_repo_head_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return base_sha != cur_head;
+    }
+    true
+}
+
 async fn get_workspace_harvest_audit(
     State(s): State<HttpState>,
     headers: HeaderMap,
@@ -4317,6 +4367,7 @@ async fn get_workspace_harvest_audit(
     let node_online = live_node.is_some();
 
     let items = lease.list_workspace_items(&ws_id).await.unwrap_or_default();
+    let tasks = lease.list_work_tasks(&ws_id).await.unwrap_or_default();
     let ws_drafts = lease
         .list_workspace_drafts_for_delivery_sync(&ws_id, None)
         .await
@@ -4475,12 +4526,179 @@ async fn get_workspace_harvest_audit(
         });
     }
 
+    // 3. data_repo_anchor_parity (live probed first so draft_action_sync knows live HEAD & dirty state)
+    let mut live_data_head_sha: Option<String> = None;
+    let mut live_data_dirty = false;
+    let data_repo_check = if ws.process_data_store.as_ref().is_none_or(|p| !p.enabled) {
+        HarvestAuditCheckItem {
+            key: "data_repo_anchor_parity".into(),
+            title: "数据仓库基线与脏工作区核对".into(),
+            status: "SKIPPED".into(),
+            summary: "工作区未启用独立数据目录（process_data_store），已跳过".into(),
+            details: Vec::new(),
+        }
+    } else if let Some(n) = live_node {
+        match fetch_live_workspace_git_status(
+            &s.repo_handle,
+            &s.git_handle,
+            &s.int_http,
+            &s.cluster_token,
+            s.control_advertise_url.as_deref(),
+            &ws,
+            n,
+            &WorkspaceGitStatusQuery {
+                refresh_remote: false,
+                scope: taskflow_proto::GitStatusScopeFilter::Data,
+                force: false,
+                include_diff_stat: true,
+                base_sha: None,
+                ..Default::default()
+            },
+            Duration::from_secs(3),
+        )
+        .await
+        {
+            Ok(live) => {
+                let db_sha = ws.data_repo_head_sha.as_deref();
+                let live_sha = live.data_repo.head_sha.clone();
+                let cfg_branch = ws
+                    .process_data_store
+                    .as_ref()
+                    .and_then(|p| p.effective_branch());
+                let live_branch = live.data_repo.branch.as_deref();
+                let dirty_flag =
+                    live.data_repo.has_uncommitted_changes || live.data_repo.dirty_count > 0;
+                if live.data_repo.error.is_none() && live.data_repo.is_git_repo {
+                    live_data_head_sha = live_sha.clone();
+                    live_data_dirty = dirty_flag;
+                }
+                if let Some(ref err_msg) = live.data_repo.error {
+                    escalate_audit_level(&mut level, HarvestAuditLevel::Attention);
+                    HarvestAuditCheckItem {
+                        key: "data_repo_anchor_parity".into(),
+                        title: "数据仓库基线与脏工作区核对".into(),
+                        status: "WARN".into(),
+                        summary: "节点数据仓库状态探测返回异常".into(),
+                        details: vec![err_msg.clone()],
+                    }
+                } else if !live.data_repo.is_git_repo {
+                    escalate_audit_level(&mut level, HarvestAuditLevel::Drift);
+                    HarvestAuditCheckItem {
+                        key: "data_repo_anchor_parity".into(),
+                        title: "数据仓库基线与脏工作区核对".into(),
+                        status: "WARN".into(),
+                        summary: "已启用独立数据目录但节点路径尚非有效 Git 仓库".into(),
+                        details: live.data_repo.local_path.into_iter().collect(),
+                    }
+                } else if let (Some(cfg_br), Some(live_br)) = (cfg_branch.as_deref(), live_branch)
+                    && cfg_br != live_br
+                {
+                    escalate_audit_level(&mut level, HarvestAuditLevel::Drift);
+                    HarvestAuditCheckItem {
+                        key: "data_repo_anchor_parity".into(),
+                        title: "数据仓库基线与脏工作区核对".into(),
+                        status: "WARN".into(),
+                        summary: format!(
+                            "节点数据仓库分支 ({live_br}) 与配置分支 ({cfg_br}) 不一致"
+                        ),
+                        details: live.data_repo.diff_stat_summary.into_iter().collect(),
+                    }
+                } else if let (Some(a), Some(b)) = (db_sha, live_sha.as_deref())
+                    && a != b
+                {
+                    escalate_audit_level(&mut level, HarvestAuditLevel::Drift);
+                    HarvestAuditCheckItem {
+                        key: "data_repo_anchor_parity".into(),
+                        title: "数据仓库基线与脏工作区核对".into(),
+                        status: "WARN".into(),
+                        summary: format!("节点数据仓库 HEAD ({b}) 与控制面记录 ({a}) 不一致"),
+                        details: live.data_repo.diff_stat_summary.into_iter().collect(),
+                    }
+                } else if let Some(a) = db_sha
+                    && live_sha.is_none()
+                {
+                    escalate_audit_level(&mut level, HarvestAuditLevel::Drift);
+                    HarvestAuditCheckItem {
+                        key: "data_repo_anchor_parity".into(),
+                        title: "数据仓库基线与脏工作区核对".into(),
+                        status: "WARN".into(),
+                        summary: format!(
+                            "控制面记录数据仓库基线 ({a})，但节点端未读取到 HEAD 提交"
+                        ),
+                        details: live.data_repo.diff_stat_summary.into_iter().collect(),
+                    }
+                } else if live.data_repo.has_uncommitted_changes
+                    || live.data_repo.ahead_count.unwrap_or(0) > 0
+                {
+                    escalate_audit_level(&mut level, HarvestAuditLevel::Attention);
+                    let mut details = Vec::new();
+                    if let Some(ds) = live.data_repo.diff_stat_summary {
+                        details.push(ds);
+                    }
+                    HarvestAuditCheckItem {
+                        key: "data_repo_anchor_parity".into(),
+                        title: "数据仓库基线与脏工作区核对".into(),
+                        status: "WARN".into(),
+                        summary: format!(
+                            "数据仓库存在 {} 项未提交变更或 {} 个待推送提交",
+                            live.data_repo.dirty_count,
+                            live.data_repo.ahead_count.unwrap_or(0)
+                        ),
+                        details,
+                    }
+                } else {
+                    HarvestAuditCheckItem {
+                        key: "data_repo_anchor_parity".into(),
+                        title: "数据仓库基线与脏工作区核对".into(),
+                        status: "OK".into(),
+                        summary: format!(
+                            "数据目录与控制面基线一致（dirty=0, sha={}）",
+                            live_sha.as_deref().unwrap_or("-")
+                        ),
+                        details: Vec::new(),
+                    }
+                }
+            }
+            Err(err) => {
+                any_live_probe_failed = true;
+                escalate_audit_level(&mut level, HarvestAuditLevel::Attention);
+                HarvestAuditCheckItem {
+                    key: "data_repo_anchor_parity".into(),
+                    title: "数据仓库基线与脏工作区核对".into(),
+                    status: "SKIPPED".into(),
+                    summary: format!("节点探测超时或不可达，已降级跳过: {err}"),
+                    details: Vec::new(),
+                }
+            }
+        }
+    } else {
+        HarvestAuditCheckItem {
+            key: "data_repo_anchor_parity".into(),
+            title: "数据仓库基线与脏工作区核对".into(),
+            status: "SKIPPED".into(),
+            summary: "工作区未绑定在线健康节点或处于迁移中，已跳过实时数据目录探测".into(),
+            details: Vec::new(),
+        }
+    };
+
     // 2. draft_action_sync
     let dispatched_drafts: Vec<_> = ws_drafts
         .iter()
         .filter(|d| d.status == taskflow_proto::DraftStatus::Dispatched)
         .collect();
     let pending_dispatched_drafts = dispatched_drafts.len() as u32;
+    let awaiting_review_drafts = dispatched_drafts
+        .iter()
+        .filter(|d| is_dispatched_draft_awaiting_review(d, &items, &tasks))
+        .count() as u32;
+    let data_store_enabled = ws.process_data_store.as_ref().is_some_and(|p| p.enabled);
+    let effective_data_head = if data_store_enabled {
+        live_data_head_sha
+            .as_deref()
+            .or(ws.data_repo_head_sha.as_deref())
+    } else {
+        None
+    };
     let mut reclaim_failed = Vec::new();
     let mut reclaim_pending = Vec::new();
     let mut gaps_found = Vec::new();
@@ -4508,17 +4726,8 @@ async fn get_workspace_harvest_audit(
         }
         if d.last_review_status.as_deref() == Some("GAPS_FOUND") {
             gaps_found.push(d.draft_id.clone());
-        } else if d.delivered_commit_sha.is_none()
-            && d.delivered_release_tag.is_none()
-            && ws.data_repo_head_sha.is_some()
-            && d.dispatched_item_id.as_deref().is_some_and(|iid| {
-                items.iter().any(|it| {
-                    it.item_id == iid
-                        && (it.status == TaskItemStatus::Completed
-                            || (it.driver_mode == taskflow_proto::ExecutionDriverMode::AcpAgent
-                                && it.status == TaskItemStatus::SessionIdle))
-                })
-            })
+        } else if is_dispatched_draft_awaiting_review(d, &items, &tasks)
+            && draft_has_unsynced_data_delivery(d, effective_data_head, live_data_dirty)
         {
             awaiting_delivery_sync.push(d.draft_id.clone());
         }
@@ -4614,160 +4823,25 @@ async fn get_workspace_harvest_audit(
             status: "OK".into(),
             summary: if pending_dispatched_drafts == 0 {
                 "当前工作区无待处理 DISPATCHED 草案".into()
+            } else if awaiting_review_drafts > 0
+                && pending_dispatched_drafts > awaiting_review_drafts
+            {
+                format!(
+                    "{awaiting_review_drafts} 个草案已执行完成待人工终验，另 {} 个正在推进中（无待同步代码交付）",
+                    pending_dispatched_drafts - awaiting_review_drafts
+                )
+            } else if awaiting_review_drafts > 0 {
+                format!("{awaiting_review_drafts} 个草案已执行完成待人工终验（无待同步代码交付）")
             } else {
-                format!("{pending_dispatched_drafts} 个已分派草案状态与交付记录已对齐")
+                format!("{pending_dispatched_drafts} 个已分派草案正在推进中，交付记录已对齐")
             },
             details: Vec::new(),
         });
     }
+    checks.push(data_repo_check);
 
-    // 3. data_repo_anchor_parity & 4. tmp_dir_cleanliness (live probed whenever cache misses or refresh=true)
+    // 4. tmp_dir_cleanliness (live probed whenever cache misses or refresh=true)
     let mut tmp_reclaimable_bytes = 0u64;
-    if ws.process_data_store.as_ref().is_none_or(|p| !p.enabled) {
-        checks.push(HarvestAuditCheckItem {
-            key: "data_repo_anchor_parity".into(),
-            title: "数据仓库基线与脏工作区核对".into(),
-            status: "SKIPPED".into(),
-            summary: "工作区未启用独立数据目录（process_data_store），已跳过".into(),
-            details: Vec::new(),
-        });
-    } else if let Some(n) = live_node {
-        match fetch_live_workspace_git_status(
-            &s.repo_handle,
-            &s.git_handle,
-            &s.int_http,
-            &s.cluster_token,
-            s.control_advertise_url.as_deref(),
-            &ws,
-            n,
-            &WorkspaceGitStatusQuery {
-                refresh_remote: false,
-                scope: taskflow_proto::GitStatusScopeFilter::Data,
-                force: false,
-                include_diff_stat: true,
-                base_sha: None,
-                ..Default::default()
-            },
-            Duration::from_secs(3),
-        )
-        .await
-        {
-            Ok(live) => {
-                let db_sha = ws.data_repo_head_sha.as_deref();
-                let live_sha = live.data_repo.head_sha.as_deref();
-                let cfg_branch = ws
-                    .process_data_store
-                    .as_ref()
-                    .and_then(|p| p.effective_branch());
-                let live_branch = live.data_repo.branch.as_deref();
-                if let Some(ref err_msg) = live.data_repo.error {
-                    escalate_audit_level(&mut level, HarvestAuditLevel::Attention);
-                    checks.push(HarvestAuditCheckItem {
-                        key: "data_repo_anchor_parity".into(),
-                        title: "数据仓库基线与脏工作区核对".into(),
-                        status: "WARN".into(),
-                        summary: "节点数据仓库状态探测返回异常".into(),
-                        details: vec![err_msg.clone()],
-                    });
-                } else if !live.data_repo.is_git_repo {
-                    escalate_audit_level(&mut level, HarvestAuditLevel::Drift);
-                    checks.push(HarvestAuditCheckItem {
-                        key: "data_repo_anchor_parity".into(),
-                        title: "数据仓库基线与脏工作区核对".into(),
-                        status: "WARN".into(),
-                        summary: "已启用独立数据目录但节点路径尚非有效 Git 仓库".into(),
-                        details: live.data_repo.local_path.into_iter().collect(),
-                    });
-                } else if let (Some(cfg_br), Some(live_br)) = (cfg_branch.as_deref(), live_branch)
-                    && cfg_br != live_br
-                {
-                    escalate_audit_level(&mut level, HarvestAuditLevel::Drift);
-                    checks.push(HarvestAuditCheckItem {
-                        key: "data_repo_anchor_parity".into(),
-                        title: "数据仓库基线与脏工作区核对".into(),
-                        status: "WARN".into(),
-                        summary: format!(
-                            "节点数据仓库分支 ({live_br}) 与配置分支 ({cfg_br}) 不一致"
-                        ),
-                        details: live.data_repo.diff_stat_summary.into_iter().collect(),
-                    });
-                } else if let (Some(a), Some(b)) = (db_sha, live_sha)
-                    && a != b
-                {
-                    escalate_audit_level(&mut level, HarvestAuditLevel::Drift);
-                    checks.push(HarvestAuditCheckItem {
-                        key: "data_repo_anchor_parity".into(),
-                        title: "数据仓库基线与脏工作区核对".into(),
-                        status: "WARN".into(),
-                        summary: format!("节点数据仓库 HEAD ({b}) 与控制面记录 ({a}) 不一致"),
-                        details: live.data_repo.diff_stat_summary.into_iter().collect(),
-                    });
-                } else if let Some(a) = db_sha
-                    && live_sha.is_none()
-                {
-                    escalate_audit_level(&mut level, HarvestAuditLevel::Drift);
-                    checks.push(HarvestAuditCheckItem {
-                        key: "data_repo_anchor_parity".into(),
-                        title: "数据仓库基线与脏工作区核对".into(),
-                        status: "WARN".into(),
-                        summary: format!(
-                            "控制面记录数据仓库基线 ({a})，但节点端未读取到 HEAD 提交"
-                        ),
-                        details: live.data_repo.diff_stat_summary.into_iter().collect(),
-                    });
-                } else if live.data_repo.has_uncommitted_changes
-                    || live.data_repo.ahead_count.unwrap_or(0) > 0
-                {
-                    escalate_audit_level(&mut level, HarvestAuditLevel::Attention);
-                    let mut details = Vec::new();
-                    if let Some(ds) = live.data_repo.diff_stat_summary {
-                        details.push(ds);
-                    }
-                    checks.push(HarvestAuditCheckItem {
-                        key: "data_repo_anchor_parity".into(),
-                        title: "数据仓库基线与脏工作区核对".into(),
-                        status: "WARN".into(),
-                        summary: format!(
-                            "数据仓库存在 {} 项未提交变更或 {} 个待推送提交",
-                            live.data_repo.dirty_count,
-                            live.data_repo.ahead_count.unwrap_or(0)
-                        ),
-                        details,
-                    });
-                } else {
-                    checks.push(HarvestAuditCheckItem {
-                        key: "data_repo_anchor_parity".into(),
-                        title: "数据仓库基线与脏工作区核对".into(),
-                        status: "OK".into(),
-                        summary: format!(
-                            "数据目录与控制面基线一致（dirty=0, sha={}）",
-                            live_sha.unwrap_or("-")
-                        ),
-                        details: Vec::new(),
-                    });
-                }
-            }
-            Err(err) => {
-                any_live_probe_failed = true;
-                escalate_audit_level(&mut level, HarvestAuditLevel::Attention);
-                checks.push(HarvestAuditCheckItem {
-                    key: "data_repo_anchor_parity".into(),
-                    title: "数据仓库基线与脏工作区核对".into(),
-                    status: "SKIPPED".into(),
-                    summary: format!("节点探测超时或不可达，已降级跳过: {err}"),
-                    details: Vec::new(),
-                });
-            }
-        }
-    } else {
-        checks.push(HarvestAuditCheckItem {
-            key: "data_repo_anchor_parity".into(),
-            title: "数据仓库基线与脏工作区核对".into(),
-            status: "SKIPPED".into(),
-            summary: "工作区未绑定在线健康节点或处于迁移中，已跳过实时数据目录探测".into(),
-            details: Vec::new(),
-        });
-    }
 
     if let Some(n) = live_node {
         let url_path = format!("/agent/v1/workspaces/{}/tmp/stats", ws.workspace_id);
@@ -5012,6 +5086,7 @@ async fn get_workspace_harvest_audit(
         cached: false,
         node_online,
         pending_dispatched_drafts,
+        awaiting_review_drafts,
         tmp_reclaimable_bytes,
         checks,
     };
@@ -8135,5 +8210,218 @@ mod tests {
                 && unreachable_msg.contains("health_status=UNREACHABLE"),
             "unreachable node reason: {unreachable_msg}"
         );
+    }
+
+    #[test]
+    fn harvest_audit_distinguishes_awaiting_review_and_readonly_zero_delta_drafts() {
+        use std::collections::BTreeMap;
+        use taskflow_proto::{
+            DraftEntry, DraftSource, DraftStatus, DraftTriageStatus, ExecutionDriverMode, TaskItem,
+            TaskItemStatus, TaskPriority, TaskStatus, WorkTask,
+        };
+
+        let mk_draft = |id: &str,
+                        item_id: Option<&str>,
+                        task_id: Option<&str>,
+                        base_sha: Option<&str>,
+                        deliv_sha: Option<&str>,
+                        deliv_tag: Option<&str>| DraftEntry {
+            draft_id: id.into(),
+            raw_content: "r".into(),
+            source: DraftSource::WebQuick,
+            source_token_id: None,
+            external_ref: None,
+            status: DraftStatus::Dispatched,
+            title: None,
+            organized_summary: None,
+            action_items: vec![],
+            action_items_done: vec![],
+            domain: None,
+            kind: None,
+            tags: vec![],
+            priority: None,
+            user_locked_fields: vec![],
+            triage_status: DraftTriageStatus::Done,
+            triage_provider: None,
+            triage_error: None,
+            triaged_at: None,
+            matched_workspace_id: Some("ws-1".into()),
+            match_confidence: None,
+            match_reason: None,
+            match_candidates: vec![],
+            suggested_dispatch_mode: None,
+            matched_catalog_rev: 1,
+            match_stale: false,
+            merged_from_ids: vec![],
+            merged_into_draft_id: None,
+            dispatched_mode: None,
+            dispatched_workspace_id: Some("ws-1".into()),
+            dispatched_task_id: task_id.map(str::to_string),
+            dispatched_item_id: item_id.map(str::to_string),
+            dispatched_session_key: Some("main".into()),
+            dispatched_commit_sha: None,
+            dispatched_data_repo_head_sha: base_sha.map(str::to_string),
+            dispatched_at: None,
+            dispatch_history: vec![],
+            completed_at: None,
+            completed_by: None,
+            resolution_summary: None,
+            reopen_count: 0,
+            followup_count: 0,
+            last_review_status: None,
+            last_review_note: None,
+            last_reviewed_at: None,
+            subsession_reclaim_status: None,
+            subsession_reclaimed_at: None,
+            subsession_destroyed_at: None,
+            main_review_item_id: None,
+            main_review_turn_id: None,
+            main_review_summary: None,
+            delivered_commit_sha: deliv_sha.map(str::to_string),
+            delivered_release_tag: deliv_tag.map(str::to_string),
+            delivery_md_pending: false,
+            delivery_sync_note: None,
+            execution: None,
+            submit_notice: None,
+            attachments: vec![],
+            created_at: "2026-12-12T00:00:00Z".into(),
+            updated_at: "2026-12-12T00:00:00Z".into(),
+        };
+
+        let mk_item = |id: &str, task_id: &str, status: TaskItemStatus| TaskItem {
+            item_id: id.into(),
+            task_id: task_id.into(),
+            workspace_id: "ws-1".into(),
+            step_index: 0,
+            depends_on: vec![],
+            name: id.into(),
+            exec_type: "SHELL".into(),
+            driver_mode: ExecutionDriverMode::AcpAgent,
+            driver_config: None,
+            exec_command: String::new(),
+            quiesce_hook_cmd: None,
+            env_overrides: BTreeMap::new(),
+            resumable: false,
+            cross_platform: false,
+            status,
+            progress_pct: 100,
+            structured_outcome: None,
+            turn_harvest: None,
+            last_error: None,
+            started_at: None,
+            updated_at: "2026-12-12T00:00:00Z".into(),
+            completed_at: None,
+        };
+
+        let mk_task = |id: &str, status: TaskStatus| WorkTask {
+            task_id: id.into(),
+            workspace_id: "ws-1".into(),
+            seq_order: 1,
+            name: id.into(),
+            goal_description: String::new(),
+            priority: TaskPriority::P2,
+            status,
+            progress_pct: 100,
+            task_params: serde_json::json!({}),
+            created_at: "2026-12-12T00:00:00Z".into(),
+            updated_at: "2026-12-12T00:00:00Z".into(),
+            completed_at: None,
+        };
+
+        let items = vec![
+            mk_item("ITM-RUN", "TSK-1", TaskItemStatus::Running),
+            mk_item("ITM-PND", "TSK-1", TaskItemStatus::Pending),
+            mk_item("ITM-FAIL", "TSK-1", TaskItemStatus::Failed),
+            mk_item("ITM-DONE", "TSK-2", TaskItemStatus::Completed),
+            mk_item("ITM-IDLE", "TSK-3", TaskItemStatus::SessionIdle),
+        ];
+        let tasks = vec![
+            mk_task("TSK-1", TaskStatus::InProgress),
+            mk_task("TSK-4", TaskStatus::Completed),
+        ];
+
+        assert!(!super::is_dispatched_draft_awaiting_review(
+            &mk_draft("D1", Some("ITM-RUN"), Some("TSK-1"), None, None, None),
+            &items,
+            &tasks
+        ));
+        assert!(!super::is_dispatched_draft_awaiting_review(
+            &mk_draft("D2", Some("ITM-PND"), Some("TSK-1"), None, None, None),
+            &items,
+            &tasks
+        ));
+        assert!(!super::is_dispatched_draft_awaiting_review(
+            &mk_draft("D3", Some("ITM-FAIL"), Some("TSK-1"), None, None, None),
+            &items,
+            &tasks
+        ));
+        assert!(!super::is_dispatched_draft_awaiting_review(
+            &mk_draft("D4", Some("ITM-MISSING"), Some("TSK-4"), None, None, None),
+            &items,
+            &tasks
+        ));
+        assert!(super::is_dispatched_draft_awaiting_review(
+            &mk_draft("D5", Some("ITM-DONE"), Some("TSK-2"), None, None, None),
+            &items,
+            &tasks
+        ));
+        assert!(super::is_dispatched_draft_awaiting_review(
+            &mk_draft("D6", Some("ITM-IDLE"), Some("TSK-3"), None, None, None),
+            &items,
+            &tasks
+        ));
+        assert!(super::is_dispatched_draft_awaiting_review(
+            &mk_draft("D7", None, Some("TSK-4"), None, None, None),
+            &items,
+            &tasks
+        ));
+
+        // Same base SHA & clean data repo -> read-only / zero-delta draft does NOT require Commit/Tag sync
+        assert!(!super::draft_has_unsynced_data_delivery(
+            &mk_draft("R1", Some("ITM-DONE"), None, Some("abc1234"), None, None),
+            Some("abc1234"),
+            false
+        ));
+        // Same base SHA but dirty working tree -> needs Commit/Tag attention
+        assert!(super::draft_has_unsynced_data_delivery(
+            &mk_draft("R2", Some("ITM-DONE"), None, Some("abc1234"), None, None),
+            Some("abc1234"),
+            true
+        ));
+        // Data repo advanced since dispatch -> needs Commit/Tag sync unless already synced
+        assert!(super::draft_has_unsynced_data_delivery(
+            &mk_draft("R3", Some("ITM-DONE"), None, Some("abc1234"), None, None),
+            Some("def5678"),
+            false
+        ));
+        // Legacy None base SHA -> requires sync until synced
+        assert!(super::draft_has_unsynced_data_delivery(
+            &mk_draft("R4", Some("ITM-DONE"), None, None, None, None),
+            Some("abc1234"),
+            false
+        ));
+        // Already synced commit or tag, or no data repo enabled -> false
+        assert!(!super::draft_has_unsynced_data_delivery(
+            &mk_draft("R5", Some("ITM-DONE"), None, None, Some("def5678"), None),
+            Some("def5678"),
+            true
+        ));
+        assert!(!super::draft_has_unsynced_data_delivery(
+            &mk_draft(
+                "R6",
+                Some("ITM-DONE"),
+                None,
+                None,
+                None,
+                Some("v0.2.0-rc.53")
+            ),
+            Some("def5678"),
+            true
+        ));
+        assert!(!super::draft_has_unsynced_data_delivery(
+            &mk_draft("R7", Some("ITM-DONE"), None, Some("abc1234"), None, None),
+            None,
+            true
+        ));
     }
 }

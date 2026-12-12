@@ -3722,9 +3722,21 @@ function renderWorkspaceConsoleHarvestAuditPill() {
     return;
   }
   const meta = formatHarvestAuditLevelMeta(report.level);
-  const pending = Number(report.pending_dispatched_drafts || 0);
-  const isHealthyQuiet = String(report.level || '').toUpperCase() === 'HEALTHY' && pending === 0;
-  const suffix = pending > 0 ? ` · ${pending} 待验收` : '';
+  const totalDispatched = Number(report.pending_dispatched_drafts || 0);
+  const hasExplicitAwaiting =
+    report.awaiting_review_drafts !== undefined && report.awaiting_review_drafts !== null;
+  const awaitingReview = hasExplicitAwaiting
+    ? Number(report.awaiting_review_drafts || 0)
+    : totalDispatched;
+  const inFlight = hasExplicitAwaiting ? Math.max(0, totalDispatched - awaitingReview) : 0;
+  const isHealthyQuiet =
+    String(report.level || '').toUpperCase() === 'HEALTHY' &&
+    awaitingReview === 0 &&
+    inFlight === 0;
+  const suffixParts = [];
+  if (awaitingReview > 0) suffixParts.push(`${awaitingReview} 待验收`);
+  if (inFlight > 0) suffixParts.push(`${inFlight} 推进中`);
+  const suffix = suffixParts.length ? ` · ${suffixParts.join(' · ')}` : '';
   const pillCls = isHealthyQuiet
     ? 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
     : meta.pillCls;
@@ -3844,6 +3856,13 @@ function renderHarvestAuditModal(wsId, opts = {}) {
   const commitVal = esc(savedInputs?.commit !== undefined ? savedInputs.commit : defaultSha);
   const tagVal = esc(savedInputs?.tag !== undefined ? savedInputs.tag : '');
   const errToast = targetWsId ? state.wsHarvestAuditErrorToast?.[targetWsId] : null;
+  const totalDispatched = Number(report.pending_dispatched_drafts || 0);
+  const hasExplicitAwaiting =
+    report.awaiting_review_drafts !== undefined && report.awaiting_review_drafts !== null;
+  const awaitingReview = hasExplicitAwaiting
+    ? Number(report.awaiting_review_drafts || 0)
+    : totalDispatched;
+  const inFlight = hasExplicitAwaiting ? Math.max(0, totalDispatched - awaitingReview) : 0;
   if (bodyEl.dataset) {
     bodyEl.dataset.wsId = targetWsId || '';
     bodyEl.dataset.defaultCommit = defaultSha;
@@ -3859,8 +3878,8 @@ function renderHarvestAuditModal(wsId, opts = {}) {
         <div class="font-semibold ${report.node_online ? 'text-emerald-700' : 'text-slate-500'} mt-0.5">${report.node_online ? '在线健康' : '离线 / 未绑定'}</div>
       </div>
       <div class="p-2.5 rounded-xl border border-slate-200 bg-white">
-        <div class="text-[10px] text-slate-400">DISPATCHED 草案</div>
-        <div class="font-semibold text-slate-800 mt-0.5">${Number(report.pending_dispatched_drafts || 0)} 项</div>
+        <div class="text-[10px] text-slate-400">待验收 / 推进中草案</div>
+        <div class="font-semibold text-slate-800 mt-0.5">${awaitingReview} 待验收${inFlight > 0 ? ` · ${inFlight} 推进中` : ''}</div>
       </div>
       <div class="p-2.5 rounded-xl border border-slate-200 bg-white">
         <div class="text-[10px] text-slate-400">TMP 可回收空间</div>
