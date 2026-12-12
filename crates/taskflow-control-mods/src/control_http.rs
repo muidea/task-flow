@@ -44,20 +44,22 @@ use taskflow_proto::{
     ApiErrorBody, AuthoritativeWorkspaceState, BatchNodeUpdateRequest, BatchNodeUpdateResponse,
     BatchWorkspaceFilesRequest, CleanWorkspaceTmpResponse, ClusterAgentProfileView,
     ClusterAgentProfilesResponse, CommitReason, CommitWorkspaceStateRequest, ContextInspectorQuery,
-    ContextInspectorResponse, CreateCredentialRequest, CreateManagedSubsessionRequest,
-    CreateManagedSubsessionResponse, CreateNodeRequest, CreateSharedResourceRequest,
-    CreateTaskItemRequest, CreateWorkTaskRequest, CreateWorkspaceRequest, CredentialListQuery,
-    CredentialReferencesResponse, CredentialSummary, DataRepoStatusSummary,
-    DeleteSharedResourceResponse, DeleteWorkspaceFileQuery, DispatchWorkspaceFilesRequest,
-    ExecuteWorkspaceItemRequest, GcWorkspaceRequest, GitRemoteSyncState, GitRepoScope,
-    GitRepoSource, GitStatusSource, HarvestAuditCheckItem, HarvestAuditLevel, HarvestAuditQuery,
-    HostedWorkspaceSnapshot, HostingMode, ListManagedSubsessionsResponse,
-    ManagedSubsessionReviewDecision, ManagedSubsessionStatus, MigrateWorkspaceRequest,
-    MigrationMode, MigrationOrder, MkdirWorkspaceFileRequest, NodeAdminStatus, NodeHealthStatus,
-    NodeHeartbeatRequest, NodeHeartbeatResponse, PatchCredentialRequest, PatchNodeRequest,
-    PatchSharedResourceRequest, PatchTaskItemRequest, PatchWorkTaskRequest, PatchWorkspaceRequest,
-    PreviewWorkspaceResourcesRequest, ProcessDataStoreConfig, PushDataRepoRequest,
-    PushDataRepoResponse, PutWorkspaceFileContentRequest, PutWorkspaceResourcesRequest,
+    ContextInspectorResponse, ContextRefreshApplyRequest, ContextRefreshApplyResponse,
+    ContextRefreshPreviewRequest, ContextRefreshPreviewResponse, CreateCredentialRequest,
+    CreateManagedSubsessionRequest, CreateManagedSubsessionResponse, CreateNodeRequest,
+    CreateSharedResourceRequest, CreateTaskItemRequest, CreateWorkTaskRequest,
+    CreateWorkspaceRequest, CredentialListQuery, CredentialReferencesResponse, CredentialSummary,
+    DataRepoStatusSummary, DeleteSharedResourceResponse, DeleteWorkspaceFileQuery,
+    DispatchWorkspaceFilesRequest, ExecuteWorkspaceItemRequest, GcWorkspaceRequest,
+    GitRemoteSyncState, GitRepoScope, GitRepoSource, GitStatusSource, HarvestAuditCheckItem,
+    HarvestAuditLevel, HarvestAuditQuery, HostedWorkspaceSnapshot, HostingMode,
+    ListManagedSubsessionsResponse, ManagedSubsessionReviewDecision, ManagedSubsessionStatus,
+    MigrateWorkspaceRequest, MigrationMode, MigrationOrder, MkdirWorkspaceFileRequest,
+    NodeAdminStatus, NodeHealthStatus, NodeHeartbeatRequest, NodeHeartbeatResponse,
+    PatchCredentialRequest, PatchNodeRequest, PatchSharedResourceRequest, PatchTaskItemRequest,
+    PatchWorkTaskRequest, PatchWorkspaceRequest, PreviewWorkspaceResourcesRequest,
+    ProcessDataStoreConfig, PushDataRepoRequest, PushDataRepoResponse,
+    PutWorkspaceFileContentRequest, PutWorkspaceResourcesRequest,
     ReclaimWorkspaceSubsessionsRequest, ReclaimWorkspaceSubsessionsResponse,
     RefreshDataRepoRequest, RefreshDataRepoResponse, ReleaseManifest, RenameWorkspaceFileRequest,
     RepoGitStatus, ReportWorkspaceStatusRequest, ReviewManagedSubsessionRequest,
@@ -67,8 +69,8 @@ use taskflow_proto::{
     SubmitProposalsRequest, SubmitWorkspaceTurnRequest, SubmitWorkspaceTurnResponse,
     SyncDataRepoConfigRequest, SyncDataRepoConfigResponse, SyncDeliveryStateRequest,
     SyncDeliveryStateResponse, SyncWorkspaceFilesRequest, SyncWorkspaceFilesResponse,
-    SyncWorkspaceMetadataRequest, SyncWorkspaceResourcesApiRequest, TaskFlowError, TaskItem,
-    TaskItemAction, TaskItemActionRequest, TaskItemStatus, TaskPriority,
+    SyncWorkspaceMetadataRequest, SyncWorkspaceMetadataResponse, SyncWorkspaceResourcesApiRequest,
+    TaskFlowError, TaskItem, TaskItemAction, TaskItemActionRequest, TaskItemStatus, TaskPriority,
     TriggerControlUpdateRequest, TriggerNodeUpdateRequest, TurnAttachmentRef, UpdateCheckRequest,
     UpdateJob, UpdateRole, UpdateStatusResponse, UploadChatAttachmentsResponse,
     UpsertWorkspaceContextFilesRequest, WorkTask, WorkerNodeView, Workspace, WorkspaceAction,
@@ -586,6 +588,14 @@ fn build_router(state: HttpState) -> Router {
         .route(
             "/api/v1/workspaces/{ws_id}/context",
             get(get_workspace_context),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/context/refresh-preview",
+            post(post_workspace_context_refresh_preview),
+        )
+        .route(
+            "/api/v1/workspaces/{ws_id}/context/refresh-apply",
+            post(post_workspace_context_refresh_apply),
         )
         .route(
             "/api/v1/workspaces/{ws_id}/context/files",
@@ -1520,6 +1530,20 @@ async fn send_workspace_metadata_sync_to_endpoint(
     ep: &str,
     ws: &Workspace,
 ) -> bool {
+    send_workspace_metadata_sync_to_endpoint_ex(http, cluster_token, ep, ws, false, false, vec![])
+        .await
+        .is_some()
+}
+
+pub(crate) async fn send_workspace_metadata_sync_to_endpoint_ex(
+    http: &reqwest::Client,
+    cluster_token: &str,
+    ep: &str,
+    ws: &Workspace,
+    force_reanchor: bool,
+    rebuild_t2_memory: bool,
+    prune_recent_delivery_keys: Vec<String>,
+) -> Option<SyncWorkspaceMetadataResponse> {
     let meta_req = SyncWorkspaceMetadataRequest {
         workspace_id: ws.workspace_id.clone(),
         epoch: ws.current_epoch,
@@ -1529,6 +1553,9 @@ async fn send_workspace_metadata_sync_to_endpoint(
         retention_policy: Some(ws.retention_policy.clone()),
         context_manifest: ws.context_manifest.clone(),
         metadata_version: ws.metadata_version,
+        force_reanchor,
+        rebuild_t2_memory,
+        prune_recent_delivery_keys,
     };
     let url_path = format!("/agent/v1/workspaces/{}/metadata/sync", ws.workspace_id);
     match agent_files_post_with(http, cluster_token, ep, &url_path)
@@ -1537,7 +1564,9 @@ async fn send_workspace_metadata_sync_to_endpoint(
         .send()
         .await
     {
-        Ok(resp) if resp.status().is_success() => true,
+        Ok(resp) if resp.status().is_success() => {
+            resp.json::<SyncWorkspaceMetadataResponse>().await.ok()
+        }
         Ok(resp) => {
             let st = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -1547,7 +1576,7 @@ async fn send_workspace_metadata_sync_to_endpoint(
                 body = %body,
                 "best-effort workspace metadata/sync returned non-2xx"
             );
-            false
+            None
         }
         Err(err) => {
             tracing::warn!(
@@ -1555,7 +1584,7 @@ async fn send_workspace_metadata_sync_to_endpoint(
                 error = %err,
                 "best-effort workspace metadata/sync push failed"
             );
-            false
+            None
         }
     }
 }
@@ -1781,6 +1810,30 @@ async fn get_workspace_context(
     ))
 }
 
+async fn post_workspace_context_refresh_preview(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Json(req): Json<ContextRefreshPreviewRequest>,
+) -> Result<Json<ContextRefreshPreviewResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    Ok(Json(
+        crate::context_refresh::preview_workspace_context_refresh(&s, &ws_id, req).await?,
+    ))
+}
+
+async fn post_workspace_context_refresh_apply(
+    State(s): State<HttpState>,
+    headers: HeaderMap,
+    Path(ws_id): Path<String>,
+    Json(req): Json<ContextRefreshApplyRequest>,
+) -> Result<Json<ContextRefreshApplyResponse>, AppHttpError> {
+    check_admin_auth(&s, &headers)?;
+    Ok(Json(
+        crate::context_refresh::apply_workspace_context_refresh(&s, &ws_id, req).await?,
+    ))
+}
+
 #[derive(Debug, Deserialize)]
 struct DeleteContextFileQuery {
     path: String,
@@ -1891,7 +1944,7 @@ fn parse_file_source_mode(raw: Option<&str>) -> Result<FileProxyMode, AppHttpErr
     }
 }
 
-async fn resolve_workspace_file_target(
+pub(crate) async fn resolve_workspace_file_target(
     s: &HttpState,
     ws_id: &str,
 ) -> Result<(Workspace, Option<WorkerNodeView>, bool), AppHttpError> {
@@ -2403,7 +2456,7 @@ fn scope_query_str(scope: WorkspaceFileScope) -> &'static str {
     }
 }
 
-enum AgentFetchOutcome<T> {
+pub(crate) enum AgentFetchOutcome<T> {
     Ok(T),
     Fallback(String),
     Fatal(AppHttpError),
@@ -2423,7 +2476,7 @@ async fn decode_agent_err(status: reqwest::StatusCode, body_bytes: &[u8]) -> App
     AppHttpError(err)
 }
 
-async fn fetch_agent_json_with_fallback<T: serde::de::DeserializeOwned>(
+pub(crate) async fn fetch_agent_json_with_fallback<T: serde::de::DeserializeOwned>(
     s: &HttpState,
     endpoint: &str,
     url_path: &str,

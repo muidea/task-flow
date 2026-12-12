@@ -354,7 +354,7 @@ pub struct SyncDataRepoConfigResponse {
     pub data_repo_dirty_count: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SyncWorkspaceMetadataRequest {
     pub workspace_id: String,
     #[serde(default)]
@@ -371,14 +371,24 @@ pub struct SyncWorkspaceMetadataRequest {
     pub context_manifest: Option<WorkspaceContextManifest>,
     #[serde(default)]
     pub metadata_version: i64,
+    #[serde(default)]
+    pub force_reanchor: bool,
+    #[serde(default)]
+    pub rebuild_t2_memory: bool,
+    #[serde(default)]
+    pub prune_recent_delivery_keys: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SyncWorkspaceMetadataResponse {
     pub workspace_id: String,
     pub synced: bool,
     pub goal_changed: bool,
     pub checkpoint_triggered: bool,
+    #[serde(default)]
+    pub reanchor_scheduled: bool,
+    #[serde(default)]
+    pub pruned_delivery_count: usize,
     pub synced_at: String,
 }
 

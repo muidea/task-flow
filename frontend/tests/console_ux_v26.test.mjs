@@ -345,10 +345,19 @@ test('index.html enforces console UX deduplication, P0-P3 domain menus, and T0 s
   assert.ok(manageBlock.includes('id="wc-manage-pause-slot"'));
   assert.match(manageBlock, /id="wc-act-states"[^>]*role="menuitem"/);
   assert.match(manageBlock, /id="wc-act-patch"[^>]*role="menuitem"/);
+  assert.match(manageBlock, /id="wc-act-context-refresh"[^>]*role="menuitem"/);
   assert.match(manageBlock, /id="wc-act-migrate"[^>]*role="menuitem"/);
   assert.match(manageBlock, /role="separator"/);
   assert.match(manageBlock, /id="wc-more-release-host"[^>]*role="menuitem"/);
   assert.doesNotMatch(manageBlock, /id="wc-act-migrate"[^>]*bg-indigo-600/);
+
+  // T0 Invariant: context drawer stays strictly read-only (no force-refresh controls inside drawer HTML)
+  const ctxDrawerStart = indexHtmlRaw.indexOf('id="context-drawer-backdrop"');
+  const ctxDrawerEnd = indexHtmlRaw.indexOf('id="host-drawer-backdrop"', ctxDrawerStart);
+  assert.ok(ctxDrawerStart > 0 && ctxDrawerEnd > ctxDrawerStart);
+  const ctxDrawerSlice = indexHtmlRaw.slice(ctxDrawerStart, ctxDrawerEnd);
+  assert.equal(ctxDrawerSlice.includes('强制刷新'), false);
+  assert.equal(ctxDrawerSlice.includes('crw-'), false);
 
   // Session More menu houses session/stream ops + end-session, NOT release-host
   const moreIdx = indexHtmlRaw.indexOf('id="wc-more-menu"');
@@ -1308,4 +1317,13 @@ test('P1/P2 remediation: effort snapshot preservation, clock DOM safety, dirty c
   app.state.liveConsole.reconnectAttempts = 5;
   app.scheduleConsoleReconnect('WS-1', '流连接中断');
   assert.equal(app.state.liveConsole.sseLabel, '流连接中断 · 自动重连失败');
+
+  // 8. Escape dismiss order prioritizes #context-refresh-wizard-modal (z-59) above #harvest-audit-modal (z-58)
+  app.openModal('harvest-audit-modal');
+  app.openModal('context-refresh-wizard-modal');
+  dispatchDocEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(domById.get('context-refresh-wizard-modal').classList.contains('hidden'), true);
+  assert.equal(domById.get('harvest-audit-modal').classList.contains('hidden'), false);
+  dispatchDocEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(domById.get('harvest-audit-modal').classList.contains('hidden'), true);
 });

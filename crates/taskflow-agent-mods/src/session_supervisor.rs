@@ -2039,7 +2039,7 @@ async fn handle_sync_workspace_metadata(
                 req.workspace_id
             ))
         })?;
-    let (epoch, instance_token, goal_changed, can_idle_checkpoint) = {
+    let (epoch, instance_token, goal_changed, can_idle_checkpoint, pruned_delivery_count) = {
         let mut g = rt.lock().await;
         if g.fenced {
             return Err(TaskFlowError::EpochFenced(format!(
@@ -2072,12 +2072,17 @@ async fn handle_sync_workspace_metadata(
             .context_manifest
             .as_ref()
             .is_some_and(|v| *v != g.context_manifest);
-        let tier0_changed = req
-            .context_manifest
-            .as_ref()
-            .is_some_and(|v| v.tier0_charter_files != g.context_manifest.tier0_charter_files);
+        let tier0_changed = req.context_manifest.as_ref().is_some_and(|v| {
+            v.tier0_charter_files != g.context_manifest.tier0_charter_files
+                || v.tier_weights != g.context_manifest.tier_weights
+                || v.charter_notes != g.context_manifest.charter_notes
+                || v.pinned_t2_notes != g.context_manifest.pinned_t2_notes
+        });
         let any_field_changed =
             name_changed || goal_field_changed || retention_changed || manifest_changed;
+        let force_ops_requested = req.force_reanchor
+            || req.rebuild_t2_memory
+            || !req.prune_recent_delivery_keys.is_empty();
 
         if req.metadata_version < 0 {
             return Err(TaskFlowError::InvalidRequest(format!(
@@ -2087,22 +2092,28 @@ async fn handle_sync_workspace_metadata(
         }
         if req.metadata_version > 0
             && (req.metadata_version < g.metadata_version
-                || (req.metadata_version == g.metadata_version && !any_field_changed))
+                || (req.metadata_version == g.metadata_version
+                    && !any_field_changed
+                    && !force_ops_requested))
         {
             return Ok(SyncWorkspaceMetadataResponse {
                 workspace_id: req.workspace_id.clone(),
                 synced: true,
                 goal_changed: false,
                 checkpoint_triggered: false,
+                reanchor_scheduled: false,
+                pruned_delivery_count: 0,
                 synced_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             });
         }
-        if req.metadata_version == 0 && !any_field_changed {
+        if req.metadata_version == 0 && !any_field_changed && !force_ops_requested {
             return Ok(SyncWorkspaceMetadataResponse {
                 workspace_id: req.workspace_id.clone(),
                 synced: true,
                 goal_changed: false,
                 checkpoint_triggered: false,
+                reanchor_scheduled: false,
+                pruned_delivery_count: 0,
                 synced_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             });
         }
@@ -2125,15 +2136,32 @@ async fn handle_sync_workspace_metadata(
         } else if req.metadata_version == 0 {
             g.metadata_version = g.metadata_version.saturating_add(1);
         }
-        if changed_goal {
+        if changed_goal || req.force_reanchor {
+            g.session_anchor_cursors.clear();
             g.pending_goal_anchor_refresh = true;
         }
-        let context_json_changed = goal_field_changed || retention_changed;
+        let pruned_count = if !req.prune_recent_delivery_keys.is_empty() || req.rebuild_t2_memory {
+            prune_and_rebuild_recent_deliveries(
+                &mut g.shared_facts_pending,
+                &req.prune_recent_delivery_keys,
+                req.rebuild_t2_memory,
+            )
+        } else {
+            0
+        };
+        let context_json_changed =
+            goal_field_changed || retention_changed || pruned_count > 0 || req.rebuild_t2_memory;
         let can_ckpt = context_json_changed
             && matches!(g.status, WorkspaceStatus::Idle | WorkspaceStatus::Completed)
             && !g.is_busy_for_new_execution()
             && !g.git_repo_url.trim().is_empty();
-        (g.epoch, g.instance_token.clone(), changed_goal, can_ckpt)
+        (
+            g.epoch,
+            g.instance_token.clone(),
+            changed_goal,
+            can_ckpt,
+            pruned_count,
+        )
     };
 
     // Never bare-write `.taskflow/context.json`; persist runtime state only and rely on
@@ -2173,6 +2201,8 @@ async fn handle_sync_workspace_metadata(
         synced: true,
         goal_changed,
         checkpoint_triggered,
+        reanchor_scheduled: goal_changed || req.force_reanchor,
+        pruned_delivery_count,
         synced_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
     })
 }
@@ -6280,17 +6310,63 @@ fn is_safe_workspace_rel_path(rel: &str) -> bool {
         && !clean.split('/').any(|s| s == "..")
 }
 
+#[allow(dead_code)]
 fn compute_t0_fingerprint(
     workspace_dir: &Path,
     tier0_files: &[String],
     common_goal: &str,
     metadata_version: i64,
 ) -> String {
+    compute_t0_fingerprint_parts(
+        workspace_dir,
+        tier0_files,
+        common_goal,
+        metadata_version,
+        None,
+    )
+}
+
+fn compute_t0_fingerprint_for_manifest(
+    workspace_dir: &Path,
+    manifest: &WorkspaceContextManifest,
+    common_goal: &str,
+    metadata_version: i64,
+) -> String {
+    compute_t0_fingerprint_parts(
+        workspace_dir,
+        &manifest.tier0_charter_files,
+        common_goal,
+        metadata_version,
+        Some(manifest),
+    )
+}
+
+fn compute_t0_fingerprint_parts(
+    workspace_dir: &Path,
+    tier0_files: &[String],
+    common_goal: &str,
+    metadata_version: i64,
+    manifest_extra: Option<&WorkspaceContextManifest>,
+) -> String {
     let mut h = Sha256::new();
     h.update(common_goal.as_bytes());
     h.update(b"\n");
     h.update(metadata_version.to_string().as_bytes());
     h.update(b"\n");
+    if let Some(m) = manifest_extra {
+        let tw = m.tier_weights;
+        h.update(format!("w:{}/{}/{}/{}\n", tw.t0, tw.t1, tw.t2, tw.t3).as_bytes());
+        for note in &m.charter_notes {
+            h.update(b"cn:");
+            h.update(note.trim().as_bytes());
+            h.update(b"\n");
+        }
+        for note in &m.pinned_t2_notes {
+            h.update(b"pn:");
+            h.update(note.trim().as_bytes());
+            h.update(b"\n");
+        }
+    }
     let canon_root = std::fs::canonicalize(workspace_dir).ok();
     for rel in tier0_files.iter().take(32) {
         h.update(rel.as_bytes());
@@ -6346,13 +6422,13 @@ fn match_feature_contexts_weighted<'a>(
         .iter()
         .enumerate()
         .filter_map(|(idx, entry)| {
-            let mut score = 0usize;
+            let mut raw_score = 0usize;
             let key = entry.feature_key.trim().to_ascii_lowercase();
             if !key.is_empty() {
                 if lower_primary.contains(&key) {
-                    score += 6;
+                    raw_score += 6;
                 } else if lower_secondary.contains(&key) {
-                    score += 2;
+                    raw_score += 2;
                 }
             }
             for kw in &entry.match_keywords {
@@ -6361,12 +6437,13 @@ fn match_feature_contexts_weighted<'a>(
                     continue;
                 }
                 if lower_primary.contains(&k) {
-                    score += 3;
+                    raw_score += 3;
                 } else if lower_secondary.contains(&k) {
-                    score += 1;
+                    raw_score += 1;
                 }
             }
-            (score > 0).then_some((score, idx, entry))
+            let feat_weight = usize::from(entry.weight.clamp(1, 100));
+            (raw_score > 0).then_some((raw_score * 100 + feat_weight, idx, entry))
         })
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -6570,9 +6647,25 @@ fn compose_budgeted_goal_anchor_with_meta(
     inp: &GoalAnchorInput<'_>,
 ) -> (String, Vec<String>, bool) {
     const TOTAL_BUDGET: usize = 1600;
-    const T0_BUDGET: usize = 500;
-    const T1_BUDGET: usize = 750;
-    const T2_BUDGET: usize = 350;
+    const MIN_T0_FLOOR: usize = 400;
+    const MIN_T2_RESERVED: usize = 160;
+
+    let tw = inp.manifest.tier_weights;
+    let is_default_weights = tw == taskflow_proto::ContextTierWeights::default();
+    let (t0_budget, _t1_cap_budget, t2_budget) = if is_default_weights {
+        (500usize, 750usize, 350usize)
+    } else {
+        let sum_w = (u32::from(tw.t0) + u32::from(tw.t1) + u32::from(tw.t2)).max(1);
+        let t0_b = ((TOTAL_BUDGET as u32 * u32::from(tw.t0)) / sum_w)
+            .clamp(MIN_T0_FLOOR as u32, 700) as usize;
+        let remain = TOTAL_BUDGET.saturating_sub(t0_b);
+        let t12_sum = (u32::from(tw.t1) + u32::from(tw.t2)).max(1);
+        let t2_b = ((remain as u32 * u32::from(tw.t2)) / t12_sum)
+            .max(MIN_T2_RESERVED as u32)
+            .min(remain.saturating_sub(200) as u32) as usize;
+        let t1_b = remain.saturating_sub(t2_b);
+        (t0_b, t1_b, t2_b)
+    };
 
     let isolated = taskflow_proto::is_ephemeral_subsession_key(inp.session_key);
     let charter_files = if inp.manifest.tier0_charter_files.is_empty() {
@@ -6581,16 +6674,31 @@ fn compose_budgeted_goal_anchor_with_meta(
         inp.manifest.tier0_charter_files.join(",")
     };
     let clean_goal = clip_chars_budget(inp.common_goal, 260);
+    let charter_notes: Vec<String> = inp
+        .manifest
+        .charter_notes
+        .iter()
+        .map(|s| clip_chars_budget(s.trim(), 120))
+        .filter(|s| !s.is_empty())
+        .take(5)
+        .collect();
+    let notes_suffix = if charter_notes.is_empty() {
+        String::new()
+    } else {
+        format!(" | Notes: {}", charter_notes.join("; "))
+    };
     let t0_raw = if isolated {
         format!(
-            "[T0 Charter (Weight 100)] Goal: {clean_goal} | Must obey: {charter_files} (respect CSP/redaction, three-dir isolation & manual draft completion)."
+            "[T0 Charter (Weight {})] Goal: {clean_goal} | Must obey: {charter_files} (respect CSP/redaction, three-dir isolation & manual draft completion).{notes_suffix}",
+            tw.t0
         )
     } else {
         format!(
-            "[T0 Charter (Weight 100)] Goal: {clean_goal} | Must obey: {charter_files} (no silent violation of architecture, CSP/redaction, queue/preview UI invariants, or manual draft completion)."
+            "[T0 Charter (Weight {})] Goal: {clean_goal} | Must obey: {charter_files} (no silent violation of architecture, CSP/redaction, queue/preview UI invariants, or manual draft completion).{notes_suffix}",
+            tw.t0
         )
     };
-    let t0_line = clip_chars_budget(&t0_raw, T0_BUDGET);
+    let t0_line = clip_chars_budget(&t0_raw, t0_budget);
 
     let brief_info = read_subsession_brief_excerpt(inp.workspace_dir, inp.session_key, 8192);
     let draft_id = extract_draft_id_from_text(inp.prompt_text)
@@ -6631,10 +6739,15 @@ fn compose_budgeted_goal_anchor_with_meta(
         matched
             .iter()
             .map(|f| {
-                if f.spec_files.is_empty() {
-                    f.feature_key.clone()
+                let w_suffix = if f.weight != 80 {
+                    format!("[w={}]", f.weight)
                 } else {
-                    format!("{}({})", f.feature_key, f.spec_files.join(","))
+                    String::new()
+                };
+                if f.spec_files.is_empty() {
+                    format!("{}{}", f.feature_key, w_suffix)
+                } else {
+                    format!("{}{}({})", f.feature_key, w_suffix, f.spec_files.join(","))
                 }
             })
             .collect::<Vec<_>>()
@@ -6672,7 +6785,8 @@ fn compose_budgeted_goal_anchor_with_meta(
         }
     };
     let t1_raw = format!(
-        "[T1 Scope (Weight 80)] task={} item={} draft={}{} | Features: {} | Guard: {} | Accept: {}",
+        "[T1 Scope (Weight {})] task={} item={} draft={}{} | Features: {} | Guard: {} | Accept: {}",
+        tw.t1,
         inp.task_id,
         inp.item_id,
         draft_id.as_deref().unwrap_or("-"),
@@ -6681,7 +6795,7 @@ fn compose_budgeted_goal_anchor_with_meta(
         guard_desc,
         accept_desc,
     );
-    let t1_line = clip_chars_budget(&t1_raw, T1_BUDGET);
+    let t1_line = clip_chars_budget(&t1_raw, _t1_cap_budget);
 
     let t2_line = if isolated {
         String::new()
@@ -6691,10 +6805,26 @@ fn compose_budgeted_goal_anchor_with_meta(
         } else {
             inp.manifest.tier2_index_files.join(",")
         };
+        let pinned_t2: Vec<String> = inp
+            .manifest
+            .pinned_t2_notes
+            .iter()
+            .map(|s| clip_chars_budget(s.trim(), 120))
+            .filter(|s| !s.is_empty())
+            .take(5)
+            .collect();
+        let pinned_desc = if pinned_t2.is_empty() {
+            String::new()
+        } else {
+            format!(" | Pinned: {}", pinned_t2.join("; "))
+        };
         let recent = format_recent_deliveries_t2(inp.shared_facts, 3);
         clip_chars_budget(
-            &format!("[T2 Memory (Weight 50)] Index: {idx_desc} | Recent: {recent}"),
-            T2_BUDGET,
+            &format!(
+                "[T2 Memory (Weight {})] Index: {idx_desc}{pinned_desc} | Recent: {recent}",
+                tw.t2
+            ),
+            t2_budget,
         )
     };
 
@@ -6709,9 +6839,7 @@ fn compose_budgeted_goal_anchor_with_meta(
         header.chars().count() + 1 + t0_line.chars().count() + 1 + footer.chars().count();
     let mut avail = TOTAL_BUDGET.saturating_sub(fixed_len);
 
-    // Priority order when fitting remaining slots: T1 first (weight 80), then T2 (weight 50),
-    // reserving a minimum floor for T2 memory when present so saturated T0+T1 never evicts T2.
-    const MIN_T2_RESERVED: usize = 160;
+    // Priority order when fitting remaining slots: T1 first, then T2 reserving MIN_T2_RESERVED.
     let t2_reserve = if !t2_line.is_empty() {
         MIN_T2_RESERVED.min(t2_line.chars().count() + 1)
     } else {
@@ -8674,6 +8802,92 @@ fn record_recent_delivery_in_shared_facts(
     obj.insert("recent_deliveries".to_string(), Value::Array(entries));
 }
 
+fn prune_and_rebuild_recent_deliveries(
+    shared_facts: &mut Value,
+    prune_keys: &[String],
+    dedup_rebuild: bool,
+) -> usize {
+    let Some(obj) = shared_facts.as_object_mut() else {
+        return 0;
+    };
+    let Some(arr) = obj
+        .get("recent_deliveries")
+        .and_then(Value::as_array)
+        .cloned()
+    else {
+        return 0;
+    };
+    let orig_len = arr.len();
+    let prune_set: std::collections::HashSet<&str> = prune_keys
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut kept = Vec::with_capacity(orig_len);
+    for entry in arr {
+        let task_id = entry.get("task_id").and_then(Value::as_str).unwrap_or("");
+        let item_id = entry.get("item_id").and_then(Value::as_str).unwrap_or("");
+        let session_key = entry
+            .get("session_key")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let turn_count = entry.get("turn_count").and_then(Value::as_u64).unwrap_or(0);
+        let updated_at = entry
+            .get("updated_at")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let composite = taskflow_proto::recent_delivery_composite_key(
+            task_id,
+            item_id,
+            session_key,
+            turn_count,
+            updated_at,
+        );
+        if prune_set.contains(composite.as_str()) {
+            continue;
+        }
+        let summary = entry
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if dedup_rebuild && summary.is_empty() {
+            continue;
+        }
+        kept.push(entry);
+    }
+
+    if dedup_rebuild {
+        // Keep the latest entry for any identical (task_id, summary) pair.
+        let mut seen = std::collections::HashSet::new();
+        let mut dedup_rev = Vec::with_capacity(kept.len());
+        for entry in kept.into_iter().rev() {
+            let tid = entry
+                .get("task_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let sum = entry
+                .get("summary")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if seen.insert((tid, sum)) {
+                dedup_rev.push(entry);
+            }
+        }
+        dedup_rev.reverse();
+        kept = dedup_rev;
+    }
+
+    let pruned_count = orig_len.saturating_sub(kept.len());
+    obj.insert("recent_deliveries".to_string(), Value::Array(kept));
+    pruned_count
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_flushed_acp_msg_chunk(
     ring: &Arc<StdMutex<OutputRingBuffer>>,
@@ -9536,9 +9750,9 @@ async fn launch_acp_turn(
             let prompt_anchor = prompt_text.clone();
             let has_boot_anchor = bootstrap.is_some();
             let (goal_anchor_block, next_anchor_cursor) = tokio::task::spawn_blocking(move || {
-                let t0_fp = compute_t0_fingerprint(
+                let t0_fp = compute_t0_fingerprint_for_manifest(
                     &ws_dir_anchor,
-                    &manifest_snap.tier0_charter_files,
+                    &manifest_snap,
                     &goal_snap,
                     meta_ver_snap,
                 );
@@ -16803,12 +17017,14 @@ while True:
                     match_keywords: vec!["harvest".into(), "DRF-20261211-AAAAAA".into()],
                     spec_files: vec!["docs/design_v2.5_goal_alignment_and_turn_harvest.md".into()],
                     test_commands: vec!["cargo test -p taskflow-agent-mods".into()],
+                    ..Default::default()
                 },
                 taskflow_proto::FeatureContextEntry {
                     feature_key: "unrelated".into(),
                     match_keywords: vec!["zzz-never-hit".into()],
                     spec_files: vec!["docs/other.md".into()],
                     test_commands: vec!["echo nope".into()],
+                    ..Default::default()
                 },
             ],
             reanchor_turn_interval: 10,
@@ -17074,6 +17290,7 @@ while True:
                 retention_policy: None,
                 context_manifest: None,
                 metadata_version: 2,
+                ..Default::default()
             },
         )
         .await
@@ -17095,6 +17312,7 @@ while True:
                 retention_policy: None,
                 context_manifest: None,
                 metadata_version: 2,
+                ..Default::default()
             },
         )
         .await
@@ -17117,6 +17335,7 @@ while True:
                 retention_policy: None,
                 context_manifest: None,
                 metadata_version: 2,
+                ..Default::default()
             },
         )
         .await
@@ -17139,6 +17358,7 @@ while True:
                 retention_policy: None,
                 context_manifest: None,
                 metadata_version: 1,
+                ..Default::default()
             },
         )
         .await
@@ -17161,6 +17381,7 @@ while True:
                 retention_policy: None,
                 context_manifest: None,
                 metadata_version: 2,
+                ..Default::default()
             },
         )
         .await
@@ -17184,6 +17405,7 @@ while True:
                 retention_policy: None,
                 context_manifest: None,
                 metadata_version: 1,
+                ..Default::default()
             },
         )
         .await
@@ -17223,6 +17445,7 @@ while True:
                 retention_policy: None,
                 context_manifest: None,
                 metadata_version: -1,
+                ..Default::default()
             },
         )
         .await
@@ -17401,30 +17624,35 @@ while True:
                     match_keywords: vec!["builtin_git".into()],
                     spec_files: vec!["docs/git.md".into()],
                     test_commands: vec!["cargo test builtin_git".into()],
+                    ..Default::default()
                 },
                 taskflow_proto::FeatureContextEntry {
                     feature_key: "preview-sandbox".into(),
                     match_keywords: vec!["file-preview".into()],
                     spec_files: vec!["artifacts/preview.md".into()],
                     test_commands: vec!["node tests/run.mjs".into()],
+                    ..Default::default()
                 },
                 taskflow_proto::FeatureContextEntry {
                     feature_key: "ui-noise".into(),
                     match_keywords: vec!["console".into()],
                     spec_files: vec!["docs/ui.md".into()],
                     test_commands: vec![],
+                    ..Default::default()
                 },
                 taskflow_proto::FeatureContextEntry {
                     feature_key: "primary-hotfix".into(),
                     match_keywords: vec!["urgent_hotfix".into()],
                     spec_files: vec!["docs/hotfix.md".into()],
                     test_commands: vec![],
+                    ..Default::default()
                 },
                 taskflow_proto::FeatureContextEntry {
                     feature_key: "stale-footer".into(),
                     match_keywords: vec!["unrelated_secret_kw".into()],
                     spec_files: vec!["docs/stale.md".into()],
                     test_commands: vec!["echo stale".into()],
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -17605,6 +17833,7 @@ while True:
                     "cargo test -p taskflow-control-mods --test integration --locked".into(),
                     "cargo clippy --workspace --all-targets --locked -- -D warnings".into(),
                 ],
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -17916,6 +18145,7 @@ while True:
                 match_keywords: vec!["console".into(), "撤回".into()],
                 spec_files: vec!["artifacts/design_console_drafts_and_directory_audit.md".into()],
                 test_commands: vec!["node frontend/tests/run.mjs".into()],
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -18135,5 +18365,156 @@ while True:
         let _ = app
             .shutdown_checked(modorch::ShutdownOptions::default())
             .await;
+    }
+
+    #[tokio::test]
+    async fn sync_metadata_force_reanchor_prunes_t2_and_anchor_honors_weights_and_notes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws-force-reanchor");
+        std::fs::create_dir_all(ws_dir.join("docs")).unwrap();
+        std::fs::write(ws_dir.join("README.md"), "# Index\n").unwrap();
+
+        let (rt, workspaces) =
+            make_test_runtime("WS-REANCHOR", &ws_dir, None, None, WorkspaceStatus::Idle);
+        let git_lease =
+            GitWorkspaceService::new(&crate::git_workspace::GitWorkspaceConfig::default());
+        {
+            let mut g = rt.lock().await;
+            g.session_anchor_cursors.insert(
+                "main".into(),
+                super::SessionAnchorCursor {
+                    last_anchored_item_id: Some("ITM-OLD".into()),
+                    last_anchored_turn: 3,
+                    ..Default::default()
+                },
+            );
+            g.shared_facts_pending = json!({
+                "recent_deliveries": [
+                    {
+                        "task_id": "TSK-1",
+                        "item_id": "ITM-1",
+                        "session_key": "main",
+                        "turn_count": 1,
+                        "summary": "Keep milestone delivery",
+                        "updated_at": "2026-12-12T10:00:00Z"
+                    },
+                    {
+                        "task_id": "TSK-1",
+                        "item_id": "ITM-2",
+                        "session_key": "main",
+                        "turn_count": 2,
+                        "summary": "Drop stale note",
+                        "updated_at": "2026-12-12T10:05:00Z"
+                    },
+                    {
+                        "task_id": "TSK-1",
+                        "item_id": "ITM-3",
+                        "session_key": "main",
+                        "turn_count": 3,
+                        "summary": "Keep milestone delivery",
+                        "updated_at": "2026-12-12T10:10:00Z"
+                    }
+                ],
+                "other_fact": "preserved"
+            });
+        }
+        let cfg = super::SessionSupervisorConfig::default();
+        let http = reqwest::Client::new();
+        let drop_key = taskflow_proto::recent_delivery_composite_key(
+            "TSK-1",
+            "ITM-2",
+            "main",
+            2,
+            "2026-12-12T10:05:00Z",
+        );
+
+        let sync_resp = super::handle_sync_workspace_metadata(
+            &workspaces,
+            &git_lease,
+            &http,
+            &cfg,
+            &taskflow_proto::SyncWorkspaceMetadataRequest {
+                workspace_id: "WS-REANCHOR".into(),
+                epoch: 1,
+                instance_token: "tok-unit-1".into(),
+                metadata_version: 1,
+                force_reanchor: true,
+                rebuild_t2_memory: true,
+                prune_recent_delivery_keys: vec![drop_key],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(sync_resp.synced);
+        assert!(sync_resp.reanchor_scheduled);
+        assert_eq!(sync_resp.pruned_delivery_count, 2);
+
+        let facts_after = {
+            let g = rt.lock().await;
+            assert!(g.pending_goal_anchor_refresh);
+            assert!(g.session_anchor_cursors.is_empty());
+            assert_eq!(g.shared_facts_pending["other_fact"], "preserved");
+            g.shared_facts_pending.clone()
+        };
+        let remaining = facts_after["recent_deliveries"].as_array().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0]["item_id"], "ITM-3");
+
+        // Dynamic tier weights, charter_notes, pinned_t2_notes, and FeatureContextEntry.weight tie-breaker
+        let manifest = taskflow_proto::WorkspaceContextManifest {
+            tier_weights: taskflow_proto::ContextTierWeights {
+                t0: 100,
+                t1: 85,
+                t2: 45,
+                t3: 5,
+            },
+            charter_notes: vec!["Never bypass manual completion".into()],
+            pinned_t2_notes: vec!["rc.55 deployed cleanly".into()],
+            feature_context_map: vec![
+                taskflow_proto::FeatureContextEntry {
+                    feature_key: "low-prio".into(),
+                    match_keywords: vec!["refresh".into()],
+                    spec_files: vec!["docs/low.md".into()],
+                    weight: 60,
+                    ..Default::default()
+                },
+                taskflow_proto::FeatureContextEntry {
+                    feature_key: "high-prio".into(),
+                    match_keywords: vec!["refresh".into()],
+                    spec_files: vec!["docs/high.md".into()],
+                    weight: 95,
+                    ..Default::default()
+                },
+                taskflow_proto::FeatureContextEntry {
+                    feature_key: "mid-prio".into(),
+                    match_keywords: vec!["refresh".into()],
+                    spec_files: vec!["docs/mid.md".into()],
+                    weight: 85,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (anchor, matched_keys, _) =
+            super::compose_budgeted_goal_anchor_with_meta(&super::GoalAnchorInput {
+                session_key: "main",
+                common_goal: "Ship TaskFlow cleanly",
+                manifest: &manifest,
+                task_id: "TSK-1",
+                item_id: "ITM-9",
+                item_name: "Test weighted refresh",
+                prompt_text: "Execute context refresh",
+                workspace_dir: &ws_dir,
+                shared_facts: &facts_after,
+                inherited_feature_keys: &[],
+            });
+        assert!(anchor.contains("[T0 Charter (Weight 100)]"));
+        assert!(anchor.contains("Notes: Never bypass manual completion"));
+        assert!(anchor.contains("[T1 Scope (Weight 85)]"));
+        assert!(anchor.contains("[T2 Memory (Weight 45)]"));
+        assert!(anchor.contains("Pinned: rc.55 deployed cleanly"));
+        assert_eq!(matched_keys, vec!["high-prio", "mid-prio"]);
+        assert!(anchor.chars().count() <= 1600);
     }
 }

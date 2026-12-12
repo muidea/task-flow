@@ -2,6 +2,7 @@
 
 pub mod auto_scheduler;
 pub mod builtin_git;
+pub mod context_refresh;
 pub mod control_http;
 pub mod draft_http;
 pub mod draft_triage;

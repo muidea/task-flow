@@ -1160,6 +1160,180 @@ pub struct SyncDeliveryStateResponse {
     pub synced_at: String,
 }
 
+fn default_context_refresh_mode() -> String {
+    "RULE".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextRefreshPreviewRequest {
+    /// `"RULE"` or `"LLM"`
+    #[serde(default = "default_context_refresh_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub focus_hint: Option<String>,
+    #[serde(default = "default_true_flag")]
+    pub include_data_repo_signals: bool,
+}
+
+impl Default for ContextRefreshPreviewRequest {
+    fn default() -> Self {
+        Self {
+            mode: default_context_refresh_mode(),
+            focus_hint: None,
+            include_data_repo_signals: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextRefreshFileSignal {
+    pub path: String,
+    pub exists: bool,
+    #[serde(default)]
+    pub size_bytes: u64,
+    /// `"T0"` | `"T1"` | `"T2"` | `"T3"` | `"UNASSIGNED"`
+    pub suggested_tier: String,
+    /// `"KEEP"` | `"SUGGESTED"` | `"STALE"` | `"UNASSIGNED"`
+    pub status: String,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_feature_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextRefreshFeatureSuggestion {
+    pub entry: FeatureContextEntry,
+    #[serde(default)]
+    pub base_weight: u8,
+    #[serde(default)]
+    pub trend: String,
+    #[serde(default)]
+    pub suggested_spec_files: Vec<String>,
+    #[serde(default)]
+    pub stale_spec_files: Vec<String>,
+    #[serde(default)]
+    pub suggested_keywords: Vec<String>,
+    #[serde(default)]
+    pub missing_guard: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextRefreshDeliveryCandidate {
+    pub key: String,
+    pub task_id: String,
+    #[serde(default)]
+    pub item_id: String,
+    #[serde(default)]
+    pub session_key: String,
+    #[serde(default)]
+    pub turn_count: u32,
+    pub summary: String,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub suggested_prune: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextRefreshPreviewResponse {
+    pub workspace_id: String,
+    pub metadata_version: i64,
+    pub workspace_status: WorkspaceStatus,
+    /// `"LIVE_NODE"` | `"GIT_SNAPSHOT"` | `"EMPTY"`
+    pub scan_source: String,
+    /// `"RULE"` | `"LLM"`
+    pub effective_mode: String,
+    #[serde(default)]
+    pub llm_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_endpoint_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_repo_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_repo_head_sha: Option<String>,
+    #[serde(default)]
+    pub data_hotspots: Vec<String>,
+    pub common_goal: String,
+    pub current_manifest: WorkspaceContextManifest,
+    pub proposed_manifest: WorkspaceContextManifest,
+    #[serde(default)]
+    pub tier0_signals: Vec<ContextRefreshFileSignal>,
+    #[serde(default)]
+    pub feature_suggestions: Vec<ContextRefreshFeatureSuggestion>,
+    #[serde(default)]
+    pub unassigned_docs: Vec<ContextRefreshFileSignal>,
+    #[serde(default)]
+    pub tier2_signals: Vec<ContextRefreshFileSignal>,
+    #[serde(default)]
+    pub tier3_signals: Vec<ContextRefreshFileSignal>,
+    #[serde(default)]
+    pub recent_deliveries: Vec<ContextRefreshDeliveryCandidate>,
+    #[serde(default)]
+    pub workspace_file_candidates: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    pub scanned_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextRefreshApplyRequest {
+    #[serde(default)]
+    pub common_goal: Option<String>,
+    #[serde(default)]
+    pub context_manifest: Option<WorkspaceContextManifest>,
+    #[serde(default = "default_true_flag")]
+    pub force_reanchor: bool,
+    #[serde(default)]
+    pub rebuild_t2_memory: bool,
+    #[serde(default)]
+    pub reanchor_only: bool,
+    #[serde(default)]
+    pub prune_recent_delivery_keys: Vec<String>,
+    #[serde(default)]
+    pub refresh_mode: Option<String>,
+    #[serde(default)]
+    pub create_starter_charter: bool,
+}
+
+impl Default for ContextRefreshApplyRequest {
+    fn default() -> Self {
+        Self {
+            common_goal: None,
+            context_manifest: None,
+            force_reanchor: true,
+            rebuild_t2_memory: false,
+            reanchor_only: false,
+            prune_recent_delivery_keys: Vec::new(),
+            refresh_mode: None,
+            create_starter_charter: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextRefreshApplyResponse {
+    pub workspace: Workspace,
+    pub metadata_version: i64,
+    /// `"SYNCED_AND_CHECKPOINTED"` | `"SYNCED_DEFERRED_CHECKPOINT"` | `"DEFERRED_UNTIL_ACTIVE"` | `"SYNC_FAILED_DEFERRED"`
+    pub agent_sync_status: String,
+    #[serde(default)]
+    pub checkpoint_triggered: bool,
+    #[serde(default)]
+    pub reanchor_scheduled: bool,
+    #[serde(default)]
+    pub pruned_delivery_count: usize,
+    #[serde(default)]
+    pub starter_charter_written: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    pub applied_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceGitStatusResponse {
     pub workspace_id: String,

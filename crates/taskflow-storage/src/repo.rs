@@ -2099,6 +2099,37 @@ impl TaskFlowRepo {
         self.get_workspace(workspace_id).await
     }
 
+    pub async fn bump_workspace_metadata_version(
+        &self,
+        workspace_id: &str,
+    ) -> TaskFlowResult<Workspace> {
+        let mut tx = self.begin_write().await?;
+        let now = now_utc_str();
+        let res = sqlx::query(
+            r#"
+            UPDATE workspaces
+            SET metadata_version = MAX(metadata_version, 1) + 1,
+                last_harvest_audit_json = NULL,
+                last_harvest_audited_at = NULL,
+                updated_at = ?,
+                version = version + 1
+            WHERE workspace_id = ?
+            "#,
+        )
+        .bind(&now)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(TaskFlowError::NotFound(format!(
+                "workspace {workspace_id} not found"
+            )));
+        }
+        tx.commit().await.map_err(db_err)?;
+        self.get_workspace(workspace_id).await
+    }
+
     pub async fn delete_workspace(&self, workspace_id: &str) -> TaskFlowResult<()> {
         let mut tx = self.begin_write().await?;
         let ws_row: Option<(String,)> =
@@ -6672,10 +6703,60 @@ fn validate_manifest_string(val: &str, field_name: &str) -> TaskFlowResult<()> {
     Ok(())
 }
 
+fn validate_manifest_notes(notes: &[String], field_name: &str) -> TaskFlowResult<()> {
+    const MAX_NOTES: usize = 5;
+    const MAX_NOTE_CHARS: usize = 120;
+    if notes.len() > MAX_NOTES {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "{field_name} exceeds {MAX_NOTES} entries"
+        )));
+    }
+    for note in notes {
+        validate_manifest_string(note, field_name)?;
+        let trimmed = note.trim();
+        if trimmed.is_empty() {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "{field_name} entry cannot be empty"
+            )));
+        }
+        if trimmed.chars().count() > MAX_NOTE_CHARS {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "{field_name} entry exceeds {MAX_NOTE_CHARS} characters"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_safe_rel_path_or_dir(path: &str, field_name: &str) -> TaskFlowResult<()> {
+    if path.chars().any(|c| c.is_control()) {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "invalid characters or excessive length in {field_name}"
+        )));
+    }
+    let stripped = path.trim().trim_end_matches('/');
+    validate_safe_rel_path(stripped, field_name)
+}
+
 fn validate_context_manifest(manifest: &WorkspaceContextManifest) -> TaskFlowResult<()> {
     const MAX_FILES_PER_TIER: usize = 32;
+    const MAX_ARCHIVE_OR_LOCKED: usize = 64;
     const MAX_FEATURE_ENTRIES: usize = 64;
     const MAX_FEATURE_ITEMS: usize = 16;
+
+    let tw = manifest.tier_weights;
+    if !(80..=100).contains(&tw.t0) {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "context_manifest.tier_weights.t0 ({}) must be in 80..=100",
+            tw.t0
+        )));
+    }
+    if !(tw.t0 > tw.t1 && tw.t1 > tw.t2 && tw.t2 > tw.t3) {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "context_manifest.tier_weights must satisfy t0 ({}) > t1 ({}) > t2 ({}) > t3 ({})",
+            tw.t0, tw.t1, tw.t2, tw.t3
+        )));
+    }
 
     if manifest.tier0_charter_files.len() > MAX_FILES_PER_TIER {
         return Err(TaskFlowError::InvalidRequest(format!(
@@ -6685,6 +6766,16 @@ fn validate_context_manifest(manifest: &WorkspaceContextManifest) -> TaskFlowRes
     if manifest.tier2_index_files.len() > MAX_FILES_PER_TIER {
         return Err(TaskFlowError::InvalidRequest(format!(
             "context_manifest.tier2_index_files exceeds {MAX_FILES_PER_TIER} entries"
+        )));
+    }
+    if manifest.tier3_archive_files.len() > MAX_ARCHIVE_OR_LOCKED {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "context_manifest.tier3_archive_files exceeds {MAX_ARCHIVE_OR_LOCKED} entries"
+        )));
+    }
+    if manifest.locked_paths.len() > MAX_ARCHIVE_OR_LOCKED {
+        return Err(TaskFlowError::InvalidRequest(format!(
+            "context_manifest.locked_paths exceeds {MAX_ARCHIVE_OR_LOCKED} entries"
         )));
     }
     if manifest.feature_context_map.len() > MAX_FEATURE_ENTRIES {
@@ -6698,6 +6789,23 @@ fn validate_context_manifest(manifest: &WorkspaceContextManifest) -> TaskFlowRes
     for p in &manifest.tier2_index_files {
         validate_safe_rel_path(p, "context_manifest.tier2_index_files")?;
     }
+    for p in &manifest.tier3_archive_files {
+        validate_safe_rel_path_or_dir(p, "context_manifest.tier3_archive_files")?;
+    }
+    for p in &manifest.locked_paths {
+        validate_safe_rel_path_or_dir(p, "context_manifest.locked_paths")?;
+    }
+    validate_manifest_notes(&manifest.charter_notes, "context_manifest.charter_notes")?;
+    validate_manifest_notes(
+        &manifest.pinned_t2_notes,
+        "context_manifest.pinned_t2_notes",
+    )?;
+    if let Some(ref at) = manifest.last_refreshed_at {
+        validate_manifest_string(at, "context_manifest.last_refreshed_at")?;
+    }
+    if let Some(ref mode) = manifest.last_refresh_mode {
+        validate_manifest_string(mode, "context_manifest.last_refresh_mode")?;
+    }
     let mut seen_feature_keys = std::collections::HashSet::new();
     for entry in &manifest.feature_context_map {
         if entry.feature_key.trim().is_empty() {
@@ -6706,6 +6814,13 @@ fn validate_context_manifest(manifest: &WorkspaceContextManifest) -> TaskFlowRes
             ));
         }
         validate_manifest_string(&entry.feature_key, "context_manifest.feature_key")?;
+        if !(1..=100).contains(&entry.weight) {
+            return Err(TaskFlowError::InvalidRequest(format!(
+                "context_manifest feature '{}' weight ({}) must be in 1..=100",
+                entry.feature_key.trim(),
+                entry.weight
+            )));
+        }
         let norm_key = entry.feature_key.trim().to_ascii_lowercase();
         if !seen_feature_keys.insert(norm_key) {
             return Err(TaskFlowError::InvalidRequest(format!(

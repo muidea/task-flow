@@ -11046,6 +11046,7 @@ async fn v25_delivery_sync_metadata_reclaim_isolation_manifest_caps_and_audit_in
                     match_keywords: vec!["kw".into()],
                     spec_files: vec!["docs/spec.md".into()],
                     test_commands: vec![],
+                    ..Default::default()
                 })
                 .collect(),
             ..Default::default()
@@ -11056,6 +11057,7 @@ async fn v25_delivery_sync_metadata_reclaim_isolation_manifest_caps_and_audit_in
                 match_keywords: (0..17).map(|i| format!("kw-{i}")).collect(),
                 spec_files: vec!["docs/spec.md".into()],
                 test_commands: vec![],
+                ..Default::default()
             }],
             ..Default::default()
         },
@@ -11084,6 +11086,7 @@ async fn v25_delivery_sync_metadata_reclaim_isolation_manifest_caps_and_audit_in
             match_keywords: vec!["core".into()],
             spec_files: vec!["docs/core.md".into()],
             test_commands: vec!["cargo test".into()],
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -11521,6 +11524,7 @@ async fn heartbeat_detects_metadata_version_drift_and_skips_legacy_none() {
                     match_keywords: vec!["k1".into()],
                     spec_files: vec!["README.md".into()],
                     test_commands: vec![],
+                    ..Default::default()
                 }],
                 ..Default::default()
             }),
@@ -11620,12 +11624,14 @@ async fn heartbeat_detects_metadata_version_drift_and_skips_legacy_none() {
                             match_keywords: vec![],
                             spec_files: vec![],
                             test_commands: vec![],
+                            ..Default::default()
                         },
                         taskflow_proto::FeatureContextEntry {
                             feature_key: "dupkey".into(),
                             match_keywords: vec![],
                             spec_files: vec![],
                             test_commands: vec![],
+                            ..Default::default()
                         },
                     ],
                     ..Default::default()
@@ -12655,4 +12661,195 @@ async fn report_workspace_status_protects_paused_and_migrating_from_stale_active
         .await
         .unwrap();
     assert_eq!(after_migrating_active.status, WorkspaceStatus::Migrating);
+}
+
+#[tokio::test]
+async fn context_manifest_weights_notes_archive_validation_and_bump_metadata_version() {
+    use taskflow_proto::{ContextTierWeights, FeatureContextEntry, WorkspaceContextManifest};
+
+    let repo = TaskFlowRepo::connect("sqlite::memory:").await.unwrap();
+    let (ws, _) = repo
+        .create_workspace(
+            CreateWorkspaceRequest {
+                workspace_id: Some("ws-ctx-val".into()),
+                name: "ctx-val".into(),
+                owner_group: "core".into(),
+                common_goal: "Goal".into(),
+                retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+                git_source: GitRepoSource::BuiltinManaged {
+                    base_ref: "main".into(),
+                },
+                default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+                allow_auto_plan_mutation: false,
+                priority: TaskPriority::P2,
+                required_slots: 1,
+                disk_quota_mb: 256,
+                affinity_tags: vec![],
+                routing_keywords: vec![],
+                assigned_node_id: None,
+                work_dir: Some("ws-ctx-val".into()),
+                seed_files: vec![],
+                process_data_store: None,
+                resource_bindings: vec![],
+                default_acp_model: None,
+                default_acp_thought_level: None,
+                context_manifest: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let bad_manifests = vec![
+        WorkspaceContextManifest {
+            tier_weights: ContextTierWeights {
+                t0: 79,
+                t1: 70,
+                t2: 40,
+                t3: 10,
+            },
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            tier_weights: ContextTierWeights {
+                t0: 90,
+                t1: 90,
+                t2: 50,
+                t3: 10,
+            },
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            tier_weights: ContextTierWeights {
+                t0: 100,
+                t1: 60,
+                t2: 60,
+                t3: 10,
+            },
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            tier_weights: ContextTierWeights {
+                t0: 100,
+                t1: 80,
+                t2: 20,
+                t3: 20,
+            },
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            feature_context_map: vec![FeatureContextEntry {
+                feature_key: "bad-w".into(),
+                weight: 0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            feature_context_map: vec![FeatureContextEntry {
+                feature_key: "bad-w-hi".into(),
+                weight: 101,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            charter_notes: (0..6).map(|i| format!("note {i}")).collect(),
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            pinned_t2_notes: vec!["x".repeat(121)],
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            charter_notes: vec!["   ".into()],
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            tier3_archive_files: vec!["../escape/".into()],
+            ..Default::default()
+        },
+        WorkspaceContextManifest {
+            locked_paths: vec!["///".into()],
+            ..Default::default()
+        },
+    ];
+    for m in bad_manifests {
+        let err = repo
+            .patch_workspace(
+                &ws.workspace_id,
+                PatchWorkspaceRequest {
+                    context_manifest: Some(m),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TaskFlowError::InvalidRequest(_)),
+            "expected InvalidRequest, got {err:?}"
+        );
+    }
+
+    let ok_manifest = WorkspaceContextManifest {
+        tier_weights: ContextTierWeights {
+            t0: 100,
+            t1: 85,
+            t2: 45,
+            t3: 5,
+        },
+        charter_notes: vec!["Never mutate migrations 0001..0019".into()],
+        pinned_t2_notes: vec!["Release rc.55 deployed cleanly".into()],
+        tier3_archive_files: vec!["drafts/DRF-20261212-EC4D02/".into()],
+        locked_paths: vec!["artifacts/product_spec_and_ui_invariants.md".into()],
+        feature_context_map: vec![FeatureContextEntry {
+            feature_key: "wizard".into(),
+            weight: 95,
+            locked: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let patched = repo
+        .patch_workspace(
+            &ws.workspace_id,
+            PatchWorkspaceRequest {
+                context_manifest: Some(ok_manifest.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(patched.metadata_version, 2);
+    assert_eq!(patched.context_manifest.as_ref(), Some(&ok_manifest));
+
+    // Seed harvest audit cache and confirm bump_workspace_metadata_version clears it and bumps version.
+    let audit = taskflow_proto::WorkspaceHarvestAuditReport {
+        workspace_id: ws.workspace_id.clone(),
+        level: taskflow_proto::HarvestAuditLevel::Healthy,
+        audited_at: "2026-12-12T00:00:00Z".into(),
+        cached: false,
+        node_online: false,
+        pending_dispatched_drafts: 0,
+        awaiting_review_drafts: 0,
+        tmp_reclaimable_bytes: 0,
+        checks: vec![],
+    };
+    repo.update_workspace_harvest_audit(&ws.workspace_id, Some(&audit))
+        .await
+        .unwrap();
+    assert!(
+        repo.get_workspace(&ws.workspace_id)
+            .await
+            .unwrap()
+            .last_harvest_audit
+            .is_some()
+    );
+
+    let bumped = repo
+        .bump_workspace_metadata_version(&ws.workspace_id)
+        .await
+        .unwrap();
+    assert_eq!(bumped.metadata_version, 3);
+    assert!(bumped.last_harvest_audit.is_none());
 }

@@ -956,4 +956,18 @@ export class TaskFlowApiClient {
       body: JSON.stringify(payload || {}),
     });
   }
+
+  previewWorkspaceContextRefresh(wsId, payload = {}) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/context/refresh-preview`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  applyWorkspaceContextRefresh(wsId, payload = {}) {
+    return this._request(`/workspaces/${encodeURIComponent(wsId)}/context/refresh-apply`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  }
 }

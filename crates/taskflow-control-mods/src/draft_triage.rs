@@ -1911,7 +1911,59 @@ fn build_llm_request_body(
     }
 }
 
-async fn invoke_llm_api(
+pub(crate) async fn inspect_llm_endpoint_availability(
+    repo: &TaskFlowRepo,
+) -> (bool, Option<String>) {
+    let Ok(settings) = repo.get_draft_triage_settings().await else {
+        return (false, None);
+    };
+    let Some(res_id) = settings
+        .llm_endpoint_resource_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return (false, None);
+    };
+    let Ok(resource) = repo.get_shared_resource(res_id).await else {
+        return (false, None);
+    };
+    let SharedResourceSpec::Endpoint {
+        endpoint_url,
+        credential_slots,
+        extra_meta,
+        ..
+    } = resource.spec
+    else {
+        return (false, None);
+    };
+    if validate_llm_endpoint_url(&endpoint_url).is_err() {
+        return (false, None);
+    }
+    let mut has_token_cred = false;
+    for slot in &credential_slots {
+        if let Ok((_, CredentialSecretPayload::ApiToken { .. })) =
+            repo.decrypt_credential_secret(&slot.credential_id).await
+        {
+            has_token_cred = true;
+            break;
+        }
+    }
+    if !has_token_cred {
+        return (false, None);
+    }
+    let model = settings
+        .llm_model_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| extra_meta.get("model").cloned())
+        .unwrap_or_else(|| "gpt-4.1-mini".to_string());
+    (true, Some(format!("{} ({model})", resource.name)))
+}
+
+pub(crate) async fn invoke_llm_api(
     repo: &TaskFlowRepo,
     settings: &DraftTriageSettings,
     system_prompt: &str,

@@ -498,8 +498,52 @@ fn default_reanchor_delta_bytes() -> u64 {
     131_072
 }
 
+fn default_weight_t0() -> u8 {
+    100
+}
+
+fn default_weight_t1() -> u8 {
+    80
+}
+
+fn default_weight_t2() -> u8 {
+    50
+}
+
+fn default_weight_t3() -> u8 {
+    10
+}
+
+fn default_feature_weight() -> u8 {
+    80
+}
+
+/// Configurable global tier weights preserving T0 > T1 > T2 > T3 ordering.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextTierWeights {
+    #[serde(default = "default_weight_t0")]
+    pub t0: u8,
+    #[serde(default = "default_weight_t1")]
+    pub t1: u8,
+    #[serde(default = "default_weight_t2")]
+    pub t2: u8,
+    #[serde(default = "default_weight_t3")]
+    pub t3: u8,
+}
+
+impl Default for ContextTierWeights {
+    fn default() -> Self {
+        Self {
+            t0: default_weight_t0(),
+            t1: default_weight_t1(),
+            t2: default_weight_t2(),
+            t3: default_weight_t3(),
+        }
+    }
+}
+
 /// Per-feature context mapping inside T1 so active tasks pull only relevant specs & test guards.
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FeatureContextEntry {
     pub feature_key: String,
     #[serde(default)]
@@ -508,6 +552,23 @@ pub struct FeatureContextEntry {
     pub spec_files: Vec<String>,
     #[serde(default)]
     pub test_commands: Vec<String>,
+    #[serde(default = "default_feature_weight")]
+    pub weight: u8,
+    #[serde(default)]
+    pub locked: bool,
+}
+
+impl Default for FeatureContextEntry {
+    fn default() -> Self {
+        Self {
+            feature_key: String::new(),
+            match_keywords: Vec::new(),
+            spec_files: Vec::new(),
+            test_commands: Vec::new(),
+            weight: default_feature_weight(),
+            locked: false,
+        }
+    }
 }
 
 /// Stratified T0–T3 workspace context manifest & re-anchor cadence configuration.
@@ -523,6 +584,20 @@ pub struct WorkspaceContextManifest {
     pub reanchor_turn_interval: u32,
     #[serde(default = "default_reanchor_delta_bytes")]
     pub reanchor_delta_bytes: u64,
+    #[serde(default)]
+    pub tier_weights: ContextTierWeights,
+    #[serde(default)]
+    pub charter_notes: Vec<String>,
+    #[serde(default)]
+    pub pinned_t2_notes: Vec<String>,
+    #[serde(default)]
+    pub tier3_archive_files: Vec<String>,
+    #[serde(default)]
+    pub locked_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_refreshed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_refresh_mode: Option<String>,
 }
 
 impl Default for WorkspaceContextManifest {
@@ -533,8 +608,26 @@ impl Default for WorkspaceContextManifest {
             feature_context_map: Vec::new(),
             reanchor_turn_interval: default_reanchor_turn_interval(),
             reanchor_delta_bytes: default_reanchor_delta_bytes(),
+            tier_weights: ContextTierWeights::default(),
+            charter_notes: Vec::new(),
+            pinned_t2_notes: Vec::new(),
+            tier3_archive_files: Vec::new(),
+            locked_paths: Vec::new(),
+            last_refreshed_at: None,
+            last_refresh_mode: None,
         }
     }
+}
+
+/// Deterministic composite key used across Control preview and Agent prune/dedup for `shared_facts.recent_deliveries`.
+pub fn recent_delivery_composite_key(
+    task_id: &str,
+    item_id: &str,
+    session_key: &str,
+    turn_count: u64,
+    updated_at: &str,
+) -> String {
+    format!("{task_id}|{item_id}|{session_key}|{turn_count}|{updated_at}")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]

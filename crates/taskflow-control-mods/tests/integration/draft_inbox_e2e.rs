@@ -9732,9 +9732,11 @@ async fn e2e_v25_metadata_sync_checkpoint_parity_and_cached_harvest_audit() {
             match_keywords: vec!["harvest".into()],
             spec_files: vec!["docs/audit.md".into()],
             test_commands: vec!["cargo test".into()],
+            ..Default::default()
         }],
         reanchor_turn_interval: 5,
         reanchor_delta_bytes: 65_536,
+        ..Default::default()
     };
     let patched: Workspace = client
         .patch(format!(
@@ -11844,6 +11846,7 @@ async fn e2e_v25_heartbeat_metadata_catchup_and_autoreview_committed_data_base_s
                                 goal_changed: true,
                                 checkpoint_triggered: false,
                                 synced_at: "2026-12-12T00:00:00Z".into(),
+                                ..Default::default()
                             })),
                         )
                     }
@@ -11985,6 +11988,7 @@ async fn e2e_v25_heartbeat_metadata_catchup_and_autoreview_committed_data_base_s
                     match_keywords: vec!["catchup".into()],
                     spec_files: vec!["README.md".into()],
                     test_commands: vec!["cargo test".into()],
+                    ..Default::default()
                 }],
                 ..Default::default()
             }),
@@ -12478,4 +12482,470 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     llm_srv.abort();
     shutdown_app(agent_h_b).await;
     shutdown_app(ctrl_h_b).await;
+}
+
+#[tokio::test]
+async fn e2e_v26_context_refresh_preview_and_apply_with_weights_and_reanchor() {
+    use taskflow_proto::{
+        ActivateWorkspaceRequest, ActivateWorkspaceResponse, ContextRefreshApplyRequest,
+        ContextRefreshApplyResponse, ContextRefreshPreviewRequest, ContextRefreshPreviewResponse,
+        ContextTierWeights, CreateNodeRequest, FeatureContextEntry, HostedWorkspaceReport,
+        NodeHeartbeatRequest, PrefetchWorkspaceRequest, PrefetchWorkspaceResponse,
+        SyncWorkspaceMetadataRequest, SyncWorkspaceMetadataResponse, Workspace,
+        WorkspaceContextManifest, WorkspaceFileEntry, WorkspaceFileScope, WorkspaceFileSource,
+        WorkspaceFileTreeResponse, WorkspaceFileZone, WorkspaceSeedFile,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let adm = "adm-tok";
+    let cls = "cls-tok";
+    let (ctrl_h, ctrl_url) = start_control(&tmp.path().join("ctrl"), Some(adm), Some(cls)).await;
+    let client = no_proxy_client();
+
+    // 1. Create workspace with seed docs & an initial manifest containing a stale dead link.
+    let ws: Workspace = client
+        .post(format!("{ctrl_url}/api/v1/workspaces"))
+        .bearer_auth(adm)
+        .json(&CreateWorkspaceRequest {
+            workspace_id: Some("ws-ctx-refresh-e2e".into()),
+            name: "ctx-refresh-e2e".into(),
+            owner_group: "core".into(),
+            common_goal: "Ship context refresh wizard cleanly".into(),
+            retention_policy: WorkspaceRetentionPolicy::ContextOnly,
+            git_source: GitRepoSource::BuiltinManaged {
+                base_ref: "main".into(),
+            },
+            default_input_timeout: InteractionTimeoutPolicy::KeepWaiting,
+            allow_auto_plan_mutation: false,
+            priority: TaskPriority::P2,
+            required_slots: 1,
+            disk_quota_mb: 256,
+            affinity_tags: vec![],
+            routing_keywords: vec![],
+            assigned_node_id: None,
+            work_dir: Some("ws-ctx-refresh-e2e".into()),
+            seed_files: vec![
+                WorkspaceSeedFile {
+                    path: "README.md".into(),
+                    content: "# Project README\n".into(),
+                },
+                WorkspaceSeedFile {
+                    path: "artifacts/product_spec_and_ui_invariants.md".into(),
+                    content: "# T0 Invariants\n".into(),
+                },
+                WorkspaceSeedFile {
+                    path: "artifacts/report_rc55_audit.md".into(),
+                    content: "# Historical Audit Report\n".into(),
+                },
+                WorkspaceSeedFile {
+                    path: "docs/design_wizard.md".into(),
+                    content: "# 5-Step Wizard Design\n".into(),
+                },
+            ],
+            process_data_store: None,
+            resource_bindings: vec![],
+            default_acp_model: None,
+            default_acp_thought_level: None,
+            context_manifest: Some(WorkspaceContextManifest {
+                tier0_charter_files: vec![
+                    "artifacts/product_spec_and_ui_invariants.md".into(),
+                    "artifacts/missing_stale.md".into(),
+                ],
+                tier2_index_files: vec!["README.md".into()],
+                feature_context_map: vec![FeatureContextEntry {
+                    feature_key: "wizard".into(),
+                    match_keywords: vec!["wizard".into()],
+                    spec_files: vec![],
+                    test_commands: vec![],
+                    weight: 80,
+                    locked: false,
+                }],
+                ..Default::default()
+            }),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 2. Preview in UNBOUND state requesting LLM (falls back cleanly to RULE when unconfigured).
+    let preview_unbound: ContextRefreshPreviewResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/context/refresh-preview",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&ContextRefreshPreviewRequest {
+            mode: "LLM".into(),
+            focus_hint: Some("wizard refactor".into()),
+            include_data_repo_signals: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(preview_unbound.scan_source, "GIT_SNAPSHOT");
+    assert_eq!(preview_unbound.effective_mode, "RULE");
+    assert!(!preview_unbound.llm_available);
+    assert!(
+        preview_unbound
+            .tier0_signals
+            .iter()
+            .any(|s| s.path == "artifacts/missing_stale.md" && s.status == "STALE")
+    );
+    assert!(
+        preview_unbound
+            .tier3_signals
+            .iter()
+            .any(|s| s.path == "artifacts/report_rc55_audit.md")
+    );
+    assert!(
+        preview_unbound
+            .unassigned_docs
+            .iter()
+            .any(|s| s.path == "docs/design_wizard.md"
+                && s.suggested_feature_key.as_deref() == Some("wizard"))
+    );
+
+    // 3. Invalid weights (t1 >= t0) must be rejected cleanly with 400.
+    let mut bad_manifest = preview_unbound.proposed_manifest.clone();
+    bad_manifest.tier_weights = ContextTierWeights {
+        t0: 90,
+        t1: 90,
+        t2: 50,
+        t3: 10,
+    };
+    let bad_resp = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/context/refresh-apply",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&ContextRefreshApplyRequest {
+            context_manifest: Some(bad_manifest),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), axum::http::StatusCode::BAD_REQUEST);
+
+    // 4. Valid apply in UNBOUND state writes starter charter and defers agent sync.
+    let mut good_manifest = preview_unbound.proposed_manifest.clone();
+    good_manifest.tier_weights = ContextTierWeights {
+        t0: 100,
+        t1: 85,
+        t2: 45,
+        t3: 5,
+    };
+    good_manifest.charter_notes = vec!["Keep context drawer strictly read-only".into()];
+    good_manifest.pinned_t2_notes = vec!["Entry under Manage dropdown menu".into()];
+    good_manifest.locked_paths = vec!["artifacts/product_spec_and_ui_invariants.md".into()];
+    let apply_unbound: ContextRefreshApplyResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/context/refresh-apply",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&ContextRefreshApplyRequest {
+            common_goal: Some("Updated Wizard Goal".into()),
+            context_manifest: Some(good_manifest),
+            force_reanchor: true,
+            rebuild_t2_memory: true,
+            reanchor_only: false,
+            prune_recent_delivery_keys: vec![],
+            refresh_mode: Some("RULE".into()),
+            create_starter_charter: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(apply_unbound.starter_charter_written);
+    assert_eq!(apply_unbound.agent_sync_status, "DEFERRED_UNTIL_ACTIVE");
+    assert!(apply_unbound.metadata_version >= 2);
+    assert!(
+        apply_unbound
+            .workspace
+            .context_manifest
+            .as_ref()
+            .is_some_and(|m| m
+                .tier0_charter_files
+                .contains(&"artifacts/charter.md".to_string()))
+    );
+
+    // 5. Bind to a mock online Agent verifying LIVE_NODE preview & hot metadata sync + reanchor_only.
+    let recorded_syncs = Arc::new(std::sync::Mutex::new(
+        Vec::<SyncWorkspaceMetadataRequest>::new(),
+    ));
+    let sync_log = Arc::clone(&recorded_syncs);
+    let mock_reports: Arc<std::sync::Mutex<Vec<HostedWorkspaceReport>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reports_activate = Arc::clone(&mock_reports);
+    let mock_agent = axum::Router::new()
+        .route(
+            "/agent/v1/workspaces/prefetch",
+            post(|Json(req): Json<PrefetchWorkspaceRequest>| async move {
+                Json(PrefetchWorkspaceResponse {
+                    workspace_id: req.workspace_id,
+                    fetched_sha: req.target_sha,
+                    duration_ms: 1,
+                    selected_data_root: None,
+                    fetched_data_sha: None,
+                })
+            }),
+        )
+        .route(
+            "/agent/v1/workspaces/activate",
+            post(move |Json(req): Json<ActivateWorkspaceRequest>| {
+                let state = Arc::clone(&reports_activate);
+                async move {
+                    let sha = req.checkout_sha.unwrap_or_else(|| "0".repeat(40));
+                    let rev = req.expected_context_revision.unwrap_or(1);
+                    let digest = req
+                        .expected_context_digest
+                        .unwrap_or_else(|| "0".repeat(64));
+                    let branch = req.source_branch.unwrap_or_else(|| "main".into());
+                    {
+                        let mut guard = state.lock().unwrap();
+                        guard.retain(|w| w.workspace_id != req.workspace_id);
+                        guard.push(HostedWorkspaceReport {
+                            workspace_id: req.workspace_id.clone(),
+                            epoch: req.new_epoch,
+                            instance_token: req.instance_token.clone(),
+                            status: WorkspaceStatus::Idle,
+                            active_item_id: None,
+                            local_context_revision: rev,
+                            local_head_sha: Some(sha.clone()),
+                            has_active_execution: false,
+                            synced_commit_sha: Some(sha.clone()),
+                            ..Default::default()
+                        });
+                    }
+                    Json(ActivateWorkspaceResponse {
+                        workspace_id: req.workspace_id,
+                        epoch: req.new_epoch,
+                        git_branch: branch,
+                        checked_out_sha: sha,
+                        context_digest_sha256: digest,
+                        context_revision: rev,
+                        status: WorkspaceStatus::Idle,
+                        pid: None,
+                        active_data_dir: None,
+                        data_repo_branch: None,
+                        checked_out_data_sha: None,
+                        data_repo_dirty_count: 0,
+                        data_disk_used_mb: 0,
+                    })
+                }
+            }),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/files/tree",
+            axum::routing::get(|| async move {
+                Json(json!(WorkspaceFileTreeResponse {
+                    workspace_id: "ws-ctx-refresh-e2e".into(),
+                    work_dir: "ws-ctx-refresh-e2e".into(),
+                    scope: WorkspaceFileScope::Workspace,
+                    dir: String::new(),
+                    source: WorkspaceFileSource::AgentLive,
+                    can_live: true,
+                    node_id: Some("mock-node-ctx".into()),
+                    epoch: 1,
+                    commit_sha: None,
+                    root_display_path: "/tmp/ws".into(),
+                    notice: None,
+                    entries: vec![WorkspaceFileEntry {
+                        name: "live_added.md".into(),
+                        path: "docs/live_added.md".into(),
+                        is_dir: false,
+                        zone: WorkspaceFileZone::Workspace,
+                        size_bytes: 256,
+                        mtime: None,
+                        hidden: false,
+                        has_children: None,
+                        ignored: false,
+                    }],
+                    truncated: false,
+                    total_in_dir: Some(1),
+                    has_more: false,
+                    next_offset: None,
+                    data_repo_summary: None,
+                }))
+            }),
+        )
+        .route(
+            "/agent/v1/workspaces/{ws_id}/metadata/sync",
+            post(
+                move |axum::extract::Path(ws_id): axum::extract::Path<String>,
+                      Json(req): Json<SyncWorkspaceMetadataRequest>| {
+                    let log = Arc::clone(&sync_log);
+                    async move {
+                        log.lock().unwrap().push(req.clone());
+                        Json(SyncWorkspaceMetadataResponse {
+                            workspace_id: ws_id,
+                            synced: true,
+                            goal_changed: true,
+                            checkpoint_triggered: true,
+                            reanchor_scheduled: req.force_reanchor,
+                            pruned_delivery_count: req.prune_recent_delivery_keys.len(),
+                            synced_at: "2026-12-12T00:00:00Z".into(),
+                        })
+                    }
+                },
+            ),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let agent_addr = listener.local_addr().unwrap();
+    let agent_srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_agent).await;
+    });
+
+    client
+        .post(format!("{ctrl_url}/internal/v1/nodes"))
+        .header("X-TaskFlow-Cluster-Token", cls)
+        .json(&CreateNodeRequest {
+            node_id: Some("mock-node-ctx".into()),
+            name: "Mock Ctx Node".into(),
+            endpoint: format!("http://{agent_addr}"),
+            zone: "local".into(),
+            capability_tags: vec![],
+            max_slots: 2,
+            disk_total_mb: 100_000,
+            disk_used_mb: 1000,
+            host_info: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let mock_hb_stop = Arc::new(AtomicBool::new(false));
+    let hb_stop_flag = Arc::clone(&mock_hb_stop);
+    let hb_reports = Arc::clone(&mock_reports);
+    let hb_client = client.clone();
+    let hb_ctrl_url = ctrl_url.clone();
+    let mock_hb_h = tokio::spawn(async move {
+        let mut seq = 1i64;
+        while !hb_stop_flag.load(Ordering::Relaxed) {
+            let snapshot = hb_reports.lock().unwrap().clone();
+            let _ = hb_client
+                .post(format!(
+                    "{hb_ctrl_url}/internal/v1/nodes/mock-node-ctx/heartbeat"
+                ))
+                .header("X-TaskFlow-Cluster-Token", cls)
+                .json(&NodeHeartbeatRequest {
+                    report_seq: seq,
+                    cpu_usage_pct: 5.0,
+                    mem_usage_pct: 10.0,
+                    disk_total_mb: 100_000,
+                    disk_used_mb: 1000,
+                    hosted_workspaces: snapshot,
+                    host_info: None,
+                })
+                .send()
+                .await;
+            seq += 1;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    });
+    wait_for_node(&client, &ctrl_url, adm, "mock-node-ctx").await;
+
+    let ord: MigrationOrder = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/migrate",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&MigrateWorkspaceRequest {
+            target_node_id: Some("mock-node-ctx".into()),
+            mode: MigrationMode::LiveCheckpoint,
+            operator: "tester".into(),
+            reason: "bind for live preview".into(),
+            force_takeover: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_migration_succeeded(&client, &ctrl_url, adm, &ord.order_id).await;
+
+    let preview_live: ContextRefreshPreviewResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/context/refresh-preview",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&ContextRefreshPreviewRequest::default())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(preview_live.scan_source, "LIVE_NODE");
+    assert!(
+        preview_live
+            .unassigned_docs
+            .iter()
+            .any(|d| d.path == "docs/live_added.md")
+    );
+
+    let reanchor_resp: ContextRefreshApplyResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/context/refresh-apply",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&ContextRefreshApplyRequest {
+            force_reanchor: true,
+            rebuild_t2_memory: true,
+            reanchor_only: true,
+            prune_recent_delivery_keys: vec!["TSK-1|ITM-1|main|1|2026-12-12T00:00:00Z".into()],
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reanchor_resp.agent_sync_status, "SYNCED_AND_CHECKPOINTED");
+    assert!(reanchor_resp.checkpoint_triggered);
+    assert!(reanchor_resp.reanchor_scheduled);
+    assert_eq!(reanchor_resp.pruned_delivery_count, 1);
+
+    let last_sync = recorded_syncs.lock().unwrap().last().cloned().unwrap();
+    assert!(last_sync.force_reanchor);
+    assert!(last_sync.rebuild_t2_memory);
+    assert_eq!(
+        last_sync.prune_recent_delivery_keys,
+        vec!["TSK-1|ITM-1|main|1|2026-12-12T00:00:00Z".to_string()]
+    );
+
+    mock_hb_stop.store(true, Ordering::Relaxed);
+    let _ = mock_hb_h.await;
+    agent_srv.abort();
+    shutdown_app(ctrl_h).await;
 }

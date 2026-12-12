@@ -268,7 +268,7 @@ function createV25ConsoleHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__appHooks = { state, api, draftsMod, openModal, closeModal, loadWorkspaceHarvestAudit, openHarvestAuditModal, splitAcpUserPrompt, summarizeInjectedContextTags, splitAcpAssistantHarvest, renderAcpTurnHarvestDetails, renderAcpTurnCard, renderConsoleOutput, switchConsoleSession, openLiveConsole, ingestSessionUpdate, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal, openPatchWorkspaceModal, populateContextManifestForm, readContextManifestForm, stripConsolePreviewMarkdown, collectWorkspaceSubSessions, renderConsoleSubSessionsBar };\n'
+      '\n;globalThis.__appHooks = { state, api, draftsMod, openModal, closeModal, loadWorkspaceHarvestAudit, openHarvestAuditModal, splitAcpUserPrompt, summarizeInjectedContextTags, splitAcpAssistantHarvest, renderAcpTurnHarvestDetails, renderAcpTurnCard, renderConsoleOutput, switchConsoleSession, openLiveConsole, ingestSessionUpdate, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal, openPatchWorkspaceModal, populateContextManifestForm, readContextManifestForm, renderContextDrawer, openContextDrawer, openContextRefreshWizard, closeContextRefreshWizard, validateContextTierWeights, computeContextTierBudgets, simulateContextAnchorPreview, stripConsolePreviewMarkdown, collectWorkspaceSubSessions, renderConsoleSubSessionsBar };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -472,8 +472,10 @@ test('TaskFlowApiClient harvest-audit and sync-delivery-state endpoints serializ
     commit_sha: '0123abcd',
     release_tag: 'v0.2.0-rc.50',
   });
+  await client.previewWorkspaceContextRefresh('WS/1', { mode: 'RULE', focus_hint: 'wizard' });
+  await client.applyWorkspaceContextRefresh('WS/1', { reanchor_only: true, force_reanchor: true });
 
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 5);
   assert.equal(calls[0].url, 'http://127.0.0.1:18080/api/v1/workspaces/WS%2F1/harvest-audit?refresh=false');
   assert.equal(calls[0].init.headers.Authorization, 'Bearer adm-secret');
   assert.equal(calls[1].url, 'http://127.0.0.1:18080/api/v1/workspaces/WS%2F1/harvest-audit?refresh=true');
@@ -484,6 +486,12 @@ test('TaskFlowApiClient harvest-audit and sync-delivery-state endpoints serializ
     commit_sha: '0123abcd',
     release_tag: 'v0.2.0-rc.50',
   });
+  assert.equal(calls[3].url, 'http://127.0.0.1:18080/api/v1/workspaces/WS%2F1/context/refresh-preview');
+  assert.equal(calls[3].init.method, 'POST');
+  assert.deepEqual(JSON.parse(calls[3].init.body), { mode: 'RULE', focus_hint: 'wizard' });
+  assert.equal(calls[4].url, 'http://127.0.0.1:18080/api/v1/workspaces/WS%2F1/context/refresh-apply');
+  assert.equal(calls[4].init.method, 'POST');
+  assert.deepEqual(JSON.parse(calls[4].init.body), { reanchor_only: true, force_reanchor: true });
 });
 
 test('renderHarvestAuditModal prefers live wsGitStatusById SHA, preserves per-ws inputs/focus, and renders multiline pre-wrap', () => {
@@ -1831,4 +1839,239 @@ test('cross-surface drafts UX & subsession parity: 已分派 labels, dynamic bad
   await h6.dispatchDocEvent({ type: 'click', target: syncBtnComp });
   await new Promise(r => setTimeout(r, 15));
   assert.equal(syncBodySeen?.include_completed, true);
+});
+
+test('context force-refresh 5-step wizard, Manage menu entry, extended manifest preservation, and read-only context drawer', async () => {
+  const previewCalls = [];
+  const applyCalls = [];
+  const patchCalls = [];
+  const mockPreview = {
+    workspace_id: 'WS-WIZ-1',
+    metadata_version: 5,
+    workspace_status: 'UNBOUND',
+    scan_source: 'GIT_SNAPSHOT',
+    effective_mode: 'RULE',
+    llm_available: false,
+    data_repo_branch: 'master',
+    data_hotspots: ['frontend/src/app.js'],
+    common_goal: 'Ship 5-step wizard',
+    current_manifest: {
+      tier0_charter_files: ['artifacts/product_spec_and_ui_invariants.md'],
+      tier2_index_files: ['README.md'],
+      feature_context_map: [
+        {
+          feature_key: 'wizard',
+          match_keywords: ['wizard'],
+          spec_files: [],
+          test_commands: ['node frontend/tests/run.mjs'],
+          weight: 80,
+          locked: false,
+        },
+      ],
+      reanchor_turn_interval: 10,
+      reanchor_delta_bytes: 131072,
+      tier_weights: { t0: 100, t1: 80, t2: 50, t3: 10 },
+      charter_notes: [],
+      pinned_t2_notes: [],
+      tier3_archive_files: [],
+      locked_paths: ['artifacts/product_spec_and_ui_invariants.md'],
+    },
+    proposed_manifest: {
+      tier0_charter_files: ['artifacts/product_spec_and_ui_invariants.md'],
+      tier2_index_files: ['README.md'],
+      feature_context_map: [
+        {
+          feature_key: 'wizard',
+          match_keywords: ['wizard'],
+          spec_files: [],
+          test_commands: ['node frontend/tests/run.mjs'],
+          weight: 85,
+          locked: false,
+        },
+      ],
+      reanchor_turn_interval: 10,
+      reanchor_delta_bytes: 131072,
+      tier_weights: { t0: 100, t1: 85, t2: 50, t3: 10 },
+      charter_notes: ['Must keep context drawer read-only'],
+      pinned_t2_notes: ['Finish Step 5 frontend verification'],
+      tier3_archive_files: ['artifacts/report_old.md'],
+      locked_paths: ['artifacts/product_spec_and_ui_invariants.md'],
+    },
+    tier0_signals: [
+      { path: 'artifacts/product_spec_and_ui_invariants.md', exists: true, suggested_tier: 'T0', status: 'KEEP', locked: true, reason: 'locked' },
+    ],
+    feature_suggestions: [],
+    unassigned_docs: [
+      { path: 'docs/design_wizard.md', exists: true, suggested_tier: 'T1', status: 'UNASSIGNED', suggested_feature_key: 'wizard', reason: 'matched wizard keyword' },
+    ],
+    tier2_signals: [],
+    tier3_signals: [
+      { path: 'artifacts/report_old.md', exists: true, suggested_tier: 'T3', status: 'SUGGESTED', reason: 'historical report' },
+    ],
+    recent_deliveries: [
+      { key: 'TSK-1|ITM-1|main|1|2026-12-12T00:00:00Z', task_id: 'TSK-1', session_key: 'main', turn_count: 1, summary: 'Old superseded turn', suggested_prune: true, reason: '重复同任务交付' },
+      { key: 'TSK-2|ITM-2|main|2|2026-12-12T01:00:00Z', task_id: 'TSK-2', session_key: 'main', turn_count: 2, summary: 'Latest verified step', suggested_prune: false },
+    ],
+    warnings: [],
+    scanned_at: '2026-12-12T02:00:00Z',
+  };
+
+  const { app, domById, createEl, dispatchDocEvent, toasts } = createV25ConsoleHarness({
+    listWorkspaces: async () => ({ workspaces: [] }),
+    listNodes: async () => ({ nodes: [] }),
+    listMigrations: async () => ({ migrations: [] }),
+    listUpdateJobs: async () => ({ jobs: [] }),
+    listAuditLogs: async () => ({ logs: [] }),
+    listResources: async () => ({ resources: [] }),
+    getWorkspaceResources: async () => ({ explicit_bindings: [], dynamic_rules: [], resolved: [] }),
+    getUpdatesStatus: async () => null,
+    getDrafts: async () => ({ entries: [], counts: {} }),
+    getDraftIngestTokens: async () => ({ tokens: [] }),
+    patchWorkspace: async (wsId, payload) => {
+      patchCalls.push({ wsId, payload });
+      return { workspace_id: wsId, ...payload };
+    },
+    previewWorkspaceContextRefresh: async (wsId, body) => {
+      previewCalls.push({ wsId, body });
+      return mockPreview;
+    },
+    applyWorkspaceContextRefresh: async (wsId, body) => {
+      applyCalls.push({ wsId, body });
+      return {
+        workspace: {
+          workspace_id: wsId,
+          name: 'Wizard WS',
+          status: 'UNBOUND',
+          common_goal: body.common_goal || 'Ship 5-step wizard',
+          metadata_version: 6,
+          context_manifest: body.context_manifest,
+        },
+        metadata_version: 6,
+        agent_sync_status: 'DEFERRED_UNTIL_ACTIVE',
+        checkpoint_triggered: false,
+        reanchor_scheduled: true,
+        pruned_delivery_count: (body.prune_recent_delivery_keys || []).length,
+        starter_charter_written: false,
+        warnings: [],
+        applied_at: '2026-12-12T02:05:00Z',
+      };
+    },
+  });
+
+  const wsObj = {
+    workspace_id: 'WS-WIZ-1',
+    name: 'Wizard WS',
+    status: 'UNBOUND',
+    priority: 'P1',
+    common_goal: 'Ship 5-step wizard',
+    retention_policy: { mode: 'CONTEXT_ONLY' },
+    default_input_timeout: { policy: 'KEEP_WAITING' },
+    allow_auto_plan_mutation: false,
+    metadata_version: 5,
+    context_manifest: mockPreview.proposed_manifest,
+  };
+  app.state.workspaces = [wsObj];
+  app.state.allWorkspaces = [wsObj];
+
+  // 1) Untouched patch form save must preserve v2.6 manifest fields and omit context_manifest when unchanged
+  app.openPatchWorkspaceModal('WS-WIZ-1');
+  const readBack = app.readContextManifestForm();
+  assert.equal(readBack.ok, true);
+  assert.deepEqual(Array.from(readBack.manifest.charter_notes), ['Must keep context drawer read-only']);
+  assert.equal(readBack.manifest.tier_weights.t1, 85);
+  assert.equal(readBack.manifest.feature_context_map[0].weight, 85);
+  domById.get('patch-workspace-form').dispatchEvent({ type: 'submit' });
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(patchCalls.length, 1);
+  assert.equal('context_manifest' in patchCalls[0].payload, false);
+
+  // 2) Context drawer overview renders weights & notes strictly read-only (ZERO <button elements in overview card)
+  app.state.openCtxWsId = 'WS-WIZ-1';
+  app.state.ctxData = {
+    workspace_id: 'WS-WIZ-1',
+    commit_sha: 'abc123456789',
+    context_revision: 12,
+    context_json: { ok: true },
+    outcomes: {},
+    files: [],
+  };
+  app.state.ctxStates = [];
+  app.renderContextDrawer();
+  const drawerBodyHtml = domById.get('ctx-drawer-body').innerHTML;
+  const overviewStart = drawerBodyHtml.indexOf('id="ctx-drawer-tiered-overview"');
+  const overviewEnd = drawerBodyHtml.indexOf('保留策略与清理概况', overviewStart);
+  assert.ok(overviewStart > 0 && overviewEnd > overviewStart);
+  const overviewHtml = drawerBodyHtml.slice(overviewStart, overviewEnd);
+  assert.ok(overviewHtml.includes('metadata v5'));
+  assert.ok(overviewHtml.includes('权重 100'));
+  assert.ok(overviewHtml.includes('权重 85'));
+  assert.ok(overviewHtml.includes('Must keep context drawer read-only'));
+  assert.equal(overviewHtml.includes('<button'), false, 'context drawer overview must stay strictly read-only');
+  assert.equal(overviewHtml.includes('强制刷新') && overviewHtml.includes('<button'), false);
+
+  // 3) Trigger wizard from Manage menu button #wc-act-context-refresh
+  app.state.liveConsole = { ...app.state.liveConsole, open: true, wsId: 'WS-WIZ-1' };
+  domById.get('wc-ws-manage-menu').classList.remove('hidden');
+  await domById.get('wc-act-context-refresh').dispatchEvent({ type: 'click' });
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(domById.get('wc-ws-manage-menu').classList.contains('hidden'), true);
+  assert.equal(previewCalls.length, 1);
+  assert.equal(previewCalls[0].wsId, 'WS-WIZ-1');
+  assert.equal(domById.get('context-refresh-wizard-modal').classList.contains('hidden'), false);
+  assert.ok(domById.get('crw-body').innerHTML.includes('GIT_SNAPSHOT'));
+
+  const modalEl = domById.get('context-refresh-wizard-modal');
+  const makeCrwBtn = (action, extra = {}) => {
+    const b = createEl('button');
+    b.setAttribute('data-crw-action', action);
+    for (const [k, v] of Object.entries(extra)) b.setAttribute(k, v);
+    b.closest = sel => (sel === '[data-crw-action]' ? b : null);
+    return b;
+  };
+
+  // Navigate to Step 2 and test invalid weight rejection (t1 = 100 >= t0 = 100)
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '2' }) });
+  assert.equal(app.state.ctxRefreshWizard.step, 2);
+  const t1WeightInp = createEl('input');
+  t1WeightInp.setAttribute('data-crw-weight', 't1');
+  t1WeightInp.value = '100';
+  modalEl.dispatchEvent({ type: 'input', target: t1WeightInp });
+  assert.equal(app.validateContextTierWeights(app.state.ctxRefreshWizard.draft.tierWeights).ok, false);
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '5' }) });
+  assert.equal(app.state.ctxRefreshWizard.step, 2, 'invalid weights must block jumping to step 5');
+  assert.ok(toasts.some(t => t.isError && t.msg.includes('严格递减')));
+
+  // Fix weight to valid (t1 = 82)
+  t1WeightInp.value = '82';
+  modalEl.dispatchEvent({ type: 'input', target: t1WeightInp });
+  assert.equal(app.validateContextTierWeights(app.state.ctxRefreshWizard.draft.tierWeights).ok, true);
+
+  // Navigate to Step 3 and assign unassigned doc docs/design_wizard.md -> T1:wizard
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '3' }) });
+  const docSel = createEl('select');
+  docSel.setAttribute('data-crw-unassigned-doc', 'docs/design_wizard.md');
+  docSel.value = 'T1:wizard';
+  modalEl.dispatchEvent({ type: 'change', target: docSel });
+  assert.ok(app.state.ctxRefreshWizard.draft.features[0].spec_files.includes('docs/design_wizard.md'));
+
+  // Navigate to Step 4 -> Step 5 -> verify live simulated anchor & submit apply
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '4' }) });
+  assert.ok(domById.get('crw-body').innerHTML.includes('TSK-1'));
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('go-step', { 'data-crw-step': '5' }) });
+  assert.equal(app.state.ctxRefreshWizard.step, 5);
+  assert.ok(domById.get('crw-body').innerHTML.includes('[TaskFlow Goal &amp; Contract Anchor]') || domById.get('crw-body').innerHTML.includes('[TaskFlow Goal & Contract Anchor]'));
+  assert.ok(domById.get('crw-body').innerHTML.includes('T0 Charter (Weight 100)'));
+  assert.ok(domById.get('crw-body').innerHTML.includes('docs/design_wizard.md'));
+
+  await modalEl.dispatchEvent({ type: 'click', target: makeCrwBtn('apply-submit') });
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(applyCalls.length, 1);
+  assert.equal(applyCalls[0].body.context_manifest.tier_weights.t1, 82);
+  assert.deepEqual(applyCalls[0].body.prune_recent_delivery_keys, ['TSK-1|ITM-1|main|1|2026-12-12T00:00:00Z']);
+  assert.ok(domById.get('crw-body').innerHTML.includes('工作区上下文强制刷新已完成'));
+  assert.ok(domById.get('crw-body').innerHTML.includes('DEFERRED_UNTIL_ACTIVE'));
+
+  // Escape closes wizard cleanly
+  dispatchDocEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(domById.get('context-refresh-wizard-modal').classList.contains('hidden'), true);
 });
