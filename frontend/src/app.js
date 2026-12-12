@@ -237,6 +237,12 @@ const state = {
     _lastSyncedWsSig: '',
     _lastDetailFetchedAt: 0,
     _idleResyncTimer: null,
+    _pendingSubmit: null,
+    _submitAbortCtrl: null,
+    _submitAbortTurnKey: null,
+    _submitAbortRecalled: false,
+    _recalledTurnsBySession: {},
+    _pendingFlushUploadPromise: null,
     _urgentInterrupting: false,
     _urgentSeq: 0,
     _statusRefreshing: false,
@@ -2037,6 +2043,7 @@ function switchTab(tab, opts = {}) {
     draftsMod?.stopTriagePolling?.();
   }
   if (normalized !== 'workspace-console' && state.liveConsole?.open) {
+    cancelPendingAcpSubmit({ restore: false, silent: false });
     clearConsolePendingAttachments();
     clearConsoleDetailDelayTimer();
     if (_consoleRenderTimerId) {
@@ -4614,15 +4621,95 @@ function formatQueuedPromptSummary(item) {
   return `${attLabel}${txt || '(仅附件)'}`;
 }
 
-function clearConsolePendingAttachments() {
-  const lc = state.liveConsole;
-  if (Array.isArray(lc.pendingAttachments)) {
-    for (const a of lc.pendingAttachments) {
-      if (a.previewUrl) {
-        try { URL.revokeObjectURL(a.previewUrl); } catch (_) {}
-      }
+const ACP_SUBMIT_BUFFER_DEFAULT_MS = 2500;
+
+function revokeAttachmentPreviewUrls(atts) {
+  if (!Array.isArray(atts)) return;
+  for (const a of atts) {
+    if (a?.previewUrl) {
+      try { URL.revokeObjectURL(a.previewUrl); } catch (_) {}
     }
   }
+}
+
+function uploadedRefsToPendingAtts(refs) {
+  if (!Array.isArray(refs)) return [];
+  return refs.filter(Boolean).map(ref => ({
+    id: makeKey('att'),
+    file: null,
+    uploadedRef: ref,
+    isImg: String(ref.mime_type || '').startsWith('image/'),
+    previewUrl: null,
+  }));
+}
+
+function restorePromptIntoComposer(text, pendingAtts = []) {
+  const lc = state.liveConsole;
+  const inp = document.getElementById('wc-composer-input');
+  const nextText = String(text || '');
+  if (inp) {
+    const curVal = String(inp.value || '');
+    if (nextText && curVal.trim()) {
+      inp.value = `${nextText}\n${curVal}`;
+    } else if (nextText || !curVal) {
+      inp.value = nextText;
+    }
+    try { inp.dispatchEvent(new Event('input')); } catch (_) {}
+    try { inp.focus?.(); } catch (_) {}
+  }
+  const incoming = Array.isArray(pendingAtts) ? pendingAtts.filter(Boolean) : [];
+  if (incoming.length > 0 && lc) {
+    const existing = Array.isArray(lc.pendingAttachments) ? lc.pendingAttachments : [];
+    const merged = [...existing];
+    const overflow = [];
+    for (const item of incoming) {
+      if (merged.length < 5) {
+        merged.push(item);
+      } else {
+        overflow.push(item);
+      }
+    }
+    revokeAttachmentPreviewUrls(overflow);
+    lc.pendingAttachments = merged;
+  }
+  renderConsoleComposerAttachments();
+}
+
+function turnHasSubstantiveOutputOrTools(turn) {
+  if (!turn) return false;
+  if (Array.isArray(turn.execIds) && turn.execIds.length > 0) return true;
+  if (Array.isArray(turn.planEntries) && turn.planEntries.length > 0) return true;
+  const { bodyText, harvestBlocks } = splitAcpAssistantHarvest(
+    turn.assistantText || '',
+    Boolean(turn.completed)
+  );
+  return Boolean(bodyText.trim()) || (Array.isArray(harvestBlocks) && harvestBlocks.length > 0);
+}
+
+function getTurnRecallInfo(lc, sessionKey, turnIndex) {
+  if (!lc?._recalledTurnsBySession) return null;
+  const sessMap = lc._recalledTurnsBySession[sessionKey];
+  if (!sessMap) return null;
+  return sessMap[turnIndex] || sessMap[String(turnIndex)] || null;
+}
+
+function isTurnHiddenAsEmptyRecall(turn, lc, sessionKey) {
+  if (!turn) return false;
+  return Boolean(getTurnRecallInfo(lc, sessionKey, turn.turnIndex)) && !turnHasSubstantiveOutputOrTools(turn);
+}
+
+function showAttachmentUploadErrorToast(err) {
+  const msg = String(err?.message || err || '');
+  if (/not bound to a running node|workspace .* is unbound/i.test(msg)) {
+    toast('工作区尚未绑定在线节点，请先发送首条文本指令拉起节点后再附带图片/文件', true);
+  } else {
+    toast(`上传对话附件失败: ${msg}`, true);
+  }
+}
+
+function clearConsolePendingAttachments() {
+  const lc = state.liveConsole;
+  revokeAttachmentPreviewUrls(lc.pendingAttachments);
   lc.pendingAttachments = [];
   renderConsoleComposerAttachments();
 }
@@ -4757,9 +4844,277 @@ function renderConsoleComposerAttachments() {
   setInnerHtmlIfChanged(bar, html);
 }
 
+function updatePendingSubmitCountdownDom() {
+  const lc = state.liveConsole;
+  const hintBar = document.getElementById('wc-composer-buffer-hint');
+  const pending =
+    lc?.open &&
+    lc.channel !== 'pty' &&
+    lc._pendingSubmit &&
+    lc._pendingSubmit.wsId === lc.wsId &&
+    lc._pendingSubmit.sessionKey === lc.sessionKey
+      ? lc._pendingSubmit
+      : null;
+  if (!pending) {
+    if (hintBar) {
+      hintBar.classList.add('hidden');
+      setInnerHtmlIfChanged(hintBar, '');
+    }
+    return;
+  }
+  const remMs = Math.max(0, pending.deadlineAt - Date.now());
+  const remSec = (remMs / 1000).toFixed(1);
+  const pct =
+    pending.totalMs > 0
+      ? Math.max(0, Math.min(100, (remMs / pending.totalMs) * 100))
+      : 0;
+  if (hintBar) {
+    hintBar.classList.remove('hidden');
+    setInnerHtmlIfChanged(
+      hintBar,
+      `<span>⌨ 按 <b>Esc</b> 或点击「↩ 撤销」可立即撤回刚才发送的指令（剩余 <b class="badge-mono">${remSec}s</b>，尚未消耗 Token）</span><span class="text-indigo-600/90">继续发送下一条将自动先发出本条</span>`
+    );
+  }
+  const vp = document.getElementById('wc-primary-viewport');
+  const cdEl = vp?.querySelector?.('[data-wc-buf-countdown="1"]');
+  if (cdEl) cdEl.textContent = `⏳ ${remSec}s 后发送 · 尚未发出请求`;
+  const barEl = vp?.querySelector?.('[data-wc-buf-bar="1"]');
+  if (barEl && barEl.style) barEl.style.width = `${pct.toFixed(1)}%`;
+
+  const st = deriveAcpExecutionStatus();
+  const pill = document.getElementById('wc-acp-status-pill');
+  if (pill && !st.isBusy) {
+    pill.classList.remove('hidden');
+    setInnerHtmlIfChanged(
+      pill,
+      `<span class="w-1.5 h-1.5 rounded-full bg-indigo-500"></span><span>⏳ 缓冲 ${remSec}s</span>`
+    );
+  }
+}
+
+function cancelPendingAcpSubmit(opts = {}) {
+  const { restore = false, silent = false } = opts;
+  const lc = state.liveConsole;
+  const pending = lc?._pendingSubmit;
+  if (!pending) return false;
+  clearTimeout(pending.timerId);
+  clearInterval(pending.tickId);
+  lc._pendingSubmit = null;
+  if (restore) {
+    restorePromptIntoComposer(pending.text, pending.pendingAtts);
+  } else {
+    revokeAttachmentPreviewUrls(pending.pendingAtts);
+  }
+  renderWorkspaceConsoleControls();
+  renderConsoleOutput();
+  if (!silent) {
+    toast(restore ? '已撤销发送，原指令已回填输入框（未产生请求与 Token 消耗）' : '已取消待发送的缓冲指令');
+  }
+  return true;
+}
+
+function undoPendingAcpSubmit() {
+  return cancelPendingAcpSubmit({ restore: true, silent: false });
+}
+
+async function dispatchPreparedAcpSubmit(wsId, sessionKey, text, pendingAtts = [], opts = {}) {
+  const lc = state.liveConsole;
+  const atts = Array.isArray(pendingAtts) ? pendingAtts : [];
+  let uploadedRefs = atts.filter(a => a.uploadedRef && !a.file).map(a => a.uploadedRef);
+  const toUpload = atts.filter(a => a.file);
+  if (toUpload.length > 0) {
+    lc._uploadingAttachments = true;
+    renderWorkspaceConsoleControls();
+    try {
+      const fd = new FormData();
+      toUpload.forEach(a => fd.append('files', a.file, a.file.name || 'attachment'));
+      const up = await api.uploadWorkspaceChatAttachments(wsId, fd);
+      const freshRefs = Array.isArray(up?.attachments) ? up.attachments : [];
+      uploadedRefs = [...uploadedRefs, ...freshRefs];
+    } catch (err) {
+      if (state.liveConsole.open && state.liveConsole.wsId === wsId && state.liveConsole.sessionKey === sessionKey) {
+        restorePromptIntoComposer(text, atts);
+      } else {
+        revokeAttachmentPreviewUrls(atts);
+      }
+      showAttachmentUploadErrorToast(err);
+      if (typeof opts.onUploadSettled === 'function') opts.onUploadSettled({ ok: false });
+      return { ok: false };
+    } finally {
+      state.liveConsole._uploadingAttachments = false;
+      if (state.liveConsole.open && state.liveConsole.wsId === wsId) {
+        renderWorkspaceConsoleControls();
+      }
+    }
+    if (!state.liveConsole.open || state.liveConsole.wsId !== wsId || state.liveConsole.sessionKey !== sessionKey) {
+      revokeAttachmentPreviewUrls(atts);
+      if (typeof opts.onUploadSettled === 'function') opts.onUploadSettled({ ok: false });
+      return { ok: false };
+    }
+  }
+  revokeAttachmentPreviewUrls(atts);
+  if (String(text || '').trim()) {
+    recordConsoleInputHistory(wsId, text);
+  }
+  const submitPromise = submitAcpWorkspaceTurn(text, { attachments: uploadedRefs });
+  if (typeof opts.onUploadSettled === 'function') opts.onUploadSettled({ ok: true });
+  await submitPromise;
+  return { ok: true };
+}
+
+function flushPendingAcpSubmit() {
+  const lc = state.liveConsole;
+  const pending = lc?._pendingSubmit;
+  if (!pending) return null;
+  clearTimeout(pending.timerId);
+  clearInterval(pending.tickId);
+  lc._pendingSubmit = null;
+  if (!lc.open || lc.wsId !== pending.wsId || lc.sessionKey !== pending.sessionKey) {
+    revokeAttachmentPreviewUrls(pending.pendingAtts);
+    renderWorkspaceConsoleControls();
+    return Promise.resolve({ ok: false });
+  }
+  let resolveUpload;
+  const uploadPromise = new Promise(resolve => {
+    resolveUpload = resolve;
+  });
+  lc._pendingFlushUploadPromise = uploadPromise;
+  renderWorkspaceConsoleControls();
+  renderConsoleOutput();
+  void dispatchPreparedAcpSubmit(
+    pending.wsId,
+    pending.sessionKey,
+    pending.text,
+    pending.pendingAtts,
+    {
+      onUploadSettled: res => {
+        if (lc._pendingFlushUploadPromise === uploadPromise) {
+          lc._pendingFlushUploadPromise = null;
+        }
+        resolveUpload(res);
+      },
+    }
+  );
+  return uploadPromise;
+}
+
+function startPendingAcpSubmit(wsId, sessionKey, text, pendingAtts = [], bufferMs) {
+  const lc = state.liveConsole;
+  const effectiveMs =
+    typeof bufferMs === 'number'
+      ? bufferMs
+      : typeof lc._submitBufferMs === 'number'
+        ? lc._submitBufferMs
+        : ACP_SUBMIT_BUFFER_DEFAULT_MS;
+  if (!effectiveMs || effectiveMs <= 0) {
+    void dispatchPreparedAcpSubmit(wsId, sessionKey, text, pendingAtts);
+    return;
+  }
+  lc.channel = 'acp';
+  lc.autoFollow = true;
+  lc.hasUnreadBelow = false;
+  const deadlineAt = Date.now() + effectiveMs;
+  lc._pendingSubmit = {
+    id: makeKey('buf'),
+    wsId,
+    sessionKey,
+    text,
+    pendingAtts: Array.isArray(pendingAtts) ? pendingAtts : [],
+    totalMs: effectiveMs,
+    deadlineAt,
+    tickId: setInterval(() => updatePendingSubmitCountdownDom(), 100),
+    timerId: setTimeout(() => {
+      void flushPendingAcpSubmit();
+    }, effectiveMs),
+  };
+  renderWorkspaceConsoleControls();
+  renderConsoleOutput();
+}
+
+async function recallActiveAcpTurn(turnNum) {
+  const lc = state.liveConsole;
+  if (!lc?.open || lc.channel === 'pty') return;
+  const skey = lc.sessionKey || 'main';
+  const bucket = ensureSessionBucket(skey);
+  const turn = bucket.turns[turnNum];
+  if (!turn || turn.completed || turn._recalling) return;
+
+  const { userText: cleanText } = splitAcpUserPrompt(turn.userText, turn.systemContext);
+  const attRefs = Array.isArray(turn.attachments) ? turn.attachments : [];
+  const hadSideFx = turnHasSubstantiveOutputOrTools(turn);
+
+  const isInFlightPost = Boolean(
+    lc._sendingTurn &&
+      lc._submitAbortCtrl &&
+      lc._submitAbortTurnKey?.sessionKey === skey &&
+      Number(lc._submitAbortTurnKey?.turnIndex) === Number(turnNum)
+  );
+
+  if (isInFlightPost) {
+    lc._submitAbortRecalled = true;
+    try { lc._submitAbortCtrl.abort(); } catch (_) {}
+    lc._submitAbortCtrl = null;
+    lc._submitAbortTurnKey = null;
+    lc._sendingTurn = false;
+    lc.turnStreaming = false;
+    turn.completed = true;
+    turn.stopReason = 'cancelled';
+    if (!hadSideFx) {
+      delete bucket.turns[turnNum];
+      bucket.turnOrder = bucket.turnOrder.filter(n => n !== turnNum);
+    } else {
+      lc._recalledTurnsBySession = lc._recalledTurnsBySession || {};
+      lc._recalledTurnsBySession[skey] = lc._recalledTurnsBySession[skey] || {};
+      lc._recalledTurnsBySession[skey][turnNum] = { recalledAt: Date.now(), hadSideFx: true };
+    }
+    if (lc.interactive) {
+      sendConsoleCommand({ action: 'INTERRUPT', item_id: lc.activeItemId || null }).catch(() => {});
+    }
+    restorePromptIntoComposer(cleanText, uploadedRefsToPendingAtts(attRefs));
+    renderWorkspaceConsoleControls();
+    renderConsoleOutput();
+    toast(
+      hadSideFx
+        ? '已中止本轮并将原指令回填输入框；该轮含工具或输出，历史记录已保留（未自动回滚）'
+        : '已中止本轮并撤回，空轮已从主视图隐藏，原指令已回填输入框'
+    );
+    return;
+  }
+
+  lc._recalledTurnsBySession = lc._recalledTurnsBySession || {};
+  lc._recalledTurnsBySession[skey] = lc._recalledTurnsBySession[skey] || {};
+  lc._recalledTurnsBySession[skey][turnNum] = { recalledAt: Date.now(), hadSideFx };
+  turn._recalling = true;
+
+  try {
+    const st = deriveAcpExecutionStatus();
+    await sendConsoleCommand({ action: 'INTERRUPT', item_id: st.itemId || lc.activeItemId });
+  } catch (err) {
+    if (lc._recalledTurnsBySession[skey]) {
+      delete lc._recalledTurnsBySession[skey][turnNum];
+    }
+    toast(`撤回中止失败: ${err.message}`, true);
+    return;
+  } finally {
+    turn._recalling = false;
+  }
+
+  turn.completed = true;
+  turn.stopReason = 'cancelled';
+  lc.turnStreaming = false;
+  restorePromptIntoComposer(cleanText, uploadedRefsToPendingAtts(attRefs));
+  renderWorkspaceConsoleControls();
+  renderConsoleOutput();
+  toast(
+    hadSideFx
+      ? '已中止本轮并将原指令回填输入框；该轮含工具或输出，历史记录已保留（未自动回滚）'
+      : '已中止本轮并撤回，空轮已从主视图隐藏，原指令已回填输入框'
+  );
+}
+
 function drainQueuedAcpPromptIfReady() {
   const lc = state.liveConsole;
-  if (!lc?.open || lc.channel !== 'acp' || lc._sendingTurn) return;
+  if (!lc?.open || lc.channel !== 'acp' || lc._sendingTurn || lc._pendingSubmit) return;
   if (!lc.queuedPrompts || lc.queuedPrompts.length === 0) return;
   if (deriveAcpExecutionStatus().isBusy) return;
   const wasUrgent = Boolean(lc._urgentInterrupting);
@@ -6308,6 +6663,7 @@ function ingestSessionUpdate(rec, opts = {}) {
       assistantText: '',
       planEntries: [],
       execIds: [],
+      itemId: rec.item_id || '',
       timestamp: rec.timestamp || '',
       startedAt: rec.timestamp || '',
       lastEventAt: rec.timestamp || '',
@@ -6339,12 +6695,27 @@ function ingestSessionUpdate(rec, opts = {}) {
   }
 
   if (kind === 'USER_PROMPT') {
+    if (
+      !fromHistory &&
+      rec.item_id &&
+      turn.itemId &&
+      rec.item_id !== turn.itemId &&
+      lc._recalledTurnsBySession?.[skey]
+    ) {
+      delete lc._recalledTurnsBySession[skey][turnIdx];
+      delete lc._recalledTurnsBySession[skey][String(turnIdx)];
+    }
+    if (rec.item_id) {
+      turn.itemId = rec.item_id;
+    }
     if (turn.optimisticFailed) {
       turn.optimisticFailed = false;
       turn.assistantText = '';
     }
-    turn.completed = false;
-    turn.hasCompletionEvent = false;
+    if (!getTurnRecallInfo(lc, skey, turnIdx)) {
+      turn.completed = false;
+      turn.hasCompletionEvent = false;
+    }
     if (!fromHistory && skey === lc.sessionKey) {
       lc._localTurnEndedAt = null;
       lc._localTurnEndedItemId = null;
@@ -6393,7 +6764,7 @@ function ingestSessionUpdate(rec, opts = {}) {
       turn.optimisticFailed = false;
       turn.assistantText = '';
     }
-    if (!fromHistory) {
+    if (!fromHistory && !getTurnRecallInfo(lc, skey, turnIdx)) {
       turn.completed = false;
       if (skey === lc.sessionKey) {
         lc.turnStreaming = true;
@@ -6407,7 +6778,7 @@ function ingestSessionUpdate(rec, opts = {}) {
       turn.optimisticFailed = false;
       turn.assistantText = '';
     }
-    if (!fromHistory) {
+    if (!fromHistory && !getTurnRecallInfo(lc, skey, turnIdx)) {
       turn.completed = false;
       if (skey === lc.sessionKey) {
         lc.turnStreaming = true;
@@ -6431,14 +6802,14 @@ function ingestSessionUpdate(rec, opts = {}) {
     if (Array.isArray(payload.entries)) {
       turn.planEntries = payload.entries;
     }
-    if (!fromHistory && skey === lc.sessionKey) {
+    if (!fromHistory && skey === lc.sessionKey && !getTurnRecallInfo(lc, skey, turnIdx)) {
       turn.completed = false;
       lc.turnStreaming = true;
       lc._localTurnEndedAt = null;
       lc._localTurnEndedItemId = null;
     }
   } else if (kind === 'TOOL_CALL' || kind === 'TOOL_CALL_UPDATE') {
-    if (!fromHistory && skey === lc.sessionKey) {
+    if (!fromHistory && skey === lc.sessionKey && !getTurnRecallInfo(lc, skey, turnIdx)) {
       turn.completed = false;
       lc.turnStreaming = true;
       lc._localTurnEndedAt = null;
@@ -6508,7 +6879,12 @@ function ingestSessionUpdate(rec, opts = {}) {
     turn.completed = true;
     turn.hasCompletionEvent = true;
     turn.stopReason = payload.stop_reason || 'end_turn';
-    if (payload.error && !turn.assistantText) {
+    const recallRec = getTurnRecallInfo(lc, skey, turnIdx);
+    const isCancelledStop =
+      String(payload.stop_reason || '').toLowerCase() === 'cancelled' ||
+      /cancel/i.test(String(payload.error || ''));
+    const isEffectiveError = Boolean(payload.error) && !(recallRec && isCancelledStop);
+    if (isEffectiveError && !turn.assistantText) {
       turn.assistantText = `**执行失败**：\`${payload.error}\``;
     }
     if (!fromHistory && skey === lc.sessionKey) {
@@ -6517,11 +6893,11 @@ function ingestSessionUpdate(rec, opts = {}) {
       lc._localTurnEndedItemId = rec.item_id || lc.activeItemId || null;
       resetAcpTurnTimingState();
       // Guard against orphaned optimistic turns when local/backend turn_index diverge.
-      closeOpenTurnsInSessionBucket(lc, skey, { failed: Boolean(payload.error) });
+      closeOpenTurnsInSessionBucket(lc, skey, { failed: isEffectiveError });
       markAcpRuntimeIdleInMemory(lc, {
         sessionKey: skey,
-        workspaceStatus: payload.error ? 'BLOCKED' : 'IDLE',
-        itemStatus: payload.error ? 'FAILED' : 'SESSION_IDLE',
+        workspaceStatus: isEffectiveError ? 'BLOCKED' : 'IDLE',
+        itemStatus: isEffectiveError ? 'FAILED' : 'SESSION_IDLE',
       });
     }
     if (!fromHistory && skey !== 'main') {
@@ -8050,7 +8426,17 @@ function renderAcpStatusIndicators() {
             : 'border-slate-200 bg-white text-slate-600';
 
   if (pill) {
-    if (!st.isBusy) {
+    if (!st.isBusy && lc._pendingSubmit && lc._pendingSubmit.wsId === lc.wsId && lc._pendingSubmit.sessionKey === lc.sessionKey) {
+      const remSec = Math.max(0, (lc._pendingSubmit.deadlineAt - Date.now()) / 1000).toFixed(1);
+      pill.classList.remove('hidden');
+      const bufPillCls = 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold border-indigo-200 bg-indigo-50 text-indigo-700';
+      if (pill.className !== bufPillCls) pill.className = bufPillCls;
+      setInnerHtmlIfChanged(
+        pill,
+        `<span class="w-1.5 h-1.5 rounded-full bg-indigo-500"></span><span>⏳ 缓冲 ${remSec}s</span>`
+      );
+      pill.title = '发送缓冲倒计时中，可点击「↩ 撤销」或按 Esc 撤回';
+    } else if (!st.isBusy) {
       pill.classList.add('hidden');
       setInnerHtmlIfChanged(pill, '');
     } else {
@@ -8448,6 +8834,7 @@ function renderWorkspaceConsoleControls() {
   renderAcpStatusIndicators();
   renderConsolePromptQueueBar();
   renderConsoleComposerAttachments();
+  updatePendingSubmitCountdownDom();
 }
 
 function renderToolsPane() {
@@ -8596,6 +8983,8 @@ function computeAcpTurnRenderSig(turn, lc, w, execById) {
     w?.active_data_dir || '',
     turn.turnIndex,
     turn.optimisticFailed ? 1 : 0,
+    getTurnRecallInfo(lc, lc.sessionKey, turn.turnIndex) ? 1 : 0,
+    turn.stopReason || '',
     turn.timestamp || '',
     turn.modelId || '',
     turn.modelName || '',
@@ -8655,10 +9044,22 @@ function renderAcpTurnCard(turn) {
         )
         .join('')}</div>`
     : '';
+  const bucketForTurn = ensureSessionBucket(lc.sessionKey);
+  const recallInfo = getTurnRecallInfo(lc, lc.sessionKey, turn.turnIndex);
+  const isLatestOpenTurn = !turn.completed && turn.turnIndex === bucketForTurn.turnOrder.at(-1);
+  const canRecallActive =
+    isLatestOpenTurn &&
+    !turn.optimisticFailed &&
+    lc.channel === 'acp' &&
+    (lc.interactive || lc._sendingTurn);
   const userHtml = cleanUserText || turnAtts.length ? `
     <div class="flex justify-end">
       <div class="max-w-[82%] space-y-1">
-        <div class="text-right text-[10px] text-slate-400 badge-mono">我 · Turn #${turn.turnIndex} · ${esc(lc.sessionKey)} ${turn.timestamp ? `· ${formatTimeHtml(turn.timestamp)}` : ''}</div>
+        <div class="flex flex-wrap items-center justify-end gap-1.5 text-[10px] text-slate-400 badge-mono">
+          <span>我 · Turn #${turn.turnIndex} · ${esc(lc.sessionKey)} ${turn.timestamp ? `· ${formatTimeHtml(turn.timestamp)}` : ''}</span>
+          ${recallInfo ? '<span class="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 font-semibold">已撤回重编</span>' : ''}
+          ${canRecallActive ? `<button type="button" data-action="wc-recall-turn" data-turn="${turn.turnIndex}" class="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold" title="中止当前轮并将原指令与附件回填输入框">↩ 撤回编辑</button>` : ''}
+        </div>
         ${cleanUserText ? `<div class="px-3.5 py-2.5 rounded-2xl rounded-tr-sm bg-indigo-600 text-white shadow-sm leading-relaxed whitespace-pre-wrap break-words">${esc(cleanUserText)}</div>` : ''}
         ${userAttsHtml}
         ${sysCtxHtml}
@@ -8836,6 +9237,12 @@ function renderAcpTurnCard(turn) {
       lastHarvest ||
       !turn.completed
   );
+  const isCancelledBadge =
+    Boolean(turn.completed) &&
+    (Boolean(recallInfo) || String(turn.stopReason || '').toLowerCase() === 'cancelled');
+  const recallSideFxNotice = recallInfo
+    ? `<div class="px-3 py-2 rounded-xl border border-amber-200 bg-amber-50/90 text-amber-900 text-[11px] leading-relaxed">⚠ <b>已中止本轮并将原指令回填输入框</b>：由于本轮已产生工具调用或局部输出，为防掩盖已发生的改动，历史记录予以保留（未自动回滚工作区文件）。</div>`
+    : '';
   const assistantHtml = hasAssistantBody ? `
     <div class="flex justify-start">
       <div class="max-w-[92%] w-full sm:w-auto sm:min-w-[380px] space-y-1">
@@ -8845,6 +9252,7 @@ function renderAcpTurnCard(turn) {
             <span>Turn #${turn.turnIndex}</span>
             ${turnModelLabel ? `<span class="px-1.5 py-0.5 rounded border font-medium ${turnIsOrch ? 'bg-violet-50 border-violet-200 text-violet-800' : 'bg-slate-100 border-slate-200 text-slate-700'}" title="模型: ${esc(turn.modelId || turn.modelName)}">${esc(turnModelLabel)}</span>` : ''}
             ${turnEffortMeta ? `<span class="px-1.5 py-0.5 rounded border font-medium ${turnEffortMeta.badgeCls}" title="${esc(turnEffortMeta.tooltip)}">Effort: ${esc(turnEffortMeta.label)}</span>` : ''}
+            ${isCancelledBadge ? '<span class="px-1.5 py-0.5 rounded border border-amber-200 bg-amber-50 text-amber-800 font-semibold">已中止</span>' : ''}
             ${activeBadge}
           </div>
           <div class="flex items-center gap-1.5">
@@ -8853,11 +9261,12 @@ function renderAcpTurnCard(turn) {
             ${turn.optimisticFailed && cleanUserText ? `<button type="button" data-action="wc-retry-turn" data-prompt="${esc(cleanUserText)}" class="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold">重试发送</button>` : ''}
           </div>
         </div>
-        <div class="p-3.5 rounded-2xl rounded-tl-sm bg-white border ${turn.optimisticFailed ? 'border-rose-200' : !turn.completed ? 'border-emerald-200' : 'border-slate-200'} shadow-sm space-y-2.5">
+        <div class="p-3.5 rounded-2xl rounded-tl-sm bg-white border ${turn.optimisticFailed ? 'border-rose-200' : isCancelledBadge ? 'border-amber-200' : !turn.completed ? 'border-emerald-200' : 'border-slate-200'} shadow-sm space-y-2.5">
           ${thoughtHtml}
           ${planHtml}
           ${execHtml}
           <div class="acp-msg-prose text-slate-800 leading-relaxed">${proseHtml}</div>
+          ${recallSideFxNotice}
           ${activeFooterHtml}
         </div>
         ${harvestHtml}
@@ -9014,8 +9423,8 @@ function renderConsolePromptQueueBar() {
         <span class="flex-1 min-w-0 truncate" title="${esc(titleRaw)}">${isUrgentHead ? '⚡ 正在中断当前轮并立即提交：' : ''}${esc(preview)}</span>
         <div class="flex items-center gap-1.5 shrink-0">
           ${canPromoteRow ? `<button type="button" data-action="wc-send-queued-now" data-idx="${idx}" class="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white font-semibold text-[10px]">立即提交</button>` : ''}
-          <button type="button" data-action="wc-edit-queue" data-idx="${idx}" class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-indigo-700 text-[10px]">编辑</button>
-          <button type="button" data-action="wc-cancel-queue" data-idx="${idx}" class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-rose-50 text-rose-600 text-[10px]">取消</button>
+          <button type="button" data-action="wc-edit-queue" data-idx="${idx}" class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-indigo-700 text-[10px]">↩ 撤回编辑</button>
+          <button type="button" data-action="wc-cancel-queue" data-idx="${idx}" class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-rose-50 text-rose-600 text-[10px]">撤销</button>
         </div>
       </div>
     `;
@@ -9111,8 +9520,17 @@ function renderConsoleOutput() {
       const acpCls = 'flex-1 overflow-y-auto min-h-0 bg-slate-50/70 p-4 space-y-3 text-[12px]';
       if (vp.className !== acpCls) vp.className = acpCls;
       const bucket = ensureSessionBucket(lc.sessionKey);
+      const visibleTurnOrder = bucket.turnOrder.filter(
+        idx => !isTurnHiddenAsEmptyRecall(bucket.turns[idx], lc, lc.sessionKey)
+      );
       const queuedList = lc.queuedPrompts || [];
-      const hasContent = bucket.turnOrder.length > 0 || queuedList.length > 0;
+      const pendingBuf =
+        lc._pendingSubmit &&
+        lc._pendingSubmit.wsId === lc.wsId &&
+        lc._pendingSubmit.sessionKey === lc.sessionKey
+          ? lc._pendingSubmit
+          : null;
+      const hasContent = visibleTurnOrder.length > 0 || Boolean(pendingBuf) || queuedList.length > 0;
       if (!hasContent) {
         vp.dataset.renderMode = 'acp';
         vp.dataset.wsId = String(lc.wsId || '');
@@ -9151,14 +9569,14 @@ function renderConsoleOutput() {
         vp.querySelectorAll(':scope > [data-turn-card]').forEach(node => {
           existingMap.set(node.getAttribute('data-turn-card'), node);
         });
-        const activeKeys = new Set(bucket.turnOrder.map(idx => String(idx)));
+        const activeKeys = new Set(visibleTurnOrder.map(idx => String(idx)));
         existingMap.forEach((node, key) => {
           if (!activeKeys.has(key)) node.remove();
         });
         const w = getConsoleWorkspace();
         const execById = new Map((lc.executions || []).map(e => [e.exec_id, e]));
         let prevNode = null;
-        for (const idx of bucket.turnOrder) {
+        for (const idx of visibleTurnOrder) {
           const key = String(idx);
           let node = existingMap.get(key);
           if (!node) {
@@ -9185,6 +9603,44 @@ function renderConsoleOutput() {
         if (qHost !== expectedQueuePos) {
           vp.appendChild(qHost);
         }
+        let pendingBufHtml = '';
+        if (pendingBuf) {
+          const remMs = Math.max(0, pendingBuf.deadlineAt - Date.now());
+          const remSec = (remMs / 1000).toFixed(1);
+          const pct =
+            pendingBuf.totalMs > 0
+              ? Math.max(0, Math.min(100, (remMs / pendingBuf.totalMs) * 100))
+              : 0;
+          const attChipsHtml =
+            Array.isArray(pendingBuf.pendingAtts) && pendingBuf.pendingAtts.length > 0
+              ? `<div class="flex flex-wrap gap-1 mt-1.5">${pendingBuf.pendingAtts
+                  .map(a => {
+                    const fname = a.file?.name || a.uploadedRef?.filename || 'attachment';
+                    const sizeBytes = a.file?.size ?? a.uploadedRef?.size_bytes ?? 0;
+                    return `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-indigo-200 bg-white text-indigo-800 text-[10.5px] max-w-[220px]"><span>${a.isImg ? '🖼' : '📄'}</span><span class="truncate badge-mono">${esc(fname)}</span><span class="text-[10px] text-indigo-500 shrink-0">${Math.max(1, Math.round(sizeBytes / 1024))}KB</span></span>`;
+                  })
+                  .join('')}</div>`
+              : '';
+          pendingBufHtml = `
+            <div data-pending-submit-card="${esc(pendingBuf.id)}" class="flex justify-end">
+              <div class="max-w-[82%] space-y-1">
+                <div class="flex flex-wrap items-center justify-end gap-1.5 text-[10px] text-slate-500 badge-mono">
+                  <span>我 · 准备发送 · ${esc(lc.sessionKey)}</span>
+                  <span data-wc-buf-countdown="1" class="px-1.5 py-0.5 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-700 font-semibold">⏳ ${remSec}s 后发送 · 尚未发出请求</span>
+                  <button type="button" data-action="wc-flush-pending-submit" class="px-2 py-0.5 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white font-semibold">立即发送</button>
+                  <button type="button" data-action="wc-undo-pending-submit" class="px-2 py-0.5 rounded-md border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold">↩ 撤销</button>
+                </div>
+                <div class="px-3.5 py-2.5 rounded-2xl rounded-tr-sm border-2 border-dashed border-indigo-400 bg-indigo-50/90 text-indigo-950 shadow-sm">
+                  ${pendingBuf.text ? `<div class="leading-relaxed whitespace-pre-wrap break-words">${esc(pendingBuf.text)}</div>` : ''}
+                  ${attChipsHtml}
+                  <div class="mt-2 h-1 w-full rounded-full bg-indigo-200/60 overflow-hidden">
+                    <div data-wc-buf-bar="1" class="h-full rounded-full bg-indigo-600 transition-all duration-100" style="width:${pct.toFixed(1)}%"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          `;
+        }
         const acpSt = queuedList.length > 0 ? deriveAcpExecutionStatus() : null;
         const queuedHtml = queuedList.map((q, idx) => {
           const isUrgentHead = idx === 0 && Boolean(lc._urgentInterrupting);
@@ -9200,16 +9656,17 @@ function renderConsoleOutput() {
               <div class="flex items-center justify-end gap-2 text-[10px] ${isUrgentHead ? 'text-rose-700 font-semibold' : 'text-amber-700'} badge-mono">
                 <span>${isUrgentHead ? '⚡ 紧急插队 · 正在中断当前轮并立即提交...' : `已进入提交队列 (#${idx + 1})`}</span>
                 ${canPromoteNow ? `<button type="button" data-action="wc-send-queued-now" data-idx="${idx}" class="text-rose-600 font-semibold hover:underline">立即提交</button>` : ''}
-                <button type="button" data-action="wc-edit-queue" data-idx="${idx}" class="text-indigo-700 hover:underline">编辑</button>
-                <button type="button" data-action="wc-cancel-queue" data-idx="${idx}" class="text-rose-600 hover:underline">取消</button>
+                <button type="button" data-action="wc-edit-queue" data-idx="${idx}" class="text-indigo-700 hover:underline">↩ 撤回编辑</button>
+                <button type="button" data-action="wc-cancel-queue" data-idx="${idx}" class="text-rose-600 hover:underline">撤销</button>
               </div>
               <div class="px-3.5 py-2 rounded-2xl rounded-tr-sm ${isUrgentHead ? 'bg-rose-50 border border-rose-200 text-rose-950' : 'bg-indigo-50 border border-indigo-200 text-indigo-950'} whitespace-pre-wrap break-words">${esc(formatQueuedPromptSummary(q))}</div>
             </div>
           </div>
         `;
         }).join('');
-        qHost.classList.toggle('hidden', !queuedHtml);
-        setInnerHtmlIfChanged(qHost, queuedHtml);
+        const hostHtml = [pendingBufHtml, queuedHtml].filter(Boolean).join('');
+        qHost.classList.toggle('hidden', !hostHtml);
+        setInnerHtmlIfChanged(qHost, hostHtml);
       }
       if (lc.autoFollow !== false || wasNearBottom) {
         vp.scrollTop = vp.scrollHeight;
@@ -9448,6 +9905,7 @@ async function switchConsoleSession(sessionKey) {
   const targetWsId = state.liveConsole.wsId;
   const seq = (state.liveConsole._sessionSwitchSeq = (state.liveConsole._sessionSwitchSeq || 0) + 1);
   document.getElementById('wc-new-session-box')?.classList.add('hidden');
+  cancelPendingAcpSubmit({ restore: true, silent: false });
   resetAcpTurnTimingState();
   state.liveConsole._openThoughts = {};
   state.liveConsole._openSysCtx = {};
@@ -10329,6 +10787,7 @@ async function openLiveConsole(wsId, opts = {}) {
   }
   document.getElementById('wc-new-session-box')?.classList.add('hidden');
   teardownWorkspaceFilesView();
+  cancelPendingAcpSubmit({ restore: false, silent: true });
   clearConsolePendingAttachments();
   clearConsoleDetailDelayTimer();
   closeWsDetail();
@@ -10375,6 +10834,12 @@ async function openLiveConsole(wsId, opts = {}) {
     _lastSyncedWsSig: '',
     _lastDetailFetchedAt: 0,
     _idleResyncTimer: null,
+    _pendingSubmit: null,
+    _submitAbortCtrl: null,
+    _submitAbortTurnKey: null,
+    _submitAbortRecalled: false,
+    _recalledTurnsBySession: {},
+    _pendingFlushUploadPromise: null,
     _urgentInterrupting: false,
     _urgentSeq: 0,
     _statusRefreshing: false,
@@ -10573,6 +11038,7 @@ async function openLiveConsole(wsId, opts = {}) {
 }
 
 function closeLiveConsole() {
+  cancelPendingAcpSubmit({ restore: false, silent: true });
   clearConsolePendingAttachments();
   clearConsoleDetailDelayTimer();
   if (_consoleRenderTimerId) {
@@ -10778,6 +11244,7 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
         assistantText: '',
         planEntries: [],
         execIds: [],
+        itemId: '',
         timestamp: nowIso,
         startedAt: nowIso,
         lastEventAt: nowIso,
@@ -10790,26 +11257,48 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
       bucket.turnOrder.push(nextLocalTurn);
     }
   }
+  if (lc._recalledTurnsBySession?.[lc.sessionKey]) {
+    delete lc._recalledTurnsBySession[lc.sessionKey][nextLocalTurn];
+    delete lc._recalledTurnsBySession[lc.sessionKey][String(nextLocalTurn)];
+  }
+  const abortCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  lc._submitAbortCtrl = abortCtrl;
+  lc._submitAbortTurnKey = { sessionKey: lc.sessionKey, turnIndex: nextLocalTurn };
+  lc._submitAbortRecalled = false;
   renderConsoleOutput();
 
   try {
     const selectedModel = String(bucket.pendingModel || '').trim() || undefined;
     const selectedThoughtLevel = String(bucket.pendingThoughtLevel || '').trim() || undefined;
-    const resp = await api.submitWorkspaceTurn(wsId, {
-      prompt: txt,
-      session_key: lc.sessionKey,
-      agent_profile: lc.agentProfile,
-      permission_mode: lc.permissionMode,
-      model: selectedModel,
-      thought_level: selectedThoughtLevel,
-      idempotency_key: makeKey('turn'),
-      attachments,
-    });
+    const resp = await api.submitWorkspaceTurn(
+      wsId,
+      {
+        prompt: txt,
+        session_key: lc.sessionKey,
+        agent_profile: lc.agentProfile,
+        permission_mode: lc.permissionMode,
+        model: selectedModel,
+        thought_level: selectedThoughtLevel,
+        idempotency_key: makeKey('turn'),
+        attachments,
+      },
+      { signal: abortCtrl?.signal }
+    );
+    if (lc._submitAbortCtrl === abortCtrl) {
+      lc._submitAbortCtrl = null;
+      lc._submitAbortTurnKey = null;
+      lc._submitAbortRecalled = false;
+    }
     lc._sendingTurn = false;
     lc._turnSubmittedAt = Date.now();
     if (state.liveConsole.wsId !== wsId) return;
     if (resp?.epoch) lc.epoch = resp.epoch;
-    if (resp?.item_id) lc.activeItemId = resp.item_id;
+    if (resp?.item_id) {
+      lc.activeItemId = resp.item_id;
+      if (bucket.turns[nextLocalTurn]) {
+        bucket.turns[nextLocalTurn].itemId = resp.item_id;
+      }
+    }
     lc.driverMode = 'ACP_AGENT';
     lc.wsStatus = 'ACTIVE';
     lc.interactive = true;
@@ -10836,7 +11325,19 @@ async function submitAcpWorkspaceTurn(promptText, opts = {}) {
       scheduleConsoleRender();
     }
   } catch (err) {
+    const wasAbortedRecall = Boolean(lc._submitAbortRecalled || err?.name === 'AbortError');
+    if (lc._submitAbortCtrl === abortCtrl) {
+      lc._submitAbortCtrl = null;
+      lc._submitAbortTurnKey = null;
+      lc._submitAbortRecalled = false;
+    }
     lc._sendingTurn = false;
+    if (wasAbortedRecall) {
+      lc._turnSubmittedAt = null;
+      lc.turnStreaming = false;
+      renderConsoleOutput();
+      return;
+    }
     const msg = String(err?.message || err || '');
     const isActiveConflict =
       err?.status === 409 && /already has active item|Running|AwaitingInput/i.test(msg);
@@ -13599,6 +14100,7 @@ document.getElementById('wc-pty-size')?.addEventListener('change', async e => {
     if (state.liveConsole._uploadingAttachments) return;
     const submitWsId = state.liveConsole.wsId;
     if (!submitWsId) return;
+    const submitSessionKey = state.liveConsole.sessionKey;
     const txt = inp?.value ?? '';
     const pendingAtts = Array.isArray(state.liveConsole.pendingAttachments)
       ? [...state.liveConsole.pendingAttachments]
@@ -13632,6 +14134,49 @@ document.getElementById('wc-pty-size')?.addEventListener('change', async e => {
       }
       return;
     }
+
+    if (state.liveConsole._pendingSubmit) {
+      if (inp) {
+        inp.value = '';
+        resizeTa();
+      }
+      state.liveConsole.pendingAttachments = [];
+      state.liveConsole.inputHistoryIdx = -1;
+      state.liveConsole.inputHistoryDraft = '';
+      renderConsoleComposerAttachments();
+      const uploadWait = flushPendingAcpSubmit();
+      const flushRes = uploadWait ? await uploadWait : { ok: true };
+      if (!state.liveConsole.open || state.liveConsole.wsId !== submitWsId || state.liveConsole.sessionKey !== submitSessionKey) {
+        revokeAttachmentPreviewUrls(pendingAtts);
+        return;
+      }
+      if (flushRes && flushRes.ok === false) {
+        restorePromptIntoComposer(txt, pendingAtts);
+        return;
+      }
+      const nextSt = deriveAcpExecutionStatus();
+      if (!nextSt.isBusy && !state.liveConsole._sendingTurn) {
+        startPendingAcpSubmit(submitWsId, submitSessionKey, txt, pendingAtts);
+        return;
+      }
+      await dispatchPreparedAcpSubmit(submitWsId, submitSessionKey, txt, pendingAtts);
+      return;
+    }
+
+    const preSt = deriveAcpExecutionStatus();
+    if (!preSt.isBusy && !state.liveConsole._sendingTurn) {
+      state.liveConsole.pendingAttachments = [];
+      state.liveConsole.inputHistoryIdx = -1;
+      state.liveConsole.inputHistoryDraft = '';
+      if (inp) {
+        inp.value = '';
+        resizeTa();
+      }
+      renderConsoleComposerAttachments();
+      startPendingAcpSubmit(submitWsId, submitSessionKey, txt, pendingAtts);
+      return;
+    }
+
     let uploadedRefs = pendingAtts.filter(a => a.uploadedRef && !a.file).map(a => a.uploadedRef);
     const toUpload = pendingAtts.filter(a => a.file);
     if (toUpload.length > 0) {
@@ -13644,12 +14189,7 @@ document.getElementById('wc-pty-size')?.addEventListener('change', async e => {
         const freshRefs = Array.isArray(up?.attachments) ? up.attachments : [];
         uploadedRefs = [...uploadedRefs, ...freshRefs];
       } catch (err) {
-        const msg = String(err?.message || '');
-        if (/not bound to a running node|workspace .* is unbound/i.test(msg)) {
-          toast('工作区尚未绑定在线节点，请先发送首条文本指令拉起节点后再附带图片/文件', true);
-        } else {
-          toast(`上传对话附件失败: ${msg}`, true);
-        }
+        showAttachmentUploadErrorToast(err);
         return;
       } finally {
         state.liveConsole._uploadingAttachments = false;
@@ -14157,25 +14697,17 @@ document.addEventListener('click', async e => {
           state.liveConsole._urgentSeq = (state.liveConsole._urgentSeq || 0) + 1;
         }
         state.liveConsole.selectedQueueIdx = Math.min(state.liveConsole.selectedQueueIdx || 0, Math.max(0, q.length - 1));
-        const inp = document.getElementById('wc-composer-input');
         const normItem = normalizeQueuedPromptItem(item);
-        clearConsolePendingAttachments();
-        if (Array.isArray(normItem.attachments) && normItem.attachments.length > 0) {
-          state.liveConsole.pendingAttachments = normItem.attachments.map(ref => ({
-            id: makeKey('att'),
-            file: null,
-            uploadedRef: ref,
-            isImg: String(ref.mime_type || '').startsWith('image/'),
-            previewUrl: null,
-          }));
-        }
-        if (inp) {
-          inp.value = normItem.text;
-          inp.dispatchEvent(new Event('input'));
-          inp.focus();
-        }
+        restorePromptIntoComposer(normItem.text, uploadedRefsToPendingAtts(normItem.attachments));
         renderConsoleOutput();
+        toast('已撤回该排队指令到输入框');
       }
+    } else if (action === 'wc-flush-pending-submit') {
+      await flushPendingAcpSubmit();
+    } else if (action === 'wc-undo-pending-submit') {
+      undoPendingAcpSubmit();
+    } else if (action === 'wc-recall-turn') {
+      await recallActiveAcpTurn(Number(btn.dataset.turn));
     } else if (action === 'wc-remove-pending-att') {
       const idx = Number(btn.dataset.idx);
       const list = state.liveConsole.pendingAttachments || [];
@@ -20665,6 +21197,13 @@ document.addEventListener('keydown', e => {
   } else if (typeof feState !== 'undefined' && feState.fullscreen) {
     feState.fullscreen = false;
     renderWorkspaceFilesView();
+  } else if (
+    state.liveConsole?.open &&
+    state.liveConsole.channel !== 'pty' &&
+    state.liveConsole._pendingSubmit
+  ) {
+    e.preventDefault();
+    undoPendingAcpSubmit();
   }
 });
 window.addEventListener('resize', () => {

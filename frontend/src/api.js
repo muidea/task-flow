@@ -226,10 +226,11 @@ export class TaskFlowApiClient {
     return this._request('/agent-profiles');
   }
 
-  submitWorkspaceTurn(wsId, payload) {
+  submitWorkspaceTurn(wsId, payload, reqOpts = {}) {
     return this._request(`/workspaces/${encodeURIComponent(wsId)}/turns`, {
       method: 'POST',
       body: JSON.stringify(payload),
+      ...(reqOpts && reqOpts.signal ? { signal: reqOpts.signal } : {}),
     });
   }
 
