@@ -143,6 +143,9 @@ function createConsoleUxHarness(apiOverrides = {}) {
   }
   if (!domById.has('toast-box')) domById.set('toast-box', createEl('div', 'toast-box'));
 
+  const pendingTimers = new Map();
+  let timerSeq = 1;
+
   let sandbox;
   sandbox = {
     console,
@@ -175,8 +178,14 @@ function createConsoleUxHarness(apiOverrides = {}) {
         delete this._m[k];
       },
     },
-    setTimeout: () => 1,
-    clearTimeout: () => {},
+    setTimeout: (fn, ms = 0) => {
+      const id = timerSeq++;
+      pendingTimers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeout: id => {
+      pendingTimers.delete(id);
+    },
     setInterval: () => 1,
     clearInterval: () => {},
     requestAnimationFrame: () => 1,
@@ -268,6 +277,9 @@ function createConsoleUxHarness(apiOverrides = {}) {
         resolveAcpModelDisplayName,
         deriveAcpExecutionStatus,
         applyAcpModelEffortPayload,
+        applyFetchedConsoleState,
+        scheduleConsoleReconnect,
+        teardownWorkspaceFilesView,
         completeActiveAcpSession,
         setConsoleMenuOpen,
         scrollConsoleViewportToBottom,
@@ -288,6 +300,13 @@ function createConsoleUxHarness(apiOverrides = {}) {
     createEl,
     dispatchDocEvent: ev => sandbox.document.dispatchEvent(ev),
     setQsaOverride: (sel, fn) => qsaOverrides.set(sel, fn),
+    flushTimers: () => {
+      const entries = Array.from(pendingTimers.entries());
+      pendingTimers.clear();
+      for (const [, entry] of entries) {
+        if (typeof entry.fn === 'function') entry.fn();
+      }
+    },
   };
 }
 
@@ -303,12 +322,16 @@ test('index.html enforces console UX deduplication, P0-P3 domain menus, and T0 s
   assert.match(indexHtmlRaw, /<button id="wc-ws-manage-btn"[^>]*aria-haspopup="menu"[^>]*aria-expanded="false"[^>]*aria-controls="wc-ws-manage-menu"/);
   assert.match(indexHtmlRaw, /<div id="wc-ws-manage-menu"[^>]*role="menu"[^>]*aria-labelledby="wc-ws-manage-btn"/);
   assert.match(indexHtmlRaw, /<button id="wc-more-btn"[^>]*aria-haspopup="menu"[^>]*aria-expanded="false"[^>]*aria-controls="wc-more-menu"/);
-  assert.match(indexHtmlRaw, /<div id="wc-more-menu"[^>]*role="menu"[^>]*aria-labelledby="wc-more-btn"/);
+  assert.match(indexHtmlRaw, /<div id="wc-more-menu"[^>]*role="region"[^>]*aria-labelledby="wc-more-btn"/);
+  assert.match(indexHtmlRaw, /<label for="wc-perm-select"/);
   const stylesCssRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/styles.css'), 'utf8');
   assert.equal(stylesCssRaw.includes('.acp-status-bar-running'), false);
-  assert.match(stylesCssRaw, /#app-main-content\.console-immersive-main[\s\S]*height:\s*100dvh;[\s\S]*overflow-y:\s*auto;/);
+  assert.match(stylesCssRaw, /#app-main-content\.console-immersive-main[\s\S]*flex:\s*0 0 auto;[\s\S]*height:\s*100dvh;[\s\S]*overflow-y:\s*auto;/);
+  assert.doesNotMatch(stylesCssRaw, /#app-main-content\.console-immersive-main\s*\{[^}]*overflow-x:\s*visible/);
+  assert.match(stylesCssRaw, /@media\s*\(max-height:\s*539px\)\s*\{\s*#app-main-content\.console-immersive-main\s*\{[^}]*flex:\s*0 0 auto;[^}]*overflow:\s*visible;/);
   assert.match(stylesCssRaw, /#app-main-content\.console-immersive-main\s*>\s*#tab-workspace-console:not\(\.hidden\)[\s\S]*margin-top:\s*0;/);
-  assert.match(stylesCssRaw, /\.fe-media-canvas img\.fit-mode\.svg-no-intrinsic-size/);
+  assert.match(stylesCssRaw, /\.fe-media-canvas img\.svg-no-intrinsic-size/);
+  assert.doesNotMatch(stylesCssRaw, /\.fe-media-canvas img\.fit-mode\.svg-no-intrinsic-size/);
 
   // Global header & main have stable IDs for immersive console mode
   assert.match(indexHtmlRaw, /<header[^>]*id="app-global-header"/);
@@ -320,10 +343,11 @@ test('index.html enforces console UX deduplication, P0-P3 domain menus, and T0 s
   assert.ok(manageIdx > 0 && fullscreenIdx > manageIdx);
   const manageBlock = indexHtmlRaw.slice(manageIdx, fullscreenIdx);
   assert.ok(manageBlock.includes('id="wc-manage-pause-slot"'));
-  assert.ok(manageBlock.includes('id="wc-act-states"'));
-  assert.ok(manageBlock.includes('id="wc-act-patch"'));
-  assert.ok(manageBlock.includes('id="wc-act-migrate"'));
-  assert.ok(manageBlock.includes('id="wc-more-release-host"'));
+  assert.match(manageBlock, /id="wc-act-states"[^>]*role="menuitem"/);
+  assert.match(manageBlock, /id="wc-act-patch"[^>]*role="menuitem"/);
+  assert.match(manageBlock, /id="wc-act-migrate"[^>]*role="menuitem"/);
+  assert.match(manageBlock, /role="separator"/);
+  assert.match(manageBlock, /id="wc-more-release-host"[^>]*role="menuitem"/);
   assert.doesNotMatch(manageBlock, /id="wc-act-migrate"[^>]*bg-indigo-600/);
 
   // Session More menu houses session/stream ops + end-session, NOT release-host
@@ -331,8 +355,9 @@ test('index.html enforces console UX deduplication, P0-P3 domain menus, and T0 s
   const exitFsIdx = indexHtmlRaw.indexOf('id="wc-exit-fullscreen-btn"');
   assert.ok(moreIdx > 0 && exitFsIdx > moreIdx);
   const moreBlock = indexHtmlRaw.slice(moreIdx, exitFsIdx);
-  assert.ok(moreBlock.includes('id="wc-more-refresh-status"'));
-  assert.ok(moreBlock.includes('id="wc-more-complete-session"'));
+  assert.match(moreBlock, /<div role="menu"/);
+  assert.match(moreBlock, /role="menuitem"[^>]*id="wc-more-refresh-status"/);
+  assert.match(moreBlock, /role="menuitem"[^>]*id="wc-more-complete-session"/);
   assert.equal(moreBlock.includes('id="wc-more-release-host"'), false);
 
   // T0 Invariant: #wc-jump-bottom-btn must sit immediately after #wc-primary-viewport inside same relative container
@@ -801,7 +826,8 @@ test('Menus sync aria-expanded and close on Escape, scroll pill clears unread st
     getAdminToken: () => 'tok-1',
   });
 
-  // Escape closes wc-ws-manage-menu and wc-more-menu + resets aria-expanded
+  // Escape closes wc-ws-manage-menu and wc-more-menu + resets aria-expanded when liveConsole is open
+  app.state.liveConsole.open = true;
   const manageBtn = domById.get('wc-ws-manage-btn');
   const manageMenu = domById.get('wc-ws-manage-menu');
   const moreBtn = domById.get('wc-more-btn');
@@ -1041,4 +1067,245 @@ test('P1/P2 console UX fixes: stalledMins tick, Escape z-order & focus return, a
   assert.equal(app.feState.open, false);
   assert.equal(app.feState.editing, false);
   assert.equal(app.feState.htmlAllowScripts, false);
+});
+
+test('P1/P2 remediation: effort snapshot preservation, clock DOM safety, dirty console guard, z-order Escape, wheel cancel & reconnect badge', async () => {
+  const { app, domById, createEl, dispatchDocEvent, setQsaOverride, flushTimers } = createConsoleUxHarness({
+    sendWorkspaceInput: async () => {
+      throw new Error('backend config option rejected');
+    },
+    getWorkspaceRuntime: async () => ({ workspace_id: 'WS-1', sessions: [] }),
+    getWorkspaceDetail: async () => ({
+      workspace: { workspace_id: 'WS-1', name: 'Proj', status: 'ACTIVE', assigned_node_id: 'node-1', current_epoch: 1 },
+      tasks: [],
+      items: [],
+    }),
+    getWorkspaceResources: async () => [],
+    getWorkspaceSessionHistory: async () => ({ turns: [] }),
+    getNodes: async () => [],
+  });
+  const ws = { workspace_id: 'WS-1', name: 'Proj', status: 'ACTIVE', assigned_node_id: 'node-1', current_epoch: 1 };
+  app.state.allWorkspaces = [ws];
+  app.state.workspaces = [ws];
+
+  // 1. applyAcpModelEffortPayload preserves thoughtLevel on non-orchestrator snapshot omitting available_thought_levels
+  app.state.liveConsole = {
+    ...app.state.liveConsole,
+    open: true,
+    wsId: 'WS-1',
+    channel: 'acp',
+    sessionKey: 'main',
+    interactive: true,
+    sessionKeys: ['main'],
+    turnsBySession: {
+      main: {
+        turns: {},
+        turnOrder: [],
+        seenSeqs: new Set(),
+        seenContentKeys: new Set(),
+        events: [],
+        currentModel: 'gemini-2.5-pro',
+        currentThoughtLevel: 'high',
+        availableThoughtLevels: [{ value: 'low', label: 'Low' }, { value: 'high', label: 'High' }],
+      },
+    },
+    snapshot: {
+      workspace_id: 'WS-1',
+      sessions: [{ session_key: 'main', current_model: 'gemini-2.5-pro', current_thought_level: 'high' }],
+    },
+  };
+  const bucket = app.state.liveConsole.turnsBySession.main;
+  app.applyAcpModelEffortPayload(
+    bucket,
+    null,
+    { current_model: 'gemini-2.5-pro', current_thought_level: 'high' },
+    true,
+    'main'
+  );
+  assert.equal(bucket.currentThoughtLevel, 'high');
+  assert.equal(app.state.liveConsole.snapshot.sessions[0].current_thought_level, 'high');
+
+  // applyFetchedConsoleState syncs snap.sessions into turnsBySession
+  app.applyFetchedConsoleState('WS-1', null, {
+    workspace_status: 'ACTIVE',
+    epoch: 1,
+    sessions: [
+      {
+        session_key: 'main',
+        status: 'RUNNING',
+        current_model: 'gemini-2.5-pro',
+        current_thought_level: 'high',
+      },
+      {
+        session_key: 'sub-a',
+        status: 'RUNNING',
+        current_model: 'claude-sonnet-4-6',
+        current_thought_level: 'medium',
+        available_thought_levels: [{ value: 'medium', name: 'Medium' }],
+      },
+    ],
+  });
+  assert.equal(app.state.liveConsole.turnsBySession['sub-a'].currentModel, 'claude-sonnet-4-6');
+  assert.equal(app.state.liveConsole.turnsBySession['sub-a'].currentThoughtLevel, 'medium');
+
+  // Switch failure rolls back _modelCleared
+  bucket._modelCleared = true;
+  const pill = domById.get('wc-acp-model-effort-pill');
+  const failSel = {
+    value: 'gemini-2.5-flash',
+    selectedIndex: 0,
+    options: [{ textContent: 'Gemini 2.5 Flash' }],
+    getAttribute: k => (k === 'data-acp-config-select' ? 'model' : null),
+    closest: s => (s === '[data-acp-config-select]' ? failSel : null),
+  };
+  await pill.dispatchEvent({ type: 'change', target: failSel });
+  assert.equal(bucket._modelCleared, true);
+
+  // 2. renderAcpStatusIndicators clears hidden bar and updateAcpClockDomOnly skips 0-min headline & never skips clock on sig transition
+  const elapsedEl = createEl('span');
+  const silentEl = createEl('span');
+  const staleHeadlineEl = createEl('span');
+  staleHeadlineEl.textContent = 'existing';
+  const bar = domById.get('wc-acp-status-bar');
+  app.state.liveConsole.detail = {
+    workspace: ws,
+    items: [{ item_id: 'ITM-1', driver_mode: 'ACP_AGENT', status: 'RUNNING', driver_config: { session_key: 'main' } }],
+  };
+  app.state.liveConsole.turnsBySession.main.turnOrder = [1];
+  app.state.liveConsole.turnsBySession.main.turns = {
+    1: { turnIndex: 1, completed: false, startedAt: Date.now() - 200_000, lastEventAt: Date.now() - 190_000 },
+  };
+  app.renderAcpStatusIndicators();
+  assert.equal(bar.classList.contains('hidden'), false);
+  assert.ok(bar.innerHTML.includes('已等待超过 3 分钟无新事件'));
+
+  // Transition to non-stalled running state (!showBar): bar must be cleared, and crossing silence threshold must still update elapsedEl/silentEl
+  app.state.liveConsole.turnsBySession.main.turns[1].lastEventAt = Date.now() - 5_000;
+  app.renderAcpStatusIndicators();
+  assert.equal(bar.classList.contains('hidden'), true);
+  assert.equal(bar.innerHTML, '');
+
+  setQsaOverride('[data-acp-elapsed]', () => [elapsedEl]);
+  setQsaOverride('[data-acp-silent]', () => [silentEl]);
+  setQsaOverride('[data-acp-stalled-headline]', () => [staleHeadlineEl]);
+  app.state.liveConsole.turnsBySession.main.turns[1].lastEventAt = Date.now() - 40_000; // enters long silence (sig change)
+  app.updateAcpClockDomOnly();
+  assert.match(elapsedEl.textContent, /^已运行 \d{2}:\d{2}$/);
+  assert.match(silentEl.textContent, /^最近事件 \d+s 前/);
+  assert.equal(staleHeadlineEl.textContent, 'existing');
+  setQsaOverride('[data-acp-elapsed]', () => []);
+  setQsaOverride('[data-acp-silent]', () => []);
+  setQsaOverride('[data-acp-stalled-headline]', () => []);
+
+  // 3. dynamic PAUSE menuitem role & #wc-new-session-box hide on tab leave/open
+  app.syncWorkspaceConsoleHeaderMeta();
+  assert.match(domById.get('wc-manage-pause-slot').innerHTML, /<button[^>]*role="menuitem"[^>]*data-act="PAUSE"/);
+  const newSessBox = domById.get('wc-new-session-box');
+  newSessBox.classList.remove('hidden');
+  app.syncConsoleImmersiveChrome('workspaces');
+  assert.equal(newSessBox.classList.contains('hidden'), true);
+
+  // 4. openLiveConsole respects feConfirmDiscardIfDirty when File Explorer has unsaved edits; confirm & teardown resets state
+  app.state.activeTab = 'workspace-files';
+  app.feState.open = true;
+  app.feState.editing = true;
+  app.feState.editPath = 'README.md';
+  app.feState.editOriginal = 'old';
+  app.feState.editDraft = 'edited-unsaved';
+  app.feState.treeLoading = true;
+  app.feState.contentLoading = true;
+  app.feState.treeError = 'err-t';
+  app.feState.contentError = 'err-c';
+  app.feState.conflictData = { conflicts: [{}] };
+  domById.get('fe-main-card').className = 'fixed inset-0 z-[45]';
+  app.openModal('fe-file-op-modal');
+  app.openModal('fe-conflict-modal');
+  const prevSeqs = {
+    tree: app.feState.treeSeq,
+    content: app.feState.contentSeq,
+    search: app.feState.searchSeq,
+    select: app.feState.selectSeq,
+  };
+  await app.openLiveConsole('WS-1');
+  assert.equal(domById.get('confirm-modal').classList.contains('hidden'), false);
+  assert.equal(app.feState.open, true);
+  assert.equal(app.feState.editDraft, 'edited-unsaved');
+  app.closeModal('confirm-modal');
+
+  app.teardownWorkspaceFilesView();
+  assert.equal(app.feState.open, false);
+  assert.equal(app.feState.editing, false);
+  assert.equal(app.feState.editDraft, '');
+  assert.equal(app.feState.treeLoading, false);
+  assert.equal(app.feState.contentLoading, false);
+  assert.equal(app.feState.treeError, null);
+  assert.equal(app.feState.contentError, null);
+  assert.equal(app.feState.conflictData, null);
+  assert.ok(app.feState.treeSeq > prevSeqs.tree);
+  assert.ok(app.feState.contentSeq > prevSeqs.content);
+  assert.ok(app.feState.searchSeq > prevSeqs.search);
+  assert.ok(app.feState.selectSeq > prevSeqs.select);
+  assert.equal(domById.get('fe-file-op-modal').classList.contains('hidden'), true);
+  assert.equal(domById.get('fe-conflict-modal').classList.contains('hidden'), true);
+  assert.ok(domById.get('fe-main-card').className.includes('min-h-[540px]'));
+
+  // 5. Escape dismissLayers respects reverse DOM order for equal z-index and console fullscreen guards
+  app.openModal('ws-file-preview-modal');
+  app.openModal('draft-cleanup-modal');
+  app.openModal('ws-resource-bind-modal');
+  app.state.openRowMenuWsId = 'WS-1';
+  dispatchDocEvent({ type: 'keydown', key: 'Escape' }); // closes draft-cleanup-modal (z-56 later DOM) before ws-file-preview-modal
+  assert.equal(domById.get('draft-cleanup-modal').classList.contains('hidden'), true);
+  assert.equal(domById.get('ws-file-preview-modal').classList.contains('hidden'), false);
+  dispatchDocEvent({ type: 'keydown', key: 'Escape' }); // closes ws-file-preview-modal (z-56)
+  assert.equal(domById.get('ws-file-preview-modal').classList.contains('hidden'), true);
+  dispatchDocEvent({ type: 'keydown', key: 'Escape' }); // closes ws-resource-bind-modal (z-55) before ws-row-menu (z-50)
+  assert.equal(domById.get('ws-resource-bind-modal').classList.contains('hidden'), true);
+  assert.equal(app.state.openRowMenuWsId, 'WS-1');
+  dispatchDocEvent({ type: 'keydown', key: 'Escape' }); // closes ws-row-menu
+  assert.equal(app.state.openRowMenuWsId, null);
+
+  // Fullscreen skips hidden wc-ws-manage-menu & exits fullscreen; non-open console ignores stale wc-more-menu
+  app.state.liveConsole.open = true;
+  app.state.liveConsole.fullscreen = true;
+  app.setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', true);
+  dispatchDocEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(app.state.liveConsole.fullscreen, false);
+  assert.equal(domById.get('wc-ws-manage-menu').classList.contains('hidden'), false);
+  app.setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false);
+
+  app.state.liveConsole.open = false;
+  app.setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', true);
+  newSessBox.classList.remove('hidden');
+  dispatchDocEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(domById.get('wc-more-menu').classList.contains('hidden'), false);
+  assert.equal(newSessBox.classList.contains('hidden'), false);
+  app.setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', false);
+  newSessBox.classList.add('hidden');
+
+  // 6. Wheel/touch/pointerdown cancels smooth jump + 720ms fallback timer re-syncs button
+  const vp = domById.get('wc-primary-viewport');
+  vp.scrollTo = () => {};
+  vp.scrollTop = 0;
+  vp.scrollHeight = 1400;
+  vp.clientHeight = 400;
+  app.state.liveConsole.open = true;
+  app.state.liveConsole.channel = 'acp';
+  app.scrollConsoleViewportToBottom({ smooth: true });
+  assert.ok(app.state.liveConsole._jumpingBottomUntil > Date.now());
+  await vp.dispatchEvent({ type: 'wheel' });
+  assert.equal(app.state.liveConsole._jumpingBottomUntil, 0);
+  assert.equal(app.state.liveConsole.autoFollow, false);
+  assert.equal(domById.get('wc-jump-bottom-btn').classList.contains('hidden'), false);
+
+  app.scrollConsoleViewportToBottom({ smooth: true });
+  assert.ok(app.state.liveConsole._jumpingBottomUntil > 0);
+  flushTimers();
+  assert.equal(app.state.liveConsole._jumpingBottomUntil, 0);
+  assert.equal(domById.get('wc-jump-bottom-btn').classList.contains('hidden'), false);
+
+  // 7. scheduleConsoleReconnect concise terminal message
+  app.state.liveConsole.reconnectAttempts = 5;
+  app.scheduleConsoleReconnect('WS-1', '流连接中断');
+  assert.equal(app.state.liveConsole.sseLabel, '流连接中断 · 自动重连失败');
 });

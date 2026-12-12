@@ -603,11 +603,11 @@
                   <div id="wc-ws-manage-menu" role="menu" aria-labelledby="wc-ws-manage-btn" class="hidden absolute right-0 mt-1.5 w-52 rounded-xl border border-slate-200 bg-white shadow-xl p-1.5 space-y-0.5 z-40 text-xs">
                     <div class="px-2.5 py-1 text-[10px] font-semibold text-slate-400">工作区运维</div>
                     <div id="wc-manage-pause-slot" class="empty:hidden"></div>
-                    <button id="wc-act-states" type="button" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50 text-slate-700 font-medium">检查点</button>
-                    <button id="wc-act-patch" type="button" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50 text-slate-700 font-medium">工作区设置</button>
-                    <button id="wc-act-migrate" type="button" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50 text-slate-700 font-medium">跨节点迁移</button>
-                    <div class="border-t border-slate-100 my-1"></div>
-                    <button id="wc-more-release-host" type="button" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-rose-50 text-rose-600 font-medium">释放节点托管</button>
+                    <button id="wc-act-states" type="button" role="menuitem" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50 text-slate-700 font-medium">检查点</button>
+                    <button id="wc-act-patch" type="button" role="menuitem" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50 text-slate-700 font-medium">工作区设置</button>
+                    <button id="wc-act-migrate" type="button" role="menuitem" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50 text-slate-700 font-medium">跨节点迁移</button>
+                    <div role="separator" class="border-t border-slate-100 my-1"></div>
+                    <button id="wc-more-release-host" type="button" role="menuitem" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-rose-50 text-rose-600 font-medium">释放节点托管</button>
                   </div>
                 </div>
 
@@ -683,23 +683,23 @@
 
                 <div class="relative">
                   <button id="wc-more-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="wc-more-menu" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-medium">更多 ▾</button>
-                  <div id="wc-more-menu" role="menu" aria-labelledby="wc-more-btn" class="hidden absolute right-0 mt-1.5 w-60 rounded-xl border border-slate-200 bg-white shadow-xl p-2 space-y-2 z-40 text-xs">
+                  <div id="wc-more-menu" role="region" aria-labelledby="wc-more-btn" class="hidden absolute right-0 mt-1.5 w-60 rounded-xl border border-slate-200 bg-white shadow-xl p-2 space-y-2 z-40 text-xs">
                     <div class="px-2 py-1">
-                      <label class="block text-[11px] font-semibold text-slate-500 mb-1">权限策略</label>
+                      <label for="wc-perm-select" class="block text-[11px] font-semibold text-slate-500 mb-1">权限策略</label>
                       <select id="wc-perm-select" class="w-full px-2 py-1 rounded-lg border border-slate-200 bg-slate-50 font-mono text-[11px]">
                         <option value="AUTO_IN_WORKSPACE" selected>工作区内自动</option>
                         <option value="APPROVE_WRITES">写入前审批</option>
                         <option value="APPROVE_ALL">全量审批</option>
                       </select>
                     </div>
-                    <div class="border-t border-slate-100 pt-1 space-y-0.5">
-                      <button type="button" id="wc-more-switch-pty" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50">切换 PTY 终端</button>
-                      <button type="button" id="wc-more-switch-acp" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50">切换 ACP 对话</button>
-                      <button type="button" id="wc-more-refresh-status" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50">刷新状态</button>
-                      <button type="button" id="wc-more-reconnect" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50">重连数据流</button>
-                      <button type="button" id="wc-more-raw-logs" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50">原始事件日志</button>
-                      <div id="wc-more-session-sep" class="hidden border-t border-slate-100 my-1"></div>
-                      <button type="button" id="wc-more-complete-session" class="hidden w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-rose-50 text-rose-600 font-medium">结束当前会话</button>
+                    <div role="menu" aria-label="控制台操作" class="border-t border-slate-100 pt-1 space-y-0.5">
+                      <button type="button" role="menuitem" id="wc-more-switch-pty" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50">切换 PTY 终端</button>
+                      <button type="button" role="menuitem" id="wc-more-switch-acp" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50">切换 ACP 对话</button>
+                      <button type="button" role="menuitem" id="wc-more-refresh-status" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50">刷新状态</button>
+                      <button type="button" role="menuitem" id="wc-more-reconnect" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50">重连数据流</button>
+                      <button type="button" role="menuitem" id="wc-more-raw-logs" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50">原始事件日志</button>
+                      <div id="wc-more-session-sep" role="separator" class="hidden border-t border-slate-100 my-1"></div>
+                      <button type="button" role="menuitem" id="wc-more-complete-session" class="hidden w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-rose-50 text-rose-600 font-medium">结束当前会话</button>
                     </div>
                   </div>
                 </div>

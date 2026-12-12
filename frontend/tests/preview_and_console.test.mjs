@@ -179,9 +179,9 @@ function createHarness() {
         if (!listeners.has(type)) listeners.set(type, []);
         listeners.get(type).push(fn);
       },
-      dispatchEvent(ev) {
+      async dispatchEvent(ev) {
         const list = listeners.get(ev.type) || [];
-        for (const fn of list) fn(ev);
+        for (const fn of list) await fn(ev);
       },
       click() {
         this.dispatchEvent({ type: 'click', target: this, currentTarget: this, preventDefault() {} });
@@ -338,6 +338,57 @@ function createHarness() {
   class MockTaskFlowApiClient {
     async getWorkspaceFileTree(wsId, opts = {}) {
       const f = apiState.files;
+      const dirNorm = String(opts.dir || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      if (dirNorm && Object.prototype.hasOwnProperty.call(f, dirNorm)) {
+        const err = new Error(`HTTP 400: path '${dirNorm}' is not a directory`);
+        err.status = 400;
+        throw err;
+      }
+      if (dirNorm) {
+        const prefix = `${dirNorm}/`;
+        const childMap = new Map();
+        for (const p of Object.keys(f)) {
+          if (!p.startsWith(prefix)) continue;
+          const rest = p.slice(prefix.length);
+          if (!rest) continue;
+          const slashIdx = rest.indexOf('/');
+          if (slashIdx >= 0) {
+            const dName = rest.slice(0, slashIdx);
+            const dPath = `${dirNorm}/${dName}`;
+            if (!childMap.has(dPath)) {
+              childMap.set(dPath, {
+                path: dPath,
+                name: dName,
+                is_dir: true,
+                has_children: true,
+                size_bytes: 0,
+                mtime: '2026-12-11T10:00:00Z',
+                zone: dPath.startsWith('artifacts') ? 'artifacts' : 'workspace',
+              });
+            }
+          } else {
+            childMap.set(p, {
+              path: p,
+              name: rest,
+              is_dir: false,
+              size_bytes: f[p].size_bytes ?? Buffer.byteLength(f[p].content || f[p].binaryBody || '', 'utf8'),
+              mtime: f[p].mtime,
+              zone: p.startsWith('artifacts/') ? 'artifacts' : 'workspace',
+            });
+          }
+        }
+        const entries = Array.from(childMap.values());
+        return {
+          workspace_id: wsId,
+          scope: opts.scope || 'workspace',
+          source: 'AGENT_LIVE',
+          can_live: true,
+          root_display_path: `/workspaces/${wsId}`,
+          entries,
+          total_in_dir: entries.length,
+          has_more: false,
+        };
+      }
       return {
         workspace_id: wsId,
         scope: opts.scope || 'workspace',
@@ -413,6 +464,35 @@ function createHarness() {
     }
     async downloadWorkspaceFile(wsId, filePath) {
       return { filename: filePath.split('/').pop(), sizeBytes: 123 };
+    }
+    async putWorkspaceFileContent(wsId, body) {
+      apiState.files[body.path] = {
+        ...(apiState.files[body.path] || {}),
+        content: body.content,
+        mime_type: body.path.endsWith('.svg') ? 'image/svg+xml' : 'text/plain; charset=utf-8',
+        sha256: 'sha-saved-new',
+        mtime: '2026-12-12T10:00:00Z',
+        truncated: false,
+      };
+      return { path: body.path, sha256: 'sha-saved-new', message: 'saved', dispatched: true };
+    }
+    async deleteWorkspaceFile(wsId, delPath) {
+      for (const k of Object.keys(apiState.files)) {
+        if (k === delPath || k.startsWith(`${delPath}/`)) delete apiState.files[k];
+      }
+      return { deleted: delPath, dispatched: true };
+    }
+    async getWorkspaceTmpStats() {
+      return { file_count: 1, dir_count: 1, total_bytes: 128 };
+    }
+    async cleanWorkspaceTmp() {
+      for (const k of Object.keys(apiState.files)) {
+        if (k === 'tmp' || k.startsWith('tmp/')) delete apiState.files[k];
+      }
+      return { removed_files: 1, removed_dirs: 1, freed_bytes: 128 };
+    }
+    async getWorkspaceGitStatus() {
+      return { workspace_status: null, data_repo_status: null };
     }
     async getDraft(id) {
       return apiState.drafts[id];
@@ -538,7 +618,7 @@ function createHarness() {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__test = { state, feState, qfpState, draftsMod, apiStateRef: api, feDetectKind, feFileIcon, isRichPreviewableKind, resolveWorkspaceFileLink, resolveTurnAttachmentTarget, resolveRelativeScopedPath, effectiveScopeSource, formatAcpExecTarget, isRestrictedWorkspaceRelPath, normalizeRelativeWorkspacePath, resolveHtmlRelativeAssetPath, inspectHtmlLocalReferences, neutralizeRelativeHtmlAssetsSync, hydrateSandboxedHtmlWorkspaceAssets, invalidateWsHtmlAssetCache, HTML_ASSET_CSS_EXTS, HTML_ASSET_SCRIPT_EXTS, HTML_ASSET_IMG_EXTS, feRenderMarkdownSafe, hydrateWorkspaceInlineImages, bindMediaImageHandlers, buildMediaPreviewHtml, applySandboxedHtmlIframe, injectSandboxedHtmlCsp, escapeInlineScriptContent, fnv1a32Hex, openWorkspaceFilesView, loadWorkspaceFilesTree, loadWorkspaceFilePreview, renderWorkspaceFilesView, feLoadDirLevel, feSelectPath, feStartInlineEditor, feResetScopeBrowseState, feIsVirtualQuickJumpDir, openQuickFilePreview, closeQuickFilePreview, qfpSyncAutoRefreshTimer, loadQuickFilePreview, renderQuickFilePreview, openMdPreview, openContextDrawer, closeContextDrawer, renderToolsPane, renderAcpTurnCard, openModal, closeModal, render, scheduleConsoleDetailRefresh, refreshConsoleDetailAsync, formatToolOutputText, getConsoleDelayTimer: () => _consoleDetailDelayTimer };\n'
+      '\n;globalThis.__test = { state, feState, qfpState, draftsMod, apiStateRef: api, feDetectKind, feFileIcon, isRichPreviewableKind, resolveWorkspaceFileLink, resolveTurnAttachmentTarget, resolveRelativeScopedPath, effectiveScopeSource, formatAcpExecTarget, isRestrictedWorkspaceRelPath, normalizeRelativeWorkspacePath, resolveHtmlRelativeAssetPath, inspectHtmlLocalReferences, neutralizeRelativeHtmlAssetsSync, hydrateSandboxedHtmlWorkspaceAssets, invalidateWsHtmlAssetCache, HTML_ASSET_CSS_EXTS, HTML_ASSET_SCRIPT_EXTS, HTML_ASSET_IMG_EXTS, feRenderMarkdownSafe, hydrateWorkspaceInlineImages, bindMediaImageHandlers, buildMediaPreviewHtml, applySandboxedHtmlIframe, injectSandboxedHtmlCsp, escapeInlineScriptContent, decodeBasicHtmlEntities, splitSrcsetCandidates, safeCssCommentText, fnv1a32Hex, openWorkspaceFilesView, loadWorkspaceFilesTree, loadWorkspaceFilePreview, renderWorkspaceFilesView, feLoadDirLevel, feSelectPath, feStartInlineEditor, feSaveEditedFile, feResetScopeBrowseState, feIsVirtualQuickJumpDir, teardownWorkspaceFilesView, openQuickFilePreview, closeQuickFilePreview, qfpSyncAutoRefreshTimer, loadQuickFilePreview, renderQuickFilePreview, openMdPreview, openContextDrawer, closeContextDrawer, renderToolsPane, renderAcpTurnCard, openModal, closeModal, render, scheduleConsoleDetailRefresh, refreshConsoleDetailAsync, formatToolOutputText, getConsoleDelayTimer: () => _consoleDetailDelayTimer };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -584,6 +664,13 @@ function createHarness() {
     }
   }
 
+  async function dispatchDocChange(targetEl) {
+    const ev = { target: targetEl, currentTarget: targetEl, preventDefault() {} };
+    for (const fn of docListeners.get('change') || []) {
+      await fn(ev);
+    }
+  }
+
   return {
     sandbox,
     t: sandbox.__test,
@@ -595,6 +682,7 @@ function createHarness() {
     createEl,
     dispatchDocClick,
     dispatchDocKeydown,
+    dispatchDocChange,
   };
 }
 
@@ -1790,4 +1878,330 @@ test('ACP tool call display deduplicates formatToolOutputText, refines collapse 
   assert.match(listHtml, />失败<\/span>/);
   assert.match(listHtml, />已中止<\/span>/);
   assert.doesNotMatch(listHtml, />已停止<\/span>/);
+});
+
+test('P0/P1 File Explorer remediation: file table select does not expand non-dir, deep dir select, .taskflow virtual jump, race guard, cache invalidation & prune', async () => {
+  const { t, apiState, domById, createEl, dispatchDocClick, dispatchDocEvent } = createHarness();
+  apiState.files['nested/sub/leaf.txt'] = {
+    content: 'leaf ok',
+    mime_type: 'text/plain; charset=utf-8',
+    sha256: 'sha-leaf',
+    mtime: '2026-12-12T00:00:00Z',
+    truncated: false,
+  };
+  apiState.files['tmp/temp.txt'] = {
+    content: 'tmp file',
+    mime_type: 'text/plain; charset=utf-8',
+    sha256: 'sha-tmp',
+    mtime: '2026-12-12T00:00:00Z',
+    truncated: false,
+  };
+
+  // 1. P0-1: Clicking [data-fe-select] on regular file never adds file to feState.expanded and refresh does not HTTP 400
+  await t.openWorkspaceFilesView('WS-1', { scope: 'workspace' });
+  const selBtn = createEl('button', '');
+  selBtn.setAttribute('data-fe-select', 'artifacts/report.html');
+  await dispatchDocClick(selBtn);
+  assert.equal(t.feState.expanded.has('artifacts/report.html'), false);
+  await t.loadWorkspaceFilesTree({ preservePath: true });
+  assert.equal(t.feState.contentError, null);
+  assert.equal(t.feState.contentData.path, 'artifacts/report.html');
+
+  // 2. Deep-link directory selection when parent is unloaded resolves entry as directory after parent load
+  t.feState.expanded = new Set(['']);
+  t.feState.dirCache = { '': t.feState.dirCache[''] };
+  await t.feSelectPath('nested/sub', true);
+  assert.equal(t.feState.expanded.has('nested'), true);
+  assert.equal(t.feState.expanded.has('nested/sub'), true);
+  assert.ok(t.feState.dirCache['nested/sub']);
+  assert.equal(t.feState.dirCache['nested/sub'].entries[0].path, 'nested/sub/leaf.txt');
+
+  // 3. .taskflow is virtual quick-jump dir and triggers single loadWorkspaceFilesTree reload when turning on showHidden
+  assert.equal(t.feIsVirtualQuickJumpDir('.taskflow', 'workspace'), true);
+  const origTreeFn = t.apiStateRef.getWorkspaceFileTree;
+  const treeCalls = [];
+  t.apiStateRef.getWorkspaceFileTree = async (wsId, opts = {}) => {
+    treeCalls.push(opts);
+    if (opts.dir === '.taskflow') {
+      const err = new Error('[ERR_NOT_FOUND] missing');
+      err.code = 'ERR_NOT_FOUND';
+      throw err;
+    }
+    return origTreeFn(wsId, opts);
+  };
+  t.feState.showHidden = false;
+  await t.feSelectPath('.taskflow', true, false, { forceDir: true });
+  assert.equal(treeCalls.filter(c => c.dir === '.taskflow').length, 1);
+  assert.equal(t.feState.dirCache['.taskflow'].error, null);
+
+  // 4. #fe-retry-dir-btn 404 on virtual quick-jump dir recovers gracefully; caret retries cached errored dir
+  t.feState.dirCache['artifacts'] = { entries: [], total: 0, hasMore: false, nextOffset: 0, loading: false, error: 'HTTP 500' };
+  t.apiStateRef.getWorkspaceFileTree = async (wsId, opts = {}) => {
+    if (opts.dir === 'artifacts') {
+      const err = new Error('[ERR_NOT_FOUND] 404');
+      err.code = 'ERR_NOT_FOUND';
+      throw err;
+    }
+    if (opts.dir === 'errored-dir') {
+      return { workspace_id: wsId, scope: 'workspace', source: 'AGENT_LIVE', can_live: true, entries: [], total_in_dir: 0, has_more: false };
+    }
+    return origTreeFn(wsId, opts);
+  };
+  const retryVirtualBtn = createEl('button', 'fe-retry-dir-btn');
+  retryVirtualBtn.setAttribute('data-fe-retry-dir', 'artifacts');
+  await dispatchDocClick(retryVirtualBtn);
+  assert.equal(t.feState.dirCache['artifacts'].error, null);
+
+  t.feState.expanded.delete('errored-dir');
+  t.feState.dirCache['errored-dir'] = { entries: [], total: 0, hasMore: false, nextOffset: 0, loading: false, error: 'boom' };
+  const caretBtn = createEl('span', '');
+  caretBtn.setAttribute('data-fe-caret', 'errored-dir');
+  await dispatchDocClick(caretBtn);
+  assert.equal(t.feState.dirCache['errored-dir'].error, null);
+
+  // 5. feResetScopeBrowseState bumps treeSeq/contentSeq so slow cross-scope loads are ignored
+  let releaseOldPreview;
+  const origContent = t.apiStateRef.getWorkspaceFileContent;
+  t.apiStateRef.getWorkspaceFileContent = async (wsId, filePath, opts) => {
+    if (opts.scope === 'workspace' && filePath === 'nested/sub/leaf.txt') {
+      await new Promise(r => { releaseOldPreview = r; });
+    }
+    return origContent(wsId, filePath, opts);
+  };
+  const pOldScope = t.feSelectPath('nested/sub/leaf.txt', false);
+  await new Promise(r => setTimeout(r, 0));
+  const seqBefore = { tree: t.feState.treeSeq, content: t.feState.contentSeq };
+  t.feResetScopeBrowseState('data');
+  assert.ok(t.feState.treeSeq > seqBefore.tree);
+  assert.ok(t.feState.contentSeq > seqBefore.content);
+  assert.equal(t.feState.treeLoading, false);
+  assert.equal(t.feState.contentLoading, false);
+  if (releaseOldPreview) releaseOldPreview();
+  await pOldScope;
+  assert.equal(t.feState.contentData, null);
+  t.apiStateRef.getWorkspaceFileContent = origContent;
+  t.apiStateRef.getWorkspaceFileTree = origTreeFn;
+
+  // 6. feSaveEditedFile invalidates wsInlineImgCache for edited file
+  await t.openWorkspaceFilesView('WS-1', { scope: 'workspace' });
+  const mdChartHtml = t.feRenderMarkdownSafe('![Chart](artifacts/chart.svg)', {
+    wsId: 'WS-1',
+    scope: 'workspace',
+    allowRelativeLinks: true,
+  });
+  const imgHost = createEl('div', 'inline-cache-host');
+  imgHost.innerHTML = mdChartHtml;
+  apiState.blobCalls.length = 0;
+  await t.hydrateWorkspaceInlineImages(imgHost);
+  assert.equal(apiState.blobCalls.length, 1);
+  await t.hydrateWorkspaceInlineImages(imgHost);
+  assert.equal(apiState.blobCalls.length, 1); // cache hit
+  await t.feSelectPath('artifacts/chart.svg', false);
+  t.feStartInlineEditor();
+  t.feState.editDraft = '<svg xmlns="http://www.w3.org/2000/svg"><circle r="20"/></svg>';
+  await t.feSaveEditedFile({ autoDispatch: true });
+  const imgHost2 = createEl('div', 'inline-cache-host-2');
+  imgHost2.innerHTML = mdChartHtml;
+  await t.hydrateWorkspaceInlineImages(imgHost2);
+  assert.equal(apiState.blobCalls.length, 2); // invalidated and refetched
+
+  // 7. delete & clean-tmp prune expanded/dirCache/entryMeta; openWorkspaceFilesView closes fe-file-op-modal & fe-conflict-modal
+  t.feState.expanded.add('nested');
+  t.feState.expanded.add('nested/sub');
+  t.feState.expanded.add('tmp');
+  t.feState.dirCache['tmp'] = { entries: [], total: 0, hasMore: false, nextOffset: 0 };
+  t.feState.entryMeta['tmp/temp.txt'] = { path: 'tmp/temp.txt', is_dir: false };
+  const cleanBtn = createEl('button', 'fe-clean-tmp-btn');
+  await dispatchDocClick(cleanBtn);
+  assert.equal(t.feState.expanded.has('tmp'), false);
+  assert.equal(t.feState.dirCache['tmp'], undefined);
+  assert.equal(t.feState.entryMeta['tmp/temp.txt'], undefined);
+
+  const delBtn = createEl('button', '');
+  delBtn.setAttribute('data-fe-delete', 'nested/sub');
+  delBtn.setAttribute('data-fe-dir-flag', '1');
+  await dispatchDocClick(delBtn);
+  const okBtn = domById.get('confirm-modal-ok');
+  await okBtn.dispatchEvent({ type: 'click', target: okBtn, currentTarget: okBtn, preventDefault() {} });
+  assert.equal(t.feState.expanded.has('nested/sub'), false);
+  assert.equal(t.feState.dirCache['nested/sub'], undefined);
+  assert.equal(t.feState.entryMeta['nested/sub/leaf.txt'], undefined);
+
+  t.openModal('fe-file-op-modal');
+  t.openModal('fe-conflict-modal');
+  await t.openWorkspaceFilesView('WS-1', { scope: 'workspace' });
+  assert.equal(domById.get('fe-file-op-modal').classList.contains('hidden'), true);
+  assert.equal(domById.get('fe-conflict-modal').classList.contains('hidden'), true);
+});
+
+test('P0-2/P1/P2 HTML sandbox tokenizer, meta-refresh/srcset/entities, media minHeight, ACP tool output & quota, and three-dir ACL/UNC parity', async () => {
+  const { sandbox, t, domById, createEl, timers, dispatchDocChange } = createHarness();
+
+  // 1. P0-2 CSP injection handles BOM, HTML comment fake <head>, early <script>, <meta refresh>, <script style=>, unquoted attrs & entity decode
+  const trickyHtml =
+    '\uFEFF<!-- <head> --><script>var early=1;</script><html lang=en><head><meta http-equiv="Refresh" content="0;url=https://evil.test"></head>' +
+    '<body background=./bg.png><script style="background:url(./x.png)">var a=1;</script>' +
+    '<textarea style="background:url(./y.png)">&lt;img src=./z.png&gt;</textarea>' +
+    '<img src=&#x2E;&#x2F;shot.png><img srcset="https://ok.test/a,1.png 1x, ./shot.png 2x"></body></html>';
+  const cspOut = t.injectSandboxedHtmlCsp(trickyHtml);
+  const cspIdx = cspOut.indexOf('<meta http-equiv="Content-Security-Policy"');
+  const scriptIdx = cspOut.indexOf('<script>var early=1;</script>');
+  assert.ok(cspIdx >= 0 && cspIdx < scriptIdx, 'CSP must precede earliest executable script even behind BOM/comment');
+
+  const neutralOut = t.neutralizeRelativeHtmlAssetsSync(trickyHtml, 'docs');
+  assert.doesNotMatch(neutralOut, /http-equiv="Refresh"/i);
+  assert.equal(neutralOut.includes('url(./x.png)'), false);
+  assert.equal(neutralOut.includes('url(./y.png)'), false);
+  assert.equal(neutralOut.includes('&#x2E;&#x2F;shot.png'), false);
+  assert.equal(neutralOut.includes('./bg.png'), false);
+  assert.ok(neutralOut.includes('https://ok.test/a,1.png 1x'));
+  assert.equal(t.decodeBasicHtmlEntities('&lt;&#65;&#x42;&#x110000;'), '<AB\uFFFD');
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(t.splitSrcsetCandidates('https://a.test/w=100,h=200/a.png 1x, ./b.png 2x').map(c => c.url))),
+    ['https://a.test/w=100,h=200/a.png', './b.png']
+  );
+  assert.equal(t.safeCssCommentText('foo */ bar /* baz'), 'foo * / bar / * baz');
+
+  // Linear CSS tokenizer neutralizes @import, url(), and image-set()
+  const cssLeak = '<style>@import url("./sec.css"); body { background-image: image-set("./a.png" 1x, "/root.png" 2x); }</style>';
+  const neutCss = t.neutralizeRelativeHtmlAssetsSync(cssLeak, 'docs');
+  assert.match(neutCss, /skipped @import \.\/sec\.css/);
+  assert.equal(neutCss.includes('@import url('), false);
+  assert.equal(neutCss.includes('url('), false);
+  assert.equal(neutCss.includes('./a.png'), false);
+  assert.equal(neutCss.includes('/root.png'), false);
+
+  // bindMediaImageHandlers clears minHeight when returning to fitMode
+  t.qfpState.open = true;
+  t.qfpState.mediaFitMode = false;
+  t.qfpState.mediaZoom = 200;
+  domById.get('qfp-body').innerHTML = t.buildMediaPreviewHtml({
+    url: 'blob:mock/svg-toggle',
+    alt: 'artifacts/chart.svg',
+    sizeBytes: 50,
+    isSvg: true,
+    prefix: 'qfp',
+  });
+  const svgImg = domById.get('qfp-media-img');
+  svgImg.naturalWidth = 0;
+  svgImg.naturalHeight = 0;
+  svgImg.complete = true;
+  t.bindMediaImageHandlers('qfp', t.qfpState);
+  assert.equal(svgImg.style.minHeight, '480px');
+  t.qfpState.mediaFitMode = true;
+  t.qfpState.mediaZoom = 100;
+  t.bindMediaImageHandlers('qfp', t.qfpState);
+  assert.equal(svgImg.style.minHeight, '');
+  t.qfpState.mediaFitMode = false;
+  t.qfpState.mediaZoom = 200;
+  t.bindMediaImageHandlers('qfp', t.qfpState);
+  assert.equal(svgImg.style.minHeight, '480px');
+  svgImg.naturalWidth = 100;
+  svgImg.naturalHeight = 80;
+  t.bindMediaImageHandlers('qfp', t.qfpState);
+  assert.equal(svgImg.style.minHeight, '');
+
+  // #fe-editor-html-scripts-chk clears pending _editHtmlDebounceTimer immediately
+  t.feState.open = true;
+  t.feState.editing = true;
+  t.feState.editPath = 'artifacts/report.html';
+  const timerId = sandbox.setTimeout(() => {}, 5000);
+  t.feState._editHtmlDebounceTimer = timerId;
+  const chk = createEl('input', 'fe-editor-html-scripts-chk');
+  chk.checked = true;
+  await dispatchDocChange(chk);
+  assert.equal(t.feState._editHtmlDebounceTimer, null);
+  assert.equal(timers.has(timerId), false);
+
+  // 2. formatToolOutputText CRLF/primitive/no-input-fallback & balanced collapse quota
+  assert.equal(
+    t.formatToolOutputText({
+      rawOutput: 'a\r\nb',
+      content: [{ text: 'a\nb' }],
+    }),
+    'a\nb'
+  );
+  assert.equal(t.formatToolOutputText({ rawOutput: 0 }), '0');
+  assert.equal(t.formatToolOutputText({ rawOutput: false }), 'false');
+  assert.equal(
+    t.formatToolOutputText({ rawOutput: '', rawInput: { cmd: 'rm -f a' } }),
+    ''
+  );
+  assert.equal(
+    t.formatToolOutputText({ content: [{ text: '   ' }], rawInput: { cmd: 'true' } }),
+    ''
+  );
+
+  // 3 active + 2 failed + 2 stopped + 2 completed -> remaining=1 picks 1 failed (prioritized over stopped/completed)
+  t.state.liveConsole = {
+    ...t.state.liveConsole,
+    open: true,
+    wsId: 'WS-1',
+    channel: 'acp',
+    sessionKey: 'main',
+    _expandedExecTurns: {},
+    executions: [
+      { exec_id: 'R1', kind: 'command', name: 'Run1', target: '', status: 'running', turn: 5 },
+      { exec_id: 'R2', kind: 'command', name: 'Run2', target: '', status: 'running', turn: 5 },
+      { exec_id: 'R3', kind: 'command', name: 'Run3', target: '', status: 'awaiting_approval', turn: 5 },
+      { exec_id: 'S1', kind: 'tool', name: 'Stop1', target: '', status: 'stopped', turn: 5 },
+      { exec_id: 'F1', kind: 'tool', name: 'Fail1', target: '', status: 'failed', turn: 5 },
+      { exec_id: 'C1', kind: 'tool', name: 'Ok1', target: '', status: 'completed', turn: 5 },
+    ],
+  };
+  const cardRem1 = t.renderAcpTurnCard({
+    turnIndex: 5,
+    promptText: 'quota',
+    execIds: ['R1', 'R2', 'R3', 'S1', 'F1', 'C1'],
+    completed: false,
+  });
+  assert.equal(cardRem1.includes('data-open-exec="F1"'), true);
+  assert.equal(cardRem1.includes('data-open-exec="S1"'), false);
+
+  // 3. Three-dir ACL backend parity, UNC/%2f, docs/workspaces/, $TASKFLOW_ARTIFACTS_DIR/., double-decode & formatAcpExecTarget
+  assert.equal(t.isRestrictedWorkspaceRelPath('.taskflow/runtime/resources.json', 'workspace'), false);
+  assert.equal(t.isRestrictedWorkspaceRelPath('.taskflow/runtime/ssh/config', 'workspace'), false);
+  assert.equal(t.isRestrictedWorkspaceRelPath('.taskflow/runtime/ssh/id_ed25519', 'workspace'), true);
+  assert.equal(t.isRestrictedWorkspaceRelPath('tmp/.taskflow-runtime/resources.json', 'workspace'), false);
+  assert.equal(t.isRestrictedWorkspaceRelPath('tmp/.taskflow-runtime.staging/x', 'workspace'), true);
+  assert.equal(t.isRestrictedWorkspaceRelPath('runtime/resources.json', 'tmp'), false);
+  assert.equal(t.isRestrictedWorkspaceRelPath('runtime/ssh/config', 'tmp'), false);
+  assert.equal(t.isRestrictedWorkspaceRelPath('runtime/secret.json', 'tmp'), true);
+  assert.equal(t.isRestrictedWorkspaceRelPath('.taskflow/runtime_state.json', 'data'), false);
+  assert.equal(t.isRestrictedWorkspaceRelPath('.taskflow/runtime/ssh/id_rsa', 'data'), false);
+  assert.equal(t.isRestrictedWorkspaceRelPath('.git/config', 'data'), true);
+
+  const wsCtx = { workDir: 'WS-1', wsId: 'WS-1', activeDataDir: '/data/ws1-repo', baseDir: '' };
+  assert.equal(t.resolveWorkspaceFileLink('\\\\server\\share\\workspaces\\WS-1\\a.txt', wsCtx).rejected, true);
+  assert.equal(t.resolveWorkspaceFileLink('file://evil-host/workspaces/WS-1/a.txt', wsCtx).rejected, true);
+  assert.equal(t.resolveRelativeScopedPath('//evil/workspaces/WS-1/a.txt', wsCtx), null);
+  assert.equal(t.resolveRelativeScopedPath('%2fetc%2fpasswd', wsCtx), null);
+  assert.equal(t.resolveRelativeScopedPath('%5cetc%5cpasswd', wsCtx), null);
+
+  const guideRel = t.resolveRelativeScopedPath('docs/workspaces/guide.md', wsCtx);
+  assert.equal(guideRel.scope, 'workspace');
+  assert.equal(guideRel.relPath, 'docs/workspaces/guide.md');
+
+  const artDot = t.resolveWorkspaceFileLink('$TASKFLOW_ARTIFACTS_DIR/.', wsCtx);
+  assert.equal(artDot.isDir, true);
+  assert.equal(artDot.relPath, 'artifacts');
+  const dataRoot = t.resolveWorkspaceFileLink('$TASKFLOW_DATA_DIR', wsCtx);
+  assert.equal(dataRoot.scope, 'data');
+  assert.equal(dataRoot.isDir, true);
+  const dataDot = t.resolveWorkspaceFileLink('$TASKFLOW_DATA_DIR/.', wsCtx);
+  assert.equal(dataDot.scope, 'data');
+  assert.equal(dataDot.rejected, false);
+  assert.equal(dataDot.isDir, true);
+
+  // %2520 in attachment path decodes once cleanly to literal %20
+  const attDouble = t.resolveRelativeScopedPath('chat-attachments/att-1/a%2520b.png', wsCtx);
+  assert.equal(attDouble.scope, 'tmp');
+  assert.equal(attDouble.relPath, 'chat-attachments/att-1/a%20b.png');
+  assert.equal(t.resolveTurnAttachmentTarget('C:\\outside\\a.png'), null);
+  assert.equal(t.resolveTurnAttachmentTarget('artifacts'), null);
+
+  // formatAcpExecTarget preserves multi-token commands with flags or shell separators
+  assert.equal(t.formatAcpExecTarget('ls -la /data/ws1-repo/README.md', wsCtx), 'ls -la /data/ws1-repo/README.md');
+  assert.equal(t.formatAcpExecTarget('./run.sh /data/ws1-repo/README.md', wsCtx), './run.sh /data/ws1-repo/README.md');
+  assert.equal(t.formatAcpExecTarget('/data/ws1-repo/README.md && rm -rf /', wsCtx), '/data/ws1-repo/README.md && rm -rf /');
 });

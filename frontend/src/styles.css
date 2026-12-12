@@ -723,19 +723,20 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
 #app-main-content.console-immersive-main {
   padding-top: 0.625rem;
   padding-bottom: 0.625rem;
+  flex: 0 0 auto;
   height: 100vh;
   height: 100dvh;
   display: flex;
   flex-direction: column;
   min-height: 0;
   overflow-y: auto;
-  overflow-x: visible;
 }
 
 @media (max-height: 539px) {
   #app-main-content.console-immersive-main {
+    flex: 0 0 auto;
     height: auto;
-    overflow-y: auto;
+    overflow: visible;
   }
 }
 
@@ -877,7 +878,7 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
   object-fit: contain;
 }
 
-.fe-media-canvas img.fit-mode.svg-no-intrinsic-size {
+.fe-media-canvas img.svg-no-intrinsic-size {
   width: min(100%, 640px);
   min-height: 240px;
   height: auto;

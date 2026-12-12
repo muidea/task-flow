@@ -230,6 +230,7 @@ const state = {
     _sendingTurn: false,
     _uploadingAttachments: false,
     _jumpingBottomUntil: 0,
+    _jumpBottomFallbackTimer: null,
     _turnSubmittedAt: null,
     _localTurnEndedAt: null,
     _localTurnEndedItemId: null,
@@ -1951,14 +1952,38 @@ function teardownWorkspaceFilesView() {
   feState._editHtmlDebounceTimer = null;
   clearTimeout(feState._editMdDebounceTimer);
   feState._editMdDebounceTimer = null;
+  feState.treeSeq = (feState.treeSeq || 0) + 1;
+  feState.contentSeq = (feState.contentSeq || 0) + 1;
+  feState.searchSeq = (feState.searchSeq || 0) + 1;
+  feState.selectSeq = (feState.selectSeq || 0) + 1;
   feState.searchLoading = false;
+  feState.treeLoading = false;
+  feState.treeError = null;
+  feState.contentLoading = false;
+  feState.contentError = null;
   feState.open = false;
   feState.fullscreen = false;
   feState.editing = false;
+  feState.editPath = '';
+  feState.editDraft = '';
+  feState.editOriginal = '';
+  feState.editBaseSha256 = null;
+  feState.editSaving = false;
+  feState.conflictData = null;
+  feState.fileOpMode = null;
+  feState.fileOpTargetPath = '';
   feState.htmlAllowScripts = false;
   feState.contentData = null;
   if (typeof feRevokeSvgUrl === 'function') {
     feRevokeSvgUrl();
+  }
+  const card = document.getElementById('fe-main-card');
+  if (card) {
+    card.className = 'bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col overflow-hidden h-[calc(100vh-275px)] min-h-[540px]';
+  }
+  if (typeof closeModal === 'function') {
+    closeModal('fe-file-op-modal');
+    closeModal('fe-conflict-modal');
   }
   const feScrollEl = document.getElementById('fe-content-scroll');
   if (feScrollEl) {
@@ -1967,6 +1992,9 @@ function teardownWorkspaceFilesView() {
   }
   if (typeof feSyncAutoRefreshTimer === 'function') {
     feSyncAutoRefreshTimer();
+  }
+  if (typeof syncFullscreenBodyLock === 'function') {
+    syncFullscreenBodyLock();
   }
 }
 
@@ -1977,6 +2005,7 @@ function syncConsoleImmersiveChrome(tabName) {
   if (!isConsole) {
     setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false);
     setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', false);
+    document.getElementById('wc-new-session-box')?.classList.add('hidden');
   }
 }
 
@@ -2018,6 +2047,11 @@ function switchTab(tab, opts = {}) {
       cancelAnimationFrame(_consoleRenderRafId);
       _consoleRenderRafId = 0;
     }
+    if (state.liveConsole._jumpBottomFallbackTimer) {
+      clearTimeout(state.liveConsole._jumpBottomFallbackTimer);
+      state.liveConsole._jumpBottomFallbackTimer = null;
+    }
+    state.liveConsole._jumpingBottomUntil = 0;
     state.liveConsole.open = false;
     state.liveConsole.fullscreen = false;
     disconnectConsoleSse();
@@ -4985,7 +5019,6 @@ function updateAcpClockDomOnly() {
   const sig = `${st.code}:${st.isLongSilence}:${isStalled}:${stalledMins}:${st.tone}`;
   if (lc._lastStatusSig && sig !== lc._lastStatusSig) {
     renderAcpStatusIndicators();
-    return;
   }
   document.querySelectorAll('[data-acp-elapsed]').forEach(el => {
     const clock = formatElapsedClock(st.elapsedSec);
@@ -4996,9 +5029,11 @@ function updateAcpClockDomOnly() {
           : `已运行 ${clock}`
         : '';
   });
-  document.querySelectorAll('[data-acp-stalled-headline]').forEach(el => {
-    el.textContent = `已等待超过 ${stalledMins} 分钟无新事件`;
-  });
+  if (isStalled) {
+    document.querySelectorAll('[data-acp-stalled-headline]').forEach(el => {
+      el.textContent = `已等待超过 ${stalledMins} 分钟无新事件`;
+    });
+  }
   const silentText = formatAcpSilentStatusText(st);
   document.querySelectorAll('[data-acp-silent]').forEach(el => {
     el.textContent = silentText;
@@ -5119,34 +5154,39 @@ function summarizeInjectedContextTags(sysCtx) {
 function isRestrictedWorkspaceRelPath(relPath, scope = 'workspace') {
   const clean = String(relPath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
   if (!clean) return false;
-  const cleanLower = clean.toLowerCase();
-  if (
-    cleanLower === '.taskflow/runtime_state.json' ||
-    cleanLower === '.taskflow/runtime_epoch' ||
-    cleanLower === '.taskflow/runtime' ||
-    cleanLower.startsWith('.taskflow/runtime/') ||
-    cleanLower === '.taskflow/runtime.staging' ||
-    cleanLower.startsWith('.taskflow/runtime.staging/') ||
-    cleanLower === '.taskflow/runtime.old' ||
-    cleanLower.startsWith('.taskflow/runtime.old/') ||
-    cleanLower === 'tmp/.taskflow-runtime' ||
-    cleanLower.startsWith('tmp/.taskflow-runtime/') ||
-    clean.split('/').some(seg => seg === '..' || seg === '.git')
-  ) {
+  const segs = clean.split('/');
+  if (segs.some(seg => seg === '..' || seg.toLowerCase() === '.git')) {
     return true;
   }
-  if (
-    scope === 'tmp' &&
-    (cleanLower === '.taskflow-runtime' ||
-      cleanLower.startsWith('.taskflow-runtime/') ||
-      cleanLower === 'runtime/ssh' ||
-      cleanLower.startsWith('runtime/ssh/') ||
-      cleanLower === 'runtime.staging' ||
-      cleanLower.startsWith('runtime.staging/') ||
-      cleanLower === 'runtime.old' ||
-      cleanLower.startsWith('runtime.old/'))
-  ) {
+  // Backend control_http::reject_blocked_workspace_runtime_path skips runtime checks for Data scope.
+  if (scope === 'data') {
+    return false;
+  }
+  const cleanLower = clean.toLowerCase();
+  if (cleanLower === '.taskflow/runtime_state.json' || cleanLower === '.taskflow/runtime_epoch') {
     return true;
+  }
+  const bases =
+    scope === 'tmp'
+      ? ['runtime', '.taskflow/runtime', 'tmp/.taskflow-runtime', '.taskflow-runtime']
+      : ['.taskflow/runtime', 'tmp/.taskflow-runtime'];
+  for (const base of bases) {
+    if (
+      cleanLower === base ||
+      cleanLower === `${base}.staging` ||
+      cleanLower.startsWith(`${base}.staging/`) ||
+      cleanLower === `${base}.old` ||
+      cleanLower.startsWith(`${base}.old/`)
+    ) {
+      return true;
+    }
+    if (cleanLower.startsWith(`${base}/`)) {
+      const sub = cleanLower.slice(base.length + 1);
+      if (sub === 'resources.json' || sub === 'ssh/config') {
+        return false;
+      }
+      return true;
+    }
   }
   return false;
 }
@@ -5155,20 +5195,27 @@ function effectiveScopeSource(scope, source = 'auto') {
   return scope === 'data' || scope === 'tmp' ? 'live' : source || 'auto';
 }
 
-function normalizeScopedTailPath(rawTail, scope = 'workspace') {
+function resolveScopedSegments(rawTail, scope = 'workspace') {
   const stack = [];
   for (const seg of String(rawTail || '').replace(/\\/g, '/').split('/')) {
     if (!seg || seg === '.') continue;
     if (seg === '..') {
-      if (!stack.length) return null;
+      if (!stack.length) return { valid: false, rel: '' };
       stack.pop();
       continue;
     }
     stack.push(seg);
   }
   const rel = stack.join('/');
-  if (!rel || isRestrictedWorkspaceRelPath(rel, scope)) return null;
-  return rel;
+  if (rel && isRestrictedWorkspaceRelPath(rel, scope)) {
+    return { valid: false, rel: '' };
+  }
+  return { valid: true, rel };
+}
+
+function normalizeScopedTailPath(rawTail, scope = 'workspace') {
+  const res = resolveScopedSegments(rawTail, scope);
+  return res.valid && res.rel ? res.rel : null;
 }
 
 function findScopedMarkerTail(cleanFull, markerBody) {
@@ -5186,20 +5233,21 @@ function findScopedMarkerTail(cleanFull, markerBody) {
   return { matched: false, tail: '' };
 }
 
-function normalizeRelativeWorkspacePath(rawRel, baseDir = '') {
+function normalizeRelativeWorkspacePath(rawRel, baseDir = '', scope = 'workspace') {
   const str = String(rawRel || '').trim();
   if (!str) return null;
   const hashIdx = str.indexOf('#');
   const qIdx = str.indexOf('?');
   const cut = [hashIdx, qIdx].filter(i => i >= 0).sort((a, b) => a - b)[0];
   const pathOnly = cut != null ? str.slice(0, cut) : str;
-  if (
-    !pathOnly ||
-    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(pathOnly) ||
-    pathOnly.startsWith('//') ||
-    pathOnly.startsWith('/') ||
-    /^\$\{?TASKFLOW_[A-Z_]+_DIR\}?(?:[\\/]|$)/.test(pathOnly)
-  ) {
+  const isNonRelative = p =>
+    !p ||
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(p) ||
+    p.startsWith('//') ||
+    p.startsWith('/') ||
+    /^\$\{?TASKFLOW_[A-Z_]+_DIR\}?(?:\/|$)/.test(p);
+  const rawNorm = pathOnly.replace(/\\/g, '/');
+  if (isNonRelative(rawNorm)) {
     return null;
   }
   let decoded = pathOnly;
@@ -5208,8 +5256,13 @@ function normalizeRelativeWorkspacePath(rawRel, baseDir = '') {
   } catch {
     decoded = pathOnly;
   }
-  const combined = baseDir ? `${String(baseDir).replace(/^\/+|\/+$/g, '')}/${decoded}` : decoded;
-  return normalizeScopedTailPath(combined, 'workspace');
+  const decodedNorm = decoded.replace(/\\/g, '/');
+  if (isNonRelative(decodedNorm)) {
+    return null;
+  }
+  const cleanBase = String(baseDir || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  const combined = cleanBase ? `${cleanBase}/${decodedNorm}` : decodedNorm;
+  return normalizeScopedTailPath(combined, scope || 'workspace');
 }
 
 function feParentDir(relPath) {
@@ -5231,6 +5284,7 @@ function matchWorkspaceLinkScopeAndTail(cleanFull, wsCtx) {
       scope: 'workspace',
       tail: envArt[1] ? `artifacts/${envArt[1]}` : 'artifacts',
       forceDir: !envArt[1],
+      fromArtifactsEnv: true,
     };
   }
 
@@ -5302,7 +5356,32 @@ function resolveWorkspaceFileLink(fileUrl, wsCtx) {
   const lineAnchor = hashIdx >= 0 ? str.slice(hashIdx) : '';
   const rawWithoutHash = hashIdx >= 0 ? str.slice(0, hashIdx) : str;
   const qIdx = rawWithoutHash.indexOf('?');
-  const rawPathPart = (qIdx >= 0 ? rawWithoutHash.slice(0, qIdx) : rawWithoutHash).replace(/^file:\/\//i, '');
+  const rawPathPre = qIdx >= 0 ? rawWithoutHash.slice(0, qIdx) : rawWithoutHash;
+  const rejectRemote = rawVal => ({
+    scope: null,
+    relPath: '',
+    isDir: false,
+    rejected: true,
+    lineAnchor,
+    fullPath: rawVal,
+  });
+
+  if (/^\/\/|^\\\\/.test(rawPathPre)) {
+    return rejectRemote(rawPathPre);
+  }
+  let rawPathPart = rawPathPre;
+  if (/^file:\/\//i.test(rawPathPre)) {
+    const afterScheme = rawPathPre.slice('file://'.length);
+    if (afterScheme.startsWith('/') || afterScheme.startsWith('\\')) {
+      rawPathPart = afterScheme;
+    } else if (/^localhost(?:[\\/]|$)/i.test(afterScheme)) {
+      rawPathPart = afterScheme.slice('localhost'.length) || '/';
+    } else if (/^[A-Za-z]:[\\/]/.test(afterScheme)) {
+      rawPathPart = afterScheme;
+    } else {
+      return rejectRemote(rawPathPre);
+    }
+  }
   let decoded = rawPathPart;
   try {
     decoded = decodeURIComponent(rawPathPart);
@@ -5310,46 +5389,76 @@ function resolveWorkspaceFileLink(fileUrl, wsCtx) {
     decoded = rawPathPart;
   }
   decoded = decoded.replace(/\\/g, '/').replace(/^\/([A-Za-z]:\/)/, '$1');
+  if (decoded.startsWith('//')) {
+    return rejectRemote(decoded);
+  }
   const cleanFull = decoded.replace(/\/+$/, '');
 
   const matched = matchWorkspaceLinkScopeAndTail(cleanFull, wsCtx);
-  const isDir = decoded.endsWith('/') || Boolean(matched.forceDir);
   let scope = matched.scope;
   let relPath = '';
   let rejected = false;
   if (scope && matched.tail) {
-    const normTail = normalizeScopedTailPath(matched.tail, scope);
-    if (!normTail) {
+    const segRes = resolveScopedSegments(matched.tail, scope);
+    if (!segRes.valid) {
       scope = null;
       relPath = '';
       rejected = true;
     } else {
-      relPath = normTail;
+      relPath = segRes.rel;
     }
   }
+  const isDir =
+    !rejected &&
+    Boolean(scope) &&
+    (decoded.endsWith('/') ||
+      Boolean(matched.forceDir) ||
+      (Boolean(matched.fromArtifactsEnv) && relPath === 'artifacts') ||
+      !relPath);
 
   return { scope, relPath, isDir, rejected, lineAnchor, fullPath: cleanFull };
 }
 
-function resolveTurnAttachmentTarget(rawPath) {
+function resolveTurnAttachmentTarget(rawPath, opts = {}) {
+  const alreadyDecoded = Boolean(opts?.alreadyDecoded);
   const raw = String(rawPath || '').trim().replace(/\\/g, '/');
   if (!raw || raw.endsWith('/')) return null;
   let decoded = raw;
-  try {
-    decoded = decodeURIComponent(raw);
-  } catch {
-    decoded = raw;
+  if (!alreadyDecoded) {
+    try {
+      decoded = decodeURIComponent(raw);
+    } catch {
+      decoded = raw;
+    }
   }
   const clean = decoded.replace(/\\/g, '/');
-  if (clean.endsWith('/')) return null;
+  if (
+    !clean ||
+    clean.endsWith('/') ||
+    clean.startsWith('//') ||
+    /^[A-Za-z]:(?:\/|$)/.test(clean) ||
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(clean)
+  ) {
+    return null;
+  }
   const norm = clean.replace(/^\/+/, '');
-  if (!norm || norm.split('/').some(seg => seg === '..')) return null;
+  if (!norm || /^[A-Za-z]:(?:\/|$)/.test(norm) || norm.split('/').some(seg => seg === '..')) return null;
   const attScope =
     norm.startsWith('chat-attachments/') || norm.startsWith('tmp/chat-attachments/')
       ? 'tmp'
       : 'workspace';
   const segNorm = normalizeScopedTailPath(norm, attScope);
   if (!segNorm) return null;
+  if (
+    segNorm === 'chat-attachments' ||
+    segNorm === 'tmp' ||
+    segNorm === 'tmp/chat-attachments' ||
+    segNorm === 'artifacts' ||
+    segNorm === 'drafts' ||
+    segNorm === '.taskflow'
+  ) {
+    return null;
+  }
   if (segNorm.startsWith('chat-attachments/')) {
     if (isRestrictedWorkspaceRelPath(segNorm, 'tmp')) return null;
     return { scope: 'tmp', path: segNorm, source: 'live' };
@@ -5372,20 +5481,41 @@ function resolveRelativeScopedPath(rawPath, opts = {}) {
   const qIdx = beforeHash.indexOf('?');
   const pathOnly = (qIdx >= 0 ? beforeHash.slice(0, qIdx) : beforeHash).trim();
   if (!pathOnly) return null;
-  if (/^(https?|javascript|vbscript|data):/i.test(pathOnly) || pathOnly.startsWith('//')) {
+  const normalizedPathOnly = pathOnly.replace(/\\/g, '/');
+  if (/^(https?|javascript|vbscript|data):/i.test(normalizedPathOnly) || normalizedPathOnly.startsWith('//')) {
+    return null;
+  }
+  let decodedPathOnly = pathOnly;
+  try {
+    decodedPathOnly = decodeURIComponent(pathOnly);
+  } catch {
+    decodedPathOnly = pathOnly;
+  }
+  const normalizedDecoded = decodedPathOnly.replace(/\\/g, '/');
+  if (/^(https?|javascript|vbscript|data):/i.test(normalizedDecoded) || normalizedDecoded.startsWith('//')) {
     return null;
   }
 
-  const normalizedPathOnly = pathOnly.replace(/\\/g, '/');
-  const isWinDrivePath = /^\/?[A-Za-z]:\//.test(normalizedPathOnly);
+  const isWinDrivePath = /^\/?[A-Za-z]:(?:\/|$)/.test(normalizedPathOnly) || /^\/?[A-Za-z]:(?:\/|$)/.test(normalizedDecoded);
   const hasExplicitScopeToken =
     /^\$\{?TASKFLOW_/.test(pathOnly) ||
+    /^\$\{?TASKFLOW_/.test(normalizedDecoded) ||
     /^file:\/\//i.test(pathOnly) ||
+    /^file:\/\//i.test(normalizedDecoded) ||
     isWinDrivePath ||
-    pathOnly.startsWith('/') ||
-    /(?:^|[\\/])(?:\.workdata|\.scratch[\\/]workspaces|workspaces)(?:[\\/]|$)/.test(normalizedPathOnly);
+    normalizedPathOnly.startsWith('/') ||
+    normalizedDecoded.startsWith('/') ||
+    /(?:^|\/)(?:\.workdata|\.scratch\/workspaces)(?:\/|$)/.test(normalizedPathOnly) ||
+    /(?:^|\/)(?:\.workdata|\.scratch\/workspaces)(?:\/|$)/.test(normalizedDecoded);
+  const hasWorkspaceSegMarker =
+    /(?:^|\/)workspaces(?:\/|$)/.test(normalizedPathOnly) ||
+    /(?:^|\/)workspaces(?:\/|$)/.test(normalizedDecoded);
 
-  const looksExplicit = hasExplicitScopeToken || /^(?:\.\.?[\\/])/.test(pathOnly);
+  const looksExplicit =
+    hasExplicitScopeToken ||
+    hasWorkspaceSegMarker ||
+    /^(?:\.\.?[\\/])/.test(pathOnly) ||
+    /^(?:\.\.?\/)/.test(normalizedDecoded);
 
   if (looksExplicit) {
     const resolved = resolveWorkspaceFileLink(str, opts);
@@ -5403,13 +5533,7 @@ function resolveRelativeScopedPath(rawPath, opts = {}) {
     }
   }
 
-  let decodedForAtt = pathOnly;
-  try {
-    decodedForAtt = decodeURIComponent(pathOnly);
-  } catch {
-    decodedForAtt = pathOnly;
-  }
-  const normForAtt = decodedForAtt.replace(/\\/g, '/').replace(/^\.\//, '');
+  const normForAtt = normalizedDecoded.replace(/^\.\//, '');
   if (
     normForAtt === 'chat-attachments' ||
     normForAtt === 'chat-attachments/' ||
@@ -5419,7 +5543,7 @@ function resolveRelativeScopedPath(rawPath, opts = {}) {
     return null;
   }
   if (normForAtt.startsWith('chat-attachments/') || normForAtt.startsWith('tmp/chat-attachments/')) {
-    const attTarget = resolveTurnAttachmentTarget(normForAtt);
+    const attTarget = resolveTurnAttachmentTarget(normForAtt, { alreadyDecoded: true });
     if (attTarget && attTarget.scope === 'tmp' && attTarget.path) {
       return {
         scope: 'tmp',
@@ -5432,9 +5556,9 @@ function resolveRelativeScopedPath(rawPath, opts = {}) {
     return null;
   }
 
-  const normRel = normalizeRelativeWorkspacePath(str, opts.baseDir || '');
-  if (!normRel) return null;
   const effScope = opts.scope || 'workspace';
+  const normRel = normalizeRelativeWorkspacePath(str, opts.baseDir || '', effScope);
+  if (!normRel) return null;
   if (isRestrictedWorkspaceRelPath(normRel, effScope)) return null;
   return {
     scope: effScope,
@@ -5449,22 +5573,25 @@ function formatAcpExecTarget(target, wsCtx) {
   const rawStr = String(target ?? '');
   const raw = rawStr.trim();
   if (!raw || /^\s/.test(rawStr)) return raw;
-  // Never strip command tokens from multi-argument shell invocations such as "cat /.../a.txt"
-  if (/^\S+\s+(?:\/|[A-Za-z]:[\\/]|~\/|\.\.?[\\/]|\$\{?TASKFLOW_|workspaces[\\/]|\.workdata[\\/]|\.scratch[\\/])/.test(raw)) {
+  const startsAnchoredPath =
+    /^(?:\/|[A-Za-z]:[\\/]|~\/|\.\.?[\\/]|\$\{?TASKFLOW_[A-Z_]+_DIR\}?(?:[\\/]|$)|file:\/\/\/?|(?:\.workdata|\.scratch[\\/]workspaces|workspaces)[\\/])/.test(raw);
+  if (
+    !startsAnchoredPath ||
+    /[;\n\r|&`]|\$\(/.test(raw) ||
+    /\s+(?:--?[A-Za-z0-9]|\/|[A-Za-z]:[\\/]|~\/|\.\.?[\\/]|\$\{?TASKFLOW_|file:\/\/|workspaces[\\/]|\.workdata[\\/]|\.scratch[\\/])/.test(raw)
+  ) {
     return raw;
   }
-  const norm = raw.replace(/\\/g, '/').replace(/^\/([A-Za-z]:\/)/, '$1').replace(/\/+$/, '');
-  const matched = matchWorkspaceLinkScopeAndTail(norm, wsCtx);
-  if (!matched.scope) return raw;
-  const cleanTail = matched.tail ? normalizeScopedTailPath(matched.tail, matched.scope) : '';
-  if (matched.tail && !cleanTail) return raw;
-  if (matched.scope === 'tmp') {
+  const resolved = resolveWorkspaceFileLink(raw, wsCtx);
+  if (!resolved.scope || resolved.rejected) return raw;
+  const cleanTail = resolved.relPath;
+  if (resolved.scope === 'tmp') {
     return cleanTail ? `[tmp] ${cleanTail}` : '[tmp]';
   }
-  if (matched.scope === 'data') {
+  if (resolved.scope === 'data') {
     return cleanTail ? `[data] ${cleanTail}` : '[data]';
   }
-  if (matched.scope === 'workspace') {
+  if (resolved.scope === 'workspace') {
     return cleanTail || '.';
   }
   return raw;
@@ -5521,7 +5648,7 @@ function formatToolOutputText(payload) {
   const parts = [];
   const seen = new Set();
   const pushUnique = chunk => {
-    const rawStr = String(chunk ?? '');
+    const rawStr = String(chunk ?? '').replace(/\r\n?/g, '\n');
     const key = rawStr.trim();
     if (!key || seen.has(key)) return;
     seen.add(key);
@@ -5529,6 +5656,8 @@ function formatToolOutputText(payload) {
   };
   if (typeof payload.rawOutput === 'string' && payload.rawOutput) {
     pushUnique(payload.rawOutput);
+  } else if (typeof payload.rawOutput === 'number' || typeof payload.rawOutput === 'boolean') {
+    pushUnique(String(payload.rawOutput));
   } else if (payload.rawOutput && typeof payload.rawOutput === 'object') {
     pushUnique(JSON.stringify(payload.rawOutput, null, 2));
   }
@@ -5538,8 +5667,10 @@ function formatToolOutputText(payload) {
       else if (typeof item?.text === 'string') pushUnique(item.text);
     });
   }
+  const hasExplicitOutput =
+    payload.rawOutput != null || (Array.isArray(payload.content) && payload.content.length > 0);
   const toolInput = payload.rawInput ?? payload.args;
-  if (!parts.length && toolInput) {
+  if (!parts.length && !hasExplicitOutput && toolInput) {
     pushUnique(typeof toolInput === 'string' ? toolInput : JSON.stringify(toolInput, null, 2));
   }
   return parts.join('\n');
@@ -5924,7 +6055,7 @@ function syncWorkspaceConsoleHeaderMeta() {
     } else if (st === 'BLOCKED' || st === 'IDLE') {
       lifeHtml = `<button type="button" data-action="ws-action" data-act="START" data-ver="${ver}" data-id="${idAttr}" class="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 font-semibold">${st === 'BLOCKED' ? '▶ 重试启动' : '▶ 启动'}</button>`;
     } else if (st === 'ACTIVE' || st === 'AWAITING_INPUT') {
-      pauseMenuHtml = `<button type="button" data-action="ws-action" data-act="PAUSE" data-ver="${ver}" data-id="${idAttr}" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50 text-slate-700 font-medium">暂停工作区</button>`;
+      pauseMenuHtml = `<button type="button" role="menuitem" data-action="ws-action" data-act="PAUSE" data-ver="${ver}" data-id="${idAttr}" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50 text-slate-700 font-medium">暂停工作区</button>`;
     }
     if (lifeEl) setInnerHtmlIfChanged(lifeEl, lifeHtml);
     if (pauseSlotEl) setInnerHtmlIfChanged(pauseSlotEl, pauseMenuHtml);
@@ -6412,6 +6543,19 @@ function applyFetchedConsoleState(wsId, detail, snap) {
   }
   if (snap) {
     lc.snapshot = snap;
+    if (Array.isArray(snap.sessions)) {
+      snap.sessions.forEach(s => {
+        const sk = String(s?.session_key || '').trim();
+        if (!sk) return;
+        const bucket = ensureSessionBucket(sk);
+        const hasFullModelMeta = Boolean(
+          String(s?.current_model || '').trim() ||
+            Array.isArray(s?.configOptions) ||
+            Array.isArray(s?.config_options)
+        );
+        applyAcpModelEffortPayload(bucket, null, s, hasFullModelMeta, sk);
+      });
+    }
   }
   pruneDestroyedEphemeralSubSessions(lc);
 
@@ -6989,7 +7133,7 @@ function applyAcpModelEffortPayload(bucket, turn, payload, isFullSnapshot, sessi
       parsed.modelId && isOrchestratorModel(parsed.modelId, parsed.modelName || '')
     );
     clearAcpSessionThoughtState(bucket, snapSess, {
-      clearCurrent: Boolean(isFullSnapshot || switchingToOrch),
+      clearCurrent: switchingToOrch,
       clearAvailable: true,
     });
   }
@@ -7306,8 +7450,14 @@ function renderAcpStatusIndicators() {
   const pill = document.getElementById('wc-acp-status-pill');
   const bar = document.getElementById('wc-acp-status-bar');
   if (!lc?.open || lc.channel === 'pty') {
-    pill?.classList.add('hidden');
-    bar?.classList.add('hidden');
+    if (pill) {
+      pill.classList.add('hidden');
+      setInnerHtmlIfChanged(pill, '');
+    }
+    if (bar) {
+      bar.classList.add('hidden');
+      setInnerHtmlIfChanged(bar, '');
+    }
     document.getElementById('wc-stop-turn-btn')?.classList.add('hidden');
     stopAcpStatusTicker();
     return;
@@ -7356,7 +7506,9 @@ function renderAcpStatusIndicators() {
 
   if (bar) {
     bar.classList.toggle('hidden', !showBar);
-    if (showBar) {
+    if (!showBar) {
+      setInnerHtmlIfChanged(bar, '');
+    } else {
       const barToneCls =
         st.code === 'blocked' || lc.sseTone === 'rose'
           ? 'acp-status-bar-error'
@@ -7991,19 +8143,29 @@ function renderAcpTurnCard(turn) {
     const totalStoppedCount = execRefs.filter(e => e.status === 'stopped').length;
     if (execRefs.length > MAX_COLLAPSED && !isExpanded) {
       const isActiveStatus = s => s === 'running' || s === 'awaiting_approval' || s === 'blocked';
-      const isFailedOrStopped = s => s === 'failed' || s === 'stopped';
       const activeExecs = execRefs.filter(e => isActiveStatus(e.status));
-      const failedExecs = execRefs.filter(e => isFailedOrStopped(e.status));
-      const completedExecs = execRefs.filter(e => !isActiveStatus(e.status) && !isFailedOrStopped(e.status));
+      const failedOnly = execRefs.filter(e => e.status === 'failed');
+      const stoppedOnly = execRefs.filter(e => e.status === 'stopped');
+      const completedExecs = execRefs.filter(
+        e => !isActiveStatus(e.status) && e.status !== 'failed' && e.status !== 'stopped'
+      );
       const keepIds = new Set(activeExecs.map(e => e.exec_id));
       const remaining = Math.max(0, MAX_COLLAPSED - keepIds.size);
-      const reserve = Math.min(2, completedExecs.length, remaining);
-      const failedBudget =
-        completedExecs.length > 0
-          ? Math.min(2, failedExecs.length, remaining - reserve)
-          : Math.min(failedExecs.length, remaining);
-      if (failedBudget > 0) {
-        failedExecs.slice(-failedBudget).forEach(e => keepIds.add(e.exec_id));
+      const nonOkCount = failedOnly.length + stoppedOnly.length;
+      const reserveComp =
+        nonOkCount > 0
+          ? Math.min(completedExecs.length, Math.min(2, Math.floor(remaining / 2)))
+          : Math.min(completedExecs.length, remaining);
+      const failBudget = Math.min(nonOkCount, Math.max(0, remaining - reserveComp));
+      if (failBudget > 0) {
+        const takeFailed = Math.min(failBudget, failedOnly.length);
+        if (takeFailed > 0) {
+          failedOnly.slice(-takeFailed).forEach(e => keepIds.add(e.exec_id));
+        }
+        const takeStopped = Math.min(failBudget - takeFailed, stoppedOnly.length);
+        if (takeStopped > 0) {
+          stoppedOnly.slice(-takeStopped).forEach(e => keepIds.add(e.exec_id));
+        }
       }
       const compBudget = Math.max(0, MAX_COLLAPSED - keepIds.size);
       if (compBudget > 0) {
@@ -8150,13 +8312,25 @@ function scrollConsoleViewportToBottom(opts = {}) {
   if (!lc) return;
   lc.autoFollow = true;
   lc.hasUnreadBelow = false;
-  lc._jumpingBottomUntil = Date.now() + 700;
+  clearTimeout(lc._jumpBottomFallbackTimer);
+  lc._jumpBottomFallbackTimer = null;
   if (vp) {
     if (opts.smooth && typeof vp.scrollTo === 'function') {
+      lc._jumpingBottomUntil = Date.now() + 700;
       vp.scrollTo({ top: vp.scrollHeight, behavior: 'smooth' });
+      lc._jumpBottomFallbackTimer = setTimeout(() => {
+        if (state.liveConsole === lc) {
+          lc._jumpingBottomUntil = 0;
+          lc._jumpBottomFallbackTimer = null;
+          syncConsoleJumpBottomBtn();
+        }
+      }, 720);
     } else {
+      lc._jumpingBottomUntil = 0;
       vp.scrollTop = vp.scrollHeight;
     }
+  } else {
+    lc._jumpingBottomUntil = 0;
   }
   syncConsoleJumpBottomBtn();
 }
@@ -8176,6 +8350,8 @@ function syncConsoleJumpBottomBtn() {
   if (!farFromBottom) {
     lc.hasUnreadBelow = false;
     lc._jumpingBottomUntil = 0;
+    clearTimeout(lc._jumpBottomFallbackTimer);
+    lc._jumpBottomFallbackTimer = null;
   } else if (Date.now() < (lc._jumpingBottomUntil || 0)) {
     lc.hasUnreadBelow = false;
     jumpBtn.classList.add('hidden');
@@ -9287,7 +9463,7 @@ function scheduleConsoleReconnect(wsId, baseReason) {
     return;
   }
   if (state.liveConsole.reconnectAttempts >= 5) {
-    setSseBadge(`${baseReason}（请点击状态胶囊或“重连数据流”重连）`, 'border-rose-200 bg-rose-50 text-rose-700');
+    setSseBadge(`${baseReason} · 自动重连失败`, 'border-rose-200 bg-rose-50 text-rose-700');
     return;
   }
   state.liveConsole.reconnectAttempts += 1;
@@ -9502,6 +9678,22 @@ async function loadSessionHistoryIntoConsole(wsId, sessionKey) {
 }
 
 async function openLiveConsole(wsId, opts = {}) {
+  if (
+    !opts._confirmedDiscard &&
+    state.activeTab === 'workspace-files' &&
+    typeof feConfirmDiscardIfDirty === 'function'
+  ) {
+    let nestedPromise = null;
+    feConfirmDiscardIfDirty(() => {
+      nestedPromise = openLiveConsole(wsId, { ...opts, _confirmedDiscard: true });
+    });
+    return nestedPromise;
+  }
+  if (state.liveConsole?._jumpBottomFallbackTimer) {
+    clearTimeout(state.liveConsole._jumpBottomFallbackTimer);
+    state.liveConsole._jumpBottomFallbackTimer = null;
+  }
+  document.getElementById('wc-new-session-box')?.classList.add('hidden');
   teardownWorkspaceFilesView();
   clearConsolePendingAttachments();
   clearConsoleDetailDelayTimer();
@@ -9541,6 +9733,7 @@ async function openLiveConsole(wsId, opts = {}) {
     _sendingTurn: false,
     _uploadingAttachments: false,
     _jumpingBottomUntil: 0,
+    _jumpBottomFallbackTimer: null,
     _turnSubmittedAt: null,
     _localTurnEndedAt: null,
     _localTurnEndedItemId: null,
@@ -12356,6 +12549,7 @@ document.getElementById('wc-acp-model-effort-pill')?.addEventListener('change', 
 
   const prevPendingModel = bucket.pendingModel;
   const prevPendingThoughtLevel = bucket.pendingThoughtLevel;
+  const prevModelCleared = bucket._modelCleared;
   const prevCleared = bucket._thoughtLevelCleared;
   const prevLevelsCleared = bucket._thoughtLevelsCleared;
 
@@ -12462,6 +12656,7 @@ document.getElementById('wc-acp-model-effort-pill')?.addEventListener('change', 
     } else {
       bucket.pendingModel = prevPendingModel;
       bucket.pendingThoughtLevel = prevPendingThoughtLevel;
+      bucket._modelCleared = prevModelCleared;
       bucket._thoughtLevelCleared = prevCleared;
       bucket._thoughtLevelsCleared = prevLevelsCleared;
       toast(`切换${configId === 'model' ? '模型' : '思考等级'}失败：${msg}`, true);
@@ -12842,12 +13037,26 @@ document.getElementById('wc-pty-size')?.addEventListener('change', async e => {
 
   const vp = document.getElementById('wc-primary-viewport');
   const jumpBtn = document.getElementById('wc-jump-bottom-btn');
+  const cancelSmoothJump = () => {
+    if (state.liveConsole?._jumpingBottomUntil) {
+      state.liveConsole._jumpingBottomUntil = 0;
+      clearTimeout(state.liveConsole._jumpBottomFallbackTimer);
+      state.liveConsole._jumpBottomFallbackTimer = null;
+      state.liveConsole.autoFollow = false;
+      syncConsoleJumpBottomBtn();
+    }
+  };
+  vp?.addEventListener('wheel', cancelSmoothJump, { passive: true });
+  vp?.addEventListener('touchstart', cancelSmoothJump, { passive: true });
+  vp?.addEventListener('pointerdown', cancelSmoothJump, { passive: true });
   vp?.addEventListener('scroll', () => {
     if (!state.liveConsole.open || state.liveConsole.channel === 'idle') return;
     const dist = vp.scrollHeight - vp.scrollTop - vp.clientHeight;
     if (dist < 48) {
       state.liveConsole.autoFollow = true;
       state.liveConsole._jumpingBottomUntil = 0;
+      clearTimeout(state.liveConsole._jumpBottomFallbackTimer);
+      state.liveConsole._jumpBottomFallbackTimer = null;
     } else if (Date.now() >= (state.liveConsole._jumpingBottomUntil || 0)) {
       state.liveConsole.autoFollow = false;
     }
@@ -14164,7 +14373,7 @@ function feIsVirtualQuickJumpDir(relPath, scope = feState.scope) {
   const p = String(relPath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
   if (!p) return false;
   if (scope === 'tmp') return p === 'chat-attachments';
-  if (scope === 'workspace') return p === 'artifacts' || p === 'drafts' || p === 'tmp';
+  if (scope === 'workspace') return p === 'artifacts' || p === 'drafts' || p === 'tmp' || p === '.taskflow';
   return false;
 }
 
@@ -14191,16 +14400,20 @@ function feResetScopeBrowseState(nextScope) {
   feState.searchTruncated = false;
   feState.searchLoading = false;
   feState.searchSeq++;
+  feState.treeSeq = (feState.treeSeq || 0) + 1;
+  feState.contentSeq = (feState.contentSeq || 0) + 1;
   feState.selectSeq = (feState.selectSeq || 0) + 1;
   feState.selectedPath = '';
   feState.largeMode = 'head';
   feState.htmlAllowScripts = false;
   feState.htmlFullText = null;
   feState.htmlFullTooLarge = false;
+  feState.treeLoading = false;
   feState.treeData = null;
   feState.treeError = null;
   feState.dirCache = {};
   feState.entryMeta = {};
+  feState.contentLoading = false;
   feState.contentData = null;
   feState.contentError = null;
   feState.editing = false;
@@ -14208,7 +14421,10 @@ function feResetScopeBrowseState(nextScope) {
   feState.editDraft = '';
   feState.editOriginal = '';
   feState.editBaseSha256 = null;
+  feState.editSaving = false;
   feState.conflictData = null;
+  feState.fileOpMode = null;
+  feState.fileOpTargetPath = '';
   feState.expanded = new Set(['']);
   const searchEl = document.getElementById('fe-tree-search');
   if (searchEl) searchEl.value = '';
@@ -14263,13 +14479,33 @@ function injectSandboxedHtmlCsp(htmlText, allowScripts = false) {
     cspDirective.push("script-src 'unsafe-inline'");
   }
   const metaTag = `<meta http-equiv="Content-Security-Policy" content="${cspDirective.join('; ')};">`;
-  // Always inject at document head (immediately after optional leading BOM + <!doctype>) so
-  // untrusted comments, attributes, <script>, <template>, or body tags cannot bypass CSP.
-  const doctypeRe = /^\uFEFF?\s*<!doctype\b[^>]*>/i;
-  if (doctypeRe.test(src)) {
-    return src.replace(doctypeRe, m => `${m}${metaTag}`);
+  // HTML5 initial insertion mode skips at most one leading BOM, HTML5 ASCII whitespace
+  // [ \t\n\f\r], and closed comments before <!doctype>. Any other character (e.g. \u00A0, \v,
+  // double BOM) implicitly closes <head> and opens <body>, where <meta> CSP would be ignored.
+  const n = src.length;
+  const hasBom = n > 0 && src[0] === '\uFEFF';
+  let pos = hasBom ? 1 : 0;
+  while (pos < n) {
+    const ch = src[pos];
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\f' || ch === '\r') {
+      pos++;
+      continue;
+    }
+    if (src.startsWith('<!--', pos)) {
+      const cEnd = src.indexOf('-->', pos + 4);
+      if (cEnd >= 0) {
+        pos = cEnd + 3;
+        continue;
+      }
+    }
+    break;
   }
-  return `${metaTag}${src}`;
+  const dtMatch = /^<!doctype\b[^>]*>/i.exec(src.slice(pos));
+  if (dtMatch) {
+    const insertAt = pos + dtMatch[0].length;
+    return `${src.slice(0, insertAt)}${metaTag}${src.slice(insertAt)}`;
+  }
+  return hasBom ? `\uFEFF${metaTag}${src.slice(1)}` : `${metaTag}${src}`;
 }
 
 const HTML_ASSET_CSS_EXTS = new Set(['css']);
@@ -14308,16 +14544,47 @@ function invalidateWsHtmlAssetCache(wsId = null, scope = null) {
   }
 }
 
+const HTML_NAMED_ENTITIES = {
+  amp: '&',
+  quot: '"',
+  apos: "'",
+  lt: '<',
+  gt: '>',
+  colon: ':',
+  sol: '/',
+  comma: ',',
+  lpar: '(',
+  rpar: ')',
+  tab: '\t',
+  newline: '\n',
+  nbsp: '\u00a0',
+};
+
+function safeHtmlCodePoint(code) {
+  if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) {
+    return '\uFFFD';
+  }
+  try {
+    return String.fromCodePoint(code);
+  } catch {
+    return '\uFFFD';
+  }
+}
+
 function decodeBasicHtmlEntities(s) {
-  return String(s ?? '').replace(/&(#39|apos|quot|amp|lt|gt);/gi, (_m, ent) => {
-    const k = ent.toLowerCase();
-    if (k === 'amp') return '&';
-    if (k === 'quot') return '"';
-    if (k === '#39' || k === 'apos') return "'";
-    if (k === 'lt') return '<';
-    if (k === 'gt') return '>';
-    return _m;
-  });
+  return String(s ?? '').replace(
+    /&(?:#x([0-9a-fA-F]+)|#(\d+)|(amp|quot|apos|lt|gt|colon|sol|comma|lpar|rpar|tab|newline|nbsp));?/gi,
+    (m, hex, dec, named) => {
+      if (hex) return safeHtmlCodePoint(parseInt(hex, 16));
+      if (dec) return safeHtmlCodePoint(parseInt(dec, 10));
+      if (named) return HTML_NAMED_ENTITIES[named.toLowerCase()] ?? m;
+      return m;
+    }
+  );
+}
+
+function isHtmlAsciiWs(ch) {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\f' || ch === '\r';
 }
 
 function isRelativeHtmlRef(rawRef) {
@@ -14338,30 +14605,33 @@ function isParentOriginLeakableRef(rawRef) {
 }
 
 function splitSrcsetCandidates(srcsetRaw) {
-  const s = String(srcsetRaw || '').trim();
+  const s = String(srcsetRaw || '');
   const cands = [];
   let i = 0;
   const n = s.length;
   while (i < n) {
-    while (i < n && /[\s,]/.test(s[i])) i++;
+    while (i < n && (isHtmlAsciiWs(s[i]) || s[i] === ',')) i++;
     if (i >= n) break;
     const urlStart = i;
-    while (i < n && !/\s/.test(s[i])) {
-      if (s[i] === ',' && !/^data:/i.test(s.slice(urlStart, i))) {
-        break;
-      }
-      i++;
-    }
+    while (i < n && !isHtmlAsciiWs(s[i])) i++;
     let urlPart = s.slice(urlStart, i);
     if (urlPart.endsWith(',')) {
-      urlPart = urlPart.slice(0, -1);
-      i--;
+      while (urlPart.endsWith(',')) urlPart = urlPart.slice(0, -1);
+      if (urlPart) cands.push({ url: urlPart, descriptor: '' });
+      continue;
     }
     const descStart = i;
-    while (i < n && s[i] !== ',') i++;
+    let parenDepth = 0;
+    while (i < n) {
+      const ch = s[i];
+      if (ch === '(') parenDepth++;
+      else if (ch === ')' && parenDepth > 0) parenDepth--;
+      else if (ch === ',' && parenDepth === 0) break;
+      i++;
+    }
     const descPart = s.slice(descStart, i).trim();
     if (i < n && s[i] === ',') i++;
-    cands.push({ url: urlPart, descriptor: descPart });
+    if (urlPart) cands.push({ url: urlPart, descriptor: descPart });
   }
   return cands;
 }
@@ -14479,7 +14749,13 @@ function safeHtmlCommentText(s) {
 }
 
 function safeCssCommentText(s) {
-  return String(s ?? '').replace(/\*\//g, '* /').replace(/--/g, '- -').replace(/[<>]/g, '');
+  let out = String(s ?? '').replace(/[<>]/g, '');
+  let prev;
+  do {
+    prev = out;
+    out = out.replace(/\*\//g, '* /').replace(/\/\*/g, '/ *');
+  } while (out !== prev);
+  return out.replace(/--/g, '- -');
 }
 
 function measureUtf8Bytes(text) {
@@ -14565,14 +14841,126 @@ function rewriteHtmlTagAttrs(attrsRaw, { urlReplacements = null, stripLeakSrcset
   return out.length ? ` ${out.join(' ')}` : '';
 }
 
-function decodeCssAtRuleEscapes(cssText) {
-  return String(cssText ?? '').replace(/\\([0-9a-fA-F]{1,6})\s?/g, (full, hex) => {
-    const code = parseInt(hex, 16);
-    if ((code >= 0x40 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a) || code === 0x2d) {
-      return String.fromCharCode(code);
+function readCssIdent(s, start) {
+  const n = s.length;
+  let i = start;
+  let ident = '';
+  while (i < n) {
+    const ch = s[i];
+    if (/[a-zA-Z0-9_-]/.test(ch)) {
+      ident += ch;
+      i++;
+      continue;
     }
-    return full;
-  });
+    if (ch === '\\' && i + 1 < n && s[i + 1] !== '\n' && s[i + 1] !== '\r' && s[i + 1] !== '\f') {
+      const hexMatch = /^([0-9a-fA-F]{1,6})(?:\r\n|[ \t\n\f\r])?/.exec(s.slice(i + 1, i + 9));
+      if (hexMatch) {
+        ident += safeHtmlCodePoint(parseInt(hexMatch[1], 16));
+        i += 1 + hexMatch[0].length;
+      } else {
+        ident += s[i + 1];
+        i += 2;
+      }
+      continue;
+    }
+    break;
+  }
+  return { ident, end: i };
+}
+
+function readCssString(s, start) {
+  const n = s.length;
+  const q = s[start];
+  let i = start + 1;
+  let value = '';
+  while (i < n) {
+    const ch = s[i];
+    if (ch === q) {
+      return { value, end: i + 1, closed: true };
+    }
+    if (ch === '\\') {
+      if (i + 1 >= n) {
+        i++;
+        break;
+      }
+      if (s[i + 1] === '\r' && s[i + 2] === '\n') {
+        i += 3;
+        continue;
+      }
+      if (s[i + 1] === '\n' || s[i + 1] === '\r' || s[i + 1] === '\f') {
+        i += 2;
+        continue;
+      }
+      const hexMatch = /^([0-9a-fA-F]{1,6})(?:\r\n|[ \t\n\f\r])?/.exec(s.slice(i + 1, i + 9));
+      if (hexMatch) {
+        value += safeHtmlCodePoint(parseInt(hexMatch[1], 16));
+        i += 1 + hexMatch[0].length;
+      } else {
+        value += s[i + 1];
+        i += 2;
+      }
+      continue;
+    }
+    if (ch === '\n' || ch === '\r' || ch === '\f') {
+      return { value, end: i, closed: false };
+    }
+    value += ch;
+    i++;
+  }
+  return { value, end: i, closed: false };
+}
+
+function readCssUnquotedUrl(s, start) {
+  const n = s.length;
+  let i = start;
+  let value = '';
+  while (i < n) {
+    const ch = s[i];
+    if (/[\s()"';{}]/.test(ch)) break;
+    if (ch === '\\') {
+      if (i + 1 < n && s[i + 1] !== '\n' && s[i + 1] !== '\r' && s[i + 1] !== '\f') {
+        const hexMatch = /^([0-9a-fA-F]{1,6})(?:\r\n|[ \t\n\f\r])?/.exec(s.slice(i + 1, i + 9));
+        if (hexMatch) {
+          value += safeHtmlCodePoint(parseInt(hexMatch[1], 16));
+          i += 1 + hexMatch[0].length;
+        } else {
+          value += s[i + 1];
+          i += 2;
+        }
+        continue;
+      }
+      break;
+    }
+    value += ch;
+    i++;
+  }
+  return { value, end: i };
+}
+
+function readCssUrlCallArgs(s, afterParenIdx) {
+  const n = s.length;
+  let j = skipCssWsAndComments(s, afterParenIdx);
+  let rawUrl = '';
+  if (j < n && (s[j] === '"' || s[j] === "'")) {
+    const strRes = readCssString(s, j);
+    rawUrl = strRes.value;
+    j = strRes.end;
+  } else {
+    const urlRes = readCssUnquotedUrl(s, j);
+    rawUrl = urlRes.value;
+    j = urlRes.end;
+  }
+  j = skipCssWsAndComments(s, j);
+  if (j < n && s[j] === ')') {
+    return { ok: true, rawUrl, end: j + 1 };
+  }
+  return { ok: false, rawUrl, end: j };
+}
+
+function isCssIdentStartAt(s, idx) {
+  if (idx > 0 && (/[a-zA-Z0-9_-]/.test(s[idx - 1]) || s[idx - 1] === '\\')) return false;
+  const ch = s[idx];
+  return /[a-zA-Z_-]/.test(ch) || ch === '\\';
 }
 
 function skipCssWsAndComments(s, idx) {
@@ -14591,55 +14979,79 @@ function skipCssWsAndComments(s, idx) {
   return i;
 }
 
-function neutralizeCssImportsLinear(cssText) {
-  const s = decodeCssAtRuleEscapes(cssText);
+function neutralizeCssImportsLinear(cssText, onNeutralized = null) {
+  const s = String(cssText ?? '');
   const n = s.length;
   const parts = [];
   let lastIdx = 0;
   let i = 0;
   while (i < n) {
-    const at = s.indexOf('@', i);
-    if (at < 0) break;
-    if (s.slice(at + 1, at + 7).toLowerCase() !== 'import' || (at + 7 < n && /[a-zA-Z0-9_-]/.test(s[at + 7]))) {
-      i = at + 1;
+    const ch = s[i];
+    if (ch === '/' && s[i + 1] === '*') {
+      const close = s.indexOf('*/', i + 2);
+      if (close < 0) break;
+      i = close + 2;
       continue;
     }
-    let j = skipCssWsAndComments(s, at + 7);
-    let rawRef = '';
-    if (s.slice(j, j + 4).toLowerCase() === 'url(') {
-      j = skipCssWsAndComments(s, j + 4);
-      if (s[j] === '"' || s[j] === "'") {
-        const q = s[j++];
-        const rStart = j;
-        while (j < n && s[j] !== q) j++;
-        rawRef = s.slice(rStart, j);
-        if (j < n) j++;
-      } else {
-        const rStart = j;
-        while (j < n && !/[\s)"';{}]/.test(s[j])) j++;
-        rawRef = s.slice(rStart, j);
+    if (ch === '"' || ch === "'") {
+      i = readCssString(s, i).end;
+      continue;
+    }
+    if (ch === '@') {
+      const kw = readCssIdent(s, i + 1);
+      if (kw.ident.toLowerCase() !== 'import') {
+        i = Math.max(kw.end, i + 1);
+        continue;
       }
-      while (j < n && s[j] !== ')' && s[j] !== ';' && s[j] !== '}') j++;
-      if (s[j] === ')') j++;
-    } else if (s[j] === '"' || s[j] === "'") {
-      const q = s[j++];
-      const rStart = j;
-      while (j < n && s[j] !== q) j++;
-      rawRef = s.slice(rStart, j);
-      if (j < n) j++;
-    } else {
-      i = at + 1;
+      let j = skipCssWsAndComments(s, kw.end);
+      let rawRef = '';
+      if (j < n && (s[j] === '"' || s[j] === "'")) {
+        const strRes = readCssString(s, j);
+        rawRef = strRes.value;
+        j = strRes.end;
+      } else if (j < n && isCssIdentStartAt(s, j)) {
+        const fnKw = readCssIdent(s, j);
+        if (fnKw.ident.toLowerCase() === 'url' && s[fnKw.end] === '(') {
+          const urlRes = readCssUrlCallArgs(s, fnKw.end + 1);
+          rawRef = urlRes.rawUrl;
+          j = urlRes.end;
+        } else {
+          i = Math.max(fnKw.end, j + 1);
+          continue;
+        }
+      } else {
+        i = Math.max(j, i + 1);
+        continue;
+      }
+      while (j < n) {
+        if (s[j] === '/' && s[j + 1] === '*') {
+          const close = s.indexOf('*/', j + 2);
+          if (close < 0) {
+            j = n;
+            break;
+          }
+          j = close + 2;
+          continue;
+        }
+        if (s[j] === '"' || s[j] === "'") {
+          j = readCssString(s, j).end;
+          continue;
+        }
+        if (s[j] === ';' || s[j] === '{' || s[j] === '}') break;
+        j++;
+      }
+      const ruleEnd = s[j] === ';' ? j + 1 : j;
+      const cleanRef = decodeBasicHtmlEntities(rawRef.trim());
+      if (isParentOriginLeakableRef(cleanRef)) {
+        if (onNeutralized) onNeutralized(cleanRef);
+        parts.push(s.slice(lastIdx, i));
+        parts.push(`/* taskflow-preview: skipped @import ${safeCssCommentText(cleanRef)} */`);
+        lastIdx = ruleEnd;
+      }
+      i = Math.max(ruleEnd, i + 1);
       continue;
     }
-    while (j < n && s[j] !== ';' && s[j] !== '{' && s[j] !== '}') j++;
-    const ruleEnd = s[j] === ';' ? j + 1 : j;
-    const cleanRef = decodeBasicHtmlEntities(rawRef.trim());
-    if (isParentOriginLeakableRef(cleanRef)) {
-      parts.push(s.slice(lastIdx, at));
-      parts.push(`/* taskflow-preview: skipped @import ${safeCssCommentText(cleanRef)} */`);
-      lastIdx = ruleEnd;
-    }
-    i = Math.max(ruleEnd, at + 1);
+    i++;
   }
   if (lastIdx === 0) return s;
   parts.push(s.slice(lastIdx));
@@ -14653,121 +15065,109 @@ function scanCssUrlAndImageSet(cssText, onUrlRef) {
   let lastIdx = 0;
   let i = 0;
   while (i < n) {
-    if (s[i] === '/' && s[i + 1] === '*') {
+    const ch = s[i];
+    if (ch === '/' && s[i + 1] === '*') {
       const close = s.indexOf('*/', i + 2);
       if (close < 0) break;
       i = close + 2;
       continue;
     }
-    const lowerSlice = s.slice(i, i + 10).toLowerCase();
-    const isUrlCall =
-      lowerSlice.startsWith('url(') && (i === 0 || !/[a-zA-Z0-9_-]/.test(s[i - 1]));
-    const isImgSetCall =
-      lowerSlice.startsWith('image-set(') && (i === 0 || !/[a-zA-Z0-9_-]/.test(s[i - 1]));
-    if (isUrlCall) {
-      let j = skipCssWsAndComments(s, i + 4);
-      let rawUrl = '';
-      if (s[j] === '"' || s[j] === "'") {
-        const q = s[j++];
-        const uStart = j;
-        while (j < n && s[j] !== q) j++;
-        rawUrl = s.slice(uStart, j);
-        if (j < n) j++;
-      } else {
-        const uStart = j;
-        while (j < n && !/[\s)"']/.test(s[j])) j++;
-        rawUrl = s.slice(uStart, j);
-      }
-      j = skipCssWsAndComments(s, j);
-      if (j < n && s[j] === ')') {
-        j++;
-        const cleanUrl = decodeBasicHtmlEntities(rawUrl.trim());
-        const repl = onUrlRef(cleanUrl, s.slice(i, j));
-        if (repl !== null && repl !== s.slice(i, j)) {
-          parts.push(s.slice(lastIdx, i), repl);
-          lastIdx = j;
-        }
-        i = j;
-        continue;
-      }
-    } else if (isImgSetCall) {
-      let j = i + 10;
-      let depth = 1;
-      const setParts = [];
-      let setLast = i;
-      while (j < n && depth > 0) {
-        if (s[j] === '/' && s[j + 1] === '*') {
-          const close = s.indexOf('*/', j + 2);
-          if (close < 0) {
-            j = n;
-            break;
+    if (ch === '"' || ch === "'") {
+      i = readCssString(s, i).end;
+      continue;
+    }
+    if (isCssIdentStartAt(s, i)) {
+      const kw = readCssIdent(s, i);
+      const kwLower = kw.ident.toLowerCase();
+      if (s[kw.end] === '(') {
+        if (kwLower === 'url') {
+          const urlRes = readCssUrlCallArgs(s, kw.end + 1);
+          if (urlRes.ok) {
+            const cleanUrl = decodeBasicHtmlEntities(urlRes.rawUrl.trim());
+            const fullCall = s.slice(i, urlRes.end);
+            const repl = onUrlRef(cleanUrl, fullCall);
+            if (repl !== null && repl !== fullCall) {
+              parts.push(s.slice(lastIdx, i), repl);
+              lastIdx = urlRes.end;
+            }
+            i = urlRes.end;
+          } else {
+            i = Math.max(urlRes.end, kw.end + 1);
           }
-          j = close + 2;
           continue;
         }
-        if (s[j] === '(') {
-          if (s.slice(j - 3, j + 1).toLowerCase() === 'url(' && (j - 4 < 0 || !/[a-zA-Z0-9_-]/.test(s[j - 4]))) {
-            let k = skipCssWsAndComments(s, j + 1);
-            let rawUrl = '';
-            if (s[k] === '"' || s[k] === "'") {
-              const q = s[k++];
-              const uStart = k;
-              while (k < n && s[k] !== q) k++;
-              rawUrl = s.slice(uStart, k);
-              if (k < n) k++;
-            } else {
-              const uStart = k;
-              while (k < n && !/[\s)"']/.test(s[k])) k++;
-              rawUrl = s.slice(uStart, k);
-            }
-            k = skipCssWsAndComments(s, k);
-            if (k < n && s[k] === ')') {
-              const cleanUrl = decodeBasicHtmlEntities(rawUrl.trim());
-              const fullCall = s.slice(j - 3, k + 1);
-              const repl = onUrlRef(cleanUrl, fullCall);
-              if (repl !== null && repl !== fullCall) {
-                setParts.push(s.slice(setLast, j - 3), repl);
-                setLast = k + 1;
+        if (kwLower === 'image-set' || kwLower === '-webkit-image-set') {
+          let j = kw.end + 1;
+          let depth = 1;
+          const setParts = [];
+          let setLast = i;
+          while (j < n && depth > 0) {
+            if (s[j] === '/' && s[j + 1] === '*') {
+              const close = s.indexOf('*/', j + 2);
+              if (close < 0) {
+                j = n;
+                break;
               }
-              j = k + 1;
+              j = close + 2;
               continue;
             }
+            if (s[j] === '"' || s[j] === "'") {
+              const strStart = j;
+              const strRes = readCssString(s, j);
+              j = strRes.end;
+              if (depth === 1) {
+                const cleanUrl = decodeBasicHtmlEntities(strRes.value.trim());
+                const replUrl = onUrlRef(cleanUrl, null);
+                if (replUrl !== null) {
+                  setParts.push(s.slice(setLast, strStart), `"${replUrl}"`);
+                  setLast = j;
+                }
+              }
+              continue;
+            }
+            if (depth === 1 && isCssIdentStartAt(s, j)) {
+              const innerKw = readCssIdent(s, j);
+              if (innerKw.ident.toLowerCase() === 'url' && s[innerKw.end] === '(') {
+                const urlRes = readCssUrlCallArgs(s, innerKw.end + 1);
+                if (urlRes.ok) {
+                  const cleanUrl = decodeBasicHtmlEntities(urlRes.rawUrl.trim());
+                  const fullCall = s.slice(j, urlRes.end);
+                  const repl = onUrlRef(cleanUrl, fullCall);
+                  if (repl !== null && repl !== fullCall) {
+                    setParts.push(s.slice(setLast, j), repl);
+                    setLast = urlRes.end;
+                  }
+                  j = urlRes.end;
+                } else {
+                  j = Math.max(urlRes.end, innerKw.end + 1);
+                }
+              } else {
+                j = Math.max(innerKw.end, j + 1);
+              }
+              continue;
+            }
+            if (s[j] === '(') {
+              depth++;
+              j++;
+              continue;
+            }
+            if (s[j] === ')') {
+              depth--;
+              j++;
+              continue;
+            }
+            j++;
           }
-          depth++;
-          j++;
-          continue;
-        }
-        if (s[j] === ')') {
-          depth--;
-          j++;
-          continue;
-        }
-        if (depth === 1 && (s[j] === '"' || s[j] === "'")) {
-          const q = s[j];
-          const strStart = j;
-          j++;
-          const uStart = j;
-          while (j < n && s[j] !== q) j++;
-          const rawStr = s.slice(uStart, j);
-          if (j < n) j++;
-          const cleanUrl = decodeBasicHtmlEntities(rawStr.trim());
-          const fullStr = s.slice(strStart, j);
-          const replUrl = onUrlRef(cleanUrl, null);
-          if (replUrl !== null) {
-            setParts.push(s.slice(setLast, strStart), `"${replUrl}"`);
-            setLast = j;
+          if (setLast > i) {
+            parts.push(s.slice(lastIdx, i));
+            parts.push(...setParts, s.slice(setLast, j));
+            lastIdx = j;
           }
-          void fullStr;
+          i = j;
           continue;
         }
-        j++;
       }
-      if (setLast > i) {
-        parts.push(s.slice(lastIdx, i));
-        parts.push(...setParts, s.slice(setLast, j));
-        lastIdx = j;
-      }
-      i = j;
+      i = Math.max(kw.end, i + 1);
       continue;
     }
     i++;
@@ -14792,9 +15192,11 @@ function collectCssRelativeImageRefs(cssText, cssBaseDir) {
 }
 
 function cssHasLeakableRef(cssText) {
-  const raw = decodeCssAtRuleEscapes(cssText);
-  const afterImport = neutralizeCssImportsLinear(raw);
-  if (afterImport !== raw) return true;
+  let neutralized = false;
+  const afterImport = neutralizeCssImportsLinear(cssText, () => {
+    neutralized = true;
+  });
+  if (neutralized) return true;
   let found = false;
   scanCssUrlAndImageSet(afterImport, rawUrl => {
     if (isParentOriginLeakableRef(rawUrl)) found = true;
@@ -14824,11 +15226,90 @@ function rewriteCssRelativeImageUrls(cssText, cssBaseDir, imgAssetMap, budgetRef
   });
 }
 
+const HTML_RAWTEXT_BODY_TAGS = new Set([
+  'style',
+  'title',
+  'textarea',
+  'xmp',
+  'iframe',
+  'noembed',
+  'noframes',
+  'noscript',
+]);
+
+function findHtmlScriptEnd(src, lowerSrc, start) {
+  const n = src.length;
+  let k = start;
+  let state = 'normal'; // normal | escaped | doubleEscaped
+  while (k < n) {
+    if (state === 'normal') {
+      const cmtIdx = lowerSrc.indexOf('<!--', k);
+      const endIdx = lowerSrc.indexOf('</script', k);
+      if (endIdx < 0 && cmtIdx < 0) return null;
+      if (cmtIdx >= 0 && (endIdx < 0 || cmtIdx < endIdx)) {
+        state = 'escaped';
+        k = cmtIdx + 4;
+        continue;
+      }
+      const nextCh = src[endIdx + 8] || '';
+      if (!nextCh || /[\s/>]/.test(nextCh)) {
+        const gt = src.indexOf('>', endIdx + 8);
+        if (gt >= 0) return { endTagStart: endIdx, endTagGt: gt };
+        return null;
+      }
+      k = endIdx + 8;
+      continue;
+    }
+    const cmtEnd = lowerSrc.indexOf('-->', k);
+    const bangEnd = lowerSrc.indexOf('--!>', k);
+    const closeScript = lowerSrc.indexOf('</script', k);
+    const openScript = state === 'escaped' ? lowerSrc.indexOf('<script', k) : -1;
+    const candidates = [];
+    if (cmtEnd >= 0) candidates.push({ pos: cmtEnd, kind: 'end_cmt', len: 3 });
+    if (bangEnd >= 0) candidates.push({ pos: bangEnd, kind: 'end_cmt', len: 4 });
+    if (closeScript >= 0) candidates.push({ pos: closeScript, kind: 'close_script', len: 8 });
+    if (openScript >= 0) candidates.push({ pos: openScript, kind: 'open_script', len: 7 });
+    if (!candidates.length) return null;
+    candidates.sort((a, b) => a.pos - b.pos);
+    const first = candidates[0];
+    if (first.kind === 'end_cmt') {
+      state = 'normal';
+      k = first.pos + first.len;
+      continue;
+    }
+    if (first.kind === 'open_script') {
+      const nextCh = src[first.pos + 7] || '';
+      if (!nextCh || /[\s/>]/.test(nextCh)) {
+        state = 'doubleEscaped';
+      }
+      k = first.pos + 7;
+      continue;
+    }
+    // close_script
+    const nextCh = src[first.pos + 8] || '';
+    if (!nextCh || /[\s/>]/.test(nextCh)) {
+      const gt = src.indexOf('>', first.pos + 8);
+      if (state === 'doubleEscaped') {
+        state = 'escaped';
+        k = gt >= 0 ? gt + 1 : first.pos + 8;
+        continue;
+      }
+      if (gt >= 0) return { endTagStart: first.pos, endTagGt: gt };
+      return null;
+    }
+    k = first.pos + 8;
+  }
+  return null;
+}
+
 function scanHtmlTokensLinear(htmlText) {
   const src = String(htmlText ?? '');
   const n = src.length;
   const tokens = [];
   let lastBodyCloseIdx = -1;
+  let lowerSrc = null;
+  const getLowerSrc = () => (lowerSrc === null ? (lowerSrc = src.toLowerCase()) : lowerSrc);
+  let foreignDepth = 0;
   let i = 0;
 
   while (i < n) {
@@ -14851,34 +15332,58 @@ function scanHtmlTokensLinear(htmlText) {
       continue;
     }
 
-    if (src[lt + 1] === '/') {
-      const tagProbe = src.slice(lt + 2, lt + 9).toLowerCase();
-      if (tagProbe.startsWith('body') && (lt + 6 === n || /[\s/>]/.test(src[lt + 6]))) {
-        const gt = src.indexOf('>', lt + 6);
-        if (gt >= 0) {
-          lastBodyCloseIdx = lt;
-          i = gt + 1;
-          continue;
-        }
+    if (src[lt + 1] === '?' || src[lt + 1] === '!') {
+      if (foreignDepth > 0 && src.startsWith('<![CDATA[', lt)) {
+        const cdataEnd = src.indexOf(']]>', lt + 9);
+        if (cdataEnd < 0) break;
+        i = cdataEnd + 3;
+        continue;
       }
-      i = lt + 1;
+      const gt = src.indexOf('>', lt + 2);
+      if (gt < 0) break;
+      i = gt + 1;
       continue;
     }
 
-    const tagMatch = /^([a-zA-Z][a-zA-Z0-9:-]*)(?=[\s/>]|$)/.exec(src.slice(lt + 1, lt + 34));
-    if (!tagMatch) {
+    if (src[lt + 1] === '/') {
+      if (lt + 2 >= n) break;
+      if (!/[a-zA-Z]/.test(src[lt + 2])) {
+        const gt = src.indexOf('>', lt + 2);
+        if (gt < 0) break;
+        i = gt + 1;
+        continue;
+      }
+      let nameEnd = lt + 3;
+      while (nameEnd < n && /[a-zA-Z0-9:-]/.test(src[nameEnd])) nameEnd++;
+      const closeTagLower = src.slice(lt + 2, nameEnd).toLowerCase();
+      const gt = src.indexOf('>', nameEnd);
+      if (gt < 0) break;
+      if (closeTagLower === 'body') {
+        lastBodyCloseIdx = lt;
+      } else if ((closeTagLower === 'svg' || closeTagLower === 'math') && foreignDepth > 0) {
+        foreignDepth--;
+      }
+      i = gt + 1;
+      continue;
+    }
+
+    if (lt + 1 >= n || !/[a-zA-Z]/.test(src[lt + 1])) {
       i = lt + 1;
       continue;
     }
-    const tagLower = tagMatch[1].toLowerCase();
-    let j = lt + 1 + tagMatch[1].length;
+    let nameEnd = lt + 2;
+    while (nameEnd < n && !isHtmlAsciiWs(src[nameEnd]) && src[nameEnd] !== '/' && src[nameEnd] !== '>') {
+      nameEnd++;
+    }
+    const tagLower = src.slice(lt + 1, nameEnd).toLowerCase();
+    let j = nameEnd;
+    let attrState = 'beforeName'; // beforeName | name | afterName | beforeVal | unquoted | quoted
     let quote = '';
-    let sawEq = false;
     let gt = -1;
     while (j < n) {
       const ch = src[j];
-      if (quote) {
-        if (ch === quote) quote = '';
+      if (attrState === 'quoted') {
+        if (ch === quote) attrState = 'beforeName';
         j++;
         continue;
       }
@@ -14886,22 +15391,53 @@ function scanHtmlTokensLinear(htmlText) {
         gt = j;
         break;
       }
-      if (sawEq) {
-        if (ch === '"' || ch === "'") {
-          quote = ch;
-          sawEq = false;
+      if (attrState === 'beforeName') {
+        if (ch === '/' || isHtmlAsciiWs(ch)) {
           j++;
           continue;
         }
-        if (!/\s/.test(ch)) sawEq = false;
-      } else if (ch === '=') {
-        sawEq = true;
+        attrState = 'name';
+        j++;
+        continue;
       }
+      if (attrState === 'name') {
+        if (ch === '=') attrState = 'beforeVal';
+        else if (isHtmlAsciiWs(ch)) attrState = 'afterName';
+        else if (ch === '/') attrState = 'beforeName';
+        j++;
+        continue;
+      }
+      if (attrState === 'afterName') {
+        if (ch === '=') attrState = 'beforeVal';
+        else if (isHtmlAsciiWs(ch)) {
+          /* remain in afterName */
+        } else if (ch === '/') attrState = 'beforeName';
+        else attrState = 'name';
+        j++;
+        continue;
+      }
+      if (attrState === 'beforeVal') {
+        if (isHtmlAsciiWs(ch)) {
+          j++;
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          quote = ch;
+          attrState = 'quoted';
+          j++;
+          continue;
+        }
+        attrState = 'unquoted';
+        j++;
+        continue;
+      }
+      // unquoted attribute value: '=' and quotes stay literal per HTML5
+      if (isHtmlAsciiWs(ch)) attrState = 'beforeName';
       j++;
     }
     if (gt < 0) break;
 
-    let attrsRaw = src.slice(lt + 1 + tagMatch[1].length, gt);
+    let attrsRaw = src.slice(nameEnd, gt);
     let selfClosing = false;
     const scMatch = /\s*(\/)\s*$/.exec(attrsRaw);
     if (scMatch) {
@@ -14912,14 +15448,34 @@ function scanHtmlTokensLinear(htmlText) {
       }
     }
 
-    if (tagLower === 'script' || tagLower === 'style' || tagLower === 'title' || tagLower === 'textarea') {
-      const lowerSrc = src.toLowerCase();
+    const inForeign = foreignDepth > 0;
+    if ((tagLower === 'svg' || tagLower === 'math') && !selfClosing) {
+      foreignDepth++;
+    }
+
+    if ((tagLower === 'script' || HTML_RAWTEXT_BODY_TAGS.has(tagLower)) && !(inForeign && selfClosing)) {
+      if (tagLower === 'script') {
+        const scriptEnd = findHtmlScriptEnd(src, getLowerSrc(), gt + 1);
+        if (!scriptEnd) break;
+        tokens.push({
+          kind: 'script',
+          tagLower: 'script',
+          start: lt,
+          end: scriptEnd.endTagGt + 1,
+          tagEnd: gt + 1,
+          attrsRaw,
+          innerText: src.slice(gt + 1, scriptEnd.endTagStart),
+        });
+        i = scriptEnd.endTagGt + 1;
+        continue;
+      }
+      const lower = getLowerSrc();
       const needle = `</${tagLower}`;
       let k = gt + 1;
       let endTagStart = -1;
       let endTagGt = -1;
       while (k < n) {
-        const hit = lowerSrc.indexOf(needle, k);
+        const hit = lower.indexOf(needle, k);
         if (hit < 0) break;
         const nextCh = src[hit + needle.length] || '';
         if (!nextCh || /[\s/>]/.test(nextCh)) {
@@ -14933,14 +15489,23 @@ function scanHtmlTokensLinear(htmlText) {
         k = hit + 1;
       }
       if (endTagStart < 0) break;
-      if (tagLower === 'script' || tagLower === 'style') {
+      if (tagLower === 'style') {
         tokens.push({
-          kind: tagLower,
-          tagLower,
+          kind: 'style',
+          tagLower: 'style',
           start: lt,
           end: endTagGt + 1,
           attrsRaw,
           innerText: src.slice(gt + 1, endTagStart),
+        });
+      } else if (/\bstyle\s*=/i.test(attrsRaw)) {
+        tokens.push({
+          kind: 'tag',
+          tagLower,
+          start: lt,
+          end: gt + 1,
+          attrsRaw,
+          selfClosing: false,
         });
       }
       i = endTagGt + 1;
@@ -14949,6 +15514,7 @@ function scanHtmlTokensLinear(htmlText) {
 
     if (
       tagLower === 'link' ||
+      tagLower === 'meta' ||
       tagLower === 'img' ||
       tagLower === 'source' ||
       tagLower === 'video' ||
@@ -14993,20 +15559,39 @@ function classifyHtmlParsedToken(tok, baseDir) {
   if (tok.kind === 'script') {
     const attrs = parseHtmlTagAttributes(tok.attrsRaw);
     const src = attrs.src;
-    if (!isParentOriginLeakableRef(src)) return { kind: 'passthrough' };
-    const scriptType = String(attrs.type || '').trim().toLowerCase();
-    const scriptMime = scriptType.split(';')[0].trim();
-    if (scriptMime === 'module') {
-      return { kind: 'module_script', raw: src };
+    if (isParentOriginLeakableRef(src)) {
+      const scriptType = String(attrs.type || '').trim().toLowerCase();
+      const scriptMime = scriptType.split(';')[0].trim();
+      if (scriptMime === 'module') {
+        return { kind: 'module_script', raw: src };
+      }
+      if (!scriptMime || /^(?:text|application)\/(?:javascript|ecmascript|x-javascript)$/i.test(scriptMime)) {
+        return {
+          kind: 'classic_script',
+          raw: src,
+          isDefer: Object.prototype.hasOwnProperty.call(attrs, 'defer'),
+          relPath: isRelativeHtmlRef(src)
+            ? resolveHtmlRelativeAssetPath(src, baseDir, HTML_ASSET_SCRIPT_EXTS)
+            : null,
+        };
+      }
+      return { kind: 'passthrough' };
     }
-    if (!scriptMime || /^(?:text|application)\/(?:javascript|ecmascript|x-javascript)$/i.test(scriptMime)) {
+    const scriptStyle = attrs.style || '';
+    const hasScriptStyleLeak = Boolean(scriptStyle && cssHasLeakableRef(scriptStyle));
+    if (hasScriptStyleLeak) {
       return {
-        kind: 'classic_script',
-        raw: src,
-        isDefer: Object.prototype.hasOwnProperty.call(attrs, 'defer'),
-        relPath: isRelativeHtmlRef(src)
-          ? resolveHtmlRelativeAssetPath(src, baseDir, HTML_ASSET_SCRIPT_EXTS)
-          : null,
+        kind: 'attr_rewrite',
+        tagLower: 'script',
+        startOnly: true,
+        tagEnd: tok.tagEnd,
+        attrsRaw: tok.attrsRaw,
+        selfClosing: false,
+        urlAttr: '',
+        raw: '',
+        relPath: null,
+        hasInlineStyleLeak: true,
+        styleRelImgs: collectCssRelativeImageRefs(scriptStyle, baseDir),
       };
     }
     return { kind: 'passthrough' };
@@ -15040,6 +15625,11 @@ function classifyHtmlParsedToken(tok, baseDir) {
         kind: relTokens.some(t => t === 'icon' || t === 'shortcut' || t === 'apple-touch-icon') ? 'icon' : 'leak_link',
         raw: href || attrs.imagesrcset || '',
       };
+    }
+  } else if (tok.tagLower === 'meta') {
+    const httpEquiv = String(attrs['http-equiv'] || '').trim().toLowerCase();
+    if (httpEquiv === 'refresh' || httpEquiv === 'location') {
+      return { kind: 'leak_link', raw: `meta[http-equiv=${httpEquiv}]` };
     }
   } else if (tok.tagLower === 'img') {
     const hasLeakSrc = isParentOriginLeakableRef(attrs.src);
@@ -15225,14 +15815,9 @@ function resolveAttrRewriteReplacements(info, imgMap = null, budgetRef = null, s
   if (Array.isArray(info.extraUrlAttrs)) items.push(...info.extraUrlAttrs);
   if (!items.length) return null;
   const urlReplacements = {};
-  const perElementResolved = new Map();
   for (const item of items) {
     if (!imgMap) {
       urlReplacements[item.urlAttr] = TRANSPARENT_GIF_DATA_URL;
-      continue;
-    }
-    if (item.relPath && perElementResolved.has(item.relPath)) {
-      urlReplacements[item.urlAttr] = perElementResolved.get(item.relPath);
       continue;
     }
     const imgEntry = item.relPath ? imgMap.get(item.relPath) : null;
@@ -15241,10 +15826,9 @@ function resolveAttrRewriteReplacements(info, imgMap = null, budgetRef = null, s
     if (canInline) {
       budgetRef.used += imgBytes;
       if (stats) stats.inlinedImages++;
-      perElementResolved.set(item.relPath, imgEntry.dataUrl);
       urlReplacements[item.urlAttr] = imgEntry.dataUrl;
     } else {
-      if (stats) stats.skippedAssets.push(info.raw);
+      if (stats) stats.skippedAssets.push(item.raw);
       urlReplacements[item.urlAttr] = TRANSPARENT_GIF_DATA_URL;
     }
   }
@@ -15296,6 +15880,10 @@ function neutralizeRelativeHtmlAssetsSync(htmlText, baseDir = '') {
         rewriteStyleFn: styleFn,
       });
       parts.push(`<${info.tagLower}${attrsStr}${closeSuffix}`);
+      if (info.startOnly && info.tagEnd != null) {
+        lastIdx = info.tagEnd;
+        continue;
+      }
     }
     lastIdx = tok.end;
   }
@@ -15565,6 +16153,10 @@ async function hydrateSandboxedHtmlWorkspaceAssets(htmlText, assetCtx = {}) {
       const urlReplacements = resolveAttrRewriteReplacements(token, imgMap, budgetRef, stats);
       const attrsStr = rewriteHtmlTagAttrs(token.attrsRaw, { urlReplacements, rewriteStyleFn: styleFn });
       parts.push(`<${token.tagLower}${attrsStr}${closeSuffix}`);
+      if (token.startOnly && token.tagEnd != null) {
+        lastIdx = token.tagEnd;
+        continue;
+      }
     }
     lastIdx = tok.end;
   }
@@ -15875,6 +16467,7 @@ function bindMediaImageHandlers(prefix, st) {
   const updateDims = () => {
     if (img.naturalWidth > 0 && img.naturalHeight > 0) {
       img.classList.remove('svg-no-intrinsic-size');
+      img.style.minHeight = '';
       st.mediaNaturalSize = { width: img.naturalWidth, height: img.naturalHeight };
       const dimEl = document.getElementById(`${prefix}-media-dims`);
       if (dimEl) dimEl.textContent = `${img.naturalWidth} × ${img.naturalHeight} px`;
@@ -16773,6 +17366,8 @@ async function openWorkspaceFilesView(wsId, opts = {}) {
   closeWsDetail();
   closeContextDrawer();
   closeModal('md-preview-modal');
+  closeModal('fe-file-op-modal');
+  closeModal('fe-conflict-modal');
   const qfpModal = document.getElementById('ws-file-preview-modal');
   if (qfpState?.open || (qfpModal && !qfpModal.classList.contains('hidden'))) {
     closeModal('ws-file-preview-modal');
@@ -16788,6 +17383,11 @@ async function openWorkspaceFilesView(wsId, opts = {}) {
       cancelAnimationFrame(_consoleRenderRafId);
       _consoleRenderRafId = 0;
     }
+    if (state.liveConsole._jumpBottomFallbackTimer) {
+      clearTimeout(state.liveConsole._jumpBottomFallbackTimer);
+      state.liveConsole._jumpBottomFallbackTimer = null;
+    }
+    state.liveConsole._jumpingBottomUntil = 0;
     state.liveConsole.open = false;
     state.liveConsole.fullscreen = false;
     disconnectConsoleSse();
@@ -16915,6 +17515,16 @@ async function feLoadDirLevel(dirPath, { append = false, renderAfter = true } = 
 async function loadWorkspaceFilesTree({ preservePath = true, isAutoRefresh = false } = {}) {
   if (!feState.open || !feState.wsId) return;
   const seq = ++feState.treeSeq;
+  const ctxWsId = feState.wsId;
+  const ctxScope = feState.scope;
+  const ctxSource = feState.requestedSource;
+  const isStale = () =>
+    seq !== feState.treeSeq ||
+    !feState.open ||
+    feState.wsId !== ctxWsId ||
+    feState.scope !== ctxScope ||
+    feState.requestedSource !== ctxSource;
+
   if (!isAutoRefresh) {
     feState.treeLoading = true;
     feState.treeError = null;
@@ -16927,15 +17537,34 @@ async function loadWorkspaceFilesTree({ preservePath = true, isAutoRefresh = fal
       feState.entryMeta = {};
     } else {
       Object.keys(feState.dirCache).forEach(k => {
-        if (k !== '' && !feState.expanded.has(k)) {
+        if (k !== '' && (!feState.expanded.has(k) || feState.entryMeta[k]?.is_dir === false)) {
           delete feState.dirCache[k];
         }
       });
     }
     const resp = await feLoadDirLevel('', { append: false, renderAfter: false });
-    if (seq !== feState.treeSeq || !feState.open) return;
+    if (isStale()) return;
 
-    const allExpanded = Array.from(feState.expanded).filter(d => d && d !== '');
+    Array.from(feState.expanded).forEach(k => {
+      if (k && feState.entryMeta[k]?.is_dir === false) {
+        feState.expanded.delete(k);
+        delete feState.dirCache[k];
+      }
+    });
+
+    const selIsVirtualDir = feIsVirtualQuickJumpDir(feState.selectedPath, feState.scope);
+    const selMetaPre = feState.selectedPath ? feState.entryMeta[feState.selectedPath] : null;
+    const shouldLoadSelectedDir = Boolean(
+      preservePath &&
+        feState.selectedPath &&
+        (!selMetaPre || selMetaPre.is_dir) &&
+        (selMetaPre?.is_dir || feState.expanded.has(feState.selectedPath) || selIsVirtualDir) &&
+        (feState.selectedPath !== 'tmp' || resp?.source === 'AGENT_LIVE')
+    );
+
+    const allExpanded = Array.from(feState.expanded).filter(
+      d => d && d !== '' && !(shouldLoadSelectedDir && d === feState.selectedPath)
+    );
     const expandedToReload = isAutoRefresh ? allExpanded.slice(-10) : allExpanded;
     if (expandedToReload.length) {
       await Promise.all(
@@ -16943,21 +17572,20 @@ async function loadWorkspaceFilesTree({ preservePath = true, isAutoRefresh = fal
           feLoadDirLevel(d, { append: false, renderAfter: false }).catch(() => null)
         )
       );
-      if (seq !== feState.treeSeq || !feState.open) return;
+      if (isStale()) return;
+      Array.from(feState.expanded).forEach(k => {
+        if (k && feState.entryMeta[k]?.is_dir === false) {
+          feState.expanded.delete(k);
+          delete feState.dirCache[k];
+        }
+      });
     }
 
-    const selIsVirtualDir = feIsVirtualQuickJumpDir(feState.selectedPath, feState.scope);
-    if (
-      preservePath &&
-      feState.selectedPath &&
-      (feState.entryMeta[feState.selectedPath]?.is_dir || feState.expanded.has(feState.selectedPath) || selIsVirtualDir) &&
-      (!feState.dirCache[feState.selectedPath] || feState.dirCache[feState.selectedPath].error) &&
-      (feState.selectedPath !== 'tmp' || resp?.source === 'AGENT_LIVE')
-    ) {
+    if (shouldLoadSelectedDir) {
       try {
         await feLoadDirLevel(feState.selectedPath, { append: false, renderAfter: false });
       } catch (dirErr) {
-        if (seq !== feState.treeSeq || !feState.open) return;
+        if (isStale()) return;
         if (selIsVirtualDir && feIsNotFoundError(dirErr)) {
           feState.dirCache[feState.selectedPath] = {
             entries: [],
@@ -16969,7 +17597,7 @@ async function loadWorkspaceFilesTree({ preservePath = true, isAutoRefresh = fal
           };
         }
       }
-      if (seq !== feState.treeSeq || !feState.open) return;
+      if (isStale()) return;
     }
 
     feState.treeLoading = false;
@@ -16982,6 +17610,7 @@ async function loadWorkspaceFilesTree({ preservePath = true, isAutoRefresh = fal
       const preferred = filesOnly.find(e => e.path === 'README.md') || filesOnly[0];
       const nextSelected = preferred ? preferred.path : '';
       if (nextSelected !== prevSelected) {
+        feState.contentSeq = (feState.contentSeq || 0) + 1;
         feRevokeSvgUrl();
         feState.htmlAllowScripts = false;
       }
@@ -16990,11 +17619,12 @@ async function loadWorkspaceFilesTree({ preservePath = true, isAutoRefresh = fal
 
     if (feState.search.trim()) {
       await feRunSearch({ renderAfter: false });
-      if (seq !== feState.treeSeq || !feState.open) return;
+      if (isStale()) return;
     }
 
     if (resp?.source === 'UNAVAILABLE') {
       if (!feState.editing) {
+        feState.contentSeq = (feState.contentSeq || 0) + 1;
         feRevokeSvgUrl();
         feState.contentData = null;
         feState.contentError = null;
@@ -17008,9 +17638,9 @@ async function loadWorkspaceFilesTree({ preservePath = true, isAutoRefresh = fal
     if (selMeta && !selMeta.is_dir && !feState.editing) {
       await loadWorkspaceFilePreview(selMeta.path, { resetLargeMode: !preservePath, silent: isAutoRefresh });
     } else if (feState.selectedPath && !selMeta && feState.selectedPath !== 'tmp') {
-      // Selected path might be a virtual quick-jump directory or inside a freshly created/edited nested dir.
       if (feState.dirCache[feState.selectedPath] || isVirtualDir) {
         if (!feState.editing) {
+          feState.contentSeq = (feState.contentSeq || 0) + 1;
           feRevokeSvgUrl();
           feState.contentData = null;
           feState.contentError = null;
@@ -17021,6 +17651,7 @@ async function loadWorkspaceFilesTree({ preservePath = true, isAutoRefresh = fal
       }
     } else {
       if (!feState.editing) {
+        feState.contentSeq = (feState.contentSeq || 0) + 1;
         feRevokeSvgUrl();
         feState.contentData = null;
         feState.contentError = null;
@@ -17028,7 +17659,7 @@ async function loadWorkspaceFilesTree({ preservePath = true, isAutoRefresh = fal
       renderWorkspaceFilesView();
     }
   } catch (err) {
-    if (seq !== feState.treeSeq || !feState.open) return;
+    if (isStale()) return;
     feState.treeLoading = false;
     feState.treeError = err.message;
     renderWorkspaceFilesView();
@@ -17088,6 +17719,17 @@ async function loadWorkspaceFilePreview(filePath, { resetLargeMode = false, sile
   if (!feState.open || !feState.wsId || !filePath) return;
   if (resetLargeMode) feState.largeMode = 'head';
   const seq = ++feState.contentSeq;
+  const ctxWsId = feState.wsId;
+  const ctxScope = feState.scope;
+  const ctxSource = feEffectiveRequestSource();
+  const isStale = () =>
+    seq !== feState.contentSeq ||
+    feState.selectedPath !== filePath ||
+    !feState.open ||
+    feState.wsId !== ctxWsId ||
+    feState.scope !== ctxScope ||
+    feEffectiveRequestSource() !== ctxSource;
+
   const keepExistingPreview = Boolean(silent && feState.contentData && !feState.contentError);
   if (!keepExistingPreview) {
     feState.contentLoading = true;
@@ -17100,11 +17742,11 @@ async function loadWorkspaceFilePreview(filePath, { resetLargeMode = false, sile
 
   try {
     if (!keepExistingPreview && feDetectKind(filePath) === 'html') {
-      invalidateWsHtmlAssetCache(feState.wsId, feState.scope);
+      invalidateWsHtmlAssetCache(ctxWsId, ctxScope);
     }
-    const fetched = await fetchRichPreviewData(feState.wsId, filePath, {
-      scope: feState.scope,
-      source: feEffectiveRequestSource(),
+    const fetched = await fetchRichPreviewData(ctxWsId, filePath, {
+      scope: ctxScope,
+      source: ctxSource,
       largeMode: feState.largeMode,
       prevData: feState.contentData,
       prevMediaSig: feState._lastMediaSig,
@@ -17113,7 +17755,7 @@ async function loadWorkspaceFilePreview(filePath, { resetLargeMode = false, sile
       silent: keepExistingPreview,
       allowScripts: feState.htmlAllowScripts,
     });
-    if (seq !== feState.contentSeq || feState.selectedPath !== filePath || !feState.open) {
+    if (isStale()) {
       revokeObjectUrlSafely(fetched?.imgObjectUrl);
       revokeObjectUrlSafely(fetched?.svgObjectUrl);
       return;
@@ -17133,12 +17775,12 @@ async function loadWorkspaceFilePreview(filePath, { resetLargeMode = false, sile
     feState.htmlFullTooLarge = Boolean(fetched.htmlFullTooLarge);
     feState._lastMediaSig = fetched.mediaSig || '';
     feState.mediaNaturalSize = null;
-    invalidateWsInlineImgCache(feState.wsId, feState.scope, filePath);
+    invalidateWsInlineImgCache(ctxWsId, ctxScope, filePath);
     renderWorkspaceFilesView();
     if (oldSvg && oldSvg !== feState.svgObjectUrl) revokeObjectUrlSafely(oldSvg);
     if (oldImg && oldImg !== feState.imgObjectUrl) revokeObjectUrlSafely(oldImg);
   } catch (err) {
-    if (seq !== feState.contentSeq || feState.selectedPath !== filePath || !feState.open) return;
+    if (isStale()) return;
     feRevokeSvgUrl();
     feState.contentLoading = false;
     feState.contentError = err.message;
@@ -17164,21 +17806,29 @@ function feStartInlineEditor() {
 
 async function feSaveEditedFile({ autoDispatch = true } = {}) {
   if (!feState.editing || !feState.wsId || !feState.editPath || feState.editSaving) return;
+  const opWsId = feState.wsId;
+  const opScope = feState.scope;
+  const opPath = feState.editPath;
   const w = feCurrentWorkspace();
   feState.editSaving = true;
   renderWorkspaceFilesView();
   try {
-    const resp = await api.putWorkspaceFileContent(feState.wsId, {
-      path: feState.editPath,
+    const resp = await api.putWorkspaceFileContent(opWsId, {
+      path: opPath,
       content: feState.editDraft,
       base_sha256: feState.editBaseSha256,
       base_commit_sha: w?.head_commit_sha || null,
       auto_dispatch: autoDispatch,
     });
+    invalidateWsInlineImgCache(opWsId, opScope, opPath);
+    invalidateWsHtmlAssetCache(opWsId, opScope);
+    if (feState.wsId !== opWsId || feState.scope !== opScope) {
+      feState.editSaving = false;
+      return;
+    }
     feState.editing = false;
     feState.editSaving = false;
     feState.editOriginal = feState.editDraft;
-    invalidateWsHtmlAssetCache(feState.wsId, feState.scope);
     if (resp.pending_sync && !resp.dispatched) {
       feState.requestedSource = 'git';
     }
@@ -17187,11 +17837,15 @@ async function feSaveEditedFile({ autoDispatch = true } = {}) {
       feOpenConflictModal(resp);
     }
     await refreshData();
-    await loadWorkspaceFilesTree({ preservePath: true });
-    await loadWorkspaceGitStatus(feState.wsId, { refreshRemote: false, scope: 'all', silent: true });
+    if (feState.open && feState.wsId === opWsId && feState.scope === opScope) {
+      await loadWorkspaceFilesTree({ preservePath: true });
+      await loadWorkspaceGitStatus(opWsId, { refreshRemote: false, scope: 'all', silent: true });
+    }
   } catch (err) {
     feState.editSaving = false;
-    renderWorkspaceFilesView();
+    if (feState.open && feState.wsId === opWsId) {
+      renderWorkspaceFilesView();
+    }
     if (err.status === 409 && Array.isArray(err.body?.conflicts) && err.body.conflicts.length > 0) {
       feOpenConflictModal(err.body);
     } else if (err.status === 409) {
@@ -17199,13 +17853,15 @@ async function feSaveEditedFile({ autoDispatch = true } = {}) {
         title: '控制面文件版本已变化',
         sub: '保存冲突 (409)',
         message: err.message || '控制面已有新提交，是否重新加载最新内容（当前未保存草稿将丢失）？',
-        target: feState.editPath,
+        target: opPath,
         confirmText: '重新加载最新内容',
         danger: true,
         onConfirm: async () => {
           feState.editing = false;
           await refreshData();
-          await loadWorkspaceFilesTree({ preservePath: true });
+          if (feState.open && feState.wsId === opWsId && feState.scope === opScope) {
+            await loadWorkspaceFilesTree({ preservePath: true });
+          }
         },
       });
     } else {
@@ -17639,8 +18295,8 @@ function renderWorkspaceFilesView() {
   const isSelectedDir =
     !feState.selectedPath ||
     Boolean(selMeta?.is_dir) ||
-    Boolean(feState.dirCache[feState.selectedPath]) ||
-    feIsVirtualQuickJumpDir(feState.selectedPath, feState.scope);
+    feIsVirtualQuickJumpDir(feState.selectedPath, feState.scope) ||
+    Boolean(selMeta?.is_dir !== false && feState.dirCache[feState.selectedPath]);
 
   if (isSelectedDir && !feState.editing) {
     contentEl._feContentSig = '';
@@ -17993,6 +18649,18 @@ async function feSelectPath(path, openDir = true, _confirmedDiscard = false, opt
     feState.scope !== ctxScope ||
     feState.selectedPath !== path;
 
+  const metaPre = feState.entryMeta[path];
+  const isVirtualDir = feIsVirtualQuickJumpDir(path, feState.scope);
+  const isKnownFilePre = Boolean(metaPre && !metaPre.is_dir);
+  const isDirPre =
+    !path ||
+    (!isKnownFilePre &&
+      (Boolean(opts.forceDir) || isVirtualDir || Boolean(metaPre?.is_dir) || Boolean(feState.dirCache[path])));
+  if (isKnownFilePre && path) {
+    feState.expanded.delete(path);
+    if (feState.dirCache[path]) delete feState.dirCache[path];
+  }
+
   let needReload = false;
   if (feState.scope === 'workspace' && (path === '.taskflow' || path.startsWith('.taskflow/')) && !feState.showHidden) {
     feState.showHidden = true;
@@ -18016,7 +18684,7 @@ async function feSelectPath(path, openDir = true, _confirmedDiscard = false, opt
     if (searchEl) searchEl.value = '';
   }
 
-  if (openDir && path) {
+  if (openDir && path && isDirPre) {
     feState.expanded.add(path);
   }
 
@@ -18025,7 +18693,7 @@ async function feSelectPath(path, openDir = true, _confirmedDiscard = false, opt
   for (let i = 0; i < parts.length - 1; i++) {
     acc = acc ? `${acc}/${parts[i]}` : parts[i];
     feState.expanded.add(acc);
-    if (!feState.dirCache[acc] || feState.dirCache[acc].error) {
+    if (!needReload && (!feState.dirCache[acc] || feState.dirCache[acc].error)) {
       await feLoadDirLevel(acc, { append: false, renderAfter: false }).catch(() => null);
       if (isStale()) return;
     }
@@ -18042,8 +18710,18 @@ async function feSelectPath(path, openDir = true, _confirmedDiscard = false, opt
   }
 
   const meta = feState.entryMeta[path];
-  const isVirtualDir = feIsVirtualQuickJumpDir(path, feState.scope);
-  const isDir = !path || Boolean(opts.forceDir) || isVirtualDir || Boolean(meta?.is_dir) || Boolean(feState.dirCache[path]);
+  const isKnownFile = Boolean(meta && !meta.is_dir);
+  const isDir =
+    !path ||
+    (!isKnownFile &&
+      (Boolean(opts.forceDir) || isVirtualDir || Boolean(meta?.is_dir) || Boolean(feState.dirCache[path])));
+  if (isKnownFile && path) {
+    feState.expanded.delete(path);
+    if (feState.dirCache[path]) delete feState.dirCache[path];
+  } else if (isDir && openDir && path) {
+    feState.expanded.add(path);
+  }
+
   if (isDir) {
     if (path !== 'tmp' || feState.treeData?.source === 'AGENT_LIVE') {
       if (!feState.dirCache[path] || feState.dirCache[path].error) {
@@ -18066,6 +18744,7 @@ async function feSelectPath(path, openDir = true, _confirmedDiscard = false, opt
       }
     }
     if (isStale()) return;
+    feState.contentSeq = (feState.contentSeq || 0) + 1;
     feRevokeSvgUrl();
     feState.contentData = null;
     feState.contentError = null;
@@ -18148,6 +18827,8 @@ document.getElementById('fe-act-migrate')?.addEventListener('click', () => {
 document.getElementById('fe-file-op-form')?.addEventListener('submit', async e => {
   e.preventDefault();
   if (!feState.wsId) return;
+  const opWsId = feState.wsId;
+  const opScope = feState.scope;
   const target = (document.getElementById('fe-file-op-input')?.value || '').trim().replace(/^\/+/, '');
   if (!target) return;
   const w = feCurrentWorkspace();
@@ -18155,7 +18836,7 @@ document.getElementById('fe-file-op-form')?.addEventListener('submit', async e =
   try {
     let resp = null;
     if (feState.fileOpMode === 'new-file') {
-      resp = await api.putWorkspaceFileContent(feState.wsId, {
+      resp = await api.putWorkspaceFileContent(opWsId, {
         path: target,
         content: '',
         base_commit_sha: baseCommit,
@@ -18163,6 +18844,9 @@ document.getElementById('fe-file-op-form')?.addEventListener('submit', async e =
         auto_dispatch: true,
       });
       closeModal('fe-file-op-modal');
+      invalidateWsInlineImgCache(opWsId, opScope);
+      invalidateWsHtmlAssetCache(opWsId, opScope);
+      if (feState.wsId !== opWsId || feState.scope !== opScope) return;
       if (resp.pending_sync && !resp.dispatched) {
         feState.requestedSource = 'git';
       }
@@ -18170,20 +18854,25 @@ document.getElementById('fe-file-op-form')?.addEventListener('submit', async e =
       if (Array.isArray(resp.conflicts) && resp.conflicts.length > 0) {
         feOpenConflictModal(resp);
       }
-      invalidateWsInlineImgCache(feState.wsId, feState.scope);
-      invalidateWsHtmlAssetCache(feState.wsId, feState.scope);
       await refreshData();
-      await loadWorkspaceFilesTree({ preservePath: false });
-      await loadWorkspaceGitStatus(feState.wsId, { refreshRemote: false, scope: 'all', silent: true });
-      await feSelectPath(target, false, true);
-      feStartInlineEditor();
+      if (feState.open && feState.wsId === opWsId && feState.scope === opScope) {
+        await loadWorkspaceFilesTree({ preservePath: false });
+        await loadWorkspaceGitStatus(opWsId, { refreshRemote: false, scope: 'all', silent: true });
+        await feSelectPath(target, false, true);
+        if (feState.open && feState.wsId === opWsId && feState.scope === opScope && feState.selectedPath === target) {
+          feStartInlineEditor();
+        }
+      }
       return;
     } else if (feState.fileOpMode === 'new-dir') {
-      resp = await api.mkdirWorkspaceFile(feState.wsId, {
+      resp = await api.mkdirWorkspaceFile(opWsId, {
         path: target,
         auto_dispatch: true,
       });
       closeModal('fe-file-op-modal');
+      invalidateWsInlineImgCache(opWsId, opScope);
+      invalidateWsHtmlAssetCache(opWsId, opScope);
+      if (feState.wsId !== opWsId || feState.scope !== opScope) return;
       if (resp.pending_sync && !resp.dispatched) {
         feState.requestedSource = 'git';
       }
@@ -18191,8 +18880,6 @@ document.getElementById('fe-file-op-form')?.addEventListener('submit', async e =
       if (Array.isArray(resp.conflicts) && resp.conflicts.length > 0) {
         feOpenConflictModal(resp);
       }
-      invalidateWsInlineImgCache(feState.wsId, feState.scope);
-      invalidateWsHtmlAssetCache(feState.wsId, feState.scope);
       const dirClean = target.replace(/\/+$/, '');
       const segs = dirClean.split('/');
       let acc = '';
@@ -18203,19 +18890,24 @@ document.getElementById('fe-file-op-form')?.addEventListener('submit', async e =
       }
       delete feState.dirCache[''];
       await refreshData();
-      await loadWorkspaceFilesTree({ preservePath: true });
-      await loadWorkspaceGitStatus(feState.wsId, { refreshRemote: false, scope: 'all', silent: true });
-      await feSelectPath(dirClean, true, true);
+      if (feState.open && feState.wsId === opWsId && feState.scope === opScope) {
+        await loadWorkspaceFilesTree({ preservePath: true });
+        await loadWorkspaceGitStatus(opWsId, { refreshRemote: false, scope: 'all', silent: true });
+        await feSelectPath(dirClean, true, true);
+      }
       return;
     } else if (feState.fileOpMode === 'rename') {
       const oldPath = feState.fileOpTargetPath;
-      resp = await api.renameWorkspaceFile(feState.wsId, {
+      resp = await api.renameWorkspaceFile(opWsId, {
         from_path: oldPath,
         to_path: target,
         base_commit_sha: baseCommit,
         auto_dispatch: true,
       });
       closeModal('fe-file-op-modal');
+      invalidateWsInlineImgCache(opWsId, opScope);
+      invalidateWsHtmlAssetCache(opWsId, opScope);
+      if (feState.wsId !== opWsId || feState.scope !== opScope) return;
       if (resp.pending_sync && !resp.dispatched) {
         feState.requestedSource = 'git';
       }
@@ -18227,6 +18919,11 @@ document.getElementById('fe-file-op-form')?.addEventListener('submit', async e =
       Object.keys(feState.dirCache).forEach(k => {
         if (k === oldPath || k.startsWith(`${oldPath}/`)) {
           delete feState.dirCache[k];
+        }
+      });
+      Object.keys(feState.entryMeta).forEach(k => {
+        if (k === oldPath || k.startsWith(`${oldPath}/`)) {
+          delete feState.entryMeta[k];
         }
       });
       Array.from(feState.expanded).forEach(k => {
@@ -18241,12 +18938,12 @@ document.getElementById('fe-file-op-form')?.addEventListener('submit', async e =
         feState.expanded.add(acc);
       }
       delete feState.dirCache[''];
-      invalidateWsInlineImgCache(feState.wsId, feState.scope);
-      invalidateWsHtmlAssetCache(feState.wsId, feState.scope);
       await refreshData();
-      await loadWorkspaceFilesTree({ preservePath: true });
-      await loadWorkspaceGitStatus(feState.wsId, { refreshRemote: false, scope: 'all', silent: true });
-      await feSelectPath(target, false, true);
+      if (feState.open && feState.wsId === opWsId && feState.scope === opScope) {
+        await loadWorkspaceFilesTree({ preservePath: true });
+        await loadWorkspaceGitStatus(opWsId, { refreshRemote: false, scope: 'all', silent: true });
+        await feSelectPath(target, false, true);
+      }
     }
   } catch (err) {
     toast(err.message, true);
@@ -18366,8 +19063,39 @@ document.addEventListener('click', async e => {
       const res = await api.cleanWorkspaceTmp(wsId);
       invalidateWsInlineImgCache(wsId, 'tmp');
       invalidateWsHtmlAssetCache(wsId, 'tmp');
+      invalidateWsInlineImgCache(wsId, 'workspace');
+      invalidateWsHtmlAssetCache(wsId, 'workspace');
       toast(`已清理 tmp/：删除 ${res.removed_files} 个文件、${res.removed_dirs} 个目录，释放 ${(res.freed_bytes / 1024).toFixed(1)} KB`);
       if (feState.wsId === wsId) {
+        if (feState.scope === 'tmp') {
+          feState.dirCache = {};
+          feState.entryMeta = {};
+          feState.expanded = new Set(['']);
+          if (feState.selectedPath) {
+            feState.selectedPath = '';
+            feState.contentData = null;
+            feState.contentError = null;
+            feState.contentSeq = (feState.contentSeq || 0) + 1;
+            feRevokeSvgUrl();
+          }
+        } else if (feState.scope === 'workspace') {
+          Object.keys(feState.dirCache).forEach(k => {
+            if (k === 'tmp' || k.startsWith('tmp/')) delete feState.dirCache[k];
+          });
+          Object.keys(feState.entryMeta).forEach(k => {
+            if (k === 'tmp' || k.startsWith('tmp/')) delete feState.entryMeta[k];
+          });
+          Array.from(feState.expanded).forEach(k => {
+            if (k === 'tmp' || k.startsWith('tmp/')) feState.expanded.delete(k);
+          });
+          if (feState.selectedPath && feState.selectedPath.startsWith('tmp/')) {
+            feState.selectedPath = 'tmp';
+            feState.contentData = null;
+            feState.contentError = null;
+            feState.contentSeq = (feState.contentSeq || 0) + 1;
+            feRevokeSvgUrl();
+          }
+        }
         await loadWorkspaceFilesTree({ preservePath: true });
       }
     } catch (err) {
@@ -18434,6 +19162,8 @@ document.addEventListener('click', async e => {
   if (delBtn) {
     const delPath = delBtn.getAttribute('data-fe-delete');
     const isDirFlag = delBtn.getAttribute('data-fe-dir-flag') === '1';
+    const opWsId = feState.wsId;
+    const opScope = feState.scope;
     openConfirm({
       title: '删除工作区路径',
       sub: '确认从控制面 Git 仓库删除路径',
@@ -18443,10 +19173,13 @@ document.addEventListener('click', async e => {
       danger: true,
       onConfirm: async () => {
         try {
-          const resp = await api.deleteWorkspaceFile(feState.wsId, delPath, {
+          const resp = await api.deleteWorkspaceFile(opWsId, delPath, {
             recursive: isDirFlag,
             auto_dispatch: true,
           });
+          invalidateWsInlineImgCache(opWsId, opScope);
+          invalidateWsHtmlAssetCache(opWsId, opScope);
+          if (feState.wsId !== opWsId || feState.scope !== opScope) return;
           if (resp.pending_sync && !resp.dispatched) {
             feState.requestedSource = 'git';
           }
@@ -18454,16 +19187,31 @@ document.addEventListener('click', async e => {
           if (Array.isArray(resp.conflicts) && resp.conflicts.length > 0) {
             feOpenConflictModal(resp);
           }
+          Object.keys(feState.dirCache).forEach(k => {
+            if (k === delPath || k.startsWith(`${delPath}/`)) delete feState.dirCache[k];
+          });
+          Object.keys(feState.entryMeta).forEach(k => {
+            if (k === delPath || k.startsWith(`${delPath}/`)) delete feState.entryMeta[k];
+          });
+          Array.from(feState.expanded).forEach(k => {
+            if (k === delPath || k.startsWith(`${delPath}/`)) feState.expanded.delete(k);
+          });
+          const parentDel = feParentDir(delPath);
+          if (parentDel) delete feState.dirCache[parentDel];
+          delete feState.dirCache[''];
           if (feState.selectedPath === delPath || feState.selectedPath.startsWith(`${delPath}/`)) {
             feState.selectedPath = '';
             feState.editing = false;
+            feState.contentData = null;
+            feState.contentError = null;
+            feState.contentSeq = (feState.contentSeq || 0) + 1;
+            feRevokeSvgUrl();
           }
-          delete feState.dirCache[''];
-          invalidateWsInlineImgCache(feState.wsId, feState.scope);
-          invalidateWsHtmlAssetCache(feState.wsId, feState.scope);
           await refreshData();
-          await loadWorkspaceFilesTree({ preservePath: true });
-          await loadWorkspaceGitStatus(feState.wsId, { refreshRemote: false, scope: 'all', silent: true });
+          if (feState.open && feState.wsId === opWsId && feState.scope === opScope) {
+            await loadWorkspaceFilesTree({ preservePath: true });
+            await loadWorkspaceGitStatus(opWsId, { refreshRemote: false, scope: 'all', silent: true });
+          }
         } catch (err) {
           toast(err.message, true);
         }
@@ -18483,6 +19231,7 @@ document.addEventListener('click', async e => {
   if (srcBtn) {
     feState.requestedSource = srcBtn.getAttribute('data-fe-source');
     feState.dirCache = {};
+    feState.contentSeq = (feState.contentSeq || 0) + 1;
     await loadWorkspaceFilesTree({ preservePath: true });
     return;
   }
@@ -18499,8 +19248,8 @@ document.addEventListener('click', async e => {
       renderWorkspaceFilesView();
     } else {
       feState.expanded.add(cp);
-      if (!feState.dirCache[cp]) {
-        await feLoadDirLevel(cp, { append: false, renderAfter: true });
+      if (!feState.dirCache[cp] || feState.dirCache[cp].error) {
+        await feLoadDirLevel(cp, { append: false, renderAfter: true }).catch(() => null);
       }
       renderWorkspaceFilesView();
     }
@@ -18615,6 +19364,7 @@ document.addEventListener('click', async e => {
   if (e.target.id === 'fe-inline-to-live') {
     feState.requestedSource = 'live';
     feState.dirCache = {};
+    feState.contentSeq = (feState.contentSeq || 0) + 1;
     await loadWorkspaceFilesTree({ preservePath: true });
     return;
   }
@@ -18624,8 +19374,32 @@ document.addEventListener('click', async e => {
   }
   if (e.target.id === 'fe-retry-dir-btn') {
     const dirKey = e.target.getAttribute('data-fe-retry-dir') || '';
+    const ctxWsId = feState.wsId;
+    const ctxScope = feState.scope;
+    const ctxTreeSeq = feState.treeSeq;
     delete feState.dirCache[dirKey];
-    await feLoadDirLevel(dirKey, { append: false, renderAfter: true }).catch(() => null);
+    try {
+      await feLoadDirLevel(dirKey, { append: false, renderAfter: true });
+    } catch (dirErr) {
+      if (
+        feState.open &&
+        feState.wsId === ctxWsId &&
+        feState.scope === ctxScope &&
+        feState.treeSeq === ctxTreeSeq &&
+        feIsVirtualQuickJumpDir(dirKey, ctxScope) &&
+        feIsNotFoundError(dirErr)
+      ) {
+        feState.dirCache[dirKey] = {
+          entries: [],
+          total: 0,
+          hasMore: false,
+          nextOffset: 0,
+          loading: false,
+          error: null,
+        };
+        renderWorkspaceFilesView();
+      }
+    }
     return;
   }
   if (e.target.id === 'fe-retry-content-btn') {
@@ -18996,6 +19770,8 @@ document.addEventListener('change', async e => {
     feState.htmlAllowScripts = Boolean(e.target.checked);
     renderWorkspaceFilesView();
   } else if (e.target.id === 'fe-editor-html-scripts-chk') {
+    clearTimeout(feState._editHtmlDebounceTimer);
+    feState._editHtmlDebounceTimer = null;
     feState.htmlAllowScripts = Boolean(e.target.checked);
     const frameNow = document.getElementById('fe-editor-html-live');
     if (frameNow && feState.editing) {
@@ -19069,10 +19845,14 @@ document.addEventListener('keydown', e => {
   }
   if (e.isComposing || e.keyCode === 229 || e.key !== 'Escape') return;
   const dismissLayers = [
-    // Descending z-index stack matching frontend/index.html
+    // Descending z-index stack (reverse DOM order within equal z-index) matching frontend/index.html
     { id: 'confirm-modal', fn: () => closeModal('confirm-modal') },
     { id: 'harvest-audit-modal', fn: () => closeModal('harvest-audit-modal') },
     { id: 'draft-att-preview-modal', fn: () => closeModal('draft-att-preview-modal') },
+    { id: 'draft-cleanup-modal', fn: () => closeModal('draft-cleanup-modal') },
+    { id: 'draft-followup-modal', fn: () => closeModal('draft-followup-modal') },
+    { id: 'draft-complete-modal', fn: () => closeModal('draft-complete-modal') },
+    { id: 'draft-reroute-modal', fn: () => closeModal('draft-reroute-modal') },
     {
       id: 'ws-file-preview-modal',
       fn: () => {
@@ -19085,46 +19865,46 @@ document.addEventListener('keydown', e => {
         closeModal('ws-file-preview-modal');
       },
     },
-    { id: 'draft-reroute-modal', fn: () => closeModal('draft-reroute-modal') },
-    { id: 'draft-cleanup-modal', fn: () => closeModal('draft-cleanup-modal') },
-    { id: 'draft-followup-modal', fn: () => closeModal('draft-followup-modal') },
-    { id: 'draft-complete-modal', fn: () => closeModal('draft-complete-modal') },
-    { id: 'fe-conflict-modal', fn: () => closeModal('fe-conflict-modal') },
-    { id: 'ws-resource-bind-modal', fn: () => closeModal('ws-resource-bind-modal') },
     { id: 'draft-dispatch-modal', fn: () => closeModal('draft-dispatch-modal') },
     { id: 'draft-merge-modal', fn: () => closeModal('draft-merge-modal') },
     { id: 'quick-capture-modal', fn: () => closeModal('quick-capture-modal') },
+    { id: 'ws-resource-bind-modal', fn: () => closeModal('ws-resource-bind-modal') },
     { id: 'resource-refs-drawer', fn: closeResourceRefsDrawer },
+    { id: 'fe-conflict-modal', fn: () => closeModal('fe-conflict-modal') },
     { isOpen: () => Boolean(state.openRowMenuWsId), fn: closeWsRowMenu },
-    { id: 'credential-rotate-modal', fn: () => closeModal('credential-rotate-modal') },
-    { id: 'credential-editor-modal', fn: () => closeModal('credential-editor-modal') },
-    { id: 'resource-editor-modal', fn: () => closeModal('resource-editor-modal') },
-    { id: 'fe-file-op-modal', fn: () => closeModal('fe-file-op-modal') },
-    { id: 'raw-log-modal', fn: () => closeModal('raw-log-modal') },
-    { id: 'md-preview-modal', fn: () => closeModal('md-preview-modal') },
-    { id: 'patch-workspace-modal', fn: () => closeModal('patch-workspace-modal') },
-    { id: 'states-modal', fn: () => closeModal('states-modal') },
-    { id: 'migrate-modal', fn: () => closeModal('migrate-modal') },
-    { id: 'admin-auth-modal', fn: () => closeModal('admin-auth-modal') },
-    { id: 'create-node-modal', fn: () => closeModal('create-node-modal') },
-    { id: 'create-workspace-modal', fn: () => closeModal('create-workspace-modal') },
     { id: 'draft-webhook-drawer', fn: () => closeModal('draft-webhook-drawer') },
     { id: 'draft-triage-settings-drawer', fn: () => closeModal('draft-triage-settings-drawer') },
     { id: 'draft-detail-drawer', fn: () => closeModal('draft-detail-drawer') },
+    { id: 'credential-rotate-modal', fn: () => closeModal('credential-rotate-modal') },
+    { id: 'credential-editor-modal', fn: () => closeModal('credential-editor-modal') },
+    { id: 'resource-editor-modal', fn: () => closeModal('resource-editor-modal') },
+    { id: 'raw-log-modal', fn: () => closeModal('raw-log-modal') },
+    { id: 'md-preview-modal', fn: () => closeModal('md-preview-modal') },
+    { id: 'fe-file-op-modal', fn: () => closeModal('fe-file-op-modal') },
+    { id: 'patch-workspace-modal', fn: () => closeModal('patch-workspace-modal') },
+    { id: 'states-modal', fn: () => closeModal('states-modal') },
+    { id: 'migrate-modal', fn: () => closeModal('migrate-modal') },
+    { id: 'create-node-modal', fn: () => closeModal('create-node-modal') },
+    { id: 'create-workspace-modal', fn: () => closeModal('create-workspace-modal') },
+    { id: 'admin-auth-modal', fn: () => closeModal('admin-auth-modal') },
     { id: 'update-jobs-drawer-backdrop', fn: closeUpdateDrawer },
     { id: 'host-drawer-backdrop', fn: closeHostDrawer },
     { id: 'context-drawer-backdrop', fn: closeContextDrawer },
     { id: 'ws-detail-backdrop', fn: closeWsDetail },
     {
-      id: 'wc-ws-manage-menu',
-      fn: () => setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false, { restoreFocus: true }),
-    },
-    {
-      id: 'wc-more-menu',
+      isOpen: () =>
+        Boolean(
+          state.liveConsole?.open &&
+            !document.getElementById('wc-more-menu')?.classList.contains('hidden')
+        ),
       fn: () => setConsoleMenuOpen('wc-more-menu', 'wc-more-btn', false, { restoreFocus: true }),
     },
     {
-      id: 'wc-new-session-box',
+      isOpen: () =>
+        Boolean(
+          state.liveConsole?.open &&
+            !document.getElementById('wc-new-session-box')?.classList.contains('hidden')
+        ),
       fn: () => {
         const box = document.getElementById('wc-new-session-box');
         const activeInside = Boolean(
@@ -19136,6 +19916,15 @@ document.addEventListener('keydown', e => {
           document.getElementById('wc-session-select')?.focus?.();
         }
       },
+    },
+    {
+      isOpen: () =>
+        Boolean(
+          state.liveConsole?.open &&
+            !state.liveConsole?.fullscreen &&
+            !document.getElementById('wc-ws-manage-menu')?.classList.contains('hidden')
+        ),
+      fn: () => setConsoleMenuOpen('wc-ws-manage-menu', 'wc-ws-manage-btn', false, { restoreFocus: true }),
     },
   ];
   for (const layer of dismissLayers) {
