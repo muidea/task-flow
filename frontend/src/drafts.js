@@ -15,6 +15,28 @@ function stripDraftPreviewMarkdown(raw) {
     .trim();
 }
 
+function isSyntheticL1DispatchHint(item) {
+  const s = String(item || '').trim();
+  return (
+    (s.startsWith('已绑定目标工作区') && s.endsWith('，可直接确认分派执行')) ||
+    (s.startsWith('核对推荐工作区「') && s.endsWith('后确认分派')) ||
+    s === '确认保留备忘或手动选择归属工作区' ||
+    s.startsWith('正式分派时同步交接附件至目标工作区 drafts/')
+  );
+}
+
+function getVisibleDraftActionEntries(d) {
+  const items = Array.isArray(d?.action_items) ? d.action_items : [];
+  const doneArr = Array.isArray(d?.action_items_done) ? d.action_items_done : [];
+  const entries = [];
+  for (let idx = 0; idx < items.length; idx += 1) {
+    const text = String(items[idx] || '').trim();
+    if (!text || isSyntheticL1DispatchHint(text)) continue;
+    entries.push({ text, idx, done: Boolean(doneArr[idx]) });
+  }
+  return entries;
+}
+
 const DOMAIN_META = {
   WORK: { label: '工作', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
   LIFE: { label: '生活', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
@@ -918,8 +940,9 @@ export function initDraftsModule(ctx) {
           ? wsList.find(w => w.workspace_id === d.matched_workspace_id)
           : null;
 
-        const totalItems = (d.action_items || []).length;
-        const doneItems = (d.action_items_done || []).filter(Boolean).length;
+        const visibleItems = getVisibleDraftActionEntries(d);
+        const totalItems = visibleItems.length;
+        const doneItems = visibleItems.filter(it => it.done).length;
         const checklistBadge =
           totalItems > 0
             ? `<span class="px-2 py-0.5 rounded-full border ${doneItems === totalItems ? 'border-emerald-200 bg-emerald-50 text-emerald-700' : 'border-slate-200 bg-slate-50 text-slate-600'} text-[10px] font-semibold">清单 ${doneItems}/${totalItems}</span>`
@@ -2125,26 +2148,25 @@ export function initDraftsModule(ctx) {
     const bodyEl = document.getElementById('draft-detail-body');
     if (!bodyEl) return;
 
-    const actionItems = d.action_items || [];
-    const actionDone = d.action_items_done || [];
-    const doneCnt = actionDone.filter(Boolean).length;
+    const visibleActions = getVisibleDraftActionEntries(d);
+    const doneCnt = visibleActions.filter(it => it.done).length;
 
     const checklistBlock = `
       <div class="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
         <div class="flex items-center justify-between gap-2">
           <span class="font-bold text-slate-800">行动项清单</span>
-          <span class="text-[11px] font-semibold ${actionItems.length && doneCnt === actionItems.length ? 'text-emerald-700' : 'text-slate-500'}">已完成 ${doneCnt}/${actionItems.length}</span>
+          <span class="text-[11px] font-semibold ${visibleActions.length && doneCnt === visibleActions.length ? 'text-emerald-700' : 'text-slate-500'}">已完成 ${doneCnt}/${visibleActions.length}</span>
         </div>
         ${
-          actionItems.length
-            ? `<div class="space-y-1.5">${actionItems
-                .map((it, idx) => {
-                  const checked = Boolean(actionDone[idx]);
+          visibleActions.length
+            ? `<div class="space-y-1.5">${visibleActions
+                .map(entry => {
+                  const checked = entry.done;
                   return `
                     <div class="flex items-center gap-2 p-1.5 rounded-lg bg-white border border-slate-200">
-                      <input type="checkbox" data-dd-check-item="${idx}" ${checked ? 'checked' : ''} ${!isChecklistEditable ? 'disabled' : ''} class="rounded border-slate-300 cursor-pointer" />
-                      <span class="flex-1 ${checked ? 'line-through text-slate-400' : 'text-slate-800'}">${esc(it)}</span>
-                      ${!isMetaReadOnly ? `<button type="button" data-dd-rm-item="${idx}" class="px-1.5 py-0.5 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50" title="删除此行动项">×</button>` : ''}
+                      <input type="checkbox" data-dd-check-item="${entry.idx}" ${checked ? 'checked' : ''} ${!isChecklistEditable ? 'disabled' : ''} class="rounded border-slate-300 cursor-pointer" />
+                      <span class="flex-1 ${checked ? 'line-through text-slate-400' : 'text-slate-800'}">${esc(entry.text)}</span>
+                      ${!isMetaReadOnly ? `<button type="button" data-dd-rm-item="${entry.idx}" class="px-1.5 py-0.5 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50" title="删除此行动项">×</button>` : ''}
                     </div>
                   `;
                 })
@@ -2504,7 +2526,9 @@ export function initDraftsModule(ctx) {
     try {
       const d = await api.getDraft(draftId);
       ds.followupDraft = d;
-      const unchecked = (d.action_items || []).filter((_, i) => !(d.action_items_done || [])[i]);
+      const unchecked = getVisibleDraftActionEntries(d)
+        .filter(it => !it.done)
+        .map(it => it.text);
       const nextRound = Number(d.followup_count || 0) + 1;
       const subEl = document.getElementById('df-subtitle');
       if (subEl) {

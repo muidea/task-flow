@@ -106,6 +106,11 @@ function createV25ConsoleHarness(apiOverrides = {}) {
       value: '',
       checked: false,
       disabled: false,
+      options: [],
+      selectedIndex: 0,
+      scrollTop: 0,
+      scrollHeight: 0,
+      clientHeight: 0,
       children: [],
       _ctxRows: [],
       _innerHTML: '',
@@ -263,7 +268,7 @@ function createV25ConsoleHarness(apiOverrides = {}) {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__appHooks = { state, api, draftsMod, openModal, closeModal, loadWorkspaceHarvestAudit, openHarvestAuditModal, splitAcpUserPrompt, summarizeInjectedContextTags, splitAcpAssistantHarvest, renderAcpTurnHarvestDetails, renderAcpTurnCard, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal, openPatchWorkspaceModal, populateContextManifestForm, readContextManifestForm };\n'
+      '\n;globalThis.__appHooks = { state, api, draftsMod, openModal, closeModal, loadWorkspaceHarvestAudit, openHarvestAuditModal, splitAcpUserPrompt, summarizeInjectedContextTags, splitAcpAssistantHarvest, renderAcpTurnHarvestDetails, renderAcpTurnCard, renderConsoleOutput, switchConsoleSession, openLiveConsole, ingestSessionUpdate, renderWorkspaceConsoleHarvestAuditPill, renderHarvestAuditModal, openPatchWorkspaceModal, populateContextManifestForm, readContextManifestForm };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -1164,4 +1169,308 @@ test('splitAcpAssistantHarvest and renderAcpTurnCard strip/collapse taskflow-har
   assert.ok(cardXss.includes('&lt;img'));
   assert.ok(cardXss.includes('&lt;svg'));
   assert.doesNotMatch(cardXss, /<(img|svg|script)\b/i);
+});
+
+test('ACP harvest hardening: multi-block, completed/unclosed states, whitespace/---/CRLF, TOOL_CALL boundary, cross-ws details isolation & drafts.js legacy filter', async () => {
+  const legacyDraft = {
+    draft_id: 'DRF-LEG-1',
+    title: '排查导出 JSON 问题',
+    source: 'WEB_QUICK',
+    domain: 'WORK',
+    kind: 'TODO',
+    priority: 'P1',
+    status: 'DISPATCHED',
+    created_at: '2026-12-12T00:00:00Z',
+    updated_at: '2026-12-12T00:00:00Z',
+    action_items: [
+      '已绑定目标工作区「taskflow 软件开发」，可直接确认分派执行',
+      '正式分派时同步交接附件至目标工作区 drafts/DRF-LEG-1/',
+      '核对真实可执行项',
+    ],
+    action_items_done: [false, false, true],
+    tags: [],
+    attachments: [],
+    raw_content: 'raw',
+  };
+  const syntheticOnlyDraft = {
+    ...legacyDraft,
+    draft_id: 'DRF-LEG-2',
+    action_items: [
+      '已绑定目标工作区「taskflow 软件开发」，可直接确认分派执行',
+      '正式分派时同步交接附件至目标工作区 drafts/DRF-LEG-2/',
+    ],
+    action_items_done: [false, false],
+  };
+
+  let fetchedDraft = legacyDraft;
+  const { app, domById, createEl, dispatchDocEvent } = createV25ConsoleHarness({
+    listDrafts: async () => ({
+      entries: [legacyDraft, syntheticOnlyDraft],
+      counts: { pending: 0, dispatched: 2, completed: 0, kept: 0, merged: 0, archived: 0, all: 2 },
+      total: 2,
+    }),
+    getDraftTriageSettings: async () => ({ mode: 'RULES_ONLY', auto_review_enabled: false }),
+    getDraft: async id => (id === 'DRF-LEG-2' ? syntheticOnlyDraft : fetchedDraft),
+    getAdminToken: () => '',
+    getWorkspaceDetail: async wsId => ({
+      workspace: { workspace_id: wsId, name: wsId, status: 'IDLE' },
+      items: [],
+      tasks: [],
+    }),
+    getWorkspaceRuntime: async () => ({ sessions: [], executions: [], raw_events: [] }),
+    getWorkspaceResources: async () => ({ bindings: [] }),
+    getWorkspaceSessionHistory: async () => ({ updates: [], last_seq: 0 }),
+    getNodes: async () => [],
+    listWorkspaceSubsessions: async () => [],
+    getWorkspaceSessionUpdates: async () => ({ updates: [], last_seq: 0 }),
+  });
+
+  // 1. P1-10: completed + unclosed vs streaming + closed without summary
+  const completedUnclosed = app.renderAcpTurnCard({
+    turnIndex: 1,
+    completed: true,
+    assistantText: '```taskflow-harvest\n{"scope":"TSK-1","summary":',
+  });
+  assert.ok(!completedUnclosed.includes('正在生成结构化收割摘要'));
+  assert.ok(completedUnclosed.includes('未闭合'));
+
+  const streamingClosedNoSum = app.renderAcpTurnCard({
+    turnIndex: 2,
+    completed: false,
+    assistantText: '```taskflow-harvest\n{"scope":"TSK-1"}\n```',
+  });
+  assert.ok(!streamingClosedNoSum.includes('本轮已完成'));
+  assert.ok(streamingClosedNoSum.includes('正在等待本轮结束'));
+
+  // 2. P1-11: Multiple harvest blocks preserve ALL blocks inside <details data-turn-harvest>
+  const multiMd = [
+    '正文结论。',
+    '```taskflow-harvest',
+    JSON.stringify({
+      scope: 'TSK-1',
+      goal_alignment: 'PARTIAL',
+      summary: 'Phase 1 summary',
+      open_items: ['gap1'],
+    }),
+    '```',
+    '',
+    '```taskflow-harvest',
+    JSON.stringify({
+      scope: 'TSK-1',
+      goal_alignment: 'PASS',
+      summary: 'Phase 2 summary',
+      open_items: [],
+    }),
+    '```',
+  ].join('\n');
+  const cardMulti = app.renderAcpTurnCard({ turnIndex: 3, completed: true, assistantText: multiMd });
+  assert.ok(cardMulti.includes('共 2 条'));
+  assert.ok(cardMulti.includes('Phase 1 summary'));
+  assert.ok(cardMulti.includes('Phase 2 summary'));
+  assert.ok(cardMulti.includes('gap1'));
+
+  // 3. P2-8: blank/array verification skipped cleanly & open_items object fallback picks non-empty description
+  const blankVerAndOpen = [
+    '```taskflow-harvest',
+    JSON.stringify({
+      scope: 'TSK-1',
+      goal_alignment: 'PASS',
+      summary: 'ok',
+      verification: ['', '   ', [], ['cmd', 'ok']],
+      open_items: [{ title: '', description: 'real gap' }, { gap: 'custom key gap' }],
+    }),
+    '```',
+  ].join('\n');
+  const parsedBlank = app.splitAcpAssistantHarvest(blankVerAndOpen, true).harvestBlocks[0].parsed;
+  assert.deepEqual(Array.from(parsedBlank.verification), ['["cmd","ok"]']);
+  assert.deepEqual(Array.from(parsedBlank.openItems), ['real gap', '{"gap":"custom key gap"}']);
+
+  // 4. P2-9 & P2-10: leading block trim, whitespace-only turn, dangling ---, CRLF collapse, tilde fence, streaming direct JSON, long goal_alignment, TOOL_CALL boundary
+  const leadAndRule = '---\r\n\r\n```taskflow-harvest\n{"scope":"TSK-1","goal_alignment":"PASS","summary":"Lead"}\n```\r\n\r\n正文\r\n\r\n---\r\n\r\n~~~markdown\n```taskflow-harvest\n{"scope":"TSK-9"}\n```\n~~~';
+  const splitLead = app.splitAcpAssistantHarvest(leadAndRule, true);
+  assert.equal(splitLead.harvestBlocks.length, 1);
+  assert.ok(splitLead.bodyText.startsWith('正文'));
+  assert.ok(splitLead.bodyText.includes('~~~markdown'));
+
+  const wsOnlyCard = app.renderAcpTurnCard({ turnIndex: 4, completed: false, assistantText: '   \n  ' });
+  assert.ok(wsOnlyCard.includes('正在等待智能体响应'));
+  assert.ok(!wsOnlyCard.includes('data-action="copy-text"'));
+
+  const danglingRuleBeforeHarvest = '---\n\n```taskflow-harvest\n{"scope":"TSK-1","goal_alignment":"PASS","summary":"Summary text"}\n```';
+  const cardDangling = app.renderAcpTurnCard({ turnIndex: 5, completed: true, assistantText: danglingRuleBeforeHarvest });
+  assert.ok(!cardDangling.split('acp-msg-prose')[1].includes('<p>---</p>'));
+  assert.ok(cardDangling.includes('Summary text'));
+
+  const caveatedAlign = '```taskflow-harvest\n{"scope":"TSK-1","goal_alignment":"PASS_WITH_GAPS very long text","summary":"x"}\n```';
+  assert.equal(app.splitAcpAssistantHarvest(caveatedAlign, true).harvestBlocks[0].parsed.goalAlignment, '');
+
+  const streamDirectJson = '输出：\n```json\n{\n  "scope": "TSK-1",\n  "goal_alignment": "PASS",\n  "summary": "streaming';
+  const cardStreamDirect = app.renderAcpTurnCard({ turnIndex: 6, completed: false, assistantText: streamDirectJson });
+  assert.ok(cardStreamDirect.includes('生成中…'));
+  assert.ok(!cardStreamDirect.split('acp-msg-prose')[1].split('</div>')[0].includes('"goal_alignment"'));
+
+  // TOOL_CALL boundary separates pre-tool text cleanly from post-tool ```taskflow-harvest
+  app.state.liveConsole = {
+    ...app.state.liveConsole,
+    open: true,
+    wsId: 'WS-TOOL',
+    channel: 'acp',
+    sessionKey: 'main',
+    sessionKeys: ['main'],
+    turnsBySession: {},
+    executions: [],
+    rawEvents: [],
+    _openThoughts: {},
+    _openSysCtx: {},
+    _openHarvest: {},
+    _expandedExecTurns: {},
+  };
+  app.ingestSessionUpdate({
+    seq: 1,
+    session_key: 'main',
+    turn_index: 1,
+    kind: 'AGENT_MESSAGE_CHUNK',
+    payload: { text: '已完成全部测试。' },
+  });
+  app.ingestSessionUpdate({
+    seq: 2,
+    session_key: 'main',
+    turn_index: 1,
+    kind: 'TOOL_CALL',
+    payload: { toolCallId: 'EX-1', title: 'Read', status: 'completed' },
+  });
+  app.ingestSessionUpdate({
+    seq: 3,
+    session_key: 'main',
+    turn_index: 1,
+    kind: 'AGENT_MESSAGE_CHUNK',
+    payload: { text: '```taskflow-harvest\n{"scope":"TSK-1","goal_alignment":"PASS","summary":"Done"}\n```' },
+  });
+  const toolSplit = app.splitAcpAssistantHarvest(app.state.liveConsole.turnsBySession.main.turns[1].assistantText, true);
+  assert.equal(toolSplit.bodyText, '已完成全部测试。');
+  assert.equal(toolSplit.harvestBlocks.length, 1);
+
+  // 5. P1-9: Cross-session and cross-workspace <details data-turn-harvest> state isolation
+  const mockCards = [];
+  const vpEl = createEl('div', 'wc-primary-viewport');
+  vpEl.scrollHeight = 0;
+  vpEl.scrollTop = 0;
+  vpEl.clientHeight = 0;
+  vpEl.firstElementChild = null;
+  vpEl.appendChild = node => {
+    mockCards.push(node);
+    vpEl.firstElementChild = mockCards[0] || null;
+    node.nextElementSibling = null;
+    if (mockCards.length > 1) mockCards[mockCards.length - 2].nextElementSibling = node;
+    return node;
+  };
+  vpEl.insertBefore = (node, ref) => {
+    const idx = mockCards.indexOf(ref);
+    if (idx === -1) return vpEl.appendChild(node);
+    mockCards.splice(idx, 0, node);
+    vpEl.firstElementChild = mockCards[0] || null;
+    return node;
+  };
+  Object.defineProperty(vpEl, 'innerHTML', {
+    get() { return this._innerHTML; },
+    set(v) {
+      this._innerHTML = String(v ?? '');
+      if (this._innerHTML === '') mockCards.length = 0;
+    },
+  });
+  const mockDetails = [
+    { getAttribute: k => (k === 'data-turn-harvest' ? '1' : null), open: true },
+  ];
+  const mockSysDetails = [
+    { getAttribute: k => (k === 'data-turn-sysctx' ? '1' : null), open: true },
+  ];
+  const mockThoughtDetails = [
+    { getAttribute: k => (k === 'data-turn-thought' ? '1' : null), open: true },
+  ];
+  vpEl.querySelector = sel => {
+    if (sel === ':scope > [data-queued-prompts-host="1"]') {
+      return mockCards.find(c => c.getAttribute('data-queued-prompts-host') === '1') || null;
+    }
+    return null;
+  };
+  vpEl.querySelectorAll = sel => {
+    if (mockCards.length === 0 && !vpEl._innerHTML) return [];
+    if (sel === 'details[data-turn-harvest]') return mockDetails;
+    if (sel === 'details[data-turn-sysctx]') return mockSysDetails;
+    if (sel === 'details[data-turn-thought]') return mockThoughtDetails;
+    if (sel === ':scope > [data-turn-card]') return mockCards.filter(c => c.getAttribute('data-turn-card'));
+    return [];
+  };
+  domById.set('wc-primary-viewport', vpEl);
+  vpEl.dataset.renderMode = 'acp';
+  vpEl.dataset.wsId = 'WS-1';
+  vpEl.dataset.sessionKey = 'main';
+  vpEl.dataset.emptyState = '0';
+  vpEl._innerHTML = '<details data-turn-harvest="1" open></details>';
+
+  app.state.allWorkspaces = [
+    { workspace_id: 'WS-1', name: 'WS 1', status: 'IDLE' },
+    { workspace_id: 'WS-2', name: 'WS 2', status: 'IDLE' },
+  ];
+  app.state.liveConsole = {
+    ...app.state.liveConsole,
+    open: true,
+    wsId: 'WS-1',
+    channel: 'acp',
+    sessionKey: 'main',
+    sessionKeys: ['main', 'draft-2'],
+    turnsBySession: {
+      main: { turns: { 1: { turnIndex: 1, completed: true, assistantText: 'a' } }, turnOrder: [1], seenSeqs: new Set(), seenContentKeys: new Set(), events: [] },
+      'draft-2': { turns: { 1: { turnIndex: 1, completed: true, assistantText: 'b' } }, turnOrder: [1], seenSeqs: new Set(), seenContentKeys: new Set(), events: [] },
+    },
+    _openThoughts: { 1: true },
+    _openSysCtx: { 1: true },
+    _openHarvest: { 1: true },
+  };
+  await app.switchConsoleSession('draft-2');
+  assert.equal(app.state.liveConsole._openHarvest[1], undefined, 'session switch must not re-scrape previous session DOM open state');
+  assert.equal(app.state.liveConsole._openSysCtx[1], undefined);
+  assert.equal(app.state.liveConsole._openThoughts[1], undefined);
+
+  // Restore expanded DOM state on WS-1 then switch workspace to WS-2
+  vpEl.dataset.renderMode = 'acp';
+  vpEl.dataset.wsId = 'WS-1';
+  vpEl.dataset.sessionKey = 'main';
+  vpEl.dataset.emptyState = '0';
+  vpEl._innerHTML = '<details data-turn-harvest="1" open></details>';
+  await app.openLiveConsole('WS-2', { channel: 'acp', updateHash: false });
+  assert.equal(app.state.liveConsole._openHarvest[1], undefined, 'workspace switch must not leak previous workspace DOM open state');
+  assert.equal(app.state.liveConsole._openSysCtx[1], undefined);
+  assert.equal(app.state.liveConsole._openThoughts[1], undefined);
+
+  // 6. P1-8: drafts.js filters legacy synthetic L1 hints in inbox badge, detail checklist (preserving original idx), and followup modal
+  app.draftsMod.openDispatchedForWorkspace('WS-1', { skipLoad: true });
+  await app.draftsMod.loadDraftsView();
+  const draftsListHtml = domById.get('draft-list').innerHTML;
+  assert.ok(draftsListHtml.includes('清单 1/1'), `expected real item count 1/1, got: ${draftsListHtml}`);
+  assert.ok(!draftsListHtml.includes('清单 1/3') && !draftsListHtml.includes('清单 0/2'));
+
+  // Trigger open-detail on DRF-LEG-1 and verify original idx=2 is preserved on checkbox & delete attr
+  const openDetailBtn = createEl('button', '');
+  openDetailBtn.dataset.draftAct = 'open-detail';
+  openDetailBtn.dataset.draftId = 'DRF-LEG-1';
+  openDetailBtn.closest = sel => (sel === '[data-draft-act]' ? openDetailBtn : null);
+  await dispatchDocEvent({ type: 'click', target: openDetailBtn, preventDefault() {} });
+  await new Promise(r => setImmediate(r));
+  const detailHtml = domById.get('draft-detail-body').innerHTML;
+  assert.ok(detailHtml.includes('已完成 1/1'));
+  assert.ok(detailHtml.includes('核对真实可执行项'));
+  assert.ok(detailHtml.includes('data-dd-check-item="2"'));
+  assert.ok(!detailHtml.includes('已绑定目标工作区「taskflow 软件开发」，可直接确认分派执行'));
+
+  // Trigger open-followup on DRF-LEG-2 (only synthetic L1 hints) -> instruction marked 必填 & no unchecked box
+  const openFollowBtn = createEl('button', '');
+  openFollowBtn.dataset.draftAct = 'open-followup';
+  openFollowBtn.dataset.draftId = 'DRF-LEG-2';
+  openFollowBtn.closest = sel => (sel === '[data-draft-act]' ? openFollowBtn : null);
+  await dispatchDocEvent({ type: 'click', target: openFollowBtn, preventDefault() {} });
+  await new Promise(r => setImmediate(r));
+  const followHtml = domById.get('draft-followup-body').innerHTML;
+  assert.ok(!followHtml.includes('自动带入'));
+  assert.ok(followHtml.includes('（必填）'));
 });

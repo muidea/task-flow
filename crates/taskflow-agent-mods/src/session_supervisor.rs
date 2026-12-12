@@ -2928,7 +2928,8 @@ async fn spawn_item_into_runtime(
                     }
                     g.context_revision += 1;
                     let rev = g.context_revision;
-                    let facts_snapshot = g.shared_facts_pending.clone();
+                    let mut facts_snapshot = g.shared_facts_pending.clone();
+                g.ring.lock().unwrap().redactor().redact_json_value(&mut facts_snapshot);
                     let retention = g.retention_policy.clone();
                     let goal = g.common_goal.clone();
                     let repo_url = g.git_repo_url.clone();
@@ -6354,17 +6355,30 @@ fn compose_budgeted_goal_anchor(inp: &GoalAnchorInput<'_>) -> String {
     };
 
     let header = "[TaskFlow Goal & Contract Anchor]";
-    let footer = "[Harvest Contract] End with a ```taskflow-harvest fenced JSON object (scope, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, summary, deliverables{workspace_docs,data_repo_commit,release_tag}, verification[], open_items[] — open_items ONLY for unclosed execution gaps, not human approval).";
+    let footer = "[Harvest Contract] End with ```taskflow-harvest JSON (scope, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, summary, deliverables, verification[], open_items[] — gaps only, not user approval).";
 
     // Fixed non-trimmable budget: header + T0 + footer + newlines.
     let fixed_len =
         header.chars().count() + 1 + t0_line.chars().count() + 1 + footer.chars().count();
     let mut avail = TOTAL_BUDGET.saturating_sub(fixed_len);
 
-    // Priority order when fitting remaining slots: T1 first (weight 80), then T2 (weight 50).
+    // Priority order when fitting remaining slots: T1 first (weight 80), then T2 (weight 50),
+    // reserving a minimum floor for T2 memory when present so saturated T0+T1 never evicts T2.
+    const MIN_T2_RESERVED: usize = 160;
+    let t2_reserve = if !t2_line.is_empty() {
+        MIN_T2_RESERVED.min(t2_line.chars().count() + 1)
+    } else {
+        0
+    };
     let mut lines = vec![header.to_string(), t0_line];
     if avail > 20 && !t1_line.is_empty() {
-        let t1_budget = avail.saturating_sub(1);
+        let t1_budget = avail.saturating_sub(
+            1 + if avail > t2_reserve + 80 {
+                t2_reserve
+            } else {
+                0
+            },
+        );
         let fitted_t1 = clip_chars_budget(&t1_line, t1_budget);
         avail = avail.saturating_sub(fitted_t1.chars().count() + 1);
         lines.push(fitted_t1);
@@ -7066,40 +7080,85 @@ impl AssistantTextRing {
     }
 }
 
-fn parse_fence_open(line_no_cr: &str) -> Option<(usize, String)> {
+fn parse_fence_open(line_no_cr: &str) -> Option<(u8, usize, String)> {
     let bytes = line_no_cr.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() && i < 3 && (bytes[i] == b' ' || bytes[i] == b'\t') {
+    while i < bytes.len() && i < 3 && bytes[i] == b' ' {
         i += 1;
     }
-    let mut tick_count = 0usize;
-    while i + tick_count < bytes.len() && bytes[i + tick_count] == b'`' {
-        tick_count += 1;
-    }
-    if tick_count < 3 {
+    let fence_char = *bytes.get(i)?;
+    if fence_char != b'`' && fence_char != b'~' {
         return None;
     }
-    let info = line_no_cr[i + tick_count..].trim();
-    if info.contains('`') {
+    let mut fence_len = 0usize;
+    while i + fence_len < bytes.len() && bytes[i + fence_len] == fence_char {
+        fence_len += 1;
+    }
+    if fence_len < 3 {
         return None;
     }
-    Some((tick_count, info.to_ascii_lowercase()))
+    let info = line_no_cr[i + fence_len..].trim();
+    if fence_char == b'`' && info.contains('`') {
+        return None;
+    }
+    let lang = info
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    Some((fence_char, fence_len, lang))
 }
 
-fn is_fence_close(line_no_cr: &str, open_len: usize) -> bool {
+fn is_fence_close(line_no_cr: &str, fence_char: u8, open_len: usize) -> bool {
     let bytes = line_no_cr.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() && i < 3 && (bytes[i] == b' ' || bytes[i] == b'\t') {
+    while i < bytes.len() && i < 3 && bytes[i] == b' ' {
         i += 1;
     }
-    let mut tick_count = 0usize;
-    while i + tick_count < bytes.len() && bytes[i + tick_count] == b'`' {
-        tick_count += 1;
+    let mut close_len = 0usize;
+    while i + close_len < bytes.len() && bytes[i + close_len] == fence_char {
+        close_len += 1;
     }
-    if tick_count < open_len {
+    if close_len < open_len {
         return false;
     }
-    line_no_cr[i + tick_count..].trim().is_empty()
+    line_no_cr[i + close_len..].trim().is_empty()
+}
+
+fn is_harvest_fence_lang(lang: &str) -> bool {
+    matches!(lang, "taskflow-harvest" | "taskflow_harvest")
+}
+
+fn has_taskflow_scope_token(val: &Value) -> bool {
+    match val {
+        Value::String(s) => s
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+            .any(|tok| {
+                let low = tok.to_ascii_lowercase();
+                low == "main"
+                    || low.starts_with("tsk-")
+                    || low.starts_with("itm-")
+                    || low.starts_with("drf-")
+                    || low.starts_with("sub-")
+                    || low.starts_with("draft-")
+            }),
+        Value::Object(obj) => obj.values().any(has_taskflow_scope_token),
+        Value::Array(arr) => arr.iter().any(has_taskflow_scope_token),
+        _ => false,
+    }
+}
+
+fn goal_alignment_val_matches_harvest_shape(val: &Value) -> bool {
+    let s_opt = match val {
+        Value::String(s) => Some(s.as_str()),
+        Value::Object(obj) => obj
+            .get("status")
+            .or_else(|| obj.get("level"))
+            .or_else(|| obj.get("result"))
+            .and_then(Value::as_str),
+        _ => None,
+    };
+    s_opt.is_some_and(|s| normalize_goal_alignment_str(s).is_some() || s.contains('|'))
 }
 
 fn looks_like_harvest_json_body(body: &str) -> bool {
@@ -7129,14 +7188,31 @@ fn looks_like_harvest_json_body(body: &str) -> bool {
             .count()
             >= 2;
     }
-    if map.len() > 10 || !map.contains_key("goal_alignment") || !map.contains_key("summary") {
+    if map.len() > 10 {
         return false;
     }
-    ["scope", "deliverables", "verification", "open_items"]
+    let has_valid_summary = map
+        .get("summary")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_valid_alignment = map
+        .get("goal_alignment")
+        .is_some_and(goal_alignment_val_matches_harvest_shape);
+    if !has_valid_summary || !has_valid_alignment {
+        return false;
+    }
+    let valid_opt_count = ["scope", "deliverables", "verification", "open_items"]
         .iter()
-        .filter(|k| map.contains_key(**k))
-        .count()
-        >= 2
+        .filter(|k| match map.get(**k) {
+            None => false,
+            Some(v) if **k == "scope" => !v.is_null(),
+            Some(v) => !v.is_boolean() && !v.is_number(),
+        })
+        .count();
+    if valid_opt_count >= 2 {
+        return true;
+    }
+    map.get("scope").is_some_and(has_taskflow_scope_token)
 }
 
 fn find_fenced_harvest_span(
@@ -7155,7 +7231,7 @@ fn find_fenced_harvest_span(
             .strip_suffix('\r')
             .unwrap_or(&text[pos..line_end]);
 
-        if let Some((fence_len, lang)) = parse_fence_open(line_no_cr) {
+        if let Some((fence_char, fence_len, lang)) = parse_fence_open(line_no_cr) {
             let open_pos = pos;
             let body_start = next_pos;
             let mut inner_pos = body_start;
@@ -7172,7 +7248,7 @@ fn find_fenced_harvest_span(
                     .strip_suffix('\r')
                     .unwrap_or(&text[inner_pos..inner_line_end]);
 
-                if is_fence_close(inner_no_cr, fence_len) {
+                if is_fence_close(inner_no_cr, fence_char, fence_len) {
                     let body_end = if inner_pos > body_start
                         && text.as_bytes().get(inner_pos - 1) == Some(&b'\n')
                     {
@@ -7187,7 +7263,7 @@ fn find_fenced_harvest_span(
                     } else {
                         inner_pos.max(body_start)
                     };
-                    closed = Some((body_end, inner_line_end));
+                    closed = Some((body_end, inner_next_pos));
                     break;
                 }
 
@@ -7198,21 +7274,29 @@ fn find_fenced_harvest_span(
             }
 
             if let Some((body_end, close_end)) = closed {
-                let is_harvest_lang = lang == "taskflow-harvest";
-                let is_json_harvest = (lang.is_empty() || lang == "json" || lang == "jsonc")
+                let is_harvest_lang = is_harvest_fence_lang(&lang);
+                let is_json_harvest = (lang.is_empty() || lang == "json")
                     && looks_like_harvest_json_body(&text[body_start..body_end]);
                 if is_harvest_lang || is_json_harvest {
                     return Some((open_pos, body_start, body_end, close_end));
                 }
-                if close_end < text.len() && text.as_bytes().get(close_end) == Some(&b'\n') {
-                    pos = close_end + 1;
-                } else {
-                    pos = close_end;
+                if close_end <= pos {
+                    break;
                 }
+                pos = close_end;
                 continue;
             } else {
-                if allow_unclosed && lang == "taskflow-harvest" {
-                    return Some((open_pos, body_start, text.len(), text.len()));
+                if allow_unclosed {
+                    let trimmed = text[body_start..].trim_start();
+                    let is_unclosed_json_harvest = (lang.is_empty() || lang == "json")
+                        && trimmed.starts_with('{')
+                        && (trimmed.contains("\"taskflow-harvest\"")
+                            || trimmed.contains("\"taskflow_harvest\"")
+                            || (trimmed.contains("\"goal_alignment\"")
+                                && trimmed.contains("\"summary\"")));
+                    if is_harvest_fence_lang(&lang) || is_unclosed_json_harvest {
+                        return Some((open_pos, body_start, text.len(), text.len()));
+                    }
                 }
                 return None;
             }
@@ -7233,6 +7317,9 @@ fn find_last_fenced_harvest_block(text: &str) -> Option<&str> {
         find_fenced_harvest_span(text, search_from, false)
     {
         best = Some(text[body_start..body_end].trim());
+        if next_pos <= search_from {
+            break;
+        }
         search_from = next_pos;
     }
     best
@@ -7243,6 +7330,9 @@ fn strip_fenced_harvest_blocks(text: &str) -> String {
     let mut cursor = 0usize;
     while let Some((open_pos, _, _, close_end)) = find_fenced_harvest_span(text, cursor, true) {
         out.push_str(&text[cursor..open_pos]);
+        if close_end <= cursor {
+            break;
+        }
         cursor = close_end;
     }
     if cursor == 0 {
@@ -7252,12 +7342,38 @@ fn strip_fenced_harvest_blocks(text: &str) -> String {
     out
 }
 
+fn raw_goal_alignment_contains_pipe(raw: &str) -> bool {
+    let Ok(Value::Object(root_map)) = serde_json::from_str::<Value>(raw.trim()) else {
+        return false;
+    };
+    let map = if root_map.len() == 1
+        && let Some(Value::Object(inner)) = root_map
+            .get("taskflow-harvest")
+            .or_else(|| root_map.get("taskflow_harvest"))
+    {
+        inner
+    } else {
+        &root_map
+    };
+    match map.get("goal_alignment") {
+        Some(Value::String(s)) => s.contains('|'),
+        Some(Value::Object(obj)) => obj
+            .get("status")
+            .or_else(|| obj.get("level"))
+            .or_else(|| obj.get("result"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains('|')),
+        _ => false,
+    }
+}
+
 fn contains_harvest_template_placeholder(raw: &str, rec: &TurnHarvestRecord) -> bool {
-    const PLACEHOLDERS: [&str; 6] = [
-        "TSK-xxxxxxxx",
-        "DRF-xxxxxxxx",
-        "ITM-xxxxxxxx",
-        "PASS | INTENTIONAL_CHANGE",
+    const PLACEHOLDERS: [&str; 7] = [
+        "tsk-xxxxxxxx",
+        "drf-xxxxxxxx",
+        "itm-xxxxxxxx",
+        "pass | intentional_change",
+        "pass|intentional_change",
         "artifacts/xxx.md",
         "<summary>",
     ];
@@ -7266,8 +7382,13 @@ fn contains_harvest_template_placeholder(raw: &str, rec: &TurnHarvestRecord) -> 
     {
         return true;
     }
+    if raw_goal_alignment_contains_pipe(raw) {
+        return true;
+    }
+    let raw_lower = raw.to_ascii_lowercase();
+    let summary_lower = summary_trim.to_ascii_lowercase();
     for ph in PLACEHOLDERS {
-        if raw.contains(ph) || summary_trim.contains(ph) {
+        if raw_lower.contains(ph) || summary_lower.contains(ph) {
             return true;
         }
     }
@@ -7433,7 +7554,55 @@ fn clean_final_segment_summary(
     clip_tail_chars(&chosen, 1200)
 }
 
+fn has_negation_word(tokens: &[&str]) -> bool {
+    tokens
+        .iter()
+        .any(|t| matches!(*t, "FALSE" | "NO" | "NOT" | "NONE"))
+}
+
+fn has_caveat_or_negative_word(tokens: &[&str]) -> bool {
+    tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "FALSE"
+                | "NO"
+                | "NOT"
+                | "NONE"
+                | "FAIL"
+                | "FAILED"
+                | "DRIFT"
+                | "MISALIGNED"
+                | "UNALIGNED"
+                | "PARTIAL"
+                | "PARTIALLY"
+                | "BLOCKED"
+                | "EXCEPT"
+                | "EXCEPTION"
+                | "EXCEPTIONS"
+                | "GAP"
+                | "GAPS"
+                | "CAVEAT"
+                | "CAVEATS"
+                | "WARN"
+                | "WARNING"
+                | "INCOMPLETE"
+                | "DEVIATION"
+                | "DEVIATED"
+                | "PENDING"
+                | "UNVERIFIED"
+                | "CONDITIONAL"
+                | "INTENTIONAL"
+                | "VIOLATION"
+                | "VIOLATED"
+                | "BROKEN"
+        )
+    })
+}
+
 fn normalize_goal_alignment_str(raw: &str) -> Option<String> {
+    if raw.contains('|') {
+        return None;
+    }
     let upper = raw.trim().to_ascii_uppercase();
     if upper.is_empty() {
         return None;
@@ -7444,25 +7613,49 @@ fn normalize_goal_alignment_str(raw: &str) -> Option<String> {
     ) {
         return Some(upper);
     }
-    if upper.starts_with("INTENTIONAL_CHANGE") || upper.starts_with("INTENTIONAL CHANGE") {
-        return Some("INTENTIONAL_CHANGE".to_string());
+    let words: Vec<&str> = upper
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if words.is_empty() {
+        return None;
     }
-    if upper.starts_with("PARTIAL") {
-        return Some("PARTIAL".to_string());
+    if words.len() >= 2 && words[0] == "INTENTIONAL" && words[1] == "CHANGE" {
+        return if has_negation_word(&words) {
+            None
+        } else {
+            Some("INTENTIONAL_CHANGE".to_string())
+        };
     }
-    if upper.starts_with("BLOCKED") {
-        return Some("BLOCKED".to_string());
+    if words[0] == "BLOCKED" {
+        return if has_negation_word(&words) {
+            None
+        } else {
+            Some("BLOCKED".to_string())
+        };
     }
-    if (upper.starts_with("PASS") || upper.starts_with("ALIGNED"))
-        && !upper.contains("PARTIAL")
-        && !upper.contains("BLOCKED")
-        && !upper.contains("DRIFT")
-        && !upper.contains("MISALIGNED")
-        && !upper.contains("NOT ALIGNED")
-        && !upper.contains("UNALIGNED")
-        && !upper.contains("FAIL")
-    {
-        return Some("PASS".to_string());
+    if matches!(words[0], "PARTIAL" | "PARTIALLY") {
+        if has_negation_word(&words) {
+            return None;
+        }
+        return if words.contains(&"BLOCKED") {
+            Some("BLOCKED".to_string())
+        } else {
+            Some("PARTIAL".to_string())
+        };
+    }
+    let is_positive_lead = matches!(words[0], "PASS" | "PASSED" | "ALIGNED")
+        || (words.len() >= 2 && words[0] == "FULLY" && words[1] == "ALIGNED");
+    if is_positive_lead {
+        if words.contains(&"BLOCKED") {
+            return Some("BLOCKED".to_string());
+        }
+        if words.iter().any(|w| matches!(*w, "PARTIAL" | "PARTIALLY")) {
+            return Some("PARTIAL".to_string());
+        }
+        if !has_caveat_or_negative_word(&words) {
+            return Some("PASS".to_string());
+        }
     }
     None
 }
@@ -7482,6 +7675,29 @@ fn format_json_value_compact(val: &Value) -> String {
     }
 }
 
+fn collect_non_placeholder_scope_scalars(val: &Value, parts: &mut Vec<String>) {
+    match val {
+        Value::String(s) => {
+            let clean = s.trim();
+            if !is_empty_open_item_placeholder(clean) && !parts.iter().any(|p| p == clean) {
+                parts.push(clean.to_string());
+            }
+        }
+        Value::Number(n) => {
+            let clean = n.to_string();
+            if !parts.iter().any(|p| p == &clean) {
+                parts.push(clean);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_non_placeholder_scope_scalars(item, parts);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn parse_tolerant_turn_harvest(raw: &str) -> Option<TurnHarvestRecord> {
     let Ok(Value::Object(root_map)) = serde_json::from_str::<Value>(raw.trim()) else {
         return None;
@@ -7496,7 +7712,21 @@ fn parse_tolerant_turn_harvest(raw: &str) -> Option<TurnHarvestRecord> {
         &root_map
     };
 
+    const PRIORITY_SCOPE_KEYS: [&str; 11] = [
+        "draft_id",
+        "draft",
+        "item_id",
+        "item",
+        "task_id",
+        "task",
+        "session_key",
+        "session",
+        "workspace_id",
+        "scope",
+        "id",
+    ];
     let scope = match map.get("scope") {
+        None | Some(Value::Null) => None,
         Some(Value::String(s)) => {
             let trimmed = s.trim();
             if trimmed.is_empty() {
@@ -7507,29 +7737,41 @@ fn parse_tolerant_turn_harvest(raw: &str) -> Option<TurnHarvestRecord> {
         }
         Some(Value::Object(obj)) => {
             let mut parts = Vec::new();
-            for key in [
-                "draft_id",
-                "item_id",
-                "task_id",
-                "session_key",
-                "workspace_id",
-                "scope",
-                "id",
-            ] {
-                if let Some(Value::String(v)) = obj.get(key) {
-                    let clean = v.trim();
-                    if !clean.is_empty() {
-                        parts.push(clean.to_string());
-                    }
+            for key in PRIORITY_SCOPE_KEYS {
+                if let Some(val) = obj.get(key) {
+                    collect_non_placeholder_scope_scalars(val, &mut parts);
+                }
+            }
+            for (k, v) in obj {
+                if !PRIORITY_SCOPE_KEYS.contains(&k.as_str()) {
+                    collect_non_placeholder_scope_scalars(v, &mut parts);
                 }
             }
             if parts.is_empty() {
-                None
+                Some("__INVALID_SCOPE__".to_string())
             } else {
                 Some(parts.join(" "))
             }
         }
-        _ => None,
+        Some(Value::Array(arr)) => {
+            let mut parts = Vec::new();
+            for v in arr {
+                collect_non_placeholder_scope_scalars(v, &mut parts);
+            }
+            if parts.is_empty() {
+                Some("__INVALID_SCOPE__".to_string())
+            } else {
+                Some(parts.join(" "))
+            }
+        }
+        Some(other) => {
+            let compact = format_json_value_compact(other);
+            if compact.is_empty() {
+                Some("__INVALID_SCOPE__".to_string())
+            } else {
+                Some(compact)
+            }
+        }
     };
 
     let goal_alignment = match map.get("goal_alignment") {
@@ -7688,18 +7930,37 @@ fn parse_tolerant_turn_harvest(raw: &str) -> Option<TurnHarvestRecord> {
             for item in arr {
                 let s_opt = match item {
                     Value::String(s) => Some(s.trim().to_string()),
-                    Value::Object(obj) => obj
-                        .get("title")
-                        .or_else(|| obj.get("summary"))
-                        .or_else(|| obj.get("description"))
-                        .or_else(|| obj.get("text"))
-                        .or_else(|| obj.get("item"))
-                        .and_then(Value::as_str)
-                        .map(|s| s.trim().to_string()),
-                    _ => None,
+                    Value::Object(obj) => ["title", "summary", "description", "text", "item"]
+                        .iter()
+                        .filter_map(|k| obj.get(*k).and_then(Value::as_str))
+                        .map(str::trim)
+                        .find(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| Some(format_json_value_compact(item))),
+                    _ => {
+                        let compact = format_json_value_compact(item);
+                        if compact.is_empty() {
+                            None
+                        } else {
+                            Some(compact)
+                        }
+                    }
                 };
                 if let Some(clean) = s_opt.filter(|s| !is_empty_open_item_placeholder(s)) {
                     open_items.push(clean);
+                }
+            }
+        }
+        Some(Value::Object(obj)) => {
+            for (k, v) in obj {
+                let val_str = format_json_value_compact(v);
+                if !is_empty_open_item_placeholder(&val_str) {
+                    let key_clean = k.trim();
+                    if key_clean.is_empty() {
+                        open_items.push(val_str);
+                    } else {
+                        open_items.push(format!("{key_clean}: {val_str}"));
+                    }
                 }
             }
         }
@@ -7720,6 +7981,70 @@ fn parse_tolerant_turn_harvest(raw: &str) -> Option<TurnHarvestRecord> {
     })
 }
 
+fn redact_turn_harvest(rec: &mut TurnHarvestRecord, redactor: &SecretRedactor) {
+    rec.scope = rec.scope.as_deref().map(|s| redactor.redact_str(s));
+    rec.summary = redactor.redact_str(&rec.summary);
+    for doc in &mut rec.deliverables.workspace_docs {
+        *doc = redactor.redact_str(doc);
+    }
+    rec.deliverables.data_repo_commit = rec
+        .deliverables
+        .data_repo_commit
+        .as_deref()
+        .map(|s| redactor.redact_str(s));
+    rec.deliverables.release_tag = rec
+        .deliverables
+        .release_tag
+        .as_deref()
+        .map(|s| redactor.redact_str(s));
+    for v in &mut rec.verification {
+        *v = redactor.redact_str(v);
+    }
+    for o in &mut rec.open_items {
+        *o = redactor.redact_str(o);
+    }
+}
+
+fn try_extract_structured_harvest_block(
+    raw_block: &str,
+    redactor: &SecretRedactor,
+    task_id: &str,
+    item_id: &str,
+    allowed_draft_ids: &[String],
+    session_key: &str,
+) -> Option<TurnHarvestRecord> {
+    const MAX_HARVEST_BLOCK_BYTES: usize = 8192;
+    if raw_block.len() > MAX_HARVEST_BLOCK_BYTES {
+        return None;
+    }
+    let mut parsed = parse_tolerant_turn_harvest(raw_block)?;
+    // Redact AFTER JSON unescaping so escaped secrets (e.g. `\"`, `\\`, `\u00xx`) never leak
+    // plaintext into TurnHarvestRecord, while raw `\`-ending secrets never break JSON parsing.
+    redact_turn_harvest(&mut parsed, redactor);
+    if contains_harvest_template_placeholder(raw_block, &parsed)
+        || !harvest_scope_is_compatible(
+            parsed.scope.as_deref(),
+            task_id,
+            item_id,
+            allowed_draft_ids,
+            session_key,
+        )
+    {
+        return None;
+    }
+    parsed.summary = clip_chars_budget(parsed.summary.trim(), 1200);
+    parsed.scope = parsed.scope.map(|s| clip_chars_budget(&s, 120));
+    parsed.goal_alignment = parsed
+        .goal_alignment
+        .as_deref()
+        .and_then(normalize_goal_alignment_str);
+    parsed.deliverables.workspace_docs.truncate(12);
+    parsed.verification.truncate(12);
+    parsed.open_items.truncate(12);
+    parsed.source_kind = "STRUCTURED_BLOCK".to_string();
+    Some(parsed)
+}
+
 fn extract_turn_harvest(
     segments: &[String],
     full_fallback_text: &str,
@@ -7729,38 +8054,40 @@ fn extract_turn_harvest(
     allowed_draft_ids: &[String],
     session_key: &str,
 ) -> TurnHarvestRecord {
-    const MAX_HARVEST_BLOCK_BYTES: usize = 8192;
-    let joined_redacted = if segments.is_empty() {
-        redactor.redact_str(full_fallback_text)
-    } else {
-        redactor.redact_str(&segments.join("\n\n"))
-    };
-
-    if let Some(raw_block) = find_last_fenced_harvest_block(&joined_redacted) {
-        let redacted_block = redactor.redact_str(raw_block);
-        if redacted_block.len() <= MAX_HARVEST_BLOCK_BYTES
-            && let Some(mut parsed) = parse_tolerant_turn_harvest(&redacted_block)
-            && !contains_harvest_template_placeholder(&redacted_block, &parsed)
-            && harvest_scope_is_compatible(
-                parsed.scope.as_deref(),
+    // Scan each segment in reverse order independently first so an unclosed earlier fence cannot
+    // swallow a valid harvest block emitted in the final segment.
+    for seg in segments.iter().rev() {
+        if let Some(raw_block) = find_last_fenced_harvest_block(seg)
+            && let Some(parsed) = try_extract_structured_harvest_block(
+                raw_block,
+                redactor,
                 task_id,
                 item_id,
                 allowed_draft_ids,
                 session_key,
             )
         {
-            parsed.summary = clip_chars_budget(parsed.summary.trim(), 1200);
-            parsed.scope = parsed.scope.map(|s| clip_chars_budget(&s, 120));
-            parsed.goal_alignment = parsed
-                .goal_alignment
-                .as_deref()
-                .and_then(normalize_goal_alignment_str);
-            parsed.deliverables.workspace_docs.truncate(12);
-            parsed.verification.truncate(12);
-            parsed.open_items.truncate(12);
-            parsed.source_kind = "STRUCTURED_BLOCK".to_string();
             return parsed;
         }
+    }
+
+    let fallback_joined = if segments.is_empty() {
+        None
+    } else {
+        Some(segments.join("\n\n"))
+    };
+    let joined_ref = fallback_joined.as_deref().unwrap_or(full_fallback_text);
+    if let Some(raw_block) = find_last_fenced_harvest_block(joined_ref)
+        && let Some(parsed) = try_extract_structured_harvest_block(
+            raw_block,
+            redactor,
+            task_id,
+            item_id,
+            allowed_draft_ids,
+            session_key,
+        )
+    {
+        return parsed;
     }
 
     let summary = clean_final_segment_summary(segments, full_fallback_text, redactor);
@@ -7789,6 +8116,7 @@ fn is_real_harvest_token(raw: &str) -> bool {
             | "null"
             | "nil"
             | "-"
+            | "[]"
             | "无"
             | "暂无"
             | "无改动"
@@ -9612,6 +9940,7 @@ async fn launch_acp_turn(
                                     &harvest,
                                     &now_str,
                                 );
+                                redactor.redact_json_value(&mut g.shared_facts_pending);
                             }
                             let mut outcome = json!({
                                 "driver": "ACP_AGENT",
@@ -9996,7 +10325,12 @@ async fn commit_acp_turn_outcome(
                 }
                 g.context_revision += 1;
                 let rev = g.context_revision;
-                let facts_snapshot = g.shared_facts_pending.clone();
+                let mut facts_snapshot = g.shared_facts_pending.clone();
+                g.ring
+                    .lock()
+                    .unwrap()
+                    .redactor()
+                    .redact_json_value(&mut facts_snapshot);
                 let retention = g.retention_policy.clone();
                 let goal = g.common_goal.clone();
                 let repo_url = g.git_repo_url.clone();
@@ -16598,21 +16932,254 @@ while True:
         assert!(stripped.contains("{\"status\":\"ok\",\"summary\":\"demo\"}"));
         assert!(stripped.contains("```taskflow-harvest"));
 
-        // 5. Tighten [Harvest Contract] footer still stays within 1600-char TOTAL_BUDGET.
+        // 5. Tighten [Harvest Contract] footer still stays within 1600-char TOTAL_BUDGET and preserves T2 floor.
         let tmp = tempfile::tempdir().unwrap();
-        let manifest = taskflow_proto::WorkspaceContextManifest::default();
+        let manifest = taskflow_proto::WorkspaceContextManifest {
+            tier2_index_files: vec!["README.md".into(), "artifacts/checklist.md".into()],
+            feature_context_map: vec![taskflow_proto::FeatureContextEntry {
+                feature_key: "heavy-feature".into(),
+                match_keywords: vec!["budget".into()],
+                spec_files: vec!["artifacts/very_long_spec_file_path_alpha.md".into()],
+                test_commands: vec![
+                    "cargo test -p taskflow-control-mods --test integration --locked".into(),
+                    "cargo clippy --workspace --all-targets --locked -- -D warnings".into(),
+                ],
+            }],
+            ..Default::default()
+        };
+        let t2_facts = json!({
+            "recent_deliveries": [{
+                "task_id": "TSK-99",
+                "summary": "Delivered previous milestone cleanly and verified all tests",
+                "open_items": []
+            }]
+        });
         let anchor = super::compose_budgeted_goal_anchor(&super::GoalAnchorInput {
             session_key: "main",
             common_goal: &"CoreGoal ".repeat(40),
             manifest: &manifest,
             task_id: "TSK-1",
             item_id: "ITM-1",
-            item_name: "Check budget",
-            prompt_text: "Verify",
+            item_name: "Check budget saturation",
+            prompt_text: "Verify budget",
             workspace_dir: tmp.path(),
-            shared_facts: &json!({}),
+            shared_facts: &t2_facts,
         });
         assert!(anchor.chars().count() <= 1600);
-        assert!(anchor.contains("open_items ONLY for unclosed execution gaps"));
+        assert!(anchor.contains("gaps only, not user approval"));
+        assert!(
+            anchor.contains("[T2 Memory (Weight 50)]"),
+            "T2 memory must not be evicted when T0 and T1 are near saturation: {anchor}"
+        );
+    }
+
+    #[test]
+    fn harvest_redaction_isolation_fence_engine_and_goal_alignment_hardening() {
+        let redactor = crate::runtime_resources::SecretRedactor::from_entries(&[
+            taskflow_proto::ResolvedSecretEntry {
+                alias: "QUOTE_KEY".into(),
+                value: "pass\"word_9876".into(),
+            },
+            taskflow_proto::ResolvedSecretEntry {
+                alias: "BS_KEY".into(),
+                value: "domain\\secret_9876".into(),
+            },
+            taskflow_proto::ResolvedSecretEntry {
+                alias: "ESC_KEY".into(),
+                value: "super_secret_token_987654".into(),
+            },
+            taskflow_proto::ResolvedSecretEntry {
+                alias: "TRAILING_BS".into(),
+                value: "tailbs\\".into(),
+            },
+        ]);
+
+        // 1. JSON-escaped secrets and trailing-backslash secret are redacted post-parse without corrupting JSON
+        let escaped_segs = vec![
+            r#"```taskflow-harvest
+{"scope":"TSK-88","goal_alignment":"PASS","summary":"Used pass\"word_9876 and domain\\secret_9876 with \u0073uper_secret_token_987654 and tailbs\\","deliverables":{"workspace_docs":["docs/tailbs\\"]},"verification":["pass\"word_9876"],"open_items":["domain\\secret_9876"]}
+```"#
+            .to_string(),
+        ];
+        let h_sec = super::extract_turn_harvest(
+            &escaped_segs,
+            "",
+            &redactor,
+            "TSK-88",
+            "ITM-88",
+            &[],
+            "main",
+        );
+        assert_eq!(h_sec.source_kind, "STRUCTURED_BLOCK");
+        assert!(!h_sec.summary.contains("pass\"word_9876"));
+        assert!(!h_sec.summary.contains("domain\\secret_9876"));
+        assert!(!h_sec.summary.contains("super_secret_token_987654"));
+        assert!(!h_sec.summary.contains("tailbs\\"));
+        assert!(!h_sec.verification[0].contains("pass\"word_9876"));
+        assert!(!h_sec.open_items[0].contains("domain\\secret_9876"));
+        let mut facts = json!({
+            "recent_deliveries": [{"summary": h_sec.summary, "open_items": h_sec.open_items}]
+        });
+        redactor.redact_json_value(&mut facts);
+        let facts_str = facts.to_string();
+        assert!(!facts_str.contains("pass\\\"word_9876"));
+        assert!(!facts_str.contains("super_secret_token_987654"));
+
+        // 2. Object scope bypass guards and placeholder cleanup
+        for bad_scope in [
+            json!({"task": "TSK-OTHER", "item": "ITM-OTHER"}),
+            json!({"task": "TSK-OTHER", "session_key": "main"}),
+            json!({"description": "prose summary only"}),
+            json!({}),
+            serde_json::Value::Array(vec![]),
+        ] {
+            let body = json!({
+                "scope": bad_scope,
+                "goal_alignment": "PASS",
+                "summary": "Must be rejected"
+            })
+            .to_string();
+            let segs = vec![format!("```taskflow-harvest\n{body}\n```")];
+            let h =
+                super::extract_turn_harvest(&segs, "", &redactor, "TSK-1", "ITM-1", &[], "main");
+            assert_eq!(
+                h.source_kind, "FINAL_SEGMENT",
+                "bad object/array scope {body} must be rejected"
+            );
+        }
+        let dash_scope = vec![
+            r#"```taskflow-harvest
+{"task_id":"unused","scope":{"task_id":"TSK-1","draft_id":"-","item_id":"null"},"goal_alignment":"PASS","summary":"Cleaned placeholder scope"}
+```"#
+            .to_string(),
+        ];
+        let h_dash =
+            super::extract_turn_harvest(&dash_scope, "", &redactor, "TSK-1", "ITM-1", &[], "main");
+        assert_eq!(h_dash.source_kind, "STRUCTURED_BLOCK");
+        assert_eq!(h_dash.scope.as_deref(), Some("TSK-1"));
+
+        // 3. normalize_goal_alignment_str negative, caveated, and prefix-collision resistance
+        for none_case in [
+            "PASSIVE",
+            "PASS: false",
+            "PASS=no",
+            "ALIGNED: false",
+            "ALIGNED: no",
+            "ALIGNED_WITH_EXCEPTIONS",
+            "PASS_WITH_GAPS",
+            "PASS_WITH_CAVEATS",
+            "PASS (incomplete)",
+            "PASS (deviated)",
+            "PASS|INTENTIONAL_CHANGE",
+            "PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED",
+            "BLOCKED: none",
+            "BLOCKED: false",
+            "INTENTIONAL_CHANGE: false",
+        ] {
+            assert_eq!(
+                super::normalize_goal_alignment_str(none_case),
+                None,
+                "expected None for {none_case}"
+            );
+        }
+        assert_eq!(
+            super::normalize_goal_alignment_str("PASS_PARTIAL").as_deref(),
+            Some("PARTIAL")
+        );
+        assert_eq!(
+            super::normalize_goal_alignment_str("PASS_BLOCKED").as_deref(),
+            Some("BLOCKED")
+        );
+        assert_eq!(
+            super::normalize_goal_alignment_str("PARTIALLY_BLOCKED").as_deref(),
+            Some("BLOCKED")
+        );
+        assert_eq!(
+            super::normalize_goal_alignment_str("FULLY_ALIGNED").as_deref(),
+            Some("PASS")
+        );
+
+        // 4. Reject template literal from new footer
+        let new_footer_tpl = vec![
+            "Real prose conclusion.".to_string(),
+            r#"```taskflow-harvest
+{"scope":"TSK-1","goal_alignment":"PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED","summary":"copied footer"}
+```"#
+            .to_string(),
+        ];
+        let h_tpl = super::extract_turn_harvest(
+            &new_footer_tpl,
+            "",
+            &redactor,
+            "TSK-1",
+            "ITM-1",
+            &[],
+            "main",
+        );
+        assert_eq!(h_tpl.source_kind, "FINAL_SEGMENT");
+
+        // 5. CommonMark fence edge cases: tilde fences, unclosed earlier segment, info token, tab block, CRLF, minimal 3-key & regular JSON
+        let tilde_example = [
+            "示例：",
+            "~~~markdown",
+            "```taskflow-harvest",
+            "{\"scope\":\"TSK-1\",\"goal_alignment\":\"PASS\",\"summary\":\"example\"}",
+            "```",
+            "~~~",
+        ]
+        .join("\n");
+        assert!(super::find_last_fenced_harvest_block(&tilde_example).is_none());
+        assert!(super::strip_fenced_harvest_blocks(&tilde_example).contains("```taskflow-harvest"));
+
+        let unclosed_earlier_segs = vec![
+            "Log:\n````text\ntruncated output".to_string(),
+            "完成结论。\n```taskflow-harvest json\n{\"scope\":\"TSK-2\",\"goal_alignment\":\"PASS\",\"summary\":\"Recovered despite unclosed log fence\",\"open_items\":[{\"gap\":\"Need manual sign-off\"}]}\n```".to_string(),
+        ];
+        let h_seg_rec = super::extract_turn_harvest(
+            &unclosed_earlier_segs,
+            "",
+            &redactor,
+            "TSK-2",
+            "ITM-2",
+            &[],
+            "main",
+        );
+        assert_eq!(h_seg_rec.source_kind, "STRUCTURED_BLOCK");
+        assert_eq!(
+            h_seg_rec.open_items,
+            vec!["{\"gap\":\"Need manual sign-off\"}"]
+        );
+
+        let tab_indented = "\t```taskflow-harvest\n\t{\"scope\":\"TSK-1\",\"goal_alignment\":\"PASS\",\"summary\":\"indented\"}\n\t```";
+        assert!(super::find_last_fenced_harvest_block(tab_indented).is_none());
+
+        let crlf_text = "Done.\r\n```taskflow-harvest\r\n{\"scope\":\"TSK-1\"}\r\n```\r\nAfter.";
+        assert_eq!(
+            super::strip_fenced_harvest_blocks(crlf_text),
+            "Done.\r\nAfter."
+        );
+
+        let truncated_json = "正文完成。\n```json\n{\"taskflow-harvest\":{\"scope\":\"TSK-1\"";
+        assert_eq!(
+            super::strip_fenced_harvest_blocks(truncated_json).trim(),
+            "正文完成。"
+        );
+
+        let minimal_three_key = "```json\n{\"scope\":\"TSK-3\",\"goal_alignment\":\"PASS\",\"summary\":\"Answered Q&A cleanly\"}\n```";
+        assert!(super::find_last_fenced_harvest_block(minimal_three_key).is_some());
+
+        let unrelated_audit_json = "```json\n{\"goal_alignment\":\"high\",\"summary\":\"Q4 financial audit\",\"deliverables\":[\"report.pdf\"],\"verification\":[\"ok\"]}\n```";
+        assert!(super::find_last_fenced_harvest_block(unrelated_audit_json).is_none());
+
+        // 6. open_items object map & is_real_harvest_token("[]")
+        let obj_open = super::parse_tolerant_turn_harvest(
+            r#"{"scope":"TSK-1","goal_alignment":"PASS","summary":"ok","open_items":{"gap_1":"Verify staging"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            obj_open.open_items,
+            vec!["gap_1: Verify staging".to_string()]
+        );
+        assert!(!super::is_real_harvest_token("[]"));
     }
 }

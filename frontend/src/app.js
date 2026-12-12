@@ -5164,36 +5164,104 @@ function parseJsonObjectSafeFe(raw) {
   }
 }
 
+function hasNegationWordFe(words) {
+  return words.some(w => w === 'FALSE' || w === 'NO' || w === 'NOT' || w === 'NONE');
+}
+
+function hasCaveatOrNegativeWordFe(words) {
+  return words.some(
+    w =>
+      w === 'FALSE' ||
+      w === 'NO' ||
+      w === 'NOT' ||
+      w === 'NONE' ||
+      w === 'FAIL' ||
+      w === 'FAILED' ||
+      w === 'DRIFT' ||
+      w === 'MISALIGNED' ||
+      w === 'UNALIGNED' ||
+      w === 'PARTIAL' ||
+      w === 'PARTIALLY' ||
+      w === 'BLOCKED' ||
+      w === 'EXCEPT' ||
+      w === 'EXCEPTION' ||
+      w === 'EXCEPTIONS' ||
+      w === 'GAP' ||
+      w === 'GAPS' ||
+      w === 'CAVEAT' ||
+      w === 'CAVEATS' ||
+      w === 'WARN' ||
+      w === 'WARNING' ||
+      w === 'INCOMPLETE' ||
+      w === 'DEVIATION' ||
+      w === 'DEVIATED' ||
+      w === 'PENDING' ||
+      w === 'UNVERIFIED' ||
+      w === 'CONDITIONAL' ||
+      w === 'INTENTIONAL' ||
+      w === 'VIOLATION' ||
+      w === 'VIOLATED' ||
+      w === 'BROKEN'
+  );
+}
+
 function normalizeGoalAlignmentFe(raw) {
   const clean = String(raw || '').trim();
-  if (!clean) return '';
+  if (!clean || clean.includes('|')) return '';
   const upper = clean.toUpperCase();
   if (upper === 'PASS' || upper === 'INTENTIONAL_CHANGE' || upper === 'PARTIAL' || upper === 'BLOCKED') {
     return upper;
   }
-  if (upper.startsWith('INTENTIONAL_CHANGE') || upper.startsWith('INTENTIONAL CHANGE')) {
-    return 'INTENTIONAL_CHANGE';
+  const words = upper.split(/[^A-Z0-9]+/).filter(Boolean);
+  if (!words.length) return '';
+  if (words.length >= 2 && words[0] === 'INTENTIONAL' && words[1] === 'CHANGE') {
+    return hasNegationWordFe(words) ? '' : 'INTENTIONAL_CHANGE';
   }
-  if (upper.startsWith('PARTIAL')) return 'PARTIAL';
-  if (upper.startsWith('BLOCKED')) return 'BLOCKED';
-  if (
-    (upper.startsWith('PASS') || upper.startsWith('ALIGNED')) &&
-    !upper.includes('PARTIAL') &&
-    !upper.includes('BLOCKED') &&
-    !upper.includes('DRIFT') &&
-    !upper.includes('MISALIGNED') &&
-    !upper.includes('NOT ALIGNED') &&
-    !upper.includes('UNALIGNED') &&
-    !upper.includes('FAIL')
-  ) {
-    return 'PASS';
+  if (words[0] === 'BLOCKED') {
+    return hasNegationWordFe(words) ? '' : 'BLOCKED';
   }
-  return clean;
+  if (words[0] === 'PARTIAL' || words[0] === 'PARTIALLY') {
+    if (hasNegationWordFe(words)) return '';
+    return words.includes('BLOCKED') ? 'BLOCKED' : 'PARTIAL';
+  }
+  const isPositiveLead =
+    words[0] === 'PASS' ||
+    words[0] === 'PASSED' ||
+    words[0] === 'ALIGNED' ||
+    (words.length >= 2 && words[0] === 'FULLY' && words[1] === 'ALIGNED');
+  if (isPositiveLead) {
+    if (words.includes('BLOCKED')) return 'BLOCKED';
+    if (words.some(w => w === 'PARTIAL' || w === 'PARTIALLY')) return 'PARTIAL';
+    if (!hasCaveatOrNegativeWordFe(words)) return 'PASS';
+  }
+  return '';
 }
 
 function isEmptyOpenItemPlaceholderFe(raw) {
   const low = String(raw || '').trim().toLowerCase();
   return !low || low === 'none' || low === 'n/a' || low === 'na' || low === 'null' || low === 'nil' || low === '-' || low === '无' || low === '暂无' || low === '[]';
+}
+
+function hasTaskflowScopeTokenFe(val) {
+  if (typeof val === 'string') {
+    return val
+      .split(/[^A-Za-z0-9_-]+/)
+      .filter(Boolean)
+      .some(tok => {
+        const low = tok.toLowerCase();
+        return (
+          low === 'main' ||
+          low.startsWith('tsk-') ||
+          low.startsWith('itm-') ||
+          low.startsWith('drf-') ||
+          low.startsWith('sub-') ||
+          low.startsWith('draft-')
+        );
+      });
+  }
+  if (Array.isArray(val)) return val.some(hasTaskflowScopeTokenFe);
+  if (val && typeof val === 'object') return Object.values(val).some(hasTaskflowScopeTokenFe);
+  return false;
 }
 
 function looksLikeHarvestJsonBodyFe(bodyText) {
@@ -5206,12 +5274,37 @@ function looksLikeHarvestJsonBodyFe(bodyText) {
     return HARVEST_KNOWN_KEYS_FE.filter(k => Object.prototype.hasOwnProperty.call(inner, k)).length >= 2;
   }
   if (keys.length > 10) return false;
-  if (!Object.prototype.hasOwnProperty.call(obj, 'goal_alignment') || !Object.prototype.hasOwnProperty.call(obj, 'summary')) {
+  if (typeof obj.summary !== 'string' || !obj.summary.trim()) return false;
+  let alignStr = '';
+  if (typeof obj.goal_alignment === 'string') {
+    alignStr = obj.goal_alignment;
+  } else if (obj.goal_alignment && typeof obj.goal_alignment === 'object' && !Array.isArray(obj.goal_alignment)) {
+    const cand = obj.goal_alignment.status ?? obj.goal_alignment.level ?? obj.goal_alignment.result;
+    if (typeof cand === 'string') alignStr = cand;
+  }
+  if (!alignStr || (!normalizeGoalAlignmentFe(alignStr) && !alignStr.includes('|'))) {
     return false;
   }
-  return ['scope', 'deliverables', 'verification', 'open_items'].filter(k =>
-    Object.prototype.hasOwnProperty.call(obj, k)
-  ).length >= 2;
+  const optCount = ['scope', 'deliverables', 'verification', 'open_items'].filter(k => {
+    if (!Object.prototype.hasOwnProperty.call(obj, k)) return false;
+    const v = obj[k];
+    if (k === 'scope') return v != null;
+    return v != null && typeof v !== 'boolean' && typeof v !== 'number';
+  }).length;
+  if (optCount >= 2) return true;
+  return hasTaskflowScopeTokenFe(obj.scope);
+}
+
+function collectNonPlaceholderScopeScalarsFe(val, parts) {
+  if (typeof val === 'string') {
+    const clean = val.trim();
+    if (!isEmptyOpenItemPlaceholderFe(clean) && !parts.includes(clean)) parts.push(clean);
+  } else if (typeof val === 'number' && Number.isFinite(val)) {
+    const clean = String(val);
+    if (!parts.includes(clean)) parts.push(clean);
+  } else if (Array.isArray(val)) {
+    for (const item of val) collectNonPlaceholderScopeScalarsFe(item, parts);
+  }
 }
 
 function normalizeHarvestDisplayObjFe(rawText) {
@@ -5230,12 +5323,32 @@ function normalizeHarvestDisplayObjFe(rawText) {
   if (typeof obj.scope === 'string') {
     scope = obj.scope.trim();
   } else if (obj.scope && typeof obj.scope === 'object' && !Array.isArray(obj.scope)) {
+    const priorityKeys = [
+      'draft_id',
+      'draft',
+      'item_id',
+      'item',
+      'task_id',
+      'task',
+      'session_key',
+      'session',
+      'workspace_id',
+      'scope',
+      'id',
+    ];
     const parts = [];
-    for (const k of ['draft_id', 'item_id', 'task_id', 'session_key', 'workspace_id', 'scope', 'id']) {
-      if (typeof obj.scope[k] === 'string' && obj.scope[k].trim()) {
-        parts.push(obj.scope[k].trim());
+    for (const k of priorityKeys) {
+      if (Object.prototype.hasOwnProperty.call(obj.scope, k)) {
+        collectNonPlaceholderScopeScalarsFe(obj.scope[k], parts);
       }
     }
+    for (const [k, v] of Object.entries(obj.scope)) {
+      if (!priorityKeys.includes(k)) collectNonPlaceholderScopeScalarsFe(v, parts);
+    }
+    scope = parts.join(' ');
+  } else if (Array.isArray(obj.scope)) {
+    const parts = [];
+    collectNonPlaceholderScopeScalarsFe(obj.scope, parts);
     scope = parts.join(' ');
   }
 
@@ -5276,15 +5389,21 @@ function normalizeHarvestDisplayObjFe(rawText) {
   const ver = obj.verification;
   if (Array.isArray(ver)) {
     for (const item of ver) {
-      if (typeof item === 'string' && item.trim()) {
-        verification.push(item.trim());
+      if (typeof item === 'string') {
+        const clean = item.trim();
+        if (clean) verification.push(clean);
       } else if (item && typeof item === 'object' && !Array.isArray(item)) {
         const cmd = typeof (item.command || item.cmd) === 'string' ? (item.command || item.cmd).trim() : '';
         const res = typeof (item.result || item.status) === 'string' ? (item.result || item.status).trim() : '';
-        if (cmd && res) verification.push(`${cmd}: ${res}`);
-        else verification.push(JSON.stringify(item));
+        if (cmd && res) {
+          verification.push(`${cmd}: ${res}`);
+        } else {
+          const compact = JSON.stringify(item);
+          if (compact && compact !== '{}') verification.push(compact);
+        }
       } else if (item != null) {
-        verification.push(String(item));
+        const compact = JSON.stringify(item);
+        if (compact && compact !== '[]') verification.push(compact);
       }
     }
   } else if (ver && typeof ver === 'object') {
@@ -5302,12 +5421,29 @@ function normalizeHarvestDisplayObjFe(rawText) {
   if (Array.isArray(oi)) {
     for (const item of oi) {
       let s = '';
-      if (typeof item === 'string') s = item.trim();
-      else if (item && typeof item === 'object' && !Array.isArray(item)) {
-        const cand = item.title ?? item.summary ?? item.description ?? item.text ?? item.item;
-        if (typeof cand === 'string') s = cand.trim();
+      if (typeof item === 'string') {
+        s = item.trim();
+      } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+        for (const k of ['title', 'summary', 'description', 'text', 'item']) {
+          if (typeof item[k] === 'string' && item[k].trim()) {
+            s = item[k].trim();
+            break;
+          }
+        }
+        if (!s) s = JSON.stringify(item);
+      } else if (item != null) {
+        s = JSON.stringify(item);
       }
       if (!isEmptyOpenItemPlaceholderFe(s)) openItems.push(s);
+    }
+  } else if (oi && typeof oi === 'object') {
+    for (const [k, v] of Object.entries(oi)) {
+      if (v == null) continue;
+      const valStr = typeof v === 'string' ? v.trim() : JSON.stringify(v);
+      if (!isEmptyOpenItemPlaceholderFe(valStr)) {
+        const keyClean = String(k).trim();
+        openItems.push(keyClean ? `${keyClean}: ${valStr}` : valStr);
+      }
     }
   } else if (typeof oi === 'string' && !isEmptyOpenItemPlaceholderFe(oi)) {
     openItems.push(oi.trim());
@@ -5318,7 +5454,7 @@ function normalizeHarvestDisplayObjFe(rawText) {
 
 function splitAcpAssistantHarvest(rawText, isCompleted = true) {
   const raw = String(rawText || '');
-  if (!raw || !raw.includes('```')) {
+  if (!raw || (!raw.includes('```') && !raw.includes('~~~'))) {
     return { bodyText: raw, harvestBlocks: [] };
   }
   const harvestBlocks = [];
@@ -5330,10 +5466,11 @@ function splitAcpAssistantHarvest(rawText, isCompleted = true) {
     const lineEnd = nlIdx === -1 ? len : nlIdx;
     const nextPos = nlIdx === -1 ? len : nlIdx + 1;
     const lineNoCr = raw.slice(pos, lineEnd).replace(/\r$/, '');
-    const mOpen = /^[ \t]{0,3}(`{3,})(.*)$/.exec(lineNoCr);
-    if (mOpen && !mOpen[2].includes('`')) {
+    const mOpen = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(lineNoCr);
+    if (mOpen && !(mOpen[1][0] === '`' && mOpen[2].includes('`'))) {
+      const fenceChar = mOpen[1][0];
       const fenceLen = mOpen[1].length;
-      const lang = mOpen[2].trim().toLowerCase();
+      const lang = (mOpen[2].trim().split(/\s+/)[0] || '').toLowerCase();
       const openPos = pos;
       const bodyStart = nextPos;
       let innerPos = bodyStart;
@@ -5344,14 +5481,15 @@ function splitAcpAssistantHarvest(rawText, isCompleted = true) {
         const innerLineEnd = innerNl === -1 ? len : innerNl;
         const innerNextPos = innerNl === -1 ? len : innerNl + 1;
         const innerNoCr = raw.slice(innerPos, innerLineEnd).replace(/\r$/, '');
-        const mClose = /^[ \t]{0,3}(`{3,})[ \t]*$/.exec(innerNoCr);
+        const closeRe = fenceChar === '`' ? /^ {0,3}(`{3,})[ \t]*$/ : /^ {0,3}(~{3,})[ \t]*$/;
+        const mClose = closeRe.exec(innerNoCr);
         if (mClose && mClose[1].length >= fenceLen) {
           let bodyEnd = innerPos;
           if (bodyEnd > bodyStart && raw.charCodeAt(bodyEnd - 1) === 10) {
             bodyEnd -= 1;
             if (bodyEnd > bodyStart && raw.charCodeAt(bodyEnd - 1) === 13) bodyEnd -= 1;
           }
-          closed = { bodyEnd, closeEnd: innerLineEnd, innerNextPos };
+          closed = { bodyEnd, closeEnd: innerNextPos, innerNextPos };
           break;
         }
         if (innerNextPos <= innerPos) break;
@@ -5360,9 +5498,8 @@ function splitAcpAssistantHarvest(rawText, isCompleted = true) {
 
       if (closed) {
         const blockRaw = raw.slice(bodyStart, closed.bodyEnd).trim();
-        const isHarvestLang = lang === 'taskflow-harvest';
-        const isJsonHarvest =
-          (lang === '' || lang === 'json' || lang === 'jsonc') && looksLikeHarvestJsonBodyFe(blockRaw);
+        const isHarvestLang = lang === 'taskflow-harvest' || lang === 'taskflow_harvest';
+        const isJsonHarvest = (lang === '' || lang === 'json') && looksLikeHarvestJsonBodyFe(blockRaw);
         if (isHarvestLang || isJsonHarvest) {
           harvestBlocks.push({
             openPos,
@@ -5378,12 +5515,14 @@ function splitAcpAssistantHarvest(rawText, isCompleted = true) {
         continue;
       } else {
         const blockRaw = raw.slice(bodyStart).trim();
-        const isUnclosedTaskflow = lang === 'taskflow-harvest';
-        const isUnclosedWrapped =
+        const isUnclosedTaskflow = lang === 'taskflow-harvest' || lang === 'taskflow_harvest';
+        const isUnclosedWrappedOrDirectJson =
           !isCompleted &&
-          (lang === '' || lang === 'json' || lang === 'jsonc') &&
-          /^\{\s*"taskflow[-_]harvest"\s*:/.test(blockRaw);
-        if (isUnclosedTaskflow || isUnclosedWrapped) {
+          (lang === '' || lang === 'json') &&
+          blockRaw.startsWith('{') &&
+          (/^\{\s*"taskflow[-_]harvest"\s*:/.test(blockRaw) ||
+            (/"goal_alignment"\s*:/.test(blockRaw) && /"summary"\s*:/.test(blockRaw)));
+        if (isUnclosedTaskflow || isUnclosedWrappedOrDirectJson) {
           harvestBlocks.push({
             openPos,
             closeEnd: len,
@@ -5406,40 +5545,24 @@ function splitAcpAssistantHarvest(rawText, isCompleted = true) {
   let bodyOut = '';
   let cursor = 0;
   for (const b of harvestBlocks) {
-    bodyOut += raw.slice(cursor, b.openPos);
+    let chunkBefore = raw.slice(cursor, b.openPos);
+    chunkBefore = chunkBefore.replace(/(?:^|\r?\n)[ \t]*-{3,}[ \t]*(?:\r?\n)*$/, m =>
+      m.startsWith('\r\n') ? '\r\n' : m.startsWith('\n') ? '\n' : ''
+    );
+    bodyOut += chunkBefore;
     cursor = b.closeEnd;
   }
   bodyOut += raw.slice(cursor);
-  bodyOut = bodyOut.replace(/\n{3,}/g, '\n\n').trimEnd();
+  bodyOut = bodyOut.replace(/(?:\r?\n){3,}/g, '\n\n').trim();
   return { bodyText: bodyOut, harvestBlocks };
 }
 
-function renderAcpTurnHarvestDetails(harvestBlocks, turnIndex, isOpen, isCompleted = true) {
-  if (!Array.isArray(harvestBlocks) || !harvestBlocks.length) return '';
-  const last = harvestBlocks[harvestBlocks.length - 1];
-  const parsed = last.parsed;
-  const align = String(parsed?.goalAlignment || '');
-  const alignCls =
-    align === 'PASS'
-      ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
-      : align === 'INTENTIONAL_CHANGE'
-        ? 'bg-indigo-50 border-indigo-200 text-indigo-700'
-        : align === 'PARTIAL'
-          ? 'bg-amber-50 border-amber-200 text-amber-800'
-          : align === 'BLOCKED'
-            ? 'bg-rose-50 border-rose-200 text-rose-700'
-            : 'bg-slate-100 border-slate-200 text-slate-700';
-
-  const statusChip = last.unclosed
-    ? `<span class="px-1.5 py-0.5 rounded border font-medium ${!isCompleted ? 'bg-sky-50 border-sky-200 text-sky-700' : 'bg-amber-50 border-amber-200 text-amber-800'}">${!isCompleted ? '生成中…' : '未闭合'}</span>`
-    : align
-      ? `<span class="px-1.5 py-0.5 rounded border font-semibold ${alignCls}">${esc(align)}</span>`
+function renderAcpTurnHarvestBlockRowsFe(block, index, total) {
+  const parsed = block?.parsed;
+  const headerBadge =
+    total > 1
+      ? `<div class="text-[10px] font-semibold text-slate-500">#${index + 1}${block.unclosed ? ' · 未闭合' : ''}</div>`
       : '';
-  const openCountChip =
-    parsed?.openItems?.length > 0
-      ? `<span class="px-1.5 py-0.5 rounded border bg-amber-50 border-amber-200 text-amber-800 font-medium">待闭环 ${parsed.openItems.length}</span>`
-      : '';
-
   const rowsHtml = parsed
     ? [
         parsed.scope
@@ -5461,6 +5584,48 @@ function renderAcpTurnHarvestDetails(harvestBlocks, turnIndex, isOpen, isComplet
         .filter(Boolean)
         .join('')
     : '';
+  return `
+    <div class="${index > 0 ? 'pt-2 border-t border-slate-200/80' : ''} space-y-1.5">
+      ${headerBadge}
+      ${rowsHtml}
+      <pre class="mt-1 p-2 rounded-lg bg-slate-900 text-slate-100 badge-mono text-[10px] overflow-x-auto whitespace-pre-wrap break-words">${esc(block?.raw || '')}</pre>
+    </div>
+  `;
+}
+
+function renderAcpTurnHarvestDetails(harvestBlocks, turnIndex, isOpen, isCompleted = true) {
+  if (!Array.isArray(harvestBlocks) || !harvestBlocks.length) return '';
+  const last = harvestBlocks[harvestBlocks.length - 1];
+  const parsed = last.parsed;
+  const align = String(parsed?.goalAlignment || '');
+  const alignCls =
+    align === 'PASS'
+      ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+      : align === 'INTENTIONAL_CHANGE'
+        ? 'bg-indigo-50 border-indigo-200 text-indigo-700'
+        : align === 'PARTIAL'
+          ? 'bg-amber-50 border-amber-200 text-amber-800'
+          : align === 'BLOCKED'
+            ? 'bg-rose-50 border-rose-200 text-rose-700'
+            : 'bg-slate-100 border-slate-200 text-slate-700';
+
+  const statusChip = last.unclosed
+    ? `<span class="px-1.5 py-0.5 rounded border font-medium ${!isCompleted ? 'bg-sky-50 border-sky-200 text-sky-700' : 'bg-amber-50 border-amber-200 text-amber-800'}">${!isCompleted ? '生成中…' : '未闭合'}</span>`
+    : align
+      ? `<span class="px-1.5 py-0.5 rounded border font-semibold max-w-[160px] truncate ${alignCls}" title="${esc(align)}">${esc(align)}</span>`
+      : '';
+  const openCountChip =
+    parsed?.openItems?.length > 0
+      ? `<span class="px-1.5 py-0.5 rounded border bg-amber-50 border-amber-200 text-amber-800 font-medium">待闭环 ${parsed.openItems.length}</span>`
+      : '';
+  const multiChip =
+    harvestBlocks.length > 1
+      ? `<span class="px-1.5 py-0.5 rounded border bg-white border-slate-200 text-slate-600 font-medium">共 ${harvestBlocks.length} 条</span>`
+      : '';
+
+  const blocksHtml = harvestBlocks
+    .map((b, i) => renderAcpTurnHarvestBlockRowsFe(b, i, harvestBlocks.length))
+    .join('');
 
   return `
     <details data-turn-harvest="${esc(String(turnIndex))}" ${isOpen ? 'open' : ''} class="text-left">
@@ -5468,10 +5633,10 @@ function renderAcpTurnHarvestDetails(harvestBlocks, turnIndex, isOpen, isComplet
         <span class="font-medium">结构化收割</span>
         ${statusChip}
         ${openCountChip}
+        ${multiChip}
       </summary>
-      <div class="mt-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600 space-y-1.5">
-        ${rowsHtml}
-        <pre class="mt-1 p-2 rounded-lg bg-slate-900 text-slate-100 badge-mono text-[10px] overflow-x-auto whitespace-pre-wrap break-words">${esc(last.raw)}</pre>
+      <div class="mt-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600 space-y-2">
+        ${blocksHtml}
       </div>
     </details>
   `;
@@ -6196,7 +6361,18 @@ function ingestSessionUpdate(rec, opts = {}) {
         lc._localTurnEndedItemId = null;
       }
     }
-    turn.assistantText += extractAcpText(payload);
+    const chunkTxt = extractAcpText(payload);
+    if (
+      turn._hadToolSinceLastText &&
+      turn.assistantText &&
+      !turn.assistantText.endsWith('\n') &&
+      chunkTxt &&
+      !chunkTxt.startsWith('\n')
+    ) {
+      turn.assistantText += '\n\n';
+    }
+    if (chunkTxt) turn._hadToolSinceLastText = false;
+    turn.assistantText += chunkTxt;
   } else if (kind === 'PLAN') {
     if (Array.isArray(payload.entries)) {
       turn.planEntries = payload.entries;
@@ -6221,6 +6397,9 @@ function ingestSessionUpdate(rec, opts = {}) {
         ? payload.locations[0].path
         : (toolInput?.path || toolInput?.file_path || toolInput?.command || toolInput?.cmd || '');
     let ex = lc.executions.find(x => x.exec_id === execId);
+    if (kind === 'TOOL_CALL' || !ex) {
+      turn._hadToolSinceLastText = true;
+    }
     if (!ex) {
       ex = {
         exec_id: execId,
@@ -8555,9 +8734,10 @@ function renderAcpTurnCard(turn) {
     turn.assistantText,
     Boolean(turn.completed)
   );
+  const trimmedAssistantBody = cleanAssistantText.trim();
   const lastHarvest = harvestBlocks.length ? harvestBlocks[harvestBlocks.length - 1] : null;
   const copyAssistantText =
-    cleanAssistantText || lastHarvest?.parsed?.summary || String(turn.assistantText || '');
+    trimmedAssistantBody || lastHarvest?.parsed?.summary || (lastHarvest?.raw || '');
   const isHarvestOpen = Boolean(lc._openHarvest?.[turn.turnIndex]);
   const harvestHtml = renderAcpTurnHarvestDetails(
     harvestBlocks,
@@ -8565,16 +8745,27 @@ function renderAcpTurnCard(turn) {
     isHarvestOpen,
     Boolean(turn.completed)
   );
-  const proseHtml = cleanAssistantText
-    ? feRenderMarkdownSafe(cleanAssistantText, wsCtx)
+  const proseHtml = trimmedAssistantBody
+    ? feRenderMarkdownSafe(trimmedAssistantBody, wsCtx)
     : lastHarvest
       ? lastHarvest.parsed?.summary
         ? feRenderMarkdownSafe(lastHarvest.parsed.summary, wsCtx)
         : lastHarvest.unclosed
-          ? '<span class="text-slate-400">正在生成结构化收割摘要...</span>'
-          : '<span class="text-slate-500">本轮已完成，展开下方结构化收割记录查看详情。</span>'
+          ? (!turn.completed
+              ? '<span class="text-slate-400">正在生成结构化收割摘要...</span>'
+              : '<span class="text-slate-500">结构化收割块未闭合，展开下方记录查看原始内容。</span>')
+          : (!turn.completed
+              ? '<span class="text-slate-400">已生成结构化收割记录，正在等待本轮结束...</span>'
+              : '<span class="text-slate-500">本轮已完成，展开下方结构化收割记录查看详情。</span>')
       : '<span class="text-slate-400">正在等待智能体响应...</span>';
-  const hasAssistantBody = Boolean(turn.thoughtText || turn.planEntries?.length || execRefs.length || turn.assistantText || !turn.completed);
+  const hasAssistantBody = Boolean(
+    turn.thoughtText ||
+      turn.planEntries?.length ||
+      execRefs.length ||
+      trimmedAssistantBody ||
+      lastHarvest ||
+      !turn.completed
+  );
   const assistantHtml = hasAssistantBody ? `
     <div class="flex justify-start">
       <div class="max-w-[92%] w-full sm:w-auto sm:min-w-[380px] space-y-1">
@@ -8587,7 +8778,7 @@ function renderAcpTurnCard(turn) {
             ${activeBadge}
           </div>
           <div class="flex items-center gap-1.5">
-            ${turn.assistantText ? `<button type="button" data-action="copy-text" data-copy="${esc(copyAssistantText)}" class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-600">复制回复</button>` : ''}
+            ${copyAssistantText ? `<button type="button" data-action="copy-text" data-copy="${esc(copyAssistantText)}" class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-600">复制回复</button>` : ''}
             ${turn.optimisticFailed && cleanUserText ? `<button type="button" data-action="wc-retry-turn" data-prompt="${esc(cleanUserText)}" class="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold">重试发送</button>` : ''}
           </div>
         </div>
@@ -8800,18 +8991,26 @@ function renderConsoleOutput() {
 
   const vp = document.getElementById('wc-primary-viewport');
   if (vp) {
-    lc._openThoughts = lc._openThoughts || {};
-    vp.querySelectorAll('details[data-turn-thought]').forEach(d => {
-      lc._openThoughts[d.getAttribute('data-turn-thought')] = d.open;
-    });
-    lc._openSysCtx = lc._openSysCtx || {};
-    vp.querySelectorAll('details[data-turn-sysctx]').forEach(d => {
-      lc._openSysCtx[d.getAttribute('data-turn-sysctx')] = d.open;
-    });
-    lc._openHarvest = lc._openHarvest || {};
-    vp.querySelectorAll('details[data-turn-harvest]').forEach(d => {
-      lc._openHarvest[d.getAttribute('data-turn-harvest')] = d.open;
-    });
+    if (
+      lc.channel === 'acp' &&
+      vp.dataset.renderMode === 'acp' &&
+      vp.dataset.emptyState !== '1' &&
+      vp.dataset.sessionKey === lc.sessionKey &&
+      vp.dataset.wsId === String(lc.wsId || '')
+    ) {
+      lc._openThoughts = lc._openThoughts || {};
+      vp.querySelectorAll('details[data-turn-thought]').forEach(d => {
+        lc._openThoughts[d.getAttribute('data-turn-thought')] = d.open;
+      });
+      lc._openSysCtx = lc._openSysCtx || {};
+      vp.querySelectorAll('details[data-turn-sysctx]').forEach(d => {
+        lc._openSysCtx[d.getAttribute('data-turn-sysctx')] = d.open;
+      });
+      lc._openHarvest = lc._openHarvest || {};
+      vp.querySelectorAll('details[data-turn-harvest]').forEach(d => {
+        lc._openHarvest[d.getAttribute('data-turn-harvest')] = d.open;
+      });
+    }
     const prevScrollHeight = vp.scrollHeight;
     const prevScrollTop = vp.scrollTop;
     const wasNearBottom = prevScrollHeight - prevScrollTop - vp.clientHeight < 64;
@@ -8820,6 +9019,7 @@ function renderConsoleOutput() {
       if (vp.className !== ptyCls) vp.className = ptyCls;
       if (vp.dataset.renderMode !== 'pty') {
         vp.dataset.renderMode = 'pty';
+        vp.dataset.wsId = '';
         vp.dataset.sessionKey = '';
         vp.dataset.emptyState = '0';
         vp._lastRenderedHtml = '';
@@ -8844,6 +9044,7 @@ function renderConsoleOutput() {
       const hasContent = bucket.turnOrder.length > 0 || queuedList.length > 0;
       if (!hasContent) {
         vp.dataset.renderMode = 'acp';
+        vp.dataset.wsId = String(lc.wsId || '');
         vp.dataset.sessionKey = lc.sessionKey;
         vp.dataset.emptyState = '1';
         setInnerHtmlIfChanged(
@@ -8857,12 +9058,14 @@ function renderConsoleOutput() {
       } else {
         if (
           vp.dataset.renderMode !== 'acp' ||
+          vp.dataset.wsId !== String(lc.wsId || '') ||
           vp.dataset.sessionKey !== lc.sessionKey ||
           vp.dataset.emptyState === '1'
         ) {
           vp.innerHTML = '';
           vp._lastRenderedHtml = '';
           vp.dataset.renderMode = 'acp';
+          vp.dataset.wsId = String(lc.wsId || '');
           vp.dataset.sessionKey = lc.sessionKey;
           vp.dataset.emptyState = '0';
         }
@@ -9175,6 +9378,7 @@ async function switchConsoleSession(sessionKey) {
   const seq = (state.liveConsole._sessionSwitchSeq = (state.liveConsole._sessionSwitchSeq || 0) + 1);
   document.getElementById('wc-new-session-box')?.classList.add('hidden');
   resetAcpTurnTimingState();
+  state.liveConsole._openThoughts = {};
   state.liveConsole._openSysCtx = {};
   state.liveConsole._openHarvest = {};
   state.liveConsole._expandedExecTurns = {};
@@ -10143,7 +10347,9 @@ async function openLiveConsole(wsId, opts = {}) {
   setSseBadge('加载工作区状态...', 'border-amber-200 bg-amber-50 text-amber-700', { phase: 'connecting' });
   const vpInit = document.getElementById('wc-primary-viewport');
   if (vpInit) {
+    vpInit.innerHTML = '';
     vpInit.dataset.renderMode = '';
+    vpInit.dataset.wsId = '';
     vpInit.dataset.sessionKey = '';
     vpInit.dataset.emptyState = '';
     vpInit._lastRenderedHtml = '';
@@ -13897,6 +14103,7 @@ document.addEventListener('click', async e => {
     } else if (action === 'wc-switch-running-session') {
       const targetSess = btn.dataset.session || 'main';
       resetAcpTurnTimingState();
+      state.liveConsole._openThoughts = {};
       state.liveConsole._openSysCtx = {};
       state.liveConsole._openHarvest = {};
       state.liveConsole._expandedExecTurns = {};

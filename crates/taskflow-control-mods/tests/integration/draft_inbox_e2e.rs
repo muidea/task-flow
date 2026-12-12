@@ -6843,7 +6843,11 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
                 item_id: None,
                 step_index: None,
                 name: "Injected Orphan Item".into(),
-                depends_on: vec![],
+                // Hold this injected orphan in Pending behind the multi-turn SessionIdle
+                // `main_turn` item (`is_satisfied_dependency() == false`) so the running
+                // scheduler cannot opportunistically pick it up before shutdown and leave
+                // `ws-cons-real` blocked in Scenario D.
+                depends_on: vec![main_turn.item_id.clone()],
                 exec_type: "PROCESS".into(),
                 driver_mode: ExecutionDriverMode::StructuredIpc,
                 driver_config: Some(json!({

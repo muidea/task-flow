@@ -1014,6 +1014,8 @@ pub fn run_l1_rules_triage(
         } else {
             summary_notes.push("已绑定目标工作区".to_string());
         }
+    } else if parsed.has_conflict || parsed.has_ambiguity {
+        summary_notes.push("目标工作区存在冲突或歧义，请手动确认归属工作区".to_string());
     } else {
         summary_notes.push("未命中研发工作区，可保留备忘或手动选择归属工作区".to_string());
     }
@@ -2665,78 +2667,249 @@ fn extract_item_outcome_text(item: &TaskItem) -> String {
 
 pub(crate) fn is_synthetic_l1_dispatch_hint(item: &str) -> bool {
     let s = item.trim();
-    s.starts_with("已绑定目标工作区")
+    (s.starts_with("已绑定目标工作区") && s.ends_with("，可直接确认分派执行"))
         || (s.starts_with("核对推荐工作区「") && s.ends_with("后确认分派"))
         || s == "确认保留备忘或手动选择归属工作区"
         || s.starts_with("正式分派时同步交接附件至目标工作区 drafts/")
 }
 
+fn strip_open_item_leading_prefix(raw: &str) -> &str {
+    let mut cur = raw.trim();
+    loop {
+        let before = cur;
+        for bullet in ["- ", "* ", "• ", "· "] {
+            if let Some(rest) = cur.strip_prefix(bullet) {
+                cur = rest.trim_start();
+            }
+        }
+        let digit_len = cur.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digit_len > 0 {
+            let after_digits = &cur[digit_len..];
+            if let Some(rest) = after_digits
+                .strip_prefix('.')
+                .or_else(|| after_digits.strip_prefix('、'))
+                .or_else(|| after_digits.strip_prefix(')'))
+                .or_else(|| after_digits.strip_prefix('）'))
+            {
+                cur = rest.trim_start();
+            }
+        }
+        if let Some(rest) = cur.strip_prefix('[')
+            && let Some(end) = rest.find(']')
+            && !rest[end + 1..].trim().is_empty()
+        {
+            cur = rest[end + 1..].trim_start();
+        }
+        if let Some(rest) = cur.strip_prefix('【')
+            && let Some(end) = rest.find('】')
+            && !rest[end + '】'.len_utf8()..].trim().is_empty()
+        {
+            cur = rest[end + '】'.len_utf8()..].trim_start();
+        }
+        if cur == before {
+            break;
+        }
+    }
+    cur
+}
+
+fn contains_compound_actionable_clause(clean: &str, lower: &str) -> bool {
+    const EN_GAPS: [&str; 10] = [
+        "fix",
+        "implement",
+        "add",
+        "update",
+        "finish",
+        "complete",
+        "write",
+        "refactor",
+        "migrate",
+        "test",
+    ];
+    const ZH_GAPS: [&str; 11] = [
+        "修复", "实现", "补齐", "补充", "新增", "重构", "迁移", "单测", "测试", "回归", "报错",
+    ];
+
+    for sep in [
+        ";",
+        "；",
+        "且需",
+        "并补齐",
+        "并修复",
+        "并实现",
+        "同时需",
+        "以及补齐",
+    ] {
+        if let Some((_, tail)) = clean.split_once(sep) {
+            let tail_trim = tail.trim();
+            let tail_full = if matches!(
+                sep,
+                "且需" | "并补齐" | "并修复" | "并实现" | "同时需" | "以及补齐"
+            ) {
+                &clean[clean.find(sep).unwrap_or(0)..]
+            } else {
+                tail_trim
+            };
+            let tail_low = tail_full.to_ascii_lowercase();
+            let tail_en_words: Vec<&str> = tail_low
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                .filter(|w| !w.is_empty())
+                .collect();
+            if ZH_GAPS.iter().any(|k| tail_full.contains(k))
+                || tail_en_words.iter().any(|w| EN_GAPS.contains(w))
+            {
+                return true;
+            }
+        }
+    }
+
+    if let Some((_, tail_low)) = lower.split_once(" and ") {
+        let tail_words: Vec<&str> = tail_low
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .filter(|w| !w.is_empty())
+            .collect();
+        if tail_words.iter().any(|w| EN_GAPS.contains(w)) {
+            return true;
+        }
+    }
+
+    false
+}
+
 fn is_human_confirmation_open_item(item: &str) -> bool {
-    let clean = item.trim();
-    if clean.is_empty() {
+    let head = strip_open_item_leading_prefix(item);
+    if head.is_empty() {
         return false;
     }
-    let lower = clean.to_ascii_lowercase();
+    let lower = head.to_ascii_lowercase();
 
-    let zh_actor = [
+    if contains_compound_actionable_clause(head, &lower) {
+        return false;
+    }
+
+    const DEFECT_OR_WORK_SIGNALS: [&str; 14] = [
+        "报错",
+        "崩溃",
+        "漏洞",
+        "异常",
+        "单测",
+        "单元测试",
+        "回归测试",
+        "需修复",
+        "需实现",
+        "需补齐",
+        "列表接口",
+        "500",
+        "crash",
+        "unit test",
+    ];
+    if DEFECT_OR_WORK_SIGNALS
+        .iter()
+        .any(|sig| head.contains(sig) || lower.contains(sig))
+    {
+        return false;
+    }
+
+    let head_prefix: String = head.chars().take(12).collect();
+    const ZH_ACTOR_PREFIXES: [&str; 18] = [
         "待用户",
         "等待用户",
         "请用户",
         "需用户",
+        "需要用户",
         "由用户",
         "待人工",
         "等待人工",
         "请人工",
         "需人工",
+        "需要人工",
         "由人工",
         "待你",
         "请你",
-    ]
-    .iter()
-    .any(|p| clean.contains(p));
-    let zh_action = [
-        "确认", "批准", "审批", "拍板", "决定", "决策", "验收", "选择", "回复", "授权", "升级",
-        "操作",
-    ]
-    .iter()
-    .any(|k| clean.contains(k));
-    let zh_phrase = [
-        "等待确认",
-        "待确认是否",
-        "确认后再",
-        "待人工复核",
-        "待人工终验",
-    ]
-    .iter()
-    .any(|p| clean.contains(p));
-    if (zh_actor && zh_action) || zh_phrase {
+        "待您",
+        "请您",
+        "需要您",
+        "需要你",
+    ];
+    const ZH_ACTIONS: [&str; 17] = [
+        "确认", "批准", "审批", "拍板", "决定", "决策", "验收", "终验", "复核", "审阅", "评审",
+        "核对", "选择", "回复", "授权", "升级", "操作",
+    ];
+    if ZH_ACTOR_PREFIXES.iter().any(|p| head.starts_with(p))
+        && ZH_ACTIONS.iter().any(|a| head_prefix.contains(a))
+    {
         return true;
     }
 
-    let en_actor = ["user", "human", "manual"]
-        .iter()
-        .any(|p| lower.contains(p));
-    let en_action = [
-        "confirm",
-        "approv",
-        "decision",
-        "sign-off",
-        "signoff",
-        "review",
-        "acknowledge",
-        "input",
-    ]
-    .iter()
-    .any(|k| lower.contains(k));
-    let en_phrase = [
-        "awaiting confirmation",
-        "pending confirmation",
-        "pending approval",
-        "awaiting approval",
-    ]
-    .iter()
-    .any(|p| lower.contains(p));
-    (en_actor && en_action) || en_phrase
+    const ZH_DIRECT_PREFIXES: [&str; 9] = [
+        "待确认",
+        "等待确认",
+        "请确认",
+        "需确认",
+        "需要确认",
+        "待审批",
+        "等待审批",
+        "待人工复核",
+        "待人工终验",
+    ];
+    if ZH_DIRECT_PREFIXES.iter().any(|p| head.starts_with(p)) {
+        return true;
+    }
+
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() {
+        return false;
+    }
+
+    let en_wait_frame = matches!(
+        words[0],
+        "awaiting" | "pending" | "needs" | "need" | "requires" | "require"
+    ) || (words.len() >= 2 && words[0] == "waiting" && words[1] == "for")
+        || (words.len() >= 2
+            && words[0] == "please"
+            && matches!(words[1], "confirm" | "approve" | "review" | "decide"));
+    if !en_wait_frame {
+        return false;
+    }
+
+    let lead_window = &words[..words.len().min(6)];
+    let has_direct_confirm_word = lead_window.iter().any(|w| {
+        matches!(
+            *w,
+            "confirm"
+                | "confirmation"
+                | "approve"
+                | "approval"
+                | "decision"
+                | "sign-off"
+                | "signoff"
+                | "acknowledge"
+                | "acknowledgement"
+        )
+    });
+    if has_direct_confirm_word {
+        return true;
+    }
+
+    let has_review_or_input = lead_window.iter().any(|w| matches!(*w, "review" | "input"));
+    let has_human_actor = lead_window.iter().any(|w| {
+        matches!(
+            *w,
+            "user"
+                | "human"
+                | "manual"
+                | "your"
+                | "stakeholder"
+                | "maintainer"
+                | "reviewer"
+                | "owner"
+                | "operator"
+        )
+    });
+    has_review_or_input && has_human_actor
 }
 
 /// Deterministic fallback completeness check used when `LLM_API` is unavailable or disabled.
@@ -2763,6 +2936,7 @@ pub fn run_rules_execution_review_with_evidence(
         .collect();
 
     let mut human_confirmation_items: Vec<String> = Vec::new();
+    let mut skip_prose_gap_signals = false;
     let turn_harvest = evidence
         .and_then(|e| e.turn_harvest.as_ref())
         .or(completed_item.turn_harvest.as_ref());
@@ -2773,38 +2947,44 @@ pub fn run_rules_execution_review_with_evidence(
             .unwrap_or("")
             .trim()
             .to_ascii_uppercase();
-        let all_open: Vec<String> = th
-            .open_items
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
+        let alignment_positive = matches!(status_upper.as_str(), "PASS" | "INTENTIONAL_CHANGE");
+        let alignment_blocked = status_upper == "PARTIAL" || status_upper == "BLOCKED";
+
+        let mut all_open: Vec<String> = Vec::new();
+        for s in &th.open_items {
+            let clean = s.trim();
+            if !clean.is_empty() && !all_open.iter().any(|existing| existing == clean) {
+                all_open.push(clean.to_string());
+            }
+        }
         let mut actionable_open = Vec::new();
         for item in &all_open {
-            if is_human_confirmation_open_item(item) {
+            if (alignment_positive || alignment_blocked) && is_human_confirmation_open_item(item) {
                 human_confirmation_items.push(item.clone());
             } else {
                 actionable_open.push(item.clone());
             }
         }
-        let alignment_blocked = status_upper == "PARTIAL" || status_upper == "BLOCKED";
         if alignment_blocked || !actionable_open.is_empty() {
             let status_label = if status_upper.is_empty() {
                 "UNSET"
             } else {
                 status_upper.as_str()
             };
-            let source_items = if alignment_blocked {
-                &all_open
+            let ordered_items: Vec<String> = if alignment_blocked {
+                actionable_open
+                    .iter()
+                    .chain(human_confirmation_items.iter())
+                    .cloned()
+                    .collect()
             } else {
-                &actionable_open
+                actionable_open
             };
             let mut missing = Vec::new();
             if alignment_blocked {
                 missing.push(format!("结构化目标对齐状态为 {status_upper}"));
             }
-            for item in source_items {
+            for item in &ordered_items {
                 if missing.len() < 6 {
                     missing.push(item.clone());
                 }
@@ -2812,7 +2992,7 @@ pub fn run_rules_execution_review_with_evidence(
             if missing.is_empty() {
                 missing.push("存在未闭环条目（open_items）".to_string());
             }
-            let detail_list = source_items
+            let detail_list = ordered_items
                 .iter()
                 .enumerate()
                 .map(|(i, s)| format!("{}. {}", i + 1, s))
@@ -2837,6 +3017,10 @@ pub fn run_rules_execution_review_with_evidence(
                 followup_instruction: Some(instruction),
                 provider: "RULES".into(),
             };
+        }
+        if th.source_kind == "STRUCTURED_BLOCK" && alignment_positive && actionable_open.is_empty()
+        {
+            skip_prose_gap_signals = true;
         }
     }
 
@@ -2871,39 +3055,41 @@ pub fn run_rules_execution_review_with_evidence(
         };
     }
 
-    let lower = trimmed.to_lowercase();
-    let gap_signals = [
-        "待后续补充",
-        "待补充实现",
-        "尚未实现",
-        "尚未完成",
-        "未能完成",
-        "未完成全部",
-        "仅输出设计",
-        "仅完成设计",
-        "部分完成",
-        "unfinished",
-        "not yet implemented",
-        "partially completed",
-        "left todo",
-        "remaining work",
-    ];
-    let hit_signal = gap_signals.iter().find(|sig| lower.contains(**sig));
-    if let Some(sig) = hit_signal {
-        let mut missing = vec![format!("执行摘要包含未闭环标记（{sig}）")];
-        if !unchecked_actions.is_empty() {
-            missing.extend(unchecked_actions.iter().take(5).cloned());
+    if !skip_prose_gap_signals {
+        let lower = trimmed.to_lowercase();
+        let gap_signals = [
+            "待后续补充",
+            "待补充实现",
+            "尚未实现",
+            "尚未完成",
+            "未能完成",
+            "未完成全部",
+            "仅输出设计",
+            "仅完成设计",
+            "部分完成",
+            "unfinished",
+            "not yet implemented",
+            "partially completed",
+            "left todo",
+            "remaining work",
+        ];
+        let hit_signal = gap_signals.iter().find(|sig| lower.contains(**sig));
+        if let Some(sig) = hit_signal {
+            let mut missing = vec![format!("执行摘要包含未闭环标记（{sig}）")];
+            if !unchecked_actions.is_empty() {
+                missing.extend(unchecked_actions.iter().take(5).cloned());
+            }
+            let instruction = format!(
+                "自动核验检测到上一轮执行仍存在未闭环内容（命中标记：{sig}）。请基于已有改动继续补齐所有遗漏实现与测试验证，直至完整收口。"
+            );
+            return DraftExecutionReviewVerdict {
+                passed: false,
+                missing_points: missing,
+                summary: format!("规则核验检测到未闭环标记（{sig}），触发补充执行。"),
+                followup_instruction: Some(instruction),
+                provider: "RULES".into(),
+            };
         }
-        let instruction = format!(
-            "自动核验检测到上一轮执行仍存在未闭环内容（命中标记：{sig}）。请基于已有改动继续补齐所有遗漏实现与测试验证，直至完整收口。"
-        );
-        return DraftExecutionReviewVerdict {
-            passed: false,
-            missing_points: missing,
-            summary: format!("规则核验检测到未闭环标记（{sig}），触发补充执行。"),
-            followup_instruction: Some(instruction),
-            provider: "RULES".into(),
-        };
     }
 
     DraftExecutionReviewVerdict {
@@ -2956,7 +3142,11 @@ fn build_bounded_review_user_prompt(
                     return None;
                 }
                 let done = draft.action_items_done.get(i).copied().unwrap_or(false);
-                Some(json!({ "index": i + 1, "item": clip_head_tail_chars(clean, 300).0, "checked": done }))
+                Some((clean, done))
+            })
+            .enumerate()
+            .map(|(visible_idx, (clean, done))| {
+                json!({ "index": visible_idx + 1, "item": clip_head_tail_chars(clean, 300).0, "checked": done })
             })
             .collect();
         let (raw_clipped, _) = clip_head_tail_chars(&draft.raw_content, raw_lim);
@@ -3051,9 +3241,13 @@ fn build_bounded_review_user_prompt(
                     return None;
                 }
                 let done = draft.action_items_done.get(i).copied().unwrap_or(false);
-                Some(json!({ "index": i + 1, "item": clip_head_tail_bytes(clean, action_b), "checked": done }))
+                Some((clean, done))
             })
             .take(action_n)
+            .enumerate()
+            .map(|(visible_idx, (clean, done))| {
+                json!({ "index": visible_idx + 1, "item": clip_head_tail_bytes(clean, action_b), "checked": done })
+            })
             .collect();
         let min_harvest = effective_harvest.map(|th| {
             json!({
@@ -3146,21 +3340,23 @@ fn parse_llm_execution_review_with_harvest_veto(
         .and_then(|th| th.goal_alignment.as_deref())
         .map(|s| s.trim().to_ascii_uppercase())
         .filter(|s| !s.is_empty());
-    let harvest_open_items: Vec<String> = effective_harvest
-        .map(|th| {
-            th.open_items
-                .iter()
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .take(8)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
+    let alignment_positive = matches!(
+        harvest_alignment.as_deref(),
+        Some("PASS") | Some("INTENTIONAL_CHANGE")
+    );
+    let mut harvest_open_items: Vec<String> = Vec::new();
+    if let Some(th) = effective_harvest {
+        for s in &th.open_items {
+            let clean = s.trim();
+            if !clean.is_empty() && !harvest_open_items.iter().any(|p| p == clean) {
+                harvest_open_items.push(clean.to_string());
+            }
+        }
+    }
     let mut actionable_open_items: Vec<String> = Vec::new();
     let mut human_confirmation_items: Vec<String> = Vec::new();
     for item in &harvest_open_items {
-        if is_human_confirmation_open_item(item) {
+        if alignment_positive && is_human_confirmation_open_item(item) {
             human_confirmation_items.push(item.clone());
         } else {
             actionable_open_items.push(item.clone());
@@ -3210,9 +3406,6 @@ fn parse_llm_execution_review_with_harvest_veto(
             "结构化收割存在未闭环项（{}），触发硬阻断",
             missing_points.join("；")
         )
-        .chars()
-        .take(200)
-        .collect()
     } else {
         val.get("summary")
             .and_then(Value::as_str)
@@ -3221,7 +3414,11 @@ fn parse_llm_execution_review_with_harvest_veto(
             .map(str::to_string)
             .unwrap_or_else(|| {
                 if final_passed {
-                    "LLM 核验通过，请人工终验确认。".to_string()
+                    if human_confirmation_items.is_empty() {
+                        "LLM 核验通过，请人工终验确认。".to_string()
+                    } else {
+                        "LLM 核验通过（含待人工确认项，已转人工终验）。".to_string()
+                    }
                 } else if !missing_points.is_empty() {
                     format!("检测到遗漏项：{}", missing_points.join("；"))
                 } else {
@@ -3229,14 +3426,14 @@ fn parse_llm_execution_review_with_harvest_veto(
                 }
             })
     };
-    if final_passed && !human_confirmation_items.is_empty() {
+    if final_passed && !human_confirmation_items.is_empty() && !summary.contains("待人工确认")
+    {
         let suffix = "（含待人工确认项，已转人工终验）";
-        if !summary.contains("待人工确认") && !summary.contains("人工终验") {
-            let max_prefix = 200usize.saturating_sub(suffix.chars().count());
-            let prefix: String = summary.chars().take(max_prefix).collect();
-            summary = format!("{prefix}{suffix}");
-        }
+        let max_prefix = 200usize.saturating_sub(suffix.chars().count());
+        let prefix: String = summary.chars().take(max_prefix).collect();
+        summary = format!("{prefix}{suffix}");
     }
+    summary = summary.chars().take(200).collect();
 
     let followup_instruction = if final_passed {
         None
@@ -5169,7 +5366,7 @@ mod tests {
         let partial_confirm = taskflow_proto::TurnHarvestRecord {
             goal_alignment: Some("PARTIAL".into()),
             open_items: vec!["待用户确认".into()],
-            ..confirm_harvest
+            ..confirm_harvest.clone()
         };
         item.turn_harvest = Some(partial_confirm.clone());
         assert!(!run_rules_execution_review_with_evidence(&legacy_draft, &item, None).passed);
@@ -5177,6 +5374,200 @@ mod tests {
             !parse_llm_execution_review_with_harvest_veto(&llm_pass, Some(&partial_confirm))
                 .unwrap()
                 .passed
+        );
+
+        // 6. Adversarial P0/P1 open_items MUST NOT be exempted from hard veto.
+        for adversarial_gap in [
+            "Fix user review modal crash",
+            "Update manual input validation",
+            "Add unit tests for user confirmation dialog",
+            "Implement manual approval webhook retry",
+            "Fix user avatar preview rendering",
+            "Sanitize username input to prevent XSS",
+            "Fix AWAITING_INPUT user notification bug",
+            "Finish unit tests; awaiting approval to merge",
+            "修复无需用户确认直接删除数据的越权漏洞",
+            "实现无需人工操作的自动故障恢复",
+            "补齐申请人工审批接口的权限校验与单测",
+            "修复邀请用户确认加入工作区邮件链接失效",
+            "实现需用户确认的二次删除弹窗",
+            "修复待人工审批列表接口 500 报错",
+            "补齐由用户选择导出格式的单元测试",
+            "修复等待用户回复超时后状态未重置的 bug",
+            "补齐 E2E 回归测试，待用户确认后发布",
+            "实现数据库迁移脚本，确认后再上线",
+            "待人工审批列表接口 500 报错需修复",
+        ] {
+            let adv_harvest = taskflow_proto::TurnHarvestRecord {
+                open_items: vec![adversarial_gap.into()],
+                ..confirm_harvest.clone()
+            };
+            item.turn_harvest = Some(adv_harvest.clone());
+            assert!(
+                !run_rules_execution_review_with_evidence(&legacy_draft, &item, None).passed,
+                "rules review must NOT exempt execution gap: {adversarial_gap}"
+            );
+            assert!(
+                !parse_llm_execution_review_with_harvest_veto(&llm_pass, Some(&adv_harvest))
+                    .unwrap()
+                    .passed,
+                "LLM veto must NOT exempt execution gap: {adversarial_gap}"
+            );
+        }
+
+        // 7. Expanded genuine Chinese/English confirmation phrases MUST pass under PASS.
+        for genuine_confirm in [
+            "需要用户确认是否实施方案 A",
+            "需要人工确认上线窗口",
+            "请您确认是否执行修复",
+            "待您确认方案",
+            "待用户复核最终文档",
+            "请用户审阅排查报告",
+            "待确认方案后实施",
+            "Please confirm whether to proceed with option A",
+            "Waiting for your approval before applying migration",
+            "Awaiting stakeholder sign-off",
+            "Pending maintainer review",
+        ] {
+            let gen_harvest = taskflow_proto::TurnHarvestRecord {
+                open_items: vec![genuine_confirm.into()],
+                ..confirm_harvest.clone()
+            };
+            item.turn_harvest = Some(gen_harvest.clone());
+            assert!(
+                run_rules_execution_review_with_evidence(&legacy_draft, &item, None).passed,
+                "expected rules pass for genuine confirmation: {genuine_confirm}"
+            );
+            assert!(
+                parse_llm_execution_review_with_harvest_veto(&llm_pass, Some(&gen_harvest))
+                    .unwrap()
+                    .passed,
+                "expected LLM pass for genuine confirmation: {genuine_confirm}"
+            );
+        }
+
+        // 8. P1-5: goal_alignment = None must STILL hard-veto even for confirmation text.
+        let unset_alignment = taskflow_proto::TurnHarvestRecord {
+            goal_alignment: None,
+            open_items: vec!["待用户确认如何处理报错".into()],
+            ..confirm_harvest.clone()
+        };
+        item.turn_harvest = Some(unset_alignment.clone());
+        assert!(!run_rules_execution_review_with_evidence(&legacy_draft, &item, None).passed);
+        assert!(
+            !parse_llm_execution_review_with_harvest_veto(&llm_pass, Some(&unset_alignment))
+                .unwrap()
+                .passed
+        );
+
+        // 9. P1-6: Structured PASS harvest skips prose gap_signals (diagnosis reports mentioning "尚未实现"/"仅输出设计").
+        let diag_harvest = taskflow_proto::TurnHarvestRecord {
+            goal_alignment: Some("PASS".into()),
+            summary: "已完成根因定位。".into(),
+            open_items: vec!["待用户确认是否按方案实施".into()],
+            ..confirm_harvest.clone()
+        };
+        item.structured_outcome = Some(json!({
+            "response_preview": "该模块尚未实现自动折叠，本轮仅输出设计方案，代码改动待后续补充。"
+        }));
+        item.turn_harvest = Some(diag_harvest);
+        assert!(run_rules_execution_review_with_evidence(&legacy_draft, &item, None).passed);
+
+        // 10. P1-7: >8 open_items with a real gap at #9 and #10 still hard-vetoes in LLM parser.
+        let ten_items_harvest = taskflow_proto::TurnHarvestRecord {
+            open_items: vec![
+                "待用户确认 1".into(),
+                "待用户确认 2".into(),
+                "待用户确认 3".into(),
+                "待用户确认 4".into(),
+                "待用户确认 5".into(),
+                "待用户确认 6".into(),
+                "待用户确认 7".into(),
+                "待用户确认 8".into(),
+                "补齐 E2E 回归测试".into(),
+                "补齐前端单测".into(),
+            ],
+            ..confirm_harvest.clone()
+        };
+        let llm_ten =
+            parse_llm_execution_review_with_harvest_veto(&llm_pass, Some(&ten_items_harvest))
+                .unwrap();
+        assert!(!llm_ten.passed);
+        assert!(
+            llm_ten
+                .missing_points
+                .contains(&"补齐 E2E 回归测试".to_string())
+        );
+
+        // 11. P2-4 / P2-6 / P2-7 checks: contiguous index=1, PARTIAL prioritizes real gaps & dedups, 200-char summary cap, tightened L1 hint & conflict summary.
+        assert_eq!(
+            prompt_actions[0].get("index").and_then(Value::as_u64),
+            Some(1)
+        );
+        assert!(!is_synthetic_l1_dispatch_hint(
+            "已绑定目标工作区后需核对环境变量配置"
+        ));
+        assert!(is_synthetic_l1_dispatch_hint(
+            "已绑定目标工作区「X」，可直接确认分派执行"
+        ));
+
+        let partial_priority = taskflow_proto::TurnHarvestRecord {
+            goal_alignment: Some("PARTIAL".into()),
+            open_items: vec![
+                "待用户确认 1".into(),
+                "待用户确认 2".into(),
+                "待用户确认 3".into(),
+                "待用户确认 4".into(),
+                "待用户确认 5".into(),
+                "补齐核心迁移脚本".into(),
+                "补齐核心迁移脚本".into(),
+            ],
+            ..confirm_harvest.clone()
+        };
+        item.turn_harvest = Some(partial_priority);
+        let rules_pri = run_rules_execution_review_with_evidence(&legacy_draft, &item, None);
+        assert!(!rules_pri.passed);
+        assert!(
+            rules_pri
+                .missing_points
+                .contains(&"补齐核心迁移脚本".to_string())
+        );
+        assert_eq!(
+            rules_pri
+                .missing_points
+                .iter()
+                .filter(|p| p.as_str() == "补齐核心迁移脚本")
+                .count(),
+            1
+        );
+
+        let llm_empty_summary = parse_llm_execution_review_with_harvest_veto(
+            &json!({"passed": true, "missing_points": [], "summary": ""}),
+            Some(&confirm_harvest),
+        )
+        .unwrap();
+        assert!(llm_empty_summary.summary.contains("待人工确认"));
+        let llm_long_summary = parse_llm_execution_review_with_harvest_veto(
+            &json!({"passed": true, "missing_points": [], "summary": "长".repeat(300)}),
+            Some(&taskflow_proto::TurnHarvestRecord {
+                open_items: vec![],
+                ..confirm_harvest
+            }),
+        )
+        .unwrap();
+        assert!(llm_long_summary.summary.chars().count() <= 200);
+
+        let conf_draft = mk_draft("@ws-a @ws-b 冲突");
+        let two_ws = vec![
+            mk_ws("ws-a", "Alpha", vec![], vec![]),
+            mk_ws("ws-b", "Beta", vec![], vec![]),
+        ];
+        let l1_conf = run_l1_rules_triage(&conf_draft, &two_ws, None);
+        assert!(
+            l1_conf
+                .organized_summary
+                .as_deref()
+                .is_some_and(|s| s.contains("冲突或歧义") && !s.contains("未命中研发工作区"))
         );
     }
 }
