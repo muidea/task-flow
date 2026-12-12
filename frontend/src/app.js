@@ -1923,6 +1923,16 @@ async function applyHashRoute() {
   }
 }
 
+function syncConsoleImmersiveChrome(tabName) {
+  const isConsole = tabName === 'workspace-console';
+  document.getElementById('app-global-header')?.classList.toggle('hidden', isConsole);
+  document.getElementById('app-main-content')?.classList.toggle('console-immersive-main', isConsole);
+  if (!isConsole) {
+    document.getElementById('wc-ws-manage-menu')?.classList.add('hidden');
+    document.getElementById('wc-more-menu')?.classList.add('hidden');
+  }
+}
+
 function switchTab(tab, opts = {}) {
   const { updateHash = true, _confirmedDiscard = false } = opts;
   const normalized = tab === 'audit' ? 'topology' : tab;
@@ -1940,6 +1950,7 @@ function switchTab(tab, opts = {}) {
     if (!proceeded) return;
   }
   state.activeTab = normalized;
+  syncConsoleImmersiveChrome(normalized);
   if (tab === 'audit') {
     state.topoSubView = 'migrations';
   }
@@ -2030,17 +2041,31 @@ function switchTab(tab, opts = {}) {
 
 function updateAdminAuthBadge() {
   const btn = document.getElementById('admin-auth-btn');
-  if (!btn) return;
+  const sbBtn = document.getElementById('sidebar-auth-btn');
   const hasToken = Boolean(api.getAdminToken());
-  if (!state.adminAuthRequired) {
-    btn.textContent = hasToken ? '免密模式 (已存令牌)' : '免密模式';
-    btn.className = 'px-2 py-0.5 text-[11px] font-medium rounded border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100';
-  } else if (hasToken) {
-    btn.textContent = '访问鉴权已配置';
-    btn.className = 'px-2 py-0.5 text-[11px] font-semibold rounded border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100';
-  } else {
-    btn.textContent = '需配置访问令牌';
-    btn.className = 'px-2 py-0.5 text-[11px] font-semibold rounded border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100';
+  if (btn) {
+    if (!state.adminAuthRequired) {
+      btn.textContent = hasToken ? '免密模式 (已存令牌)' : '免密模式';
+      btn.className = 'px-2 py-0.5 text-[11px] font-medium rounded border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100';
+    } else if (hasToken) {
+      btn.textContent = '访问鉴权已配置';
+      btn.className = 'px-2 py-0.5 text-[11px] font-semibold rounded border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100';
+    } else {
+      btn.textContent = '需配置访问令牌';
+      btn.className = 'px-2 py-0.5 text-[11px] font-semibold rounded border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100';
+    }
+  }
+  if (sbBtn) {
+    if (!state.adminAuthRequired) {
+      sbBtn.textContent = hasToken ? '免密·已存' : '免密模式';
+      sbBtn.className = 'sb-label px-1.5 py-0.5 rounded border border-slate-700 bg-slate-800/80 hover:bg-slate-800 text-[10px] text-slate-300 shrink-0';
+    } else if (hasToken) {
+      sbBtn.textContent = '鉴权就绪';
+      sbBtn.className = 'sb-label px-1.5 py-0.5 rounded border border-emerald-500/40 bg-emerald-950/60 hover:bg-emerald-900/60 text-[10px] text-emerald-300 font-semibold shrink-0';
+    } else {
+      sbBtn.textContent = '需配置令牌';
+      sbBtn.className = 'sb-label px-1.5 py-0.5 rounded border border-rose-500/50 bg-rose-950/70 hover:bg-rose-900/70 text-[10px] text-rose-300 font-semibold shrink-0';
+    }
   }
 }
 
@@ -2490,15 +2515,23 @@ function render() {
     nodeWarn.classList.toggle('hidden', nodeWarnCount === 0);
   }
 
+  const curVer = state.updateStatus?.control_version || '';
+  const latest = state.updateStatus?.latest_release?.version || '';
+  const hasUpdate = Boolean(latest && curVer && latest !== curVer);
+  const verText = curVer ? `v${curVer.replace(/^v/i, '')}${hasUpdate ? ' · 有更新' : ''}` : 'v--';
   const verBadge = document.getElementById('header-version-badge');
   if (verBadge) {
-    const curVer = state.updateStatus?.control_version || '';
-    const latest = state.updateStatus?.latest_release?.version || '';
-    const hasUpdate = Boolean(latest && curVer && latest !== curVer);
-    verBadge.textContent = curVer ? `v${curVer.replace(/^v/i, '')}${hasUpdate ? ' · 有更新' : ''}` : 'v--';
+    verBadge.textContent = verText;
     verBadge.className = hasUpdate
-      ? 'px-2 py-0.5 text-[11px] font-mono font-semibold rounded border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 cursor-pointer'
-      : 'px-2 py-0.5 text-[11px] font-mono rounded border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 cursor-pointer';
+      ? 'lg:hidden px-2 py-0.5 text-[11px] font-mono font-semibold rounded border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 cursor-pointer'
+      : 'lg:hidden px-2 py-0.5 text-[11px] font-mono rounded border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 cursor-pointer';
+  }
+  const sbVer = document.getElementById('sidebar-console-version');
+  if (sbVer) {
+    sbVer.textContent = curVer ? `${verText} ⓘ` : '控制台';
+    sbVer.className = hasUpdate
+      ? 'mt-0.5 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-500/35 hover:bg-indigo-500/50 border border-indigo-300/60 text-[10px] font-mono font-semibold text-white leading-tight transition'
+      : 'mt-0.5 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-500/20 hover:bg-indigo-500/35 border border-indigo-400/30 text-[10px] font-mono font-semibold text-indigo-200 leading-tight transition';
   }
 
   const tab = state.activeTab || 'overview';
@@ -3628,8 +3661,13 @@ function renderWorkspaceConsoleHarvestAuditPill() {
   }
   const meta = formatHarvestAuditLevelMeta(report.level);
   const pending = Number(report.pending_dispatched_drafts || 0);
+  const isHealthyQuiet = String(report.level || '').toUpperCase() === 'HEALTHY' && pending === 0;
   const suffix = pending > 0 ? ` · ${pending} 待验收` : '';
-  const html = `<button type="button" data-open-harvest-audit="${esc(wsId)}" class="px-2 py-0.5 rounded-full border text-[11px] font-semibold ${meta.pillCls}" title="查看工作区轮次收割、交付同步与清理审计">回收健康: ${esc(meta.label)}${esc(suffix)}</button>`;
+  const pillCls = isHealthyQuiet
+    ? 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
+    : meta.pillCls;
+  const labelText = isHealthyQuiet ? `✓ ${meta.label}` : `回收: ${meta.label}${suffix}`;
+  const html = `<button type="button" data-open-harvest-audit="${esc(wsId)}" class="px-2 py-0.5 rounded-full border text-[11px] font-semibold ${pillCls}" title="查看工作区轮次收割、交付同步与清理审计">${esc(labelText)}</button>`;
   pill.classList.remove('hidden');
   setInnerHtmlIfChanged(pill, html);
 }
@@ -4037,7 +4075,17 @@ function renderWsDetail(opts = {}) {
         <div class="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">工作目录 (work_dir)</div><div class="badge-mono font-semibold text-slate-800 truncate">workspaces/${esc(w.work_dir || w.workspace_id)}</div></div>
         <div class="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">临时目录 (tmp/)</div><div class="badge-mono text-slate-700 truncate">tmp/ (仅本机，不迁移)</div></div>
         <div class="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">中间数据目录 (data_dir)</div><div class="badge-mono text-cyan-900 truncate" title="${esc(pdsSummary)}">${esc(pdsSummary)}</div></div>
-        <div class="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">默认 ACP 模型</div><div class="badge-mono font-semibold ${w.default_acp_model ? 'text-indigo-800' : 'text-slate-500'} truncate" title="${esc(w.default_acp_model || '跟随全局默认')}">${esc(w.default_acp_model ? `${w.default_acp_model}${w.default_acp_thought_level ? ` · ${w.default_acp_thought_level}` : ''}` : '跟随全局默认')}</div></div>
+        <div class="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200"><div class="text-slate-500">默认 ACP 模型</div><div class="badge-mono font-semibold ${w.default_acp_model ? 'text-indigo-800' : 'text-slate-500'} truncate" title="${esc(w.default_acp_model || '跟随全局默认')}">${esc((() => {
+          if (!w.default_acp_model) return '跟随全局默认';
+          const modelObj = AGY_FALLBACK_MODEL_OPTIONS.find(m => m.value === w.default_acp_model);
+          const modelDisplay = modelObj?.name || w.default_acp_model;
+          const effMeta = resolveEffortDisplayMeta({
+            modelId: w.default_acp_model,
+            modelName: modelDisplay,
+            thoughtLevel: w.default_acp_thought_level || '',
+          });
+          return `${modelDisplay} · Effort: ${effMeta.label}`;
+        })())}</div></div>
       </div>
       ${w.last_error ? `<div class="col-span-full text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5">${esc(w.last_error)}</div>` : ''}
     </div>
@@ -4725,9 +4773,52 @@ async function sendUrgentAcpWorkspaceTurn(promptItem, opts = {}) {
   }
 }
 
+const ACP_STALLED_SILENCE_SEC = 180;
+
+function renderWorkspaceConsoleHostAndSsePill() {
+  const hostEl = document.getElementById('wc-hosting-badge');
+  if (!hostEl) return;
+  const lc = state.liveConsole;
+  if (!lc?.open || !lc.wsId) return;
+  const w = getConsoleWorkspace();
+  const nodeId = w?.assigned_node_id || lc.snapshot?.node_id || null;
+  const epoch = w?.current_epoch ?? lc.epoch ?? 1;
+  const degraded = Boolean(nodeId && lc.interactive && lc.sseTone && lc.sseTone !== 'emerald');
+  if (!nodeId) {
+    hostEl.className = 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-slate-100 text-slate-700 border-slate-200';
+    if (hostEl.dataset) hostEl.dataset.sseReconnect = '';
+    hostEl.title = '未托管，发送指令时按需调度';
+    setInnerHtmlIfChanged(hostEl, '<span>未托管</span>');
+    return;
+  }
+  if (degraded) {
+    const isError = lc.sseTone === 'rose';
+    hostEl.className = isError
+      ? 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 cursor-pointer'
+      : 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 cursor-pointer';
+    if (hostEl.dataset) hostEl.dataset.sseReconnect = '1';
+    hostEl.title = `实时数据流状态异常，点击立即重连 (Epoch ${epoch})`;
+    setInnerHtmlIfChanged(
+      hostEl,
+      `<span>⚠ ${esc(nodeId)} · ${esc(lc.sseLabel || '连接中断')}（重连）</span>`
+    );
+    return;
+  }
+  const dotCls = lc.interactive
+    ? 'w-1.5 h-1.5 rounded-full bg-emerald-500'
+    : 'w-1.5 h-1.5 rounded-full bg-slate-400';
+  hostEl.className = lc.interactive
+    ? 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-emerald-50 text-emerald-700 border-emerald-200'
+    : 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-slate-100 text-slate-700 border-slate-200';
+  if (hostEl.dataset) hostEl.dataset.sseReconnect = '';
+  hostEl.title = `已托管 @ ${nodeId} · Epoch ${epoch} · ${lc.sseLabel || (lc.interactive ? 'SSE 实时连接中' : '离线快照')}`;
+  setInnerHtmlIfChanged(hostEl, `<span class="${dotCls}"></span><span>${esc(nodeId)}</span>`);
+}
+
 function setSseBadge(label, cls) {
   const lc = state.liveConsole;
   const prevTone = lc?.sseTone || 'slate';
+  const prevLabel = lc?.sseLabel || '';
   if (lc) {
     lc.sseLabel = label || '';
     if (String(cls || '').includes('emerald')) lc.sseTone = 'emerald';
@@ -4738,24 +4829,14 @@ function setSseBadge(label, cls) {
   const el = document.getElementById('wc-sse-badge');
   if (el) {
     el.textContent = label;
-    el.className = `px-2 py-0.5 rounded-full border text-[11px] font-semibold ${cls}`;
   }
-  if (lc?.open && lc.channel === 'acp' && prevTone !== lc.sseTone) {
+  renderWorkspaceConsoleHostAndSsePill();
+  if (
+    lc?.open &&
+    lc.channel === 'acp' &&
+    (prevTone !== lc.sseTone || (lc.sseTone !== 'emerald' && prevLabel !== lc.sseLabel))
+  ) {
     renderAcpStatusIndicators();
-    return;
-  }
-  const barStreamEl = document.getElementById('wc-acp-bar-sse');
-  if (barStreamEl && lc) {
-    const toneCls =
-      lc.sseTone === 'emerald'
-        ? 'border-emerald-200 bg-white text-emerald-700'
-        : lc.sseTone === 'amber'
-          ? 'border-amber-200 bg-white text-amber-800'
-          : lc.sseTone === 'rose'
-            ? 'border-rose-200 bg-white text-rose-700'
-            : 'border-slate-200 bg-white text-slate-600';
-    barStreamEl.className = `px-2 py-0.5 rounded-full border text-[10px] font-semibold ${toneCls}`;
-    barStreamEl.textContent = lc.sseLabel || '未连接';
   }
 }
 
@@ -4798,13 +4879,20 @@ function updateAcpClockDomOnly() {
     return;
   }
   const st = deriveAcpExecutionStatus();
-  const sig = `${st.code}:${st.isLongSilence}:${st.tone}`;
+  const isStalled = Boolean(st.isBusy && st.silentSec != null && st.silentSec >= ACP_STALLED_SILENCE_SEC);
+  const sig = `${st.code}:${st.isLongSilence}:${isStalled}:${st.tone}`;
   if (lc._lastStatusSig && sig !== lc._lastStatusSig) {
     renderAcpStatusIndicators();
     return;
   }
   document.querySelectorAll('[data-acp-elapsed]').forEach(el => {
-    el.textContent = st.elapsedSec != null ? `已运行 ${formatElapsedClock(st.elapsedSec)}` : '';
+    const clock = formatElapsedClock(st.elapsedSec);
+    el.textContent =
+      st.elapsedSec != null
+        ? el.dataset?.acpElapsed === 'compact'
+          ? clock
+          : `已运行 ${clock}`
+        : '';
   });
   document.querySelectorAll('[data-acp-silent]').forEach(el => {
     if (st.silentSec == null) {
@@ -5499,11 +5587,11 @@ function syncWorkspaceConsoleHeaderMeta() {
   const w = getConsoleWorkspace();
   const switcher = document.getElementById('wc-ws-switcher');
   if (switcher && state.allWorkspaces.length) {
-    const sig = state.allWorkspaces.map(x => `${x.workspace_id}:${x.status}`).join('|');
+    const sig = state.allWorkspaces.map(x => `${x.workspace_id}:${x.status}:${x.name || ''}`).join('|');
     if (switcher.dataset.sig !== sig) {
       switcher.dataset.sig = sig;
       switcher.innerHTML = state.allWorkspaces
-        .map(x => `<option value="${esc(x.workspace_id)}">${esc(x.workspace_id)} · ${esc(x.name)}</option>`)
+        .map(x => `<option value="${esc(x.workspace_id)}">${esc(x.name || x.workspace_id)} · ${esc(x.workspace_id)}</option>`)
         .join('');
     }
     switcher.value = lc.wsId;
@@ -5523,32 +5611,25 @@ function syncWorkspaceConsoleHeaderMeta() {
     stEl.textContent = sm.label;
   }
 
-  const nodeId = w?.assigned_node_id || lc.snapshot?.node_id || null;
   const epoch = w?.current_epoch ?? lc.epoch ?? 1;
-  const hostEl = document.getElementById('wc-hosting-badge');
-  if (hostEl) {
-    if (nodeId) {
-      hostEl.className = 'px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-emerald-50 text-emerald-700 border-emerald-200';
-      hostEl.textContent = `已托管 @ ${nodeId} (Epoch ${epoch})`;
-    } else {
-      hostEl.className = 'px-2.5 py-0.5 rounded-full border text-[11px] font-semibold bg-slate-100 text-slate-700 border-slate-200';
-      hostEl.textContent = '未托管 (按需调度)';
-    }
-  }
+  renderWorkspaceConsoleHostAndSsePill();
 
   const lifeEl = document.getElementById('wc-lifecycle-actions');
-  if (lifeEl && w) {
+  const pauseSlotEl = document.getElementById('wc-manage-pause-slot');
+  if (w) {
     const ver = w.version ?? 0;
     const idAttr = esc(w.workspace_id);
     let lifeHtml = '';
+    let pauseMenuHtml = '';
     if (st === 'PAUSED') {
-      lifeHtml = `<button type="button" data-action="ws-action" data-act="RESUME" data-ver="${ver}" data-id="${idAttr}" class="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 font-semibold">恢复运行</button>`;
+      lifeHtml = `<button type="button" data-action="ws-action" data-act="RESUME" data-ver="${ver}" data-id="${idAttr}" class="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 font-semibold">▶ 恢复运行</button>`;
     } else if (st === 'BLOCKED' || st === 'IDLE') {
-      lifeHtml = `<button type="button" data-action="ws-action" data-act="START" data-ver="${ver}" data-id="${idAttr}" class="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 font-semibold">${st === 'BLOCKED' ? '重试启动' : '启动'}</button>`;
+      lifeHtml = `<button type="button" data-action="ws-action" data-act="START" data-ver="${ver}" data-id="${idAttr}" class="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 font-semibold">${st === 'BLOCKED' ? '▶ 重试启动' : '▶ 启动'}</button>`;
     } else if (st === 'ACTIVE' || st === 'AWAITING_INPUT') {
-      lifeHtml = `<button type="button" data-action="ws-action" data-act="PAUSE" data-ver="${ver}" data-id="${idAttr}" class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-medium text-slate-700">暂停</button>`;
+      pauseMenuHtml = `<button type="button" data-action="ws-action" data-act="PAUSE" data-ver="${ver}" data-id="${idAttr}" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-50 text-slate-700 font-medium">暂停工作区</button>`;
     }
-    setInnerHtmlIfChanged(lifeEl, lifeHtml);
+    if (lifeEl) setInnerHtmlIfChanged(lifeEl, lifeHtml);
+    if (pauseSlotEl) setInnerHtmlIfChanged(pauseSlotEl, pauseMenuHtml);
   }
 
   const migBtn = document.getElementById('wc-act-migrate');
@@ -5559,8 +5640,10 @@ function syncWorkspaceConsoleHeaderMeta() {
   const metaEl = document.getElementById('wc-ws-meta');
   if (metaEl) {
     const rev = w?.context_revision ?? 0;
-    const sha = (w?.head_commit_sha || '--').slice(0, 8);
-    metaEl.textContent = `workspaces/${w?.work_dir || lc.wsId} · Epoch ${epoch} · v${rev} · ${sha}`;
+    const shaFull = w?.head_commit_sha || '--';
+    const sha = shaFull.slice(0, 8);
+    metaEl.textContent = `rev ${rev} · ${sha}`;
+    metaEl.title = `工作目录: workspaces/${w?.work_dir || lc.wsId} · Epoch ${epoch} · 上下文版本 v${rev} · Commit ${shaFull}`;
   }
 
   const card = document.getElementById('wc-main-card');
@@ -5573,7 +5656,7 @@ function syncWorkspaceConsoleHeaderMeta() {
   if (exitFsBtn) exitFsBtn.classList.toggle('hidden', !isFs);
   if (fsTitle) {
     fsTitle.classList.toggle('hidden', !isFs);
-    fsTitle.textContent = isFs ? `${lc.wsId} · ${wsName}` : '';
+    fsTitle.textContent = isFs ? `${wsName} · ${sm.label}` : '';
   }
   renderWorkspaceConsolePendingBanner();
   renderWorkspaceConsoleGitPill();
@@ -6260,6 +6343,95 @@ function isOrchestratorModel(modelId, modelName) {
   return id.includes('orchestrator') || name.includes('orchestrator');
 }
 
+function normalizeEffortLevelKey(raw) {
+  const val = String(raw || '').trim().toLowerCase();
+  if (!val) return '';
+  if (val === 'extra' || val === 'extra_high' || val === 'x-high') return 'xhigh';
+  return val;
+}
+
+function getEffortBadgeClasses(levelKey, isAdaptive = false) {
+  if (isAdaptive) {
+    return 'border-violet-200 bg-violet-50 text-violet-700';
+  }
+  switch (normalizeEffortLevelKey(levelKey)) {
+    case 'none':
+    case 'minimal':
+    case 'low':
+      return 'border-sky-200 bg-sky-50 text-sky-700';
+    case 'medium':
+      return 'border-indigo-200 bg-indigo-50 text-indigo-700';
+    case 'high':
+      return 'border-purple-200 bg-purple-50 text-purple-800';
+    case 'xhigh':
+    case 'max':
+      return 'border-fuchsia-200 bg-fuchsia-50 text-fuchsia-800';
+    default:
+      return 'border-slate-200 bg-slate-50 text-slate-600';
+  }
+}
+
+function formatEffortDisplayLabel(rawLevel, explicitName = '') {
+  const cleanName = String(explicitName || '').trim();
+  if (cleanName) return cleanName;
+  const key = normalizeEffortLevelKey(rawLevel);
+  if (!key) return '默认';
+  const map = {
+    none: 'None',
+    low: 'Low',
+    medium: 'Medium',
+    high: 'High',
+    xhigh: 'XHigh',
+    max: 'Max',
+  };
+  return map[key] || String(rawLevel || '').trim();
+}
+
+function resolveEffortDisplayMeta({
+  modelId = '',
+  modelName = '',
+  thoughtLevel = '',
+  thoughtLevelName = '',
+  availableThoughtLevels = [],
+} = {}) {
+  const isOrch = isOrchestratorModel(modelId, modelName);
+  const hasExplicit = Boolean(String(thoughtLevel || '').trim() || String(thoughtLevelName || '').trim());
+  const hasServerChoices = Array.isArray(availableThoughtLevels) && availableThoughtLevels.length > 0;
+  if (hasExplicit) {
+    const levelKey = normalizeEffortLevelKey(thoughtLevel || thoughtLevelName);
+    const label = formatEffortDisplayLabel(thoughtLevel, thoughtLevelName);
+    return {
+      isOrch,
+      isAdaptive: false,
+      hasExplicit: true,
+      levelKey,
+      label,
+      tooltip: `当前思考等级 (Effort): ${thoughtLevel || label}`,
+      badgeCls: getEffortBadgeClasses(levelKey, false),
+    };
+  }
+  if (isOrch && !hasServerChoices) {
+    return {
+      isOrch: true,
+      isAdaptive: true,
+      hasExplicit: false,
+      levelKey: 'adaptive',
+      label: '自适应',
+      tooltip: 'Orchestrator 由规划/执行双阶段自动调度推理强度，无需手动指定',
+      badgeCls: getEffortBadgeClasses('adaptive', true),
+    };
+  }
+  return {
+    isOrch,
+    isAdaptive: false,
+    hasExplicit: false,
+    levelKey: '',
+    label: '默认',
+    tooltip: '当前模型使用默认思考等级 (Effort)',
+    badgeCls: getEffortBadgeClasses('', false),
+  };
+}
+
 function stripConsolePreviewMarkdown(raw) {
   return String(raw || '')
     .replace(/```[\s\S]*?```/g, ' ')
@@ -6315,11 +6487,28 @@ function syncAcpDefaultSelectPair(modelInputId, thoughtSelectId, initialModel = 
 
   const syncThoughtDisable = () => {
     const isOrch = isOrchestratorModel(modelEl.value, '');
+    const defaultOpt = thoughtSel.querySelector?.('option[value=""]') || thoughtSel.options?.[0] || null;
     if (isOrch) {
+      if (defaultOpt) {
+        defaultOpt.textContent = '自适应（自动调度）';
+      } else if (typeof thoughtSel.innerHTML === 'string') {
+        thoughtSel.innerHTML = thoughtSel.innerHTML.replace(
+          /<option value="">[^<]*<\/option>/,
+          '<option value="">自适应（自动调度）</option>'
+        );
+      }
       thoughtSel.value = '';
       thoughtSel.disabled = true;
-      thoughtSel.title = 'Orchestrator 模型无需单独配置思考等级';
+      thoughtSel.title = 'Orchestrator 由规划/执行双阶段自动调度推理强度，无需单独配置';
     } else {
+      if (defaultOpt) {
+        defaultOpt.textContent = '默认 / 不指定';
+      } else if (typeof thoughtSel.innerHTML === 'string') {
+        thoughtSel.innerHTML = thoughtSel.innerHTML.replace(
+          /<option value="">[^<]*<\/option>/,
+          '<option value="">默认 / 不指定</option>'
+        );
+      }
       thoughtSel.disabled = false;
       thoughtSel.title = '未选择 Orchestrator 时可指定默认思考等级 / Effort';
     }
@@ -6506,7 +6695,12 @@ function resolveActiveSessionModelEffort(sessionKey = null) {
         : [];
   const modelCleared = Boolean(bucket?._modelCleared);
   const thoughtCleared = Boolean(bucket?._thoughtLevelCleared);
-  const availableThoughtLevels = thoughtCleared
+  const isPendingSwitchToOrch = Boolean(
+    bucket?.pendingModel &&
+      bucket.pendingModel !== (bucket?.currentModel || snapSess?.current_model || '') &&
+      isOrchestratorModel(bucket.pendingModel, '')
+  );
+  const availableThoughtLevels = isPendingSwitchToOrch
     ? []
     : Array.isArray(bucket?.availableThoughtLevels) && bucket.availableThoughtLevels.length > 0
       ? bucket.availableThoughtLevels
@@ -6642,6 +6836,9 @@ function renderAcpModelEffortPill() {
   );
   const switching = Boolean(lc._switchingAcpConfig);
   const disabledAttr = st.isBusy || switching ? 'disabled' : '';
+  const modelTitle = st.isBusy
+    ? `当前轮次执行中，完成后可切换模型（当前: ${meta.modelId || '服务端默认'}）`
+    : `当前 ACP 模型: ${meta.modelId || '服务端默认'}（点击切换）`;
   const parts = [];
 
   if (modelChoices.length > 0) {
@@ -6658,15 +6855,15 @@ function renderAcpModelEffortPill() {
       ),
     ].join('');
     parts.push(
-      `<label class="inline-flex items-center gap-1 text-[11px]" title="当前 ACP 模型: ${esc(meta.modelId || '服务端默认')}（可切换 Orchestrator 等模型）">` +
-        `<span class="${isOrch ? 'text-violet-800 font-bold' : 'text-indigo-800 font-semibold'}">${isOrch ? 'Orchestrator' : '模型'}</span>` +
-        `<select data-acp-config-select="model" ${disabledAttr} class="px-1.5 py-0.5 rounded border ${isOrch ? 'border-violet-300 bg-violet-50 text-violet-900' : 'border-indigo-200 bg-white text-indigo-900'} font-mono text-[11px] font-semibold max-w-[180px] disabled:opacity-50">${optsHtml}</select>` +
+      `<label class="inline-flex items-center gap-1 text-[11px]" title="${esc(modelTitle)}">` +
+        `<span class="text-slate-600 font-semibold">模型</span>` +
+        `<select data-acp-config-select="model" ${disabledAttr} class="px-1.5 py-0.5 rounded border ${isOrch ? 'border-violet-300 bg-white text-violet-900' : 'border-indigo-200 bg-white text-indigo-900'} font-mono text-[11px] font-semibold max-w-[180px] disabled:opacity-60">${optsHtml}</select>` +
         `</label>`
     );
   } else if (meta.modelId) {
     const modelLabel = meta.modelName || meta.modelId;
     parts.push(
-      `<span class="badge-mono font-semibold ${isOrch ? 'text-violet-900' : 'text-indigo-900'}" title="当前 ACP 模型: ${esc(meta.modelId)}">${isOrch ? 'Orchestrator · ' : '模型 '}${esc(modelLabel)}</span>`
+      `<span class="badge-mono font-semibold ${isOrch ? 'text-violet-900' : 'text-indigo-900'}" title="${esc(modelTitle)}">模型 ${esc(modelLabel)}</span>`
     );
   }
 
@@ -6682,35 +6879,49 @@ function renderAcpModelEffortPill() {
       : !isOrch && profile === 'agy' && (meta.modelId || meta.thoughtLevel)
         ? AGY_FALLBACK_THOUGHT_LEVELS
         : [];
-  const showThought = !isOrch && (Boolean(meta.thoughtLevel) || thoughtChoices.length > 0);
-  if (showThought) {
-    if (thoughtChoices.length > 0) {
-      const hasCurTl = Boolean(
-        meta.thoughtLevel && thoughtChoices.some(t => t.value === meta.thoughtLevel)
-      );
-      const clearTlLabel = hasLiveSession ? '清除默认（下个会话生效）' : '默认';
-      const tlOptsHtml = [
-        `<option value="" ${!meta.thoughtLevel ? 'selected' : ''}>${clearTlLabel}</option>`,
-        meta.thoughtLevel && !hasCurTl
-          ? `<option value="${esc(meta.thoughtLevel)}" selected>${esc(meta.thoughtLevelName || meta.thoughtLevel)}</option>`
-          : '',
-        ...thoughtChoices.map(
-          t =>
-            `<option value="${esc(t.value)}" ${meta.thoughtLevel === t.value ? 'selected' : ''}>${esc(t.name)}</option>`
-        ),
-      ].join('');
-      parts.push(
-        `<label class="inline-flex items-center gap-1 text-[10px]" title="当前思考等级 (Effort): ${esc(meta.thoughtLevel || '默认')}">` +
-          `<span class="text-indigo-700 font-semibold">Effort</span>` +
-          `<select data-acp-config-select="thought_level" ${disabledAttr} class="px-1 py-0.5 rounded border border-indigo-200 bg-white text-indigo-800 font-mono text-[10px] font-semibold disabled:opacity-50">${tlOptsHtml}</select>` +
-          `</label>`
-      );
-    } else if (meta.thoughtLevel) {
-      const effortLabel = meta.thoughtLevelName || meta.thoughtLevel;
-      parts.push(
-        `<span class="px-1.5 py-0.5 rounded bg-white/90 border border-indigo-200 text-indigo-700 badge-mono text-[10px] font-semibold" title="当前思考等级 (Effort): ${esc(meta.thoughtLevel)}">Effort: ${esc(effortLabel)}</span>`
-      );
-    }
+  const effortMeta = resolveEffortDisplayMeta({
+    modelId: meta.modelId,
+    modelName: meta.modelName,
+    thoughtLevel: meta.thoughtLevel,
+    thoughtLevelName: meta.thoughtLevelName,
+    availableThoughtLevels: thoughtChoices,
+  });
+
+  if (parts.length > 0) {
+    parts.push('<span class="w-px h-3.5 bg-slate-300/80 shrink-0" aria-hidden="true"></span>');
+  }
+
+  if (thoughtChoices.length > 0) {
+    const hasCurTl = Boolean(
+      meta.thoughtLevel && thoughtChoices.some(t => t.value === meta.thoughtLevel)
+    );
+    const clearTlLabel = hasLiveSession ? '清除默认（下个会话生效）' : '默认';
+    const tlOptsHtml = [
+      `<option value="" ${!meta.thoughtLevel ? 'selected' : ''}>${clearTlLabel}</option>`,
+      meta.thoughtLevel && !hasCurTl
+        ? `<option value="${esc(meta.thoughtLevel)}" selected>${esc(meta.thoughtLevelName || meta.thoughtLevel)}</option>`
+        : '',
+      ...thoughtChoices.map(
+        t =>
+          `<option value="${esc(t.value)}" ${meta.thoughtLevel === t.value ? 'selected' : ''}>${esc(t.name)}</option>`
+      ),
+    ].join('');
+    const effTitle = st.isBusy
+      ? `当前轮次执行中，完成后可调整思考等级（当前: ${meta.thoughtLevel || '默认'}）`
+      : effortMeta.tooltip;
+    parts.push(
+      `<label class="inline-flex items-center gap-1 text-[10px]" title="${esc(effTitle)}">` +
+        `<span class="text-slate-600 font-semibold">Effort</span>` +
+        `<select data-acp-config-select="thought_level" ${disabledAttr} class="px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold disabled:opacity-60 ${effortMeta.badgeCls}">${tlOptsHtml}</select>` +
+        `</label>`
+    );
+  } else {
+    parts.push(
+      `<span class="inline-flex items-center gap-1 text-[10px]" title="${esc(effortMeta.tooltip)}">` +
+        `<span class="text-slate-600 font-semibold">Effort</span>` +
+        `<span class="px-1.5 py-0.5 rounded border badge-mono text-[10px] font-semibold ${effortMeta.badgeCls}">${esc(effortMeta.label)}</span>` +
+        `</span>`
+    );
   }
 
   const pillCls = isOrch
@@ -6722,6 +6933,24 @@ function renderAcpModelEffortPill() {
   pill.classList.remove('hidden');
 }
 
+function syncComposerStopButton(st = deriveAcpExecutionStatus()) {
+  const lc = state.liveConsole;
+  const stopBtn = document.getElementById('wc-stop-turn-btn');
+  if (!stopBtn) return;
+  const canStop = Boolean(
+    lc?.open &&
+      lc.channel === 'acp' &&
+      st?.isBusy &&
+      st.code !== 'migrating' &&
+      lc.interactive
+  );
+  stopBtn.classList.toggle('hidden', !canStop);
+  if (canStop) {
+    stopBtn.disabled = Boolean(lc._urgentInterrupting);
+    stopBtn.textContent = lc._urgentInterrupting ? '中断中...' : '停止';
+  }
+}
+
 function renderAcpStatusIndicators() {
   const lc = state.liveConsole;
   const pill = document.getElementById('wc-acp-status-pill');
@@ -6729,42 +6958,63 @@ function renderAcpStatusIndicators() {
   if (!lc?.open || lc.channel === 'pty') {
     pill?.classList.add('hidden');
     bar?.classList.add('hidden');
+    document.getElementById('wc-stop-turn-btn')?.classList.add('hidden');
     stopAcpStatusTicker();
     return;
   }
 
   const st = deriveAcpExecutionStatus();
-  lc._lastStatusSig = `${st.code}:${st.isLongSilence}:${st.tone}`;
+  const isStalled = Boolean(
+    st.isBusy && st.silentSec != null && st.silentSec >= ACP_STALLED_SILENCE_SEC
+  );
+  lc._lastStatusSig = `${st.code}:${st.isLongSilence}:${isStalled}:${st.tone}`;
   const pillToneCls =
     st.tone === 'emerald'
-      ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+      ? 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
       : st.tone === 'amber'
-        ? 'border-amber-200 bg-amber-50 text-amber-800'
+        ? 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100'
         : st.tone === 'violet'
-          ? 'border-violet-200 bg-violet-50 text-violet-700'
+          ? 'border-violet-200 bg-violet-50 text-violet-700 hover:bg-violet-100'
           : st.tone === 'rose'
-            ? 'border-rose-200 bg-rose-50 text-rose-700'
+            ? 'border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
             : 'border-slate-200 bg-white text-slate-600';
 
   if (pill) {
-    pill.classList.remove('hidden');
-    const pillCls = `inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold ${pillToneCls}`;
-    if (pill.className !== pillCls) pill.className = pillCls;
-    const dotCls = st.pulsing ? 'w-2 h-2 rounded-full bg-current acp-pulse-dot' : 'w-1.5 h-1.5 rounded-full bg-current opacity-70';
-    const pillHtml = `<span class="${dotCls}"></span><span>${esc(st.shortLabel)}</span>${st.isBusy && st.elapsedSec != null ? `<span data-acp-elapsed class="badge-mono text-[10px] opacity-85">已运行 ${formatElapsedClock(st.elapsedSec)}</span>` : ''}`;
-    setInnerHtmlIfChanged(pill, pillHtml);
-    if (pill.title !== st.detail) pill.title = st.detail;
+    if (!st.isBusy) {
+      pill.classList.add('hidden');
+      setInnerHtmlIfChanged(pill, '');
+    } else {
+      pill.classList.remove('hidden');
+      const pillCls = `inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold cursor-pointer ${pillToneCls}`;
+      if (pill.className !== pillCls) pill.className = pillCls;
+      const dotCls = st.pulsing
+        ? 'w-2 h-2 rounded-full bg-current acp-pulse-dot'
+        : 'w-1.5 h-1.5 rounded-full bg-current opacity-70';
+      const clockHtml =
+        st.elapsedSec != null
+          ? `<span data-acp-elapsed="compact" class="badge-mono text-[10px] opacity-85">${formatElapsedClock(st.elapsedSec)}</span>`
+          : '';
+      setInnerHtmlIfChanged(pill, `<span class="${dotCls}"></span><span>${esc(st.shortLabel)}</span>${clockHtml}`);
+      const tip = st.code === 'busy_other_session' ? `点击切换到运行中会话 ${st.runningSessionKey}` : `${st.detail}（点击定位到最新内容）`;
+      if (pill.title !== tip) pill.title = tip;
+    }
   }
 
-  const sseWarn =
-    lc.interactive && lc.sseTone && lc.sseTone !== 'emerald' && lc.sseLabel;
+  syncComposerStopButton(st);
+
+  const sseWarn = Boolean(
+    lc.interactive && lc.sseTone && lc.sseTone !== 'emerald' && lc.sseLabel
+  );
   const showBar =
     lc.channel === 'acp' &&
-    (st.isBusy ||
+    (st.code === 'busy_other_session' ||
+      st.code === 'busy_other_item' ||
+      st.code === 'migrating' ||
       st.code === 'blocked' ||
       st.code === 'paused' ||
-      sseWarn ||
-      (lc.queuedPrompts && lc.queuedPrompts.length > 0));
+      st.code === 'awaiting_approval' ||
+      isStalled ||
+      sseWarn);
 
   if (bar) {
     bar.classList.toggle('hidden', !showBar);
@@ -6772,62 +7022,52 @@ function renderAcpStatusIndicators() {
       const barToneCls =
         st.code === 'blocked' || lc.sseTone === 'rose'
           ? 'acp-status-bar-error'
-          : st.code === 'awaiting_approval'
-            ? 'acp-status-bar-waiting'
-            : st.tone === 'amber' || lc.sseTone === 'amber'
-              ? 'acp-status-bar-silent'
-              : st.isBusy
-                ? 'acp-status-bar-running'
-                : 'bg-slate-50/95 border-t border-slate-200 text-slate-700';
+          : st.code === 'busy_other_session'
+            ? 'acp-status-bar-other-session'
+            : st.code === 'awaiting_approval'
+              ? 'acp-status-bar-waiting'
+              : 'acp-status-bar-silent';
       const barCls = `px-4 py-2 border-t flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0 ${barToneCls}`;
       if (bar.className !== barCls) bar.className = barCls;
 
-      const sseCls =
-        lc.sseTone === 'emerald'
-          ? 'border-emerald-200 bg-white text-emerald-700'
-          : lc.sseTone === 'amber'
-            ? 'border-amber-200 bg-white text-amber-800'
-            : lc.sseTone === 'rose'
-              ? 'border-rose-200 bg-white text-rose-700'
-              : 'border-slate-200 bg-white text-slate-600';
-
+      const reconnectBtn = sseWarn
+        ? `<button type="button" data-action="wc-reconnect-sse" class="px-2 py-0.5 rounded-md border border-rose-200 bg-white hover:bg-rose-50 text-rose-700 font-semibold">重连数据流</button>`
+        : '';
       const switchSessBtn =
         st.code === 'busy_other_session' && st.runningSessionKey
-          ? `<button type="button" data-action="wc-switch-running-session" data-session="${esc(st.runningSessionKey)}" class="px-2 py-0.5 rounded-md border border-amber-300 bg-white hover:bg-amber-50 text-amber-900 font-semibold">切到 ${esc(st.runningSessionKey)}</button>`
+          ? `<button type="button" data-action="wc-switch-running-session" data-session="${esc(st.runningSessionKey)}" class="px-2 py-0.5 rounded-md border border-sky-300 bg-white hover:bg-sky-100 text-sky-900 font-semibold">切到 ${esc(st.runningSessionKey)}</button>`
           : '';
       const stopBarBtn =
         st.isBusy && st.code !== 'migrating' && lc.interactive
           ? lc._urgentInterrupting
-            ? `<button type="button" disabled class="px-2 py-0.5 rounded-md border border-rose-200 bg-rose-50 text-rose-400 font-semibold cursor-not-allowed">正在中断...</button>`
+            ? `<button type="button" disabled class="px-2 py-0.5 rounded-md border border-rose-200 bg-rose-50 text-rose-400 font-semibold cursor-not-allowed">中断中...</button>`
             : `<button type="button" data-action="wc-interrupt-turn" class="px-2 py-0.5 rounded-md border border-rose-200 bg-white hover:bg-rose-50 text-rose-700 font-semibold">停止当前轮</button>`
           : '';
       const refreshBtn = `<button type="button" data-action="wc-refresh-status" ${lc._statusRefreshing ? 'disabled' : ''} class="px-2 py-0.5 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-medium">${lc._statusRefreshing ? '刷新中...' : '刷新状态'}</button>`;
-      const liveMeta = resolveActiveSessionModelEffort(
-        st.code === 'busy_other_session' && st.runningSessionKey ? st.runningSessionKey : lc.sessionKey
-      );
-      const liveModelLabel = liveMeta.modelName || liveMeta.modelId;
-      const liveEffortLabel = liveMeta.thoughtLevelName || liveMeta.thoughtLevel;
-      const liveModelEffortHtml =
-        liveModelLabel || liveEffortLabel
-          ? `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/85 border border-current/20 badge-mono text-[10px]" title="${esc([liveMeta.modelId ? `模型: ${liveMeta.modelId}` : '', liveMeta.thoughtLevel ? `Effort: ${liveMeta.thoughtLevel}` : ''].filter(Boolean).join(' · '))}">${liveModelLabel ? `<span>${esc(liveModelLabel)}</span>` : ''}${liveModelLabel && liveEffortLabel ? '<span class="opacity-50">·</span>' : ''}${liveEffortLabel ? `<span>Effort: ${esc(liveEffortLabel)}</span>` : ''}</span>`
-          : '';
+
+      const headline = sseWarn && !st.isBusy && st.code !== 'blocked' && st.code !== 'paused'
+        ? `⚠ ${lc.sseLabel || '实时流已断开'}`
+        : isStalled
+          ? `已等待超过 ${Math.floor((st.silentSec || 180) / 60)} 分钟无新事件`
+          : st.label;
+      const summaryDetail = sseWarn && !st.isBusy && st.code !== 'blocked' && st.code !== 'paused'
+        ? '当前展示控制面快照，建议重连实时流或手动刷新'
+        : st.detail;
 
       setInnerHtmlIfChanged(
         bar,
         `
         <div class="flex flex-wrap items-center gap-2 min-w-0">
           ${st.pulsing ? '<span class="w-2 h-2 rounded-full bg-current acp-pulse-dot shrink-0"></span>' : ''}
-          <span class="font-bold">${esc(st.label)}</span>
-          ${st.itemId ? `<code class="badge-mono px-1.5 py-0.5 rounded bg-white/80 border border-current/20 text-[10px]">${esc(st.itemId)}</code>` : ''}
-          ${st.turnIndex ? `<span class="badge-mono text-[10px] opacity-80">Turn #${st.turnIndex}</span>` : ''}
-          ${liveModelEffortHtml}
-          ${st.isBusy && st.elapsedSec != null ? `<span data-acp-elapsed class="badge-mono text-[10px] opacity-90">已运行 ${formatElapsedClock(st.elapsedSec)}</span>` : ''}
-          ${st.isBusy && st.silentSec != null ? `<span data-acp-silent class="badge-mono text-[10px] opacity-80">${st.isLongSilence ? `最近事件 ${formatSilentAgo(st.silentSec)}（等待模型/子任务）` : `最近事件 ${formatSilentAgo(st.silentSec)}`}</span>` : ''}
-          <span class="truncate opacity-85">${esc(st.detail)}</span>
+          <span class="font-bold">${esc(headline)}</span>
+          ${st.code === 'busy_other_session' && st.elapsedSec != null ? `<span data-acp-elapsed class="badge-mono text-[10px] opacity-90">已运行 ${formatElapsedClock(st.elapsedSec)}</span>` : ''}
+          ${isStalled && st.silentSec != null ? `<span data-acp-silent class="badge-mono text-[10px] opacity-85">最近事件 ${formatSilentAgo(st.silentSec)}</span>` : ''}
+          ${sseWarn && st.isBusy ? `<span class="px-1.5 py-0.5 rounded bg-white/85 border border-rose-200 text-rose-700 font-semibold text-[10px]">${esc(lc.sseLabel)}</span>` : ''}
+          <span class="truncate opacity-85">${esc(summaryDetail)}</span>
         </div>
         <div class="flex flex-wrap items-center gap-1.5 shrink-0">
-          <span id="wc-acp-bar-sse" class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${sseCls}">${esc(lc.sseLabel || (lc.interactive ? '等待流连接' : '只读快照'))}</span>
           ${switchSessBtn}
+          ${reconnectBtn}
           ${refreshBtn}
           ${stopBarBtn}
         </div>
@@ -6895,14 +7135,17 @@ function renderWorkspaceConsoleControls() {
 
   if (chPill) {
     if (lc.channel === 'pty') {
-      chPill.className = 'px-2.5 py-1 rounded-lg border border-slate-800 bg-slate-900 text-white text-[11px] font-semibold';
-      chPill.textContent = `主通道：${DRIVER_MODE_META[lc.driverMode] || '托管终端'}`;
+      chPill.className = 'px-2 py-0.5 rounded-md border border-slate-800 bg-slate-900 text-white text-[11px] font-semibold';
+      chPill.textContent = 'PTY';
+      chPill.title = `当前通道：${DRIVER_MODE_META[lc.driverMode] || '托管终端'}`;
     } else if (lc.channel === 'acp') {
-      chPill.className = 'px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-800 text-[11px] font-semibold';
-      chPill.textContent = `主通道：ACP 对话 (${resolveSessionDisplayTurnCount(lc.sessionKey)} 轮)`;
+      chPill.className = 'px-2 py-0.5 rounded-md border border-indigo-200 bg-indigo-50 text-indigo-800 text-[11px] font-semibold';
+      chPill.textContent = 'ACP';
+      chPill.title = '当前交互通道：ACP 对话（可在「更多 ▾」切换 PTY 终端）';
     } else {
-      chPill.className = 'px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-700 text-[11px] font-semibold';
-      chPill.textContent = '主通道：按需待选';
+      chPill.className = 'px-2 py-0.5 rounded-md border border-slate-200 bg-white text-slate-700 text-[11px] font-semibold';
+      chPill.textContent = '待选';
+      chPill.title = '通道待选';
     }
   }
   acpCtrl?.classList.toggle('hidden', lc.channel === 'pty');
@@ -7035,10 +7278,16 @@ function renderWorkspaceConsoleControls() {
       it.status === 'SESSION_IDLE' &&
       (it.driver_config?.session_key || 'main') === lc.sessionKey
   );
+  const canCompleteSession = Boolean(lc.channel === 'acp' && activeIdleItem && lc.interactive);
+  const isTempSession = lc.sessionKey !== 'main';
   document.getElementById('wc-complete-session-btn')?.classList.toggle(
     'hidden',
-    !(lc.channel === 'acp' && activeIdleItem && lc.interactive)
+    !(canCompleteSession && isTempSession)
   );
+  document.getElementById('wc-more-switch-pty')?.classList.toggle('hidden', lc.channel === 'pty');
+  document.getElementById('wc-more-switch-acp')?.classList.toggle('hidden', lc.channel === 'acp');
+  document.getElementById('wc-more-session-sep')?.classList.toggle('hidden', !canCompleteSession);
+  document.getElementById('wc-more-complete-session')?.classList.toggle('hidden', !canCompleteSession);
 
   // Tools button & count badge
   const runCnt = lc.executions.filter(e => e.status === 'running').length;
@@ -7132,7 +7381,7 @@ function renderWorkspaceConsoleControls() {
           ? '加入队列'
           : '发送';
     }
-    stopBtn?.classList.add('hidden');
+    syncComposerStopButton(st);
   }
   renderAcpStatusIndicators();
   renderConsolePromptQueueBar();
@@ -7438,6 +7687,17 @@ function renderAcpTurnCard(turn) {
     `;
   })() : '';
 
+  const hasModelOrEffort = Boolean(turn.modelName || turn.modelId || turn.thoughtLevelName || turn.thoughtLevel);
+  const turnModelLabel = turn.modelName || turn.modelId || '';
+  const turnIsOrch = isOrchestratorModel(turn.modelId, turn.modelName);
+  const turnEffortMeta = hasModelOrEffort
+    ? resolveEffortDisplayMeta({
+        modelId: turn.modelId,
+        modelName: turn.modelName,
+        thoughtLevel: turn.thoughtLevel,
+        thoughtLevelName: turn.thoughtLevelName,
+      })
+    : null;
   const hasAssistantBody = Boolean(turn.thoughtText || turn.planEntries?.length || execRefs.length || turn.assistantText || !turn.completed);
   const assistantHtml = hasAssistantBody ? `
     <div class="flex justify-start">
@@ -7446,8 +7706,8 @@ function renderAcpTurnCard(turn) {
           <div class="flex flex-wrap items-center gap-1.5">
             <span class="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-semibold">${esc(lc.agentProfile)}</span>
             <span>Turn #${turn.turnIndex}</span>
-            ${turn.modelName || turn.modelId ? `<span class="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-700 font-medium" title="模型: ${esc(turn.modelId || turn.modelName)}">${esc(turn.modelName || turn.modelId)}</span>` : ''}
-            ${turn.thoughtLevelName || turn.thoughtLevel ? `<span class="px-1.5 py-0.5 rounded bg-violet-50 border border-violet-200 text-violet-700 font-medium" title="思考等级 (Effort): ${esc(turn.thoughtLevel || turn.thoughtLevelName)}">Effort: ${esc(turn.thoughtLevelName || turn.thoughtLevel)}</span>` : ''}
+            ${turnModelLabel ? `<span class="px-1.5 py-0.5 rounded border font-medium ${turnIsOrch ? 'bg-violet-50 border-violet-200 text-violet-800' : 'bg-slate-100 border-slate-200 text-slate-700'}" title="模型: ${esc(turn.modelId || turn.modelName)}">${esc(turnModelLabel)}</span>` : ''}
+            ${turnEffortMeta ? `<span class="px-1.5 py-0.5 rounded border font-medium ${turnEffortMeta.badgeCls}" title="${esc(turnEffortMeta.tooltip)}">Effort: ${esc(turnEffortMeta.label)}</span>` : ''}
             ${activeBadge}
           </div>
           <div class="flex items-center gap-1.5">
@@ -8930,6 +9190,7 @@ async function openLiveConsole(wsId, opts = {}) {
   };
 
   state.activeTab = 'workspace-console';
+  syncConsoleImmersiveChrome('workspace-console');
   document.querySelectorAll('.nav-btn[data-tab]').forEach(b => {
     b.classList.toggle('active', b.dataset.tab === 'workspaces');
   });
@@ -9806,7 +10067,11 @@ function renderUpdateStrip() {
   const us = state.updateStatus;
   if (us?.control_version) {
     const sbVer = document.getElementById('sidebar-console-version');
-    if (sbVer) sbVer.textContent = `控制台 v${us.control_version}`;
+    const latest = us?.latest_release?.version || '';
+    const hasUpdate = Boolean(latest && latest !== us.control_version);
+    if (sbVer) {
+      sbVer.textContent = `v${String(us.control_version).replace(/^v/i, '')}${hasUpdate ? ' · 有更新' : ''} ⓘ`;
+    }
   }
   if (!us) {
     el.innerHTML = `
@@ -10862,6 +11127,16 @@ document.getElementById('kanban-hide-empty-chk')?.addEventListener('change', e =
 document.getElementById('header-version-badge')?.addEventListener('click', () => {
   openUpdateDrawer();
 });
+document.getElementById('sidebar-console-version')?.addEventListener('click', () => {
+  openUpdateDrawer();
+});
+document.getElementById('sidebar-auth-btn')?.addEventListener('click', () => {
+  document.getElementById('admin-auth-btn')?.click();
+});
+document.getElementById('wc-open-mobile-sidebar')?.addEventListener('click', () => {
+  document.getElementById('sidebar')?.classList.remove('-translate-x-full');
+  document.getElementById('sidebar-backdrop')?.classList.remove('hidden');
+});
 
 document.getElementById('confirm-modal-ok')?.addEventListener('click', async () => {
   const cb = state.confirmCallback;
@@ -11256,20 +11531,56 @@ document.getElementById('wc-ws-switcher')?.addEventListener('change', e => {
 document.getElementById('wc-act-detail')?.addEventListener('click', () => {
   if (state.liveConsole.wsId) openWsDetail(state.liveConsole.wsId);
 });
+document.getElementById('wc-act-quick-capture')?.addEventListener('click', () => {
+  document.getElementById('open-quick-capture-btn')?.click();
+});
 document.getElementById('wc-act-files')?.addEventListener('click', () => {
   if (state.liveConsole.wsId) openWorkspaceFilesView(state.liveConsole.wsId);
 });
 document.getElementById('wc-act-context')?.addEventListener('click', () => {
   if (state.liveConsole.wsId) openContextDrawer(state.liveConsole.wsId);
 });
+document.getElementById('wc-ws-manage-btn')?.addEventListener('click', () => {
+  document.getElementById('wc-more-menu')?.classList.add('hidden');
+  document.getElementById('wc-ws-manage-menu')?.classList.toggle('hidden');
+});
 document.getElementById('wc-act-states')?.addEventListener('click', () => {
+  document.getElementById('wc-ws-manage-menu')?.classList.add('hidden');
   if (state.liveConsole.wsId) openStatesModal(state.liveConsole.wsId);
 });
 document.getElementById('wc-act-patch')?.addEventListener('click', () => {
+  document.getElementById('wc-ws-manage-menu')?.classList.add('hidden');
   if (state.liveConsole.wsId) openPatchWorkspaceModal(state.liveConsole.wsId);
 });
 document.getElementById('wc-act-migrate')?.addEventListener('click', () => {
+  document.getElementById('wc-ws-manage-menu')?.classList.add('hidden');
   if (state.liveConsole.wsId) openMigrateDialog(state.liveConsole.wsId);
+});
+document.getElementById('wc-hosting-badge')?.addEventListener('click', async () => {
+  const hostEl = document.getElementById('wc-hosting-badge');
+  if (!hostEl || hostEl.dataset?.sseReconnect !== '1') return;
+  const lc = state.liveConsole;
+  if (!lc?.wsId) return;
+  if (!lc.interactive) {
+    await openLiveConsole(lc.wsId);
+    return;
+  }
+  await connectConsoleSse();
+});
+document.getElementById('wc-acp-status-pill')?.addEventListener('click', async () => {
+  const lc = state.liveConsole;
+  if (!lc?.open) return;
+  const st = deriveAcpExecutionStatus();
+  if (st.code === 'busy_other_session' && st.runningSessionKey) {
+    await switchConsoleSession(st.runningSessionKey);
+    toast(`已切到运行中会话 ${st.runningSessionKey}`);
+    return;
+  }
+  const vp = document.getElementById('wc-primary-viewport');
+  if (vp) {
+    lc.autoFollow = true;
+    vp.scrollTop = vp.scrollHeight;
+  }
 });
 document.getElementById('wc-fullscreen-btn')?.addEventListener('click', () => {
   state.liveConsole.fullscreen = !state.liveConsole.fullscreen;
@@ -11290,6 +11601,7 @@ document.getElementById('wc-tools-close-btn')?.addEventListener('click', () => {
   renderToolsPane();
 });
 document.getElementById('wc-more-btn')?.addEventListener('click', () => {
+  document.getElementById('wc-ws-manage-menu')?.classList.add('hidden');
   document.getElementById('wc-more-menu')?.classList.toggle('hidden');
 });
 document.getElementById('wc-session-select')?.addEventListener('change', async e => {
@@ -11704,7 +12016,7 @@ document.getElementById('wc-perm-select')?.addEventListener('change', e => {
   state.liveConsole.permissionMode = e.target.value;
   toast(`ACP 权限策略已设为 ${e.target.value}`);
 });
-document.getElementById('wc-complete-session-btn')?.addEventListener('click', async () => {
+async function completeActiveAcpSession() {
   const lc = state.liveConsole;
   if (!ensureLiveConsoleInteractive()) return;
   const items = lc.detail?.items || [];
@@ -11718,17 +12030,48 @@ document.getElementById('wc-complete-session-btn')?.addEventListener('click', as
     toast('未找到当前会话挂起的 ACP 执行项', true);
     return;
   }
-  try {
-    await sendConsoleCommand({
-      action: 'COMPLETE_SESSION_TURN',
-      session_key: lc.sessionKey,
-      item_id: idleItem.item_id,
+  const doComplete = async () => {
+    try {
+      await sendConsoleCommand({
+        action: 'COMPLETE_SESSION_TURN',
+        session_key: lc.sessionKey,
+        item_id: idleItem.item_id,
+      });
+      toast(`已结束会话 ${lc.sessionKey}`);
+      await refreshData();
+      await openLiveConsole(lc.wsId, { sessionKey: lc.sessionKey, channel: 'acp' });
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
+  if (lc.sessionKey === 'main') {
+    openConfirm({
+      title: '确认结束主会话 main',
+      sub: '将释放当前常驻 ACP 会话进程',
+      message: '结束后下次发送消息将重新启动新的 main 会话（历史记录会保留）。确认结束？',
+      target: lc.wsId || 'main',
+      confirmText: '确认结束',
+      danger: true,
+      onConfirm: doComplete,
     });
-    toast(`已结束常会话 ${lc.sessionKey}`);
-    await refreshData();
-    await openLiveConsole(lc.wsId, { sessionKey: lc.sessionKey, channel: 'acp' });
-  } catch (err) {
-    toast(err.message, true);
+    return;
+  }
+  await doComplete();
+}
+
+document.getElementById('wc-complete-session-btn')?.addEventListener('click', completeActiveAcpSession);
+document.getElementById('wc-more-complete-session')?.addEventListener('click', () => {
+  document.getElementById('wc-more-menu')?.classList.add('hidden');
+  completeActiveAcpSession();
+});
+document.getElementById('wc-more-refresh-status')?.addEventListener('click', async () => {
+  document.getElementById('wc-more-menu')?.classList.add('hidden');
+  if (state.liveConsole.wsId) {
+    await refreshConsoleRuntimeSnapshotAsync(state.liveConsole.wsId, {
+      reloadHistory: true,
+      reconnectSse: true,
+    });
+    toast('已同步最新执行状态');
   }
 });
 document.getElementById('wc-more-switch-pty')?.addEventListener('click', () => {
@@ -11759,6 +12102,7 @@ document.getElementById('wc-more-raw-logs')?.addEventListener('click', () => {
   openModal('raw-log-modal');
 });
 document.getElementById('wc-more-release-host')?.addEventListener('click', async () => {
+  document.getElementById('wc-ws-manage-menu')?.classList.add('hidden');
   document.getElementById('wc-more-menu')?.classList.add('hidden');
   const lc = state.liveConsole;
   if (!lc.wsId) return;
@@ -11816,8 +12160,10 @@ document.getElementById('wc-pty-quick-launch-btn')?.addEventListener('click', as
 });
 document.getElementById('wc-stop-turn-btn')?.addEventListener('click', async () => {
   if (!ensureLiveConsoleInteractive()) return;
+  const st = deriveAcpExecutionStatus();
+  const targetItemId = st.itemId || state.liveConsole.activeItemId;
   try {
-    await sendConsoleCommand({ action: 'INTERRUPT', item_id: state.liveConsole.activeItemId });
+    await sendConsoleCommand({ action: 'INTERRUPT', item_id: targetItemId });
     if (!state.liveConsole.sse) {
       state.liveConsole.turnStreaming = false;
       renderWorkspaceConsoleControls();
@@ -12277,6 +12623,9 @@ document.addEventListener('click', async e => {
   if (!e.target.closest('#wc-more-menu') && !e.target.closest('#wc-more-btn')) {
     document.getElementById('wc-more-menu')?.classList.add('hidden');
   }
+  if (!e.target.closest('#wc-ws-manage-menu') && !e.target.closest('#wc-ws-manage-btn')) {
+    document.getElementById('wc-ws-manage-menu')?.classList.add('hidden');
+  }
   const openExecEl = e.target.closest('[data-open-exec]');
   if (openExecEl) {
     state.liveConsole.selectedExecId = openExecEl.dataset.openExec;
@@ -12502,8 +12851,16 @@ document.addEventListener('click', async e => {
       await launchOnDemandPtyShell(cmd);
     } else if (action === 'wc-interrupt-turn') {
       if (!ensureLiveConsoleInteractive()) return;
-      await sendConsoleCommand({ action: 'INTERRUPT', item_id: state.liveConsole.activeItemId });
+      const st = deriveAcpExecutionStatus();
+      await sendConsoleCommand({ action: 'INTERRUPT', item_id: st.itemId || state.liveConsole.activeItemId });
       toast('已发送中断信号');
+    } else if (action === 'wc-reconnect-sse') {
+      if (!state.liveConsole.wsId) return;
+      if (!state.liveConsole.interactive) {
+        await openLiveConsole(state.liveConsole.wsId);
+        return;
+      }
+      await connectConsoleSse();
     } else if (action === 'wc-refresh-status') {
       if (state.liveConsole.wsId) {
         await refreshConsoleRuntimeSnapshotAsync(state.liveConsole.wsId, {
@@ -12559,6 +12916,7 @@ document.addEventListener('click', async e => {
     } else if (action === 'view-states') {
       await openStatesModal(btn.dataset.id);
     } else if (action === 'ws-action') {
+      document.getElementById('wc-ws-manage-menu')?.classList.add('hidden');
       await api.postWorkspaceAction(btn.dataset.id, {
         action: btn.dataset.act,
         expected_version: Number(btn.dataset.ver),
@@ -14528,6 +14886,7 @@ async function openWorkspaceFilesView(wsId, opts = {}) {
   feSyncAutoRefreshTimer();
 
   state.activeTab = 'workspace-files';
+  syncConsoleImmersiveChrome('workspace-files');
   document.querySelectorAll('.nav-btn[data-tab]').forEach(b => {
     b.classList.toggle('active', b.dataset.tab === 'workspaces');
   });

@@ -1,0 +1,622 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const FRONTEND_DIR = path.resolve(__dirname, '..');
+
+const draftsCodeRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/drafts.js'), 'utf8');
+const appCodeRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'src/app.js'), 'utf8');
+const indexHtmlRaw = fs.readFileSync(path.join(FRONTEND_DIR, 'index.html'), 'utf8');
+
+function createConsoleUxHarness(apiOverrides = {}) {
+  const domById = new Map();
+  const toasts = [];
+  const docListeners = new Map();
+  const navBtns = [];
+  const tabPanels = [];
+
+  function makeClassList(el) {
+    return {
+      add(...cls) {
+        const set = new Set((el.className || '').split(/\s+/).filter(Boolean));
+        cls.forEach(c => c && set.add(c));
+        el.className = Array.from(set).join(' ');
+      },
+      remove(...cls) {
+        const rm = new Set(cls);
+        el.className = (el.className || '')
+          .split(/\s+/)
+          .filter(c => c && !rm.has(c))
+          .join(' ');
+      },
+      contains(c) {
+        return (el.className || '').split(/\s+/).includes(c);
+      },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (this.contains(c)) {
+            this.remove(c);
+            return false;
+          }
+          this.add(c);
+          return true;
+        }
+        if (force) {
+          this.add(c);
+          return true;
+        }
+        this.remove(c);
+        return false;
+      },
+    };
+  }
+
+  function createEl(tag, id = '') {
+    const el = {
+      tagName: String(tag || 'DIV').toUpperCase(),
+      id,
+      className: '',
+      innerHTML: '',
+      textContent: '',
+      value: '',
+      disabled: false,
+      title: '',
+      options: [],
+      dataset: {},
+      style: {},
+      children: [],
+      _attrs: {},
+      _listeners: {},
+      setAttribute(k, v) {
+        this._attrs[k] = String(v);
+      },
+      getAttribute(k) {
+        return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null;
+      },
+      appendChild(c) {
+        this.children.push(c);
+        return c;
+      },
+      addEventListener(type, fn) {
+        if (!this._listeners[type]) this._listeners[type] = [];
+        this._listeners[type].push(fn);
+      },
+      dispatchEvent(ev) {
+        const evt = { preventDefault() {}, target: this, ...ev };
+        for (const fn of this._listeners[evt.type] || []) fn(evt);
+      },
+      closest() {
+        return null;
+      },
+      contains() {
+        return false;
+      },
+      querySelector() {
+        return null;
+      },
+      querySelectorAll() {
+        return [];
+      },
+      focus() {},
+      scrollTo() {},
+    };
+    el.classList = makeClassList(el);
+    return el;
+  }
+
+  const tagWithIdRe = /<([a-zA-Z0-9-]+)([^>]*\bid="([a-zA-Z0-9_-]+)"[^>]*)>/g;
+  let im;
+  while ((im = tagWithIdRe.exec(indexHtmlRaw)) !== null) {
+    const [, tName, attrs, idVal] = im;
+    if (!domById.has(idVal)) {
+      const el = createEl(tName, idVal);
+      const clsMatch = /\bclass="([^"]*)"/.exec(attrs);
+      if (clsMatch) el.className = clsMatch[1];
+      if (idVal.startsWith('tab-')) tabPanels.push(el);
+      domById.set(idVal, el);
+    }
+  }
+  const navTabRe = /data-tab="([^"]+)"/g;
+  let nm;
+  while ((nm = navTabRe.exec(indexHtmlRaw)) !== null) {
+    const b = createEl('button');
+    b.dataset.tab = nm[1];
+    navBtns.push(b);
+  }
+  if (!domById.has('toast-box')) domById.set('toast-box', createEl('div', 'toast-box'));
+
+  const sandbox = {
+    console,
+    Math,
+    Date,
+    JSON,
+    Set,
+    Map,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Error,
+    URLSearchParams,
+    Uint8Array,
+    Promise,
+    encodeURIComponent,
+    decodeURIComponent,
+    localStorage: {
+      _m: {},
+      getItem(k) {
+        return this._m[k] || null;
+      },
+      setItem(k, v) {
+        this._m[k] = String(v);
+      },
+      removeItem(k) {
+        delete this._m[k];
+      },
+    },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+    confirm: () => true,
+    EventSource: class {
+      addEventListener() {}
+      close() {}
+    },
+    document: {
+      body: createEl('body', ''),
+      hidden: false,
+      activeElement: null,
+      createElement: t => createEl(t, ''),
+      getElementById: id => domById.get(id) || null,
+      querySelector: sel => (sel.startsWith('#') ? domById.get(sel.slice(1)) || null : null),
+      querySelectorAll: sel => {
+        if (sel === '.nav-btn[data-tab]') return navBtns;
+        if (sel === '.tab-panel') return tabPanels;
+        return [];
+      },
+      addEventListener(type, fn) {
+        const arr = docListeners.get(type) || [];
+        arr.push(fn);
+        docListeners.set(type, arr);
+      },
+    },
+    window: null,
+    Event: class Event {
+      constructor(t) {
+        this.type = t;
+      }
+    },
+    TaskFlowApiClient: class MockApi {
+      constructor() {
+        this.getAdminToken = () => '';
+        Object.assign(this, apiOverrides);
+      }
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.location = { hash: '' };
+  sandbox.history = { replaceState() {}, pushState() {} };
+  sandbox.window.location = sandbox.location;
+  sandbox.window.history = sandbox.history;
+  sandbox.window.scrollTo = () => {};
+  sandbox.window.addEventListener = () => {};
+
+  vm.createContext(sandbox);
+
+  const draftsSource = draftsCodeRaw.replace(
+    /export\s+function\s+initDraftsModule/,
+    'function initDraftsModule'
+  );
+  const appSource = appCodeRaw
+    .replace(/^\s*import\s+.*?;?\s*$/gm, '')
+    .replace(/\bbootstrap\(\);?\s*$/, '');
+
+  vm.runInContext(draftsSource, sandbox, { filename: 'drafts.js' });
+  vm.runInContext(
+    appSource +
+      `\n;globalThis.__v26 = {
+        state,
+        toast: msg => globalThis.__toasts.push(msg),
+        switchTab,
+        syncConsoleImmersiveChrome,
+        syncWorkspaceConsoleHeaderMeta,
+        setSseBadge,
+        renderWorkspaceConsoleHostAndSsePill,
+        renderWorkspaceConsoleHarvestAuditPill,
+        renderAcpModelEffortPill,
+        renderAcpStatusIndicators,
+        renderWorkspaceConsoleControls,
+        renderAcpTurnCard,
+        syncAcpDefaultSelectPair,
+        resolveEffortDisplayMeta,
+        resolveActiveSessionModelEffort,
+        deriveAcpExecutionStatus,
+        applyAcpModelEffortPayload,
+      };`,
+    sandbox,
+    { filename: 'app.js' }
+  );
+  sandbox.__toasts = toasts;
+  sandbox.toast = msg => toasts.push(msg);
+
+  return { app: sandbox.__v26, domById, toasts };
+}
+
+test('index.html enforces console UX deduplication, P0-P3 domain menus, and T0 static security invariants', () => {
+  // Zero inline JS handler attributes in index.html
+  assert.equal(/\son(click|change|input|submit|keydown)\s*=/i.test(indexHtmlRaw), false);
+
+  // Sole desktop version entry in sidebar; header version badge mobile-only (lg:hidden)
+  assert.match(indexHtmlRaw, /<button[^>]*id="sidebar-console-version"[^>]*type="button"/);
+  assert.match(indexHtmlRaw, /<button[^>]*id="header-version-badge"[^>]*class="[^"]*\blg:hidden\b/);
+
+  // Global header & main have stable IDs for immersive console mode
+  assert.match(indexHtmlRaw, /<header[^>]*id="app-global-header"/);
+  assert.match(indexHtmlRaw, /<main[^>]*id="app-main-content"/);
+
+  // Workspace Manage menu houses low-frequency workspace ops & P3 release host (cross-node migrate is no longer bright blue primary button)
+  const manageIdx = indexHtmlRaw.indexOf('id="wc-ws-manage-menu"');
+  const fullscreenIdx = indexHtmlRaw.indexOf('id="wc-fullscreen-btn"');
+  assert.ok(manageIdx > 0 && fullscreenIdx > manageIdx);
+  const manageBlock = indexHtmlRaw.slice(manageIdx, fullscreenIdx);
+  assert.ok(manageBlock.includes('id="wc-manage-pause-slot"'));
+  assert.ok(manageBlock.includes('id="wc-act-states"'));
+  assert.ok(manageBlock.includes('id="wc-act-patch"'));
+  assert.ok(manageBlock.includes('id="wc-act-migrate"'));
+  assert.ok(manageBlock.includes('id="wc-more-release-host"'));
+  assert.doesNotMatch(manageBlock, /id="wc-act-migrate"[^>]*bg-indigo-600/);
+
+  // Session More menu houses session/stream ops + end-session, NOT release-host
+  const moreIdx = indexHtmlRaw.indexOf('id="wc-more-menu"');
+  const exitFsIdx = indexHtmlRaw.indexOf('id="wc-exit-fullscreen-btn"');
+  assert.ok(moreIdx > 0 && exitFsIdx > moreIdx);
+  const moreBlock = indexHtmlRaw.slice(moreIdx, exitFsIdx);
+  assert.ok(moreBlock.includes('id="wc-more-refresh-status"'));
+  assert.ok(moreBlock.includes('id="wc-more-complete-session"'));
+  assert.equal(moreBlock.includes('id="wc-more-release-host"'), false);
+
+  // T0 Invariant: #wc-jump-bottom-btn must sit immediately after #wc-primary-viewport inside same relative container
+  const vpIdx = indexHtmlRaw.indexOf('id="wc-primary-viewport"');
+  const jumpIdx = indexHtmlRaw.indexOf('id="wc-jump-bottom-btn"');
+  assert.ok(vpIdx > 0 && jumpIdx > vpIdx && jumpIdx - vpIdx < 240);
+
+  // T0 Invariant: single submit button inside #wc-composer-form
+  const formStart = indexHtmlRaw.indexOf('id="wc-composer-form"');
+  const formEnd = indexHtmlRaw.indexOf('</form>', formStart);
+  const formSlice = indexHtmlRaw.slice(formStart, formEnd);
+  const submitMatches = formSlice.match(/type="submit"/g) || [];
+  assert.equal(submitMatches.length, 1);
+  assert.ok(formSlice.includes('id="wc-stop-turn-btn"'));
+});
+
+test('switchTab hides global header in workspace-console and restores it when switching away', () => {
+  const { app, domById } = createConsoleUxHarness();
+  const header = domById.get('app-global-header');
+  const main = domById.get('app-main-content');
+
+  app.state.liveConsole.open = true;
+  app.switchTab('workspace-console', { updateHash: false });
+  assert.equal(header.classList.contains('hidden'), true);
+  assert.equal(main.classList.contains('console-immersive-main'), true);
+
+  app.switchTab('workspaces', { updateHash: false });
+  assert.equal(header.classList.contains('hidden'), false);
+  assert.equal(main.classList.contains('console-immersive-main'), false);
+});
+
+test('syncWorkspaceConsoleHeaderMeta merges Node+SSE pill, deduplicates meta, and promotes Resume CTA on PAUSED', () => {
+  const { app, domById } = createConsoleUxHarness();
+  const ws = {
+    workspace_id: 'WS-1',
+    name: 'TaskFlow Core',
+    status: 'ACTIVE',
+    version: 3,
+    assigned_node_id: 'node-alpha',
+    current_epoch: 2,
+    context_revision: 167,
+    head_commit_sha: 'b097b13abcdef999',
+    common_goal: 'Manage taskflow',
+  };
+  app.state.allWorkspaces = [ws];
+  app.state.liveConsole = {
+    ...app.state.liveConsole,
+    open: true,
+    wsId: 'WS-1',
+    wsStatus: 'ACTIVE',
+    interactive: true,
+    epoch: 2,
+    sseLabel: 'SSE 实时连接中',
+    sseTone: 'emerald',
+  };
+
+  app.syncWorkspaceConsoleHeaderMeta();
+
+  // Unified Node + SSE pill shows concise node ID with Epoch+SSE in tooltip
+  const hostEl = domById.get('wc-hosting-badge');
+  assert.ok(hostEl.innerHTML.includes('node-alpha'));
+  assert.equal(hostEl.innerHTML.includes('Epoch 2'), false);
+  assert.ok(hostEl.title.includes('Epoch 2'));
+  assert.ok(hostEl.title.includes('SSE 实时连接中'));
+  assert.equal(hostEl.dataset.sseReconnect, '');
+
+  // Compact meta omits workspaces/ and Epoch duplication
+  const metaEl = domById.get('wc-ws-meta');
+  assert.equal(metaEl.textContent, 'rev 167 · b097b13a');
+  assert.ok(metaEl.title.includes('Epoch 2'));
+  assert.ok(metaEl.title.includes('b097b13abcdef999'));
+
+  // ACTIVE puts PAUSE inside manage menu, leaving topbar #wc-lifecycle-actions empty
+  assert.equal(domById.get('wc-lifecycle-actions').innerHTML, '');
+  assert.ok(domById.get('wc-manage-pause-slot').innerHTML.includes('data-act="PAUSE"'));
+
+  // SSE degradation flips #wc-hosting-badge into clickable reconnect pill
+  app.setSseBadge('重连中 (2/5)', 'border-amber-200 bg-amber-50 text-amber-700');
+  assert.equal(hostEl.dataset.sseReconnect, '1');
+  assert.ok(hostEl.innerHTML.includes('重连'));
+
+  // PAUSED promotes Resume CTA into topbar #wc-lifecycle-actions and clears pause slot
+  ws.status = 'PAUSED';
+  app.state.liveConsole.wsStatus = 'PAUSED';
+  app.syncWorkspaceConsoleHeaderMeta();
+  assert.ok(domById.get('wc-lifecycle-actions').innerHTML.includes('data-act="RESUME"'));
+  assert.ok(domById.get('wc-lifecycle-actions').innerHTML.includes('恢复运行'));
+  assert.equal(domById.get('wc-manage-pause-slot').innerHTML, '');
+
+  // Healthy harvest pill uses quiet slate styling while keeping expected text
+  app.state.wsHarvestAuditById['WS-1'] = {
+    workspace_id: 'WS-1',
+    level: 'HEALTHY',
+    pending_dispatched_drafts: 0,
+  };
+  app.renderWorkspaceConsoleHarvestAuditPill();
+  const hPill = domById.get('wc-harvest-audit-pill');
+  assert.ok(hPill.innerHTML.includes('✓ 对齐健康'));
+  assert.ok(hPill.innerHTML.includes('bg-slate-50'));
+});
+
+test('Effort display handles all 4 backend capability states across toolbar, turn card, and modal helper', () => {
+  const { app, domById } = createConsoleUxHarness();
+  app.state.liveConsole = {
+    ...app.state.liveConsole,
+    open: true,
+    wsId: 'WS-1',
+    wsStatus: 'ACTIVE',
+    channel: 'acp',
+    sessionKey: 'main',
+    agentProfile: 'agy',
+    interactive: true,
+    detail: { workspace: { workspace_id: 'WS-1', status: 'ACTIVE' }, items: [] },
+    snapshot: { sessions: [] },
+    turnsBySession: {
+      main: {
+        turnOrder: [1],
+        turns: {
+          1: {
+            turnIndex: 1,
+            completed: true,
+            modelId: 'gemini-pro-orchestrator-neon',
+            modelName: 'Orchestrator (Neon)',
+            thoughtLevel: '',
+            thoughtLevelName: '',
+            assistantText: 'done',
+          },
+        },
+        currentModel: 'gemini-pro-orchestrator-neon',
+        currentModelName: 'Orchestrator (Neon)',
+        availableModels: [
+          { value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+          { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+        ],
+        availableThoughtLevels: [],
+      },
+    },
+    executions: [],
+  };
+
+  // State 3: Orchestrator with no server thought levels -> read-only Effort: 自适应 + NO duplicate "Orchestrator" label
+  app.renderAcpModelEffortPill();
+  const mePill = domById.get('wc-acp-model-effort-pill');
+  assert.equal(mePill.classList.contains('hidden'), false);
+  assert.ok(mePill.innerHTML.includes('>模型<'));
+  assert.equal(/>\s*Orchestrator\s*<\/span>/.test(mePill.innerHTML), false);
+  assert.ok(mePill.innerHTML.includes('>Effort<'));
+  assert.ok(mePill.innerHTML.includes('自适应'));
+  assert.doesNotMatch(mePill.innerHTML, /data-acp-config-select="thought_level"/);
+
+  // State 1 (on Orchestrator too!): if server explicitly returns available_thought_levels, UI respects backend truth!
+  app.state.liveConsole.turnsBySession.main.availableThoughtLevels = [
+    { value: 'low', name: 'Low' },
+    { value: 'high', name: 'High' },
+  ];
+  app.state.liveConsole.turnsBySession.main.currentThoughtLevel = 'high';
+  app.renderAcpModelEffortPill();
+  assert.match(mePill.innerHTML, /data-acp-config-select="thought_level"/);
+  assert.ok(mePill.innerHTML.includes('border-purple-200'));
+
+  // Non-Orchestrator with full snapshot where current_thought_level=null still preserves availableThoughtLevels!
+  const nonOrchBucket = app.state.liveConsole.turnsBySession.main;
+  app.applyAcpModelEffortPayload(
+    nonOrchBucket,
+    null,
+    {
+      current_model: 'gemini-4-neon',
+      current_model_name: 'Gemini 4 Neon',
+      current_thought_level: null,
+      available_thought_levels: [
+        { value: 'low', name: 'Low' },
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+      ],
+    },
+    true,
+    'main'
+  );
+  const resolved = app.resolveActiveSessionModelEffort('main');
+  assert.equal(resolved.availableThoughtLevels.length, 3);
+  assert.equal(resolved.thoughtLevel, '');
+  app.renderAcpModelEffortPill();
+  assert.match(mePill.innerHTML, /data-acp-config-select="thought_level"/);
+
+  // Turn card header displays paired model + Effort badge across Orchestrator / explicit / non-Orch default
+  const orchCard = app.renderAcpTurnCard({
+    turnIndex: 1,
+    completed: true,
+    modelId: 'gemini-pro-orchestrator-neon',
+    modelName: 'Orchestrator (Neon)',
+    thoughtLevel: '',
+    assistantText: 'ok',
+  });
+  assert.ok(orchCard.includes('Orchestrator (Neon)'));
+  assert.ok(orchCard.includes('Effort: 自适应'));
+
+  const highCard = app.renderAcpTurnCard({
+    turnIndex: 2,
+    completed: true,
+    modelId: 'gemini-4-neon',
+    modelName: 'Gemini 4 Neon',
+    thoughtLevel: 'high',
+    thoughtLevelName: 'High',
+    assistantText: 'ok',
+  });
+  assert.ok(highCard.includes('Effort: High'));
+  assert.ok(highCard.includes('border-purple-200'));
+
+  const defaultCard = app.renderAcpTurnCard({
+    turnIndex: 3,
+    completed: true,
+    modelId: 'gemini-4-carbon',
+    modelName: 'Gemini 4 Carbon',
+    thoughtLevel: '',
+    assistantText: 'ok',
+  });
+  assert.ok(defaultCard.includes('Effort: 默认'));
+
+  // Modal default select pair updates Orchestrator wording cleanly
+  const cwModel = domById.get('cw-acp-model');
+  const cwThought = domById.get('cw-acp-thought-level');
+  app.syncAcpDefaultSelectPair('cw-acp-model', 'cw-acp-thought-level', 'gemini-pro-orchestrator-neon', '');
+  assert.equal(cwThought.disabled, true);
+  assert.ok(cwThought.innerHTML.includes('自适应（自动调度）'));
+  app.syncAcpDefaultSelectPair('cw-acp-model', 'cw-acp-thought-level', 'gemini-4-neon', 'medium');
+  assert.equal(cwThought.disabled, false);
+  assert.ok(cwThought.innerHTML.includes('默认 / 不指定'));
+});
+
+test('Console hides bottom duplicate bar during normal run/idle, moves Stop to composer, and shows intervention bar only when needed', () => {
+  const { app, domById } = createConsoleUxHarness();
+  const ws = { workspace_id: 'WS-1', name: 'Proj', status: 'ACTIVE', assigned_node_id: 'node-1' };
+  app.state.allWorkspaces = [ws];
+
+  const baseConsole = {
+    open: true,
+    wsId: 'WS-1',
+    wsStatus: 'ACTIVE',
+    channel: 'acp',
+    sessionKey: 'main',
+    sessionKeys: ['main', 'sub-review-01'],
+    agentProfile: 'agy',
+    interactive: true,
+    sseTone: 'emerald',
+    sseLabel: 'SSE 实时连接中',
+    activeItemId: 'ITM-1',
+    executions: [],
+    queuedPrompts: [],
+    turnsBySession: {
+      main: {
+        turnOrder: [1],
+        turns: {
+          1: {
+            turnIndex: 1,
+            completed: false,
+            startedAt: Date.now() - 30_000,
+            lastEventAt: Date.now() - 10_000,
+          },
+        },
+      },
+    },
+    detail: {
+      workspace: ws,
+      items: [{ item_id: 'ITM-1', driver_mode: 'ACP_AGENT', status: 'RUNNING', driver_config: { session_key: 'main' } }],
+    },
+    snapshot: {
+      node_id: 'node-1',
+      sessions: [{ session_key: 'main', status: 'RUNNING', turn_count: 1, active_item_id: 'ITM-1' }],
+    },
+  };
+
+  // 1. Normal active turn (<180s silence, healthy SSE): bottom yellow bar stays HIDDEN; Stop button visible next to submit
+  app.state.liveConsole = structuredClone(baseConsole);
+  app.renderWorkspaceConsoleControls();
+  assert.equal(domById.get('wc-channel-pill').textContent, 'ACP');
+  assert.equal(domById.get('wc-acp-status-bar').classList.contains('hidden'), true);
+  assert.equal(domById.get('wc-stop-turn-btn').classList.contains('hidden'), false);
+  assert.equal(domById.get('wc-composer-submit').textContent, '加入队列');
+  assert.equal(domById.get('wc-acp-status-pill').classList.contains('hidden'), false);
+  assert.equal(domById.get('wc-acp-status-pill').innerHTML.includes('已运行'), false);
+
+  // 2. Idle main session: bar, pill, and Stop all hidden; complete-session stays in More menu only
+  app.state.liveConsole.turnsBySession.main.turns[1].completed = true;
+  app.state.liveConsole.detail.items[0].status = 'SESSION_IDLE';
+  app.state.liveConsole.snapshot.sessions[0].status = 'IDLE';
+  app.renderWorkspaceConsoleControls();
+  assert.equal(domById.get('wc-acp-status-bar').classList.contains('hidden'), true);
+  assert.equal(domById.get('wc-acp-status-pill').classList.contains('hidden'), true);
+  assert.equal(domById.get('wc-stop-turn-btn').classList.contains('hidden'), true);
+  assert.equal(domById.get('wc-composer-submit').textContent, '发送');
+  assert.equal(domById.get('wc-complete-session-btn').classList.contains('hidden'), true);
+  assert.equal(domById.get('wc-more-complete-session').classList.contains('hidden'), false);
+  assert.equal(domById.get('wc-more-switch-acp').classList.contains('hidden'), true);
+  assert.equal(domById.get('wc-more-switch-pty').classList.contains('hidden'), false);
+
+  // 3. Temporary idle sub-session reveals inline complete-session button
+  app.state.liveConsole.sessionKey = 'sub-review-01';
+  app.state.liveConsole.detail.items[0].driver_config.session_key = 'sub-review-01';
+  app.renderWorkspaceConsoleControls();
+  assert.equal(domById.get('wc-complete-session-btn').classList.contains('hidden'), false);
+
+  // 4. Stalled turn (>=180s without event) triggers intervention bottom bar
+  app.state.liveConsole = structuredClone(baseConsole);
+  app.state.liveConsole.turnsBySession.main.turns[1].lastEventAt = Date.now() - 190_000;
+  app.state.liveConsole.turnsBySession.main.turns[1].startedAt = Date.now() - 250_000;
+  app.renderAcpStatusIndicators();
+  const bar = domById.get('wc-acp-status-bar');
+  assert.equal(bar.classList.contains('hidden'), false);
+  assert.ok(bar.innerHTML.includes('超过 3 分钟无新事件'));
+  assert.ok(bar.innerHTML.includes('data-action="wc-refresh-status"'));
+  assert.ok(bar.innerHTML.includes('data-action="wc-interrupt-turn"'));
+
+  // 5. SSE degraded in idle state triggers bottom alert bar with wc-reconnect-sse and updates text live
+  app.state.liveConsole.turnsBySession.main.turns[1].completed = true;
+  app.state.liveConsole.detail.items[0].status = 'SESSION_IDLE';
+  app.state.liveConsole.snapshot.sessions[0].status = 'IDLE';
+  app.setSseBadge('重连中 (1/5)', 'border-amber-200 bg-amber-50 text-amber-700');
+  assert.equal(bar.classList.contains('hidden'), false);
+  assert.ok(bar.innerHTML.includes('重连中 (1/5)'));
+  assert.ok(bar.innerHTML.includes('data-action="wc-reconnect-sse"'));
+  app.setSseBadge('重连中 (2/5)', 'border-amber-200 bg-amber-50 text-amber-700');
+  assert.ok(bar.innerHTML.includes('重连中 (2/5)'));
+  app.setSseBadge('实时流连接断开', 'border-rose-200 bg-rose-50 text-rose-700');
+  assert.equal(bar.classList.contains('hidden'), false);
+  assert.ok(bar.innerHTML.includes('实时流连接断开'));
+  assert.ok(bar.innerHTML.includes('data-action="wc-reconnect-sse"'));
+
+  // 6. Cross-session running shows switch button in bottom bar
+  app.state.liveConsole.sseTone = 'emerald';
+  app.state.liveConsole.sseLabel = 'SSE 实时连接中';
+  app.state.liveConsole.sessionKey = 'main';
+  app.state.liveConsole.snapshot.sessions = [{ session_key: 'sub-review-01', status: 'RUNNING', active_item_id: 'ITM-2' }];
+  app.state.liveConsole.detail.items = [{ item_id: 'ITM-2', driver_mode: 'ACP_AGENT', status: 'RUNNING', driver_config: { session_key: 'sub-review-01' } }];
+  app.renderAcpStatusIndicators();
+  assert.equal(bar.classList.contains('hidden'), false);
+  assert.ok(bar.innerHTML.includes('data-action="wc-switch-running-session"'));
+  assert.ok(bar.innerHTML.includes('sub-review-01'));
+});

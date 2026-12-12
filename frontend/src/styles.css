@@ -715,6 +715,17 @@ mark.fe-hl { background-color: #fef08a; color: #0f172a; padding: 0 2px; border-r
   color: #9f1239;
 }
 
+.acp-status-bar-other-session {
+  background-color: #f0f9ff;
+  border-top-color: #bae6fd;
+  color: #075985;
+}
+
+#app-main-content.console-immersive-main {
+  padding-top: 0.625rem;
+  padding-bottom: 0.625rem;
+}
+
 .acp-file-link {
   display: inline-flex;
   align-items: center;
