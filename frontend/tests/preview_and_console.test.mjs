@@ -538,7 +538,7 @@ function createHarness() {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__test = { state, feState, qfpState, draftsMod, apiStateRef: api, feDetectKind, feFileIcon, isRichPreviewableKind, resolveWorkspaceFileLink, formatAcpExecTarget, normalizeRelativeWorkspacePath, resolveHtmlRelativeAssetPath, inspectHtmlLocalReferences, hydrateSandboxedHtmlWorkspaceAssets, invalidateWsHtmlAssetCache, HTML_ASSET_CSS_EXTS, HTML_ASSET_SCRIPT_EXTS, HTML_ASSET_IMG_EXTS, feRenderMarkdownSafe, hydrateWorkspaceInlineImages, applySandboxedHtmlIframe, injectSandboxedHtmlCsp, fnv1a32Hex, openWorkspaceFilesView, loadWorkspaceFilesTree, loadWorkspaceFilePreview, renderWorkspaceFilesView, feStartInlineEditor, openQuickFilePreview, closeQuickFilePreview, qfpSyncAutoRefreshTimer, loadQuickFilePreview, renderQuickFilePreview, openMdPreview, openContextDrawer, closeContextDrawer, renderToolsPane, closeModal, render, scheduleConsoleDetailRefresh, refreshConsoleDetailAsync, formatToolOutputText, getConsoleDelayTimer: () => _consoleDetailDelayTimer };\n'
+      '\n;globalThis.__test = { state, feState, qfpState, draftsMod, apiStateRef: api, feDetectKind, feFileIcon, isRichPreviewableKind, resolveWorkspaceFileLink, resolveTurnAttachmentTarget, formatAcpExecTarget, normalizeRelativeWorkspacePath, resolveHtmlRelativeAssetPath, inspectHtmlLocalReferences, hydrateSandboxedHtmlWorkspaceAssets, invalidateWsHtmlAssetCache, HTML_ASSET_CSS_EXTS, HTML_ASSET_SCRIPT_EXTS, HTML_ASSET_IMG_EXTS, feRenderMarkdownSafe, hydrateWorkspaceInlineImages, applySandboxedHtmlIframe, injectSandboxedHtmlCsp, fnv1a32Hex, openWorkspaceFilesView, loadWorkspaceFilesTree, loadWorkspaceFilePreview, renderWorkspaceFilesView, feStartInlineEditor, openQuickFilePreview, closeQuickFilePreview, qfpSyncAutoRefreshTimer, loadQuickFilePreview, renderQuickFilePreview, openMdPreview, openContextDrawer, closeContextDrawer, renderToolsPane, closeModal, render, scheduleConsoleDetailRefresh, refreshConsoleDetailAsync, formatToolOutputText, getConsoleDelayTimer: () => _consoleDetailDelayTimer };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -1041,4 +1041,83 @@ test('sandboxed HTML preview safely hydrates workspace CSS/images/classic script
   apiState.blobCalls.length = 0;
   await t.loadQuickFilePreview({ silent: false });
   assert.ok(apiState.blobCalls.some(c => c.filePath === 'frontend/src/styles.css'), 'cache invalidation must refetch CSS');
+});
+
+test('chat turn attachment click resolves tmp scope for current and legacy chat-attachments paths', async () => {
+  const { t, domById, apiState, createEl, dispatchDocClick } = createHarness();
+
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(t.resolveTurnAttachmentTarget('chat-attachments/att-1/shot.png'))),
+    { scope: 'tmp', path: 'chat-attachments/att-1/shot.png', source: 'live' }
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(t.resolveTurnAttachmentTarget('tmp/chat-attachments/att-1/shot.png'))),
+    { scope: 'tmp', path: 'chat-attachments/att-1/shot.png', source: 'live' }
+  );
+  assert.equal(t.resolveTurnAttachmentTarget('../escape.png'), null);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(t.resolveTurnAttachmentTarget('artifacts/report.html'))),
+    { scope: 'workspace', path: 'artifacts/report.html', source: 'auto' }
+  );
+
+  apiState.files['chat-attachments/att-1/shot.png'] = {
+    binaryBody: 'PNGDATA_ATT_V1',
+    mime_type: 'image/png',
+    size_bytes: 14,
+    mtime: '2026-12-12T06:30:00Z',
+  };
+  apiState.files['chat-attachments/att-1/note.txt'] = {
+    content: 'tmp note body',
+    mime_type: 'text/plain; charset=utf-8',
+    sha256: 'sha-att-note',
+    mtime: '2026-12-12T06:30:00Z',
+    truncated: false,
+  };
+
+  t.state.liveConsole.open = true;
+  t.state.liveConsole.wsId = 'WS-1';
+  apiState.blobCalls.length = 0;
+
+  const btn = createEl('button', '');
+  btn.setAttribute('data-action', 'wc-open-turn-att');
+  btn.setAttribute('data-path', 'chat-attachments/att-1/shot.png');
+  await dispatchDocClick(btn);
+
+  assert.equal(t.qfpState.open, true);
+  assert.equal(t.qfpState.scope, 'tmp');
+  assert.equal(t.qfpState.path, 'chat-attachments/att-1/shot.png');
+  assert.match(domById.get('qfp-sub').textContent, /临时目录/);
+  assert.ok(
+    apiState.blobCalls.some(
+      c => c.filePath === 'chat-attachments/att-1/shot.png' && c.opts?.scope === 'tmp' && c.opts?.source === 'live'
+    ),
+    'chat attachment quick preview must fetch blob from scope=tmp&source=live'
+  );
+
+  // Legacy tmp/chat-attachments/... path strips prefix and still fetches from scope=tmp
+  apiState.blobCalls.length = 0;
+  btn.setAttribute('data-path', 'tmp/chat-attachments/att-1/shot.png');
+  await dispatchDocClick(btn);
+  assert.equal(t.qfpState.scope, 'tmp');
+  assert.equal(t.qfpState.path, 'chat-attachments/att-1/shot.png');
+  assert.ok(
+    apiState.blobCalls.some(
+      c => c.filePath === 'chat-attachments/att-1/shot.png' && c.opts?.scope === 'tmp' && c.opts?.source === 'live'
+    )
+  );
+
+  // Non-rich-previewable attachment falls back to File Explorer on scope=tmp
+  t.closeQuickFilePreview();
+  btn.setAttribute('data-path', 'chat-attachments/att-1/note.txt');
+  await dispatchDocClick(btn);
+  assert.equal(t.feState.open, true);
+  assert.equal(t.feState.scope, 'tmp');
+  assert.equal(t.feState.selectedPath, 'chat-attachments/att-1/note.txt');
+
+  // Missing tmp attachment renders helpful node-local cleanup/migration hint
+  t.state.liveConsole.open = true;
+  btn.setAttribute('data-path', 'chat-attachments/att-gone/missing.png');
+  await dispatchDocClick(btn);
+  assert.ok(t.qfpState.error, 'missing tmp attachment should record error');
+  assert.match(domById.get('qfp-body').innerHTML, /临时目录附件仅保存在上传节点本地/);
 });

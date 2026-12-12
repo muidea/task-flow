@@ -5206,6 +5206,18 @@ function resolveWorkspaceFileLink(fileUrl, wsCtx) {
   return { scope, relPath, isDir, lineAnchor, fullPath: cleanFull };
 }
 
+function resolveTurnAttachmentTarget(rawPath) {
+  const norm = String(rawPath || '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!norm || norm.split('/').some(seg => seg === '..')) return null;
+  if (norm.startsWith('chat-attachments/')) {
+    return { scope: 'tmp', path: norm, source: 'live' };
+  }
+  if (norm.startsWith('tmp/chat-attachments/')) {
+    return { scope: 'tmp', path: norm.slice('tmp/'.length), source: 'live' };
+  }
+  return { scope: 'workspace', path: norm, source: 'auto' };
+}
+
 function formatAcpExecTarget(target, wsCtx) {
   const raw = String(target || '').trim();
   if (!raw) return '';
@@ -12909,18 +12921,22 @@ document.addEventListener('click', async e => {
         renderConsoleComposerAttachments();
       }
     } else if (action === 'wc-open-turn-att') {
-      const p = btn.dataset.path;
+      const target = resolveTurnAttachmentTarget(btn.dataset.path);
       const wsId = state.liveConsole.wsId;
-      if (p && wsId) {
+      if (target && wsId) {
         const forceExplorer = Boolean(e.ctrlKey || e.metaKey || e.shiftKey);
-        if (!forceExplorer && isRichPreviewableKind(feDetectKind(p))) {
-          await openQuickFilePreview(wsId, { scope: 'workspace', path: p, source: 'auto' });
+        if (!forceExplorer && isRichPreviewableKind(feDetectKind(target.path))) {
+          await openQuickFilePreview(wsId, {
+            scope: target.scope,
+            path: target.path,
+            source: target.source,
+          });
         } else {
           if (state.liveConsole.fullscreen) {
             state.liveConsole.fullscreen = false;
             syncWorkspaceConsoleHeaderMeta();
           }
-          await openWorkspaceFilesView(wsId, { scope: 'workspace', path: p });
+          await openWorkspaceFilesView(wsId, { scope: target.scope, path: target.path });
         }
       }
     } else if (action === 'wc-cancel-queue') {
@@ -20139,7 +20155,11 @@ function renderQuickFilePreview() {
   }
   if (qfpState.error) {
     qfpState._lastRenderSig = '';
-    bodyEl.innerHTML = `<div class="p-6 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 space-y-2"><div class="font-bold">加载预览失败</div><div>${esc(qfpState.error)}</div><button type="button" id="qfp-retry-inline-btn" class="px-3 py-1 rounded-lg bg-rose-600 text-white font-semibold">重试</button></div>`;
+    const tmpHint =
+      qfpState.scope === 'tmp'
+        ? '<div class="text-[11px] text-rose-700/90">提示：临时目录附件仅保存在上传节点本地，若工作区已迁移或执行过临时目录清理，原临时文件将不可访问。</div>'
+        : '';
+    bodyEl.innerHTML = `<div class="p-6 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 space-y-2"><div class="font-bold">加载预览失败</div><div>${esc(qfpState.error)}</div>${tmpHint}<button type="button" id="qfp-retry-inline-btn" class="px-3 py-1 rounded-lg bg-rose-600 text-white font-semibold">重试</button></div>`;
     return;
   }
   if (!fData) {
