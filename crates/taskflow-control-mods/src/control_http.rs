@@ -4237,9 +4237,12 @@ async fn post_sync_workspace_delivery_state(
                 .await?
                 .into_iter()
                 .filter(|d| {
-                    d.status == taskflow_proto::DraftStatus::Dispatched
+                    (d.status == taskflow_proto::DraftStatus::Dispatched
                         && is_dispatched_draft_awaiting_review(d, &items, &tasks)
-                        && draft_has_unsynced_data_delivery(d, eff_head, dirty)
+                        && draft_has_unsynced_data_delivery(d, eff_head, dirty))
+                        || (req.include_completed
+                            && eff_head.is_some()
+                            && completed_draft_has_unsynced_own_data_delivery(d, &items))
                 })
                 .map(|d| d.draft_id)
                 .collect()
@@ -4416,6 +4419,74 @@ fn draft_has_unsynced_data_delivery(
         return !base_sha.eq_ignore_ascii_case(cur_head);
     }
     true
+}
+
+fn is_non_placeholder_delivery_token(val: &str) -> bool {
+    let low = val.trim().to_ascii_lowercase();
+    !low.is_empty()
+        && !matches!(
+            low.as_str(),
+            "none" | "n/a" | "null" | "-" | "无" | "暂无" | "unchanged"
+        )
+}
+
+fn completed_draft_has_unsynced_own_data_delivery(
+    d: &taskflow_proto::DraftEntry,
+    items: &[taskflow_proto::TaskItem],
+) -> bool {
+    if d.status != taskflow_proto::DraftStatus::Completed {
+        return false;
+    }
+    if d.delivered_commit_sha
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || d.delivered_release_tag
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        return false;
+    }
+    let Some(base_sha) = d
+        .dispatched_data_repo_head_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let matches_draft = |it: &taskflow_proto::TaskItem| -> bool {
+        d.dispatched_item_id
+            .as_deref()
+            .is_some_and(|iid| !iid.is_empty() && iid == it.item_id)
+            || d.dispatched_task_id
+                .as_deref()
+                .is_some_and(|tid| !tid.is_empty() && tid == it.task_id)
+    };
+    items.iter().filter(|it| matches_draft(it)).any(|it| {
+        let outcome_advanced = it
+            .structured_outcome
+            .as_ref()
+            .and_then(|v| v.get("data_repo_head_sha"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|sha| !sha.eq_ignore_ascii_case(base_sha));
+        let harvest_delivery = it.turn_harvest.as_ref().is_some_and(|th| {
+            th.deliverables
+                .data_repo_commit
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| is_non_placeholder_delivery_token(s))
+                .is_some_and(|sha| !sha.eq_ignore_ascii_case(base_sha))
+                || th
+                    .deliverables
+                    .release_tag
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(is_non_placeholder_delivery_token)
+        });
+        outcome_advanced || harvest_delivery
+    })
 }
 
 fn evaluate_outcome_integrity_check(
@@ -4617,11 +4688,8 @@ fn evaluate_draft_action_sync_check(
     for d in ws_drafts {
         if d.delivery_md_pending {
             pending_md_flush.push(d.draft_id.clone());
-        } else if d.status == taskflow_proto::DraftStatus::Completed
-            && d.dispatched_data_repo_head_sha
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-            && draft_has_unsynced_data_delivery(d, effective_data_head, false)
+        } else if effective_data_head.is_some()
+            && completed_draft_has_unsynced_own_data_delivery(d, items)
         {
             completed_unsynced_delivery.push(d.draft_id.clone());
         }
@@ -4666,7 +4734,7 @@ fn evaluate_draft_action_sync_check(
         );
         let mut details = Vec::new();
         if !reclaim_failed.is_empty() {
-            details.push(format!("清理失败: {}", reclaim_failed.join(", ")));
+            details.push(format!("子会话验收回收失败: {}", reclaim_failed.join(", ")));
         }
         if !attention_dispatched.is_empty() {
             details.push(format!(
@@ -4678,7 +4746,7 @@ fn evaluate_draft_action_sync_check(
             details.push(format!("审查发现遗漏: {}", gaps_found.join(", ")));
         }
         if !reclaim_pending.is_empty() {
-            details.push(format!("待主会话清理: {}", reclaim_pending.join(", ")));
+            details.push(format!("待主会话验收回收: {}", reclaim_pending.join(", ")));
         }
         if !awaiting_delivery_sync.is_empty() {
             details.push(format!(
@@ -4707,11 +4775,18 @@ fn evaluate_draft_action_sync_check(
             .chain(pending_md_flush.iter())
             .map(String::as_str)
             .collect();
+        let mut summary = format!("{} 个已分派草案存在异常或待补全项", unique_warn_count.len());
+        if !completed_unsynced_delivery.is_empty() {
+            summary.push_str(&format!(
+                "；另有 {} 个已结单草案未绑定交付 Commit/Tag",
+                completed_unsynced_delivery.len()
+            ));
+        }
         HarvestAuditCheckItem {
             key: "draft_action_sync".into(),
             title: "草案与交付状态同步".into(),
             status: "WARN".into(),
-            summary: format!("{} 个已分派草案存在异常或待补全项", unique_warn_count.len()),
+            summary,
             details,
         }
     } else if !reclaim_pending.is_empty()
@@ -4721,7 +4796,7 @@ fn evaluate_draft_action_sync_check(
         escalate_audit_level(level, HarvestAuditLevel::Attention);
         let mut details = Vec::new();
         if !reclaim_pending.is_empty() {
-            details.push(format!("待主会话清理: {}", reclaim_pending.join(", ")));
+            details.push(format!("待主会话验收回收: {}", reclaim_pending.join(", ")));
         }
         if !awaiting_delivery_sync.is_empty() {
             details.push(format!(
@@ -4747,7 +4822,7 @@ fn evaluate_draft_action_sync_check(
             .chain(pending_md_flush.iter())
             .map(String::as_str)
             .collect();
-        let summary = if reclaim_pending.is_empty() && awaiting_delivery_sync.is_empty() {
+        let mut summary = if reclaim_pending.is_empty() && awaiting_delivery_sync.is_empty() {
             format!("{} 个草案待回写 DRAFT.md", unique_info_count.len())
         } else {
             format!(
@@ -4755,6 +4830,12 @@ fn evaluate_draft_action_sync_check(
                 unique_info_count.len()
             )
         };
+        if !completed_unsynced_delivery.is_empty() {
+            summary.push_str(&format!(
+                "；另有 {} 个已结单草案未绑定交付 Commit/Tag",
+                completed_unsynced_delivery.len()
+            ));
+        }
         HarvestAuditCheckItem {
             key: "draft_action_sync".into(),
             title: "草案与交付状态同步".into(),
@@ -8745,8 +8826,29 @@ mod tests {
         assert_eq!(lvl_c, HarvestAuditLevel::Healthy);
         assert_eq!(chk_c.status, "INFO");
 
-        // Completed drafts with advanced data_repo HEAD and no bound commit/tag surface non-escalating INFO;
-        // once bound, draft_action_sync clears back to OK.
+        // Completed drafts whose OWN item/harvest produced data changes and lack bound commit/tag
+        // surface non-escalating INFO; doc-only completed drafts whose data SHA never advanced
+        // are NOT flagged when later unrelated commits move workspace HEAD. Once bound, clears to OK.
+        let mut items_with_data = items.clone();
+        if let Some(done_it) = items_with_data
+            .iter_mut()
+            .find(|it| it.item_id == "ITM-DONE")
+        {
+            done_it.structured_outcome = Some(serde_json::json!({"data_repo_head_sha": "def5678"}));
+        }
+        let mut doc_it = mk_item("ITM-DOC", "TSK-DOC", TaskItemStatus::Completed);
+        doc_it.structured_outcome = Some(serde_json::json!({"data_repo_head_sha": "abc1234"}));
+        items_with_data.push(doc_it);
+        let mut completed_doc_only = mk_draft(
+            "DRF-COMP-DOC",
+            Some("ITM-DOC"),
+            Some("TSK-DOC"),
+            Some("abc1234"),
+            None,
+            None,
+        );
+        completed_doc_only.status = taskflow_proto::DraftStatus::Completed;
+
         let mut completed_unsynced = mk_draft(
             "DRF-COMP-1",
             Some("ITM-DONE"),
@@ -8758,10 +8860,10 @@ mod tests {
         completed_unsynced.status = taskflow_proto::DraftStatus::Completed;
         let mut lvl_d = HarvestAuditLevel::Healthy;
         let (chk_d, pend_d, wait_d, _) = super::evaluate_draft_action_sync_check(
-            &[completed_unsynced.clone()],
-            &items,
+            &[completed_unsynced.clone(), completed_doc_only.clone()],
+            &items_with_data,
             &tasks,
-            Some("def5678"),
+            Some("fff9999"),
             false,
             &mut lvl_d,
         );
@@ -8770,15 +8872,37 @@ mod tests {
         assert_eq!(wait_d, 0);
         assert_eq!(chk_d.status, "INFO");
         assert!(chk_d.details.iter().any(|d| d.contains("DRF-COMP-1")));
+        assert!(!chk_d.details.iter().any(|d| d.contains("DRF-COMP-DOC")));
+
+        // Coexistence with pending_md_flush reconciles summary count note with details.
+        let mut md_flush_draft = completed_doc_only.clone();
+        md_flush_draft.draft_id = "DRF-FLUSH-1".into();
+        md_flush_draft.delivery_md_pending = true;
+        let mut lvl_co = HarvestAuditLevel::Healthy;
+        let (chk_co, _, _, _) = super::evaluate_draft_action_sync_check(
+            &[completed_unsynced.clone(), md_flush_draft],
+            &items_with_data,
+            &tasks,
+            Some("fff9999"),
+            false,
+            &mut lvl_co,
+        );
+        assert_eq!(lvl_co, HarvestAuditLevel::Attention);
+        assert!(chk_co.summary.contains("1 个草案待回写 DRAFT.md"));
+        assert!(
+            chk_co
+                .summary
+                .contains("另有 1 个已结单草案未绑定交付 Commit/Tag")
+        );
 
         completed_unsynced.delivered_commit_sha = Some("def5678".into());
         completed_unsynced.delivered_release_tag = Some("v0.2.0-rc.54".into());
         let mut lvl_e = HarvestAuditLevel::Healthy;
         let (chk_e, _, _, _) = super::evaluate_draft_action_sync_check(
             &[completed_unsynced],
-            &items,
+            &items_with_data,
             &tasks,
-            Some("def5678"),
+            Some("fff9999"),
             false,
             &mut lvl_e,
         );

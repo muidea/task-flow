@@ -5832,24 +5832,35 @@ function normalizeHarvestDisplayObjFe(rawText) {
 
   const deliverables = [];
   const deliv = obj.deliverables;
+  const seenDocs = new Set();
   const pushDocItem = item => {
-    if (typeof item === 'string' && item.trim()) deliverables.push(item.trim());
+    let val = '';
+    if (typeof item === 'string') val = item.trim();
     else if (item && typeof item === 'object' && !Array.isArray(item)) {
       const p = item.path || item.file;
-      if (typeof p === 'string' && p.trim()) deliverables.push(p.trim());
+      if (typeof p === 'string') val = p.trim();
     }
+    if (!val || isEmptyOpenItemPlaceholderFe(val) || seenDocs.has(val)) return;
+    seenDocs.add(val);
+    deliverables.push(val);
   };
   if (Array.isArray(deliv)) {
     deliv.forEach(pushDocItem);
   } else if (deliv && typeof deliv === 'object') {
-    const docs = deliv.workspace_docs ?? deliv.docs ?? deliv.files;
-    if (Array.isArray(docs)) docs.forEach(pushDocItem);
-    else if (typeof docs === 'string' && docs.trim()) deliverables.push(docs.trim());
+    for (const k of ['workspace_docs', 'docs', 'files', 'data_repo_files', 'code_files', 'changed_files']) {
+      const docs = deliv[k];
+      if (Array.isArray(docs)) docs.forEach(pushDocItem);
+      else if (typeof docs === 'string') pushDocItem(docs);
+    }
     const commit = deliv.data_repo_commit ?? deliv.commit;
-    if (typeof commit === 'string' && commit.trim()) deliverables.push(`commit: ${commit.trim()}`);
+    if (typeof commit === 'string' && !isEmptyOpenItemPlaceholderFe(commit)) {
+      deliverables.push(`commit: ${commit.trim()}`);
+    }
     const tag = deliv.release_tag ?? deliv.tag;
-    if (typeof tag === 'string' && tag.trim()) deliverables.push(`release: ${tag.trim()}`);
-  } else if (typeof deliv === 'string' && deliv.trim()) {
+    if (typeof tag === 'string' && !isEmptyOpenItemPlaceholderFe(tag)) {
+      deliverables.push(`release: ${tag.trim()}`);
+    }
+  } else if (typeof deliv === 'string' && !isEmptyOpenItemPlaceholderFe(deliv)) {
     deliverables.push(deliv.trim());
   }
 
@@ -9375,7 +9386,9 @@ function renderAcpTurnCard(turn) {
               : '<span class="text-slate-500">交付汇总块未闭合，展开下方记录查看原始内容。</span>')
           : (!turn.completed
               ? '<span class="text-slate-400">已生成交付汇总记录，正在等待本轮结束...</span>'
-              : '<span class="text-slate-500">本轮已完成，展开下方交付汇总记录查看详情。</span>')
+              : isQuietHarvest
+                ? '<span class="text-slate-500">本轮已完成，点击右上角「✓ 已核对」查看交付汇总详情。</span>'
+                : '<span class="text-slate-500">本轮已完成，展开下方交付汇总记录查看详情。</span>')
       : !turn.completed
         ? '<span class="text-slate-400">正在等待智能体响应...</span>'
         : isCancelledBadge
@@ -18249,10 +18262,15 @@ function feRenderMarkdownSafe(mdText, opts = null) {
   const lines = String(mdText || '').replace(/\r\n/g, '\n').split('\n');
   const html = [];
   let inCode = false;
+  let codeFenceChar = '';
+  let codeFenceLen = 0;
   let codeLines = [];
+  let codeTargetItem = null;
+  let codeStripIndent = 0;
   const listStack = [];
   let inTable = false;
   let tableRows = [];
+  let tableTargetItem = null;
   const inlineFmt = s => {
     const tokens = [];
     const stash = frag => {
@@ -18401,6 +18419,35 @@ function feRenderMarkdownSafe(mdText, opts = null) {
     out = expandTokens(out);
     return out;
   };
+  const measureIndentCols = raw => {
+    let col = 0;
+    for (const ch of raw) {
+      col += ch === '\t' ? 4 - (col % 4) : 1;
+    }
+    return col;
+  };
+  const stripIndentCols = (str, maxCols) => {
+    if (!maxCols || maxCols <= 0) return str;
+    let col = 0;
+    let idx = 0;
+    while (idx < str.length && col < maxCols) {
+      const ch = str[idx];
+      if (ch === ' ') {
+        col += 1;
+        idx += 1;
+      } else if (ch === '\t') {
+        const step = 4 - (col % 4);
+        if (col + step > maxCols) {
+          return ' '.repeat(col + step - maxCols) + str.slice(idx + 1);
+        }
+        col += step;
+        idx += 1;
+      } else {
+        break;
+      }
+    }
+    return str.slice(idx);
+  };
   const renderCodeBlock = codeStr =>
     `<div class="md-code-wrap relative group"><button type="button" data-action="copy-md-code" class="md-copy-code">复制</button><pre><code>${esc(codeStr)}</code></pre></div>`;
   const renderListFrame = frame => {
@@ -18415,9 +18462,9 @@ function feRenderMarkdownSafe(mdText, opts = null) {
         if (taskMatch && frame.tag === 'ul') {
           const checked = taskMatch[1].toLowerCase() === 'x';
           if (childrenHtml) {
-            return `<li class="list-none -ml-4 flex items-start gap-1.5"><input type="checkbox" disabled ${checked ? 'checked' : ''} class="mt-1 rounded border-slate-300" /><div class="min-w-0 flex-1"><span>${inlineFmt(taskMatch[2])}</span>${childrenHtml}</div></li>`;
+            return `<li class="md-task-item list-none flex items-start gap-1.5"><input type="checkbox" disabled ${checked ? 'checked' : ''} class="mt-1 shrink-0 rounded border-slate-300" /><div class="min-w-0 flex-1"><span>${inlineFmt(taskMatch[2])}</span>${childrenHtml}</div></li>`;
           }
-          return `<li class="list-none -ml-4 flex items-start gap-1.5"><input type="checkbox" disabled ${checked ? 'checked' : ''} class="mt-1 rounded border-slate-300" /><span>${inlineFmt(taskMatch[2])}</span></li>`;
+          return `<li class="md-task-item list-none flex items-start gap-1.5"><input type="checkbox" disabled ${checked ? 'checked' : ''} class="mt-1 shrink-0 rounded border-slate-300" /><span class="min-w-0 flex-1">${inlineFmt(taskMatch[2])}</span></li>`;
         }
         return `<li>${inlineFmt(it.text)}${childrenHtml}</li>`;
       })
@@ -18444,35 +18491,81 @@ function feRenderMarkdownSafe(mdText, opts = null) {
     if (inTable && tableRows.length) {
       const head = tableRows[0];
       const body = tableRows.slice(2);
-      html.push(
+      const tblHtml =
         `<table><thead><tr>${head.map(c => `<th>${inlineFmt(c)}</th>`).join('')}</tr></thead>` +
-          `<tbody>${body.map(r => `<tr>${r.map(c => `<td>${inlineFmt(c)}</td>`).join('')}</tr>`).join('')}</tbody></table>`
-      );
+        `<tbody>${body.map(r => `<tr>${r.map(c => `<td>${inlineFmt(c)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+      if (tableTargetItem) {
+        tableTargetItem.children.push(tblHtml);
+      } else {
+        html.push(tblHtml);
+      }
       inTable = false;
       tableRows = [];
+      tableTargetItem = null;
     }
   };
+  const flushCodeBlock = () => {
+    const codeHtml = renderCodeBlock(codeLines.join('\n'));
+    if (codeTargetItem) {
+      codeTargetItem.children.push(codeHtml);
+    } else {
+      html.push(codeHtml);
+    }
+    inCode = false;
+    codeFenceChar = '';
+    codeFenceLen = 0;
+    codeLines = [];
+    codeTargetItem = null;
+    codeStripIndent = 0;
+  };
+  const resolveListParentTarget = blockIndent => {
+    if (!listStack.length || blockIndent <= listStack[0].indent) {
+      flushList();
+      return null;
+    }
+    while (listStack.length > 1 && listStack[listStack.length - 1].indent >= blockIndent) {
+      popListFrame();
+    }
+    const top = listStack[listStack.length - 1];
+    return top && top.items.length > 0 ? top.items[top.items.length - 1] : null;
+  };
   lines.forEach(line => {
-    if (/^```/.test(line.trim())) {
-      flushList();
-      flushTable();
-      if (!inCode) {
-        inCode = true;
-        codeLines = [];
-      } else {
-        html.push(renderCodeBlock(codeLines.join('\n')));
-        inCode = false;
-        codeLines = [];
-      }
-      return;
-    }
     if (inCode) {
-      codeLines.push(line);
+      const closeMatch = /^([ \t]*)(`{3,}|~{3,})\s*$/.exec(line);
+      if (
+        closeMatch &&
+        closeMatch[2][0] === codeFenceChar &&
+        closeMatch[2].length >= codeFenceLen
+      ) {
+        flushCodeBlock();
+        return;
+      }
+      codeLines.push(stripIndentCols(line, codeStripIndent));
       return;
     }
-    if (/^\s*\|.*\|\s*$/.test(line)) {
-      flushList();
-      inTable = true;
+    const openMatch = /^([ \t]*)(`{3,}|~{3,})(.*)$/.exec(line);
+    if (openMatch && !(openMatch[2][0] === '`' && openMatch[3].includes('`'))) {
+      flushTable();
+      const fenceIndent = measureIndentCols(openMatch[1]);
+      codeTargetItem = resolveListParentTarget(fenceIndent);
+      codeStripIndent =
+        codeTargetItem && listStack.length > 0
+          ? Math.max(fenceIndent, listStack[listStack.length - 1].contentIndent || fenceIndent)
+          : 0;
+      inCode = true;
+      codeFenceChar = openMatch[2][0];
+      codeFenceLen = openMatch[2].length;
+      codeLines = [];
+      return;
+    }
+    const tblMatch = /^([ \t]*)\|.*\|\s*$/.exec(line);
+    if (tblMatch) {
+      if (!inTable) {
+        const tblIndent = measureIndentCols(tblMatch[1]);
+        tableTargetItem = resolveListParentTarget(tblIndent);
+        inTable = true;
+        tableRows = [];
+      }
       tableRows.push(line.trim().slice(1, -1).split('|').map(c => c.trim()));
       return;
     } else {
@@ -18482,48 +18575,84 @@ function feRenderMarkdownSafe(mdText, opts = null) {
       // Preserve loose lists across blank lines (including blank lines after nested sub-items).
       return;
     }
-    const ulMatch = /^([ \t]*)([-*])\s+(.*)$/.exec(line);
-    const olMatch = ulMatch ? null : /^([ \t]*)(\d{1,9})\.\s+(.*)$/.exec(line);
+    const ulMatch = /^([ \t]*)([-*+])\s+(.*)$/.exec(line);
+    const olMatch = ulMatch ? null : /^([ \t]*)(\d{1,9})([.)])\s+(.*)$/.exec(line);
     if (ulMatch || olMatch) {
       const rawIndent = ulMatch ? ulMatch[1] : olMatch[1];
-      const indent = rawIndent.replace(/\t/g, '  ').length;
+      const rawCols = measureIndentCols(rawIndent);
+      let indent = listStack.length === 0 && rawCols > 0 && rawCols <= 3 ? 0 : rawCols;
       const tag = ulMatch ? 'ul' : 'ol';
+      const delim = olMatch ? olMatch[3] : '';
+      const markerWidth = olMatch ? olMatch[2].length + 2 : 2;
       const parsedStart = olMatch ? parseInt(olMatch[2], 10) : 1;
       const startNum = Number.isInteger(parsedStart) && parsedStart >= 0 ? parsedStart : 1;
-      const content = ulMatch ? ulMatch[3] : olMatch[3];
+      const content = ulMatch ? ulMatch[3] : olMatch[4];
       while (listStack.length > 0 && listStack[listStack.length - 1].indent > indent) {
+        const topFrame = listStack[listStack.length - 1];
+        const parentFrame = listStack.length >= 2 ? listStack[listStack.length - 2] : null;
+        if (
+          parentFrame &&
+          parentFrame.indent < indent &&
+          topFrame.tag === tag &&
+          topFrame.delim === delim
+        ) {
+          topFrame.indent = indent;
+          topFrame.contentIndent = indent + markerWidth;
+          break;
+        }
         popListFrame();
       }
       const top = listStack[listStack.length - 1];
       if (top && top.indent === indent) {
-        if (top.tag !== tag) {
+        if (top.tag !== tag || top.delim !== delim) {
           popListFrame();
-          listStack.push({ tag, indent, start: startNum, items: [{ text: content, children: [] }] });
+          listStack.push({
+            tag,
+            delim,
+            indent,
+            contentIndent: indent + markerWidth,
+            start: startNum,
+            items: [{ text: content, children: [] }],
+          });
         } else {
           top.items.push({ text: content, children: [] });
         }
       } else {
-        listStack.push({ tag, indent, start: startNum, items: [{ text: content, children: [] }] });
+        listStack.push({
+          tag,
+          delim,
+          indent,
+          contentIndent: indent + markerWidth,
+          start: startNum,
+          items: [{ text: content, children: [] }],
+        });
       }
       return;
     }
-    flushList();
-    const t = line.trim();
-    if (/^###\s+/.test(t)) html.push(`<h3>${inlineFmt(t.slice(4))}</h3>`);
-    else if (/^##\s+/.test(t)) html.push(`<h2>${inlineFmt(t.slice(3))}</h2>`);
-    else if (/^#\s+/.test(t)) html.push(`<h1>${inlineFmt(t.slice(2))}</h1>`);
-    else if (/^>\s+/.test(t)) html.push(`<blockquote>${inlineFmt(t.slice(2))}</blockquote>`);
+    const leadMatch = /^([ \t]*)(.*)$/.exec(line);
+    const lineIndent = measureIndentCols(leadMatch ? leadMatch[1] : '');
+    const t = leadMatch ? leadMatch[2].trim() : line.trim();
+    const isHeading = /^#{1,3}\s+/.test(t);
+    const parentTarget = isHeading ? (flushList(), null) : resolveListParentTarget(lineIndent);
+    const emitBlock = blockHtml => {
+      if (parentTarget) parentTarget.children.push(blockHtml);
+      else html.push(blockHtml);
+    };
+    if (/^###\s+/.test(t)) emitBlock(`<h3>${inlineFmt(t.slice(4))}</h3>`);
+    else if (/^##\s+/.test(t)) emitBlock(`<h2>${inlineFmt(t.slice(3))}</h2>`);
+    else if (/^#\s+/.test(t)) emitBlock(`<h1>${inlineFmt(t.slice(2))}</h1>`);
+    else if (/^>\s+/.test(t)) emitBlock(`<blockquote>${inlineFmt(t.slice(2))}</blockquote>`);
     else {
       const renderedLine = inlineFmt(t);
-      if (/^<figure\b[\s\S]*<\/figure>$/.test(renderedLine)) html.push(renderedLine);
-      else html.push(`<p>${renderedLine}</p>`);
+      if (/^<figure\b[\s\S]*<\/figure>$/.test(renderedLine)) emitBlock(renderedLine);
+      else emitBlock(`<p>${renderedLine}</p>`);
     }
   });
-  flushList();
   flushTable();
   if (inCode) {
-    html.push(renderCodeBlock(codeLines.join('\n')));
+    flushCodeBlock();
   }
+  flushList();
   return html.join('\n');
 }
 
@@ -21025,10 +21154,23 @@ document.addEventListener('click', async e => {
       state.wsHarvestAuditDraftInputs[wsId] = { commit: commitSha, tag: releaseTag };
       state.wsHarvestAuditSyncingByWs[wsId] = true;
       renderHarvestAuditModal(wsId);
+      const curReport = state.wsHarvestAuditById[wsId];
+      const hasCompletedUnsynced = Boolean(
+        curReport &&
+          Array.isArray(curReport.checks) &&
+          curReport.checks.some(
+            chk =>
+              chk &&
+              chk.key === 'draft_action_sync' &&
+              Array.isArray(chk.details) &&
+              chk.details.some(d => String(d).includes('已结单待绑定交付 Commit/Tag'))
+          )
+      );
       try {
         const res = await api.syncWorkspaceDeliveryState(wsId, {
           commit_sha: commitSha || null,
           release_tag: releaseTag || null,
+          ...(hasCompletedUnsynced ? { include_completed: true } : {}),
         });
         const cnt = Array.isArray(res?.updated_draft_ids) ? res.updated_draft_ids.length : 0;
         const flushedCnt = Array.isArray(res?.flushed_draft_md_ids) ? res.flushed_draft_md_ids.length : 0;
@@ -21045,7 +21187,7 @@ document.addEventListener('click', async e => {
         }
         const msg =
           cnt === 0
-            ? '当前工作区无待同步交付记录的已分派草案'
+            ? '当前工作区无待同步交付记录的草案'
             : res?.deferred_draft_md_flush
               ? `已落库交付状态（${cnt} 份草案）；工作区运行中，将在空闲后自动回刷 DRAFT.md`
               : flushedCnt > 0

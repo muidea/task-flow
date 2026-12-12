@@ -3512,7 +3512,7 @@ export function initDraftsModule(ctx) {
             <input id="ts-auto-review" type="checkbox" ${cfg.auto_review_enabled ? 'checked' : ''} class="mt-0.5 rounded border-indigo-300" />
             <span>
               <b>启用任务完成后自动核验（发现遗漏自动补充执行）</b><br/>
-              <span class="text-slate-500 text-[11px]">当派发的 WORK_TASK 执行完毕进入待验收时，自动核对是否遗漏需求或未闭环（LLM_API 模式走已配置大模型语义核验，其余模式走内置完整性规则），发现遗漏则在上限内自动追加补充执行；最终仍停在「待验收」由人工确认。</span>
+              <span class="text-slate-500 text-[11px]">当派发的 WORK_TASK 执行完毕进入待验收时，自动核对是否遗漏需求或未完项（LLM_API 模式走已配置大模型语义核验，其余模式走内置完整性规则），发现遗漏则在上限内自动追加补充执行；最终仍停在「待验收」由人工确认。</span>
             </span>
           </label>
           <div class="flex items-center justify-between gap-2 pt-1">

@@ -10334,6 +10334,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             commit_sha: Some("not-hex!".into()),
             release_tag: None,
             note: None,
+            ..Default::default()
         })
         .send()
         .await
@@ -10402,6 +10403,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             commit_sha: Some("deadbeef1234".into()),
             release_tag: Some("v0.2.0-rc.50".into()),
             note: None,
+            ..Default::default()
         })
         .send()
         .await
@@ -10496,6 +10498,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             commit_sha: Some("cafe5678".into()),
             release_tag: Some("v0.2.0-rc.51".into()),
             note: Some("rc51 delivery verification note".into()),
+            ..Default::default()
         })
         .send()
         .await
@@ -10543,6 +10546,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             commit_sha: Some("cafe5678".into()),
             release_tag: Some("v0.2.0-rc.51".into()),
             note: Some("rc51 delivery verification note".into()),
+            ..Default::default()
         })
         .send()
         .await
@@ -10574,6 +10578,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             commit_sha: Some("abcdef12".into()),
             release_tag: None,
             note: None,
+            ..Default::default()
         })
         .send()
         .await
@@ -10658,6 +10663,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             commit_sha: None,
             release_tag: Some("v0.2.0-rc.52".into()),
             note: Some("post-signoff release tag".into()),
+            ..Default::default()
         })
         .send()
         .await
@@ -11458,6 +11464,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             commit_sha: Some(data_head_sha.clone()),
             release_tag: Some("v0.2.0-rc.55".into()),
             note: None,
+            ..Default::default()
         })
         .send()
         .await
@@ -11608,6 +11615,7 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
             commit_sha: Some(sync_sha.into()),
             release_tag: Some("v0.2.0-rc.56".into()),
             note: Some("main acp delivery\nnewline sanitized".into()),
+            ..Default::default()
         })
         .send()
         .await

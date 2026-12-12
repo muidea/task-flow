@@ -1140,6 +1140,8 @@ pub struct SyncDeliveryStateRequest {
     pub release_tag: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
+    #[serde(default)]
+    pub include_completed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

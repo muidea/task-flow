@@ -1757,4 +1757,78 @@ test('cross-surface drafts UX & subsession parity: 已分派 labels, dynamic bad
   assert.ok(barHtml.includes('待验收'));
   assert.ok(barHtml.includes('检查 summary_state Done'));
   assert.ok(!barHtml.includes('补充执行'), 'SESSION_IDLE subsession must not render redundant 补充执行');
+
+  // 6. 6-key deliverables merge/dedup & quiet empty-summary fallback & include_completed sync-delivery
+  let syncBodySeen = null;
+  const h6 = createV25ConsoleHarness({
+    getWorkspaceHarvestAudit: async wsId => ({ workspace_id: wsId, level: 'HEALTHY', checks: [] }),
+    syncWorkspaceDeliveryState: async (_wsId, body) => {
+      syncBodySeen = body;
+      return { updated_draft_ids: ['DRF-COMP-1'], flushed_draft_md_ids: ['DRF-COMP-1'], deferred_draft_md_flush: false };
+    },
+  });
+  const cardDataFiles = h6.app.renderAcpTurnCard({
+    turnIndex: 10,
+    completed: true,
+    assistantText: [
+      '完成代码修改。',
+      '```taskflow-harvest',
+      JSON.stringify({
+        scope: 'TSK-5390CFDF',
+        goal_alignment: 'PASS',
+        summary: 'Merged deliverables check',
+        deliverables: {
+          workspace_docs: [],
+          data_repo_files: ['frontend/src/app.js', 'crates/taskflow-storage/src/repo.rs'],
+          code_files: ['crates/taskflow-storage/src/repo.rs', 'none', 'crates/taskflow-proto/src/agent.rs'],
+          changed_files: 'README.md',
+        },
+        open_items: [],
+      }),
+      '```',
+    ].join('\n'),
+  });
+  assert.ok(
+    cardDataFiles.includes('frontend/src/app.js · crates/taskflow-storage/src/repo.rs · crates/taskflow-proto/src/agent.rs · README.md'),
+    `expected merged dedup deliverables without 'none', got: ${cardDataFiles}`
+  );
+
+  const cardQuietEmptySummary = h6.app.renderAcpTurnCard({
+    turnIndex: 11,
+    completed: true,
+    assistantText: '```taskflow-harvest\n{"scope":"TSK-5390CFDF","goal_alignment":"PASS","open_items":[]}\n```',
+  });
+  assert.ok(cardQuietEmptySummary.includes('点击右上角「✓ 已核对」查看交付汇总详情'));
+  assert.ok(!cardQuietEmptySummary.includes('展开下方交付汇总记录'));
+
+  h6.app.state.allWorkspaces = [{ workspace_id: 'WS-SYNC-COMP', name: 'SyncComp', data_repo_head_sha: 'deadbeef' }];
+  h6.app.state.wsHarvestAuditById['WS-SYNC-COMP'] = {
+    workspace_id: 'WS-SYNC-COMP',
+    level: 'HEALTHY',
+    audited_at: '2026-12-12T12:00:00Z',
+    checks: [
+      {
+        key: 'draft_action_sync',
+        title: '草案与交付状态同步',
+        status: 'INFO',
+        summary: '1 个已结单草案尚未绑定交付 Commit/Tag',
+        details: ['已结单待绑定交付 Commit/Tag: DRF-COMP-1'],
+      },
+    ],
+  };
+  h6.app.state.wsHarvestAuditModalWsId = 'WS-SYNC-COMP';
+  h6.app.renderHarvestAuditModal('WS-SYNC-COMP');
+  const inpC = h6.createEl('input', 'ha-sync-commit-inp');
+  inpC.value = 'deadbeef';
+  const inpT = h6.createEl('input', 'ha-sync-tag-inp');
+  inpT.value = 'v0.2.0-rc.55';
+  h6.domById.set('ha-sync-commit-inp', inpC);
+  h6.domById.set('ha-sync-tag-inp', inpT);
+  const syncBtnComp = {
+    getAttribute: k => (k === 'data-harvest-action' ? 'sync-delivery' : null),
+    closest(sel) { return sel === '[data-harvest-action]' ? this : null; },
+  };
+  await h6.dispatchDocEvent({ type: 'click', target: syncBtnComp });
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(syncBodySeen?.include_completed, true);
 });

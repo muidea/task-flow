@@ -830,8 +830,67 @@ test('markdown safe renderer blocks XSS, avoids ReDoS/nested anchors, and hydrat
   assert.equal((nestedOlAndTaskHtml.match(/<ol\b/g) || []).length, 2);
   assert.match(nestedOlAndTaskHtml, /<li>父一<ol><li>子一<\/li><li>子二<\/li><\/ol><\/li><li>父二<\/li>/);
   assert.match(nestedOlAndTaskHtml, /type="checkbox" disabled checked/);
+  assert.match(nestedOlAndTaskHtml, /md-task-item/);
+  assert.match(nestedOlAndTaskHtml, /shrink-0/);
+  assert.match(nestedOlAndTaskHtml, /min-w-0 flex-1/);
   assert.match(nestedOlAndTaskHtml, /<ul><li>子说明<\/li><\/ul>/);
   assert.doesNotMatch(nestedOlAndTaskHtml, /<img\b/i);
+
+  // Nested fenced code blocks, indented paragraphs/blockquotes/tables inside ordered lists keep single <ol>.
+  const nestedBlocksInOl = t.feRenderMarkdownSafe(
+    [
+      '1. 第一步：',
+      '   - 执行命令：',
+      '     ```bash',
+      '     cargo test',
+      '     ```',
+      '   补充说明段落',
+      '   > 附注引用',
+      '   | A | B |',
+      '   |---|---|',
+      '   | 1 | 2 |',
+      '   - 验证输出',
+      '1. 第二步：',
+    ].join('\n')
+  );
+  assert.equal((nestedBlocksInOl.match(/<ol\b/g) || []).length, 1, 'indented blocks must not split <ol>');
+  assert.ok(nestedBlocksInOl.includes('<code>cargo test</code>'), 'code indent must strip item indent');
+  assert.ok(nestedBlocksInOl.includes('<p>补充说明段落</p>'));
+  assert.ok(nestedBlocksInOl.includes('<blockquote>附注引用</blockquote>'));
+  assert.ok(nestedBlocksInOl.includes('<table>'));
+  assert.ok(nestedBlocksInOl.includes('<ul><li>验证输出</li></ul>'));
+
+  // 4-backtick outer fence, ~~~ fence, + / 1) markers, 4-col tabs, 2-space top-level, 0->3->2 de-indent.
+  const multiFenceAndTab = t.feRenderMarkdownSafe(
+    [
+      '````markdown',
+      '```taskflow-harvest',
+      '{"scope":"TSK-1","goal_alignment":"PASS","summary":"demo"}',
+      '```',
+      '````',
+      '',
+      '~~~text',
+      '1. literal',
+      '~~~',
+      '',
+      '  1. 顶层缩进一',
+      '   + 三空格子项',
+      '  + 两空格同级子项',
+      '\t+ 四列Tab三级',
+      '1. 顶层二',
+      '',
+      '1) 括号项一',
+      '2) 括号项二',
+    ].join('\n')
+  );
+  assert.equal((multiFenceAndTab.match(/md-code-wrap/g) || []).length, 2);
+  assert.ok(multiFenceAndTab.includes('```taskflow-harvest'));
+  assert.ok(multiFenceAndTab.includes('1. literal'));
+  assert.equal((multiFenceAndTab.match(/<ol\b/g) || []).length, 2, 'one dot <ol> and one paren <ol>');
+  assert.ok(
+    multiFenceAndTab.includes('<ul><li>三空格子项</li><li>两空格同级子项<ul><li>四列Tab三级</li></ul></li></ul>')
+  );
+  assert.ok(multiFenceAndTab.includes('<ol><li>括号项一</li><li>括号项二</li></ol>'));
 });
 
 test('file explorer enforces static CSP HTML sandbox, viewport toggle, SVG source view, image zoom, and silent refresh', async () => {

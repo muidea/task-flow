@@ -1436,6 +1436,9 @@ async fn dispatch_prepared_main_turn(
                         control_advertise_url,
                         ep,
                         &ws_latest.workspace_id,
+                        node_id,
+                        ws_latest.current_epoch,
+                        ws_latest.instance_token.as_deref(),
                         repo_url,
                         base_ref,
                         scoped_tok,
@@ -1839,7 +1842,7 @@ fn build_draft_execution_status_block(
                 .take(6)
                 .map(|s| sanitize_single_line(s))
                 .collect();
-            buf.push_str(&format!("- 未闭环项：{}\n", open.join("；")));
+            buf.push_str(&format!("- 未完项：{}\n", open.join("；")));
         }
         buf
     } else {

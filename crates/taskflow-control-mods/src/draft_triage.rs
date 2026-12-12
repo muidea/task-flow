@@ -3075,17 +3075,17 @@ pub fn run_rules_execution_review_with_evidence(
         ];
         let hit_signal = gap_signals.iter().find(|sig| lower.contains(**sig));
         if let Some(sig) = hit_signal {
-            let mut missing = vec![format!("执行摘要包含未闭环标记（{sig}）")];
+            let mut missing = vec![format!("执行摘要包含未完项标记（{sig}）")];
             if !unchecked_actions.is_empty() {
                 missing.extend(unchecked_actions.iter().take(5).cloned());
             }
             let instruction = format!(
-                "自动核验检测到上一轮执行仍存在未闭环内容（命中标记：{sig}）。请基于已有改动继续补齐所有遗漏实现与测试验证，直至完整收口。"
+                "自动核验检测到上一轮执行仍存在未完项内容（命中标记：{sig}）。请基于已有改动继续补齐所有遗漏实现与测试验证，直至完整交付。"
             );
             return DraftExecutionReviewVerdict {
                 passed: false,
                 missing_points: missing,
-                summary: format!("规则核验检测到未闭环标记（{sig}），触发补充执行。"),
+                summary: format!("规则核验检测到未完项标记（{sig}），触发补充执行。"),
                 followup_instruction: Some(instruction),
                 provider: "RULES".into(),
             };
@@ -3096,7 +3096,7 @@ pub fn run_rules_execution_review_with_evidence(
         passed: true,
         missing_points: vec![],
         summary: if human_confirmation_items.is_empty() {
-            "规则核验通过（已产出有效结果且未发现明显未闭环标记），请人工终验确认。".into()
+            "规则核验通过（已产出有效结果且未发现明显未完项标记），请人工终验确认。".into()
         } else {
             "规则核验通过（已产出有效结果，含待人工确认项，已转人工终验）。".into()
         },
@@ -3379,7 +3379,7 @@ fn parse_llm_execution_review_with_harvest_veto(
         if let Some(ref ga) = harvest_alignment
             && hard_veto_alignment
         {
-            missing_points.push(format!("TurnHarvest 目标对齐为 {ga}（尚未完整闭环）"));
+            missing_points.push(format!("TurnHarvest 目标对齐为 {ga}（尚未完全对齐）"));
         }
         for item in &actionable_open_items {
             if !missing_points.iter().any(|p| p == item) {
@@ -4608,7 +4608,7 @@ mod tests {
             )),
         );
         assert!(!v_gap.passed);
-        assert!(v_gap.summary.contains("未闭环"));
+        assert!(v_gap.summary.contains("未完项"));
 
         let v_ok = run_rules_execution_review(
             &draft,

@@ -78,6 +78,7 @@ impl ModuleFactory for StateLedgerFactory {
             git_handle: None,
             tasks: None,
             deferred_dispatches: Arc::new(Mutex::new(HashMap::new())),
+            pending_pause_cancels: Arc::new(Mutex::new(HashMap::new())),
             inflight_reclaims: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             dispatch_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             http: reqwest::Client::builder()
@@ -89,12 +90,15 @@ impl ModuleFactory for StateLedgerFactory {
     }
 }
 
+type PendingPauseCancelMap = Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>;
+
 pub struct StateLedgerModule {
     config: StateLedgerConfig,
     repo_handle: Option<ServiceHandle<TaskFlowRepo>>,
     git_handle: Option<ServiceHandle<BuiltinGitService>>,
     tasks: Option<TaskScheduler>,
     deferred_dispatches: Arc<Mutex<HashMap<String, VecDeque<String>>>>,
+    pending_pause_cancels: PendingPauseCancelMap,
     inflight_reclaims: crate::subsession_lifecycle::WorkspaceReclaimLocks,
     dispatch_locks: WorkspaceDispatchLocks,
     http: reqwest::Client,
@@ -144,6 +148,7 @@ impl Module for StateLedgerModule {
         let http = self.http.clone();
         let git_handle = self.git_handle.clone();
         let deferred_dispatches = self.deferred_dispatches.clone();
+        let pending_pause_cancels = self.pending_pause_cancels.clone();
         let inflight_reclaims = self.inflight_reclaims.clone();
         let dispatch_locks = self.dispatch_locks.clone();
         let cfg = self.config.clone();
@@ -157,6 +162,7 @@ impl Module for StateLedgerModule {
                     git_handle: git_handle.clone(),
                     tasks: tasks.clone(),
                     deferred_dispatches: deferred_dispatches.clone(),
+                    pending_pause_cancels: pending_pause_cancels.clone(),
                     inflight_reclaims: inflight_reclaims.clone(),
                     dispatch_locks: dispatch_locks.clone(),
                     http: http.clone(),
@@ -235,6 +241,7 @@ struct StateLedgerHandler {
     git_handle: Option<ServiceHandle<BuiltinGitService>>,
     tasks: TaskScheduler,
     deferred_dispatches: DeferredDispatchMap,
+    pending_pause_cancels: PendingPauseCancelMap,
     inflight_reclaims: crate::subsession_lifecycle::WorkspaceReclaimLocks,
     dispatch_locks: WorkspaceDispatchLocks,
     http: reqwest::Client,
@@ -579,6 +586,8 @@ impl SerialHandler for StateLedgerHandler {
                                         .then_some(repo_url.clone()),
                                     scoped_git_token: scoped_tok.clone(),
                                     process_data_store: resolved_pds,
+                                    action_version: Some(updated.version),
+                                    keep_workspace_active: false,
                                 };
                                 let ws_id = updated.workspace_id.clone();
                                 let action = msg.req.action;
@@ -590,6 +599,11 @@ impl SerialHandler for StateLedgerHandler {
                                     action,
                                     WorkspaceAction::Start | WorkspaceAction::Resume
                                 ) {
+                                    if let Ok(mut cancels) = self.pending_pause_cancels.lock()
+                                        && let Some(prev_cancel) = cancels.remove(&ws_id)
+                                    {
+                                        let _ = prev_cancel.send(true);
+                                    }
                                     let url = format!("{ep}/agent/v1/workspaces/{ws_id}/action");
                                     let mut b = self.http.post(&url).json(&rpc_req);
                                     if !cluster_token.trim().is_empty() {
@@ -646,6 +660,9 @@ impl SerialHandler for StateLedgerHandler {
                                                 self.config.control_advertise_url.as_deref(),
                                                 &ep,
                                                 &ws_id,
+                                                node_id,
+                                                updated.current_epoch,
+                                                updated.instance_token.as_deref(),
                                                 repo_url,
                                                 base_ref,
                                                 scoped_tok,
@@ -671,6 +688,9 @@ impl SerialHandler for StateLedgerHandler {
                                             rollback_resume_to_paused(
                                                 &self.repo_handle,
                                                 &ws_id,
+                                                Some(node_id),
+                                                Some(updated.current_epoch),
+                                                updated.instance_token.as_deref(),
                                                 &err_msg,
                                             )
                                             .await;
@@ -689,6 +709,9 @@ impl SerialHandler for StateLedgerHandler {
                                             rollback_resume_to_paused(
                                                 &self.repo_handle,
                                                 &ws_id,
+                                                Some(node_id),
+                                                Some(updated.current_epoch),
+                                                updated.instance_token.as_deref(),
                                                 &err_msg,
                                             )
                                             .await;
@@ -705,7 +728,18 @@ impl SerialHandler for StateLedgerHandler {
                                 let http = self.http.clone();
                                 let repo_handle = self.repo_handle.clone();
                                 let dispatch_locks = self.dispatch_locks.clone();
+                                let expected_ws_version = updated.version;
+                                let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+                                if let Ok(mut cancels) = self.pending_pause_cancels.lock()
+                                    && let Some(prev_cancel) =
+                                        cancels.insert(ws_id.clone(), cancel_tx)
+                                {
+                                    let _ = prev_cancel.send(true);
+                                }
                                 let _ = self.tasks.spawn(move |_cancel| async move {
+                                    if *cancel_rx.borrow() {
+                                        return Ok(());
+                                    }
                                     {
                                         // Wait for any in-flight item dispatch to finish sending /items/execute, then release
                                         // BEFORE sending Agent Pause RPC (Agent Pause calls back into StateLedger via
@@ -717,9 +751,13 @@ impl SerialHandler for StateLedgerHandler {
                                         )
                                         .await;
                                     }
+                                    if *cancel_rx.borrow() {
+                                        return Ok(());
+                                    }
                                     if let Ok(lease) = repo_handle.acquire()
                                         && let Ok(cur_ws) = lease.get_workspace(&ws_id).await
                                         && (cur_ws.status != WorkspaceStatus::Paused
+                                            || cur_ws.version != expected_ws_version
                                             || cur_ws.current_epoch != rpc_req.epoch
                                             || cur_ws.instance_token.as_deref()
                                                 != Some(rpc_req.instance_token.as_str()))
@@ -855,6 +893,8 @@ impl SerialHandler for StateLedgerHandler {
                                                 .then_some(repo_url),
                                             scoped_git_token: scoped_tok,
                                             process_data_store: resolved_pds,
+                                            action_version: None,
+                                            keep_workspace_active: true,
                                         };
                                         let http = self.http.clone();
                                         let repo_handle = self.repo_handle.clone();
@@ -866,6 +906,29 @@ impl SerialHandler for StateLedgerHandler {
                                         let ws_id = ws.workspace_id.clone();
                                         let is_skip = msg.req.action == TaskItemAction::Skip;
                                         let _ = self.tasks.spawn(move |_cancel| async move {
+                                            {
+                                                let _dispatch_guard =
+                                                    acquire_workspace_dispatch_lock(
+                                                        &dispatch_locks,
+                                                        &ws_id,
+                                                    )
+                                                    .await;
+                                            }
+                                            if let Ok(lease) = repo_handle.acquire()
+                                                && let Ok(cur_ws) =
+                                                    lease.get_workspace(&ws_id).await
+                                                && (!matches!(
+                                                    cur_ws.status,
+                                                    WorkspaceStatus::Active
+                                                        | WorkspaceStatus::AwaitingInput
+                                                        | WorkspaceStatus::Idle
+                                                        | WorkspaceStatus::Blocked
+                                                ) || cur_ws.current_epoch != rpc_req.epoch
+                                                    || cur_ws.instance_token.as_deref()
+                                                        != Some(rpc_req.instance_token.as_str()))
+                                            {
+                                                return Ok(());
+                                            }
                                             let url =
                                                 format!("{ep}/agent/v1/workspaces/{ws_id}/action");
                                             let mut b = http.post(&url).json(&rpc_req);
@@ -1375,9 +1438,9 @@ impl SerialHandler for StateLedgerHandler {
                 let timeout_unbind =
                     msg.req.last_error.as_deref() == Some("INTERACTION_TIMEOUT_PAUSED");
                 let res = lease
-                    .report_workspace_status(&msg.workspace_id, msg.req.clone())
+                    .report_workspace_status_checked(&msg.workspace_id, msg.req.clone())
                     .await;
-                if let Ok(ref ws) = res {
+                if let Ok((ref ws, true)) = res {
                     if timeout_unbind && ws.assigned_node_id.is_some() {
                         let _ = ctx.event_hub.command(
                             MIGRATION_EXECUTE,
@@ -1437,7 +1500,7 @@ impl SerialHandler for StateLedgerHandler {
                         });
                     }
                 }
-                reply_result(res)
+                reply_result(res.map(|(ws, _)| ws))
             }
             CONTROL_WORKSPACES_RECLAIM_SUBSESSIONS => {
                 let msg = extract_payload::<WorkspaceReclaimSubsessionsMsg>(&message)?;
@@ -1790,7 +1853,8 @@ pub(crate) async fn dispatch_next_runnable_item_inner(
     if !matches!(
         fresh_ws.status,
         WorkspaceStatus::Active | WorkspaceStatus::Idle | WorkspaceStatus::Blocked
-    ) || fresh_ws.current_epoch != ws.current_epoch
+    ) || fresh_ws.assigned_node_id.as_deref() != Some(node_id)
+        || fresh_ws.current_epoch != ws.current_epoch
         || fresh_ws.instance_token != ws.instance_token
     {
         return Ok(DispatchAttempt::IdleOrSkipped);
@@ -1841,16 +1905,18 @@ pub(crate) async fn dispatch_next_runnable_item_inner(
     }
     match builder.send().await {
         Ok(resp) if resp.status().is_success() => {
-            let _ = lease
+            let marked_running = lease
                 .mark_item_dispatched_running(
                     workspace_id,
                     &req.item.item_id,
                     fresh_ws.current_epoch,
                 )
-                .await;
-            if let Ok(Some(sub)) = lease
-                .find_managed_subsession_by_item_id(workspace_id, &req.item.item_id)
                 .await
+                .unwrap_or(false);
+            if marked_running
+                && let Ok(Some(sub)) = lease
+                    .find_managed_subsession_by_item_id(workspace_id, &req.item.item_id)
+                    .await
             {
                 let _ = lease
                     .mark_managed_subsession_running(workspace_id, &sub.subsession_id)
@@ -1861,10 +1927,10 @@ pub(crate) async fn dispatch_next_runnable_item_inner(
         Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
             let (repo_url, base_ref, scoped_tok) = resolve_git_activation_source_async(
                 git_handle,
-                &ws.git_source,
+                &fresh_ws.git_source,
                 workspace_id,
                 node_id,
-                ws.current_epoch,
+                fresh_ws.current_epoch,
                 control_advertise_url,
                 &ep,
             )
@@ -1876,6 +1942,9 @@ pub(crate) async fn dispatch_next_runnable_item_inner(
                 control_advertise_url,
                 &ep,
                 workspace_id,
+                node_id,
+                fresh_ws.current_epoch,
+                fresh_ws.instance_token.as_deref(),
                 repo_url,
                 base_ref,
                 scoped_tok,
@@ -1910,9 +1979,21 @@ pub(crate) async fn dispatch_next_runnable_item_inner(
 async fn rollback_resume_to_paused(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
     workspace_id: &str,
+    expected_node_id: Option<&str>,
+    expected_epoch: Option<i64>,
+    expected_instance_token: Option<&str>,
     err_msg: &str,
 ) {
-    if let Ok(lease) = repo_handle.acquire() {
+    if let Ok(lease) = repo_handle.acquire()
+        && let Ok(cur_ws) = lease.get_workspace(workspace_id).await
+        && matches!(
+            cur_ws.status,
+            WorkspaceStatus::Active | WorkspaceStatus::Idle | WorkspaceStatus::Blocked
+        )
+        && expected_node_id.is_none_or(|n| cur_ws.assigned_node_id.as_deref() == Some(n))
+        && expected_epoch.is_none_or(|e| cur_ws.current_epoch == e)
+        && expected_instance_token.is_none_or(|t| cur_ws.instance_token.as_deref() == Some(t))
+    {
         let _ = lease
             .set_workspace_status(workspace_id, WorkspaceStatus::Paused, Some(err_msg))
             .await;
@@ -1949,6 +2030,9 @@ pub(crate) async fn reactivate_fenced_workspace(
     control_advertise_url: Option<&str>,
     ep: &str,
     workspace_id: &str,
+    expected_node_id: &str,
+    expected_epoch: i64,
+    expected_instance_token: Option<&str>,
     git_repo_url: String,
     git_base_ref: String,
     scoped_git_token: Option<String>,
@@ -1960,6 +2044,15 @@ pub(crate) async fn reactivate_fenced_workspace(
         ));
     };
     let ws = lease.get_workspace(workspace_id).await?;
+    if !matches!(
+        ws.status,
+        WorkspaceStatus::Active | WorkspaceStatus::Idle | WorkspaceStatus::Blocked
+    ) || ws.assigned_node_id.as_deref() != Some(expected_node_id)
+        || ws.current_epoch != expected_epoch
+        || expected_instance_token.is_some_and(|tok| ws.instance_token.as_deref() != Some(tok))
+    {
+        return Ok(());
+    }
     let (active_task, active_item) =
         resolve_activation_runnable_item(&lease, workspace_id, preferred_item_id).await;
     let active_item_id = active_item.as_ref().map(|i| i.item_id.clone());
@@ -2128,10 +2221,20 @@ pub(crate) async fn reactivate_fenced_workspace(
             }
             if let Some(ref iid) = active_item_id {
                 let _ = lease
-                    .mark_item_dispatched_running(workspace_id, iid, ws.current_epoch)
+                    .mark_item_dispatched_running(workspace_id, iid, expected_epoch)
                     .await;
             }
-            if !has_active_item {
+            if !has_active_item
+                && let Ok(cur_ws) = lease.get_workspace(workspace_id).await
+                && matches!(
+                    cur_ws.status,
+                    WorkspaceStatus::Active | WorkspaceStatus::Idle | WorkspaceStatus::Blocked
+                )
+                && cur_ws.assigned_node_id.as_deref() == Some(expected_node_id)
+                && cur_ws.current_epoch == expected_epoch
+                && expected_instance_token
+                    .is_none_or(|tok| cur_ws.instance_token.as_deref() == Some(tok))
+            {
                 let _ = lease
                     .set_workspace_status(workspace_id, WorkspaceStatus::Idle, None)
                     .await;
@@ -2143,13 +2246,29 @@ pub(crate) async fn reactivate_fenced_workspace(
             let body = resp.text().await.unwrap_or_default();
             let err_msg = format!("reactivate workspace {url} returned {st}: {body}");
             tracing::warn!(workspace_id = %workspace_id, error = %err_msg, "failed to reactivate fenced workspace on resume");
-            rollback_resume_to_paused(repo_handle, workspace_id, &err_msg).await;
+            rollback_resume_to_paused(
+                repo_handle,
+                workspace_id,
+                Some(expected_node_id),
+                Some(expected_epoch),
+                expected_instance_token,
+                &err_msg,
+            )
+            .await;
             Err(decode_agent_http_error(st, &body, err_msg))
         }
         Err(e) => {
             let err_msg = format!("reactivate workspace {url}: {e}");
             tracing::warn!(workspace_id = %workspace_id, error = %err_msg, "failed to reactivate fenced workspace on resume");
-            rollback_resume_to_paused(repo_handle, workspace_id, &err_msg).await;
+            rollback_resume_to_paused(
+                repo_handle,
+                workspace_id,
+                Some(expected_node_id),
+                Some(expected_epoch),
+                expected_instance_token,
+                &err_msg,
+            )
+            .await;
             Err(TaskFlowError::Conflict(err_msg))
         }
     }

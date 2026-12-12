@@ -180,6 +180,10 @@ pub struct AgentWorkspaceActionRequest {
     pub scoped_git_token: Option<String>,
     #[serde(default)]
     pub process_data_store: Option<ProcessDataStoreConfig>,
+    #[serde(default)]
+    pub action_version: Option<i64>,
+    #[serde(default)]
+    pub keep_workspace_active: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

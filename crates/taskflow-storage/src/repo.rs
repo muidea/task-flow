@@ -2421,6 +2421,24 @@ impl TaskFlowRepo {
         workspace_id: &str,
         req: ReportWorkspaceStatusRequest,
     ) -> TaskFlowResult<Workspace> {
+        self.report_workspace_status_inner(workspace_id, req)
+            .await
+            .map(|(ws, _)| ws)
+    }
+
+    pub async fn report_workspace_status_checked(
+        &self,
+        workspace_id: &str,
+        req: ReportWorkspaceStatusRequest,
+    ) -> TaskFlowResult<(Workspace, bool)> {
+        self.report_workspace_status_inner(workspace_id, req).await
+    }
+
+    async fn report_workspace_status_inner(
+        &self,
+        workspace_id: &str,
+        req: ReportWorkspaceStatusRequest,
+    ) -> TaskFlowResult<(Workspace, bool)> {
         let mut tx = self.begin_write().await?;
         type ReportWorkspaceRow = (
             i64,
@@ -2469,7 +2487,7 @@ impl TaskFlowRepo {
             && req.runtime_seq < db_runtime_seq
         {
             tx.commit().await.map_err(db_err)?;
-            return self.get_workspace(workspace_id).await;
+            return Ok((self.get_workspace(workspace_id).await?, false));
         }
 
         let protected_control_status = matches!(
@@ -2478,10 +2496,13 @@ impl TaskFlowRepo {
         );
         if protected_control_status
             && (req.status.is_some_and(|s| s.as_str() != status_str)
-                || (req.status.is_none() && req.item_status == Some(TaskItemStatus::Running)))
+                || matches!(
+                    req.item_status,
+                    Some(TaskItemStatus::Running | TaskItemStatus::AwaitingInput)
+                ))
         {
             tx.commit().await.map_err(db_err)?;
-            return self.get_workspace(workspace_id).await;
+            return Ok((self.get_workspace(workspace_id).await?, false));
         }
 
         let next_status = req
@@ -2552,7 +2573,7 @@ impl TaskFlowRepo {
                         .await
                         .map_err(db_err)?;
                         tx.commit().await.map_err(db_err)?;
-                        return self.get_workspace(workspace_id).await;
+                        return Ok((self.get_workspace(workspace_id).await?, false));
                     }
                     skip_item_status_overwrite = true;
                 }
@@ -2703,7 +2724,7 @@ impl TaskFlowRepo {
         self.recompute_rollup_tx_with_options(&mut tx, workspace_id, !req.pre_checkpoint)
             .await?;
         tx.commit().await.map_err(db_err)?;
-        self.get_workspace(workspace_id).await
+        Ok((self.get_workspace(workspace_id).await?, true))
     }
 
     pub async fn submit_proposals(

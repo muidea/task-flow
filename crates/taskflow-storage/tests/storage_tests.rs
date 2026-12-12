@@ -12537,9 +12537,66 @@ async fn report_workspace_status_protects_paused_and_migrating_from_stale_active
         TaskItemStatus::Running
     );
 
+    // (Some(Paused), Some(Running / AwaitingInput)) while PAUSED must be rejected with applied == false.
+    let (after_paused_running, applied_running) = repo
+        .report_workspace_status_checked(
+            &ws.workspace_id,
+            ReportWorkspaceStatusRequest {
+                epoch: ws_bound.current_epoch,
+                instance_token: tok.clone(),
+                status: Some(WorkspaceStatus::Paused),
+                active_task_id: Some(task.task_id.clone()),
+                active_item_id: Some(item.item_id.clone()),
+                item_status: Some(TaskItemStatus::Running),
+                item_progress_pct: Some(50),
+                pending_interaction: None,
+                clear_pending_interaction: false,
+                disk_quota_exceeded: false,
+                last_error: None,
+                runtime_seq: 11,
+                pre_checkpoint: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!applied_running);
+    assert_eq!(after_paused_running.status, WorkspaceStatus::Paused);
+    assert_ne!(
+        repo.get_task_item(&item.item_id).await.unwrap().status,
+        TaskItemStatus::Running
+    );
+
+    let (after_paused_wait, applied_wait) = repo
+        .report_workspace_status_checked(
+            &ws.workspace_id,
+            ReportWorkspaceStatusRequest {
+                epoch: ws_bound.current_epoch,
+                instance_token: tok.clone(),
+                status: Some(WorkspaceStatus::Paused),
+                active_task_id: Some(task.task_id.clone()),
+                active_item_id: Some(item.item_id.clone()),
+                item_status: Some(TaskItemStatus::AwaitingInput),
+                item_progress_pct: Some(50),
+                pending_interaction: None,
+                clear_pending_interaction: false,
+                disk_quota_exceeded: false,
+                last_error: None,
+                runtime_seq: 11,
+                pre_checkpoint: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!applied_wait);
+    assert_eq!(after_paused_wait.status, WorkspaceStatus::Paused);
+    assert_ne!(
+        repo.get_task_item(&item.item_id).await.unwrap().status,
+        TaskItemStatus::AwaitingInput
+    );
+
     // Recovery report preserving PAUSED with last_error & Paused item status MUST still apply.
-    let after_paused_recovery = repo
-        .report_workspace_status(
+    let (after_paused_recovery, applied_recovery) = repo
+        .report_workspace_status_checked(
             &ws.workspace_id,
             ReportWorkspaceStatusRequest {
                 epoch: ws_bound.current_epoch,
@@ -12561,6 +12618,7 @@ async fn report_workspace_status_protects_paused_and_migrating_from_stale_active
         )
         .await
         .unwrap();
+    assert!(applied_recovery);
     assert_eq!(after_paused_recovery.status, WorkspaceStatus::Paused);
     assert_eq!(
         after_paused_recovery.last_error.as_deref(),
