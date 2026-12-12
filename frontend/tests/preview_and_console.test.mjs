@@ -538,7 +538,7 @@ function createHarness() {
   const strippedApp = appCodeRaw
     .replace(/^\s*import\s+.*?;?\s*$/gm, '')
     .concat(
-      '\n;globalThis.__test = { state, feState, qfpState, draftsMod, apiStateRef: api, feDetectKind, feFileIcon, isRichPreviewableKind, resolveWorkspaceFileLink, formatAcpExecTarget, normalizeRelativeWorkspacePath, feRenderMarkdownSafe, hydrateWorkspaceInlineImages, applySandboxedHtmlIframe, injectSandboxedHtmlCsp, fnv1a32Hex, openWorkspaceFilesView, loadWorkspaceFilesTree, loadWorkspaceFilePreview, renderWorkspaceFilesView, feStartInlineEditor, openQuickFilePreview, closeQuickFilePreview, qfpSyncAutoRefreshTimer, loadQuickFilePreview, renderQuickFilePreview, openMdPreview, openContextDrawer, closeContextDrawer, renderToolsPane, closeModal, render, scheduleConsoleDetailRefresh, refreshConsoleDetailAsync, formatToolOutputText, getConsoleDelayTimer: () => _consoleDetailDelayTimer };\n'
+      '\n;globalThis.__test = { state, feState, qfpState, draftsMod, apiStateRef: api, feDetectKind, feFileIcon, isRichPreviewableKind, resolveWorkspaceFileLink, formatAcpExecTarget, normalizeRelativeWorkspacePath, resolveHtmlRelativeAssetPath, inspectHtmlLocalReferences, hydrateSandboxedHtmlWorkspaceAssets, invalidateWsHtmlAssetCache, HTML_ASSET_CSS_EXTS, HTML_ASSET_SCRIPT_EXTS, HTML_ASSET_IMG_EXTS, feRenderMarkdownSafe, hydrateWorkspaceInlineImages, applySandboxedHtmlIframe, injectSandboxedHtmlCsp, fnv1a32Hex, openWorkspaceFilesView, loadWorkspaceFilesTree, loadWorkspaceFilePreview, renderWorkspaceFilesView, feStartInlineEditor, openQuickFilePreview, closeQuickFilePreview, qfpSyncAutoRefreshTimer, loadQuickFilePreview, renderQuickFilePreview, openMdPreview, openContextDrawer, closeContextDrawer, renderToolsPane, closeModal, render, scheduleConsoleDetailRefresh, refreshConsoleDetailAsync, formatToolOutputText, getConsoleDelayTimer: () => _consoleDetailDelayTimer };\n'
     );
   vm.runInContext(strippedApp, sandbox, { filename: 'app.js' });
 
@@ -905,4 +905,140 @@ test('console queue refresh preserves 600ms chase timer and blocks stale epoch o
   assert.ok(delayIdBefore, '600ms follow-up refresh timer should be armed');
   t.refreshConsoleDetailAsync('WS-1');
   assert.equal(t.getConsoleDelayTimer(), delayIdBefore, 'immediate refresh must NOT clear the 600ms auto-dispatch timer');
+});
+
+test('sandboxed HTML preview safely hydrates workspace CSS/images/classic scripts without parent leaks or CSP relaxation', async () => {
+  const { t, domById, apiState } = createHarness();
+
+  // 1. Strict relative asset path & secret/traversal/extension guards
+  assert.equal(t.resolveHtmlRelativeAssetPath('./src/styles.css?v=1', 'frontend', t.HTML_ASSET_CSS_EXTS), 'frontend/src/styles.css');
+  assert.equal(t.resolveHtmlRelativeAssetPath('./vendor/tailwindcss.js', 'frontend', t.HTML_ASSET_SCRIPT_EXTS), 'frontend/vendor/tailwindcss.js');
+  assert.equal(t.resolveHtmlRelativeAssetPath('./favicon.svg#icon', 'frontend', t.HTML_ASSET_IMG_EXTS), 'frontend/favicon.svg');
+
+  for (const bad of [
+    'https://cdn.example/a.js',
+    '//cdn.example/a.js',
+    '/abs.css',
+    '../../escape.css',
+    '.taskflow/context.json',
+    '.taskflow/runtime/secret.css',
+    '.git/config',
+    '.env',
+    'secrets/.env.css',
+    'keys/id_rsa.js',
+    'notes.txt',
+  ]) {
+    assert.equal(t.resolveHtmlRelativeAssetPath(bad, 'frontend', t.HTML_ASSET_CSS_EXTS), null, `CSS guard must reject ${bad}`);
+    assert.equal(t.resolveHtmlRelativeAssetPath(bad, 'frontend', t.HTML_ASSET_SCRIPT_EXTS), null, `Script guard must reject ${bad}`);
+    assert.equal(t.resolveHtmlRelativeAssetPath(bad, 'frontend', t.HTML_ASSET_IMG_EXTS), null, `Image guard must reject ${bad}`);
+  }
+
+  // 2. Register multi-file workspace HTML fixture mimicking frontend/index.html
+  apiState.files['frontend/index.html'] = {
+    content: [
+      '<!doctype html><html><head>',
+      '<link rel="icon" href="./favicon.ico" />',
+      '<link rel="stylesheet" href="./src/styles.css" />',
+      '<script src="./vendor/tailwindcss.js"></script>',
+      '</head><body>',
+      '<img src="./favicon.svg" alt="TaskFlow" />',
+      '<img src="../../secret.png" alt="Escape" />',
+      '<script type="module" src="./src/app.js"></script>',
+      '</body></html>',
+    ].join('\n'),
+    mime_type: 'text/html; charset=utf-8',
+    sha256: 'sha-idx-html',
+    mtime: '2026-12-12T06:00:00Z',
+    truncated: false,
+  };
+  apiState.files['frontend/src/styles.css'] = {
+    content: '.logo-bg { background: url("./logo.svg"); } /* </style> */',
+    mime_type: 'text/css; charset=utf-8',
+    sha256: 'sha-css-1',
+    mtime: '2026-12-12T06:00:00Z',
+    truncated: false,
+  };
+  apiState.files['frontend/src/logo.svg'] = {
+    content: '<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0"/></svg>',
+    mime_type: 'image/svg+xml',
+    sha256: 'sha-logo-svg',
+    mtime: '2026-12-12T06:00:00Z',
+    truncated: false,
+  };
+  apiState.files['frontend/favicon.svg'] = {
+    content: '<svg xmlns="http://www.w3.org/2000/svg"><circle r="8"/></svg>',
+    mime_type: 'image/svg+xml',
+    sha256: 'sha-fav-svg',
+    mtime: '2026-12-12T06:00:00Z',
+    truncated: false,
+  };
+  apiState.files['frontend/vendor/tailwindcss.js'] = {
+    content: 'window.__tw = "$& $$ $1 </script>ok";',
+    mime_type: 'application/javascript; charset=utf-8',
+    sha256: 'sha-tw-js',
+    mtime: '2026-12-12T06:00:00Z',
+    truncated: false,
+  };
+  apiState.files['frontend/src/app.js'] = {
+    content: 'console.log("module");',
+    mime_type: 'application/javascript; charset=utf-8',
+    sha256: 'sha-app-js',
+    mtime: '2026-12-12T06:00:00Z',
+    truncated: false,
+  };
+
+  // 3. Default allowScripts = false hydrates CSS + images safely without fetching JS or relaxing sandbox/CSP
+  apiState.blobCalls.length = 0;
+  await t.openQuickFilePreview('WS-1', { path: 'frontend/index.html', scope: 'workspace' });
+  const qfpFrameStatic = domById.get('qfp-html-iframe');
+  assert.ok(qfpFrameStatic, 'qfp-html-iframe should render');
+  assert.equal(qfpFrameStatic.getAttribute('sandbox'), '');
+  assert.match(qfpFrameStatic.srcdoc, /connect-src 'none'/i);
+  assert.doesNotMatch(qfpFrameStatic.srcdoc, /script-src/i);
+  assert.match(qfpFrameStatic.srcdoc, /<style data-taskflow-inlined="frontend\/src\/styles\.css">/);
+  assert.match(qfpFrameStatic.srcdoc, /<\\\/style>/, '</style> inside CSS must be escaped');
+  assert.match(qfpFrameStatic.srcdoc, /url\("data:image\/svg\+xml;charset=utf-8,/);
+  assert.match(qfpFrameStatic.srcdoc, /<img src="data:image\/svg\+xml;charset=utf-8,/);
+  assert.match(qfpFrameStatic.srcdoc, /src="data:image\/gif;base64,/, 'escaping relative image must be neutralized');
+  assert.doesNotMatch(qfpFrameStatic.srcdoc, /\.\/favicon\.ico"[^>]*rel="icon"/);
+  assert.doesNotMatch(qfpFrameStatic.srcdoc, /window\.__tw/);
+
+  const fetchedPathsStatic = apiState.blobCalls.map(c => c.filePath);
+  assert.equal(fetchedPathsStatic.includes('frontend/favicon.ico'), false, 'favicon.ico must not be fetched');
+  assert.equal(fetchedPathsStatic.includes('frontend/vendor/tailwindcss.js'), false, 'script must not be fetched when allowScripts=false');
+  assert.equal(fetchedPathsStatic.includes('frontend/src/app.js'), false, 'ES module script must never be fetched');
+  assert.match(domById.get('qfp-body').innerHTML, /沙箱脚本/, 'static mode must show local-script hint');
+
+  // 4. Opting into allowScripts = true inlines classic JS safely while keeping ES modules & allow-same-origin out
+  apiState.blobCalls.length = 0;
+  t.qfpState.htmlAllowScripts = true;
+  t.renderQuickFilePreview();
+  const qfpFrameScriptsImmediate = domById.get('qfp-html-iframe');
+  assert.equal(qfpFrameScriptsImmediate.getAttribute('sandbox'), 'allow-scripts');
+  assert.equal(qfpFrameScriptsImmediate.getAttribute('sandbox').includes('allow-same-origin'), false);
+  await new Promise(resolve => setTimeout(resolve, 20));
+
+  const qfpFrameScripts = domById.get('qfp-html-iframe');
+  assert.equal(qfpFrameScripts.getAttribute('sandbox'), 'allow-scripts');
+  assert.match(qfpFrameScripts.srcdoc, /script-src 'unsafe-inline'/);
+  assert.match(qfpFrameScripts.srcdoc, /connect-src 'none'/i);
+  assert.match(qfpFrameScripts.srcdoc, /<script data-taskflow-inlined="frontend\/vendor\/tailwindcss\.js">/);
+  assert.ok(qfpFrameScripts.srcdoc.includes('$& $$ $1'), 'inlined JS must preserve $& $$ $1 replacement sequences verbatim');
+  assert.match(qfpFrameScripts.srcdoc, /<\\\/script>ok/, '</script> inside JS must be escaped');
+  assert.match(qfpFrameScripts.srcdoc, /skipped ES module script \.\/src\/app\.js/);
+  assert.equal(apiState.blobCalls.some(c => c.filePath === 'frontend/src/app.js'), false, 'ES module must not be fetched');
+  assert.match(domById.get('qfp-body').innerHTML, /ES 模块脚本/);
+
+  // 5. Re-rendering on viewport switch uses hydrated cache with 0 extra fetches
+  const callsAfterScriptHydrate = apiState.blobCalls.length;
+  t.qfpState.htmlViewport = 'desktop';
+  t.renderQuickFilePreview();
+  assert.equal(apiState.blobCalls.length, callsAfterScriptHydrate, 'viewport switch must hit hydrated HTML cache with 0 extra fetches');
+  assert.match(domById.get('qfp-html-iframe').srcdoc, /window\.__tw/);
+
+  // 6. Invalidating HTML asset cache forces fresh fetch on next load
+  t.invalidateWsHtmlAssetCache('WS-1', 'workspace');
+  apiState.blobCalls.length = 0;
+  await t.loadQuickFilePreview({ silent: false });
+  assert.ok(apiState.blobCalls.some(c => c.filePath === 'frontend/src/styles.css'), 'cache invalidation must refetch CSS');
 });

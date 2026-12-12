@@ -7,6 +7,11 @@ body {
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "PingFang SC", "Microsoft YaHei", sans-serif;
 }
 
+/* Baseline zero-specificity hidden guard prevents FOUC before Tailwind runtime finishes hydrating. */
+:where(.hidden) {
+  display: none;
+}
+
 .node-dropzone {
   transition: border-color 150ms ease, background-color 150ms ease, transform 150ms ease;
 }

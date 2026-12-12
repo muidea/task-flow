@@ -10103,7 +10103,12 @@ function renderContextDrawer() {
   `;
 
   if (data.selected_file && feDetectKind(data.selected_file) === 'html' && state.ctxViewMode !== 'raw' && typeof data.selected_file_content === 'string') {
-    applySandboxedHtmlIframe(document.getElementById('ctx-html-iframe'), data.selected_file_content, state.ctxHtmlAllowScripts);
+    applySandboxedHtmlIframe(
+      document.getElementById('ctx-html-iframe'),
+      data.selected_file_content,
+      state.ctxHtmlAllowScripts,
+      { wsId: data.workspace_id, scope: 'workspace', filePath: data.selected_file, source: 'git' }
+    );
   }
   if (data.selected_file && feDetectKind(data.selected_file) === 'markdown' && state.ctxViewMode !== 'raw') {
     hydrateWorkspaceInlineImages(document.getElementById('ctx-md-rendered'));
@@ -13853,12 +13858,530 @@ function injectSandboxedHtmlCsp(htmlText, allowScripts = false) {
   return `${metaTag}${src}`;
 }
 
-function applySandboxedHtmlIframe(iframeEl, htmlText, allowScripts = false) {
-  if (!iframeEl) return;
+const HTML_ASSET_CSS_EXTS = new Set(['css']);
+const HTML_ASSET_SCRIPT_EXTS = new Set(['js']);
+const HTML_ASSET_IMG_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'ico', 'avif', 'bmp']);
+const MAX_HTML_ASSET_COUNT = 24;
+const MAX_HTML_CSS_BYTES = 512 * 1024;
+const MAX_HTML_SCRIPT_BYTES = 1024 * 1024;
+const MAX_HTML_IMG_BYTES = 512 * 1024;
+const MAX_HTML_TOTAL_INLINED_BYTES = 2.5 * 1024 * 1024;
+const WS_HTML_ASSET_CACHE_MAX = 32;
+const WS_HTML_ASSET_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+const WS_HTML_HYDRATED_CACHE_MAX = 8;
+const TRANSPARENT_GIF_DATA_URL = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
+const HTML_ASSET_TOKEN_SOURCE =
+  '<!--[\\s\\S]*?-->|<style\\b[^>]*>[\\s\\S]*?<\\/style\\s*>|<script\\b((?:[^>"\']|"[^"]*"|\'[^\']*\')*)>([\\s\\S]*?)<\\/script\\s*>|<link\\b((?:[^>"\']|"[^"]*"|\'[^\']*\')*?)\\/?>|<img\\b((?:[^>"\']|"[^"]*"|\'[^\']*\')*?)\\/?>';
+let wsHtmlAssetCacheEpoch = 0;
+let wsHtmlAssetCacheBytes = 0;
+const wsHtmlAssetCache = new Map();
+const wsHtmlHydratedCache = new Map();
+
+function invalidateWsHtmlAssetCache(wsId = null, scope = null) {
+  wsHtmlAssetCacheEpoch++;
+  for (const [key, entry] of wsHtmlAssetCache.entries()) {
+    const matchWs = !wsId || entry.wsId === wsId;
+    const matchScope = !scope || entry.scope === scope;
+    if (matchWs && matchScope) {
+      wsHtmlAssetCacheBytes = Math.max(0, wsHtmlAssetCacheBytes - (entry.sizeBytes || 0));
+      wsHtmlAssetCache.delete(key);
+    }
+  }
+  for (const [key, entry] of wsHtmlHydratedCache.entries()) {
+    const matchWs = !wsId || entry.wsId === wsId;
+    const matchScope = !scope || entry.scope === scope;
+    if (matchWs && matchScope) {
+      wsHtmlHydratedCache.delete(key);
+    }
+  }
+}
+
+function isRelativeHtmlRef(rawRef) {
+  const s = String(rawRef || '').trim();
+  if (!s) return false;
+  if (s.startsWith('#') || s.startsWith('/') || s.startsWith('//')) return false;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) return false;
+  return true;
+}
+
+function resolveHtmlRelativeAssetPath(rawRef, baseDir, allowedExts) {
+  if (!isRelativeHtmlRef(rawRef)) return null;
+  const rel = normalizeRelativeWorkspacePath(rawRef, baseDir);
+  if (!rel) return null;
+  const relLower = rel.toLowerCase();
+  if (relLower === '.taskflow' || relLower.startsWith('.taskflow/')) return null;
+  const segs = rel.split('/');
+  for (const seg of segs) {
+    const segLower = seg.toLowerCase();
+    if (
+      segLower === '.taskflow' ||
+      segLower === '.git' ||
+      segLower === '.env' ||
+      segLower.startsWith('.env.') ||
+      segLower === 'id_rsa' ||
+      segLower.startsWith('id_rsa.') ||
+      segLower === 'id_ed25519' ||
+      segLower.startsWith('id_ed25519.') ||
+      segLower === 'id_ecdsa' ||
+      segLower.startsWith('id_ecdsa.') ||
+      segLower.endsWith('.pem') ||
+      segLower.endsWith('.key') ||
+      segLower.endsWith('.p12') ||
+      segLower.endsWith('.pfx')
+    ) {
+      return null;
+    }
+  }
+  const lastSeg = segs[segs.length - 1] || '';
+  const dotIdx = lastSeg.lastIndexOf('.');
+  if (dotIdx <= 0 || dotIdx === lastSeg.length - 1) return null;
+  const ext = lastSeg.slice(dotIdx + 1).toLowerCase();
+  if (!allowedExts || !allowedExts.has(ext)) return null;
+  return rel;
+}
+
+function parseHtmlTagAttributes(attrRaw) {
+  const attrs = {};
+  const re = /(?:^|\s)([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  let m;
+  while ((m = re.exec(String(attrRaw || ''))) !== null) {
+    const name = String(m[1] || '').toLowerCase();
+    if (!name) continue;
+    attrs[name] = m[2] ?? m[3] ?? m[4] ?? '';
+  }
+  return attrs;
+}
+
+function escapeInlineStyleContent(cssText) {
+  return String(cssText ?? '').replace(/<\/(style)/gi, '<\\/$1');
+}
+
+function escapeInlineScriptContent(jsText) {
+  return String(jsText ?? '').replace(/<\/(script)/gi, '<\\/$1');
+}
+
+function safeHtmlCommentText(s) {
+  return String(s ?? '').replace(/--/g, '- -').replace(/[<>]/g, '');
+}
+
+function measureUtf8Bytes(text) {
+  const s = String(text ?? '');
+  if (typeof TextEncoder === 'function') {
+    return new TextEncoder().encode(s).length;
+  }
+  try {
+    return new Blob([s]).size;
+  } catch (_) {
+    return s.length;
+  }
+}
+
+function guessHtmlImgMime(relPath, fallbackMime = '') {
+  const lower = String(relPath || '').toLowerCase();
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.ico')) return 'image/x-icon';
+  if (lower.endsWith('.avif')) return 'image/avif';
+  if (lower.endsWith('.bmp')) return 'image/bmp';
+  const cleanFallback = String(fallbackMime || '').split(';')[0].trim().toLowerCase();
+  return cleanFallback || 'application/octet-stream';
+}
+
+async function blobToDataUrl(blob, relPath, fallbackMime = '') {
+  const mime = guessHtmlImgMime(relPath, blob?.type || fallbackMime);
+  if (mime === 'image/svg+xml') {
+    const txt = await blob.text();
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(txt)}`;
+  }
+  if (typeof blob?.arrayBuffer === 'function' && typeof btoa === 'function') {
+    const buf = await blob.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    const chunks = [];
+    const chunkSize = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      chunks.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize)));
+    }
+    return `data:${mime};base64,${btoa(chunks.join(''))}`;
+  }
+  if (typeof FileReader === 'function') {
+    return await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || TRANSPARENT_GIF_DATA_URL));
+      reader.onerror = () => reject(reader.error || new Error('blob read failed'));
+      reader.readAsDataURL(blob);
+    });
+  }
+  const txt = await blob.text();
+  return `data:${mime};charset=utf-8,${encodeURIComponent(txt)}`;
+}
+
+function replaceImgSrcAttr(attrsRaw, nextSrc) {
+  const raw = String(attrsRaw || '');
+  return raw.replace(/(^|\s)(src)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/i, (_m, lead, attrName) => {
+    return `${lead}${attrName}="${esc(nextSrc)}"`;
+  });
+}
+
+function classifyHtmlToken(match, baseDir) {
+  const full = match[0];
+  if (full.startsWith('<!--') || /^<style\b/i.test(full)) {
+    return { kind: 'passthrough' };
+  }
+  if (/^<link\b/i.test(full)) {
+    const attrs = parseHtmlTagAttributes(match[3] || '');
+    const href = attrs.href;
+    if (!isRelativeHtmlRef(href)) return { kind: 'passthrough' };
+    const relTokens = String(attrs.rel || '').toLowerCase().split(/\s+/).filter(Boolean);
+    if (relTokens.includes('stylesheet')) {
+      return {
+        kind: 'stylesheet',
+        raw: href,
+        media: attrs.media || '',
+        relPath: resolveHtmlRelativeAssetPath(href, baseDir, HTML_ASSET_CSS_EXTS),
+      };
+    }
+    if (relTokens.some(t => t === 'icon' || t === 'shortcut' || t === 'apple-touch-icon')) {
+      return { kind: 'icon', raw: href };
+    }
+    return { kind: 'passthrough' };
+  }
+  if (/^<script\b/i.test(full)) {
+    const attrs = parseHtmlTagAttributes(match[1] || '');
+    const src = attrs.src;
+    if (!isRelativeHtmlRef(src)) return { kind: 'passthrough' };
+    const scriptType = String(attrs.type || '').trim().toLowerCase();
+    if (scriptType === 'module') {
+      return { kind: 'module_script', raw: src };
+    }
+    if (!scriptType || /^(?:text|application)\/(?:javascript|ecmascript|x-javascript)$/i.test(scriptType)) {
+      return {
+        kind: 'classic_script',
+        raw: src,
+        relPath: resolveHtmlRelativeAssetPath(src, baseDir, HTML_ASSET_SCRIPT_EXTS),
+      };
+    }
+    return { kind: 'passthrough' };
+  }
+  if (/^<img\b/i.test(full)) {
+    const attrsRaw = match[4] || '';
+    const attrs = parseHtmlTagAttributes(attrsRaw);
+    const src = attrs.src;
+    if (!isRelativeHtmlRef(src)) return { kind: 'passthrough' };
+    return {
+      kind: 'image',
+      attrsRaw,
+      raw: src,
+      relPath: resolveHtmlRelativeAssetPath(src, baseDir, HTML_ASSET_IMG_EXTS),
+    };
+  }
+  return { kind: 'passthrough' };
+}
+
+function inspectHtmlLocalReferences(htmlText, baseDir = '') {
+  const src = String(htmlText ?? '');
+  const localStyles = [];
+  const localIcons = [];
+  const localScripts = [];
+  const localModules = [];
+  const localImages = [];
+  const re = new RegExp(HTML_ASSET_TOKEN_SOURCE, 'gi');
+  let m;
+  while ((m = re.exec(src)) !== null) {
+    const info = classifyHtmlToken(m, baseDir);
+    if (info.kind === 'stylesheet') localStyles.push({ raw: info.raw, relPath: info.relPath });
+    else if (info.kind === 'icon') localIcons.push({ raw: info.raw });
+    else if (info.kind === 'classic_script') localScripts.push({ raw: info.raw, relPath: info.relPath });
+    else if (info.kind === 'module_script') localModules.push({ raw: info.raw });
+    else if (info.kind === 'image') localImages.push({ raw: info.raw, relPath: info.relPath });
+  }
+  const hasAnyLocalRef =
+    localStyles.length > 0 ||
+    localIcons.length > 0 ||
+    localScripts.length > 0 ||
+    localModules.length > 0 ||
+    localImages.length > 0;
+  return { localStyles, localIcons, localScripts, localModules, localImages, hasAnyLocalRef };
+}
+
+function neutralizeRelativeHtmlAssetsSync(htmlText, baseDir = '') {
+  const src = String(htmlText ?? '');
+  const parts = [];
+  const re = new RegExp(HTML_ASSET_TOKEN_SOURCE, 'gi');
+  let lastIdx = 0;
+  let m;
+  while ((m = re.exec(src)) !== null) {
+    const info = classifyHtmlToken(m, baseDir);
+    if (info.kind === 'passthrough') continue;
+    parts.push(src.slice(lastIdx, m.index));
+    if (info.kind === 'stylesheet') {
+      parts.push(`<!-- taskflow-preview: hydrating local stylesheet ${safeHtmlCommentText(info.raw)} -->`);
+    } else if (info.kind === 'icon') {
+      parts.push('<!-- taskflow-preview: stripped icon link -->');
+    } else if (info.kind === 'module_script') {
+      parts.push(`<!-- taskflow-preview: skipped ES module script ${safeHtmlCommentText(info.raw)} -->`);
+    } else if (info.kind === 'classic_script') {
+      parts.push(`<!-- taskflow-preview: pending local script ${safeHtmlCommentText(info.raw)} -->`);
+    } else if (info.kind === 'image') {
+      const selfClosing = /\/\s*>$/.test(m[0]);
+      parts.push(`<img${replaceImgSrcAttr(info.attrsRaw, TRANSPARENT_GIF_DATA_URL)}${selfClosing ? ' />' : '>'}`);
+    }
+    lastIdx = re.lastIndex;
+  }
+  if (lastIdx === 0) return src;
+  parts.push(src.slice(lastIdx));
+  return parts.join('');
+}
+
+function getWsHtmlHydratedCache(cacheKey) {
+  const cached = wsHtmlHydratedCache.get(cacheKey);
+  if (!cached) return null;
+  wsHtmlHydratedCache.delete(cacheKey);
+  wsHtmlHydratedCache.set(cacheKey, cached);
+  return cached;
+}
+
+function setWsHtmlHydratedCache(cacheKey, entry) {
+  if (wsHtmlHydratedCache.has(cacheKey)) {
+    wsHtmlHydratedCache.delete(cacheKey);
+  }
+  while (wsHtmlHydratedCache.size >= WS_HTML_HYDRATED_CACHE_MAX) {
+    const oldest = wsHtmlHydratedCache.keys().next().value;
+    if (oldest === undefined) break;
+    wsHtmlHydratedCache.delete(oldest);
+  }
+  wsHtmlHydratedCache.set(cacheKey, entry);
+}
+
+async function fetchSingleWorkspaceHtmlAsset(wsId, scope, source, kind, relPath, maxBytes) {
+  const assetKey = [wsId, scope, source, relPath].join('\x1f');
+  const cached = wsHtmlAssetCache.get(assetKey);
+  if (cached && cached.kind === kind && (cached.sizeBytes || 0) <= maxBytes) {
+    wsHtmlAssetCache.delete(assetKey);
+    wsHtmlAssetCache.set(assetKey, cached);
+    return cached;
+  }
+  const startEpoch = wsHtmlAssetCacheEpoch;
+  const { blob, contentType } = await api.fetchWorkspaceFileBlob(wsId, relPath, { scope, source });
+  const blobSize = Number(blob?.size ?? 0);
+  if (blobSize > maxBytes) {
+    throw new Error(`asset exceeds max bytes (${blobSize} > ${maxBytes})`);
+  }
+  let entry;
+  if (kind === 'image') {
+    const dataUrl = await blobToDataUrl(blob, relPath, contentType);
+    entry = { kind, dataUrl, sizeBytes: measureUtf8Bytes(dataUrl), wsId, scope };
+  } else {
+    const text = await blob.text();
+    const byteSize = measureUtf8Bytes(text);
+    if (byteSize > maxBytes) {
+      throw new Error(`decoded asset exceeds max bytes (${byteSize} > ${maxBytes})`);
+    }
+    entry = { kind, text, sizeBytes: byteSize, wsId, scope };
+  }
+  if (startEpoch === wsHtmlAssetCacheEpoch && entry.sizeBytes <= WS_HTML_ASSET_CACHE_MAX_BYTES) {
+    if (wsHtmlAssetCache.has(assetKey)) {
+      const prev = wsHtmlAssetCache.get(assetKey);
+      wsHtmlAssetCacheBytes = Math.max(0, wsHtmlAssetCacheBytes - (prev?.sizeBytes || 0));
+      wsHtmlAssetCache.delete(assetKey);
+    }
+    while (
+      wsHtmlAssetCache.size >= WS_HTML_ASSET_CACHE_MAX ||
+      (wsHtmlAssetCache.size > 0 && wsHtmlAssetCacheBytes + entry.sizeBytes > WS_HTML_ASSET_CACHE_MAX_BYTES)
+    ) {
+      const oldestKey = wsHtmlAssetCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = wsHtmlAssetCache.get(oldestKey);
+      wsHtmlAssetCache.delete(oldestKey);
+      wsHtmlAssetCacheBytes = Math.max(0, wsHtmlAssetCacheBytes - (oldest?.sizeBytes || 0));
+    }
+    wsHtmlAssetCache.set(assetKey, entry);
+    wsHtmlAssetCacheBytes += entry.sizeBytes;
+  }
+  return entry;
+}
+
+function collectCssRelativeImageRefs(cssText, cssRelPath) {
+  const cssBaseDir = feParentDir(cssRelPath);
+  const refs = [];
+  const urlRe = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]+))\s*\)/gi;
+  let m;
+  while ((m = urlRe.exec(String(cssText ?? ''))) !== null) {
+    const rawUrl = String(m[1] ?? m[2] ?? m[3] ?? '').trim();
+    if (!isRelativeHtmlRef(rawUrl)) continue;
+    refs.push({
+      rawUrl,
+      relPath: resolveHtmlRelativeAssetPath(rawUrl, cssBaseDir, HTML_ASSET_IMG_EXTS),
+    });
+  }
+  return refs;
+}
+
+function rewriteCssRelativeImageUrls(cssText, cssRelPath, imgAssetMap) {
+  const cssBaseDir = feParentDir(cssRelPath);
+  return String(cssText ?? '').replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]+))\s*\)/gi, (full, q1, q2, q3) => {
+    const rawUrl = String(q1 ?? q2 ?? q3 ?? '').trim();
+    if (!isRelativeHtmlRef(rawUrl)) return full;
+    const relPath = resolveHtmlRelativeAssetPath(rawUrl, cssBaseDir, HTML_ASSET_IMG_EXTS);
+    const asset = relPath ? imgAssetMap.get(relPath) : null;
+    const nextUrl = asset?.dataUrl || TRANSPARENT_GIF_DATA_URL;
+    return `url("${nextUrl}")`;
+  });
+}
+
+async function hydrateSandboxedHtmlWorkspaceAssets(htmlText, assetCtx = {}) {
+  const src = String(htmlText ?? '');
+  const wsId = assetCtx.wsId || '';
+  const scope = assetCtx.scope || 'workspace';
+  const source = assetCtx.source || 'auto';
+  const filePath = assetCtx.filePath || '';
+  const allowScripts = Boolean(assetCtx.allowScripts);
+  const baseDir = feParentDir(filePath);
+  const stats = {
+    inlinedCss: 0,
+    inlinedScripts: 0,
+    inlinedImages: 0,
+    skippedModules: [],
+    skippedScripts: [],
+    skippedAssets: [],
+  };
+  const info = inspectHtmlLocalReferences(src, baseDir);
+  if (!wsId || !filePath || !info.hasAnyLocalRef) {
+    return { html: src, stats };
+  }
+
+  const cacheKey = [wsId, scope, source, filePath, allowScripts ? 1 : 0, fnv1a32Hex(src)].join('\x1f');
+  const cached = getWsHtmlHydratedCache(cacheKey);
+  if (cached) return cached;
+
+  const startEpoch = wsHtmlAssetCacheEpoch;
+  const scheduled = new Map();
+  const enqueueTask = (kind, relPath, maxBytes) => {
+    if (!relPath) return;
+    const key = `${kind}\x1f${relPath}`;
+    if (scheduled.has(key) || scheduled.size >= MAX_HTML_ASSET_COUNT) return;
+    scheduled.set(key, { kind, relPath, maxBytes });
+  };
+
+  info.localStyles.forEach(item => enqueueTask('css', item.relPath, MAX_HTML_CSS_BYTES));
+  info.localImages.forEach(item => enqueueTask('image', item.relPath, MAX_HTML_IMG_BYTES));
+  if (allowScripts) {
+    info.localScripts.forEach(item => enqueueTask('script', item.relPath, MAX_HTML_SCRIPT_BYTES));
+  }
+
+  const cssMap = new Map();
+  const scriptMap = new Map();
+  const imgMap = new Map();
+  await Promise.all(
+    Array.from(scheduled.values()).map(async task => {
+      try {
+        const res = await fetchSingleWorkspaceHtmlAsset(wsId, scope, source, task.kind, task.relPath, task.maxBytes);
+        if (task.kind === 'css') cssMap.set(task.relPath, res.text);
+        else if (task.kind === 'script') scriptMap.set(task.relPath, res.text);
+        else if (task.kind === 'image') imgMap.set(task.relPath, res);
+      } catch (_) {}
+    })
+  );
+
+  // Hydrate single-level relative url(...) image references inside fetched CSS files within remaining count budget.
+  const cssImgTasks = [];
+  for (const [cssRelPath, cssText] of cssMap.entries()) {
+    for (const ref of collectCssRelativeImageRefs(cssText, cssRelPath)) {
+      if (!ref.relPath || imgMap.has(ref.relPath)) continue;
+      if (scheduled.size + cssImgTasks.length >= MAX_HTML_ASSET_COUNT) break;
+      const key = `image\x1f${ref.relPath}`;
+      if (!scheduled.has(key)) {
+        scheduled.set(key, { kind: 'image', relPath: ref.relPath, maxBytes: MAX_HTML_IMG_BYTES });
+        cssImgTasks.push(ref.relPath);
+      }
+    }
+  }
+  if (cssImgTasks.length) {
+    await Promise.all(
+      cssImgTasks.map(async relPath => {
+        try {
+          const res = await fetchSingleWorkspaceHtmlAsset(wsId, scope, source, 'image', relPath, MAX_HTML_IMG_BYTES);
+          imgMap.set(relPath, res);
+        } catch (_) {}
+      })
+    );
+  }
+
+  const rewrittenCssMap = new Map();
+  for (const [cssRelPath, cssText] of cssMap.entries()) {
+    rewrittenCssMap.set(cssRelPath, rewriteCssRelativeImageUrls(cssText, cssRelPath, imgMap));
+  }
+
+  let totalInlinedBytes = 0;
+  const parts = [];
+  const re = new RegExp(HTML_ASSET_TOKEN_SOURCE, 'gi');
+  let lastIdx = 0;
+  let m;
+  while ((m = re.exec(src)) !== null) {
+    const token = classifyHtmlToken(m, baseDir);
+    if (token.kind === 'passthrough') continue;
+    parts.push(src.slice(lastIdx, m.index));
+    if (token.kind === 'stylesheet') {
+      const cssText = token.relPath ? rewrittenCssMap.get(token.relPath) : null;
+      const cssBytes = cssText != null ? measureUtf8Bytes(cssText) : 0;
+      if (cssText != null && totalInlinedBytes + cssBytes <= MAX_HTML_TOTAL_INLINED_BYTES) {
+        totalInlinedBytes += cssBytes;
+        stats.inlinedCss++;
+        const mediaAttr = token.media ? ` media="${esc(token.media)}"` : '';
+        parts.push(`<style${mediaAttr} data-taskflow-inlined="${esc(token.relPath)}">\n${escapeInlineStyleContent(cssText)}\n</style>`);
+      } else {
+        stats.skippedAssets.push(token.raw);
+        parts.push(`<!-- taskflow-preview: skipped local stylesheet ${safeHtmlCommentText(token.raw)} -->`);
+      }
+    } else if (token.kind === 'icon') {
+      parts.push('<!-- taskflow-preview: stripped icon link -->');
+    } else if (token.kind === 'module_script') {
+      stats.skippedModules.push(token.raw);
+      parts.push(`<!-- taskflow-preview: skipped ES module script ${safeHtmlCommentText(token.raw)} -->`);
+    } else if (token.kind === 'classic_script') {
+      const jsText = allowScripts && token.relPath ? scriptMap.get(token.relPath) : null;
+      const jsBytes = jsText != null ? measureUtf8Bytes(jsText) : 0;
+      if (allowScripts && jsText != null && totalInlinedBytes + jsBytes <= MAX_HTML_TOTAL_INLINED_BYTES) {
+        totalInlinedBytes += jsBytes;
+        stats.inlinedScripts++;
+        parts.push(`<script data-taskflow-inlined="${esc(token.relPath)}">\n${escapeInlineScriptContent(jsText)}\n</script>`);
+      } else {
+        stats.skippedScripts.push(token.raw);
+        parts.push(`<!-- taskflow-preview: skipped local script ${safeHtmlCommentText(token.raw)} -->`);
+      }
+    } else if (token.kind === 'image') {
+      const imgEntry = token.relPath ? imgMap.get(token.relPath) : null;
+      const imgBytes = imgEntry?.sizeBytes || 0;
+      const canInline = Boolean(imgEntry?.dataUrl && totalInlinedBytes + imgBytes <= MAX_HTML_TOTAL_INLINED_BYTES);
+      const nextUrl = canInline ? imgEntry.dataUrl : TRANSPARENT_GIF_DATA_URL;
+      if (canInline) {
+        totalInlinedBytes += imgBytes;
+        stats.inlinedImages++;
+      } else {
+        stats.skippedAssets.push(token.raw);
+      }
+      const selfClosing = /\/\s*>$/.test(m[0]);
+      parts.push(`<img${replaceImgSrcAttr(token.attrsRaw, nextUrl)}${selfClosing ? ' />' : '>'}`);
+    }
+    lastIdx = re.lastIndex;
+  }
+  parts.push(src.slice(lastIdx));
+
+  const outHtml = parts.join('');
+  const result = { html: outHtml, stats, wsId, scope };
+  if (startEpoch === wsHtmlAssetCacheEpoch) {
+    setWsHtmlHydratedCache(cacheKey, result);
+  }
+  return result;
+}
+
+function applySandboxedHtmlIframe(iframeEl, htmlText, allowScripts = false, assetCtx = null) {
+  if (!iframeEl) return null;
   const scriptsEnabled = Boolean(allowScripts);
   // Security invariant: never combine allow-scripts with allow-same-origin or allow-top-navigation.
   const sandboxVal = scriptsEnabled ? 'allow-scripts' : '';
-  const src = injectSandboxedHtmlCsp(htmlText, scriptsEnabled);
   if (iframeEl.getAttribute('referrerpolicy') !== 'no-referrer') {
     iframeEl.setAttribute('referrerpolicy', 'no-referrer');
   }
@@ -13866,10 +14389,53 @@ function applySandboxedHtmlIframe(iframeEl, htmlText, allowScripts = false) {
     iframeEl.setAttribute('sandbox', sandboxVal);
     iframeEl._lastSandbox = sandboxVal;
   }
-  if (iframeEl._lastSrcdoc !== src) {
-    iframeEl.srcdoc = src;
-    iframeEl._lastSrcdoc = src;
+
+  const writeSrcdoc = rawHtml => {
+    const src = injectSandboxedHtmlCsp(rawHtml, scriptsEnabled);
+    if (iframeEl._lastSrcdoc !== src) {
+      iframeEl.srcdoc = src;
+      iframeEl._lastSrcdoc = src;
+    }
+  };
+
+  if (!assetCtx || !assetCtx.wsId || !assetCtx.filePath) {
+    iframeEl._hydrateSeq = (iframeEl._hydrateSeq || 0) + 1;
+    writeSrcdoc(htmlText);
+    return null;
   }
+
+  const scope = assetCtx.scope || 'workspace';
+  const source = assetCtx.source || 'auto';
+  const baseDir = feParentDir(assetCtx.filePath);
+  const cacheKey = [assetCtx.wsId, scope, source, assetCtx.filePath, scriptsEnabled ? 1 : 0, fnv1a32Hex(htmlText)].join('\x1f');
+  const cached = getWsHtmlHydratedCache(cacheKey);
+  if (cached) {
+    iframeEl._hydrateSeq = (iframeEl._hydrateSeq || 0) + 1;
+    writeSrcdoc(cached.html);
+    return null;
+  }
+
+  const info = inspectHtmlLocalReferences(htmlText, baseDir);
+  if (!info.hasAnyLocalRef) {
+    iframeEl._hydrateSeq = (iframeEl._hydrateSeq || 0) + 1;
+    writeSrcdoc(htmlText);
+    return null;
+  }
+
+  const seq = (iframeEl._hydrateSeq = (iframeEl._hydrateSeq || 0) + 1);
+  writeSrcdoc(neutralizeRelativeHtmlAssetsSync(htmlText, baseDir));
+  return hydrateSandboxedHtmlWorkspaceAssets(htmlText, {
+    wsId: assetCtx.wsId,
+    scope,
+    source,
+    filePath: assetCtx.filePath,
+    allowScripts: scriptsEnabled,
+  })
+    .then(res => {
+      if (!iframeEl.isConnected || iframeEl._hydrateSeq !== seq) return;
+      writeSrcdoc(res?.html ?? htmlText);
+    })
+    .catch(() => {});
 }
 
 async function fetchRichPreviewData(
@@ -13971,6 +14537,18 @@ async function fetchRichPreviewData(
       htmlFullText = await blob.text();
     } else {
       htmlFullTooLarge = true;
+    }
+    if (htmlFullText !== null && !htmlFullTooLarge) {
+      const localInfo = inspectHtmlLocalReferences(htmlFullText, feParentDir(filePath));
+      if (localInfo.hasAnyLocalRef) {
+        await hydrateSandboxedHtmlWorkspaceAssets(htmlFullText, {
+          wsId,
+          scope,
+          filePath,
+          source,
+          allowScripts: false,
+        }).catch(() => null);
+      }
     }
   }
 
@@ -14091,6 +14669,23 @@ function bindMediaImageHandlers(prefix, st) {
   img.addEventListener('error', onErr);
 }
 
+function formatHtmlLocalRefSummary(items) {
+  const names = [];
+  const seen = new Set();
+  for (const item of items || []) {
+    const clean = String(item?.relPath || item?.raw || '').trim();
+    if (!clean) continue;
+    const base = clean.split('/').pop() || clean;
+    if (!seen.has(base)) {
+      seen.add(base);
+      names.push(base);
+    }
+  }
+  if (!names.length) return '';
+  if (names.length <= 2) return names.join('、');
+  return `${names.slice(0, 2).join('、')} 等 ${names.length} 项`;
+}
+
 function buildHtmlPreviewHtml({
   rawContent = '',
   fullText = null,
@@ -14104,6 +14699,7 @@ function buildHtmlPreviewHtml({
   codeWrap = false,
   prefix = 'fe',
   frameId = 'fe-html-iframe',
+  filePath = '',
 }) {
   const modeBar =
     '<div class="flex flex-wrap items-center justify-between gap-2 mb-2">' +
@@ -14151,9 +14747,19 @@ function buildHtmlPreviewHtml({
   const largeNote = truncated
     ? '<div class="px-3 py-1.5 mb-2 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 text-[11px]">已自动拉取完整 HTML 文档进行沙箱渲染。</div>'
     : '';
+  const localInfo = filePath ? inspectHtmlLocalReferences(fullText, feParentDir(filePath)) : null;
+  let assetHint = '';
+  if (!allowScripts && localInfo && localInfo.localScripts.length > 0) {
+    const sampleNames = formatHtmlLocalRefSummary(localInfo.localScripts);
+    assetHint = `<div class="px-3 py-1.5 mb-2 rounded-lg border border-amber-200 bg-amber-50 text-amber-900 text-[11px]">检测到本地脚本（${esc(sampleNames)}），当前为纯静态无脚本沙箱，依赖脚本的样式可能未生效；勾选上方「沙箱脚本」可内联执行本地脚本（仍严格禁用网络与同源访问）。</div>`;
+  } else if (allowScripts && localInfo && localInfo.localModules.length > 0) {
+    const sampleModNames = formatHtmlLocalRefSummary(localInfo.localModules);
+    assetHint = `<div class="px-3 py-1.5 mb-2 rounded-lg border border-slate-200 bg-slate-50 text-slate-600 text-[11px]">已内联同工作区样式与本地脚本；ES 模块脚本（${esc(sampleModNames)}）在静态沙箱中已跳过，仅展示静态布局与样式。</div>`;
+  }
   return (
     modeBar +
     largeNote +
+    assetHint +
     `<div class="fe-html-frame-wrap"><iframe id="${frameId}" class="fe-html-iframe${vpCls}" sandbox="${allowScripts ? 'allow-scripts' : ''}" referrerpolicy="no-referrer" title="HTML 安全沙箱预览"></iframe></div>`
   );
 }
@@ -15225,6 +15831,9 @@ async function loadWorkspaceFilePreview(filePath, { resetLargeMode = false, sile
   }
 
   try {
+    if (!keepExistingPreview && feDetectKind(filePath) === 'html') {
+      invalidateWsHtmlAssetCache(feState.wsId, feState.scope);
+    }
     const fetched = await fetchRichPreviewData(feState.wsId, filePath, {
       scope: feState.scope,
       source: feEffectiveRequestSource(),
@@ -15300,6 +15909,7 @@ async function feSaveEditedFile({ autoDispatch = true } = {}) {
     feState.editing = false;
     feState.editSaving = false;
     feState.editOriginal = feState.editDraft;
+    invalidateWsHtmlAssetCache(feState.wsId, feState.scope);
     if (resp.pending_sync && !resp.dispatched) {
       feState.requestedSource = 'git';
     }
@@ -15870,7 +16480,17 @@ function renderWorkspaceFilesView() {
     if (isMd && feState.editMdSplit) {
       hydrateWorkspaceInlineImages(document.getElementById('fe-editor-md-live'));
     } else if (isHtml && feState.editMdSplit) {
-      applySandboxedHtmlIframe(document.getElementById('fe-editor-html-live'), feState.editDraft, feState.htmlAllowScripts);
+      applySandboxedHtmlIframe(
+        document.getElementById('fe-editor-html-live'),
+        feState.editDraft,
+        feState.htmlAllowScripts,
+        {
+          wsId: feState.wsId,
+          scope: feState.scope,
+          filePath: feState.editPath || feState.selectedPath,
+          source: feEffectiveRequestSource(),
+        }
+      );
     }
     return;
   }
@@ -15986,6 +16606,7 @@ function renderWorkspaceFilesView() {
       codeWrap: feState.codeWrap,
       prefix: 'fe',
       frameId: 'fe-html-iframe',
+      filePath: feState.selectedPath,
     });
   } else if (kind === 'markdown' && !fData.truncated) {
     const rawText = fData.content || '';
@@ -16028,7 +16649,17 @@ function renderWorkspaceFilesView() {
 
   contentEl.innerHTML = metaCard + bodyHtml;
   if (kind === 'html' && feState.htmlViewMode === 'rendered' && !feState.htmlFullTooLarge && feState.htmlFullText !== null) {
-    applySandboxedHtmlIframe(document.getElementById('fe-html-iframe'), feState.htmlFullText, feState.htmlAllowScripts);
+    applySandboxedHtmlIframe(
+      document.getElementById('fe-html-iframe'),
+      feState.htmlFullText,
+      feState.htmlAllowScripts,
+      {
+        wsId: feState.wsId,
+        scope: feState.scope,
+        filePath: feState.selectedPath,
+        source: feEffectiveRequestSource(),
+      }
+    );
   } else if (kind === 'markdown' && feState.mdViewMode === 'rendered') {
     hydrateWorkspaceInlineImages(contentEl);
   } else if (kind === 'image' || (kind === 'svg' && feState.svgViewMode === 'rendered')) {
@@ -16651,6 +17282,7 @@ document.addEventListener('click', async e => {
   if (e.target.id === 'fe-retry-content-btn') {
     feState._manualRefreshGen++;
     invalidateWsInlineImgCache(feState.wsId, feState.scope, feState.selectedPath);
+    invalidateWsHtmlAssetCache(feState.wsId, feState.scope);
     await loadWorkspaceFilePreview(feState.selectedPath, { resetLargeMode: false });
     return;
   }
@@ -16686,6 +17318,7 @@ document.addEventListener('click', async e => {
   if (e.target.id === 'fe-refresh-btn') {
     feState._manualRefreshGen++;
     invalidateWsInlineImgCache(feState.wsId, feState.scope);
+    invalidateWsHtmlAssetCache(feState.wsId, feState.scope);
     await Promise.all([
       loadWorkspaceFilesTree({ preservePath: true }),
       loadWorkspaceGitStatus(feState.wsId, { refreshRemote: false, scope: 'all', silent: true }),
@@ -16908,7 +17541,12 @@ document.addEventListener('input', e => {
       feState._editHtmlDebounceTimer = setTimeout(() => {
         const frameNow = document.getElementById('fe-editor-html-live');
         if (frameNow && feState.editing) {
-          applySandboxedHtmlIframe(frameNow, feState.editDraft, feState.htmlAllowScripts);
+          applySandboxedHtmlIframe(frameNow, feState.editDraft, feState.htmlAllowScripts, {
+            wsId: feState.wsId,
+            scope: feState.scope,
+            filePath: feState.editPath || feState.selectedPath,
+            source: feEffectiveRequestSource(),
+          });
         }
       }, 250);
     }
@@ -17004,7 +17642,12 @@ document.addEventListener('change', async e => {
     feState.htmlAllowScripts = Boolean(e.target.checked);
     const frameNow = document.getElementById('fe-editor-html-live');
     if (frameNow && feState.editing) {
-      applySandboxedHtmlIframe(frameNow, feState.editDraft, feState.htmlAllowScripts);
+      applySandboxedHtmlIframe(frameNow, feState.editDraft, feState.htmlAllowScripts, {
+        wsId: feState.wsId,
+        scope: feState.scope,
+        filePath: feState.editPath || feState.selectedPath,
+        source: feEffectiveRequestSource(),
+      });
     }
     const badgeEl = document.getElementById('fe-editor-html-sandbox-badge');
     if (badgeEl) {
@@ -19605,6 +20248,7 @@ function renderQuickFilePreview() {
       codeWrap: qfpState.codeWrap,
       prefix: 'qfp',
       frameId: 'qfp-html-iframe',
+      filePath: qfpState.path,
     });
   } else if (kind === 'markdown' && !fData.truncated) {
     const rawText = fData.content || '';
@@ -19647,7 +20291,17 @@ function renderQuickFilePreview() {
 
   bodyEl.innerHTML = html;
   if (kind === 'html' && qfpState.htmlViewMode === 'rendered' && !qfpState.htmlFullTooLarge && qfpState.htmlFullText !== null) {
-    applySandboxedHtmlIframe(document.getElementById('qfp-html-iframe'), qfpState.htmlFullText, qfpState.htmlAllowScripts);
+    applySandboxedHtmlIframe(
+      document.getElementById('qfp-html-iframe'),
+      qfpState.htmlFullText,
+      qfpState.htmlAllowScripts,
+      {
+        wsId: qfpState.wsId,
+        scope: qfpState.scope,
+        filePath: qfpState.path,
+        source: qfpEffectiveSource(),
+      }
+    );
   } else if (kind === 'markdown' && qfpState.mdViewMode === 'rendered') {
     hydrateWorkspaceInlineImages(bodyEl);
   } else if (kind === 'image' || (kind === 'svg' && qfpState.svgViewMode === 'rendered')) {
@@ -19672,6 +20326,9 @@ async function loadQuickFilePreview({ silent = false } = {}) {
   }
 
   try {
+    if (!keepExisting && feDetectKind(targetPath) === 'html') {
+      invalidateWsHtmlAssetCache(targetWsId, qfpState.scope);
+    }
     const entryMeta = feState.open && feState.wsId === targetWsId && feState.scope === qfpState.scope
       ? feState.entryMeta[targetPath] || null
       : null;
@@ -19769,6 +20426,7 @@ document.getElementById('qfp-autorefresh-chk')?.addEventListener('change', e => 
 document.getElementById('qfp-refresh-btn')?.addEventListener('click', () => {
   qfpState._manualRefreshGen++;
   invalidateWsInlineImgCache(qfpState.wsId, qfpState.scope, qfpState.path);
+  invalidateWsHtmlAssetCache(qfpState.wsId, qfpState.scope);
   loadQuickFilePreview({ silent: false });
 });
 document.getElementById('qfp-fullscreen-btn')?.addEventListener('click', () => {
@@ -19804,6 +20462,7 @@ document.getElementById('qfp-body')?.addEventListener('click', async e => {
   if (e.target.id === 'qfp-retry-inline-btn') {
     qfpState._manualRefreshGen++;
     invalidateWsInlineImgCache(qfpState.wsId, qfpState.scope, qfpState.path);
+    invalidateWsHtmlAssetCache(qfpState.wsId, qfpState.scope);
     await loadQuickFilePreview({ silent: false });
     return;
   }
