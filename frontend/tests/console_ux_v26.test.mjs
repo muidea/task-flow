@@ -455,7 +455,7 @@ test('syncWorkspaceConsoleHeaderMeta merges Node+SSE pill, deduplicates meta, an
   };
   app.renderWorkspaceConsoleHarvestAuditPill();
   const hPill = domById.get('wc-harvest-audit-pill');
-  assert.ok(hPill.innerHTML.includes('✓ 对齐健康'));
+  assert.ok(hPill.innerHTML.includes('✓ 已对齐'));
   assert.ok(hPill.innerHTML.includes('bg-slate-50'));
 });
 

@@ -4557,23 +4557,23 @@ fn evaluate_outcome_integrity_check(
         details.extend(completed_with_gaps.clone());
         HarvestAuditCheckItem {
             key: "outcome_integrity".into(),
-            title: "轮次收割完整性".into(),
+            title: "轮次交付汇总".into(),
             status: "WARN".into(),
             summary: format!(
-                "发现 {} 个执行项缺少 outcome 或存在 PARTIAL/BLOCKED/未闭环条目",
+                "发现 {} 个执行项缺少 outcome 或存在 PARTIAL/BLOCKED/未完项条目",
                 completed_with_gaps.len() + completed_missing_outcome.len()
             ),
             details,
         }
     } else if !completed_missing_harvest.is_empty() {
         // Legacy pre-v2.5 items that still have structured_outcome and zero open gaps report INFO
-        // for transparency without inflating the workspace badge into `待收口` (Attention).
+        // for transparency without inflating the workspace badge into `待处理` (Attention).
         HarvestAuditCheckItem {
             key: "outcome_integrity".into(),
-            title: "轮次收割完整性".into(),
+            title: "轮次交付汇总".into(),
             status: "INFO".into(),
             summary: format!(
-                "{} 个历史 ACP 执行项缺少结构化 TurnHarvest 记录（均有 outcome 留痕）",
+                "{} 个历史 ACP 执行项缺少结构化交付汇总（TurnHarvest）记录（均有 outcome 留痕）",
                 completed_missing_harvest.len()
             ),
             details: completed_missing_harvest,
@@ -4581,9 +4581,9 @@ fn evaluate_outcome_integrity_check(
     } else {
         HarvestAuditCheckItem {
             key: "outcome_integrity".into(),
-            title: "轮次收割完整性".into(),
+            title: "轮次交付汇总".into(),
             status: "OK".into(),
-            summary: "近期已完成或挂起 ACP 执行项均已结构化收割且无未闭环条目".into(),
+            summary: "近期已完成或挂起 ACP 执行项均已产出交付汇总且无未完项".into(),
             details: Vec::new(),
         }
     }
@@ -4666,7 +4666,7 @@ fn evaluate_draft_action_sync_check(
         );
         let mut details = Vec::new();
         if !reclaim_failed.is_empty() {
-            details.push(format!("回收失败: {}", reclaim_failed.join(", ")));
+            details.push(format!("清理失败: {}", reclaim_failed.join(", ")));
         }
         if !attention_dispatched.is_empty() {
             details.push(format!(
@@ -4678,7 +4678,7 @@ fn evaluate_draft_action_sync_check(
             details.push(format!("审查发现遗漏: {}", gaps_found.join(", ")));
         }
         if !reclaim_pending.is_empty() {
-            details.push(format!("待主会话回收: {}", reclaim_pending.join(", ")));
+            details.push(format!("待主会话清理: {}", reclaim_pending.join(", ")));
         }
         if !awaiting_delivery_sync.is_empty() {
             details.push(format!(
@@ -4721,7 +4721,7 @@ fn evaluate_draft_action_sync_check(
         escalate_audit_level(level, HarvestAuditLevel::Attention);
         let mut details = Vec::new();
         if !reclaim_pending.is_empty() {
-            details.push(format!("待主会话回收: {}", reclaim_pending.join(", ")));
+            details.push(format!("待主会话清理: {}", reclaim_pending.join(", ")));
         }
         if !awaiting_delivery_sync.is_empty() {
             details.push(format!(
@@ -4751,7 +4751,7 @@ fn evaluate_draft_action_sync_check(
             format!("{} 个草案待回写 DRAFT.md", unique_info_count.len())
         } else {
             format!(
-                "{} 个草案等待收口、绑定交付状态或回写 DRAFT.md（保持 DISPATCHED 供人工终验）",
+                "{} 个草案待处理、绑定交付状态或回写 DRAFT.md（保持 DISPATCHED 供人工终验）",
                 unique_info_count.len()
             )
         };
@@ -5239,10 +5239,10 @@ async fn get_workspace_harvest_audit(
         details.extend(fresh_subs.clone());
         checks.push(HarvestAuditCheckItem {
             key: "orphan_subsessions".into(),
-            title: "孤立子会话与回收队列".into(),
+            title: "孤立子会话与清理队列".into(),
             status: "WARN".into(),
             summary: format!(
-                "{} 个超时/孤立子会话或失败回收项待处理",
+                "{} 个超时/孤立子会话或失败清理项待处理",
                 overdue_subs.len()
                     + uncleaned_subs.len()
                     + orphan_draft_sessions.len()
@@ -5254,10 +5254,10 @@ async fn get_workspace_harvest_audit(
         escalate_audit_level(&mut level, HarvestAuditLevel::Attention);
         checks.push(HarvestAuditCheckItem {
             key: "orphan_subsessions".into(),
-            title: "孤立子会话与回收队列".into(),
+            title: "孤立子会话与清理队列".into(),
             status: "INFO".into(),
             summary: format!(
-                "{} 个受控子会话等待主会话评审回收（尚在正常窗口内）",
+                "{} 个受控子会话等待主会话评审清理（尚在正常窗口内）",
                 fresh_subs.len()
             ),
             details: fresh_subs,
@@ -5265,9 +5265,9 @@ async fn get_workspace_harvest_audit(
     } else {
         checks.push(HarvestAuditCheckItem {
             key: "orphan_subsessions".into(),
-            title: "孤立子会话与回收队列".into(),
+            title: "孤立子会话与清理队列".into(),
             status: "OK".into(),
-            summary: "无滞留或孤立的子会话待回收".into(),
+            summary: "无滞留或孤立的子会话待清理".into(),
             details: Vec::new(),
         });
     }
@@ -8716,6 +8716,7 @@ mod tests {
         let chk_a =
             super::evaluate_outcome_integrity_check(&[old_pass.clone(), new_blocked], &mut lvl_a);
         assert_eq!(lvl_a, HarvestAuditLevel::Drift);
+        assert_eq!(chk_a.title, "轮次交付汇总");
         assert_eq!(chk_a.status, "WARN");
         assert!(chk_a.details.iter().any(|d| d.contains("ITM-NEW")));
 

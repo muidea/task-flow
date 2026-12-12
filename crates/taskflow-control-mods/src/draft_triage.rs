@@ -2990,7 +2990,7 @@ pub fn run_rules_execution_review_with_evidence(
                 }
             }
             if missing.is_empty() {
-                missing.push("存在未闭环条目（open_items）".to_string());
+                missing.push("存在未完项（open_items）".to_string());
             }
             let detail_list = ordered_items
                 .iter()
@@ -2999,11 +2999,11 @@ pub fn run_rules_execution_review_with_evidence(
                 .collect::<Vec<_>>();
             let instruction = if detail_list.is_empty() {
                 format!(
-                    "结构化收割显示本轮执行目标对齐为 {status_label}。请基于已有改动继续补齐全部未闭环实现与测试验证，直至 `goal_alignment=PASS` 且无遗漏项。"
+                    "本轮交付汇总显示执行目标对齐为 {status_label}。请基于已有改动继续补齐全部未完项实现与测试验证，直至 `goal_alignment=PASS` 且无遗漏项。"
                 )
             } else {
                 format!(
-                    "结构化收割检测到以下未闭环项（当前目标对齐：{status_label}），请逐项补齐并完成验证：\n{}",
+                    "本轮交付汇总检测到以下未完项（当前目标对齐：{status_label}），请逐项补齐并完成验证：\n{}",
                     detail_list.join("\n")
                 )
             };
@@ -3011,7 +3011,7 @@ pub fn run_rules_execution_review_with_evidence(
                 passed: false,
                 missing_points: missing,
                 summary: format!(
-                    "规则核验检测到结构化未闭环状态（goal_alignment={status_label}, open_items={}），触发补充执行。",
+                    "规则核验检测到交付汇总存在未完项或未完全对齐（goal_alignment={status_label}, open_items={}），触发补充执行。",
                     detail_list.len()
                 ),
                 followup_instruction: Some(instruction),
@@ -3403,7 +3403,7 @@ fn parse_llm_execution_review_with_harvest_veto(
 
     let mut summary = if passed && hard_veto {
         format!(
-            "结构化收割存在未闭环项（{}），触发硬阻断",
+            "本轮交付汇总存在未完项（{}），触发硬阻断",
             missing_points.join("；")
         )
     } else {

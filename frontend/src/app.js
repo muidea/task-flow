@@ -3648,13 +3648,13 @@ function formatHarvestAuditLevelMeta(level) {
   }
   if (key === 'ATTENTION') {
     return {
-      label: '待收口',
+      label: '待处理',
       pillCls: 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100',
       badgeCls: 'border border-amber-200 bg-amber-50 text-amber-800',
     };
   }
   return {
-    label: '对齐健康',
+    label: '已对齐',
     pillCls: 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100',
     badgeCls: 'border border-emerald-200 bg-emerald-50 text-emerald-700',
   };
@@ -3692,7 +3692,7 @@ async function loadWorkspaceHarvestAudit(wsId, opts = {}) {
     } catch (err) {
       if (state.wsHarvestAuditSeq[wsId] === seq && !silent) {
         state.wsHarvestAuditErrorToast[wsId] = err.message || '加载失败';
-        toast(`加载回收审计失败: ${err.message}`, true);
+        toast(`加载交付合规核对失败: ${err.message}`, true);
       }
       return null;
     } finally {
@@ -3746,8 +3746,8 @@ function renderWorkspaceConsoleHarvestAuditPill() {
   const pillCls = isHealthyQuiet
     ? 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
     : meta.pillCls;
-  const labelText = isHealthyQuiet ? `✓ ${meta.label}` : `回收: ${meta.label}${suffix}`;
-  const html = `<button type="button" data-open-harvest-audit="${esc(wsId)}" class="px-2 py-0.5 rounded-full border text-[11px] font-semibold ${pillCls}" title="查看工作区轮次收割、交付同步与清理审计">${esc(labelText)}</button>`;
+  const labelText = isHealthyQuiet ? `✓ ${meta.label}` : `收尾审计: ${meta.label}${suffix}`;
+  const html = `<button type="button" data-open-harvest-audit="${esc(wsId)}" class="px-2 py-0.5 rounded-full border text-[11px] font-semibold ${pillCls}" title="查看工作区轮次交付汇总、交付同步与清理审计">${esc(labelText)}</button>`;
   pill.classList.remove('hidden');
   setInnerHtmlIfChanged(pill, html);
 }
@@ -3775,7 +3775,7 @@ function renderHarvestAuditModal(wsId, opts = {}) {
 
   const ws = (state.allWorkspaces || []).find(w => w.workspace_id === targetWsId);
   if (titleEl) {
-    titleEl.textContent = ws ? `${ws.name} · 回收健康核对` : `回收与目标对齐健康核对 (${targetWsId || '-'})`;
+    titleEl.textContent = ws ? `${ws.name} · 交付合规核对` : `交付合规与目标对齐核对 (${targetWsId || '-'})`;
   }
   if (badgeEl) {
     if (report) {
@@ -3794,7 +3794,7 @@ function renderHarvestAuditModal(wsId, opts = {}) {
       delete bodyEl.dataset.defaultCommit;
     }
     const errToast = targetWsId ? state.wsHarvestAuditErrorToast?.[targetWsId] : null;
-    bodyEl.innerHTML = `${errToast ? `<div id="ha-sync-error-banner" class="mb-2 px-3 py-2 rounded-xl border border-rose-200 bg-rose-50 text-rose-700 text-xs">${esc(errToast)}</div>` : ''}<div class="py-8 text-center text-slate-500">${loading ? '正在采集回收健康审计数据…' : '暂无审计数据，点击右上角「实时刷新」获取最新状态。'}</div>`;
+    bodyEl.innerHTML = `${errToast ? `<div id="ha-sync-error-banner" class="mb-2 px-3 py-2 rounded-xl border border-rose-200 bg-rose-50 text-rose-700 text-xs">${esc(errToast)}</div>` : ''}<div class="py-8 text-center text-slate-500">${loading ? '正在采集交付合规核对数据…' : '暂无审计数据，点击右上角「实时刷新」获取最新状态。'}</div>`;
     return;
   }
 
@@ -6046,7 +6046,7 @@ function renderAcpTurnHarvestBlockRowsFe(block, index, total) {
           ? `<div><span class="font-semibold text-slate-700">验证：</span><ul class="list-disc pl-4 mt-0.5 space-y-0.5">${parsed.verification.map(v => `<li class="badge-mono">${esc(v)}</li>`).join('')}</ul></div>`
           : '',
         parsed.openItems?.length
-          ? `<div><span class="font-semibold text-amber-800">待闭环：</span><ul class="list-disc pl-4 mt-0.5 space-y-0.5 text-amber-900">${parsed.openItems.map(o => `<li>${esc(o)}</li>`).join('')}</ul></div>`
+          ? `<div><span class="font-semibold text-amber-800">未完项：</span><ul class="list-disc pl-4 mt-0.5 space-y-0.5 text-amber-900">${parsed.openItems.map(o => `<li>${esc(o)}</li>`).join('')}</ul></div>`
           : '',
       ]
         .filter(Boolean)
@@ -6105,7 +6105,7 @@ function renderAcpTurnHarvestDetails(harvestBlocks, turnIndex, isOpen, isComplet
   );
   const openCountChip =
     totalOpenCount > 0
-      ? `<span class="px-1.5 py-0.5 rounded border bg-amber-50 border-amber-200 text-amber-800 font-medium">待闭环 ${totalOpenCount}</span>`
+      ? `<span class="px-1.5 py-0.5 rounded border bg-amber-50 border-amber-200 text-amber-800 font-medium">未完项 ${totalOpenCount}</span>`
       : '';
   const multiChip =
     harvestBlocks.length > 1
@@ -6120,7 +6120,7 @@ function renderAcpTurnHarvestDetails(harvestBlocks, turnIndex, isOpen, isComplet
   if (quiet) {
     return `
     <details data-turn-harvest="${esc(String(turnIndex))}"${isOpen ? ' open' : ''} data-harvest-quiet="1" class="${isOpen ? '' : 'hidden '}text-left">
-      <summary class="sr-only">结构化收割 ${statusChip}${multiChip}</summary>
+      <summary class="sr-only">交付汇总 ${statusChip}${multiChip}</summary>
       <div class="mt-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600 space-y-2">
         ${blocksHtml}
       </div>
@@ -6133,7 +6133,7 @@ function renderAcpTurnHarvestDetails(harvestBlocks, turnIndex, isOpen, isComplet
       <summary class="list-none inline-flex items-center gap-1.5 cursor-pointer select-none text-[10px] text-slate-600 hover:text-slate-800 px-2 py-0.5 rounded-full bg-slate-100/90 border border-slate-200">
         <span class="text-[9px] text-slate-400 group-open:hidden">▸</span>
         <span class="text-[9px] text-slate-400 hidden group-open:inline">▾</span>
-        <span class="font-medium">结构化收割</span>
+        <span class="font-medium">交付汇总</span>
         ${statusChip}
         ${openCountChip}
         ${multiChip}
@@ -9371,11 +9371,11 @@ function renderAcpTurnCard(turn) {
         ? feRenderMarkdownSafe(lastHarvest.parsed.summary, wsCtx)
         : lastHarvest.unclosed
           ? (!turn.completed
-              ? '<span class="text-slate-400">正在生成结构化收割摘要...</span>'
-              : '<span class="text-slate-500">结构化收割块未闭合，展开下方记录查看原始内容。</span>')
+              ? '<span class="text-slate-400">正在生成本轮交付汇总...</span>'
+              : '<span class="text-slate-500">交付汇总块未闭合，展开下方记录查看原始内容。</span>')
           : (!turn.completed
-              ? '<span class="text-slate-400">已生成结构化收割记录，正在等待本轮结束...</span>'
-              : '<span class="text-slate-500">本轮已完成，展开下方结构化收割记录查看详情。</span>')
+              ? '<span class="text-slate-400">已生成交付汇总记录，正在等待本轮结束...</span>'
+              : '<span class="text-slate-500">本轮已完成，展开下方交付汇总记录查看详情。</span>')
       : !turn.completed
         ? '<span class="text-slate-400">正在等待智能体响应...</span>'
         : isCancelledBadge
@@ -9407,7 +9407,7 @@ function renderAcpTurnCard(turn) {
             ${activeBadge}
           </div>
           <div class="flex items-center gap-1.5">
-            ${isQuietHarvest ? `<button type="button" data-action="wc-toggle-turn-harvest" data-turn="${turn.turnIndex}" aria-expanded="${isHarvestOpen ? 'true' : 'false'}" class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border ${isHarvestOpen ? 'border-emerald-300 bg-emerald-50 text-emerald-700' : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-500 hover:text-slate-700'}" title="结构化收割已通过 (PASS)，点击${isHarvestOpen ? '收起' : '展开'}收割明细"><span class="text-emerald-600 font-bold">✓</span><span>收割</span><span class="text-[9px] text-slate-400">${isHarvestOpen ? '▾' : '▸'}</span></button>` : ''}
+            ${isQuietHarvest ? `<button type="button" data-action="wc-toggle-turn-harvest" data-turn="${turn.turnIndex}" aria-expanded="${isHarvestOpen ? 'true' : 'false'}" class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border ${isHarvestOpen ? 'border-emerald-300 bg-emerald-50 text-emerald-700' : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-500 hover:text-slate-700'}" title="交付汇总已核对通过 (PASS)，点击${isHarvestOpen ? '收起' : '展开'}交付汇总明细"><span class="text-emerald-600 font-bold">✓</span><span>已核对</span><span class="text-[9px] text-slate-400">${isHarvestOpen ? '▾' : '▸'}</span></button>` : ''}
             ${copyAssistantText ? `<button type="button" data-action="copy-text" data-copy="${esc(copyAssistantText)}" class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-600">复制回复</button>` : ''}
             ${turn.optimisticFailed && cleanUserText ? `<button type="button" data-action="wc-retry-turn" data-prompt="${esc(cleanUserText)}" class="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold">重试发送</button>` : ''}
           </div>
@@ -14827,7 +14827,7 @@ document.addEventListener('click', async e => {
             ? 'border-emerald-300 bg-emerald-50 text-emerald-700'
             : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-500 hover:text-slate-700'
         }`;
-        btn.title = `结构化收割已通过 (PASS)，点击${nextOpen ? '收起' : '展开'}收割明细`;
+        btn.title = `交付汇总已核对通过 (PASS)，点击${nextOpen ? '收起' : '展开'}交付汇总明细`;
         const arrowEl = btn.lastElementChild;
         if (arrowEl) arrowEl.textContent = nextOpen ? '▾' : '▸';
         const bucket = lc.turnsBySession?.[lc.sessionKey];

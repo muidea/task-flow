@@ -347,8 +347,8 @@ test('renderWorkspaceConsoleHarvestAuditPill and renderHarvestAuditModal stay CS
   state.allWorkspaces = [{ workspace_id: 'WS-V25', name: '<img src=x onerror=alert(1)>', data_repo_head_sha: 'abc1234' }];
 
   for (const [level, label] of [
-    ['HEALTHY', '对齐健康'],
-    ['ATTENTION', '待收口'],
+    ['HEALTHY', '已对齐'],
+    ['ATTENTION', '待处理'],
     ['DRIFT', '存在偏移'],
   ]) {
     state.wsHarvestAuditById['WS-V25'] = {
@@ -360,7 +360,7 @@ test('renderWorkspaceConsoleHarvestAuditPill and renderHarvestAuditModal stay CS
       pending_dispatched_drafts: level === 'HEALTHY' ? 0 : 2,
       tmp_reclaimable_bytes: 2048,
       checks: [
-        { key: 'outcome_integrity', title: '轮次收割完整性', status: 'OK', summary: '正常', details: [] },
+        { key: 'outcome_integrity', title: '轮次交付汇总', status: 'OK', summary: '正常', details: [] },
         { key: 'draft_action_sync', title: '草案与交付状态同步', status: 'INFO', summary: '2 个等待终验', details: ['DRF-1'] },
         { key: 'data_repo_anchor_parity', title: '数据仓库核对', status: 'SKIPPED', summary: '节点离线已跳过', details: ['<script>bad()</script>'] },
         { key: 'tmp_dir_cleanliness', title: '临时目录整洁度', status: 'WARN', summary: '残留 2048 B', details: [] },
@@ -371,10 +371,14 @@ test('renderWorkspaceConsoleHarvestAuditPill and renderHarvestAuditModal stay CS
     app.renderWorkspaceConsoleHarvestAuditPill();
     assert.equal(pill.classList.contains('hidden'), false);
     assert.ok(pill.innerHTML.includes(label), `pill missing ${label}`);
+    if (level === 'ATTENTION') {
+      assert.ok(pill.innerHTML.includes('收尾审计: 待处理'));
+    }
     assert.ok(!/onclick\s*=/i.test(pill.innerHTML), 'pill HTML must not contain inline handlers');
   }
 
   app.renderHarvestAuditModal('WS-V25');
+  assert.ok(domById.get('harvest-audit-modal-title').textContent.includes('交付合规核对'));
   assert.ok(modalBadge.textContent.includes('DRIFT'));
   assert.ok(modalBody.innerHTML.includes('SKIPPED'));
   assert.ok(modalBody.innerHTML.includes('outcome_integrity'));
@@ -1095,7 +1099,8 @@ test('splitAcpAssistantHarvest and renderAcpTurnCard strip/collapse taskflow-har
   // Scheme A: quiet PASS renders compact header toggle and hides bottom details by default
   assert.ok(cardStd.includes('data-action="wc-toggle-turn-harvest"'));
   assert.ok(cardStd.includes('✓'));
-  assert.ok(cardStd.includes('收割'));
+  assert.ok(cardStd.includes('已核对'));
+  assert.ok(!cardStd.includes('结构化收割'));
   assert.ok(cardStd.includes('aria-expanded="false"'));
   assert.ok(cardStd.includes('data-harvest-quiet="1"'));
   assert.ok(cardStd.includes('class="hidden text-left"'));
@@ -1150,7 +1155,9 @@ test('splitAcpAssistantHarvest and renderAcpTurnCard strip/collapse taskflow-har
   assert.deepEqual(Array.from(splitWrapped.harvestBlocks[0].parsed.deliverables), ['Cargo.toml', 'README.md']);
   assert.equal(splitWrapped.harvestBlocks[0].parsed.verification.length, 2);
   const cardWrapped = app.renderAcpTurnCard({ turnIndex: 2, completed: true, assistantText: wrappedText });
-  assert.ok(cardWrapped.includes('待闭环 1'));
+  assert.ok(cardWrapped.includes('交付汇总'));
+  assert.ok(cardWrapped.includes('未完项 1'));
+  assert.ok(!cardWrapped.includes('结构化收割'));
   assert.ok(!cardWrapped.includes('data-harvest-quiet="1"'), 'harvest with open items must stay prominent');
   assert.ok(cardWrapped.includes('group-open:hidden'));
   assert.ok(!cardWrapped.split('acp-msg-prose')[1].split('</div>')[0].includes('"taskflow-harvest"'));
@@ -1299,7 +1306,8 @@ test('ACP harvest hardening: multi-block, completed/unclosed states, whitespace/
     completed: true,
     assistantText: '```taskflow-harvest\n{"scope":"TSK-1","summary":',
   });
-  assert.ok(!completedUnclosed.includes('正在生成结构化收割摘要'));
+  assert.ok(!completedUnclosed.includes('正在生成本轮交付汇总'));
+  assert.ok(completedUnclosed.includes('交付汇总块未闭合'));
   assert.ok(completedUnclosed.includes('未闭合'));
 
   const streamingClosedNoSum = app.renderAcpTurnCard({
@@ -1333,7 +1341,7 @@ test('ACP harvest hardening: multi-block, completed/unclosed states, whitespace/
   ].join('\n');
   const cardMulti = app.renderAcpTurnCard({ turnIndex: 3, completed: true, assistantText: multiMd });
   assert.ok(cardMulti.includes('共 2 条'));
-  assert.ok(cardMulti.includes('待闭环 1'), 'must aggregate open_items across all harvest blocks');
+  assert.ok(cardMulti.includes('未完项 1'), 'must aggregate open_items across all harvest blocks');
   assert.ok(!cardMulti.includes('data-harvest-quiet="1"'), 'non-zero earlier open_items must not be quiet');
   assert.ok(cardMulti.includes('Phase 1 summary'));
   assert.ok(cardMulti.includes('Phase 2 summary'));
