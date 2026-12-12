@@ -4589,6 +4589,225 @@ fn evaluate_outcome_integrity_check(
     }
 }
 
+fn evaluate_draft_action_sync_check(
+    ws_drafts: &[taskflow_proto::DraftEntry],
+    items: &[taskflow_proto::TaskItem],
+    tasks: &[taskflow_proto::WorkTask],
+    effective_data_head: Option<&str>,
+    live_data_dirty: bool,
+    level: &mut HarvestAuditLevel,
+) -> (HarvestAuditCheckItem, u32, u32, Vec<String>) {
+    let dispatched_drafts: Vec<_> = ws_drafts
+        .iter()
+        .filter(|d| d.status == taskflow_proto::DraftStatus::Dispatched)
+        .collect();
+    let pending_dispatched_drafts = dispatched_drafts.len() as u32;
+    let awaiting_review_drafts = dispatched_drafts
+        .iter()
+        .filter(|d| is_dispatched_draft_awaiting_review(d, items, tasks))
+        .count() as u32;
+    let mut reclaim_failed = Vec::new();
+    let mut reclaim_pending = Vec::new();
+    let mut gaps_found = Vec::new();
+    let mut attention_dispatched = Vec::new();
+    let mut awaiting_delivery_sync = Vec::new();
+    let mut pending_md_flush = Vec::new();
+    let mut completed_unsynced_delivery = Vec::new();
+
+    for d in ws_drafts {
+        if d.delivery_md_pending {
+            pending_md_flush.push(d.draft_id.clone());
+        } else if d.status == taskflow_proto::DraftStatus::Completed
+            && d.dispatched_data_repo_head_sha
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            && draft_has_unsynced_data_delivery(d, effective_data_head, false)
+        {
+            completed_unsynced_delivery.push(d.draft_id.clone());
+        }
+    }
+
+    for d in &dispatched_drafts {
+        match d.subsession_reclaim_status {
+            Some(taskflow_proto::SubsessionReclaimStatus::ReclaimFailed) => {
+                reclaim_failed.push(d.draft_id.clone());
+            }
+            Some(
+                taskflow_proto::SubsessionReclaimStatus::PendingMainReclaim
+                | taskflow_proto::SubsessionReclaimStatus::MainReclaiming,
+            ) => {
+                reclaim_pending.push(d.draft_id.clone());
+            }
+            _ => {}
+        }
+        if is_dispatched_draft_attention(d, items, tasks) {
+            attention_dispatched.push(d.draft_id.clone());
+        }
+        if d.last_review_status.as_deref() == Some("GAPS_FOUND") {
+            gaps_found.push(d.draft_id.clone());
+        } else if is_dispatched_draft_awaiting_review(d, items, tasks)
+            && draft_has_unsynced_data_delivery(d, effective_data_head, live_data_dirty)
+        {
+            awaiting_delivery_sync.push(d.draft_id.clone());
+        }
+    }
+
+    let check = if !reclaim_failed.is_empty()
+        || !gaps_found.is_empty()
+        || !attention_dispatched.is_empty()
+    {
+        escalate_audit_level(
+            level,
+            if !reclaim_failed.is_empty() {
+                HarvestAuditLevel::Drift
+            } else {
+                HarvestAuditLevel::Attention
+            },
+        );
+        let mut details = Vec::new();
+        if !reclaim_failed.is_empty() {
+            details.push(format!("回收失败: {}", reclaim_failed.join(", ")));
+        }
+        if !attention_dispatched.is_empty() {
+            details.push(format!(
+                "执行异常/待审批/目标已删: {}",
+                attention_dispatched.join(", ")
+            ));
+        }
+        if !gaps_found.is_empty() {
+            details.push(format!("审查发现遗漏: {}", gaps_found.join(", ")));
+        }
+        if !reclaim_pending.is_empty() {
+            details.push(format!("待主会话回收: {}", reclaim_pending.join(", ")));
+        }
+        if !awaiting_delivery_sync.is_empty() {
+            details.push(format!(
+                "待同步交付 Commit/Tag: {}",
+                awaiting_delivery_sync.join(", ")
+            ));
+        }
+        if !pending_md_flush.is_empty() {
+            details.push(format!(
+                "待回写 DRAFT.md (pending_md_flush): {}",
+                pending_md_flush.join(", ")
+            ));
+        }
+        if !completed_unsynced_delivery.is_empty() {
+            details.push(format!(
+                "已结单待绑定交付 Commit/Tag: {}",
+                completed_unsynced_delivery.join(", ")
+            ));
+        }
+        let unique_warn_count: std::collections::HashSet<&str> = reclaim_failed
+            .iter()
+            .chain(attention_dispatched.iter())
+            .chain(gaps_found.iter())
+            .chain(reclaim_pending.iter())
+            .chain(awaiting_delivery_sync.iter())
+            .chain(pending_md_flush.iter())
+            .map(String::as_str)
+            .collect();
+        HarvestAuditCheckItem {
+            key: "draft_action_sync".into(),
+            title: "草案与交付状态同步".into(),
+            status: "WARN".into(),
+            summary: format!("{} 个已分派草案存在异常或待补全项", unique_warn_count.len()),
+            details,
+        }
+    } else if !reclaim_pending.is_empty()
+        || !awaiting_delivery_sync.is_empty()
+        || !pending_md_flush.is_empty()
+    {
+        escalate_audit_level(level, HarvestAuditLevel::Attention);
+        let mut details = Vec::new();
+        if !reclaim_pending.is_empty() {
+            details.push(format!("待主会话回收: {}", reclaim_pending.join(", ")));
+        }
+        if !awaiting_delivery_sync.is_empty() {
+            details.push(format!(
+                "待同步交付 Commit/Tag: {}",
+                awaiting_delivery_sync.join(", ")
+            ));
+        }
+        if !pending_md_flush.is_empty() {
+            details.push(format!(
+                "待回写 DRAFT.md (pending_md_flush): {}",
+                pending_md_flush.join(", ")
+            ));
+        }
+        if !completed_unsynced_delivery.is_empty() {
+            details.push(format!(
+                "已结单待绑定交付 Commit/Tag: {}",
+                completed_unsynced_delivery.join(", ")
+            ));
+        }
+        let unique_info_count: std::collections::HashSet<&str> = reclaim_pending
+            .iter()
+            .chain(awaiting_delivery_sync.iter())
+            .chain(pending_md_flush.iter())
+            .map(String::as_str)
+            .collect();
+        let summary = if reclaim_pending.is_empty() && awaiting_delivery_sync.is_empty() {
+            format!("{} 个草案待回写 DRAFT.md", unique_info_count.len())
+        } else {
+            format!(
+                "{} 个草案等待收口、绑定交付状态或回写 DRAFT.md（保持 DISPATCHED 供人工终验）",
+                unique_info_count.len()
+            )
+        };
+        HarvestAuditCheckItem {
+            key: "draft_action_sync".into(),
+            title: "草案与交付状态同步".into(),
+            status: "INFO".into(),
+            summary,
+            details,
+        }
+    } else if !completed_unsynced_delivery.is_empty() {
+        // Non-escalating INFO hint when completed drafts exist whose data_repo has advanced
+        // since dispatch and have not yet bound delivered_commit_sha / delivered_release_tag.
+        HarvestAuditCheckItem {
+            key: "draft_action_sync".into(),
+            title: "草案与交付状态同步".into(),
+            status: "INFO".into(),
+            summary: format!(
+                "{} 个已结单草案尚未绑定交付 Commit/Tag（可按需执行 sync-delivery-state）",
+                completed_unsynced_delivery.len()
+            ),
+            details: vec![format!(
+                "已结单待绑定交付 Commit/Tag: {}",
+                completed_unsynced_delivery.join(", ")
+            )],
+        }
+    } else {
+        HarvestAuditCheckItem {
+            key: "draft_action_sync".into(),
+            title: "草案与交付状态同步".into(),
+            status: "OK".into(),
+            summary: if pending_dispatched_drafts == 0 {
+                "当前工作区无待处理 DISPATCHED 草案".into()
+            } else if awaiting_review_drafts > 0
+                && pending_dispatched_drafts > awaiting_review_drafts
+            {
+                format!(
+                    "{awaiting_review_drafts} 个草案已执行完成待人工终验，另 {} 个正在推进中（无待同步代码交付）",
+                    pending_dispatched_drafts - awaiting_review_drafts
+                )
+            } else if awaiting_review_drafts > 0 {
+                format!("{awaiting_review_drafts} 个草案已执行完成待人工终验（无待同步代码交付）")
+            } else {
+                format!("{pending_dispatched_drafts} 个已分派草案正在推进中，交付记录已对齐")
+            },
+            details: Vec::new(),
+        }
+    };
+    (
+        check,
+        pending_dispatched_drafts,
+        awaiting_review_drafts,
+        reclaim_failed,
+    )
+}
+
 async fn get_workspace_harvest_audit(
     State(s): State<HttpState>,
     headers: HeaderMap,
@@ -4794,15 +5013,6 @@ async fn get_workspace_harvest_audit(
     };
 
     // 2. draft_action_sync
-    let dispatched_drafts: Vec<_> = ws_drafts
-        .iter()
-        .filter(|d| d.status == taskflow_proto::DraftStatus::Dispatched)
-        .collect();
-    let pending_dispatched_drafts = dispatched_drafts.len() as u32;
-    let awaiting_review_drafts = dispatched_drafts
-        .iter()
-        .filter(|d| is_dispatched_draft_awaiting_review(d, &items, &tasks))
-        .count() as u32;
     let data_store_enabled = ws.process_data_store.as_ref().is_some_and(|p| p.enabled);
     let effective_data_head = if data_store_enabled {
         live_data_head_sha
@@ -4811,161 +5021,16 @@ async fn get_workspace_harvest_audit(
     } else {
         None
     };
-    let mut reclaim_failed = Vec::new();
-    let mut reclaim_pending = Vec::new();
-    let mut gaps_found = Vec::new();
-    let mut attention_dispatched = Vec::new();
-    let mut awaiting_delivery_sync = Vec::new();
-    let mut pending_md_flush = Vec::new();
-
-    for d in &ws_drafts {
-        if d.delivery_md_pending {
-            pending_md_flush.push(d.draft_id.clone());
-        }
-    }
-
-    for d in &dispatched_drafts {
-        match d.subsession_reclaim_status {
-            Some(taskflow_proto::SubsessionReclaimStatus::ReclaimFailed) => {
-                reclaim_failed.push(d.draft_id.clone());
-            }
-            Some(
-                taskflow_proto::SubsessionReclaimStatus::PendingMainReclaim
-                | taskflow_proto::SubsessionReclaimStatus::MainReclaiming,
-            ) => {
-                reclaim_pending.push(d.draft_id.clone());
-            }
-            _ => {}
-        }
-        if is_dispatched_draft_attention(d, &items, &tasks) {
-            attention_dispatched.push(d.draft_id.clone());
-        }
-        if d.last_review_status.as_deref() == Some("GAPS_FOUND") {
-            gaps_found.push(d.draft_id.clone());
-        } else if is_dispatched_draft_awaiting_review(d, &items, &tasks)
-            && draft_has_unsynced_data_delivery(d, effective_data_head, live_data_dirty)
-        {
-            awaiting_delivery_sync.push(d.draft_id.clone());
-        }
-    }
-
-    if !reclaim_failed.is_empty() || !gaps_found.is_empty() || !attention_dispatched.is_empty() {
-        escalate_audit_level(
+    let (draft_sync_check, pending_dispatched_drafts, awaiting_review_drafts, reclaim_failed) =
+        evaluate_draft_action_sync_check(
+            &ws_drafts,
+            &items,
+            &tasks,
+            effective_data_head,
+            live_data_dirty,
             &mut level,
-            if !reclaim_failed.is_empty() {
-                HarvestAuditLevel::Drift
-            } else {
-                HarvestAuditLevel::Attention
-            },
         );
-        let mut details = Vec::new();
-        if !reclaim_failed.is_empty() {
-            details.push(format!("回收失败: {}", reclaim_failed.join(", ")));
-        }
-        if !attention_dispatched.is_empty() {
-            details.push(format!(
-                "执行异常/待审批/目标已删: {}",
-                attention_dispatched.join(", ")
-            ));
-        }
-        if !gaps_found.is_empty() {
-            details.push(format!("审查发现遗漏: {}", gaps_found.join(", ")));
-        }
-        if !reclaim_pending.is_empty() {
-            details.push(format!("待主会话回收: {}", reclaim_pending.join(", ")));
-        }
-        if !awaiting_delivery_sync.is_empty() {
-            details.push(format!(
-                "待同步交付 Commit/Tag: {}",
-                awaiting_delivery_sync.join(", ")
-            ));
-        }
-        if !pending_md_flush.is_empty() {
-            details.push(format!(
-                "待回写 DRAFT.md (pending_md_flush): {}",
-                pending_md_flush.join(", ")
-            ));
-        }
-        let unique_warn_count: std::collections::HashSet<&str> = reclaim_failed
-            .iter()
-            .chain(attention_dispatched.iter())
-            .chain(gaps_found.iter())
-            .chain(reclaim_pending.iter())
-            .chain(awaiting_delivery_sync.iter())
-            .chain(pending_md_flush.iter())
-            .map(String::as_str)
-            .collect();
-        checks.push(HarvestAuditCheckItem {
-            key: "draft_action_sync".into(),
-            title: "草案与交付状态同步".into(),
-            status: "WARN".into(),
-            summary: format!("{} 个已分派草案存在异常或待补全项", unique_warn_count.len()),
-            details,
-        });
-    } else if !reclaim_pending.is_empty()
-        || !awaiting_delivery_sync.is_empty()
-        || !pending_md_flush.is_empty()
-    {
-        escalate_audit_level(&mut level, HarvestAuditLevel::Attention);
-        let mut details = Vec::new();
-        if !reclaim_pending.is_empty() {
-            details.push(format!("待主会话回收: {}", reclaim_pending.join(", ")));
-        }
-        if !awaiting_delivery_sync.is_empty() {
-            details.push(format!(
-                "待同步交付 Commit/Tag: {}",
-                awaiting_delivery_sync.join(", ")
-            ));
-        }
-        if !pending_md_flush.is_empty() {
-            details.push(format!(
-                "待回写 DRAFT.md (pending_md_flush): {}",
-                pending_md_flush.join(", ")
-            ));
-        }
-        let unique_info_count: std::collections::HashSet<&str> = reclaim_pending
-            .iter()
-            .chain(awaiting_delivery_sync.iter())
-            .chain(pending_md_flush.iter())
-            .map(String::as_str)
-            .collect();
-        let summary = if reclaim_pending.is_empty() && awaiting_delivery_sync.is_empty() {
-            format!("{} 个草案待回写 DRAFT.md", unique_info_count.len())
-        } else {
-            format!(
-                "{} 个草案等待收口、绑定交付状态或回写 DRAFT.md（保持 DISPATCHED 供人工终验）",
-                unique_info_count.len()
-            )
-        };
-        checks.push(HarvestAuditCheckItem {
-            key: "draft_action_sync".into(),
-            title: "草案与交付状态同步".into(),
-            status: "INFO".into(),
-            summary,
-            details,
-        });
-    } else {
-        checks.push(HarvestAuditCheckItem {
-            key: "draft_action_sync".into(),
-            title: "草案与交付状态同步".into(),
-            status: "OK".into(),
-            summary: if pending_dispatched_drafts == 0 {
-                "当前工作区无待处理 DISPATCHED 草案".into()
-            } else if awaiting_review_drafts > 0
-                && pending_dispatched_drafts > awaiting_review_drafts
-            {
-                format!(
-                    "{awaiting_review_drafts} 个草案已执行完成待人工终验，另 {} 个正在推进中（无待同步代码交付）",
-                    pending_dispatched_drafts - awaiting_review_drafts
-                )
-            } else if awaiting_review_drafts > 0 {
-                format!("{awaiting_review_drafts} 个草案已执行完成待人工终验（无待同步代码交付）")
-            } else {
-                format!("{pending_dispatched_drafts} 个已分派草案正在推进中，交付记录已对齐")
-            },
-            details: Vec::new(),
-        });
-    }
+    checks.push(draft_sync_check);
     checks.push(data_repo_check);
 
     // 4. tmp_dir_cleanliness (live probed whenever cache misses or refresh=true)
@@ -8678,5 +8743,45 @@ mod tests {
         let chk_c = super::evaluate_outcome_integrity_check(&[old_missing], &mut lvl_c);
         assert_eq!(lvl_c, HarvestAuditLevel::Healthy);
         assert_eq!(chk_c.status, "INFO");
+
+        // Completed drafts with advanced data_repo HEAD and no bound commit/tag surface non-escalating INFO;
+        // once bound, draft_action_sync clears back to OK.
+        let mut completed_unsynced = mk_draft(
+            "DRF-COMP-1",
+            Some("ITM-DONE"),
+            Some("TSK-2"),
+            Some("abc1234"),
+            None,
+            None,
+        );
+        completed_unsynced.status = taskflow_proto::DraftStatus::Completed;
+        let mut lvl_d = HarvestAuditLevel::Healthy;
+        let (chk_d, pend_d, wait_d, _) = super::evaluate_draft_action_sync_check(
+            &[completed_unsynced.clone()],
+            &items,
+            &tasks,
+            Some("def5678"),
+            false,
+            &mut lvl_d,
+        );
+        assert_eq!(lvl_d, HarvestAuditLevel::Healthy);
+        assert_eq!(pend_d, 0);
+        assert_eq!(wait_d, 0);
+        assert_eq!(chk_d.status, "INFO");
+        assert!(chk_d.details.iter().any(|d| d.contains("DRF-COMP-1")));
+
+        completed_unsynced.delivered_commit_sha = Some("def5678".into());
+        completed_unsynced.delivered_release_tag = Some("v0.2.0-rc.54".into());
+        let mut lvl_e = HarvestAuditLevel::Healthy;
+        let (chk_e, _, _, _) = super::evaluate_draft_action_sync_check(
+            &[completed_unsynced],
+            &items,
+            &tasks,
+            Some("def5678"),
+            false,
+            &mut lvl_e,
+        );
+        assert_eq!(lvl_e, HarvestAuditLevel::Healthy);
+        assert_eq!(chk_e.status, "OK");
     }
 }

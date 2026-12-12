@@ -788,6 +788,50 @@ test('markdown safe renderer blocks XSS, avoids ReDoS/nested anchors, and hydrat
   assert.ok(figs[0]._replacedImg.src.startsWith('blob:mock/'));
   assert.ok(figs[1]._replacedImg, 'chart.svg should hydrate to img element');
   assert.match(figs[1]._replacedImg.src, /image\/svg\+xml/);
+
+  // Ordered lists with nested sub-lists, blank lines, and interrupted continuations must preserve sequential numbering.
+  const nestedOlHtml = t.feRenderMarkdownSafe(
+    [
+      '1. **工作区上下文沉淀即时刷新**：',
+      '   - 清理 `$TASKFLOW_TMP_DIR`',
+      '   - 同步 3 条草案交付',
+      '2. **平台机制代码加固**：',
+      '   - 修复 `harvest_scope_is_compatible`',
+      '3. **全量验证收敛**：',
+    ].join('\n')
+  );
+  assert.equal((nestedOlHtml.match(/<ol\b/g) || []).length, 1, 'nested bullets must not split parent <ol>');
+  assert.equal((nestedOlHtml.match(/<\/ol>/g) || []).length, 1);
+  assert.equal((nestedOlHtml.match(/<ul>/g) || []).length, 2);
+  assert.match(
+    nestedOlHtml,
+    /^<ol><li><strong>工作区上下文沉淀即时刷新<\/strong>：<ul><li>[\s\S]*<\/ul><\/li><li><strong>平台机制代码加固<\/strong>：<ul><li>[\s\S]*<\/ul><\/li><li><strong>全量验证收敛<\/strong>：<\/li><\/ol>$/
+  );
+
+  const looseOlHtml = t.feRenderMarkdownSafe(['1. 第一项', '   - 子项A', '', '2. 第二项'].join('\n'));
+  assert.equal((looseOlHtml.match(/<ol\b/g) || []).length, 1, 'blank line in loose ordered list must stay in single <ol>');
+
+  const interruptedOlHtml = t.feRenderMarkdownSafe(
+    ['1. 第一项', '', '中间说明段落', '', '2. 第二项', '3. 第三项'].join('\n')
+  );
+  assert.match(interruptedOlHtml, /^<ol><li>第一项<\/li><\/ol>\n<p>中间说明段落<\/p>\n<ol start="2"><li>第二项<\/li><li>第三项<\/li><\/ol>$/);
+
+  const nestedOlAndTaskHtml = t.feRenderMarkdownSafe(
+    [
+      '1. 父一',
+      '   1. 子一',
+      '   2. 子二',
+      '2. 父二',
+      '',
+      '- [x] 主任务 <img src=x onerror=alert(1)>',
+      '  - 子说明',
+    ].join('\n')
+  );
+  assert.equal((nestedOlAndTaskHtml.match(/<ol\b/g) || []).length, 2);
+  assert.match(nestedOlAndTaskHtml, /<li>父一<ol><li>子一<\/li><li>子二<\/li><\/ol><\/li><li>父二<\/li>/);
+  assert.match(nestedOlAndTaskHtml, /type="checkbox" disabled checked/);
+  assert.match(nestedOlAndTaskHtml, /<ul><li>子说明<\/li><\/ul>/);
+  assert.doesNotMatch(nestedOlAndTaskHtml, /<img\b/i);
 });
 
 test('file explorer enforces static CSP HTML sandbox, viewport toggle, SVG source view, image zoom, and silent refresh', async () => {

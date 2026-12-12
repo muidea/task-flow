@@ -503,6 +503,8 @@ struct SessionAnchorCursor {
     last_anchored_turn: u32,
     last_anchored_log_bytes: u64,
     last_t0_fingerprint: Option<String>,
+    last_matched_feature_keys: Vec<String>,
+    last_matched_feature_turn: u32,
 }
 
 pub struct HostedWorkspaceRuntime {
@@ -6254,9 +6256,42 @@ struct GoalAnchorInput<'a> {
     prompt_text: &'a str,
     workspace_dir: &'a Path,
     shared_facts: &'a Value,
+    inherited_feature_keys: &'a [String],
 }
 
+fn resolve_inherited_features<'a>(
+    manifest: &'a WorkspaceContextManifest,
+    inherited_keys: &[String],
+) -> Vec<&'a taskflow_proto::FeatureContextEntry> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for key in inherited_keys {
+        let norm = key.trim().to_ascii_lowercase();
+        if norm.is_empty() || !seen.insert(norm.clone()) {
+            continue;
+        }
+        if let Some(entry) = manifest
+            .feature_context_map
+            .iter()
+            .find(|e| e.feature_key.trim().eq_ignore_ascii_case(&norm))
+        {
+            out.push(entry);
+            if out.len() >= 2 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[allow(dead_code)]
 fn compose_budgeted_goal_anchor(inp: &GoalAnchorInput<'_>) -> String {
+    compose_budgeted_goal_anchor_with_meta(inp).0
+}
+
+fn compose_budgeted_goal_anchor_with_meta(
+    inp: &GoalAnchorInput<'_>,
+) -> (String, Vec<String>, bool) {
     const TOTAL_BUDGET: usize = 1600;
     const T0_BUDGET: usize = 500;
     const T1_BUDGET: usize = 750;
@@ -6302,8 +6337,17 @@ fn compose_budgeted_goal_anchor(inp: &GoalAnchorInput<'_>) -> String {
         brief_info.as_ref().map(|(_, b)| b.as_str()).unwrap_or(""),
         draft_excerpt.as_deref().unwrap_or(""),
     );
-    let matched =
+    let mut matched =
         match_feature_contexts_weighted(inp.manifest, &primary_haystack, &secondary_haystack);
+    let was_fresh_match = !matched.is_empty();
+    if !was_fresh_match
+        && !isolated
+        && !inp.inherited_feature_keys.is_empty()
+        && inp.prompt_text.trim().chars().count() <= 80
+    {
+        matched = resolve_inherited_features(inp.manifest, inp.inherited_feature_keys);
+    }
+    let matched_keys: Vec<String> = matched.iter().map(|f| f.feature_key.clone()).collect();
     let feat_desc = if matched.is_empty() {
         "-".to_string()
     } else {
@@ -6378,7 +6422,10 @@ fn compose_budgeted_goal_anchor(inp: &GoalAnchorInput<'_>) -> String {
     };
 
     let header = "[TaskFlow Goal & Contract Anchor]";
-    let footer = "[Harvest Contract] End with ```taskflow-harvest JSON (scope, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, summary, deliverables, verification[], open_items[] — gaps only, not user approval).";
+    let footer = format!(
+        "[Harvest Contract] End with ```taskflow-harvest JSON (scope: include {}, goal_alignment: PASS|INTENTIONAL_CHANGE|PARTIAL|BLOCKED, summary, deliverables: {{workspace_docs[], data_repo_commit, release_tag}}, verification[], open_items[] — gaps only, not user approval).",
+        inp.task_id
+    );
 
     // Fixed non-trimmable budget: header + T0 + footer + newlines.
     let fixed_len =
@@ -6411,8 +6458,8 @@ fn compose_budgeted_goal_anchor(inp: &GoalAnchorInput<'_>) -> String {
         let fitted_t2 = clip_chars_budget(&t2_line, t2_budget);
         lines.push(fitted_t2);
     }
-    lines.push(footer.to_string());
-    lines.join("\n")
+    lines.push(footer);
+    (lines.join("\n"), matched_keys, was_fresh_match)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7446,8 +7493,19 @@ fn harvest_scope_is_compatible(
         .filter(|s| !s.is_empty())
         .collect();
 
+    let matched_task = !task_low.is_empty() && tokens.iter().any(|t| t == &task_low);
+    let matched_item = !item_low.is_empty() && tokens.iter().any(|t| t == &item_low);
+    let matched_draft =
+        !draft_lows.is_empty() && tokens.iter().any(|t| draft_lows.iter().any(|d| d == t));
+    let matched_session = !session_low.is_empty() && tokens.iter().any(|t| t == &session_low);
+    let is_ephemeral = taskflow_proto::is_ephemeral_subsession_key(session_key);
+
     for tok in &tokens {
-        if tok.starts_with("tsk-") && tok.len() > 4 && (task_low.is_empty() || tok != &task_low) {
+        if tok.starts_with("tsk-")
+            && tok.len() > 4
+            && (task_low.is_empty() || tok != &task_low)
+            && (is_ephemeral || !(matched_task || matched_item))
+        {
             return false;
         }
         if tok.starts_with("itm-") && tok.len() > 4 && (item_low.is_empty() || tok != &item_low) {
@@ -7462,12 +7520,6 @@ fn harvest_scope_is_compatible(
         }
     }
 
-    let matched_task = !task_low.is_empty() && tokens.iter().any(|t| t == &task_low);
-    let matched_item = !item_low.is_empty() && tokens.iter().any(|t| t == &item_low);
-    let matched_draft =
-        !draft_lows.is_empty() && tokens.iter().any(|t| draft_lows.iter().any(|d| d == t));
-    let matched_session = !session_low.is_empty() && tokens.iter().any(|t| t == &session_low);
-
     if draft_lows.is_empty()
         && tokens.iter().any(|t| t.starts_with("drf-") && t.len() > 4)
         && !(matched_task || matched_item)
@@ -7475,7 +7527,6 @@ fn harvest_scope_is_compatible(
         return false;
     }
 
-    let is_ephemeral = taskflow_proto::is_ephemeral_subsession_key(session_key);
     for tok in &tokens {
         if (tok.starts_with("sub-") && tok.len() > 4)
             || (tok.starts_with("draft-") && tok.len() > 6)
@@ -7817,35 +7868,44 @@ fn parse_tolerant_turn_harvest(raw: &str) -> Option<TurnHarvestRecord> {
     let mut deliverables = TurnHarvestDeliverables::default();
     match map.get("deliverables") {
         Some(Value::Object(obj)) => {
-            if let Some(docs_val) = obj
-                .get("workspace_docs")
-                .or_else(|| obj.get("docs"))
-                .or_else(|| obj.get("files"))
-            {
-                match docs_val {
-                    Value::Array(arr) => {
-                        for item in arr {
-                            let s_opt = match item {
-                                Value::String(s) => Some(s.trim().to_string()),
-                                Value::Object(doc_obj) => doc_obj
-                                    .get("path")
-                                    .or_else(|| doc_obj.get("file"))
-                                    .and_then(Value::as_str)
-                                    .map(|s| s.trim().to_string()),
-                                _ => None,
-                            };
-                            if let Some(clean) = s_opt.filter(|s| !s.is_empty()) {
-                                deliverables.workspace_docs.push(clean);
+            for key in [
+                "workspace_docs",
+                "docs",
+                "files",
+                "data_repo_files",
+                "code_files",
+                "changed_files",
+            ] {
+                if let Some(docs_val) = obj.get(key) {
+                    match docs_val {
+                        Value::Array(arr) => {
+                            for item in arr {
+                                let s_opt = match item {
+                                    Value::String(s) => Some(s.trim().to_string()),
+                                    Value::Object(doc_obj) => doc_obj
+                                        .get("path")
+                                        .or_else(|| doc_obj.get("file"))
+                                        .and_then(Value::as_str)
+                                        .map(|s| s.trim().to_string()),
+                                    _ => None,
+                                };
+                                if let Some(clean) = s_opt.filter(|s| !s.is_empty())
+                                    && !deliverables.workspace_docs.iter().any(|x| x == &clean)
+                                {
+                                    deliverables.workspace_docs.push(clean);
+                                }
                             }
                         }
-                    }
-                    Value::String(s) => {
-                        let clean = s.trim();
-                        if !clean.is_empty() {
-                            deliverables.workspace_docs.push(clean.to_string());
+                        Value::String(s) => {
+                            let clean = s.trim();
+                            if !clean.is_empty()
+                                && !deliverables.workspace_docs.iter().any(|x| x == clean)
+                            {
+                                deliverables.workspace_docs.push(clean.to_string());
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
             deliverables.data_repo_commit = obj
@@ -8937,6 +8997,7 @@ async fn launch_acp_turn(
                         Some(err_msg),
                         false,
                         Some(outcome_guard),
+                        None,
                     )
                     .await;
                     let _ = finished_tx.send(());
@@ -9161,6 +9222,14 @@ async fn launch_acp_turn(
                     &goal_snap,
                     meta_ver_snap,
                 );
+                let can_inherit =
+                    cursor_snap.last_anchored_item_id.as_deref() == Some(item_id_anchor.as_str())
+                        && turn_index.saturating_sub(cursor_snap.last_matched_feature_turn) <= 6;
+                let inherited_keys = if can_inherit {
+                    cursor_snap.last_matched_feature_keys.clone()
+                } else {
+                    Vec::new()
+                };
                 if should_inject_goal_anchor(
                     turn_index,
                     has_boot_anchor,
@@ -9171,17 +9240,26 @@ async fn launch_acp_turn(
                     &manifest_snap,
                     &cursor_snap,
                 ) {
-                    let anchor = compose_budgeted_goal_anchor(&GoalAnchorInput {
-                        session_key: &sess_key_anchor,
-                        common_goal: &goal_snap,
-                        manifest: &manifest_snap,
-                        task_id: &task_id_anchor,
-                        item_id: &item_id_anchor,
-                        item_name: &item_name_anchor,
-                        prompt_text: &prompt_anchor,
-                        workspace_dir: &ws_dir_anchor,
-                        shared_facts: &shared_facts_snap,
-                    });
+                    let (anchor, matched_keys, was_fresh_match) =
+                        compose_budgeted_goal_anchor_with_meta(&GoalAnchorInput {
+                            session_key: &sess_key_anchor,
+                            common_goal: &goal_snap,
+                            manifest: &manifest_snap,
+                            task_id: &task_id_anchor,
+                            item_id: &item_id_anchor,
+                            item_name: &item_name_anchor,
+                            prompt_text: &prompt_anchor,
+                            workspace_dir: &ws_dir_anchor,
+                            shared_facts: &shared_facts_snap,
+                            inherited_feature_keys: &inherited_keys,
+                        });
+                    let (next_matched_keys, next_matched_turn) = if was_fresh_match {
+                        (matched_keys, turn_index)
+                    } else if !matched_keys.is_empty() {
+                        (matched_keys, cursor_snap.last_matched_feature_turn)
+                    } else {
+                        (Vec::new(), 0)
+                    };
                     (
                         Some(anchor),
                         Some(SessionAnchorCursor {
@@ -9189,6 +9267,8 @@ async fn launch_acp_turn(
                             last_anchored_turn: turn_index,
                             last_anchored_log_bytes: current_jsonl_bytes,
                             last_t0_fingerprint: Some(t0_fp),
+                            last_matched_feature_keys: next_matched_keys,
+                            last_matched_feature_turn: next_matched_turn,
                         }),
                     )
                 } else {
@@ -10176,6 +10256,7 @@ async fn launch_acp_turn(
                 item_err,
                 false,
                 outcome_commit_guard,
+                pre_turn_data_head_sha_snap,
             )
             .await;
             rt.lock()
@@ -10268,6 +10349,7 @@ async fn commit_acp_turn_outcome(
     mut item_err: Option<String>,
     emit_fast_status_report: bool,
     outcome_commit_guard: Option<OutcomeCommitGuard>,
+    pre_turn_data_head_sha: Option<String>,
 ) {
     let workspace_dir = {
         let g = rt.lock().await;
@@ -10337,6 +10419,26 @@ async fn commit_acp_turn_outcome(
             anchor_for_ckpt.as_ref(),
             data_archive_warn.as_deref(),
         );
+        let data_repo_advanced = anchor_for_ckpt
+            .as_ref()
+            .and_then(|a| a.data_repo_head_sha.as_deref())
+            .is_some_and(|post| {
+                pre_turn_data_head_sha
+                    .as_deref()
+                    .is_some_and(|pre| !sha_matches_prev(post, pre))
+            });
+        let backfill_t2 = if item_status == TaskItemStatus::SessionIdle
+            && data_repo_advanced
+            && let Some(ref ov) = outcome_val
+            && let Some(sk) = ov.get("session_key").and_then(Value::as_str)
+            && let Some(tc) = ov.get("turn_count").and_then(Value::as_u64)
+            && let Some(th_val) = ov.get("turn_harvest")
+            && let Ok(th) = serde_json::from_value::<TurnHarvestRecord>(th_val.clone())
+        {
+            Some((sk.to_string(), tc as u32, th))
+        } else {
+            None
+        };
         let completed_outcome_ref = if let Some(ref outcome_doc) = outcome_val {
             GitWorkspaceService::write_task_outcome_atomic(&workspace_dir, task_id, outcome_doc)
                 .await
@@ -10351,6 +10453,21 @@ async fn commit_acp_turn_outcome(
                 let mut g = rt.lock().await;
                 if g.epoch != epoch || g.instance_token != instance_token {
                     break;
+                }
+                if let Some((ref sk, tc, ref th)) = backfill_t2 {
+                    let backfill_ts = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                    let redactor = g.ring.lock().unwrap().redactor();
+                    record_recent_delivery_in_shared_facts(
+                        &mut g.shared_facts_pending,
+                        task_id,
+                        item_id,
+                        sk,
+                        SessionMode::MultiTurn,
+                        tc,
+                        th,
+                        &backfill_ts,
+                    );
+                    redactor.redact_json_value(&mut g.shared_facts_pending);
                 }
                 g.context_revision += 1;
                 let rev = g.context_revision;
@@ -10997,6 +11114,7 @@ async fn handle_acp_complete_session_turn(
         None,
         true,
         Some(outcome_commit_guard),
+        None,
     )
     .await;
 
@@ -11817,6 +11935,7 @@ async fn handle_acp_close_session(
             None,
             true,
             close_outcome_guard,
+            None,
         )
         .await;
     } else if purge
@@ -15905,6 +16024,7 @@ while True:
             None,
             true,
             None,
+            None,
         )
         .await;
 
@@ -15953,6 +16073,7 @@ while True:
             Some(json!({"summary": "done"})),
             None,
             true,
+            None,
             None,
         )
         .await;
@@ -16313,6 +16434,7 @@ while True:
             prompt_text: "Execute DRF-20261211-AAAAAA cleanly",
             workspace_dir: tmp.path(),
             shared_facts: &huge_facts,
+            inherited_feature_keys: &[],
         });
         assert!(
             anchor_main.chars().count() <= 1600,
@@ -16342,6 +16464,7 @@ while True:
             prompt_text: "Implement feature",
             workspace_dir: tmp.path(),
             shared_facts: &huge_facts,
+            inherited_feature_keys: &[],
         });
         assert!(anchor_sub.chars().count() <= 1600);
         assert!(anchor_sub.contains("[T0 Charter (Weight 100)]"));
@@ -16356,6 +16479,7 @@ while True:
             last_anchored_turn: 2,
             last_anchored_log_bytes: 1000,
             last_t0_fingerprint: Some(fp1.clone()),
+            ..Default::default()
         };
         assert!(!super::should_inject_goal_anchor(
             5, false, "ITM-10", false, &fp1, 4096, &manifest, &cursor
@@ -16911,6 +17035,7 @@ while True:
             prompt_text: "Execute step urgent_hotfix",
             workspace_dir: tmp.path(),
             shared_facts: &json!({}),
+            inherited_feature_keys: &[],
         });
         assert!(
             anchor_sub.contains("brief=subsessions/SUB-BRIEF1/BRIEF.md"),
@@ -16935,6 +17060,7 @@ while True:
             prompt_text: "Work on drf-20261212-111111",
             workspace_dir: tmp.path(),
             shared_facts: &json!({}),
+            inherited_feature_keys: &[],
         });
         assert!(
             anchor_draft.contains("preview-sandbox(artifacts/preview.md)"),
@@ -17094,6 +17220,7 @@ while True:
             prompt_text: "Verify budget",
             workspace_dir: tmp.path(),
             shared_facts: &t2_facts,
+            inherited_feature_keys: &[],
         });
         assert!(anchor.chars().count() <= 1600);
         assert!(anchor.contains("gaps only, not user approval"));
@@ -17311,5 +17438,143 @@ while True:
             vec!["gap_1: Verify staging".to_string()]
         );
         assert!(!super::is_real_harvest_token("[]"));
+    }
+
+    #[test]
+    fn v25_harvest_cross_task_scope_data_repo_files_and_t1_feature_inheritance() {
+        let redactor = crate::runtime_resources::SecretRedactor::default();
+
+        // 1. Persistent `main` allows cross-referenced TSK-* when current TSK-5390CFDF (or item) matches;
+        //    still rejects foreign TSK-OTHER and rejects cross-task tokens on ephemeral sub-* / draft-*.
+        assert!(super::harvest_scope_is_compatible(
+            Some("TSK-03F882C6 / DRF-20261212-9C7CBE / TSK-5390CFDF"),
+            "TSK-5390CFDF",
+            "ITM-F8C2B00A",
+            &[],
+            "main",
+        ));
+        assert!(!super::harvest_scope_is_compatible(
+            Some("TSK-OTHER"),
+            "TSK-5390CFDF",
+            "ITM-F8C2B00A",
+            &[],
+            "main",
+        ));
+        assert!(!super::harvest_scope_is_compatible(
+            Some("TSK-03F882C6 / TSK-5390CFDF"),
+            "TSK-5390CFDF",
+            "ITM-F8C2B00A",
+            &[],
+            "sub-abc123",
+        ));
+        assert!(!super::harvest_scope_is_compatible(
+            Some("TSK-03F882C6 / TSK-5390CFDF"),
+            "TSK-5390CFDF",
+            "ITM-F8C2B00A",
+            &[],
+            "draft-xyz",
+        ));
+
+        // 2. deliverables.data_repo_files (even alongside empty workspace_docs: []) is parsed and
+        //    qualifies as substantive T2 delivery.
+        let segs_data_files = vec![
+            r#"```taskflow-harvest
+{"scope":"TSK-5390CFDF / ITM-F8C2B00A","goal_alignment":"PASS","summary":"Patched frontend & backend lists","deliverables":{"workspace_docs":[],"data_repo_files":["frontend/src/app.js","crates/taskflow-storage/src/repo.rs"]},"verification":["node frontend/tests/run.mjs: passed"],"open_items":[]}
+```"#
+                .to_string(),
+        ];
+        let parsed = super::extract_turn_harvest(
+            &segs_data_files,
+            "",
+            &redactor,
+            "TSK-5390CFDF",
+            "ITM-F8C2B00A",
+            &[],
+            "main",
+        );
+        assert_eq!(parsed.source_kind, "STRUCTURED_BLOCK");
+        assert_eq!(
+            parsed.deliverables.workspace_docs,
+            vec![
+                "frontend/src/app.js".to_string(),
+                "crates/taskflow-storage/src/repo.rs".to_string(),
+            ]
+        );
+        assert!(super::is_substantive_t2_delivery(&parsed, None));
+
+        // 3. T1 feature inheritance on short follow-ups & tightened [Harvest Contract] footer within 1600 chars
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = taskflow_proto::WorkspaceContextManifest {
+            tier2_index_files: vec!["README.md".into()],
+            feature_context_map: vec![taskflow_proto::FeatureContextEntry {
+                feature_key: "console-ui".into(),
+                match_keywords: vec!["console".into(), "撤回".into()],
+                spec_files: vec!["artifacts/design_console_drafts_and_directory_audit.md".into()],
+                test_commands: vec!["node frontend/tests/run.mjs".into()],
+            }],
+            ..Default::default()
+        };
+        let t2_facts = json!({
+            "recent_deliveries": [{
+                "task_id": "TSK-5390CFDF",
+                "summary": "Delivered recall buffer prototype cleanly",
+                "open_items": []
+            }]
+        });
+        let (anchor_short, matched_short, fresh_short) =
+            super::compose_budgeted_goal_anchor_with_meta(&super::GoalAnchorInput {
+                session_key: "main",
+                common_goal: "Goal",
+                manifest: &manifest,
+                task_id: "TSK-5390CFDF",
+                item_id: "ITM-F8C2B00A",
+                item_name: "主对话通道",
+                prompt_text: "同意，开始修改",
+                workspace_dir: tmp.path(),
+                shared_facts: &t2_facts,
+                inherited_feature_keys: &["console-ui".into()],
+            });
+        assert!(!fresh_short);
+        assert_eq!(matched_short, vec!["console-ui".to_string()]);
+        assert!(anchor_short.contains("console-ui("));
+        assert!(anchor_short.contains("scope: include TSK-5390CFDF"));
+        assert!(anchor_short.contains("workspace_docs[]"));
+        assert!(anchor_short.chars().count() <= 1600);
+        assert!(anchor_short.contains("[T2 Memory (Weight 50)]"));
+
+        // Long unrelated prompt (>80 chars) must NOT inherit stale feature keys.
+        let long_unrelated = "请核对一个完全不相关的超长专题问题说明，这段话专门超过八十个字符以确认不会沿用之前的特性焦点。".repeat(2);
+        let (anchor_long, matched_long, fresh_long) =
+            super::compose_budgeted_goal_anchor_with_meta(&super::GoalAnchorInput {
+                session_key: "main",
+                common_goal: "Goal",
+                manifest: &manifest,
+                task_id: "TSK-5390CFDF",
+                item_id: "ITM-F8C2B00A",
+                item_name: "主对话通道",
+                prompt_text: &long_unrelated,
+                workspace_dir: tmp.path(),
+                shared_facts: &t2_facts,
+                inherited_feature_keys: &["console-ui".into()],
+            });
+        assert!(!fresh_long);
+        assert!(matched_long.is_empty());
+        assert!(anchor_long.contains("Features: -"));
+
+        // Isolated sub-* must NOT inherit feature keys even on short prompts.
+        let (_anchor_sub, matched_sub, _) =
+            super::compose_budgeted_goal_anchor_with_meta(&super::GoalAnchorInput {
+                session_key: "sub-unit12",
+                common_goal: "Goal",
+                manifest: &manifest,
+                task_id: "TSK-5390CFDF",
+                item_id: "ITM-SUB1",
+                item_name: "Scoped subsession",
+                prompt_text: "继续",
+                workspace_dir: tmp.path(),
+                shared_facts: &t2_facts,
+                inherited_feature_keys: &["console-ui".into()],
+            });
+        assert!(matched_sub.is_empty());
     }
 }

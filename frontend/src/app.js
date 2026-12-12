@@ -18250,8 +18250,7 @@ function feRenderMarkdownSafe(mdText, opts = null) {
   const html = [];
   let inCode = false;
   let codeLines = [];
-  let listTag = null;
-  let listItems = [];
+  const listStack = [];
   let inTable = false;
   let tableRows = [];
   const inlineFmt = s => {
@@ -18404,22 +18403,41 @@ function feRenderMarkdownSafe(mdText, opts = null) {
   };
   const renderCodeBlock = codeStr =>
     `<div class="md-code-wrap relative group"><button type="button" data-action="copy-md-code" class="md-copy-code">复制</button><pre><code>${esc(codeStr)}</code></pre></div>`;
+  const renderListFrame = frame => {
+    const startAttr =
+      frame.tag === 'ol' && Number.isInteger(frame.start) && frame.start !== 1
+        ? ` start="${frame.start}"`
+        : '';
+    const inner = frame.items
+      .map(it => {
+        const childrenHtml = it.children.join('');
+        const taskMatch = /^\[( |x|X)\]\s+(.*)$/.exec(it.text);
+        if (taskMatch && frame.tag === 'ul') {
+          const checked = taskMatch[1].toLowerCase() === 'x';
+          if (childrenHtml) {
+            return `<li class="list-none -ml-4 flex items-start gap-1.5"><input type="checkbox" disabled ${checked ? 'checked' : ''} class="mt-1 rounded border-slate-300" /><div class="min-w-0 flex-1"><span>${inlineFmt(taskMatch[2])}</span>${childrenHtml}</div></li>`;
+          }
+          return `<li class="list-none -ml-4 flex items-start gap-1.5"><input type="checkbox" disabled ${checked ? 'checked' : ''} class="mt-1 rounded border-slate-300" /><span>${inlineFmt(taskMatch[2])}</span></li>`;
+        }
+        return `<li>${inlineFmt(it.text)}${childrenHtml}</li>`;
+      })
+      .join('');
+    return `<${frame.tag}${startAttr}>${inner}</${frame.tag}>`;
+  };
+  const popListFrame = () => {
+    const frame = listStack.pop();
+    if (!frame) return;
+    const rendered = renderListFrame(frame);
+    const parent = listStack[listStack.length - 1];
+    if (parent && parent.items.length > 0) {
+      parent.items[parent.items.length - 1].children.push(rendered);
+    } else {
+      html.push(rendered);
+    }
+  };
   const flushList = () => {
-    if (listTag) {
-      html.push(
-        `<${listTag}>${listItems
-          .map(it => {
-            const taskMatch = /^\[( |x|X)\]\s+(.*)$/.exec(it);
-            if (taskMatch && listTag === 'ul') {
-              const checked = taskMatch[1].toLowerCase() === 'x';
-              return `<li class="list-none -ml-4 flex items-start gap-1.5"><input type="checkbox" disabled ${checked ? 'checked' : ''} class="mt-1 rounded border-slate-300" /><span>${inlineFmt(taskMatch[2])}</span></li>`;
-            }
-            return `<li>${inlineFmt(it)}</li>`;
-          })
-          .join('')}</${listTag}>`
-      );
-      listTag = null;
-      listItems = [];
+    while (listStack.length > 0) {
+      popListFrame();
     }
   };
   const flushTable = () => {
@@ -18460,21 +18478,37 @@ function feRenderMarkdownSafe(mdText, opts = null) {
     } else {
       flushTable();
     }
-    if (/^\s*[-*]\s+/.test(line)) {
-      if (listTag && listTag !== 'ul') flushList();
-      listTag = 'ul';
-      listItems.push(line.replace(/^\s*[-*]\s+/, ''));
+    if (!line.trim()) {
+      // Preserve loose lists across blank lines (including blank lines after nested sub-items).
       return;
-    } else if (/^\s*\d+\.\s+/.test(line)) {
-      if (listTag && listTag !== 'ol') flushList();
-      listTag = 'ol';
-      listItems.push(line.replace(/^\s*\d+\.\s+/, ''));
-      return;
-    } else {
-      flushList();
     }
+    const ulMatch = /^([ \t]*)([-*])\s+(.*)$/.exec(line);
+    const olMatch = ulMatch ? null : /^([ \t]*)(\d{1,9})\.\s+(.*)$/.exec(line);
+    if (ulMatch || olMatch) {
+      const rawIndent = ulMatch ? ulMatch[1] : olMatch[1];
+      const indent = rawIndent.replace(/\t/g, '  ').length;
+      const tag = ulMatch ? 'ul' : 'ol';
+      const parsedStart = olMatch ? parseInt(olMatch[2], 10) : 1;
+      const startNum = Number.isInteger(parsedStart) && parsedStart >= 0 ? parsedStart : 1;
+      const content = ulMatch ? ulMatch[3] : olMatch[3];
+      while (listStack.length > 0 && listStack[listStack.length - 1].indent > indent) {
+        popListFrame();
+      }
+      const top = listStack[listStack.length - 1];
+      if (top && top.indent === indent) {
+        if (top.tag !== tag) {
+          popListFrame();
+          listStack.push({ tag, indent, start: startNum, items: [{ text: content, children: [] }] });
+        } else {
+          top.items.push({ text: content, children: [] });
+        }
+      } else {
+        listStack.push({ tag, indent, start: startNum, items: [{ text: content, children: [] }] });
+      }
+      return;
+    }
+    flushList();
     const t = line.trim();
-    if (!t) return;
     if (/^###\s+/.test(t)) html.push(`<h3>${inlineFmt(t.slice(4))}</h3>`);
     else if (/^##\s+/.test(t)) html.push(`<h2>${inlineFmt(t.slice(3))}</h2>`);
     else if (/^#\s+/.test(t)) html.push(`<h1>${inlineFmt(t.slice(2))}</h1>`);
