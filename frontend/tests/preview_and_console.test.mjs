@@ -1706,3 +1706,88 @@ test('P1/P2 File Explorer: modal cleanup, scope reset, feSelectPath race guard &
   assert.equal(t.feState.selectedPath, 'artifacts/report.html');
   assert.equal(t.feState.contentData.path, 'artifacts/report.html');
 });
+
+test('ACP tool call display deduplicates formatToolOutputText, refines collapse selection, and unifies failed/stopped labels', () => {
+  const { t, domById } = createHarness();
+
+  // 1. formatToolOutputText deduplicates identical trimmed rawOutput and content text while preserving distinct chunks
+  const dupOut = t.formatToolOutputText({
+    rawOutput: 'no edits were applied: target content not found  \n',
+    content: [
+      { content: { text: 'no edits were applied: target content not found' } },
+      { text: 'line 42 hint' },
+      { text: '  line 42 hint  ' },
+    ],
+  });
+  assert.equal(
+    dupOut,
+    'no edits were applied: target content not found  \n\nline 42 hint'
+  );
+
+  // 2. renderAcpTurnCard with 6 failed + 145 completed preserves 2 recent failed + 2 recent completed and reports counts
+  const execs = [];
+  const execIds = [];
+  for (let i = 1; i <= 6; i++) {
+    const id = `EX-F-${i}`;
+    execIds.push(id);
+    execs.push({ exec_id: id, kind: 'tool', name: `Edit-${i}`, target: 'src/app.js', status: 'failed', turn: 1 });
+  }
+  for (let i = 1; i <= 145; i++) {
+    const id = `EX-OK-${i}`;
+    execIds.push(id);
+    execs.push({ exec_id: id, kind: 'tool', name: `Read-${i}`, target: 'src/app.js', status: 'completed', turn: 1 });
+  }
+  t.state.liveConsole = {
+    ...t.state.liveConsole,
+    open: true,
+    wsId: 'WS-1',
+    channel: 'acp',
+    sessionKey: 'main',
+    executions: execs,
+  };
+  const card151 = t.renderAcpTurnCard({ turnIndex: 1, promptText: 'fix all', execIds, completed: false });
+  assert.equal(card151.includes('data-open-exec="EX-F-5"'), true);
+  assert.equal(card151.includes('data-open-exec="EX-F-6"'), true);
+  assert.equal(card151.includes('data-open-exec="EX-F-1"'), false);
+  assert.equal(card151.includes('data-open-exec="EX-OK-144"'), true);
+  assert.equal(card151.includes('data-open-exec="EX-OK-145"'), true);
+  assert.equal(card151.includes('展开其余 147 项（共 151 项 · 含 6 项失败）'), true);
+
+  // 3. Active running / awaiting_approval items stay unconditionally visible alongside completed
+  t.state.liveConsole.executions = [
+    { exec_id: 'EX-RUN', kind: 'command', name: 'RunTests', target: 'cargo test', status: 'running', turn: 2 },
+    { exec_id: 'EX-WAIT', kind: 'tool', name: 'Write', target: 'a.js', status: 'awaiting_approval', turn: 2 },
+    { exec_id: 'EX-FAIL', kind: 'tool', name: 'EditFail', target: 'b.js', status: 'failed', turn: 2 },
+    { exec_id: 'EX-STOP', kind: 'tool', name: 'EditStop', target: 'c.js', status: 'stopped', turn: 2 },
+    { exec_id: 'EX-DONE', kind: 'tool', name: 'ReadDone', target: 'd.js', status: 'completed', turn: 2 },
+  ];
+  const cardMixed = t.renderAcpTurnCard({
+    turnIndex: 2,
+    promptText: 'mixed',
+    execIds: ['EX-RUN', 'EX-WAIT', 'EX-FAIL', 'EX-STOP', 'EX-DONE'],
+    completed: false,
+  });
+  assert.equal(cardMixed.includes('data-open-exec="EX-RUN"'), true);
+  assert.equal(cardMixed.includes('data-open-exec="EX-WAIT"'), true);
+  assert.equal(cardMixed.includes('展开其余 1 项（共 5 项 · 含 1 项失败 · 含 1 项已中止）'), true);
+
+  // 4. failed displays '失败' and stopped displays '已中止' consistently in turn card (expanded) and tools drawer
+  t.state.liveConsole._expandedExecTurns = { 2: true };
+  const cardExpanded = t.renderAcpTurnCard({
+    turnIndex: 2,
+    promptText: 'mixed',
+    execIds: ['EX-FAIL', 'EX-STOP'],
+    completed: true,
+  });
+  assert.match(cardExpanded, />失败<\/span>/);
+  assert.match(cardExpanded, />已中止<\/span>/);
+
+  t.state.liveConsole.toolsPaneOpen = true;
+  t.state.liveConsole.toolsFilter = 'all';
+  t.state.liveConsole.selectedExecId = 'EX-FAIL';
+  t.renderToolsPane();
+  const listHtml = domById.get('wc-tools-list').innerHTML;
+  assert.match(listHtml, />失败<\/span>/);
+  assert.match(listHtml, />已中止<\/span>/);
+  assert.doesNotMatch(listHtml, />已停止<\/span>/);
+});

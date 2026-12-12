@@ -5519,20 +5519,28 @@ function normalizeExecStatus(raw) {
 function formatToolOutputText(payload) {
   if (!payload || typeof payload !== 'object') return '';
   const parts = [];
+  const seen = new Set();
+  const pushUnique = chunk => {
+    const rawStr = String(chunk ?? '');
+    const key = rawStr.trim();
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    parts.push(rawStr);
+  };
   if (typeof payload.rawOutput === 'string' && payload.rawOutput) {
-    parts.push(payload.rawOutput);
+    pushUnique(payload.rawOutput);
   } else if (payload.rawOutput && typeof payload.rawOutput === 'object') {
-    parts.push(JSON.stringify(payload.rawOutput, null, 2));
+    pushUnique(JSON.stringify(payload.rawOutput, null, 2));
   }
   if (Array.isArray(payload.content)) {
     payload.content.forEach(item => {
-      if (item?.content?.text) parts.push(item.content.text);
-      else if (typeof item?.text === 'string') parts.push(item.text);
+      if (item?.content?.text) pushUnique(item.content.text);
+      else if (typeof item?.text === 'string') pushUnique(item.text);
     });
   }
   const toolInput = payload.rawInput ?? payload.args;
   if (!parts.length && toolInput) {
-    parts.push(typeof toolInput === 'string' ? toolInput : JSON.stringify(toolInput, null, 2));
+    pushUnique(typeof toolInput === 'string' ? toolInput : JSON.stringify(toolInput, null, 2));
   }
   return parts.join('\n');
 }
@@ -7769,9 +7777,11 @@ function renderToolsPane() {
                 ? '<span class="px-1.5 py-0.5 rounded bg-violet-100 text-violet-700 font-semibold text-[10px]">待审批</span>'
                 : ex.status === 'blocked'
                   ? '<span class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 font-semibold text-[10px]">已拦截</span>'
-                  : ex.status === 'stopped' || ex.status === 'failed'
-                    ? `<span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold text-[10px]">${ex.status === 'failed' ? '失败' : '已停止'}</span>`
-                    : '<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold text-[10px]">完成</span>';
+                  : ex.status === 'failed'
+                    ? '<span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold text-[10px]">失败</span>'
+                    : ex.status === 'stopped'
+                      ? '<span class="px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 font-semibold text-[10px]">已中止</span>'
+                      : '<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold text-[10px]">完成</span>';
             return `
               <div data-select-exec="${esc(ex.exec_id)}" class="p-2.5 cursor-pointer hover:bg-slate-50 flex items-center justify-between gap-2 ${sel ? 'bg-indigo-50/70 border-l-2 border-indigo-600' : ''}">
                 <div class="min-w-0">
@@ -7977,17 +7987,34 @@ function renderAcpTurnCard(turn) {
     const MAX_COLLAPSED = 4;
     let visibleExecs = execRefs;
     let hiddenCount = 0;
+    const totalFailedCount = execRefs.filter(e => e.status === 'failed').length;
+    const totalStoppedCount = execRefs.filter(e => e.status === 'stopped').length;
     if (execRefs.length > MAX_COLLAPSED && !isExpanded) {
-      const nonCompleted = execRefs.filter(e => e.status !== 'completed');
-      const completed = execRefs.filter(e => e.status === 'completed');
-      const keepIds = new Set(nonCompleted.map(e => e.exec_id));
-      const room = Math.max(0, MAX_COLLAPSED - keepIds.size);
-      if (room > 0) {
-        completed.slice(-room).forEach(e => keepIds.add(e.exec_id));
+      const isActiveStatus = s => s === 'running' || s === 'awaiting_approval' || s === 'blocked';
+      const isFailedOrStopped = s => s === 'failed' || s === 'stopped';
+      const activeExecs = execRefs.filter(e => isActiveStatus(e.status));
+      const failedExecs = execRefs.filter(e => isFailedOrStopped(e.status));
+      const completedExecs = execRefs.filter(e => !isActiveStatus(e.status) && !isFailedOrStopped(e.status));
+      const keepIds = new Set(activeExecs.map(e => e.exec_id));
+      const remaining = Math.max(0, MAX_COLLAPSED - keepIds.size);
+      const reserve = Math.min(2, completedExecs.length, remaining);
+      const failedBudget =
+        completedExecs.length > 0
+          ? Math.min(2, failedExecs.length, remaining - reserve)
+          : Math.min(failedExecs.length, remaining);
+      if (failedBudget > 0) {
+        failedExecs.slice(-failedBudget).forEach(e => keepIds.add(e.exec_id));
+      }
+      const compBudget = Math.max(0, MAX_COLLAPSED - keepIds.size);
+      if (compBudget > 0) {
+        completedExecs.slice(-compBudget).forEach(e => keepIds.add(e.exec_id));
       }
       visibleExecs = execRefs.filter(e => keepIds.has(e.exec_id));
       hiddenCount = execRefs.length - visibleExecs.length;
     }
+    const collapsedDetailParts = [`共 ${execRefs.length} 项`];
+    if (totalFailedCount > 0) collapsedDetailParts.push(`含 ${totalFailedCount} 项失败`);
+    if (totalStoppedCount > 0) collapsedDetailParts.push(`含 ${totalStoppedCount} 项已中止`);
     return `
       <div class="flex flex-wrap gap-1.5 items-center">
         ${visibleExecs.map(ex => {
@@ -7997,9 +8024,11 @@ function renderAcpTurnCard(turn) {
               ? '<span class="text-violet-700 font-semibold">待审批</span>'
               : ex.status === 'blocked'
                 ? '<span class="text-rose-700 font-semibold">已拦截</span>'
-                : ex.status === 'failed' || ex.status === 'stopped'
-                  ? '<span class="text-amber-700 font-semibold">已中止</span>'
-                  : '<span class="text-emerald-700 font-semibold">已完成</span>';
+                : ex.status === 'failed'
+                  ? '<span class="text-amber-700 font-semibold">失败</span>'
+                  : ex.status === 'stopped'
+                    ? '<span class="text-slate-500 font-semibold">已中止</span>'
+                    : '<span class="text-emerald-700 font-semibold">已完成</span>';
           const shortTarget =
             ex.kind === 'command'
               ? String(ex.target || '').trim()
@@ -8014,7 +8043,7 @@ function renderAcpTurnCard(turn) {
           `;
         }).join('')}
         ${hiddenCount > 0
-          ? `<button type="button" data-action="wc-toggle-turn-execs" data-turn="${turn.turnIndex}" class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-dashed border-slate-300 bg-white hover:bg-slate-50 text-[11px] text-slate-600 font-medium">展开其余 ${hiddenCount} 项（共 ${execRefs.length} 项）</button>`
+          ? `<button type="button" data-action="wc-toggle-turn-execs" data-turn="${turn.turnIndex}" class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-dashed border-slate-300 bg-white hover:bg-slate-50 text-[11px] text-slate-600 font-medium">展开其余 ${hiddenCount} 项（${collapsedDetailParts.join(' · ')}）</button>`
           : (execRefs.length > MAX_COLLAPSED && isExpanded
               ? `<button type="button" data-action="wc-toggle-turn-execs" data-turn="${turn.turnIndex}" class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-dashed border-slate-300 bg-white hover:bg-slate-50 text-[11px] text-slate-600 font-medium">收起工具列表</button>`
               : '')}
