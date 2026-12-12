@@ -2057,9 +2057,10 @@ pub(crate) async fn refresh_draft_handover_status_if_linked(
     }
 }
 
-/// Flushes DB-recorded delivery state (`delivered_commit_sha` / `delivered_release_tag`) back into
-/// workspace `drafts/<DRF-ID>/DRAFT.md` in one batch commit when workspace is not busy.
-/// Returns `(flushed_ids, deferred)`.
+/// Atomically records optional delivery metadata and flushes DB-recorded delivery state
+/// (`delivered_commit_sha` / `delivered_release_tag`) back into workspace `drafts/<DRF-ID>/DRAFT.md`
+/// in one batch commit when workspace is not busy.
+/// Returns `(updated_ids, flushed_ids, deferred)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn flush_pending_delivery_markdown_for_workspace(
     repo_handle: &ServiceHandle<TaskFlowRepo>,
@@ -2070,21 +2071,86 @@ pub(crate) async fn flush_pending_delivery_markdown_for_workspace(
     dispatch_locks: &crate::state_ledger::WorkspaceDispatchLocks,
     workspace_id: &str,
     draft_ids: Option<&[String]>,
-) -> TaskFlowResult<(Vec<String>, bool)> {
+    mutation: Option<&crate::messages::DeliveryStateMutation>,
+) -> TaskFlowResult<(Vec<String>, Vec<String>, bool)> {
     let lease = repo_handle
         .acquire()
         .map_err(|e| TaskFlowError::Internal(e.to_string()))?;
-    if draft_ids.is_none()
+    if mutation.is_none()
+        && draft_ids.is_none()
         && lease
             .list_workspace_drafts_pending_delivery_md_flush(workspace_id)
             .await?
             .is_empty()
     {
-        return Ok((Vec::new(), false));
+        return Ok((Vec::new(), Vec::new(), false));
     }
 
     let _dispatch_guard =
         crate::state_ledger::acquire_workspace_dispatch_lock(dispatch_locks, workspace_id).await;
+    if let Some(mut_req) = mutation {
+        let updated_drafts = lease
+            .record_drafts_delivery_state(
+                workspace_id,
+                draft_ids.unwrap_or(&[]),
+                mut_req.commit_sha.as_deref(),
+                mut_req.release_tag.as_deref(),
+                mut_req.note.as_deref(),
+            )
+            .await?;
+        let updated_ids: Vec<String> = updated_drafts.into_iter().map(|d| d.draft_id).collect();
+        if updated_ids.is_empty() {
+            return Ok((Vec::new(), Vec::new(), false));
+        }
+        match flush_pending_delivery_markdown_locked(
+            &lease,
+            repo_handle,
+            git_handle,
+            http,
+            cluster_token,
+            control_advertise_url,
+            workspace_id,
+            Some(&updated_ids),
+        )
+        .await
+        {
+            Ok((flushed_ids, deferred)) => Ok((updated_ids, flushed_ids, deferred)),
+            Err(err) => {
+                tracing::warn!(
+                    workspace_id = %workspace_id,
+                    error = %err,
+                    "sync-delivery-state deferred DRAFT.md flush after DB commit"
+                );
+                Ok((updated_ids, Vec::new(), true))
+            }
+        }
+    } else {
+        let (flushed_ids, deferred) = flush_pending_delivery_markdown_locked(
+            &lease,
+            repo_handle,
+            git_handle,
+            http,
+            cluster_token,
+            control_advertise_url,
+            workspace_id,
+            draft_ids,
+        )
+        .await?;
+        Ok((Vec::new(), flushed_ids, deferred))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn flush_pending_delivery_markdown_locked(
+    lease: &TaskFlowRepo,
+    repo_handle: &ServiceHandle<TaskFlowRepo>,
+    git_handle: Option<&ServiceHandle<BuiltinGitService>>,
+    http: &reqwest::Client,
+    cluster_token: &str,
+    control_advertise_url: Option<&str>,
+    workspace_id: &str,
+    draft_ids: Option<&[String]>,
+) -> TaskFlowResult<(Vec<String>, bool)> {
     let ws = lease.get_workspace(workspace_id).await?;
     let is_ws_busy = matches!(
         ws.status,

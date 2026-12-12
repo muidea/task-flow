@@ -6,12 +6,12 @@ use crate::{
         ProxyInputMsg, ProxyRuntimeMsg, ProxyStreamMsg, ProxyStreamResponseSlot,
     },
     messages::{
-        MigrationExecuteMsg, NodeHeartbeatMsg, NodePatchMsg, NodeRegisterMsg, RuntimeHealthSlot,
-        TaskItemActionMsg, WorkspaceActionMsg, WorkspaceContextMutateMsg, WorkspaceCreateMsg,
-        WorkspaceDeleteMsg, WorkspaceDispatchNextMsg, WorkspaceFlushDeliveryMdMsg,
-        WorkspaceFlushDeliveryMdResult, WorkspaceProposalsMsg, WorkspaceReclaimSubsessionsMsg,
-        WorkspaceReportMsg, WorkspaceSchedulableEvent, WorkspaceStateCommitMsg, decode_reply,
-        map_hub_err,
+        DeliveryStateMutation, MigrationExecuteMsg, NodeHeartbeatMsg, NodePatchMsg,
+        NodeRegisterMsg, RuntimeHealthSlot, TaskItemActionMsg, WorkspaceActionMsg,
+        WorkspaceContextMutateMsg, WorkspaceCreateMsg, WorkspaceDeleteMsg,
+        WorkspaceDispatchNextMsg, WorkspaceFlushDeliveryMdMsg, WorkspaceFlushDeliveryMdResult,
+        WorkspaceProposalsMsg, WorkspaceReclaimSubsessionsMsg, WorkspaceReportMsg,
+        WorkspaceSchedulableEvent, WorkspaceStateCommitMsg, decode_reply, map_hub_err,
     },
     state_ledger::{
         CONTROL_WORKSPACES_CONTEXT_MUTATE, CONTROL_WORKSPACES_CREATE, CONTROL_WORKSPACES_DELETE,
@@ -4196,59 +4196,35 @@ async fn post_sync_workspace_delivery_state(
     let draft_guards =
         crate::draft_http::acquire_sorted_draft_guards(s.dispatching_drafts.clone(), &target_ids)
             .await?;
-    let updated_drafts = lease
-        .record_drafts_delivery_state(
-            &ws_id,
-            &target_ids,
-            commit_sha.as_deref(),
-            release_tag.as_deref(),
-            note_checked.as_deref(),
+    let h = s
+        .external
+        .request::<_, Value>(
+            CONTROL_WORKSPACES_FLUSH_DELIVERY_MD,
+            Destination::Component(ComponentRef::module("state-ledger")),
+            WorkspaceFlushDeliveryMdMsg {
+                workspace_id: ws_id.clone(),
+                draft_ids: Some(target_ids),
+                mutation: Some(DeliveryStateMutation {
+                    commit_sha: commit_sha.clone(),
+                    release_tag: release_tag.clone(),
+                    note: note_checked,
+                }),
+            },
+            MessageOptions {
+                lane_key: Some(format!("delivery-flush:{ws_id}")),
+                ..Default::default()
+            },
         )
-        .await?;
+        .map_err(map_hub_err)?;
+    let reply = h.wait(Duration::from_secs(30)).await.map_err(map_hub_err)?;
+    let res: WorkspaceFlushDeliveryMdResult = decode_reply(reply)?;
     drop(draft_guards);
-    let updated_ids: Vec<String> = updated_drafts.iter().map(|d| d.draft_id.clone()).collect();
-
-    let (flushed_ids, deferred) = if updated_ids.is_empty() {
-        (Vec::new(), false)
-    } else {
-        let dispatch_fut = async {
-            let h = s
-                .external
-                .request::<_, Value>(
-                    CONTROL_WORKSPACES_FLUSH_DELIVERY_MD,
-                    Destination::Component(ComponentRef::module("state-ledger")),
-                    WorkspaceFlushDeliveryMdMsg {
-                        workspace_id: ws_id.clone(),
-                        draft_ids: Some(updated_ids.clone()),
-                    },
-                    MessageOptions {
-                        lane_key: Some(format!("delivery-flush:{ws_id}")),
-                        ..Default::default()
-                    },
-                )
-                .map_err(map_hub_err)?;
-            let reply = h.wait(Duration::from_secs(30)).await.map_err(map_hub_err)?;
-            let res: WorkspaceFlushDeliveryMdResult = decode_reply(reply)?;
-            Ok::<_, TaskFlowError>((res.flushed_ids, res.deferred))
-        };
-        match dispatch_fut.await {
-            Ok((flushed, is_deferred)) => (flushed, is_deferred),
-            Err(err) => {
-                tracing::warn!(
-                    workspace_id = %ws_id,
-                    error = %err,
-                    "sync-delivery-state deferred DRAFT.md flush after DB commit"
-                );
-                (Vec::new(), true)
-            }
-        }
-    };
 
     Ok(Json(SyncDeliveryStateResponse {
         workspace_id: ws_id,
-        updated_draft_ids: updated_ids,
-        flushed_draft_md_ids: flushed_ids,
-        deferred_draft_md_flush: deferred,
+        updated_draft_ids: res.updated_ids,
+        flushed_draft_md_ids: res.flushed_ids,
+        deferred_draft_md_flush: res.deferred,
         commit_sha,
         release_tag,
         synced_at: chrono::Utc::now().to_rfc3339(),

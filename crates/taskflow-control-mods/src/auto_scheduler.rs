@@ -323,6 +323,7 @@ impl Module for AutoSchedulerModule {
                                 WorkspaceFlushDeliveryMdMsg {
                                     workspace_id: ws_id.clone(),
                                     draft_ids: None,
+                                    mutation: None,
                                 },
                                 MessageOptions {
                                     lane_key: Some(format!("delivery-flush:{ws_id}")),

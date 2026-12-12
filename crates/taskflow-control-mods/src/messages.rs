@@ -121,13 +121,23 @@ pub struct WorkspaceReclaimSubsessionsMsg {
 }
 
 #[derive(Debug, Clone)]
+pub struct DeliveryStateMutation {
+    pub commit_sha: Option<String>,
+    pub release_tag: Option<String>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct WorkspaceFlushDeliveryMdMsg {
     pub workspace_id: String,
     pub draft_ids: Option<Vec<String>>,
+    pub mutation: Option<DeliveryStateMutation>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WorkspaceFlushDeliveryMdResult {
+    #[serde(default)]
+    pub updated_ids: Vec<String>,
     pub flushed_ids: Vec<String>,
     pub deferred: bool,
 }

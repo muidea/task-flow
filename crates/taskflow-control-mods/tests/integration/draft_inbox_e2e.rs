@@ -10522,6 +10522,37 @@ default_permission_mode = "AUTO_IN_WORKSPACE"
     assert!(final_txt.contains("v0.2.0-rc.51"));
     assert!(final_txt.contains("rc51 delivery verification note"));
 
+    // Idempotent re-sync with unchanged delivery fields updates metadata without emitting a redundant commit.
+    let sync_idempotent: SyncDeliveryStateResponse = client
+        .post(format!(
+            "{ctrl_url}/api/v1/workspaces/{}/sync-delivery-state",
+            ws.workspace_id
+        ))
+        .bearer_auth(adm)
+        .json(&SyncDeliveryStateRequest {
+            draft_ids: Some(vec![draft.draft_id.clone()]),
+            commit_sha: Some("cafe5678".into()),
+            release_tag: Some("v0.2.0-rc.51".into()),
+            note: Some("rc51 delivery verification note".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!sync_idempotent.deferred_draft_md_flush);
+    assert_eq!(
+        sync_idempotent.updated_draft_ids,
+        vec![draft.draft_id.clone()]
+    );
+    assert!(
+        sync_idempotent.flushed_draft_md_ids.is_empty(),
+        "idempotent re-sync with unchanged DRAFT.md must not emit redundant commit"
+    );
+
     // Cross-workspace or unknown draft_ids must be rejected with 400 Bad Request safely.
     let cross_ws_resp = client
         .post(format!(

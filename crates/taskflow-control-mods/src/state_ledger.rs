@@ -1139,6 +1139,7 @@ impl SerialHandler for StateLedgerHandler {
                     let deferred_dispatches = self.deferred_dispatches.clone();
                     let inflight_reclaims = self.inflight_reclaims.clone();
                     let dispatch_locks = self.dispatch_locks.clone();
+                    let event_hub = ctx.event_hub.clone();
                     let http = self.http.clone();
                     let cluster_token = self.config.cluster_token.clone();
                     let advertise_url = self.config.control_advertise_url.clone();
@@ -1256,17 +1257,19 @@ impl SerialHandler for StateLedgerHandler {
                             false
                         };
                         if can_flush_delivery_md {
-                            let _ = crate::subsession_lifecycle::flush_pending_delivery_markdown_for_workspace(
-                                &repo_handle,
-                                git_handle.as_ref(),
-                                &http,
-                                &cluster_token,
-                                advertise_url.as_deref(),
-                                &dispatch_locks,
-                                &ws_id,
-                                None,
-                            )
-                            .await;
+                            let _ = event_hub.command(
+                                CONTROL_WORKSPACES_FLUSH_DELIVERY_MD,
+                                Destination::Component(ComponentRef::module("state-ledger")),
+                                WorkspaceFlushDeliveryMdMsg {
+                                    workspace_id: ws_id.clone(),
+                                    draft_ids: None,
+                                    mutation: None,
+                                },
+                                MessageOptions {
+                                    lane_key: Some(format!("delivery-flush:{ws_id}")),
+                                    ..Default::default()
+                                },
+                            );
                         }
                         if !triggered_followup
                             && let (Some(st), Some(ref trigger_item_id)) =
@@ -1310,28 +1313,19 @@ impl SerialHandler for StateLedgerHandler {
                         WorkspaceStatus::Idle | WorkspaceStatus::Completed
                     )
                 {
-                    let repo_handle = self.repo_handle.clone();
-                    let git_handle = self.git_handle.clone();
-                    let dispatch_locks = self.dispatch_locks.clone();
-                    let http = self.http.clone();
-                    let cluster_token = self.config.cluster_token.clone();
-                    let advertise_url = self.config.control_advertise_url.clone();
-                    let ws_id = msg.workspace_id.clone();
-                    let _ = self.tasks.spawn(move |_cancel| async move {
-                        let _ =
-                            crate::subsession_lifecycle::flush_pending_delivery_markdown_for_workspace(
-                                &repo_handle,
-                                git_handle.as_ref(),
-                                &http,
-                                &cluster_token,
-                                advertise_url.as_deref(),
-                                &dispatch_locks,
-                                &ws_id,
-                                None,
-                            )
-                            .await;
-                        Ok(())
-                    });
+                    let _ = ctx.event_hub.command(
+                        CONTROL_WORKSPACES_FLUSH_DELIVERY_MD,
+                        Destination::Component(ComponentRef::module("state-ledger")),
+                        WorkspaceFlushDeliveryMdMsg {
+                            workspace_id: msg.workspace_id.clone(),
+                            draft_ids: None,
+                            mutation: None,
+                        },
+                        MessageOptions {
+                            lane_key: Some(format!("delivery-flush:{}", msg.workspace_id)),
+                            ..Default::default()
+                        },
+                    );
                 }
                 reply_result(res)
             }
@@ -1450,14 +1444,16 @@ impl SerialHandler for StateLedgerHandler {
                         &self.dispatch_locks,
                         &msg.workspace_id,
                         msg.draft_ids.as_deref(),
+                        msg.mutation.as_ref(),
                     )
                     .await
-                    .map(|(flushed_ids, deferred)| {
-                        WorkspaceFlushDeliveryMdResult {
+                    .map(
+                        |(updated_ids, flushed_ids, deferred)| WorkspaceFlushDeliveryMdResult {
+                            updated_ids,
                             flushed_ids,
                             deferred,
-                        }
-                    });
+                        },
+                    );
                 reply_result(res)
             }
             CONTROL_WORKSPACES_DISPATCH_NEXT => {
